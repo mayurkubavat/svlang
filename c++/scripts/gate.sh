@@ -31,12 +31,16 @@ if [[ ${#CPP_FILES[@]} -gt 0 && -n "${CLANG_FORMAT}" ]]; then
     "${CLANG_FORMAT}" --dry-run --Werror "${CPP_FILES[@]}"
 fi
 
-if grep -rnE '#include[[:space:]]*[<"]sv/(syntax|sema)/' libs/sv_base/ ; then
+if grep -rnE '#include[[:space:]]*[<"]sv/(syntax|sema|ir_rtl)/' libs/sv_base/ ; then
     echo "ERROR: libs/sv_base violates acyclic include DAG!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]sv/sema/' libs/sv_syntax/ ; then
+if grep -rnE '#include[[:space:]]*[<"]sv/(sema|ir_rtl)/' libs/sv_syntax/ ; then
     echo "ERROR: libs/sv_syntax violates acyclic include DAG!"
+    exit 1
+fi
+if grep -rnE '#include[[:space:]]*[<"]sv/ir_rtl/' libs/sv_sema/ ; then
+    echo "ERROR: libs/sv_sema violates acyclic include DAG!"
     exit 1
 fi
 if grep -rnE '\b(system|popen|fork|vfork|execl|execlp|execle|execv|execvp|execve|posix_spawn|dlopen)\s*\(' libs/ ; then
@@ -93,12 +97,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(svlang 0.6 CONFIG REQUIRED)
 add_executable(consumer main.cpp)
-target_link_libraries(consumer PRIVATE sv::sema sv::syntax sv::base)
+target_link_libraries(consumer PRIVATE sv::ir_rtl sv::sema sv::syntax sv::base)
 EOF
 cat > "${TMP_STAGE}/consumer/main.cpp" <<'EOF'
 #include "sv/base/context.hpp"
 #include "sv/base/logic4.hpp"
 #include "sv/base/side_table.hpp"
+#include "sv/ir_rtl/emit.hpp"
+#include "sv/ir_rtl/lower.hpp"
 #include "sv/sema/elab.hpp"
 #include "sv/syntax/parser.hpp"
 #include "sv/syntax/source.hpp"
@@ -109,11 +115,16 @@ int main() {
   sv::SideTable<sv::SignalId, int> st;
   st.Set(sv::SignalId(0), 1);
   sv::syntax::SourceManager sm;
-  auto unit = sv::syntax::ParseSourceString(sm, "smoke.sv", "module top; logic a; endmodule");
+  auto unit = sv::syntax::ParseSourceString(
+      sm, "smoke.sv", "module top(input logic a, output logic y); assign y = ~a; endmodule");
   if (!unit.has_value()) return 1;
   auto elab = sv::sema::Elaborate(*unit);
+  if (!elab.has_value()) return 1;
+  auto nl = sv::ir_rtl::LowerToNetlist(*elab);
+  if (!nl.has_value()) return 1;
+  auto btor = sv::ir_rtl::EmitBtor2(*nl);
   return (v.has_value() && v->ToU64() == 0x5au && st.Contains(sv::SignalId(0)) &&
-          elab.has_value() && elab->TotalInstances() == 1)
+          elab->TotalInstances() == 1 && btor.has_value())
              ? 0
              : 1;
 }

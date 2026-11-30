@@ -128,6 +128,7 @@ class Preprocessor {
   std::vector<std::string> active_macros_;
   std::vector<bool> legacy_verilog_kw_stack_;  ///< IEEE §22.14 `begin_keywords "1364-*"` stack.
   uint64_t macro_expansion_count_ = 0;
+  size_t invocation_expanded_bytes_ = 0;
   bool macro_limit_reported_ = false;
 };
 

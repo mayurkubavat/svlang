@@ -337,7 +337,8 @@ class Elaborator {
       const ModuleDecl& mod, std::string inst_name, std::string full_path,
       const std::unordered_map<std::string, ConstValue>& overrides, const ModuleInstDecl* inst_ast,
       uint32_t depth,
-      const std::unordered_map<std::string, std::vector<ConstValue>>* array_overrides = nullptr) {
+      const std::unordered_map<std::string, std::vector<ConstValue>>* array_overrides = nullptr,
+      const std::unordered_map<std::string, ResolvedType>* type_overrides = nullptr) {
     if (depth > opts_.max_hierarchy_depth) {
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration,
@@ -375,6 +376,12 @@ class Elaborator {
     // 2. Bind header parameter ports (override takes precedence over default).
     for (const ParamDecl& p : mod.params) {
       if (p.is_type_param) {
+        if (type_overrides != nullptr) {
+          if (const auto tit = type_overrides->find(p.name); tit != type_overrides->end()) {
+            env.typedefs.insert_or_assign(p.name, tit->second);
+            continue;
+          }
+        }
         SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(p.type, env));
         env.typedefs.insert_or_assign(p.name, std::move(rt));
         continue;
@@ -648,7 +655,7 @@ class Elaborator {
                 }
                 const Error err =
                     Error::Make(ErrorCode::kElaboration,
-                                sv::Format("unknown module or interface '{}'", node.module_type),
+                                sv::Format("unknown module '{}' (or interface)", node.module_type),
                                 node.loc)
                         .WithSuggestions(DidYouMean(node.module_type, names));
                 if (Recovering()) {
@@ -677,11 +684,10 @@ class Elaborator {
                   if (!nc.port_name.empty()) {
                     if (!valid_ports.contains(nc.port_name)) {
                       const Error err =
-                          Error::Make(
-                              ErrorCode::kElaboration,
-                              sv::Format("unknown port '.{}' on module '{}' (instance '{}')",
-                                         nc.port_name, child_mod.name, node.inst_name),
-                              node.loc)
+                          Error::Make(ErrorCode::kElaboration,
+                                      sv::Format("port '{}' does not exist in '{}' (instance '{}')",
+                                                 nc.port_name, child_mod.name, node.inst_name),
+                                      node.loc)
                               .WithSuggestions(DidYouMean(nc.port_name, port_names));
                       if (Recovering()) {
                         RecordElabError(DiagnosticCode::kElabUnknownPort, err,
@@ -730,13 +736,14 @@ class Elaborator {
               }
               std::unordered_map<std::string, ConstValue> child_overrides;
               std::unordered_map<std::string, std::vector<ConstValue>> child_array_overrides;
+              std::unordered_map<std::string, ResolvedType> child_type_overrides;
               for (size_t i = 0; i < node.param_overrides.size(); ++i) {
                 const NamedConn& ov = node.param_overrides[i];
                 if (!ov.port_name.empty() && !valid_params.contains(ov.port_name)) {
                   const Error err =
                       Error::Make(
                           ErrorCode::kElaboration,
-                          sv::Format("unknown parameter '{}' on module '{}' (instance '{}')",
+                          sv::Format("parameter '{}' does not exist in '{}' (instance '{}')",
                                      ov.port_name, child_mod.name, node.inst_name),
                           node.loc)
                           .WithSuggestions(DidYouMean(ov.port_name, param_names));
@@ -754,6 +761,14 @@ class Elaborator {
                     !ov.port_name.empty()
                         ? ov.port_name
                         : (i < child_mod.params.size() ? child_mod.params[i].name : std::string{});
+                if (const auto* ta = std::get_if<TypeArgExpr>(&ov.expr->node);
+                    ta != nullptr && ta->type != nullptr) {
+                  SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(*ta->type, env));
+                  if (!target_name.empty()) {
+                    child_type_overrides.insert_or_assign(target_name, std::move(rt));
+                  }
+                  continue;
+                }
                 if (const auto* ov_id = std::get_if<IdentExpr>(&ov.expr->node); ov_id != nullptr) {
                   const ScopeEnv* lookup = &env;
                   if (!ov_id->package_scope.empty()) {
@@ -761,6 +776,13 @@ class Elaborator {
                         pit != pkg_envs_.end()) {
                       lookup = &pit->second;
                     }
+                  }
+                  if (const auto tit = lookup->typedefs.find(ov_id->name);
+                      tit != lookup->typedefs.end()) {
+                    if (!target_name.empty()) {
+                      child_type_overrides.insert_or_assign(target_name, tit->second);
+                    }
+                    continue;
                   }
                   if (const auto ait = lookup->array_params.find(ov_id->name);
                       ait != lookup->array_params.end()) {
@@ -780,18 +802,19 @@ class Elaborator {
               if (node.array_range.has_value()) {
                 return detail::ElaborateInstanceArray(
                     node, child_mod, cname, child_overrides, env, pkg_envs_, gen_ctx, depth, out,
-                    [this, &child_array_overrides](
+                    [this, &child_array_overrides, &child_type_overrides](
                         const ModuleDecl& m, std::string n, std::string p,
                         const std::unordered_map<std::string, ConstValue>& ov,
                         const ModuleInstDecl* a, uint32_t d) {
                       return ElaborateModule(m, std::move(n), std::move(p), ov, a, d,
-                                             &child_array_overrides);
+                                             &child_array_overrides, &child_type_overrides);
                     });
               }
               const std::string cpath = out.full_path + "." + cname;
-              SV_ASSIGN_OR_RETURN(ElaboratedInstance child,
-                                  ElaborateModule(child_mod, cname, cpath, child_overrides, &node,
-                                                  depth + 1, &child_array_overrides));
+              SV_ASSIGN_OR_RETURN(
+                  ElaboratedInstance child,
+                  ElaborateModule(child_mod, cname, cpath, child_overrides, &node, depth + 1,
+                                  &child_array_overrides, &child_type_overrides));
               child.gen_ctx = gen_ctx;
               out.children.push_back(std::move(child));
               return OkStatus();

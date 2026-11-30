@@ -867,7 +867,14 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
                       sv::Format("undefined preprocessor macro or directive '`{}'", name), loc,
                       static_cast<uint32_t>(1 + name.size()), DidYouMean(name, defined));
   }
-  if (std::ranges::find(active_macros_, name) != active_macros_.end()) {
+  const MacroDef def = it->second;  // Copy so recursive macros cannot invalidate references.
+  // IEEE 1800-2023 §22.5.1: A function-like macro invoked inside its own argument
+  // (`MAX_OF(3, `MAX_OF(5, 4))) is NOT recursive when its body does not reference itself;
+  // direct/indirect recursion is guarded by `active_macros_` (for self-referencing bodies
+  // and object-like macros) plus `max_macro_depth`.
+  const bool self_ref_body =
+      !def.function_like || (def.body.find("`" + def.name) != std::string::npos);
+  if (self_ref_body && std::ranges::find(active_macros_, name) != active_macros_.end()) {
     return EmitOrFail(DiagnosticCode::kPpMacroDepth,
                       sv::Format("recursive macro expansion detected for '`{}'", name), loc,
                       static_cast<uint32_t>(1 + name.size()));
@@ -890,7 +897,6 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   }
   ++macro_expansion_count_;
 
-  const MacroDef def = it->second;  // Copy so recursive macros cannot invalidate references.
   std::vector<std::string> args;
   if (def.function_like) {
     while (pos < text.size()) {
@@ -999,14 +1005,32 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
     return EmitOrFail(DiagnosticCode::kPpMacroArgs, expanded.error().message, loc,
                       static_cast<uint32_t>(1 + name.size()));
   }
+  if (macro_depth == 0) {
+    invocation_expanded_bytes_ = 0;
+  }
+  invocation_expanded_bytes_ += expanded->size();
+  if (options_.max_expanded_bytes > 0 && invocation_expanded_bytes_ > options_.max_expanded_bytes) {
+    if (!macro_limit_reported_) {
+      macro_limit_reported_ = true;
+      return EmitOrFail(DiagnosticCode::kPpMacroDepth,
+                        sv::Format("macro '`{}' expansion exceeded {} byte limit", def.name,
+                                   options_.max_expanded_bytes),
+                        loc, static_cast<uint32_t>(1 + name.size()));
+    }
+    return OkStatus();
+  }
   const uint32_t next_exp_file = (exp_file != 0) ? exp_file : loc.file;
   const uint32_t next_exp_line = (exp_line != 0) ? exp_line : loc.line;
   const uint32_t prev_exp_id = current_expansion_id_;
   current_expansion_id_ = sources_.AddMacroExpansion(def.name, loc, def.def_loc, prev_exp_id);
-  active_macros_.push_back(def.name);
+  if (self_ref_body) {
+    active_macros_.push_back(def.name);
+  }
   const Status st = ExpandText(*expanded, def.def_loc.file, 0, include_depth, macro_depth + 1,
                                next_exp_file, next_exp_line, def.def_loc, out);
-  active_macros_.pop_back();
+  if (self_ref_body) {
+    active_macros_.pop_back();
+  }
   current_expansion_id_ = prev_exp_id;
   return st;
 }

@@ -392,6 +392,31 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               const uint32_t res = (v <= 1) ? 0u : Clog2U64(static_cast<uint64_t>(v));
               return ConstValue{Logic4::FromU64(32, res, true)};
             }
+            if ((id->name == "$low" || id->name == "$high" || id->name == "$left" ||
+                 id->name == "$right" || id->name == "$size") &&
+                !node.args.empty() && node.args[0] != nullptr) {
+              if (const auto* aid = std::get_if<IdentExpr>(&node.args[0]->node); aid != nullptr) {
+                const ElabScopeEnv* lookup = &env;
+                if (!aid->package_scope.empty()) {
+                  if (const auto pit = pkg_envs.find(aid->package_scope); pit != pkg_envs.end()) {
+                    lookup = &pit->second;
+                  }
+                }
+                if (const auto ait = lookup->array_params.find(aid->name);
+                    ait != lookup->array_params.end()) {
+                  const auto sz = static_cast<int64_t>(ait->second.size());
+                  int64_t ans = 0;
+                  if (id->name == "$size") {
+                    ans = sz;
+                  } else if (id->name == "$low" || id->name == "$left") {
+                    ans = 0;
+                  } else {
+                    ans = sz > 0 ? (sz - 1) : 0;
+                  }
+                  return ConstValue{Logic4::FromI64(32, ans, true)};
+                }
+              }
+            }
             if (id->name == "$bits" && node.args.size() == 1 && node.args[0] != nullptr) {
               if (const auto* ta = std::get_if<TypeArgExpr>(&node.args[0]->node);
                   ta != nullptr && ta->type != nullptr) {

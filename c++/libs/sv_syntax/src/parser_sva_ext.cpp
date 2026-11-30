@@ -567,6 +567,33 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropImpl() {
     return p;
   }
 
+  // IEEE 1800-2023 §16.12.9 followed-by operators `#-#` and `#=#`:
+  //   `seq #-# prop` === `not (seq |-> not prop)`
+  //   `seq #=# prop` === `not (seq |=> not prop)`
+  if (Check(TokenKind::kHash) &&
+      (Peek(1).Is(TokenKind::kMinus) || Peek(1).Is(TokenKind::kAssign)) &&
+      Peek(2).Is(TokenKind::kHash)) {
+    const bool non_overlap = Peek(1).Is(TokenKind::kAssign);
+    Advance();  // '#'
+    Advance();  // '-' or '='
+    Advance();  // '#'
+    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropExpr());
+    auto not_rhs = std::make_unique<SvaPropExpr>();
+    not_rhs->kind = SvaPropExpr::Kind::kNot;
+    not_rhs->lhs = std::move(rhs);
+    not_rhs->loc = loc;
+    auto impl = std::make_unique<SvaPropExpr>();
+    impl->kind = non_overlap ? SvaPropExpr::Kind::kNonOverlapImpl : SvaPropExpr::Kind::kOverlapImpl;
+    impl->seq = std::move(seq);
+    impl->rhs = std::move(not_rhs);
+    impl->loc = loc;
+    auto outer = std::make_unique<SvaPropExpr>();
+    outer->kind = SvaPropExpr::Kind::kNot;
+    outer->lhs = std::move(impl);
+    outer->loc = loc;
+    return outer;
+  }
+
   auto base = std::make_unique<SvaPropExpr>();
   base->kind = SvaPropExpr::Kind::kSequence;
   base->seq = std::move(seq);

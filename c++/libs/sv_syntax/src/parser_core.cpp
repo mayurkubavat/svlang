@@ -393,6 +393,46 @@ Result<CompilationUnit> Parser::ParseCompilationUnit(Timescale timescale) {
         continue;
       }
       cu.modules.push_back(std::move(*chk));
+    } else if (CheckIdentKw("primitive")) {
+      // IEEE 1800-2023 §29 User-Defined Primitive (`primitive name (ports); table ... endtable
+      // endprimitive`).
+      const SourceLoc ploc = Advance().loc;
+      SV_ASSIGN_OR_RETURN(std::string pname, ExpectIdent("primitive name"));
+      ModuleDecl udp;
+      udp.name = std::move(pname);
+      udp.loc = ploc;
+      if (Match(TokenKind::kLParen)) {
+        if (!Check(TokenKind::kRParen)) {
+          PortDir sticky_dir = PortDir::kInput;
+          do {
+            if (IsDirectionToken(Peek().kind)) {
+              sticky_dir = TokenToPortDir(Advance().kind);
+            }
+            if (Check(TokenKind::kKwReg) || Check(TokenKind::kKwLogic) ||
+                Check(TokenKind::kKwWire)) {
+              Advance();
+            }
+            const SourceLoc port_loc = Peek().loc;
+            SV_ASSIGN_OR_RETURN(std::string port_name, ExpectIdent("UDP port name"));
+            udp.ports.push_back(PortDecl{
+                .dir = sticky_dir,
+                .type = DataType{},
+                .name = std::move(port_name),
+                .loc = port_loc,
+            });
+          } while (Match(TokenKind::kComma));
+        }
+        SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      }
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+      while (!AtEof() && !CheckIdentKw("endprimitive")) {
+        Advance();
+      }
+      if (CheckIdentKw("endprimitive")) {
+        Advance();
+        ConsumeOptionalEndLabel();
+      }
+      cu.modules.push_back(std::move(udp));
     } else if (Check(TokenKind::kKwPackage)) {
       auto pkg = ParsePackageDecl();
       if (!pkg.has_value()) {
@@ -827,6 +867,35 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
   if (t.Is(TokenKind::kKwClocking) || ((t.Is(TokenKind::kKwDefault) || CheckIdentKw("global")) &&
                                        Peek(1).Is(TokenKind::kKwClocking))) {
     return ParseClockingDecl(items);
+  }
+  if (t.Is(TokenKind::kKwDefault) && Peek(1).Is(TokenKind::kKwDisable) &&
+      Peek(2).Is(TokenKind::kKwIff)) {
+    // IEEE 1800-2023 §16.15 `default disable iff (expr);`
+    Advance();  // 'default'
+    Advance();  // 'disable'
+    Advance();  // 'iff'
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+    SV_ASSIGN_OR_RETURN(ExprPtr ignored_dis, ParseExpr());
+    (void)ignored_dis;
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+    return OkStatus();
+  }
+  if (t.Is(TokenKind::kSystemIdent) &&
+      (t.text == "$fatal" || t.text == "$error" || t.text == "$warning" || t.text == "$info")) {
+    // IEEE 1800-2023 §20.11 elaboration-time severity system task in module/generate body.
+    Advance();
+    if (Match(TokenKind::kLParen)) {
+      if (!Check(TokenKind::kRParen)) {
+        do {
+          SV_ASSIGN_OR_RETURN(ExprPtr ignored_arg, ParseExpr());
+          (void)ignored_arg;
+        } while (Match(TokenKind::kComma));
+      }
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+    return OkStatus();
   }
   if (t.Is(TokenKind::kKwAssign)) {
     return ParseContinuousAssign(items);

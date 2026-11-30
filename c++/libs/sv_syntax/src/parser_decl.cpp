@@ -393,6 +393,12 @@ Status Parser::ParseConnList(std::vector<NamedConn>& out) {
       if (Match(TokenKind::kLParen)) {
         if (Check(TokenKind::kRParen)) {
           is_unconnected = true;
+        } else if (IsBuiltinTypeStart(Peek().kind)) {
+          // IEEE 1800-2023 §23.10 type parameter override: `#(.data_t(logic [7:0]))`.
+          const SourceLoc tloc = Peek().loc;
+          SV_ASSIGN_OR_RETURN(DataType dt, ParseDataType());
+          expr = std::make_unique<Expr>(Expr{
+              .node = TypeArgExpr{.type = std::make_unique<DataType>(std::move(dt))}, .loc = tloc});
         } else {
           SV_ASSIGN_OR_RETURN(expr, ParseExpr());
         }

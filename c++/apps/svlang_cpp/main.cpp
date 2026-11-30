@@ -1,11 +1,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "sv/base/diagnostic.hpp"
+#include "sv/ir_rtl/emit.hpp"
+#include "sv/ir_rtl/lower.hpp"
 #include "sv/sema/elab.hpp"
 #include "sv/syntax/lexer.hpp"
 #include "sv/syntax/parser.hpp"
@@ -16,14 +19,20 @@ namespace {
 
 void PrintUsage() {
   std::fputs(
-      "Usage: svlang-cpp <check|hier|lex> [options] <files...>\n"
+      "Usage: svlang-cpp <check|hier|lex|netlist|btor2|aiger|yosys> [options] <files...>\n"
       "Options:\n"
-      "  -I <dir>          Add include directory\n"
-      "  -D NAME[=VAL]     Define preprocessor macro\n"
-      "  --top <mod>       Top module name\n"
-      "  --allow-no-modules Permit package/class-only compilation units\n"
+      "  -I <dir>               Add include directory\n"
+      "  -D NAME[=VAL]          Define preprocessor macro\n"
+      "  -G NAME=VAL            Override top-level parameter\n"
+      "  --top <mod>            Top module name\n"
+      "  --allow-no-modules     Permit package/class-only compilation units\n"
+      "  --netlist              Lower to word-level RTL netlist and dump (for `check`)\n"
+      "  --blast-memories <N>   Blast memories with depth <= N to flip-flops\n"
+      "  --allow-four-state-ops Allow 4-state equality ops in netlist lowering\n"
+      "  --skip-initial-checks  Skip immediate asserts in `initial` blocks\n"
+      "  --isunknown-is-false   Lower `$isunknown(x)` to 1'b0 in 2-state mode\n"
       "  --diag-format=human|json|sarif\n"
-      "  --trivia          Verify lossless trivia round-trip (for `lex`)\n",
+      "  --trivia               Verify lossless trivia round-trip (for `lex`)\n",
       stderr);
 }
 
@@ -51,7 +60,8 @@ int main(int argc, char** argv) {
     PrintUsage();
     return 0;
   }
-  if (subcmd != "check" && subcmd != "hier" && subcmd != "lex") {
+  if (subcmd != "check" && subcmd != "hier" && subcmd != "lex" && subcmd != "netlist" &&
+      subcmd != "btor2" && subcmd != "aiger" && subcmd != "yosys") {
     std::fprintf(stderr, "svlang-cpp: unknown subcommand '%s'\n", argv[1]);
     PrintUsage();
     return static_cast<int>(sv::ExitCode::kUsage);
@@ -60,8 +70,11 @@ int main(int argc, char** argv) {
   sv::syntax::SourceManager sources;
   sv::syntax::PreprocessOptions pp_opts;
   sv::sema::ElaborateOptions elab_opts;
+  sv::ir_rtl::LowerOptions lower_opts;
   sv::DiagnosticFormat diag_fmt = sv::DiagnosticFormat::kHuman;
   bool verify_trivia = false;
+  bool do_netlist =
+      (subcmd == "netlist" || subcmd == "btor2" || subcmd == "aiger" || subcmd == "yosys");
   std::vector<std::filesystem::path> files;
 
   for (int i = 2; i < argc; ++i) {
@@ -79,10 +92,29 @@ int main(int argc, char** argv) {
         pp_opts.initial_defines.emplace(std::string(kv.substr(0, eq)),
                                         std::string(kv.substr(eq + 1)));
       }
+    } else if (arg == "-G" && i + 1 < argc) {
+      const std::string_view kv = argv[++i];
+      const size_t eq = kv.find('=');
+      if (eq != std::string_view::npos) {
+        elab_opts.param_overrides.emplace(std::string(kv.substr(0, eq)),
+                                          std::string(kv.substr(eq + 1)));
+      }
     } else if (arg == "--top" && i + 1 < argc) {
       elab_opts.top_module = argv[++i];
     } else if (arg == "--allow-no-modules") {
       elab_opts.allow_no_modules = true;
+    } else if (arg == "--netlist") {
+      do_netlist = true;
+    } else if (arg == "--blast-memories" && i + 1 < argc) {
+      lower_opts.blast_memories = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+    } else if (arg == "--allow-four-state-ops") {
+      lower_opts.allow_four_state_ops = true;
+    } else if (arg == "--skip-initial-checks") {
+      lower_opts.skip_initial_checks = true;
+    } else if (arg == "--isunknown-is-false") {
+      lower_opts.isunknown_is_false = true;
+    } else if (arg == "--tristate-checks") {
+      lower_opts.tristate_checks = true;
     } else if (arg == "--trivia") {
       verify_trivia = true;
     } else if (arg.starts_with("--diag-format=")) {
@@ -144,13 +176,15 @@ int main(int argc, char** argv) {
   auto pp_out = pp.PreprocessFiles(file_ids);
   sv::syntax::FeatureFlags flags{.enable_crv = true, .enable_coverage = true};
 
+  std::optional<sv::syntax::CompilationUnit> parsed_unit;
   std::optional<sv::sema::ElaboratedDesign> elaborated;
   if (pp_out.has_value() && !diags.HasErrors()) {
     auto parsed = sv::syntax::ParseTokens(*pp_out, flags, &sources, &diags);
     if (parsed.has_value() && !diags.HasErrors()) {
+      parsed_unit = std::move(*parsed);
       elab_opts.sources = &sources;
       elab_opts.diagnostics = &diags;
-      auto elab = sv::sema::Elaborate(*parsed, elab_opts);
+      auto elab = sv::sema::Elaborate(*parsed_unit, elab_opts);
       if (elab.has_value()) {
         elaborated = std::move(*elab);
       } else if (!diags.HasErrors()) {
@@ -161,6 +195,16 @@ int main(int argc, char** argv) {
     }
   } else if (!pp_out.has_value() && !diags.HasErrors()) {
     diags.Emit(sv::Diagnostic::FromError(pp_out.error()));
+  }
+
+  std::optional<sv::ir_rtl::Netlist> netlist;
+  if (do_netlist && elaborated.has_value() && !diags.HasErrors()) {
+    auto nl_res = sv::ir_rtl::LowerToNetlist(*elaborated, lower_opts, &diags);
+    if (nl_res.has_value()) {
+      netlist = std::move(*nl_res);
+    } else if (!diags.HasErrors()) {
+      diags.Emit(sv::Diagnostic::FromError(nl_res.error()));
+    }
   }
 
   const sv::SourceLookup lookup = sources.MakeSourceLookup();
@@ -184,6 +228,33 @@ int main(int argc, char** argv) {
   if (subcmd == "hier" && elaborated.has_value()) {
     for (const auto& root : elaborated->roots) {
       PrintHierarchy(root, 0);
+    }
+  } else if (netlist.has_value()) {
+    if (subcmd == "btor2") {
+      auto b = sv::ir_rtl::EmitBtor2(*netlist);
+      if (!b.has_value()) {
+        std::fprintf(stderr, "%s\n", b.error().Format().c_str());
+        return static_cast<int>(b.error().CliExitCode());
+      }
+      std::fwrite(b->data(), 1, b->size(), stdout);
+    } else if (subcmd == "aiger") {
+      auto a = sv::ir_rtl::EmitAigerAscii(*netlist);
+      if (!a.has_value()) {
+        std::fprintf(stderr, "%s\n", a.error().Format().c_str());
+        return static_cast<int>(a.error().CliExitCode());
+      }
+      std::fwrite(a->data(), 1, a->size(), stdout);
+    } else if (subcmd == "yosys") {
+      auto y = sv::ir_rtl::EmitYosysJson(*netlist);
+      if (!y.has_value()) {
+        std::fprintf(stderr, "%s\n", y.error().Format().c_str());
+        return static_cast<int>(y.error().CliExitCode());
+      }
+      std::fwrite(y->data(), 1, y->size(), stdout);
+      std::fputc('\n', stdout);
+    } else {
+      const std::string d = sv::ir_rtl::DumpNetlist(*netlist);
+      std::fwrite(d.data(), 1, d.size(), stdout);
     }
   }
   return 0;

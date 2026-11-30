@@ -536,6 +536,10 @@ Result<StmtPtr> Parser::ParseForStmt(SourceLoc loc) {
     if (IsBuiltinTypeStart(Peek().kind) || IsNamedTypeBeforeIdent()) {
       SV_ASSIGN_OR_RETURN(DataType dt, ParseDataType());
       do {
+        if (!fs.init_vars.empty() &&
+            (IsBuiltinTypeStart(Peek().kind) || IsNamedTypeBeforeIdent())) {
+          SV_ASSIGN_OR_RETURN(dt, ParseDataType());
+        }
         const SourceLoc vloc = Peek().loc;
         SV_ASSIGN_OR_RETURN(std::string vname, ExpectIdent("for-loop variable"));
         ExprPtr init;
