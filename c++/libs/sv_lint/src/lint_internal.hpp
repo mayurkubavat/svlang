@@ -67,7 +67,52 @@ struct LintContext {
     }
     return {line, col};
   }
+
+  /// Computes 0-based byte offset in `content` for a 1-based `(line, col)` position.
+  [[nodiscard]] size_t ByteOffset(uint32_t line, uint32_t col) const noexcept {
+    if (line <= 1) {
+      const size_t c = col > 0 ? static_cast<size_t>(col - 1) : 0u;
+      return c < content.size() ? c : content.size();
+    }
+    uint32_t cur_line = 1;
+    size_t i = 0;
+    while (i < content.size() && cur_line < line) {
+      if (content[i] == '\n') {
+        ++cur_line;
+      }
+      ++i;
+    }
+    const size_t c = col > 0 ? static_cast<size_t>(col - 1) : 0u;
+    const size_t target = i + c;
+    return target < content.size() ? target : content.size();
+  }
 };
+
+/// Constructs a single-edit `LintFix` with explicit `FixSafety`.
+inline LintFix MakeFix(std::string title, size_t offset, size_t length, std::string replacement,
+                       FixSafety safety = FixSafety::kSafe) {
+  LintFix fix;
+  fix.title = std::move(title);
+  fix.safe = (safety == FixSafety::kSafe);
+  fix.safety = safety;
+  fix.edits.push_back(TextEdit{
+      .byte_offset = static_cast<uint32_t>(offset),
+      .byte_length = static_cast<uint32_t>(length),
+      .replacement = std::move(replacement),
+  });
+  return fix;
+}
+
+/// Constructs a multi-edit `LintFix` with explicit `FixSafety`.
+inline LintFix MakeMultiFix(std::string title, std::vector<TextEdit> edits,
+                            FixSafety safety = FixSafety::kSafe) {
+  LintFix fix;
+  fix.title = std::move(title);
+  fix.safe = (safety == FixSafety::kSafe);
+  fix.safety = safety;
+  fix.edits = std::move(edits);
+  return fix;
+}
 
 /// Returns true for ASCII identifier characters (`[A-Za-z0-9_$]`).
 inline bool IsIdentChar(char c) noexcept {

@@ -425,22 +425,33 @@ std::vector<std::string> LspServer::HandleJsonRpc(std::string_view message_json)
     if (auto it = docs_.find(uri); it != docs_.end()) {
       const DocumentEntry& doc = it->second;
       for (const lint::LintFinding& f : doc.lint_result.findings) {
-        if (!f.fix.has_value() || f.fix->edits.empty()) {
+        if (!f.fix.has_value()) {
+          continue;
+        }
+        const lint::LintFix& fx = *f.fix;
+        if (fx.edits.empty() || fx.EffectiveSafety() == lint::FixSafety::kDisplayOnly) {
           continue;
         }
         if (!first) {
           actions.push_back(',');
         }
         first = false;
-        const lint::TextEdit& e = f.fix->edits[0];
-        const auto [sl, sc] = OffsetToLineCol0(doc.text, e.byte_offset);
-        const auto [el, ec] = OffsetToLineCol0(doc.text, e.byte_offset + e.byte_length);
-        actions += sv::Format(
-            "{\"title\":{},\"kind\":\"quickfix\",\"edit\":{\"changes\":{{}:[{"
-            "\"range\":{\"start\":{\"line\":{},\"character\":{}},\"end\":{\"line\":{},"
-            "\"character\":{}}},"
-            "\"newText\":{}}]}}}",
-            EscapeJson(f.fix->title), EscapeJson(uri), sl, sc, el, ec, EscapeJson(e.replacement));
+        std::string edit_list;
+        for (size_t ei = 0; ei < fx.edits.size(); ++ei) {
+          if (ei > 0) {
+            edit_list.push_back(',');
+          }
+          const lint::TextEdit& e = fx.edits[ei];
+          const auto [sl, sc] = OffsetToLineCol0(doc.text, e.byte_offset);
+          const auto [el, ec] = OffsetToLineCol0(doc.text, e.byte_offset + e.byte_length);
+          edit_list += sv::Format(
+              "{\"range\":{\"start\":{\"line\":{},\"character\":{}},\"end\":{\"line\":{},"
+              "\"character\":{}}},\"newText\":{}}",
+              sl, sc, el, ec, EscapeJson(e.replacement));
+        }
+        actions +=
+            sv::Format(R"({{"title":{},"kind":"quickfix","edit":{{"changes":{{{}:[{}]}}}}}})",
+                       EscapeJson(fx.title), EscapeJson(uri), edit_list);
       }
     }
     actions.push_back(']');

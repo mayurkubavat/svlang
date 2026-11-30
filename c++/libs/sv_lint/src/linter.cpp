@@ -743,40 +743,271 @@ Result<LintResult> LintFile(const std::filesystem::path& path, const LintOptions
   return LintBuffer(path.string(), ss.str(), eff);
 }
 
-std::string ApplySafeFixes(std::string_view source, const std::vector<LintFinding>& findings) {
-  std::vector<TextEdit> edits;
-  for (const LintFinding& f : findings) {
-    if (f.fix.has_value() && f.fix->safe) {
-      for (const TextEdit& e : f.fix->edits) {
-        if (e.byte_offset <= source.size() && e.byte_offset + e.byte_length <= source.size()) {
-          edits.push_back(e);
-        }
-      }
-    }
-  }
-  // Sort ascending, drop overlapping edits, then apply back-to-front.
-  std::ranges::sort(
-      edits, [](const TextEdit& a, const TextEdit& b) { return a.byte_offset < b.byte_offset; });
-  std::vector<TextEdit> clean;
-  uint32_t last_end = 0;
-  for (const TextEdit& e : edits) {
-    if (e.byte_offset >= last_end) {
-      clean.push_back(e);
-      last_end = e.byte_offset + e.byte_length;
-    }
-  }
+namespace {
 
-  std::string out(source);
-  for (size_t i = clean.size(); i > 0; --i) {
-    const TextEdit& e = clean[i - 1];
-    out.replace(e.byte_offset, e.byte_length, e.replacement);
+std::vector<std::string_view> ExtractMacroCalls(std::string_view text) {
+  std::vector<std::string_view> out;
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] != '`') {
+      continue;
+    }
+    const size_t start = i + 1;
+    if (start >= text.size()) {
+      break;
+    }
+    const auto first = static_cast<unsigned char>(text[start]);
+    if (std::isalpha(first) == 0 && text[start] != '_') {
+      continue;
+    }
+    size_t end = start + 1;
+    while (end < text.size() &&
+           (std::isalnum(static_cast<unsigned char>(text[end])) != 0 || text[end] == '_')) {
+      ++end;
+    }
+    out.push_back(text.substr(start, end - start));
+    i = end - 1;
   }
   return out;
 }
 
+uint64_t Fnv1a64(std::string_view s) noexcept {
+  uint64_t h = 14695981039346656037ULL;
+  for (char c : s) {
+    h ^= static_cast<uint8_t>(c);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+std::string BuildUnifiedDiff(std::string_view filename, std::string_view before,
+                             std::string_view after) {
+  if (before == after) {
+    return {};
+  }
+  const auto old_lines = detail::SplitLinesWithOffsets(before);
+  const auto new_lines = detail::SplitLinesWithOffsets(after);
+  size_t prefix = 0;
+  while (prefix < old_lines.size() && prefix < new_lines.size() &&
+         old_lines[prefix].first == new_lines[prefix].first) {
+    ++prefix;
+  }
+  size_t suffix = 0;
+  while (suffix + prefix < old_lines.size() && suffix + prefix < new_lines.size() &&
+         old_lines[old_lines.size() - 1 - suffix].first ==
+             new_lines[new_lines.size() - 1 - suffix].first) {
+    ++suffix;
+  }
+  const size_t old_mid = old_lines.size() - prefix - suffix;
+  const size_t new_mid = new_lines.size() - prefix - suffix;
+  const size_t ctx_before = prefix > 3 ? 3 : prefix;
+  const size_t ctx_after = suffix > 3 ? 3 : suffix;
+  const size_t hunk_old_start = prefix - ctx_before;
+  const size_t hunk_new_start = prefix - ctx_before;
+  const size_t hunk_old_len = ctx_before + old_mid + ctx_after;
+  const size_t hunk_new_len = ctx_before + new_mid + ctx_after;
+
+  std::string diff;
+  const std::string_view fname = filename.empty() ? "<buffer>" : filename;
+  diff += sv::Format("--- a/{}\n+++ b/{}\n@@ -{},{} +{},{} @@\n", fname, fname, hunk_old_start + 1,
+                     hunk_old_len, hunk_new_start + 1, hunk_new_len);
+  for (size_t i = hunk_old_start; i < prefix; ++i) {
+    diff.push_back(' ');
+    diff.append(old_lines[i].first);
+    diff.push_back('\n');
+  }
+  for (size_t i = prefix; i < prefix + old_mid; ++i) {
+    diff.push_back('-');
+    diff.append(old_lines[i].first);
+    diff.push_back('\n');
+  }
+  for (size_t i = prefix; i < prefix + new_mid; ++i) {
+    diff.push_back('+');
+    diff.append(new_lines[i].first);
+    diff.push_back('\n');
+  }
+  for (size_t i = old_lines.size() - suffix; i < old_lines.size() - suffix + ctx_after; ++i) {
+    diff.push_back(' ');
+    diff.append(old_lines[i].first);
+    diff.push_back('\n');
+  }
+  return diff;
+}
+
+std::string_view FixSafetyName(FixSafety s) noexcept {
+  switch (s) {
+    case FixSafety::kSafe:
+      return "safe";
+    case FixSafety::kUnsafe:
+      return "unsafe";
+    case FixSafety::kDisplayOnly:
+      return "display-only";
+  }
+  return "display-only";
+}
+
+}  // namespace
+
+bool DropsMacroCall(std::string_view source, uint32_t offset, uint32_t length,
+                    std::string_view replacement) {
+  if (offset > source.size() || offset + length > source.size()) {
+    return false;
+  }
+  const auto orig_macros = ExtractMacroCalls(source.substr(offset, length));
+  if (orig_macros.empty()) {
+    return false;
+  }
+  const auto repl_macros = ExtractMacroCalls(replacement);
+  for (std::string_view m : orig_macros) {
+    const bool kept = std::ranges::any_of(repl_macros, [m](std::string_view r) { return r == m; });
+    if (!kept) {
+      return true;
+    }
+  }
+  return false;
+}
+
+FixApplyResult ApplyFixes(std::string_view source, std::string_view filename,
+                          const std::vector<LintFinding>& findings,
+                          const FixApplyOptions& options) {
+  FixApplyResult res;
+  res.content.assign(source);
+
+  std::vector<TextEdit> edits;
+  for (const LintFinding& f : findings) {
+    if (!f.fix.has_value()) {
+      continue;
+    }
+    if (!options.only_rules.empty()) {
+      const bool matched = std::ranges::any_of(options.only_rules, [&](const std::string& sel) {
+        return RuleSelectorMatches(sel, f.rule_id);
+      });
+      if (!matched) {
+        continue;
+      }
+    }
+    const FixSafety safety = f.fix->EffectiveSafety();
+    if (safety == FixSafety::kDisplayOnly) {
+      continue;
+    }
+    if (safety == FixSafety::kUnsafe && !options.unsafe_ok) {
+      ++res.skipped_unsafe;
+      continue;
+    }
+    // Validate the entire fix bundle atomically against bounds and macro-call guard.
+    bool valid_bundle = !f.fix->edits.empty();
+    bool macro_dropped = false;
+    for (const TextEdit& e : f.fix->edits) {
+      if (e.byte_offset > source.size() || e.byte_offset + e.byte_length > source.size()) {
+        valid_bundle = false;
+        break;
+      }
+      if (DropsMacroCall(source, e.byte_offset, e.byte_length, e.replacement)) {
+        macro_dropped = true;
+        valid_bundle = false;
+        break;
+      }
+    }
+    if (macro_dropped) {
+      ++res.skipped_macro;
+      continue;
+    }
+    if (!valid_bundle) {
+      continue;
+    }
+    for (const TextEdit& e : f.fix->edits) {
+      edits.push_back(e);
+    }
+  }
+
+  std::ranges::sort(edits, [](const TextEdit& a, const TextEdit& b) {
+    if (a.byte_offset != b.byte_offset) {
+      return a.byte_offset < b.byte_offset;
+    }
+    if (a.byte_length != b.byte_length) {
+      return a.byte_length < b.byte_length;
+    }
+    return a.replacement < b.replacement;
+  });
+
+  std::vector<TextEdit> clean;
+  clean.reserve(edits.size());
+  uint32_t last_start = 0;
+  uint32_t last_end = 0;
+  bool has_prev = false;
+  for (const TextEdit& e : edits) {
+    if (has_prev && e.byte_offset == clean.back().byte_offset &&
+        e.byte_length == clean.back().byte_length && e.replacement == clean.back().replacement) {
+      continue;  // Identical duplicate edit.
+    }
+    if (has_prev && (e.byte_offset < last_end || e.byte_offset == last_start)) {
+      ++res.skipped_overlap;
+      continue;
+    }
+    clean.push_back(e);
+    last_start = e.byte_offset;
+    last_end = e.byte_offset + e.byte_length;
+    has_prev = true;
+  }
+
+  res.applied = static_cast<uint32_t>(clean.size());
+  for (size_t i = clean.size(); i > 0; --i) {
+    const TextEdit& e = clean[i - 1];
+    res.content.replace(e.byte_offset, e.byte_length, e.replacement);
+  }
+  if (res.content != source) {
+    res.unified_diff = BuildUnifiedDiff(filename, source, res.content);
+  }
+  return res;
+}
+
+std::string ApplySafeFixes(std::string_view source, const std::vector<LintFinding>& findings) {
+  return ApplyFixes(source, "", findings, FixApplyOptions{.unsafe_ok = false}).content;
+}
+
+std::string ApplyFixesToFixedPoint(std::string_view filename, std::string_view content,
+                                   const LintOptions& lint_opts, const FixApplyOptions& fix_opts,
+                                   uint32_t max_passes, uint32_t* passes_run) {
+  std::string current(content);
+  std::unordered_set<uint64_t> seen;
+  seen.insert(Fnv1a64(current));
+
+  // Ensure CMP-ERR-001 is checked so we never touch files with compile errors.
+  LintOptions pass_opts = lint_opts;
+  if (!pass_opts.select.empty() && !IsRuleEnabled(pass_opts, "CMP-ERR-001")) {
+    pass_opts.select.emplace_back("CMP-ERR-001");
+  }
+
+  uint32_t passes = 0;
+  const uint32_t limit = max_passes == 0 ? 1u : max_passes;
+  for (uint32_t p = 0; p < limit; ++p) {
+    const LintResult lr = LintBuffer(filename, current, pass_opts);
+    const bool has_compile_err = std::ranges::any_of(
+        lr.findings, [](const LintFinding& f) { return f.rule_id == "CMP-ERR-001"; });
+    if (has_compile_err) {
+      break;
+    }
+    const FixApplyResult applied = ApplyFixes(current, filename, lr.findings, fix_opts);
+    if (applied.applied == 0 || applied.content == current) {
+      break;
+    }
+    ++passes;
+    const uint64_t h = Fnv1a64(applied.content);
+    if (seen.contains(h)) {
+      // Oscillation / cycle detected: stop before looping.
+      break;
+    }
+    seen.insert(h);
+    current = applied.content;
+  }
+  if (passes_run != nullptr) {
+    *passes_run = passes;
+  }
+  return current;
+}
+
 std::string RenderLintJson(const LintResult& result) {
   std::string out;
-  out.reserve(256 + result.findings.size() * 128);
+  out.reserve(256 + result.findings.size() * 160);
   out += "{\n";
   out += sv::Format("  \"errors\": {}, \"warnings\": {}, \"waived\": {},\n", result.error_count,
                     result.warning_count, result.waived_count);
@@ -787,11 +1018,19 @@ std::string RenderLintJson(const LintResult& result) {
         (f.severity == LintSeverity::kError)
             ? "error"
             : ((f.severity == LintSeverity::kWarning) ? "warning" : "info");
-    out += sv::Format(
-        "    {\"rule\": {}, \"severity\": {}, \"file\": {}, \"line\": {}, "
-        "\"column\": {}, \"message\": {}, \"fixable\": {}}",
-        EscapeJson(f.rule_id), EscapeJson(sev), EscapeJson(f.file), f.line, f.column,
-        EscapeJson(f.message), f.fix.has_value() ? "true" : "false");
+    if (f.fix.has_value()) {
+      out += sv::Format(
+          "    {\"rule\": {}, \"severity\": {}, \"file\": {}, \"line\": {}, "
+          "\"column\": {}, \"message\": {}, \"fixable\": true, \"safety\": {}}",
+          EscapeJson(f.rule_id), EscapeJson(sev), EscapeJson(f.file), f.line, f.column,
+          EscapeJson(f.message), EscapeJson(FixSafetyName(f.fix->EffectiveSafety())));
+    } else {
+      out += sv::Format(
+          "    {\"rule\": {}, \"severity\": {}, \"file\": {}, \"line\": {}, "
+          "\"column\": {}, \"message\": {}, \"fixable\": false}",
+          EscapeJson(f.rule_id), EscapeJson(sev), EscapeJson(f.file), f.line, f.column,
+          EscapeJson(f.message));
+    }
     if (i + 1 < result.findings.size()) {
       out.push_back(',');
     }

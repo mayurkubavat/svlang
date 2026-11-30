@@ -481,11 +481,21 @@ void CheckModuleSvaAndFpv(LintContext& ctx, const ModuleDecl& mod, std::string_v
       CollectSvaPropIdents(ca->prop.root_prop.get(), refs);
       for (const std::string& r : refs) {
         if (output_or_internal.contains(r)) {
+          const size_t off = ctx.ByteOffset(ca->loc.line, ca->loc.column);
+          std::optional<LintFix> fix;
+          const size_t apos = FindWord(ctx.content, "assume", off);
+          const size_t nl = ctx.content.find('\n', off);
+          const size_t lim = (nl == std::string_view::npos) ? ctx.content.size() : nl;
+          if (apos != std::string_view::npos && apos < lim) {
+            fix = MakeFix("Replace 'assume' on DUT output/state with 'assert'", apos, 6, "assert",
+                          FixSafety::kUnsafe);
+          }
           ctx.Emit("SVA-FPV-001", LintSeverity::kError, ca->loc.line, ca->loc.column,
                    static_cast<uint32_t>(r.size()),
                    sv::Format("assume property constrains internal/output signal '{}'; risk of "
                               "over-constraining FPV",
-                              r));
+                              r),
+                   std::move(fix));
           break;
         }
       }
@@ -512,9 +522,47 @@ void CheckModuleSvaAndFpv(LintContext& ctx, const ModuleDecl& mod, std::string_v
       const bool has_disable =
           (ca->prop.disable_iff != nullptr) || has_default_dis || invokes_guarded_named;
       if (!has_disable && ctx.Enabled("SVA-FPV-003")) {
+        std::string rst_expr = "!rst_n";
+        for (const syntax::PortDecl& pd : mod.ports) {
+          const std::string_view pn = pd.name;
+          if (pn.find("rst_n") != std::string_view::npos ||
+              pn.find("reset_n") != std::string_view::npos ||
+              pn.find("rstn") != std::string_view::npos) {
+            rst_expr = "!" + pd.name;
+            break;
+          }
+          if (pn.find("rst") != std::string_view::npos ||
+              pn.find("reset") != std::string_view::npos) {
+            rst_expr = pd.name;
+            break;
+          }
+        }
+        const size_t off = ctx.ByteOffset(ca->loc.line, ca->loc.column);
+        const size_t semi = ctx.content.find(';', off);
+        const size_t lim = (semi == std::string_view::npos) ? ctx.content.size() : semi;
+        std::optional<LintFix> fix;
+        const size_t at_pos = ctx.content.find('@', off);
+        if (at_pos != std::string_view::npos && at_pos < lim) {
+          const size_t lp = ctx.content.find('(', at_pos);
+          const size_t rp =
+              (lp != std::string_view::npos) ? ctx.content.find(')', lp) : std::string_view::npos;
+          if (lp != std::string_view::npos && rp != std::string_view::npos && rp < lim) {
+            fix = MakeFix(sv::Format("Insert 'disable iff ({})'", rst_expr), rp + 1, 0,
+                          sv::Format(" disable iff ({})", rst_expr), FixSafety::kUnsafe);
+          }
+        } else {
+          const size_t pp = FindWord(ctx.content, "property", off);
+          const size_t lp = (pp != std::string_view::npos && pp < lim) ? ctx.content.find('(', pp)
+                                                                       : std::string_view::npos;
+          if (lp != std::string_view::npos && lp < lim) {
+            fix = MakeFix(sv::Format("Insert 'disable iff ({})'", rst_expr), lp + 1, 0,
+                          sv::Format("disable iff ({}) ", rst_expr), FixSafety::kUnsafe);
+          }
+        }
         ctx.Emit("SVA-FPV-003", LintSeverity::kWarning, ca->loc.line, ca->loc.column, 6,
                  "concurrent assert property has no 'disable iff' or 'default disable iff' reset "
-                 "guard");
+                 "guard",
+                 std::move(fix));
       }
       if (!has_disable && ctx.Enabled("SVA-PRP-014")) {
         ctx.Emit("SVA-PRP-014", LintSeverity::kWarning, ca->loc.line, ca->loc.column, 6,

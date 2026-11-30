@@ -672,10 +672,19 @@ void RunWave8UvmBRules(LintContext& ctx) {
         if (r.name == "new" && !r.params_raw.empty() &&
             r.params_raw.find('=') == std::string::npos) {
           const auto [ln, col] = ctx.LineCol(c.start + r.start);
+          std::optional<LintFix> fix;
+          const size_t lp = cbody.find('(', r.start);
+          const size_t rp = (lp != std::string_view::npos) ? FindMatchingParen8B(cbody, lp)
+                                                           : std::string_view::npos;
+          if (lp != std::string_view::npos && rp != std::string_view::npos && rp < r.body_start) {
+            fix = MakeFix("Add default constructor string argument", c.start + rp, 0,
+                          sv::Format(" = \"{}\"", c.name), FixSafety::kUnsafe);
+          }
           ctx.Emit("UVM-SEQ-008", LintSeverity::kError, ln, col, 3,
                    sv::Format("uvm_sequence_item '{}' constructor 'new(string name)' requires a "
                               "default value for factory creation",
-                              c.name));
+                              c.name),
+                   std::move(fix));
         }
       }
     }
@@ -820,10 +829,28 @@ void RunWave8UvmBRules(LintContext& ctx) {
         if (ctx.Enabled("UVM-SEQ-018") && rb.find("starting_phase.") != std::string_view::npos &&
             rb.find("starting_phase != null") == std::string_view::npos &&
             rb.find("starting_phase == null") == std::string_view::npos) {
-          const size_t sp = rb.find("starting_phase.");
-          const auto [ln, col] = ctx.LineCol(c.start + r.body_start + sp);
-          ctx.Emit("UVM-SEQ-018", LintSeverity::kError, ln, col, 14,
-                   "unguarded starting_phase dereference; check 'if (starting_phase != null)'");
+          std::vector<TextEdit> edits;
+          size_t first_sp = std::string_view::npos;
+          for (const auto& [bl, boff] : SplitLinesWithOffsets(rb)) {
+            const size_t hit = bl.find("starting_phase.");
+            if (hit != std::string_view::npos) {
+              if (first_sp == std::string_view::npos) {
+                first_sp = boff + hit;
+              }
+              edits.push_back(TextEdit{
+                  .byte_offset = static_cast<uint32_t>(c.start + r.body_start + boff + hit),
+                  .byte_length = 0,
+                  .replacement = "if (starting_phase != null) ",
+              });
+            }
+          }
+          const auto [ln, col] = ctx.LineCol(c.start + r.body_start +
+                                             (first_sp == std::string_view::npos ? 0 : first_sp));
+          ctx.Emit(
+              "UVM-SEQ-018", LintSeverity::kError, ln, col, 14,
+              "unguarded starting_phase dereference; check 'if (starting_phase != null)'",
+              MakeMultiFix("Guard starting_phase dereference with 'if (starting_phase != null)'",
+                           std::move(edits), FixSafety::kUnsafe));
         }
       }
 

@@ -153,9 +153,19 @@ void CheckPerformanceRules(LintContext& ctx, std::string_view masked,
           if ((arg.find("[]") != std::string_view::npos ||
                arg.find("[$]") != std::string_view::npos) &&
               FindWord(arg, "ref") == std::string_view::npos) {
-            const auto [ln, col] = ctx.LineCol(lp + 1 + p);
+            const size_t arg_abs = lp + 1 + static_cast<size_t>(arg.data() - plist.data());
+            const auto [ln, col] = ctx.LineCol(arg_abs);
+            std::optional<LintFix> fix;
+            if (arg.starts_with("input ")) {
+              fix = MakeFix("Pass read-only aggregate argument by 'const ref'", arg_abs, 5,
+                            "const ref", FixSafety::kUnsafe);
+            } else if (!arg.starts_with("output ") && !arg.starts_with("inout ")) {
+              fix = MakeFix("Pass read-only aggregate argument by 'const ref'", arg_abs, 0,
+                            "const ref ", FixSafety::kUnsafe);
+            }
             ctx.Emit("SVL-PRF-001", LintSeverity::kWarning, ln, col, 2,
-                     "dynamic array/queue parameter passed by value; use 'const ref' or 'ref'");
+                     "dynamic array/queue parameter passed by value; use 'const ref' or 'ref'",
+                     std::move(fix));
           }
           if (cm == std::string_view::npos) {
             break;
@@ -301,7 +311,8 @@ void CheckPerformanceRules(LintContext& ctx, std::string_view masked,
   // SVL-PRF-007: `q = {q, elem}` queue concatenation append.
   if (ctx.Enabled("SVL-PRF-007")) {
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim4(lines[i].first);
+      const std::string_view raw_ln = lines[i].first;
+      const std::string_view t = Trim4(raw_ln);
       const size_t eq = t.find("= {");
       if (eq != std::string_view::npos) {
         const std::string lhs = ReadIdent4(t, 0);
@@ -309,10 +320,29 @@ void CheckPerformanceRules(LintContext& ctx, std::string_view masked,
         if (!lhs.empty() && FindWord(rhs, lhs) != std::string_view::npos &&
             rhs.find(',') != std::string_view::npos &&
             FindWord(masked, lhs + "[$]") != std::string_view::npos) {
+          std::optional<LintFix> fix;
+          const size_t rb = rhs.find('}');
+          const size_t cm = rhs.find(',');
+          if (rb != std::string_view::npos && cm != std::string_view::npos && cm < rb &&
+              rhs.find(',', cm + 1) > rb) {
+            const std::string_view a = Trim4(rhs.substr(0, cm));
+            const std::string_view b = Trim4(rhs.substr(cm + 1, rb - cm - 1));
+            const size_t stmt_start =
+                lines[i].second + static_cast<size_t>(t.data() - raw_ln.data());
+            const size_t stmt_len = eq + 3 + rb + 1;
+            if (a == lhs && !b.empty()) {
+              fix = MakeFix("Replace concatenation with push_back()", stmt_start, stmt_len,
+                            sv::Format("{}.push_back({})", lhs, b), FixSafety::kSafe);
+            } else if (b == lhs && !a.empty()) {
+              fix = MakeFix("Replace concatenation with push_front()", stmt_start, stmt_len,
+                            sv::Format("{}.push_front({})", lhs, a), FixSafety::kSafe);
+            }
+          }
           ctx.Emit(
               "SVL-PRF-007", LintSeverity::kWarning, static_cast<uint32_t>(i + 1), 1,
               static_cast<uint32_t>(lhs.size()),
-              sv::Format("queue '{}' appended via concatenation; use '{}.push_back()'", lhs, lhs));
+              sv::Format("queue '{}' appended via concatenation; use '{}.push_back()'", lhs, lhs),
+              std::move(fix));
         }
       }
     }
@@ -320,10 +350,30 @@ void CheckPerformanceRules(LintContext& ctx, std::string_view masked,
 
   // SVL-PRF-008: `q = q[1:$]` queue slice pop-first.
   if (ctx.Enabled("SVL-PRF-008")) {
-    if (const size_t pos = masked.find("[1:$]"); pos != std::string_view::npos) {
+    size_t pos = 0;
+    while ((pos = masked.find("[1:$]", pos)) != std::string_view::npos) {
       const auto [ln, col] = ctx.LineCol(pos);
+      std::optional<LintFix> fix;
+      size_t ls = masked.rfind('\n', pos);
+      ls = (ls == std::string_view::npos) ? 0 : ls + 1;
+      const std::string_view prefix = masked.substr(ls, pos - ls);
+      const std::string_view pt = Trim4(prefix);
+      const size_t eq = pt.find('=');
+      if (eq != std::string_view::npos) {
+        const std::string lhs = ReadIdent4(pt, 0);
+        const std::string rhs = ReadIdent4(Trim4(pt.substr(eq + 1)), 0);
+        if (!lhs.empty() && lhs == rhs) {
+          const size_t stmt_start = ls + static_cast<size_t>(pt.data() - prefix.data());
+          const size_t stmt_end = pos + 5;
+          fix = MakeFix(sv::Format("Replace queue slice with void'({}.pop_front())", lhs),
+                        stmt_start, stmt_end - stmt_start, sv::Format("void'({}.pop_front())", lhs),
+                        FixSafety::kSafe);
+        }
+      }
       ctx.Emit("SVL-PRF-008", LintSeverity::kWarning, ln, col, 5,
-               "queue head removal via '[1:$]' copies entire queue; use 'pop_front()'");
+               "queue head removal via '[1:$]' copies entire queue; use 'pop_front()'",
+               std::move(fix));
+      pos += 5;
     }
   }
 
@@ -667,7 +717,16 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
       const std::string_view after = TrimAll4(masked.substr(pos + 4));
       if (after.starts_with("join")) {
         const auto [ln, col] = ctx.LineCol(pos);
-        ctx.Emit("SVL-DED-010", LintSeverity::kWarning, ln, col, 4, "empty 'fork ... join' block");
+        size_t jlen = 4;
+        if (after.starts_with("join_none")) {
+          jlen = 9;
+        } else if (after.starts_with("join_any")) {
+          jlen = 8;
+        }
+        const size_t join_end = static_cast<size_t>(after.data() - masked.data()) + jlen;
+        ctx.Emit(
+            "SVL-DED-010", LintSeverity::kWarning, ln, col, 4, "empty 'fork ... join' block",
+            MakeFix("Remove empty fork...join block", pos, join_end - pos, "", FixSafety::kSafe));
       }
       pos += 4;
     }

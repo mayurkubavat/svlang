@@ -573,9 +573,15 @@ void RunWave8UvmARules(LintContext& ctx) {
     }
     if (ctx.Enabled("UVM-FAC-003") && comp && !c.is_virtual && !has_comp_utils &&
         !has_comp_param_utils && !has_obj_utils && !has_obj_param_utils) {
+      std::optional<LintFix> fix;
+      if (const size_t hdr_semi = cbody.find(';'); hdr_semi != std::string_view::npos) {
+        fix = MakeFix("Register with the factory", c.start + hdr_semi + 1, 0,
+                      sv::Format("\n  `uvm_component_utils({})", c.name), FixSafety::kUnsafe);
+      }
       ctx.Emit("UVM-FAC-003", LintSeverity::kWarning, cls_ln, cls_col,
                static_cast<uint32_t>(c.name.size()),
-               sv::Format("concrete uvm_component '{}' is missing `uvm_component_utils", c.name));
+               sv::Format("concrete uvm_component '{}' is missing `uvm_component_utils", c.name),
+               std::move(fix));
     }
     if (ctx.Enabled("UVM-FAC-004") && c.is_parameterized &&
         ((has_comp_utils && !has_comp_param_utils) || (has_obj_utils && !has_obj_param_utils))) {
@@ -614,11 +620,29 @@ void RunWave8UvmARules(LintContext& ctx) {
     // UVM-CMP-009: `$display` / `$write` inside UVM component.
     if (ctx.Enabled("UVM-CMP-009") && comp) {
       for (const std::string_view fn : {"$display(", "$write("}) {
-        if (const size_t hit = cbody.find(fn); hit != std::string_view::npos) {
+        size_t hit = 0;
+        while ((hit = cbody_ks.find(fn, hit)) != std::string_view::npos) {
           const auto [ln, col] = ctx.LineCol(c.start + hit);
+          std::optional<LintFix> fix;
+          const size_t open_p = hit + fn.size() - 1;
+          const size_t close_p = FindMatchingParen8A(cbody_ks, open_p);
+          if (close_p != std::string_view::npos) {
+            const std::string_view args =
+                Trim8A(ctx.content.substr(c.start + open_p + 1, close_p - open_p - 1));
+            const std::string msg_expr = args.empty() ? "\"\"" : sv::Format("$sformatf({})", args);
+            size_t end_off = close_p + 1;
+            if (end_off < cbody_ks.size() && cbody_ks[end_off] == ';') {
+              ++end_off;
+            }
+            fix = MakeFix("Report through `uvm_info", c.start + hit, end_off - hit,
+                          sv::Format("`uvm_info(get_type_name(), {}, UVM_LOW)", msg_expr),
+                          FixSafety::kUnsafe);
+          }
           ctx.Emit("UVM-CMP-009", LintSeverity::kWarning, ln, col,
                    static_cast<uint32_t>(fn.size() - 1),
-                   "direct $display/$write in uvm_component bypasses UVM reporting; use `uvm_info");
+                   "direct $display/$write in uvm_component bypasses UVM reporting; use `uvm_info",
+                   std::move(fix));
+          hit += fn.size();
         }
       }
     }
@@ -711,13 +735,18 @@ void RunWave8UvmARules(LintContext& ctx) {
         if (const size_t sn = rb_ks.find("super.new("); sn != std::string_view::npos) {
           const size_t close = FindMatchingParen8A(rb_ks, sn + 9);
           if (close != std::string_view::npos) {
-            const std::string_view a0 = GetCallArg8A(rb_ks.substr(sn + 10, close - sn - 10), 0);
+            const std::string_view args_sv = rb_ks.substr(sn + 10, close - sn - 10);
+            const std::string_view a0 = GetCallArg8A(args_sv, 0);
             if (IsStringLiteral8A(a0)) {
               const auto [ln, col] = ctx.LineCol(c.start + r.body_start + sn);
+              const size_t a0_abs = c.start + r.body_start + sn + 10 +
+                                    static_cast<size_t>(a0.data() - args_sv.data());
               ctx.Emit("UVM-CMP-027", LintSeverity::kError, ln, col, 9,
                        sv::Format("component '{}' constructor passes hardcoded literal {} to "
                                   "super.new() instead of 'name'",
-                                  c.name, a0));
+                                  c.name, a0),
+                       MakeFix("Replace hardcoded literal with constructor parameter 'name'",
+                               a0_abs, a0.size(), "name", FixSafety::kUnsafe));
             }
           }
         }
@@ -740,8 +769,24 @@ void RunWave8UvmARules(LintContext& ctx) {
       if (comp && r.name == "build_phase") {
         const size_t sb = rb.find("super.build_phase(");
         if (ctx.Enabled("UVM-PHS-001") && sb == std::string_view::npos) {
+          size_t ins_off = c.start + r.body_start;
+          for (const auto& [bl, boff] : SplitLinesWithOffsets(rb)) {
+            const std::string_view t = Trim8A(bl);
+            if (t.empty()) {
+              continue;
+            }
+            if ((t.starts_with("int ") || t.starts_with("bit ") || t.starts_with("logic ") ||
+                 t.starts_with("string ") || t.starts_with("uvm_")) &&
+                t.ends_with(';')) {
+              ins_off = c.start + r.body_start + boff + bl.size();
+              continue;
+            }
+            break;
+          }
           ctx.Emit("UVM-PHS-001", LintSeverity::kWarning, r_ln, r_col, 11,
-                   sv::Format("build_phase() in '{}' omits super.build_phase(phase)", c.name));
+                   sv::Format("build_phase() in '{}' omits super.build_phase(phase)", c.name),
+                   MakeFix("Call super.build_phase(phase) first", ins_off, 0,
+                           "\n    super.build_phase(phase);", FixSafety::kUnsafe));
         }
         if (ctx.Enabled("UVM-PHS-005") && sb != std::string_view::npos) {
           const std::string_view before = rb.substr(0, sb);

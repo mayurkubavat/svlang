@@ -204,9 +204,19 @@ void CheckRtlTbBridge(LintContext& ctx, std::string_view masked) {
           // Check blocking assignment `=` (not `==`, not `<=`).
           if (ctx.Enabled("SVL-CON-024") && !after.empty() && after[0] == '=' &&
               (after.size() < 2 || after[1] != '=')) {
+            const size_t eq_off = lines[i].second + static_cast<size_t>(after.data() - ln.data());
+            const size_t fn_pos = masked.rfind("function", eq_off);
+            const size_t efn_pos = masked.rfind("endfunction", eq_off);
+            const bool in_fn = (fn_pos != std::string_view::npos) &&
+                               (efn_pos == std::string_view::npos || fn_pos > efn_pos);
+            const FixSafety safety = in_fn ? FixSafety::kDisplayOnly : FixSafety::kUnsafe;
+            const std::string title =
+                in_fn ? "Move the drive into a task and use non-blocking '<='"
+                      : "Replace blocking assignment '=' with non-blocking clocking drive '<='";
             ctx.Emit("SVL-CON-024", LintSeverity::kError, static_cast<uint32_t>(i + 1),
                      static_cast<uint32_t>(hit + 1), static_cast<uint32_t>(pat.size()),
-                     "blocking assignment '=' to clocking block output; use nonblocking '<='");
+                     "blocking assignment '=' to clocking block output; use nonblocking '<='",
+                     MakeFix(title, eq_off, 1, "<=", safety));
           }
           // Check read of clocking block output (inside `if`, `==`, RHS after `=`/`<=`, `return`).
           if (ctx.Enabled("SVL-CON-015")) {
@@ -1187,9 +1197,12 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
                                  body.find(arg_name + ".pop") != std::string_view::npos ||
                                  body.find(arg_name + ".delete") != std::string_view::npos;
             if (!arg_name.empty() && !written) {
-              const auto [ln, col] = ctx.LineCol(lp + 1 + refp);
+              const size_t ref_abs = lp + 1 + refp;
+              const auto [ln, col] = ctx.LineCol(ref_abs);
               ctx.Emit("SVL-MNT-001", LintSeverity::kWarning, ln, col, 3,
-                       sv::Format("'ref' argument '{}' is read-only; use 'const ref'", arg_name));
+                       sv::Format("'ref' argument '{}' is read-only; use 'const ref'", arg_name),
+                       MakeFix("Declare read-only ref argument as 'const ref'", ref_abs, 3,
+                               "const ref", FixSafety::kSafe));
             }
           }
         }
@@ -1329,17 +1342,73 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
   // SVL-MNT-046: redundant boolean `== 1'b1` / `if (cond) return 1; else return 0;`.
   if (ctx.Enabled("SVL-MNT-046")) {
     for (size_t i = 0; i < masked_lines.size(); ++i) {
-      const std::string_view ln = TrimS(masked_lines[i].first);
-      if (ln.find("== 1'b1") != std::string_view::npos ||
-          ln.find("== 1'b0") != std::string_view::npos ||
-          ln.find("!= 1'b0") != std::string_view::npos) {
+      const std::string_view raw_ln = masked_lines[i].first;
+      const std::string_view ln = TrimS(raw_ln);
+      size_t cmp_pos = raw_ln.find("== 1'b1");
+      bool negate = false;
+      if (cmp_pos == std::string_view::npos) {
+        cmp_pos = raw_ln.find("== 1'b0");
+        if (cmp_pos != std::string_view::npos) {
+          negate = true;
+        } else {
+          cmp_pos = raw_ln.find("!= 1'b0");
+        }
+      }
+      if (cmp_pos != std::string_view::npos) {
+        std::optional<LintFix> fix;
+        size_t id_end = cmp_pos;
+        while (id_end > 0 && raw_ln[id_end - 1] == ' ') {
+          --id_end;
+        }
+        size_t id_start = id_end;
+        while (id_start > 0 && (IsIdentChar(raw_ln[id_start - 1]) || raw_ln[id_start - 1] == '.')) {
+          --id_start;
+        }
+        if (id_end > id_start) {
+          const std::string_view lhs_id = raw_ln.substr(id_start, id_end - id_start);
+          const std::string repl = negate ? sv::Format("!{}", lhs_id) : std::string(lhs_id);
+          fix = MakeFix(sv::Format("Write '{}'", repl), masked_lines[i].second + id_start,
+                        (cmp_pos + 7) - id_start, repl, FixSafety::kSafe);
+        }
         ctx.Emit("SVL-MNT-046", LintSeverity::kInfo, static_cast<uint32_t>(i + 1), 1, 2,
-                 "redundant boolean comparison against 1'b0/1'b1; simplify expression");
+                 "redundant boolean comparison against 1'b0/1'b1; simplify expression",
+                 std::move(fix));
       } else if (FindWord(ln, "if") != std::string_view::npos &&
                  ln.find("return 1;") != std::string_view::npos && i + 1 < masked_lines.size() &&
                  masked_lines[i + 1].first.find("return 0;") != std::string_view::npos) {
+        std::optional<LintFix> fix;
+        const size_t if_pos = FindWord(raw_ln, "if");
+        const size_t lp =
+            (if_pos != std::string_view::npos) ? raw_ln.find('(', if_pos) : std::string_view::npos;
+        size_t rp = std::string_view::npos;
+        if (lp != std::string_view::npos) {
+          int depth = 0;
+          for (size_t k = lp; k < raw_ln.size(); ++k) {
+            if (raw_ln[k] == '(') {
+              ++depth;
+            } else if (raw_ln[k] == ')') {
+              --depth;
+              if (depth == 0) {
+                rp = k;
+                break;
+              }
+            }
+          }
+        }
+        const size_t r0 = masked_lines[i + 1].first.find("return 0;");
+        if (if_pos != std::string_view::npos && lp != std::string_view::npos &&
+            rp != std::string_view::npos && r0 != std::string_view::npos) {
+          const std::string_view cond = TrimS(raw_ln.substr(lp + 1, rp - lp - 1));
+          const size_t abs_start = masked_lines[i].second + if_pos;
+          const size_t abs_end = masked_lines[i + 1].second + r0 + 9;
+          if (!cond.empty() && abs_end > abs_start) {
+            fix = MakeFix("Simplify if/else return boolean to direct return", abs_start,
+                          abs_end - abs_start, sv::Format("return ({});", cond), FixSafety::kSafe);
+          }
+        }
         ctx.Emit("SVL-MNT-046", LintSeverity::kInfo, static_cast<uint32_t>(i + 1), 1, 2,
-                 "simplify 'if (cond) return 1; else return 0;' to 'return (cond);'");
+                 "simplify 'if (cond) return 1; else return 0;' to 'return (cond);'",
+                 std::move(fix));
       }
     }
   }

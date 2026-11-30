@@ -85,8 +85,11 @@ int main(int argc, char** argv) {
   sv::sema::ElaborateOptions elab_opts;
   sv::ir_rtl::LowerOptions lower_opts;
   sv::lint::LintOptions lint_opts;
+  sv::lint::FixApplyOptions fix_opts;
   bool do_fix = false;
+  bool fix_dry_run = false;
   bool lint_json = false;
+  std::string lint_json_out;
   sv::DiagnosticFormat diag_fmt = sv::DiagnosticFormat::kHuman;
   bool verify_trivia = false;
   bool do_netlist = (subcmd == "netlist" || subcmd == "btor2" || subcmd == "aiger" ||
@@ -143,12 +146,33 @@ int main(int argc, char** argv) {
       out_path = argv[++i];
     } else if ((arg == "--rule" || arg == "--select") && i + 1 < argc) {
       lint_opts.select.emplace_back(argv[++i]);
+    } else if (arg.starts_with("--rule=")) {
+      lint_opts.select.emplace_back(arg.substr(7));
+    } else if (arg.starts_with("--select=")) {
+      lint_opts.select.emplace_back(arg.substr(9));
     } else if (arg == "--ignore" && i + 1 < argc) {
       lint_opts.ignore.emplace_back(argv[++i]);
     } else if (arg == "--fix") {
       do_fix = true;
+    } else if (arg == "--fix-dry-run") {
+      fix_dry_run = true;
+    } else if (arg == "--unsafe-fixes") {
+      fix_opts.unsafe_ok = true;
+    } else if (arg == "--fix-rule" && i + 1 < argc) {
+      fix_opts.only_rules.emplace_back(argv[++i]);
+    } else if (arg.starts_with("--fix-rule=")) {
+      fix_opts.only_rules.emplace_back(arg.substr(11));
     } else if (arg == "--json") {
       lint_json = true;
+      if (i + 1 < argc) {
+        const std::string_view next = argv[i + 1];
+        if (next == "-" || next.ends_with(".json")) {
+          lint_json_out = argv[++i];
+        }
+      }
+    } else if (arg.starts_with("--json=")) {
+      lint_json = true;
+      lint_json_out = std::string(arg.substr(7));
     } else if (arg == "--format" && i + 1 < argc) {
       const std::string_view fmt_arg = argv[++i];
       if (fmt_arg == "json") {
@@ -183,21 +207,53 @@ int main(int argc, char** argv) {
     }
     sv::lint::LintResult combined;
     for (const auto& fpath : files) {
+      sv::lint::LintOptions file_opts = lint_opts;
+      file_opts.include_dirs.push_back(fpath.parent_path());
+
+      if (do_fix || fix_dry_run) {
+        std::ifstream ifs(fpath, std::ios::binary);
+        if (!ifs.is_open()) {
+          std::fprintf(stderr, "svlang-cpp lint: cannot open '%s'\n", fpath.c_str());
+          return 1;
+        }
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        const std::string orig = ss.str();
+
+        if (fix_dry_run && !do_fix) {
+          sv::lint::LintOptions chk_opts = file_opts;
+          if (!chk_opts.select.empty() && !sv::lint::IsRuleEnabled(chk_opts, "CMP-ERR-001")) {
+            chk_opts.select.emplace_back("CMP-ERR-001");
+          }
+          const auto chk_res = sv::lint::LintBuffer(fpath.string(), orig, chk_opts);
+          bool has_cmp_err = false;
+          for (const auto& f : chk_res.findings) {
+            if (f.rule_id == "CMP-ERR-001") {
+              has_cmp_err = true;
+              break;
+            }
+          }
+          if (!has_cmp_err) {
+            const auto applied =
+                sv::lint::ApplyFixes(orig, fpath.string(), chk_res.findings, fix_opts);
+            if (!applied.unified_diff.empty()) {
+              std::fwrite(applied.unified_diff.data(), 1, applied.unified_diff.size(), stdout);
+            }
+          }
+        } else {
+          const std::string fixed =
+              sv::lint::ApplyFixesToFixedPoint(fpath.string(), orig, file_opts, fix_opts, 10);
+          if (fixed != orig) {
+            std::ofstream ofs(fpath, std::ios::binary | std::ios::trunc);
+            ofs.write(fixed.data(), static_cast<std::streamsize>(fixed.size()));
+          }
+        }
+      }
+
       auto res = sv::lint::LintFile(fpath, lint_opts);
       if (!res.has_value()) {
         std::fprintf(stderr, "%s\n", res.error().Format().c_str());
         return 1;
-      }
-      if (do_fix && !res->findings.empty()) {
-        std::ifstream ifs(fpath);
-        std::ostringstream ss;
-        ss << ifs.rdbuf();
-        const std::string orig = ss.str();
-        const std::string fixed = sv::lint::ApplySafeFixes(orig, res->findings);
-        if (fixed != orig) {
-          std::ofstream ofs(fpath, std::ios::binary | std::ios::trunc);
-          ofs.write(fixed.data(), static_cast<std::streamsize>(fixed.size()));
-        }
       }
       combined.waived_count += res->waived_count;
       combined.error_count += res->error_count;
@@ -208,8 +264,13 @@ int main(int argc, char** argv) {
     }
     if (lint_json) {
       const std::string j = sv::lint::RenderLintJson(combined);
-      std::fwrite(j.data(), 1, j.size(), stdout);
-    } else {
+      if (!lint_json_out.empty() && lint_json_out != "-") {
+        std::ofstream ofs(lint_json_out, std::ios::binary | std::ios::trunc);
+        ofs.write(j.data(), static_cast<std::streamsize>(j.size()));
+      } else {
+        std::fwrite(j.data(), 1, j.size(), stdout);
+      }
+    } else if (!fix_dry_run || do_fix) {
       for (const auto& f : combined.findings) {
         const char* sev = (f.severity == sv::lint::LintSeverity::kError) ? "error" : "warning";
         std::fprintf(stdout, "%s:%u:%u: %s[%s]: %s\n", f.file.c_str(), f.line, f.column, sev,

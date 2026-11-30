@@ -695,9 +695,22 @@ void RunWave6RndRules(LintContext& ctx) {
 
       // SVL-RND-008: static constraint.
       if (ctx.Enabled("SVL-RND-008") && cb.is_static) {
+        const size_t ls = cbody.rfind('\n', cb.start);
+        const size_t lstart = (ls == std::string_view::npos) ? 0 : ls + 1;
+        const std::string_view pre = cbody.substr(lstart, cb.start - lstart);
+        std::optional<LintFix> fix;
+        if (const size_t sp = FindWord(pre, "static"); sp != std::string_view::npos) {
+          size_t del_end = sp + 6;
+          while (del_end < pre.size() && (pre[del_end] == ' ' || pre[del_end] == '\t')) {
+            ++del_end;
+          }
+          fix = MakeFix("Remove 'static' keyword to make constraint instance-specific",
+                        c.start + lstart + sp, del_end - sp, "", FixSafety::kUnsafe);
+        }
         ctx.Emit("SVL-RND-008", LintSeverity::kWarning, cb_ln, cb_col, 10,
                  sv::Format("static constraint '{}' shares constraint_mode across all instances",
-                            cb.name));
+                            cb.name),
+                 std::move(fix));
       }
 
       // SVL-RND-007: non-invertible `%` or `/` in constraint (exclude `:/` in `dist`).
@@ -791,7 +804,9 @@ void RunWave6RndRules(LintContext& ctx) {
             const std::string norm = CollapseWsR(st);
             if (!seen_stmts.insert(norm).second) {
               ctx.Emit("SVL-RND-010", LintSeverity::kWarning, sln, scol, 6,
-                       sv::Format("duplicate constraint expression '{}'", norm));
+                       sv::Format("duplicate constraint expression '{}'", norm),
+                       MakeFix(sv::Format("Remove duplicate constraint expression '{}'", norm),
+                               c.start + cb.body_start + s0, semi + 1 - s0, "", FixSafety::kSafe));
             }
           }
 
@@ -1157,7 +1172,9 @@ void RunWave6RndRules(LintContext& ctx) {
             // SVL-RND-013: empty `randomize() with {}`.
             if (ctx.Enabled("SVL-RND-013") && wbody.empty()) {
               ctx.Emit("SVL-RND-013", LintSeverity::kWarning, ln, col, 9,
-                       "empty inline constraint block 'randomize() with {}'");
+                       "empty inline constraint block 'randomize() with {}'",
+                       MakeFix("Remove empty 'with { }' constraint block", rp + 1, rb - rp, "",
+                               FixSafety::kSafe));
             }
             // SVL-RND-004: `ident == ident` inside `with { ... }` without `local::`.
             if (ctx.Enabled("SVL-RND-004") && wbody.find("local::") == std::string_view::npos) {

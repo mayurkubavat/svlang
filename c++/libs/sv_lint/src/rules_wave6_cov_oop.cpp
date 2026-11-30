@@ -470,8 +470,16 @@ void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
           const std::string_view rhs = Trim6(cg_body.substr(eq + 1));
           if (rhs.starts_with('0') || rhs.starts_with('-')) {
             const auto [ln, col] = ctx.LineCol(semi + 1 + ap);
+            const auto rhs_off = static_cast<size_t>(rhs.data() - cg_body.data());
+            const size_t rhs_semi = cg_body.find(';', rhs_off);
+            std::optional<LintFix> fix;
+            if (rhs_semi != std::string_view::npos && rhs_semi > rhs_off) {
+              const std::string_view val = Trim6(cg_body.substr(rhs_off, rhs_semi - rhs_off));
+              fix = MakeFix("Set at_least to 1", semi + 1 + rhs_off, val.size(), "1",
+                            FixSafety::kDisplayOnly);
+            }
             ctx.Emit("SVL-COV-011", LintSeverity::kError, ln, col, 8,
-                     "option.at_least must be >= 1");
+                     "option.at_least must be >= 1", std::move(fix));
           }
         }
         ap += 8;
@@ -859,10 +867,13 @@ void CheckOopRules(LintContext& ctx, std::string_view masked, std::string_view m
         }
         const std::string ty = ReadIdent6(t, 0);
         if (!ty.empty() && (ty.ends_with("_if") || iface_names.contains(ty)) && t.ends_with(';')) {
-          const auto [ln, col] = ctx.LineCol(c.start + coff);
+          const size_t ty_abs = c.start + coff + static_cast<size_t>(t.data() - cl.data());
+          const auto [ln, col] = ctx.LineCol(ty_abs);
           ctx.Emit("SVL-OOP-007", LintSeverity::kError, ln, col, static_cast<uint32_t>(ty.size()),
                    sv::Format("interface handle '{}' in class '{}' must be declared 'virtual'", ty,
-                              c.name));
+                              c.name),
+                   MakeFix("Insert 'virtual' keyword to declare a virtual interface handle", ty_abs,
+                           0, "virtual ", FixSafety::kUnsafe));
         }
       }
     }

@@ -403,9 +403,15 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
                        s.find('>') != std::string_view::npos;
               };
               if (has_rel(left) && has_rel(right)) {
-                ctx.Emit("SVL-COR-002", LintSeverity::kError, static_cast<uint32_t>(i + 1),
-                         static_cast<uint32_t>(lp + 2 + k), 1,
-                         "bitwise operator used where short-circuit logical '&&'/'||' is expected");
+                const size_t op_abs =
+                    lines[i].second + static_cast<size_t>(&cond[k] - lines[i].first.data());
+                const std::string repl = (cond[k] == '&') ? "&&" : "||";
+                ctx.Emit(
+                    "SVL-COR-002", LintSeverity::kError, static_cast<uint32_t>(i + 1),
+                    static_cast<uint32_t>(lp + 2 + k), 1,
+                    "bitwise operator used where short-circuit logical '&&'/'||' is expected",
+                    MakeFix(sv::Format("Replace bitwise '{}' with logical '{}'", cond[k], repl),
+                            op_abs, 1, repl, FixSafety::kUnsafe));
                 break;
               }
             }
@@ -475,9 +481,13 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
               --pdepth;
             } else if (pdepth == 0 && cond[k] == '=' && cond[k - 1] != '=' && cond[k - 1] != '!' &&
                        cond[k - 1] != '<' && cond[k - 1] != '>' && cond[k + 1] != '=') {
+              const size_t eq_abs =
+                  lines[i].second + static_cast<size_t>(&cond[k] - lines[i].first.data());
               ctx.Emit("SVL-COR-003", LintSeverity::kError, static_cast<uint32_t>(i + 1),
                        static_cast<uint32_t>(lp + 2 + k), 1,
-                       "assignment '=' used inside conditional expression; did you mean '=='?");
+                       "assignment '=' used inside conditional expression; did you mean '=='?",
+                       MakeFix("Replace assignment '=' with equality operator '=='", eq_abs, 1,
+                               "==", FixSafety::kUnsafe));
               break;
             }
           }
@@ -1046,9 +1056,13 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
             FindWord(t, "return") == std::string_view::npos &&
             t.substr(0, nba).find("vif.") == std::string_view::npos &&
             t.substr(0, nba).find('(') == std::string_view::npos) {
-          const auto [ln, col] = ctx.LineCol(r.body_start + off + nba);
+          const size_t nba_abs =
+              r.body_start + off + static_cast<size_t>(t.data() - rl.data()) + nba;
+          const auto [ln, col] = ctx.LineCol(nba_abs);
           ctx.Emit("SVL-COR-022", LintSeverity::kError, ln, col, 2,
-                   "non-blocking assignment '<=' is illegal inside a function");
+                   "non-blocking assignment '<=' is illegal inside a function",
+                   MakeFix("Replace non-blocking assignment '<=' with blocking assignment '='",
+                           nba_abs, 2, "=", FixSafety::kUnsafe));
         }
       }
     }
@@ -1316,9 +1330,46 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
               if (captured) {
                 const auto [ln, col] = ctx.LineCol(beg + 5 + fk);
                 if (ctx.Enabled("SVL-CON-008")) {
+                  const size_t fk_abs = beg + 5 + fk;
+                  size_t fls = masked.rfind('\n', fk_abs);
+                  fls = (fls == std::string_view::npos) ? 0 : fls + 1;
+                  size_t ind_end = fls;
+                  while (ind_end < fk_abs &&
+                         (ctx.content[ind_end] == ' ' || ctx.content[ind_end] == '\t')) {
+                    ++ind_end;
+                  }
+                  const std::string indent(ctx.content.substr(fls, ind_end - fls));
+                  const std::string copy_name = "__" + lvar;
+                  std::vector<TextEdit> edits;
+                  edits.push_back(TextEdit{
+                      .byte_offset = static_cast<uint32_t>(fk_abs + 4),
+                      .byte_length = 0,
+                      .replacement =
+                          sv::Format("\n{}  automatic int {} = {};", indent, copy_name, lvar),
+                  });
+                  for (const auto& [fl, foff] : SplitLinesWithOffsets(fbody)) {
+                    const std::string_view ft = Trim5(fl);
+                    if (ft.starts_with("automatic ")) {
+                      continue;
+                    }
+                    size_t scan = 0;
+                    size_t hit = std::string_view::npos;
+                    while ((hit = FindWord(fl, lvar, scan)) != std::string_view::npos) {
+                      edits.push_back(TextEdit{
+                          .byte_offset = static_cast<uint32_t>(fk_abs + 4 + foff + hit),
+                          .byte_length = static_cast<uint32_t>(lvar.size()),
+                          .replacement = copy_name,
+                      });
+                      scan = hit + lvar.size();
+                    }
+                  }
                   ctx.Emit("SVL-CON-008", LintSeverity::kError, ln, col, 4,
                            sv::Format("loop index '{}' captured by reference in fork...{}", lvar,
-                                      fsp.join_kind));
+                                      fsp.join_kind),
+                           MakeMultiFix(
+                               sv::Format("Bind loop variable '{}' in automatic local copy '{}'",
+                                          lvar, copy_name),
+                               std::move(edits), FixSafety::kUnsafe));
                 }
                 if (ctx.Enabled("SVL-CON-028")) {
                   ctx.Emit("SVL-CON-028", LintSeverity::kError, ln, col, 4,
@@ -1499,10 +1550,16 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
     }
     for (const std::string& v : dyn_vars) {
       const std::string pat = v + " <=";
-      if (const size_t hit = masked.find(pat); hit != std::string_view::npos) {
-        const auto [ln, col] = ctx.LineCol(hit);
-        ctx.Emit("SVL-CON-013", LintSeverity::kError, ln, col, static_cast<uint32_t>(pat.size()),
-                 sv::Format("non-blocking assignment '<=' on dynamic/string variable '{}'", v));
+      size_t hit = 0;
+      while ((hit = masked.find(pat, hit)) != std::string_view::npos) {
+        if (hit == 0 || !IsIdentChar(masked[hit - 1])) {
+          const auto [ln, col] = ctx.LineCol(hit);
+          const size_t op_off = hit + v.size() + 1;
+          ctx.Emit("SVL-CON-013", LintSeverity::kError, ln, col, static_cast<uint32_t>(pat.size()),
+                   sv::Format("non-blocking assignment '<=' on dynamic/string variable '{}'", v),
+                   MakeFix("Replace '<=' with blocking '='", op_off, 2, "=", FixSafety::kSafe));
+        }
+        hit += pat.size();
       }
     }
   }
@@ -1836,7 +1893,9 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
         if (pos + 2 >= cbody.size() || cbody[pos + 2] != '>') {
           const auto [ln, col] = ctx.LineCol(c.start + pos);
           ctx.Emit("SVL-CON-026", LintSeverity::kWarning, ln, col, 2,
-                   "blocking event trigger '->' risks zero-delay race; prefer nonblocking '->>'");
+                   "blocking event trigger '->' risks zero-delay race; prefer nonblocking '->>'",
+                   MakeFix("Replace blocking event trigger '->' with non-blocking '->>'",
+                           c.start + pos, 2, "->>", FixSafety::kUnsafe));
         }
         pos += 2;
       }

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -120,8 +121,13 @@ def main() -> int:
             if args.verbose:
                 print(f"  FAIL {cat}/{rule_id}: bad_hit={bad_hit} good_ok={good_ok}")
 
-    # Verify `--fix` idempotency on registered rules with fixes
-    fix_checked = 0
+    # Verify `--fix` and `--fix --unsafe-fixes` invariants on registered rules:
+    #   1. 1-run fixed-point idempotency (second run is byte-identical)
+    #   2. Never drops a `` `macro `` invocation present in the original
+    #   3. Never increases `CMP-ERR-001` compile error count
+    macro_re = re.compile(r"`[A-Za-z_]\w*")
+    safe_fix_checked = 0
+    unsafe_fix_checked = 0
     fix_failed: list[str] = []
     with tempfile.TemporaryDirectory(prefix="svlang_fix_gate_") as td:
         td_path = Path(td)
@@ -130,33 +136,66 @@ def main() -> int:
             if registered and rule_id not in registered:
                 continue
             bad_sv = d / "bad.sv"
-            tmp_sv = td_path / f"{rule_id}_bad.sv"
             orig = bad_sv.read_text(encoding="utf-8", errors="replace")
-            tmp_sv.write_text(orig, encoding="utf-8")
-            subprocess.run(
-                [str(args.bin), "lint", "--select", rule_id, "--fix", str(tmp_sv)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            after1 = tmp_sv.read_text(encoding="utf-8", errors="replace")
-            if after1 != orig:
-                fix_checked += 1
+            orig_macros = set(macro_re.findall(orig))
+            cmp_before = len(run_lint(args.bin, bad_sv, "CMP-ERR-001"))
+
+            for mode, extra_flags in (("safe", ["--fix"]), ("unsafe", ["--fix", "--unsafe-fixes"])):
+                tmp_sv = td_path / f"{rule_id}_{mode}_bad.sv"
+                tmp_sv.write_text(orig, encoding="utf-8")
                 subprocess.run(
-                    [str(args.bin), "lint", "--select", rule_id, "--fix", str(tmp_sv)],
+                    [
+                        str(args.bin),
+                        "lint",
+                        "-I",
+                        str(COMMON_INC),
+                        "--select",
+                        rule_id,
+                        *extra_flags,
+                        str(tmp_sv),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                after1 = tmp_sv.read_text(encoding="utf-8", errors="replace")
+                if after1 == orig:
+                    continue
+                if mode == "safe":
+                    safe_fix_checked += 1
+                else:
+                    unsafe_fix_checked += 1
+                subprocess.run(
+                    [
+                        str(args.bin),
+                        "lint",
+                        "-I",
+                        str(COMMON_INC),
+                        "--select",
+                        rule_id,
+                        *extra_flags,
+                        str(tmp_sv),
+                    ],
                     capture_output=True,
                     text=True,
                     check=False,
                 )
                 after2 = tmp_sv.read_text(encoding="utf-8", errors="replace")
                 if after1 != after2:
-                    fix_failed.append(rule_id)
+                    fix_failed.append(f"{rule_id}({mode}:non-idempotent)")
+                dropped = orig_macros - set(macro_re.findall(after1))
+                if dropped:
+                    fix_failed.append(f"{rule_id}({mode}:dropped-macro:{sorted(dropped)})")
+                cmp_after = len(run_lint(args.bin, tmp_sv, "CMP-ERR-001"))
+                if cmp_after > cmp_before:
+                    fix_failed.append(f"{rule_id}({mode}:cmp-err:{cmp_before}->{cmp_after})")
 
     print(
         f"sv_lint C++23 parity gate: registered={len(registered)} "
         f"fixture_tested={tested}/{total_fixtures} passed={passed}/{tested} "
         f"bad_miss={len(bad_miss)} good_fp={len(good_fp)} "
-        f"fix_idempotent={fix_checked - len(fix_failed)}/{fix_checked}"
+        f"safe_fix_ok={safe_fix_checked} unsafe_fix_ok={unsafe_fix_checked} "
+        f"fix_failed={len(fix_failed)}"
     )
     if args.verbose or bad_miss or good_fp or fix_failed:
         if bad_miss:
@@ -164,7 +203,7 @@ def main() -> int:
         if good_fp:
             print("  good.sv false positives:", ", ".join(good_fp[:30]))
         if fix_failed:
-            print("  --fix non-idempotent:", ", ".join(fix_failed))
+            print("  --fix invariant failures:", ", ".join(fix_failed))
 
     if bad_miss or good_fp or fix_failed or passed < args.min_passed:
         return 1

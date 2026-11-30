@@ -77,12 +77,30 @@ bool IsUpperSnake(std::string_view s) noexcept {
 }
 
 void CheckDeprecatedAndAntipatternRules(LintContext& ctx, std::string_view masked) {
-  // SVL-DEP-001: program block deprecation.
+  // SVL-DEP-001: program block deprecation (with unsafe `--fix`: `program` -> `module`).
   if (ctx.Enabled("SVL-DEP-001")) {
-    if (const size_t pos = FindWord(masked, "program"); pos != std::string_view::npos) {
+    size_t pos = 0;
+    while ((pos = FindWord(masked, "program", pos)) != std::string_view::npos) {
       const auto [ln, col] = ctx.LineCol(pos);
-      ctx.Emit("SVL-DEP-001", LintSeverity::kWarning, ln, col, 7,
-               "'program' blocks are deprecated in modern UVM; use 'module'");
+      std::vector<TextEdit> edits;
+      edits.push_back(TextEdit{
+          .byte_offset = static_cast<uint32_t>(pos),
+          .byte_length = 7,
+          .replacement = "module",
+      });
+      if (const size_t epos = FindWord(masked, "endprogram", pos + 7);
+          epos != std::string_view::npos) {
+        edits.push_back(TextEdit{
+            .byte_offset = static_cast<uint32_t>(epos),
+            .byte_length = 10,
+            .replacement = "endmodule",
+        });
+      }
+      ctx.Emit(
+          "SVL-DEP-001", LintSeverity::kWarning, ln, col, 7,
+          "'program' blocks are deprecated in modern UVM; use 'module'",
+          MakeMultiFix("Replace 'program' with 'module'", std::move(edits), FixSafety::kUnsafe));
+      pos += 7;
     }
   }
   // SVL-DEP-002: defparam deprecation.
@@ -219,10 +237,32 @@ void CheckDeprecatedAndAntipatternRules(LintContext& ctx, std::string_view maske
   }
   // UVM-DEP-005: deprecated `starting_phase` direct access (IEEE 1800.2 uses `get_starting_phase`).
   if (ctx.Enabled("UVM-DEP-005")) {
-    if (const size_t pos = FindWord(masked, "starting_phase"); pos != std::string_view::npos) {
+    size_t pos = 0;
+    while ((pos = FindWord(masked, "starting_phase", pos)) != std::string_view::npos) {
       const auto [ln, col] = ctx.LineCol(pos);
+      size_t after = pos + 14;
+      while (after < masked.size() && (masked[after] == ' ' || masked[after] == '\t')) {
+        ++after;
+      }
+      std::optional<LintFix> fix;
+      if (after < masked.size() && masked[after] == '=' &&
+          (after + 1 >= masked.size() || masked[after + 1] != '=')) {
+        const size_t semi = masked.find(';', after + 1);
+        if (semi != std::string_view::npos) {
+          const std::string_view rhs = Trim(ctx.content.substr(after + 1, semi - (after + 1)));
+          if (!rhs.empty() && rhs.find('\n') == std::string_view::npos) {
+            fix = MakeFix("Replace 'starting_phase = ...' with 'set_starting_phase(...)'", pos,
+                          semi - pos, sv::Format("set_starting_phase({})", rhs), FixSafety::kSafe);
+          }
+        }
+      } else {
+        fix = MakeFix("Replace 'starting_phase' with 'get_starting_phase()'", pos, 14,
+                      "get_starting_phase()", FixSafety::kSafe);
+      }
       ctx.Emit("UVM-DEP-005", LintSeverity::kWarning, ln, col, 14,
-               "deprecated direct 'starting_phase' access; use 'get_starting_phase()'");
+               "deprecated direct 'starting_phase' access; use 'get_starting_phase()'",
+               std::move(fix));
+      pos += 14;
     }
   }
   // UVM-DEP-006: banned `` `uvm_field_* `` macros.
@@ -518,7 +558,10 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
         const size_t rp = rest.find(')', end_n);
         if (rp != std::string_view::npos) {
           const std::string_view params_str = rest.substr(end_n + 1, rp - end_n - 1);
-          const std::string_view body = Trim(rest.substr(rp + 1));
+          const std::string_view raw_after_rp = rest.substr(rp + 1);
+          const std::string_view body = Trim(raw_after_rp);
+          const auto body_off_in_line =
+              static_cast<size_t>(body.data() - raw_lines[i].first.data());
           // Check each formal parameter appears parenthesized in body when binary ops exist.
           const bool has_binop = body.find('+') != std::string_view::npos ||
                                  body.find('-') != std::string_view::npos ||
@@ -532,19 +575,25 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
                   Trim(cm == std::string_view::npos ? params_str.substr(p)
                                                     : params_str.substr(p, cm - p));
               if (!ptok.empty()) {
-                const size_t hit = FindWord(body, ptok);
-                if (hit != std::string_view::npos) {
+                size_t scan = 0;
+                size_t hit = std::string_view::npos;
+                while ((hit = FindWord(body, ptok, scan)) != std::string_view::npos) {
                   const bool wrapped =
                       (hit > 0 && body[hit - 1] == '(' && hit + ptok.size() < body.size() &&
                        body[hit + ptok.size()] == ')');
                   if (!wrapped) {
-                    ctx.Emit("SVL-STY-016", LintSeverity::kWarning, static_cast<uint32_t>(i + 1), 1,
+                    const size_t abs_off = raw_lines[i].second + body_off_in_line + hit;
+                    ctx.Emit("SVL-STY-016", LintSeverity::kWarning, static_cast<uint32_t>(i + 1),
+                             static_cast<uint32_t>(body_off_in_line + hit + 1),
                              static_cast<uint32_t>(ptok.size()),
                              sv::Format("function-like macro '{}' parameter '{}' is not "
                                         "parenthesized in body",
-                                        mname, ptok));
+                                        mname, ptok),
+                             MakeFix("Parenthesize macro parameter in replacement body", abs_off,
+                                     ptok.size(), sv::Format("({})", ptok), FixSafety::kSafe));
                     break;
                   }
+                  scan = hit + ptok.size();
                 }
               }
               if (cm == std::string_view::npos) {
@@ -760,11 +809,20 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
           }
           const size_t colon = t.find(':', cp + close_kw.size());
           if (colon != std::string_view::npos && !expected.empty()) {
-            const std::string got = ReadIdentAt(t, colon + 1);
+            size_t got_start = colon + 1;
+            while (got_start < t.size() && (t[got_start] == ' ' || t[got_start] == '\t')) {
+              ++got_start;
+            }
+            const std::string got = ReadIdentAt(t, got_start);
             if (!got.empty() && got != expected) {
+              const size_t abs_got = masked_lines[i].second +
+                                     static_cast<size_t>(t.data() - masked_lines[i].first.data()) +
+                                     got_start;
               ctx.Emit("SVL-STY-004", LintSeverity::kError, static_cast<uint32_t>(i + 1),
                        static_cast<uint32_t>(colon + 2), static_cast<uint32_t>(got.size()),
-                       sv::Format("mismatched end label ': {}' (expected ': {}')", got, expected));
+                       sv::Format("mismatched end label ': {}' (expected ': {}')", got, expected),
+                       MakeFix("Fix mismatched end label", abs_got, got.size(), expected,
+                               FixSafety::kSafe));
             }
           }
         }
@@ -776,21 +834,30 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
   // with length 6..65).
   if (ctx.Enabled("SVL-STY-005") || ctx.Enabled("SVL-STY-006")) {
     for (size_t i = 0; i < raw_lines.size(); ++i) {
-      const std::string_view t = Trim(raw_lines[i].first);
+      const std::string_view raw_ln = raw_lines[i].first;
+      const std::string_view t = Trim(raw_ln);
       if (StartsWith(t, "//") && t.size() >= 8 && t.size() < 68) {
         const std::string_view body = t.substr(2);
         const bool all_eq = std::ranges::all_of(body, [](char c) { return c == '='; });
         const bool all_dash = std::ranges::all_of(body, [](char c) { return c == '-'; });
         if (all_eq || all_dash) {
+          const auto lead = static_cast<size_t>(t.data() - raw_ln.data());
+          const char ch = all_eq ? '=' : '-';
+          std::string repl = "//";
+          repl.append(76u, ch);
           if (ctx.Enabled("SVL-STY-005")) {
-            ctx.Emit("SVL-STY-005", LintSeverity::kInfo, static_cast<uint32_t>(i + 1), 1,
-                     static_cast<uint32_t>(t.size()),
-                     "ragged method separator banner width (expected 70-80 chars)");
+            ctx.Emit("SVL-STY-005", LintSeverity::kInfo, static_cast<uint32_t>(i + 1),
+                     static_cast<uint32_t>(lead + 1), static_cast<uint32_t>(t.size()),
+                     "ragged method separator banner width (expected 70-80 chars)",
+                     MakeFix("Make the banner 78 characters wide", raw_lines[i].second + lead,
+                             t.size(), repl, FixSafety::kSafe));
           }
           if (ctx.Enabled("SVL-STY-006")) {
-            ctx.Emit("SVL-STY-006", LintSeverity::kInfo, static_cast<uint32_t>(i + 1), 1,
-                     static_cast<uint32_t>(t.size()),
-                     "ragged section header banner width (expected 70-80 chars)");
+            ctx.Emit("SVL-STY-006", LintSeverity::kInfo, static_cast<uint32_t>(i + 1),
+                     static_cast<uint32_t>(lead + 1), static_cast<uint32_t>(t.size()),
+                     "ragged section header banner width (expected 70-80 chars)",
+                     MakeFix("Make the banner 78 characters wide", raw_lines[i].second + lead,
+                             t.size(), repl, FixSafety::kSafe));
           }
         }
       }
@@ -806,7 +873,9 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
         if (raw.size() >= 3 && raw[0] == '\'') {
           ctx.Emit("SVL-STY-008", LintSeverity::kWarning, tok.loc.line, tok.loc.column,
                    static_cast<uint32_t>(raw.size()),
-                   sv::Format("unsized based literal '{}'; specify explicit bit width", raw));
+                   sv::Format("unsized based literal '{}'; specify explicit bit width", raw),
+                   MakeFix(sv::Format("Write the width: 32{}", raw), tok.byte_offset, 0, "32",
+                           FixSafety::kSafe));
         }
       }
     }
@@ -816,7 +885,8 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
   // one line).
   if (ctx.Enabled("SVL-STY-009") || ctx.Enabled("SVL-STY-015")) {
     for (size_t i = 0; i < masked_lines.size(); ++i) {
-      const std::string_view t = Trim(masked_lines[i].first);
+      const std::string_view mline = masked_lines[i].first;
+      const std::string_view t = Trim(mline);
       if (FindWord(t, "for") != std::string_view::npos ||
           FindWord(t, "function") != std::string_view::npos ||
           FindWord(t, "task") != std::string_view::npos) {
@@ -832,12 +902,38 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
         const bool is_decl = StartsWith(t, "logic ") || StartsWith(t, "bit ") ||
                              StartsWith(t, "int ") || StartsWith(t, "wire ") ||
                              StartsWith(t, "reg ");
+        const size_t first_semi = mline.find(';');
+        std::optional<LintFix> fix;
+        if (first_semi != std::string_view::npos && i < raw_lines.size()) {
+          size_t indent_len = 0;
+          while (
+              indent_len < raw_lines[i].first.size() &&
+              (raw_lines[i].first[indent_len] == ' ' || raw_lines[i].first[indent_len] == '\t')) {
+            ++indent_len;
+          }
+          const std::string_view indent = raw_lines[i].first.substr(0, indent_len);
+          size_t ws_end = first_semi + 1;
+          while (ws_end < raw_lines[i].first.size() &&
+                 (raw_lines[i].first[ws_end] == ' ' || raw_lines[i].first[ws_end] == '\t')) {
+            ++ws_end;
+          }
+          if (ws_end < raw_lines[i].first.size()) {
+            std::string repl = "\n";
+            repl.append(indent);
+            fix = MakeFix(is_decl ? "Place second declaration on its own line"
+                                  : "Put the next statement on its own line",
+                          raw_lines[i].second + first_semi + 1, ws_end - (first_semi + 1),
+                          std::move(repl), FixSafety::kSafe);
+          }
+        }
         if (is_decl && ctx.Enabled("SVL-STY-015")) {
           ctx.Emit("SVL-STY-015", LintSeverity::kInfo, static_cast<uint32_t>(i + 1), 1,
-                   static_cast<uint32_t>(t.size()), "multiple declarations on a single line");
+                   static_cast<uint32_t>(t.size()), "multiple declarations on a single line",
+                   std::move(fix));
         } else if (!is_decl && ctx.Enabled("SVL-STY-009")) {
           ctx.Emit("SVL-STY-009", LintSeverity::kInfo, static_cast<uint32_t>(i + 1), 1,
-                   static_cast<uint32_t>(t.size()), "multiple procedural statements on one line");
+                   static_cast<uint32_t>(t.size()), "multiple procedural statements on one line",
+                   std::move(fix));
         }
       }
     }
@@ -921,7 +1017,9 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
           FindWord(t, "begin") == std::string_view::npos) {
         ctx.Emit("SVL-STY-014", LintSeverity::kInfo, static_cast<uint32_t>(i + 1), 1,
                  static_cast<uint32_t>(ind),
-                 "inconsistent indentation compared to previous sibling statement");
+                 "inconsistent indentation compared to previous sibling statement",
+                 MakeFix("Normalize block indentation", masked_lines[i].second, ind,
+                         std::string(prev_indent, ' '), FixSafety::kSafe));
       }
       prev_indent = ind;
       have_prev = true;
@@ -987,9 +1085,30 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
           if (best_cnt >= 2) {
             for (const auto& [ln, col] : port_name_cols) {
               if (col != best_col) {
+                std::optional<LintFix> fix;
+                if (ln >= 1 && ln <= raw_lines.size()) {
+                  const std::string_view rln = raw_lines[ln - 1].first;
+                  if (col < best_col && col <= rln.size()) {
+                    fix = MakeFix("Align declaration identifier to tabular column",
+                                  raw_lines[ln - 1].second + col, 0,
+                                  std::string(best_col - col, ' '), FixSafety::kSafe);
+                  } else if (col > best_col && col <= rln.size()) {
+                    size_t sp_start = col;
+                    while (sp_start > 0 && rln[sp_start - 1] == ' ') {
+                      --sp_start;
+                    }
+                    const size_t avail = col - sp_start;
+                    const size_t need = col - best_col;
+                    if (avail > need) {
+                      fix = MakeFix("Align declaration identifier to tabular column",
+                                    raw_lines[ln - 1].second + col - need, need, "",
+                                    FixSafety::kSafe);
+                    }
+                  }
+                }
                 ctx.Emit("SVL-STY-019", LintSeverity::kInfo, static_cast<uint32_t>(ln),
                          static_cast<uint32_t>(col + 1), 1,
-                         "port identifier column misaligned with sibling ports");
+                         "port identifier column misaligned with sibling ports", std::move(fix));
               }
             }
           }

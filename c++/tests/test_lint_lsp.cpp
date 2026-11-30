@@ -140,12 +140,91 @@ void TestLspServerEndToEndSession() {
   TEST_CHECK(srv.ShouldExit());
 }
 
+void TestFixEngineSafetyMacrosAndFixedPoint() {
+  using namespace sv::lint;
+
+  // 1. Macro-call preservation guard (`DropsMacroCall` + `ApplyFixes`).
+  const std::string macro_src = "module m; initial `MY_MAC(a); endmodule\n";
+  TEST_CHECK(DropsMacroCall(macro_src, 18, 11, "foo(a);"));
+  TEST_CHECK(!DropsMacroCall(macro_src, 18, 11, "`MY_MAC(a)"));
+  TEST_CHECK(!DropsMacroCall(macro_src, 28, 1, ""));  // removing trailing `;` keeps `` `MY_MAC ``
+
+  LintFinding drop_finding;
+  drop_finding.rule_id = "SVL-STY-001";
+  drop_finding.fix = LintFix{
+      .title = "Drop macro",
+      .safe = true,
+      .safety = FixSafety::kSafe,
+      .edits = {TextEdit{.byte_offset = 18, .byte_length = 11, .replacement = "foo(a);"}},
+  };
+  const auto macro_res = ApplyFixes(macro_src, "m.sv", {drop_finding});
+  TEST_CHECK(macro_res.skipped_macro == 1);
+  TEST_CHECK(macro_res.content == macro_src);
+
+  // 2. Safe vs Unsafe vs DisplayOnly gating + unified diff.
+  const std::string casex_src = R"(module m(input logic [1:0] s, output logic y);
+  always_comb begin
+    casex (s)
+      2'b1?: y = 1'b1;
+      default: y = 1'b0;
+    endcase
+  end
+endmodule
+)";
+  LintOptions casex_opts;
+  casex_opts.select = {"RTL-DAT-002"};
+  const auto casex_lr = LintBuffer("m.sv", casex_src, casex_opts);
+  TEST_CHECK(HasRule(casex_lr, "RTL-DAT-002"));
+
+  const auto safe_only = ApplyFixes(casex_src, "m.sv", casex_lr.findings, {.unsafe_ok = false});
+  TEST_CHECK(safe_only.applied == 0);
+  TEST_CHECK(safe_only.skipped_unsafe == 1);
+  TEST_CHECK(safe_only.content == casex_src);
+  TEST_CHECK(safe_only.unified_diff.empty());
+
+  const auto with_unsafe = ApplyFixes(casex_src, "m.sv", casex_lr.findings, {.unsafe_ok = true});
+  TEST_CHECK(with_unsafe.applied == 1);
+  TEST_CHECK(with_unsafe.content.find("casez (s)") != std::string::npos);
+  TEST_CHECK(with_unsafe.unified_diff.find("--- a/m.sv") != std::string::npos);
+  TEST_CHECK(with_unsafe.unified_diff.find("+    casez (s)") != std::string::npos);
+
+  // 3. Multi-pass fixed-point convergence (3 statements on one line -> 1 per line in 1 call).
+  const std::string multi_src =
+      R"(module m(input logic a, output logic b, output logic c, output logic d);
+  always_comb begin
+    b = a; c = a; d = a;
+  end
+endmodule
+)";
+  LintOptions multi_opts;
+  multi_opts.select = {"SVL-STY-009"};
+  uint32_t passes = 0;
+  const std::string converged =
+      ApplyFixesToFixedPoint("m.sv", multi_src, multi_opts, {.unsafe_ok = false}, 10, &passes);
+  TEST_CHECK(passes >= 2);
+  TEST_CHECK(!HasRule(LintBuffer("m.sv", converged, multi_opts), "SVL-STY-009"));
+  uint32_t passes2 = 0;
+  const std::string converged2 =
+      ApplyFixesToFixedPoint("m.sv", converged, multi_opts, {.unsafe_ok = false}, 10, &passes2);
+  TEST_CHECK(passes2 == 0);
+  TEST_CHECK(converged == converged2);
+
+  // 4. Compile-error guard: never modify a buffer with `CMP-ERR-001`.
+  const std::string broken_src = "module broken(input logic a; output reg y; endmodule\n";
+  LintOptions dep_opts;
+  dep_opts.select = {"SVL-DEP-007"};
+  const std::string untouched =
+      ApplyFixesToFixedPoint("broken.sv", broken_src, dep_opts, {.unsafe_ok = true}, 10);
+  TEST_CHECK(untouched == broken_src);
+}
+
 }  // namespace
 
 int main() {
   TestRuleSelectorsAndWaiversAndFixIdempotency();
   TestRealTestdataRuleFixtures();
   TestLspServerEndToEndSession();
+  TestFixEngineSafetyMacrosAndFixedPoint();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_lint_lsp_test: %d failure(s)\n", g_failures);
     return 1;

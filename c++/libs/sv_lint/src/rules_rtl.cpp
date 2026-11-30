@@ -323,9 +323,22 @@ void WalkExprDataRules(LintContext& ctx, const Expr* e,
               }
             }
             if (hit_xz) {
+              const std::string_view op_str = (node.op == BinaryOp::kEq) ? "==" : "!=";
+              const std::string repl = (node.op == BinaryOp::kEq) ? "===" : "!==";
+              const size_t base_off = ctx.ByteOffset(e->loc.line, e->loc.column);
+              const size_t nl = ctx.content.find('\n', base_off);
+              const size_t line_end = (nl == std::string_view::npos) ? ctx.content.size() : nl;
+              std::optional<LintFix> fix;
+              if (const size_t op_pos = ctx.content.find(op_str, base_off);
+                  op_pos != std::string_view::npos && op_pos + 2 <= line_end &&
+                  (op_pos + 2 >= ctx.content.size() || ctx.content[op_pos + 2] != '=')) {
+                fix = MakeFix(sv::Format("Replace '{}' with case equality '{}'", op_str, repl),
+                              op_pos, 2, repl, FixSafety::kUnsafe);
+              }
               ctx.Emit("RTL-DAT-003", LintSeverity::kError, e->loc.line, e->loc.column, 2,
                        "4-state equality '=='/'!=' with X/Z literal always yields X; use '===' or "
-                       "'!=='");
+                       "'!=='",
+                       std::move(fix));
             }
           }
           WalkExprDataRules(ctx, node.lhs.get(), vars);
@@ -369,10 +382,28 @@ void WalkExprDataRules(LintContext& ctx, const Expr* e,
                   const bool slice_rev =
                       (decl_desc && *lhs_v < *rhs_v) || (!decl_desc && *lhs_v > *rhs_v);
                   if (slice_rev) {
+                    const size_t base_off = ctx.ByteOffset(e->loc.line, e->loc.column);
+                    const size_t nl = ctx.content.find('\n', base_off);
+                    const size_t line_end =
+                        (nl == std::string_view::npos) ? ctx.content.size() : nl;
+                    std::optional<LintFix> fix;
+                    const size_t lb = ctx.content.find('[', base_off);
+                    const size_t rb = (lb != std::string_view::npos) ? ctx.content.find(']', lb)
+                                                                     : std::string_view::npos;
+                    if (lb != std::string_view::npos && rb != std::string_view::npos &&
+                        rb < line_end) {
+                      const std::string_view inner = ctx.content.substr(lb + 1, rb - lb - 1);
+                      if (inner.find(':') != std::string_view::npos) {
+                        const std::string repl = sv::Format("{}:{}", *rhs_v, *lhs_v);
+                        fix = MakeFix(sv::Format("Invert part-select bounds to [{}]", repl), lb + 1,
+                                      rb - lb - 1, repl, FixSafety::kUnsafe);
+                      }
+                    }
                     ctx.Emit("RTL-DAT-006", LintSeverity::kError, e->loc.line, e->loc.column,
                              static_cast<uint32_t>(id->name.size()),
                              sv::Format("part-select '{}[{}:{}]' is reversed relative to [{}:{}]",
-                                        id->name, *lhs_v, *rhs_v, it->second.msb, it->second.lsb));
+                                        id->name, *lhs_v, *rhs_v, it->second.msb, it->second.lsb),
+                             std::move(fix));
                   }
                 }
               }
@@ -388,11 +419,30 @@ void WalkExprDataRules(LintContext& ctx, const Expr* e,
               if (el != nullptr) {
                 if (const auto* il = std::get_if<IntLiteralExpr>(&el->node);
                     il != nullptr && IsUnsizedIntLiteral(il->raw)) {
+                  const size_t off = ctx.ByteOffset(el->loc.line, el->loc.column);
+                  std::optional<LintFix> fix;
+                  if (off + il->raw.size() <= ctx.content.size() &&
+                      ctx.content.substr(off, il->raw.size()) == il->raw) {
+                    std::string repl;
+                    if (il->raw == "0") {
+                      repl = "1'b0";
+                    } else if (il->raw == "1") {
+                      repl = "1'b1";
+                    } else if (il->raw.starts_with('\'')) {
+                      repl = "32" + il->raw;
+                    } else {
+                      repl = "32'd" + il->raw;
+                    }
+                    const std::string title =
+                        sv::Format("Replace unsized literal with explicitly sized '{}'", repl);
+                    fix = MakeFix(title, off, il->raw.size(), std::move(repl), FixSafety::kUnsafe);
+                  }
                   ctx.Emit("RTL-DAT-005", LintSeverity::kError, el->loc.line, el->loc.column,
                            static_cast<uint32_t>(il->raw.size()),
                            sv::Format("unsized literal '{}' inside concatenation expands to 32 "
                                       "bits; specify explicit width",
-                                      il->raw));
+                                      il->raw),
+                           std::move(fix));
                 }
               }
             }
@@ -482,9 +532,15 @@ void WalkStmtDataAndCaseRules(
           WalkExprDataRules(ctx, node.selector.get(), vars);
           // RTL-DAT-002: casex prohibited.
           if (node.kind == CaseKind::kCasex && ctx.Enabled("RTL-DAT-002")) {
+            const size_t off = ctx.ByteOffset(s->loc.line, s->loc.column);
+            std::optional<LintFix> fix;
+            if (off + 5 <= ctx.content.size() && ctx.content.substr(off, 5) == "casex") {
+              fix = MakeFix("Replace 'casex' with 'casez'", off, 5, "casez", FixSafety::kUnsafe);
+            }
             ctx.Emit("RTL-DAT-002", LintSeverity::kError, s->loc.line, s->loc.column, 5,
                      "'casex' treats X/Z as wildcards and masks bugs; use 'casez' or 'case "
-                     "inside'");
+                     "inside'",
+                     std::move(fix));
           }
           bool has_default = false;
           std::set<std::string> covered_labels;
