@@ -188,5 +188,13 @@ inline size_t FindWord(std::string_view haystack, std::string_view word, size_t 
 void RunRtlRules(LintContext& ctx);
 void RunSvaRules(LintContext& ctx);
 void RunStyleDepSecRules(LintContext& ctx);
+void RunWave3Rules(LintContext& ctx);
+void RunWave4Rules(LintContext& ctx);
+void RunWave5Rules(LintContext& ctx);
+void RunWave6CovOopRules(LintContext& ctx);
+void RunWave6RndRules(LintContext& ctx);
+void RunWave7Rules(LintContext& ctx);
+void RunWave8UvmARules(LintContext& ctx);
+void RunWave8UvmBRules(LintContext& ctx);
 
 }  // namespace sv::lint::detail
