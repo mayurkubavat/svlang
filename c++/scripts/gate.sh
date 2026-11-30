@@ -31,24 +31,28 @@ if [[ ${#CPP_FILES[@]} -gt 0 && -n "${CLANG_FORMAT}" ]]; then
     "${CLANG_FORMAT}" --dry-run --Werror "${CPP_FILES[@]}"
 fi
 
-if grep -rnE '#include[[:space:]]*[<"]sv/(syntax|sema|ir_rtl|ir_power|kdb)/' libs/sv_base/ ; then
+if grep -rnE '#include[[:space:]]*[<"]sv/(syntax|sema|ir_rtl|ir_power|kdb|lint|lsp)/' libs/sv_base/ ; then
     echo "ERROR: libs/sv_base violates acyclic include DAG!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]sv/(sema|ir_rtl|ir_power|kdb)/' libs/sv_syntax/ ; then
+if grep -rnE '#include[[:space:]]*[<"]sv/(sema|ir_rtl|ir_power|kdb|lint|lsp)/' libs/sv_syntax/ ; then
     echo "ERROR: libs/sv_syntax violates acyclic include DAG!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]sv/(ir_rtl|ir_power|kdb)/' libs/sv_sema/ ; then
+if grep -rnE '#include[[:space:]]*[<"]sv/(ir_rtl|ir_power|kdb|lint|lsp)/' libs/sv_sema/ ; then
     echo "ERROR: libs/sv_sema violates acyclic include DAG!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]sv/(ir_power|kdb)/' libs/sv_ir_rtl/ ; then
+if grep -rnE '#include[[:space:]]*[<"]sv/(ir_power|kdb|lint|lsp)/' libs/sv_ir_rtl/ ; then
     echo "ERROR: libs/sv_ir_rtl violates acyclic include DAG!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]sv/kdb/' libs/sv_ir_power/ ; then
+if grep -rnE '#include[[:space:]]*[<"]sv/(kdb|lint|lsp)/' libs/sv_ir_power/ ; then
     echo "ERROR: libs/sv_ir_power violates acyclic include DAG!"
+    exit 1
+fi
+if grep -rnE '#include[[:space:]]*[<"]sv/lsp/' libs/sv_lint/ ; then
+    echo "ERROR: libs/sv_lint violates acyclic include DAG!"
     exit 1
 fi
 if grep -rnE '\b(system|popen|fork|vfork|execl|execlp|execle|execv|execvp|execve|posix_spawn|dlopen)\s*\(' libs/ ; then
@@ -105,7 +109,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(svlang 0.6 CONFIG REQUIRED)
 add_executable(consumer main.cpp)
-target_link_libraries(consumer PRIVATE sv::kdb sv::ir_power sv::ir_rtl sv::sema sv::syntax sv::base)
+target_link_libraries(consumer PRIVATE sv::lsp sv::lint sv::kdb sv::ir_power sv::ir_rtl sv::sema sv::syntax sv::base)
 EOF
 cat > "${TMP_STAGE}/consumer/main.cpp" <<'EOF'
 #include "sv/base/context.hpp"
@@ -115,6 +119,8 @@ cat > "${TMP_STAGE}/consumer/main.cpp" <<'EOF'
 #include "sv/ir_rtl/emit.hpp"
 #include "sv/ir_rtl/lower.hpp"
 #include "sv/kdb/kdb.hpp"
+#include "sv/lint/linter.hpp"
+#include "sv/lsp/server.hpp"
 #include "sv/sema/elab.hpp"
 #include "sv/syntax/parser.hpp"
 #include "sv/syntax/source.hpp"
@@ -141,8 +147,12 @@ int main() {
   auto bytes = sv::kdb::SerializeKdb(snap);
   if (!bytes.has_value()) return 1;
   auto roundtrip = sv::kdb::DeserializeKdb(*bytes);
+  auto lint_res = sv::lint::LintBuffer("t.sv", "module t(output reg q); endmodule\n");
+  sv::lsp::LspServer lsp;
+  auto init = lsp.HandleJsonRpc(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
   return (v.has_value() && v->ToU64() == 0x5au && st.Contains(sv::SignalId(0)) &&
-          elab->TotalInstances() == 1 && btor.has_value() && roundtrip.has_value())
+          elab->TotalInstances() == 1 && btor.has_value() && roundtrip.has_value() &&
+          !lint_res.findings.empty() && !init.empty())
              ? 0
              : 1;
 }

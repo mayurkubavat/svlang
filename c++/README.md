@@ -1,31 +1,35 @@
-# `svlang/c++` — Pure C++23 Shared SystemVerilog Compiler & EDA Spine
+# `svlang/c++` — Pure C++23 Side-by-Side Shared EDA Spine
 
-Side-by-side C++23 implementation (`-std=c++23 -fno-exceptions -fno-rtti`, zero third-party runtime dependencies across `sv::base`, `sv::syntax`, `sv::sema`, and `sv::ir_rtl`) living alongside the shipping Rust `crates/` workspace on `svlang`'s `main` branch.
+`svlang/c++` is the pure-C++23 (`-std=c++23 -fno-exceptions -fno-rtti`, **zero third-party runtime dependencies**) shared SystemVerilog compiler & EDA spine living side-by-side with the Rust `crates/` workspace on `main`, packaged and consumed via **`find_package(svlang 0.6 CONFIG REQUIRED)`**.
 
-## Targets (Tiered Acyclic Spine)
+## Exported CMake Libraries (`find_package(svlang 0.6 CONFIG REQUIRED)`)
+Strict acyclic DAG enforced by `c++/scripts/gate.sh` and `CMAKE_VERIFY_INTERFACE_HEADER_SETS=ON`:
 
-- **`sv::base`** (Stage 0 — live): Contiguous bump-pointer `Arena`, dense 32-bit `StrongId<Tag>`, zero-exception `Result<T>` / `Error` / `SV_TRY` / `SV_CHECK`, `Format`, O(1) epoch-reset `SideTable<Id, Value>`, `Context`, multi-diagnostic engine (human / JSON / SARIF v2.1.0), and planar IEEE 1800-2023 4-state `Logic4`.
-- **`sv::syntax`** (Stage 1 — live): `SourceManager`, IEEE 1800-2023 §5 lexical scanner with optional lossless token trivia (`LexOptions::capture_trivia` + `ReconstructSource`), §22 preprocessor (`define`/`include`/`ifdef`/`timescale` + macro expansion stacks), AST, and recursive-descent + Pratt parser (`ParseTokens` / `ParseSourceString`).
-- **`sv::sema`** (Stage 1 — live): Compile-time constant & const-function evaluator, packed struct/union/enum layout resolver, `generate` unroller, class specialization & hierarchy elaborator (`Elaborate` → `ElaboratedDesign`).
-- **`sv::ir_rtl`** (Stage 2A — live): Format-neutral word-level RTL `Netlist` IR, C++23 concept-based `PassManager` (`ConstantFoldPass`, `BlastMemoriesPass`, `DeadCodeElimPass`, `VerifyTopologyPass`), `LowerToNetlist`, and deterministic emitters (`DumpNetlist`, `EmitBtor2`, `EmitAigerAscii`, `EmitYosysJson`).
-- **`svlang-cpp`** (CLI): Standalone parity & inspection driver (`check [--netlist]`, `hier`, `lex --trivia`, `netlist`, `btor2`, `aiger`, `yosys`).
+1. **`sv::base`** (`libs/sv_base/`): Strongly-typed IDs, `Result<T>`/`Error`, `Arena`, O(1) epoch-reset `SideTable`, `Context`, `Logic4` arbitrary-width 4-state bit-vectors, `sv::Format`, and zero-dependency RFC 8259 JSON/SARIF diagnostics.
+2. **`sv::syntax`** (`libs/sv_syntax/`): `SourceManager`, IEEE §5 `Lexer` with optional lossless token trivia (`LexOptions::capture_trivia` + `ReconstructSource`), §22 `Preprocessor`, AST, and recursive-descent + Pratt `Parser`.
+3. **`sv::sema`** (`libs/sv_sema/`): Constant evaluator, const-function evaluator, packed struct/union/enum layout resolver, `generate` unroller, class specialization & hierarchy elaborator (`Elaborate`).
+4. **`sv::ir_rtl`** (`libs/sv_ir_rtl/`): Word-level SSA `Netlist`, C++23 concept-based `PassManager` (`ConstantFoldPass`, `BlastMemoriesPass`, `DeadCodeElimPass`, `VerifyTopologyPass`), `LowerToNetlist` (57/57 `netlist_gate.py`), and deterministic `DumpNetlist` / `EmitBtor2` / `EmitAigerAscii` / `EmitYosysJson`.
+5. **`sv::ir_power`** (`libs/sv_ir_power/`): IEEE 1801-2024 (UPF 3.1) parser, `PowerIntent` IR, static LP checker (`LP-DOM-001/002`, `LP-SW-001`, `LP-ISO-001/002`, `LP-RET-001`), and deterministic JSON exporter.
+6. **`sv::kdb`** (`libs/sv_kdb/`): FNV-1a 64-bit checksummed `.svkdb` v1 binary persistence, zero-FFI `informal` compiled formal bundle emitter (`design.{btor2,aag,svkdb}`, `power_intent.json`, `manifest.json`), and BTOR2 counterexample witness parser + deterministic `sv++` replay testbench generator.
+7. **`sv::lint`** (`libs/sv_lint/`): Thread-safe per-session static linter (`DOM-GRP-NNN` taxonomy, prefix wildcard selectors, inline & scoped block waivers, safe `--fix` text-edit engine, and Wave-1 native C++23 rule pack).
+8. **`sv::lsp`** (`libs/sv_lsp/`): Zero-dependency LSP 3.17 JSON-RPC 2.0 server (`initialize`, `didOpen`/`didChange`/`didClose`, live `publishDiagnostics`, `documentSymbol`, `definition`, `hover`, `codeAction` quick-fixes, and `svlang/status`).
 
-## Build, Test & Install
-
+## CLI (`svlang-cpp`)
 ```bash
-cd c++
-./scripts/gate.sh                              # format, DAG, dev + header sets, clang-tidy, ASan/UBSan, TSan, release, find_package smoke test
-python3 scripts/diff_rust_gate.py              # differential parity gate vs Rust svlang
-
-# Install as a standalone release package:
-cmake --preset release
-cmake --build --preset release
-cmake --install build/release --prefix /usr/local
+svlang-cpp check [--netlist] [--blast-memories N] [--allow-four-state-ops] [--tristate-checks] <files...>
+svlang-cpp hier|lex [--trivia]|netlist|btor2|aiger|yosys <files...>
+svlang-cpp upf-check <file.upf>
+svlang-cpp kdb-save <file.sv> -o design.svkdb [--upf file.upf]
+svlang-cpp kdb-info design.svkdb
+svlang-cpp formal-bundle <file.sv> -o bundle_dir [--upf file.upf]
+svlang-cpp cex-replay design.svkdb witness.btor2 [-o replay_tb.sv]
+svlang-cpp lint [--fix] [--rule SEL] [--ignore SEL] [--json] <files...>
+svlang-cpp lsp
 ```
 
-## Consuming via `find_package(svlang CONFIG)`
-
-```cmake
-find_package(svlang 0.6 CONFIG REQUIRED)
-target_link_libraries(my_tool PRIVATE sv::ir_rtl sv::sema sv::syntax sv::base)
+## Verification
+```bash
+./c++/scripts/gate.sh                                                      # 6-stage gate (fmt, DAG, dev+headers, clang-tidy, ASan/UBSan, TSan, Release, find_package)
+python3 c++/scripts/diff_rust_gate.py                                      # Differential parity vs Rust svlang + lossless trivia check
+SVLANG=c++/build/release/apps/svlang_cpp/svlang-cpp python3 tools/gates/netlist_gate.py
 ```

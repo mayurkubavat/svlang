@@ -13,6 +13,8 @@
 #include "sv/ir_rtl/emit.hpp"
 #include "sv/ir_rtl/lower.hpp"
 #include "sv/kdb/kdb.hpp"
+#include "sv/lint/linter.hpp"
+#include "sv/lsp/server.hpp"
 #include "sv/sema/elab.hpp"
 #include "sv/syntax/lexer.hpp"
 #include "sv/syntax/parser.hpp"
@@ -67,16 +69,24 @@ int main(int argc, char** argv) {
   if (subcmd != "check" && subcmd != "hier" && subcmd != "lex" && subcmd != "netlist" &&
       subcmd != "btor2" && subcmd != "aiger" && subcmd != "yosys" && subcmd != "upf-check" &&
       subcmd != "kdb-save" && subcmd != "kdb-info" && subcmd != "formal-bundle" &&
-      subcmd != "cex-replay") {
+      subcmd != "cex-replay" && subcmd != "lint" && subcmd != "lsp") {
     std::fprintf(stderr, "svlang-cpp: unknown subcommand '%s'\n", argv[1]);
     PrintUsage();
     return static_cast<int>(sv::ExitCode::kUsage);
+  }
+
+  if (subcmd == "lsp") {
+    sv::lsp::LspServer server;
+    return server.RunStdio();
   }
 
   sv::syntax::SourceManager sources;
   sv::syntax::PreprocessOptions pp_opts;
   sv::sema::ElaborateOptions elab_opts;
   sv::ir_rtl::LowerOptions lower_opts;
+  sv::lint::LintOptions lint_opts;
+  bool do_fix = false;
+  bool lint_json = false;
   sv::DiagnosticFormat diag_fmt = sv::DiagnosticFormat::kHuman;
   bool verify_trivia = false;
   bool do_netlist = (subcmd == "netlist" || subcmd == "btor2" || subcmd == "aiger" ||
@@ -127,6 +137,14 @@ int main(int argc, char** argv) {
       upf_path = argv[++i];
     } else if (arg == "-o" && i + 1 < argc) {
       out_path = argv[++i];
+    } else if (arg == "--rule" && i + 1 < argc) {
+      lint_opts.select.emplace_back(argv[++i]);
+    } else if (arg == "--ignore" && i + 1 < argc) {
+      lint_opts.ignore.emplace_back(argv[++i]);
+    } else if (arg == "--fix") {
+      do_fix = true;
+    } else if (arg == "--json") {
+      lint_json = true;
     } else if (arg == "--trivia") {
       verify_trivia = true;
     } else if (arg.starts_with("--diag-format=")) {
@@ -142,6 +160,49 @@ int main(int argc, char** argv) {
     } else {
       files.emplace_back(argv[i]);
     }
+  }
+
+  if (subcmd == "lint") {
+    if (files.empty()) {
+      std::fputs("svlang-cpp lint: no input files\n", stderr);
+      return static_cast<int>(sv::ExitCode::kUsage);
+    }
+    sv::lint::LintResult combined;
+    for (const auto& fpath : files) {
+      auto res = sv::lint::LintFile(fpath, lint_opts);
+      if (!res.has_value()) {
+        std::fprintf(stderr, "%s\n", res.error().Format().c_str());
+        return 1;
+      }
+      if (do_fix && !res->findings.empty()) {
+        std::ifstream ifs(fpath);
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        const std::string orig = ss.str();
+        const std::string fixed = sv::lint::ApplySafeFixes(orig, res->findings);
+        if (fixed != orig) {
+          std::ofstream ofs(fpath, std::ios::binary | std::ios::trunc);
+          ofs.write(fixed.data(), static_cast<std::streamsize>(fixed.size()));
+        }
+      }
+      combined.waived_count += res->waived_count;
+      combined.error_count += res->error_count;
+      combined.warning_count += res->warning_count;
+      for (auto& f : res->findings) {
+        combined.findings.push_back(std::move(f));
+      }
+    }
+    if (lint_json) {
+      const std::string j = sv::lint::RenderLintJson(combined);
+      std::fwrite(j.data(), 1, j.size(), stdout);
+    } else {
+      for (const auto& f : combined.findings) {
+        const char* sev = (f.severity == sv::lint::LintSeverity::kError) ? "error" : "warning";
+        std::fprintf(stdout, "%s:%u:%u: %s[%s]: %s\n", f.file.c_str(), f.line, f.column, sev,
+                     f.rule_id.c_str(), f.message.c_str());
+      }
+    }
+    return combined.error_count > 0 ? 1 : 0;
   }
 
   if (subcmd == "kdb-info") {
