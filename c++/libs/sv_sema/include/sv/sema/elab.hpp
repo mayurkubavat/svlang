@@ -104,6 +104,8 @@ struct ResolvedType {
   uint32_t tag_width = 0;
   uint32_t tag_lsb = 0;
   uint32_t packed_elem_width = 0;  ///< Non-zero for multi-dim packed vectors (`logic [3:0][7:0]`).
+  std::vector<std::pair<int32_t, int32_t>>
+      packed_dims;  ///< Resolved `(msb, lsb)` per packed dimension, outer to inner.
   std::string
       type_name;  ///< Preserved for `class`, `interface`, `semaphore`, `mailbox`, `process`.
   std::string modport_name;

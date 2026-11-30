@@ -112,6 +112,7 @@ class RtlLowerer {
     bool four_state = true;
     bool is_net = false;
     uint32_t packed_elem_width = 0;
+    std::vector<std::pair<int32_t, int32_t>> packed_dims;
     std::vector<sema::ResolvedStructField> struct_fields;
     PortDir port_dir = PortDir::kNone;
     ValueId value = ValueId::Invalid();
@@ -131,6 +132,7 @@ class RtlLowerer {
     const sema::GenerateContext* gen_ctx = nullptr;
     std::string target_key;
     const Expr* rhs = nullptr;
+    std::string source_key;  ///< Direct signal-to-signal link (e.g., child output port slice).
     std::optional<std::pair<uint32_t, uint32_t>> bit_slice;
     SourceLoc loc = SourceLoc::Unknown();
   };
@@ -142,6 +144,19 @@ class RtlLowerer {
     std::vector<std::string> targets;
   };
 
+  struct SeqProcess {
+    const sema::ElaboratedInstance* inst = nullptr;
+    const sema::GenerateContext* gen_ctx = nullptr;
+    const ProcessDecl* proc = nullptr;
+  };
+
+  struct PackedRangeTarget {
+    std::string base_name;
+    std::string key;
+    uint32_t hi = 0;
+    uint32_t lo = 0;
+  };
+
   std::unexpected<Error> Fail(std::string msg, SourceLoc loc = SourceLoc::Unknown()) const {
     if (diags_ != nullptr) {
       diags_->EmitError(DiagnosticCode::kElabGeneral, msg, DiagnosticSpan::FromSourceLoc(loc));
@@ -151,6 +166,93 @@ class RtlLowerer {
 
   static std::string QualKey(const sema::ElaboratedInstance& inst, std::string_view name) {
     return inst.full_path + "." + std::string(name);
+  }
+
+  /// Resolves an unqualified signal name inside the active `generate` scope hierarchy first,
+  /// falling back to the module-level signal key.
+  [[nodiscard]] std::string ResolveScopedKey(const sema::ElaboratedInstance& inst,
+                                             std::string_view name) const {
+    if (cur_gen_ctx_ != nullptr && !cur_gen_ctx_->prefix.empty()) {
+      std::string_view pref = cur_gen_ctx_->prefix;
+      while (!pref.empty()) {
+        const std::string cand = inst.full_path + "." + std::string(pref) + "." + std::string(name);
+        if (signals_.contains(cand)) {
+          return cand;
+        }
+        const size_t dot = pref.rfind('.');
+        if (dot == std::string_view::npos) {
+          break;
+        }
+        pref = pref.substr(0, dot);
+      }
+    }
+    return QualKey(inst, name);
+  }
+
+  /// Resolves a chained constant `IndexExpr` (`sig[i]`, `sig[i][k]`, ...) into its exact
+  /// flat bit range `[hi:lo]` on a packed vector or multi-dimensional packed array.
+  [[nodiscard]] std::optional<PackedRangeTarget> ResolvePackedIndexRange(
+      const sema::ElaboratedInstance& inst, const Expr* e) const {
+    std::vector<const Expr*> idx_exprs;
+    const Expr* cur = e;
+    while (cur != nullptr) {
+      if (const auto* ix = std::get_if<IndexExpr>(&cur->node); ix != nullptr) {
+        idx_exprs.push_back(ix->index.get());
+        cur = ix->base.get();
+      } else {
+        break;
+      }
+    }
+    if (idx_exprs.empty() || cur == nullptr) {
+      return std::nullopt;
+    }
+    const auto* bid = std::get_if<IdentExpr>(&cur->node);
+    if (bid == nullptr) {
+      return std::nullopt;
+    }
+    const std::string key = ResolveScopedKey(inst, bid->name);
+    const auto it = signals_.find(key);
+    if (it == signals_.end() || it->second.mem_id.has_value()) {
+      return std::nullopt;
+    }
+    const SignalInfo& si = it->second;
+    std::ranges::reverse(idx_exprs);
+
+    // Compute bit offset outer-to-inner across `si.packed_dims`.
+    uint32_t rem_width = si.width == 0 ? 1u : si.width;
+    uint32_t offset = 0;
+    for (size_t d = 0; d < idx_exprs.size(); ++d) {
+      const auto cv = TryEvalConstI64(inst, idx_exprs[d]);
+      if (!cv.has_value()) {
+        return std::nullopt;
+      }
+      uint32_t span = rem_width;
+      auto d_msb = static_cast<int32_t>(rem_width - 1u);
+      int32_t d_lsb = 0;
+      if (d < si.packed_dims.size()) {
+        d_msb = si.packed_dims[d].first;
+        d_lsb = si.packed_dims[d].second;
+        span = static_cast<uint32_t>(std::abs(d_msb - d_lsb) + 1);
+      } else if (d == 0 && si.packed_elem_width > 0 && si.width >= si.packed_elem_width) {
+        span = si.width / si.packed_elem_width;
+      }
+      if (span == 0) {
+        return std::nullopt;
+      }
+      const uint32_t stride = std::max<uint32_t>(1u, rem_width / span);
+      int64_t norm = (d_msb >= d_lsb) ? (*cv - d_lsb) : (d_lsb - *cv);
+      if (norm < 0 || std::cmp_greater_equal(norm, span)) {
+        return std::nullopt;
+      }
+      offset += static_cast<uint32_t>(norm) * stride;
+      rem_width = stride;
+    }
+    return PackedRangeTarget{
+        .base_name = bid->name,
+        .key = key,
+        .hi = offset + rem_width - 1u,
+        .lo = offset,
+    };
   }
 
   Status RegisterHierarchy(const sema::ElaboratedInstance& inst, bool is_root) {
@@ -171,6 +273,7 @@ class RtlLowerer {
       info.four_state = s.type.four_state;
       info.is_net = (s.type.net_kind != syntax::NetKind::kNone);
       info.packed_elem_width = s.type.packed_elem_width;
+      info.packed_dims = s.type.packed_dims;
       info.struct_fields = s.type.struct_fields;
       info.port_dir = s.port_dir;
       info.loc = s.loc;
@@ -311,7 +414,7 @@ class RtlLowerer {
       return;
     }
     if (const auto* id = std::get_if<IdentExpr>(&e->node); id != nullptr) {
-      const std::string key = QualKey(inst, id->name);
+      const std::string key = ResolveScopedKey(inst, id->name);
       uint32_t hi = 0;
       if (auto it = signals_.find(key); it != signals_.end() && it->second.width > 0) {
         hi = it->second.width - 1u;
@@ -328,18 +431,14 @@ class RtlLowerer {
       }
       CollectLhsExprRanges(inst, sl->base.get(), out);
     } else if (const auto* idx = std::get_if<IndexExpr>(&e->node); idx != nullptr) {
+      if (auto pr = ResolvePackedIndexRange(inst, e); pr.has_value()) {
+        out[pr->base_name].emplace_back(pr->hi, pr->lo);
+        return;
+      }
       if (const auto* bid = std::get_if<IdentExpr>(&idx->base->node); bid != nullptr) {
-        const std::string key = QualKey(inst, bid->name);
+        const std::string key = ResolveScopedKey(inst, bid->name);
         if (auto it = signals_.find(key); it != signals_.end() && it->second.mem_id.has_value()) {
           out[bid->name].emplace_back(it->second.width > 0 ? it->second.width - 1u : 0u, 0u);
-          return;
-        }
-        if (auto bi = TryEvalConstI64(inst, idx->index.get()); bi.has_value() && *bi >= 0) {
-          const uint32_t elem_w = (signals_.contains(key) && signals_.at(key).packed_elem_width > 0)
-                                      ? signals_.at(key).packed_elem_width
-                                      : 1u;
-          const auto lo = static_cast<uint32_t>(*bi) * elem_w;
-          out[bid->name].emplace_back(lo + elem_w - 1u, lo);
           return;
         }
       }
@@ -397,7 +496,7 @@ class RtlLowerer {
         continue;
       }
       if (const auto* id = std::get_if<IdentExpr>(&ca->lhs->node); id != nullptr) {
-        const std::string key = QualKey(inst, id->name);
+        const std::string key = ResolveScopedKey(inst, id->name);
         auto it = signals_.find(key);
         if (it == signals_.end()) {
           return Fail(sv::Format("undeclared signal '{}' in continuous assign", id->name), ca->loc);
@@ -423,7 +522,7 @@ class RtlLowerer {
         });
       } else if (const auto* sl = std::get_if<SliceExpr>(&ca->lhs->node); sl != nullptr) {
         if (const auto* bid = std::get_if<IdentExpr>(&sl->base->node); bid != nullptr) {
-          const std::string key = QualKey(inst, bid->name);
+          const std::string key = ResolveScopedKey(inst, bid->name);
           auto it = signals_.find(key);
           if (it == signals_.end()) {
             return Fail(sv::Format("undeclared signal '{}' in slice assign", bid->name), ca->loc);
@@ -450,29 +549,26 @@ class RtlLowerer {
           });
         }
       } else if (const auto* idx = std::get_if<IndexExpr>(&ca->lhs->node); idx != nullptr) {
-        if (const auto* bid = std::get_if<IdentExpr>(&idx->base->node); bid != nullptr) {
-          const std::string key = QualKey(inst, bid->name);
+        if (auto pr = ResolvePackedIndexRange(inst, ca->lhs.get()); pr.has_value()) {
+          SignalInfo& si = signals_.at(pr->key);
+          SV_RETURN_IF_ERROR(RecordBitRangeDriver(si, pr->hi, pr->lo, ca->loc));
+          comb_drivers_.push_back(CombDriver{
+              .inst = &inst,
+              .gen_ctx = gctx,
+              .target_key = pr->key,
+              .rhs = ca->rhs.get(),
+              .bit_slice = std::pair<uint32_t, uint32_t>{pr->hi, pr->lo},
+              .loc = ca->loc,
+          });
+        } else if (const auto* bid = std::get_if<IdentExpr>(&idx->base->node); bid != nullptr) {
+          const std::string key = ResolveScopedKey(inst, bid->name);
           auto it = signals_.find(key);
           if (it == signals_.end()) {
             return Fail(sv::Format("undeclared signal '{}' in index assign", bid->name), ca->loc);
           }
-          auto bit_v = TryEvalConstI64(inst, idx->index.get());
-          if (!bit_v.has_value() || *bit_v < 0) {
+          if (!it->second.mem_id.has_value()) {
             return Fail("non-constant bit index on continuous assign LHS", ca->loc);
           }
-          SignalInfo& si = it->second;
-          const uint32_t elem_w = si.packed_elem_width > 0 ? si.packed_elem_width : 1u;
-          const auto lo = static_cast<uint32_t>(*bit_v) * elem_w;
-          const uint32_t hi = lo + elem_w - 1u;
-          SV_RETURN_IF_ERROR(RecordBitRangeDriver(si, hi, lo, ca->loc));
-          comb_drivers_.push_back(CombDriver{
-              .inst = &inst,
-              .gen_ctx = gctx,
-              .target_key = key,
-              .rhs = ca->rhs.get(),
-              .bit_slice = std::pair<uint32_t, uint32_t>{hi, lo},
-              .loc = ca->loc,
-          });
         }
       }
     }
@@ -497,7 +593,7 @@ class RtlLowerer {
       CollectAssignedLhsRanges(inst, proc->body.get(), lhs_ranges);
       const bool clocked = IsClockedProcess(*proc);
       for (const auto& [lname, ranges] : lhs_ranges) {
-        const std::string key = QualKey(inst, lname);
+        const std::string key = ResolveScopedKey(inst, lname);
         auto it = signals_.find(key);
         if (it == signals_.end()) {
           continue;  // Local variable inside block.
@@ -533,14 +629,14 @@ class RtlLowerer {
         }
       }
       if (clocked) {
-        seq_processes_.emplace_back(&inst, proc);
+        seq_processes_.push_back(SeqProcess{.inst = &inst, .gen_ctx = gctx, .proc = proc});
       } else {
         CombProcess cp;
         cp.inst = &inst;
         cp.gen_ctx = gctx;
         cp.proc = proc;
         for (const auto& [lname, _] : lhs_ranges) {
-          const std::string key = QualKey(inst, lname);
+          const std::string key = ResolveScopedKey(inst, lname);
           if (signals_.contains(key)) {
             cp.targets.push_back(key);
           }
@@ -562,6 +658,8 @@ class RtlLowerer {
 
   Status StitchChildPorts(const sema::ElaboratedInstance& parent,
                           const sema::ElaboratedInstance& child, const ModuleInstDecl& inst_ast) {
+    const sema::GenerateContext* gctx = child.gen_ctx.get();
+    GenCtxGuard guard(cur_gen_ctx_, gctx);
     for (size_t i = 0; i < inst_ast.port_conns.size(); ++i) {
       const NamedConn& conn = inst_ast.port_conns[i];
       if (conn.is_unconnected || conn.is_wildcard) {
@@ -589,21 +687,57 @@ class RtlLowerer {
       if (cport->port_dir == PortDir::kInput) {
         comb_drivers_.push_back(CombDriver{
             .inst = &parent,
+            .gen_ctx = gctx,
             .target_key = ckey,
             .rhs = actual,
+            .source_key = {},
             .bit_slice = std::nullopt,
             .loc = inst_ast.loc,
         });
       } else if (cport->port_dir == PortDir::kOutput) {
         if (const auto* pid = std::get_if<IdentExpr>(&actual->node); pid != nullptr) {
-          const std::string pkey = QualKey(parent, pid->name);
+          const std::string pkey = ResolveScopedKey(parent, pid->name);
           if (signals_.contains(pkey)) {
             child_output_links_[pkey] = ckey;
+          }
+        } else if (auto pr = ResolvePackedIndexRange(parent, actual); pr.has_value()) {
+          SignalInfo& si = signals_.at(pr->key);
+          SV_RETURN_IF_ERROR(RecordBitRangeDriver(si, pr->hi, pr->lo, inst_ast.loc));
+          comb_drivers_.push_back(CombDriver{
+              .inst = &parent,
+              .gen_ctx = gctx,
+              .target_key = pr->key,
+              .rhs = nullptr,
+              .source_key = ckey,
+              .bit_slice = std::pair<uint32_t, uint32_t>{pr->hi, pr->lo},
+              .loc = inst_ast.loc,
+          });
+        } else if (const auto* sl = std::get_if<SliceExpr>(&actual->node); sl != nullptr) {
+          if (const auto* bid = std::get_if<IdentExpr>(&sl->base->node); bid != nullptr) {
+            const std::string pkey = ResolveScopedKey(parent, bid->name);
+            auto hi_v = TryEvalConstI64(parent, sl->lhs.get());
+            auto lo_v = TryEvalConstI64(parent, sl->rhs.get());
+            if (signals_.contains(pkey) && hi_v.has_value() && lo_v.has_value() && *hi_v >= *lo_v &&
+                *lo_v >= 0) {
+              const auto hi = static_cast<uint32_t>(*hi_v);
+              const auto lo = static_cast<uint32_t>(*lo_v);
+              SignalInfo& si = signals_.at(pkey);
+              SV_RETURN_IF_ERROR(RecordBitRangeDriver(si, hi, lo, inst_ast.loc));
+              comb_drivers_.push_back(CombDriver{
+                  .inst = &parent,
+                  .gen_ctx = gctx,
+                  .target_key = pkey,
+                  .rhs = nullptr,
+                  .source_key = ckey,
+                  .bit_slice = std::pair<uint32_t, uint32_t>{hi, lo},
+                  .loc = inst_ast.loc,
+              });
+            }
           }
         }
       } else if (cport->port_dir == PortDir::kInout) {
         if (const auto* pid = std::get_if<IdentExpr>(&actual->node); pid != nullptr) {
-          const std::string pkey = QualKey(parent, pid->name);
+          const std::string pkey = ResolveScopedKey(parent, pid->name);
           if (signals_.contains(pkey)) {
             inout_links_[ckey] = pkey;
           }
@@ -710,6 +844,18 @@ class RtlLowerer {
       }
       SV_RETURN_IF_ERROR(ResolveSignalValue(key, si.loc));
     }
+
+    // Execute assertion/check-only combinational processes that assign no signals.
+    for (const CombProcess& cp : comb_processes_) {
+      if (!cp.targets.empty() || cp.proc == nullptr) {
+        continue;
+      }
+      std::unordered_map<std::string, ValueId> env;
+      const ValueId one = nl_.AddConstU64(1, 1, false, cp.proc->loc);
+      GenCtxGuard guard(cur_gen_ctx_, cp.gen_ctx);
+      SV_RETURN_IF_ERROR(
+          ExecStmt(*cp.inst, cp.proc->body.get(), one, env, /*is_seq=*/false, std::nullopt));
+    }
     return OkStatus();
   }
 
@@ -743,7 +889,9 @@ class RtlLowerer {
       resolving_bits_.insert({key, b});
     }
     ValueId rhs_v = ValueId::Invalid();
-    {
+    if (!owner->source_key.empty()) {
+      SV_ASSIGN_OR_RETURN(rhs_v, ResolveSignalValue(owner->source_key, owner->loc));
+    } else {
       GenCtxGuard guard(cur_gen_ctx_, owner->gen_ctx);
       SV_ASSIGN_OR_RETURN(rhs_v, LowerExpr(*owner->inst, owner->rhs, {}));
     }
@@ -784,44 +932,59 @@ class RtlLowerer {
     resolving_.insert(key);
 
     ValueId resolved = ValueId::Invalid();
+    const auto dit = drivers_by_target_.find(key);
+    const bool has_drivers = (dit != drivers_by_target_.end() && !dit->second.empty());
+    const auto pit = comb_procs_by_target_.find(key);
+    const bool has_comb_procs = (pit != comb_procs_by_target_.end() && !pit->second.empty());
+
     if (const auto lit = child_output_links_.find(key); lit != child_output_links_.end()) {
       SV_ASSIGN_OR_RETURN(resolved, ResolveSignalValue(lit->second, loc));
       resolved = nl_.Resize(resolved, si.width, si.is_signed, loc);
-    } else if (const auto dit = drivers_by_target_.find(key);
-               dit != drivers_by_target_.end() && !dit->second.empty()) {
-      if (dit->second.size() == 1 && !dit->second[0]->bit_slice.has_value()) {
-        const CombDriver* drv = dit->second[0];
-        GenCtxGuard guard(cur_gen_ctx_, drv->gen_ctx);
-        SV_ASSIGN_OR_RETURN(ValueId rhs_v, LowerExpr(*drv->inst, drv->rhs, {}));
-        resolved = nl_.Resize(rhs_v, si.width, si.is_signed, drv->loc);
+    } else if (has_drivers || has_comb_procs) {
+      ValueId base_val = nl_.AddConstU64(si.width, 0, si.is_signed, si.loc);
+      if (has_drivers) {
+        if (dit->second.size() == 1 && !dit->second[0]->bit_slice.has_value()) {
+          const CombDriver* drv = dit->second[0];
+          ValueId rhs_v = ValueId::Invalid();
+          if (!drv->source_key.empty()) {
+            SV_ASSIGN_OR_RETURN(rhs_v, ResolveSignalValue(drv->source_key, drv->loc));
+          } else {
+            GenCtxGuard guard(cur_gen_ctx_, drv->gen_ctx);
+            SV_ASSIGN_OR_RETURN(rhs_v, LowerExpr(*drv->inst, drv->rhs, {}));
+          }
+          base_val = nl_.Resize(rhs_v, si.width, si.is_signed, drv->loc);
+        } else {
+          // Slice-assembled continuous assignment vector (lazy per-bit resolution).
+          SV_ASSIGN_OR_RETURN(base_val, ResolveSignalSlice(key, si.width - 1u, 0u, loc));
+        }
+      }
+      if (has_comb_procs) {
+        std::unordered_map<std::string, ValueId> env;
+        env[key] = base_val;
+        for (const CombProcess* cp : pit->second) {
+          for (const std::string& tgt : cp->targets) {
+            if (!env.contains(tgt)) {
+              const SignalInfo& tsi = signals_.at(tgt);
+              env[tgt] = tsi.value.IsValid()
+                             ? tsi.value
+                             : nl_.AddConstU64(tsi.width, 0, tsi.is_signed, tsi.loc);
+            }
+          }
+          const ValueId one = nl_.AddConstU64(1, 1, false, cp->proc->loc);
+          GenCtxGuard guard(cur_gen_ctx_, cp->gen_ctx);
+          SV_RETURN_IF_ERROR(
+              ExecStmt(*cp->inst, cp->proc->body.get(), one, env, /*is_seq=*/false, std::nullopt));
+          for (const std::string& tgt : cp->targets) {
+            if (auto eit = env.find(tgt); eit != env.end()) {
+              SignalInfo& tsi = signals_.at(tgt);
+              tsi.value = nl_.Resize(eit->second, tsi.width, tsi.is_signed, tsi.loc);
+            }
+          }
+        }
+        resolved = si.value;
       } else {
-        // Slice-assembled continuous assignment vector (lazy per-bit resolution).
-        SV_ASSIGN_OR_RETURN(resolved, ResolveSignalSlice(key, si.width - 1u, 0u, loc));
+        resolved = base_val;
       }
-    } else if (const auto pit = comb_procs_by_target_.find(key);
-               pit != comb_procs_by_target_.end() && !pit->second.empty()) {
-      std::unordered_map<std::string, ValueId> env;
-      env[key] = nl_.AddConstU64(si.width, 0, si.is_signed, si.loc);
-      for (const CombProcess* cp : pit->second) {
-        for (const std::string& tgt : cp->targets) {
-          if (!env.contains(tgt)) {
-            const SignalInfo& tsi = signals_.at(tgt);
-            env[tgt] = tsi.value.IsValid() ? tsi.value
-                                           : nl_.AddConstU64(tsi.width, 0, tsi.is_signed, tsi.loc);
-          }
-        }
-        const ValueId one = nl_.AddConstU64(1, 1, false, cp->proc->loc);
-        GenCtxGuard guard(cur_gen_ctx_, cp->gen_ctx);
-        SV_RETURN_IF_ERROR(
-            ExecStmt(*cp->inst, cp->proc->body.get(), one, env, /*is_seq=*/false, std::nullopt));
-        for (const std::string& tgt : cp->targets) {
-          if (auto eit = env.find(tgt); eit != env.end()) {
-            SignalInfo& tsi = signals_.at(tgt);
-            tsi.value = nl_.Resize(eit->second, tsi.width, tsi.is_signed, tsi.loc);
-          }
-        }
-      }
-      resolved = si.value;
     } else if (const auto iit = initial_values_.find(key); iit != initial_values_.end()) {
       resolved = nl_.AddConst(iit->second, si.loc);
     } else {
@@ -843,8 +1006,9 @@ class RtlLowerer {
       }
     }
 
-    for (const auto& [inst, proc] : seq_processes_) {
-      SV_RETURN_IF_ERROR(LowerClockedProcess(*inst, *proc));
+    for (const SeqProcess& sp : seq_processes_) {
+      GenCtxGuard guard(cur_gen_ctx_, sp.gen_ctx);
+      SV_RETURN_IF_ERROR(LowerClockedProcess(*sp.inst, *sp.proc));
     }
 
     if (opts_.tristate_checks) {
@@ -950,7 +1114,7 @@ class RtlLowerer {
     std::set<std::string> targets;
     CollectAssignedLhsNames(body, targets);
     for (const std::string& t : targets) {
-      const std::string key = QualKey(inst, t);
+      const std::string key = ResolveScopedKey(inst, t);
       if (auto it = signals_.find(key); it != signals_.end()) {
         if (const auto sid = it->second.state_id; sid.has_value()) {
           env[key] = nl_.states[sid->Index()].value_id;
@@ -974,7 +1138,7 @@ class RtlLowerer {
         SV_RETURN_IF_ERROR(ExecStmt(inst, ifs->then_branch.get(), one, rst_env, true, clk));
         SV_RETURN_IF_ERROR(ExecStmt(inst, ifs->else_branch.get(), one, sync_env, true, clk));
         for (const std::string& t : targets) {
-          const std::string key = QualKey(inst, t);
+          const std::string key = ResolveScopedKey(inst, t);
           auto it = signals_.find(key);
           if (it == signals_.end()) {
             continue;
@@ -999,7 +1163,7 @@ class RtlLowerer {
     const ValueId one = nl_.AddConstU64(1, 1, false, proc.loc);
     SV_RETURN_IF_ERROR(ExecStmt(inst, body, one, env, /*is_seq=*/true, clk));
     for (const std::string& t : targets) {
-      const std::string key = QualKey(inst, t);
+      const std::string key = ResolveScopedKey(inst, t);
       auto it = signals_.find(key);
       if (it == signals_.end()) {
         continue;
@@ -1226,7 +1390,7 @@ class RtlLowerer {
       return OkStatus();
     }
     if (const auto* id = std::get_if<IdentExpr>(&lhs->node); id != nullptr) {
-      const std::string key = QualKey(inst, id->name);
+      const std::string key = ResolveScopedKey(inst, id->name);
       const bool is_sig = signals_.contains(key);
       const std::string env_key = is_sig ? key : id->name;
       ValueId final_rhs = rhs_v;
@@ -1243,7 +1407,7 @@ class RtlLowerer {
     }
     if (const auto* idx = std::get_if<IndexExpr>(&lhs->node); idx != nullptr) {
       if (const auto* bid = std::get_if<IdentExpr>(&idx->base->node); bid != nullptr) {
-        const std::string key = QualKey(inst, bid->name);
+        const std::string key = ResolveScopedKey(inst, bid->name);
         auto it = signals_.find(key);
         if (it != signals_.end()) {
           if (const auto mid = it->second.mem_id; mid.has_value()) {
@@ -1259,6 +1423,26 @@ class RtlLowerer {
             return OkStatus();
           }
         }
+      }
+      if (auto pr = ResolvePackedIndexRange(inst, lhs); pr.has_value()) {
+        const SignalInfo& si = signals_.at(pr->key);
+        const uint32_t w = si.width == 0 ? 1u : si.width;
+        const ValueId cur_val =
+            env.contains(pr->key)
+                ? env.at(pr->key)
+                : (si.value.IsValid() ? si.value : nl_.AddConstU64(w, 0, si.is_signed, loc));
+        const uint32_t sw = pr->hi - pr->lo + 1u;
+        const ValueId piece = nl_.Resize(rhs_v, sw, false, loc);
+        std::vector<ValueId> parts;
+        if (pr->hi + 1u < w) {
+          parts.push_back(nl_.AddSlice(cur_val, w - 1u, pr->hi + 1u, loc));
+        }
+        parts.push_back(piece);
+        if (pr->lo > 0u) {
+          parts.push_back(nl_.AddSlice(cur_val, pr->lo - 1u, 0u, loc));
+        }
+        env[pr->key] = (parts.size() == 1) ? parts[0] : nl_.AddConcat(std::move(parts), loc);
+        return OkStatus();
       }
     }
     return OkStatus();
@@ -1340,7 +1524,7 @@ class RtlLowerer {
                 }
               }
             }
-            const std::string key = QualKey(inst, node.name);
+            const std::string key = ResolveScopedKey(inst, node.name);
             if (auto eit = env.find(key); eit != env.end()) {
               return eit->second;
             }
@@ -1432,23 +1616,24 @@ class RtlLowerer {
             }
             return nl_.AddConcat(std::move(rep), e->loc);
           } else if constexpr (std::is_same_v<T, IndexExpr>) {
+            if (auto pr = ResolvePackedIndexRange(inst, e); pr.has_value()) {
+              if (auto eit = env.find(pr->key); eit != env.end()) {
+                return nl_.AddSlice(eit->second, pr->hi, pr->lo, e->loc);
+              }
+              auto dit = drivers_by_target_.find(pr->key);
+              if (dit != drivers_by_target_.end() && !dit->second.empty() &&
+                  dit->second[0]->bit_slice.has_value()) {
+                return ResolveSignalSlice(pr->key, pr->hi, pr->lo, e->loc);
+              }
+              SV_ASSIGN_OR_RETURN(ValueId sig_v, ResolveSignalValue(pr->key, e->loc));
+              return nl_.AddSlice(sig_v, pr->hi, pr->lo, e->loc);
+            }
             if (const auto* bid = std::get_if<IdentExpr>(&node.base->node); bid != nullptr) {
-              const std::string key = QualKey(inst, bid->name);
+              const std::string key = ResolveScopedKey(inst, bid->name);
               if (auto it = signals_.find(key); it != signals_.end()) {
                 if (it->second.mem_id.has_value()) {
                   SV_ASSIGN_OR_RETURN(ValueId addr, LowerExpr(inst, node.index.get(), env));
                   return nl_.AddMemRead(*it->second.mem_id, addr, e->loc);
-                }
-                if (auto ci = TryEvalConstI64(inst, node.index.get());
-                    ci.has_value() && *ci >= 0 && !env.contains(key)) {
-                  auto dit = drivers_by_target_.find(key);
-                  if (dit != drivers_by_target_.end() && !dit->second.empty() &&
-                      dit->second[0]->bit_slice.has_value()) {
-                    const uint32_t ew =
-                        it->second.packed_elem_width > 0 ? it->second.packed_elem_width : 1u;
-                    const auto lo = static_cast<uint32_t>(*ci) * ew;
-                    return ResolveSignalSlice(key, lo + ew - 1u, lo, e->loc);
-                  }
                 }
               }
               if (auto tbl = LookupArrayParamTable(inst, bid->package_scope, bid->name);
@@ -1875,7 +2060,7 @@ class RtlLowerer {
   std::unordered_map<std::string, std::string> inout_links_;
   std::vector<CombProcess> comb_processes_;
   std::unordered_map<std::string, std::vector<const CombProcess*>> comb_procs_by_target_;
-  std::vector<std::pair<const sema::ElaboratedInstance*, const ProcessDecl*>> seq_processes_;
+  std::vector<SeqProcess> seq_processes_;
   std::unordered_set<std::string> resolving_;
   std::map<std::pair<std::string, uint32_t>, ValueId> resolved_bits_;
   std::set<std::pair<std::string, uint32_t>> resolving_bits_;

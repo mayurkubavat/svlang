@@ -644,11 +644,35 @@ Result<WitnessTrace> ParseBtor2Witness(std::string_view witness_text, const ir_r
       continue;
     }
     if (line[0] == '@') {
-      cur_cycle =
-          static_cast<uint32_t>(std::strtoul(std::string(line.substr(1)).c_str(), nullptr, 10));
+      const size_t sp = line.find_first_of(" \t");
+      const std::string_view cyc_tok =
+          (sp == std::string_view::npos) ? line.substr(1) : line.substr(1, sp - 1);
+      cur_cycle = static_cast<uint32_t>(std::strtoul(std::string(cyc_tok).c_str(), nullptr, 10));
       frames[cur_cycle].cycle = cur_cycle;
-      in_inputs = true;
-      in_states = false;
+      if (sp != std::string_view::npos) {
+        // `informalw 1` inline format: `@<cycle> sig1=bits1 sig2=bits2 ...`
+        std::string_view rest = Trim(line.substr(sp + 1));
+        while (!rest.empty()) {
+          const size_t nxt = rest.find_first_of(" \t");
+          const std::string_view tok = (nxt == std::string_view::npos) ? rest : rest.substr(0, nxt);
+          if (const size_t eq = tok.find('='); eq != std::string_view::npos && eq > 0) {
+            const std::string_view lhs = tok.substr(0, eq);
+            const std::string_view rhs = tok.substr(eq + 1);
+            if (!rhs.empty()) {
+              frames[cur_cycle].inputs.emplace_back(std::string(lhs), std::string(rhs));
+            }
+          }
+          if (nxt == std::string_view::npos) {
+            break;
+          }
+          rest = Trim(rest.substr(nxt + 1));
+        }
+        in_inputs = false;
+        in_states = false;
+      } else {
+        in_inputs = true;
+        in_states = false;
+      }
       continue;
     }
     // Format: `<idx> <bits> [<name>]`

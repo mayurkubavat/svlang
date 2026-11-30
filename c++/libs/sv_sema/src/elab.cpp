@@ -1005,6 +1005,7 @@ class Elaborator {
           SV_ASSIGN_OR_RETURN(const int64_t lo, EvalConstI64(*d.lsb, env));
           const auto span = static_cast<uint32_t>(std::abs(hi - lo) + 1);
           packed_mult *= span;
+          rt.packed_dims.emplace_back(static_cast<int32_t>(hi), static_cast<int32_t>(lo));
           if (i == 0) {
             first_msb = static_cast<int32_t>(hi);
             first_lsb = static_cast<int32_t>(lo);
@@ -1014,6 +1015,7 @@ class Elaborator {
           SV_ASSIGN_OR_RETURN(const int64_t sz, EvalConstI64(*d.msb, env));
           const auto span = static_cast<uint32_t>(std::max<int64_t>(1, sz));
           packed_mult *= span;
+          rt.packed_dims.emplace_back(static_cast<int32_t>(span - 1), 0);
           if (i == 0) {
             first_msb = static_cast<int32_t>(span - 1);
             first_lsb = 0;

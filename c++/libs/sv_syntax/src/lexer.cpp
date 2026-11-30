@@ -650,9 +650,9 @@ class Scanner {
       return emit(3, TokenKind::kPipeArrow);
     if (rem.starts_with("|=>"))
       return emit(3, TokenKind::kPipeEqArrow);
-    if (rem.starts_with("+:-"))
+    if (rem.starts_with("+:-") || rem.starts_with("+/-"))
       return emit(3, TokenKind::kPlusColonMinus);
-    if (rem.starts_with("+:%"))
+    if (rem.starts_with("+:%") || rem.starts_with("+%-"))
       return emit(3, TokenKind::kPlusColonPct);
     if (rem.starts_with("&&&"))
       return emit(3, TokenKind::kAmpAmp);

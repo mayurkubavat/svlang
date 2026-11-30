@@ -1,5 +1,8 @@
 add_library(sv_lint STATIC
   src/linter.cpp
+  src/rules_rtl.cpp
+  src/rules_sva.cpp
+  src/rules_style_dep.cpp
 )
 add_library(sv::lint ALIAS sv_lint)
 set_target_properties(sv_lint PROPERTIES EXPORT_NAME lint)

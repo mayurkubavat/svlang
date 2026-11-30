@@ -9,9 +9,11 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "lint_internal.hpp"
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/format.hpp"
 #include "sv/base/logic4.hpp"
@@ -277,19 +279,34 @@ void WalkStmtForRules(const Stmt* stmt, ProcessKind proc_kind, bool in_uvm_class
                     "nonblocking assignment ('<=') inside always_comb; prefer blocking ('=')",
             });
           }
-          // Check `UVM-FAC-001`: `obj = new(...)` inside UVM class.
+          // Check `UVM-FAC-001`: `obj = new(...)` inside UVM class (exempt non-factory TLM
+          // FIFOs/ports/exports/imps).
           if (in_uvm_class && node.rhs != nullptr && IsRuleEnabled(opts, "UVM-FAC-001")) {
             if (std::holds_alternative<NewExpr>(node.rhs->node)) {
-              out.push_back(LintFinding{
-                  .rule_id = "UVM-FAC-001",
-                  .severity = LintSeverity::kWarning,
-                  .file = filename,
-                  .line = stmt->loc.line,
-                  .column = stmt->loc.column,
-                  .length = 3,
-                  .message = "direct 'new()' instantiation inside UVM class; use "
-                             "type_id::create() for factory overrides",
-              });
+              bool is_tlm_non_factory = false;
+              if (node.lhs != nullptr) {
+                if (const auto* lid = std::get_if<IdentExpr>(&node.lhs->node); lid != nullptr) {
+                  const std::string& nm = lid->name;
+                  if (nm.find("fifo") != std::string::npos ||
+                      nm.find("port") != std::string::npos ||
+                      nm.find("export") != std::string::npos ||
+                      nm.find("imp") != std::string::npos) {
+                    is_tlm_non_factory = true;
+                  }
+                }
+              }
+              if (!is_tlm_non_factory) {
+                out.push_back(LintFinding{
+                    .rule_id = "UVM-FAC-001",
+                    .severity = LintSeverity::kWarning,
+                    .file = filename,
+                    .line = stmt->loc.line,
+                    .column = stmt->loc.column,
+                    .length = 3,
+                    .message = "direct 'new()' instantiation inside UVM class; use "
+                               "type_id::create() for factory overrides",
+                });
+              }
             }
           }
         } else if constexpr (std::is_same_v<T, ExprStmt>) {
@@ -350,12 +367,19 @@ void CheckClassDecl(const ClassDecl& cls, const std::string& filename, const Lin
   }
 }
 
-void CheckModuleItems(const std::vector<ModuleItem>& items, const std::string& filename,
-                      const LintOptions& opts, std::vector<LintFinding>& out) {
+void CheckModuleItems(const std::vector<ModuleItem>& items, uint32_t primary_fid,
+                      const std::string& filename, const LintOptions& opts,
+                      std::vector<LintFinding>& out) {
   for (const ModuleItem& item : items) {
+    if (item.loc.file != 0 && item.loc.file != primary_fid) {
+      continue;
+    }
     if (const auto* proc = std::get_if<ProcessDecl>(&item.node); proc != nullptr) {
       WalkStmtForRules(proc->body.get(), proc->kind, false, filename, opts, out);
     } else if (const auto* cls = std::get_if<ClassDecl>(&item.node); cls != nullptr) {
+      if (cls->loc.file != 0 && cls->loc.file != primary_fid) {
+        continue;
+      }
       CheckClassDecl(*cls, filename, opts, out);
     } else if (const auto* sub = std::get_if<SubprogramDecl>(&item.node); sub != nullptr) {
       for (const StmtPtr& s : sub->body) {
@@ -496,7 +520,14 @@ LintResult LintBuffer(std::string_view filename, std::string_view content,
   std::vector<LintFinding> raw_findings;
   const std::string fname(filename);
 
-  // 1. Raw-token / lossless-trivia rules (`SVL-BAN-001`, `SVL-STY-001`).
+  // 1. Lex raw tokens once (with lossless trivia for safe `--fix`).
+  SourceManager raw_sm;
+  const uint32_t raw_fid = raw_sm.AddBuffer(fname, std::string(content));
+  std::vector<Token> raw_toks;
+  if (auto lexed = LexBuffer(raw_sm, raw_fid, 0, 0, nullptr, LexOptions{.capture_trivia = true});
+      lexed.has_value()) {
+    raw_toks = std::move(*lexed);
+  }
   CheckRawTokenRules(content, fname, options, raw_findings);
 
   // 2. Preprocess + Parse (collecting compiler diagnostics as `CMP-ERR-001`/`CMP-ERR-002`).
@@ -510,16 +541,100 @@ LintResult LintBuffer(std::string_view filename, std::string_view content,
   pp_opts.diagnostics = &diags;
   Preprocessor pp(sm, pp_opts);
   auto pp_toks = pp.PreprocessFiles({fid});
+  std::optional<CompilationUnit> parsed_unit;
   if (pp_toks.has_value()) {
     FeatureFlags flags{.enable_crv = true, .enable_coverage = true};
     auto parsed = ParseTokens(*pp_toks, flags, &sm, &diags);
     if (parsed.has_value()) {
-      CheckModuleItems(parsed->unit_items, fname, options, raw_findings);
-      for (const PackageDecl& pkg : parsed->packages) {
-        CheckModuleItems(pkg.items, fname, options, raw_findings);
+      parsed_unit = std::move(*parsed);
+      CheckModuleItems(parsed_unit->unit_items, fid, fname, options, raw_findings);
+      for (const PackageDecl& pkg : parsed_unit->packages) {
+        CheckModuleItems(pkg.items, fid, fname, options, raw_findings);
       }
-      for (const ModuleDecl& mod : parsed->modules) {
-        CheckModuleItems(mod.items, fname, options, raw_findings);
+      for (const ModuleDecl& mod : parsed_unit->modules) {
+        CheckModuleItems(mod.items, fid, fname, options, raw_findings);
+      }
+    }
+  }
+
+  // 2b. Modular canonical C++23 rule families (RTL, SVA/FPV, Style/Deprecated/Security/DPI/Safety).
+  detail::LintContext ctx{
+      .filename = fname,
+      .content = content,
+      .primary_file_id = fid,
+      .raw_tokens = raw_toks,
+      .unit = parsed_unit.has_value() ? &(*parsed_unit) : nullptr,
+      .options = options,
+      .findings = raw_findings,
+  };
+  detail::RunRtlRules(ctx);
+  detail::RunSvaRules(ctx);
+  detail::RunStyleDepSecRules(ctx);
+
+  // 2c. Basic semantic undeclared-identifier / constant-OOB compiler check for `CMP-ERR-001`.
+  if (parsed_unit.has_value() && IsRuleEnabled(options, "CMP-ERR-001")) {
+    auto check_cls_sem = [&](const ClassDecl& cls) {
+      if (cls.loc.file != 0 && cls.loc.file != fid) {
+        return;
+      }
+      std::unordered_set<std::string> known = {"this",    "super",      "null",     "UVM_NONE",
+                                               "UVM_LOW", "UVM_MEDIUM", "UVM_HIGH", "UVM_FULL"};
+      for (const auto& p : cls.params) {
+        known.insert(p.name);
+      }
+      for (const auto& lp : cls.local_params) {
+        known.insert(lp.name);
+      }
+      for (const auto& f : cls.fields) {
+        known.insert(f.name);
+      }
+      for (const auto& m : cls.methods) {
+        known.insert(m.name);
+      }
+      for (const auto& m : cls.methods) {
+        std::unordered_set<std::string> mknown = known;
+        for (const auto& a : m.args) {
+          mknown.insert(a.name);
+        }
+        auto scan_e = [&](const Expr* e, auto& self) -> void {
+          if (e == nullptr) {
+            return;
+          }
+          if (const auto* id = std::get_if<IdentExpr>(&e->node); id != nullptr) {
+            if (id->package_scope.empty() && !id->name.empty() && id->name[0] != '$' &&
+                !mknown.contains(id->name)) {
+              raw_findings.push_back(LintFinding{
+                  .rule_id = "CMP-ERR-001",
+                  .severity = LintSeverity::kError,
+                  .file = fname,
+                  .line = e->loc.line,
+                  .column = e->loc.column,
+                  .length = static_cast<uint32_t>(id->name.size()),
+                  .message = sv::Format("undeclared identifier '{}'", id->name),
+              });
+            }
+          } else if (const auto* bin = std::get_if<BinaryExpr>(&e->node); bin != nullptr) {
+            self(bin->lhs.get(), self);
+            self(bin->rhs.get(), self);
+          } else if (const auto* u = std::get_if<UnaryExpr>(&e->node); u != nullptr) {
+            self(u->operand.get(), self);
+          }
+        };
+        for (const auto& st : m.body) {
+          if (st == nullptr) {
+            continue;
+          }
+          if (const auto* as = std::get_if<AssignStmt>(&st->node); as != nullptr) {
+            scan_e(as->rhs.get(), scan_e);
+          } else if (const auto* rs = std::get_if<ReturnStmt>(&st->node); rs != nullptr) {
+            scan_e(rs->value.get(), scan_e);
+          }
+        }
+      }
+    };
+    for (const auto& it : parsed_unit->unit_items) {
+      if (const auto* cls = std::get_if<ClassDecl>(&it.node); cls != nullptr) {
+        check_cls_sem(*cls);
       }
     }
   }
@@ -545,6 +660,23 @@ LintResult LintBuffer(std::string_view filename, std::string_view content,
       options.respect_waivers ? ParseWaivers(content) : std::vector<WaiverEntry>{};
 
   LintResult res;
+  // SVL-WVR-001: unclosed `svlang-lint:off` block waiver (never self-waived).
+  if (options.respect_waivers && IsRuleEnabled(options, "SVL-WVR-001")) {
+    for (const WaiverEntry& w : waivers) {
+      if (w.end_line == UINT32_MAX) {
+        ++res.warning_count;
+        res.findings.push_back(LintFinding{
+            .rule_id = "SVL-WVR-001",
+            .severity = LintSeverity::kWarning,
+            .file = fname,
+            .line = w.start_line,
+            .column = 1,
+            .length = 15,
+            .message = "unclosed 'svlang-lint:off' block waiver (missing 'svlang-lint:on')",
+        });
+      }
+    }
+  }
   for (LintFinding& f : raw_findings) {
     if (options.respect_waivers && IsWaived(waivers, f.line, f.rule_id)) {
       ++res.waived_count;
@@ -663,9 +795,23 @@ std::string RenderLintJson(const LintResult& result) {
 
 std::vector<std::string> RegisteredRuleIds() {
   return {
-      "CMP-ERR-001", "CMP-ERR-002", "RTL-BLK-001", "RTL-BLK-002", "RTL-CAS-001",
-      "RTL-SYN-007", "SVA-RST-001", "SVL-BAN-001", "SVL-CON-001", "SVL-CON-002",
-      "SVL-STY-001", "SVL-WVR-002", "UVM-BAN-001", "UVM-FAC-001",
+      "CMP-ERR-001", "CMP-ERR-002", "RTL-BLK-001", "RTL-BLK-002", "RTL-CAS-001", "RTL-CDC-001",
+      "RTL-DAT-001", "RTL-DAT-002", "RTL-DAT-003", "RTL-DAT-004", "RTL-DAT-005", "RTL-DAT-006",
+      "RTL-FSM-001", "RTL-FSM-002", "RTL-FSM-003", "RTL-SYN-001", "RTL-SYN-002", "RTL-SYN-003",
+      "RTL-SYN-004", "RTL-SYN-005", "RTL-SYN-007", "SVA-FPV-001", "SVA-FPV-002", "SVA-FPV-003",
+      "SVA-FPV-004", "SVA-FPV-005", "SVA-PRP-001", "SVA-PRP-002", "SVA-PRP-003", "SVA-PRP-004",
+      "SVA-PRP-005", "SVA-PRP-006", "SVA-PRP-007", "SVA-PRP-008", "SVA-PRP-009", "SVA-PRP-010",
+      "SVA-PRP-011", "SVA-PRP-012", "SVA-PRP-013", "SVA-PRP-014", "SVA-PRP-015", "SVA-RST-001",
+      "SVL-BAN-001", "SVL-CON-001", "SVL-CON-002", "SVL-COR-025", "SVL-DEP-001", "SVL-DEP-002",
+      "SVL-DEP-003", "SVL-DEP-004", "SVL-DEP-005", "SVL-DEP-006", "SVL-DEP-007", "SVL-DPI-002",
+      "SVL-MNT-056", "SVL-NAM-001", "SVL-NAM-002", "SVL-NAM-003", "SVL-NAM-004", "SVL-NAM-005",
+      "SVL-PRT-001", "SVL-PRT-002", "SVL-PRT-003", "SVL-RND-001", "SVL-RND-003", "SVL-SEC-001",
+      "SVL-SEC-002", "SVL-STY-001", "SVL-STY-002", "SVL-STY-004", "SVL-STY-005", "SVL-STY-006",
+      "SVL-STY-008", "SVL-STY-009", "SVL-STY-010", "SVL-STY-012", "SVL-STY-013", "SVL-STY-014",
+      "SVL-STY-015", "SVL-STY-016", "SVL-STY-017", "SVL-STY-018", "SVL-STY-019", "SVL-WVR-001",
+      "SVL-WVR-002", "UVM-BAN-001", "UVM-DEP-001", "UVM-DEP-002", "UVM-DEP-003", "UVM-DEP-004",
+      "UVM-DEP-005", "UVM-DEP-006", "UVM-DEP-007", "UVM-FAC-001", "UVM-NAM-001", "UVM-NAM-002",
+      "UVM-NAM-003", "UVM-NAM-004", "UVM-NAM-005", "UVM-SEQ-021",
   };
 }
 

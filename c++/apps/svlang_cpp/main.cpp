@@ -98,9 +98,13 @@ int main(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg = argv[i];
     if (arg == "-I" && i + 1 < argc) {
-      sources.AddIncludeDir(argv[++i]);
+      const char* inc = argv[++i];
+      sources.AddIncludeDir(inc);
+      lint_opts.include_dirs.emplace_back(inc);
     } else if (arg.starts_with("-I") && arg.size() > 2) {
-      sources.AddIncludeDir(std::string(arg.substr(2)));
+      const std::string inc(arg.substr(2));
+      sources.AddIncludeDir(inc);
+      lint_opts.include_dirs.emplace_back(inc);
     } else if (arg == "-D" && i + 1 < argc) {
       const std::string_view kv = argv[++i];
       const size_t eq = kv.find('=');
@@ -137,7 +141,7 @@ int main(int argc, char** argv) {
       upf_path = argv[++i];
     } else if (arg == "-o" && i + 1 < argc) {
       out_path = argv[++i];
-    } else if (arg == "--rule" && i + 1 < argc) {
+    } else if ((arg == "--rule" || arg == "--select") && i + 1 < argc) {
       lint_opts.select.emplace_back(argv[++i]);
     } else if (arg == "--ignore" && i + 1 < argc) {
       lint_opts.ignore.emplace_back(argv[++i]);
@@ -145,6 +149,16 @@ int main(int argc, char** argv) {
       do_fix = true;
     } else if (arg == "--json") {
       lint_json = true;
+    } else if (arg == "--format" && i + 1 < argc) {
+      const std::string_view fmt_arg = argv[++i];
+      if (fmt_arg == "json") {
+        lint_json = true;
+      }
+    } else if (arg == "--list-rules") {
+      for (const std::string& rid : sv::lint::RegisteredRuleIds()) {
+        std::fprintf(stdout, "%s\n", rid.c_str());
+      }
+      return 0;
     } else if (arg == "--trivia") {
       verify_trivia = true;
     } else if (arg.starts_with("--diag-format=")) {
