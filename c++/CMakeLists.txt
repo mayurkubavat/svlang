@@ -25,6 +25,7 @@ if(PROJECT_IS_TOP_LEVEL)
 endif()
 
 option(SVLANG_BUILD_TESTS "Build svlang/c++ unit test suites" ${PROJECT_IS_TOP_LEVEL})
+option(SVLANG_BUILD_CLI "Build svlang-cpp standalone parity CLI" ${PROJECT_IS_TOP_LEVEL})
 option(SVLANG_INSTALL "Generate CMake install and find_package(svlang CONFIG) rules" ${PROJECT_IS_TOP_LEVEL})
 option(SVLANG_ENABLE_ASAN_UBSAN "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 option(SVLANG_ENABLE_TSAN "Enable ThreadSanitizer (mutually exclusive with ASan)" OFF)
@@ -40,8 +41,14 @@ if(PROJECT_IS_TOP_LEVEL)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Sanitizers.cmake")
 endif()
 
-# Tiered acyclic vertical spine (Stage 0: sv::base; Stage 1+: sv::syntax -> sv::sema -> sv::ir_*).
+# Tiered acyclic vertical spine (Stage 0: sv::base; Stage 1: sv::syntax -> sv::sema).
 add_subdirectory(libs/sv_base)
+add_subdirectory(libs/sv_syntax)
+add_subdirectory(libs/sv_sema)
+
+if(SVLANG_BUILD_CLI)
+  add_subdirectory(apps/svlang_cpp)
+endif()
 
 if(SVLANG_BUILD_TESTS)
   enable_testing()
@@ -53,7 +60,7 @@ if(SVLANG_INSTALL)
   include(CMakePackageConfigHelpers)
 
   install(
-    TARGETS sv_base
+    TARGETS sv_base sv_syntax sv_sema
     EXPORT svlangTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"

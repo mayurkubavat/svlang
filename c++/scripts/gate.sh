@@ -21,14 +21,27 @@ find_llvm_tool() {
 CLANG_FORMAT="$(find_llvm_tool clang-format || true)"
 CLANG_TIDY="$(find_llvm_tool clang-tidy || true)"
 
-echo "==> [1/6] Checking C++23 formatting (clang-format)"
+echo "==> [1/6] Checking C++23 formatting (clang-format) & acyclic #include DAG"
 CPP_FILES=()
 while IFS= read -r -d '' f; do
     CPP_FILES+=("$f")
-done < <(find libs tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 2>/dev/null)
+done < <(find libs apps tests -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 2>/dev/null)
 
 if [[ ${#CPP_FILES[@]} -gt 0 && -n "${CLANG_FORMAT}" ]]; then
     "${CLANG_FORMAT}" --dry-run --Werror "${CPP_FILES[@]}"
+fi
+
+if grep -rnE '#include[[:space:]]*[<"]sv/(syntax|sema)/' libs/sv_base/ ; then
+    echo "ERROR: libs/sv_base violates acyclic include DAG!"
+    exit 1
+fi
+if grep -rnE '#include[[:space:]]*[<"]sv/sema/' libs/sv_syntax/ ; then
+    echo "ERROR: libs/sv_syntax violates acyclic include DAG!"
+    exit 1
+fi
+if grep -rnE '\b(system|popen|fork|vfork|execl|execlp|execle|execv|execvp|execve|posix_spawn|dlopen)\s*\(' libs/ ; then
+    echo "ERROR: svlang/c++ core libraries must not call forbidden process/dlopen APIs!"
+    exit 1
 fi
 
 echo "==> [2/6] Building & testing Debug preset (header self-containment + -Werror -fno-exceptions -fno-rtti)"
@@ -80,19 +93,29 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(svlang 0.6 CONFIG REQUIRED)
 add_executable(consumer main.cpp)
-target_link_libraries(consumer PRIVATE sv::base)
+target_link_libraries(consumer PRIVATE sv::sema sv::syntax sv::base)
 EOF
 cat > "${TMP_STAGE}/consumer/main.cpp" <<'EOF'
 #include "sv/base/context.hpp"
 #include "sv/base/logic4.hpp"
 #include "sv/base/side_table.hpp"
+#include "sv/sema/elab.hpp"
+#include "sv/syntax/parser.hpp"
+#include "sv/syntax/source.hpp"
 
 int main() {
   sv::Context ctx;
   auto v = sv::Logic4::ParseSvLiteral("8'h5a");
   sv::SideTable<sv::SignalId, int> st;
   st.Set(sv::SignalId(0), 1);
-  return (v.has_value() && v->ToU64() == 0x5au && st.Contains(sv::SignalId(0))) ? 0 : 1;
+  sv::syntax::SourceManager sm;
+  auto unit = sv::syntax::ParseSourceString(sm, "smoke.sv", "module top; logic a; endmodule");
+  if (!unit.has_value()) return 1;
+  auto elab = sv::sema::Elaborate(*unit);
+  return (v.has_value() && v->ToU64() == 0x5au && st.Contains(sv::SignalId(0)) &&
+          elab.has_value() && elab->TotalInstances() == 1)
+             ? 0
+             : 1;
 }
 EOF
 cmake -S "${TMP_STAGE}/consumer" -B "${TMP_STAGE}/consumer_build" -G Ninja \

@@ -18,6 +18,7 @@ target_sources(
            include/sv/base/context.hpp
            include/sv/base/diagnostic.hpp
            include/sv/base/error.hpp
+           include/sv/base/format.hpp
            include/sv/base/ids.hpp
            include/sv/base/logic4.hpp
            include/sv/base/side_table.hpp)
