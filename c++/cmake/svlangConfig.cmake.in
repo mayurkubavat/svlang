@@ -1,0 +1,6 @@
+@PACKAGE_INIT@
+
+set(SVLANG_VERSION "@PROJECT_VERSION@")
+include("${CMAKE_CURRENT_LIST_DIR}/svlangTargets.cmake")
+
+check_required_components(svlang)
