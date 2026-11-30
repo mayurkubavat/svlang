@@ -1,14 +1,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "sv/base/diagnostic.hpp"
+#include "sv/ir_power/upf.hpp"
 #include "sv/ir_rtl/emit.hpp"
 #include "sv/ir_rtl/lower.hpp"
+#include "sv/kdb/kdb.hpp"
 #include "sv/sema/elab.hpp"
 #include "sv/syntax/lexer.hpp"
 #include "sv/syntax/parser.hpp"
@@ -61,7 +65,9 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (subcmd != "check" && subcmd != "hier" && subcmd != "lex" && subcmd != "netlist" &&
-      subcmd != "btor2" && subcmd != "aiger" && subcmd != "yosys") {
+      subcmd != "btor2" && subcmd != "aiger" && subcmd != "yosys" && subcmd != "upf-check" &&
+      subcmd != "kdb-save" && subcmd != "kdb-info" && subcmd != "formal-bundle" &&
+      subcmd != "cex-replay") {
     std::fprintf(stderr, "svlang-cpp: unknown subcommand '%s'\n", argv[1]);
     PrintUsage();
     return static_cast<int>(sv::ExitCode::kUsage);
@@ -73,8 +79,10 @@ int main(int argc, char** argv) {
   sv::ir_rtl::LowerOptions lower_opts;
   sv::DiagnosticFormat diag_fmt = sv::DiagnosticFormat::kHuman;
   bool verify_trivia = false;
-  bool do_netlist =
-      (subcmd == "netlist" || subcmd == "btor2" || subcmd == "aiger" || subcmd == "yosys");
+  bool do_netlist = (subcmd == "netlist" || subcmd == "btor2" || subcmd == "aiger" ||
+                     subcmd == "yosys" || subcmd == "kdb-save" || subcmd == "formal-bundle");
+  std::string upf_path;
+  std::string out_path;
   std::vector<std::filesystem::path> files;
 
   for (int i = 2; i < argc; ++i) {
@@ -115,6 +123,10 @@ int main(int argc, char** argv) {
       lower_opts.isunknown_is_false = true;
     } else if (arg == "--tristate-checks") {
       lower_opts.tristate_checks = true;
+    } else if (arg == "--upf" && i + 1 < argc) {
+      upf_path = argv[++i];
+    } else if (arg == "-o" && i + 1 < argc) {
+      out_path = argv[++i];
     } else if (arg == "--trivia") {
       verify_trivia = true;
     } else if (arg.starts_with("--diag-format=")) {
@@ -130,6 +142,85 @@ int main(int argc, char** argv) {
     } else {
       files.emplace_back(argv[i]);
     }
+  }
+
+  if (subcmd == "kdb-info") {
+    if (files.size() != 1) {
+      std::fputs("svlang-cpp kdb-info: expected one .svkdb file\n", stderr);
+      return static_cast<int>(sv::ExitCode::kUsage);
+    }
+    auto snap = sv::kdb::LoadKdbFile(files[0]);
+    if (!snap.has_value()) {
+      std::fprintf(stderr, "%s\n", snap.error().Format().c_str());
+      return 1;
+    }
+    std::fprintf(stdout,
+                 "svkdb v%u producer=%s top=%s values=%zu states=%zu memories=%zu ports=%zu "
+                 "checks=%zu upf=%s\n",
+                 snap->format_version, snap->producer.c_str(), snap->netlist.top_name.c_str(),
+                 snap->netlist.values.size(), snap->netlist.states.size(),
+                 snap->netlist.memories.size(), snap->netlist.ports.size(),
+                 snap->netlist.checks.size(), snap->power_intent.has_value() ? "yes" : "no");
+    return 0;
+  }
+
+  if (subcmd == "cex-replay") {
+    if (files.size() != 2) {
+      std::fputs("svlang-cpp cex-replay: expected <design.svkdb> <witness.btor2>\n", stderr);
+      return static_cast<int>(sv::ExitCode::kUsage);
+    }
+    auto snap = sv::kdb::LoadKdbFile(files[0]);
+    if (!snap.has_value()) {
+      std::fprintf(stderr, "%s\n", snap.error().Format().c_str());
+      return 1;
+    }
+    std::ifstream ifs(files[1]);
+    if (!ifs.is_open()) {
+      std::fprintf(stderr, "svlang-cpp: cannot open witness '%s'\n", files[1].c_str());
+      return 1;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    auto trace = sv::kdb::ParseBtor2Witness(ss.str(), snap->netlist);
+    if (!trace.has_value()) {
+      std::fprintf(stderr, "%s\n", trace.error().Format().c_str());
+      return 1;
+    }
+    auto tb = sv::kdb::EmitReplayTestbench(*trace, snap->netlist);
+    if (!tb.has_value()) {
+      std::fprintf(stderr, "%s\n", tb.error().Format().c_str());
+      return 1;
+    }
+    if (!out_path.empty()) {
+      std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+      ofs.write(tb->data(), static_cast<std::streamsize>(tb->size()));
+    } else {
+      std::fwrite(tb->data(), 1, tb->size(), stdout);
+    }
+    return 0;
+  }
+
+  if (subcmd == "upf-check") {
+    if (files.empty()) {
+      std::fputs("svlang-cpp upf-check: expected <file.upf>\n", stderr);
+      return static_cast<int>(sv::ExitCode::kUsage);
+    }
+    auto intent = sv::ir_power::ParseUpfFile(files[0]);
+    if (!intent.has_value()) {
+      std::fprintf(stderr, "%s\n", intent.error().Format().c_str());
+      return 1;
+    }
+    const auto viols = sv::ir_power::ValidatePowerIntent(*intent);
+    const std::string json = sv::ir_power::DumpPowerIntentJson(*intent);
+    std::fwrite(json.data(), 1, json.size(), stdout);
+    bool has_err = false;
+    for (const auto& v : viols) {
+      std::fprintf(stderr, "[%s] %s\n", v.rule_id.c_str(), v.message.c_str());
+      if (v.severity == sv::ir_power::LpViolationSeverity::kError) {
+        has_err = true;
+      }
+    }
+    return has_err ? 1 : 0;
   }
 
   if (files.empty()) {
@@ -252,6 +343,30 @@ int main(int argc, char** argv) {
       }
       std::fwrite(y->data(), 1, y->size(), stdout);
       std::fputc('\n', stdout);
+    } else if (subcmd == "kdb-save" || subcmd == "formal-bundle") {
+      sv::kdb::KdbSnapshot snap;
+      snap.netlist = std::move(*netlist);
+      if (!upf_path.empty()) {
+        auto pi = sv::ir_power::ParseUpfFile(upf_path);
+        if (!pi.has_value()) {
+          std::fprintf(stderr, "%s\n", pi.error().Format().c_str());
+          return 1;
+        }
+        snap.power_intent = std::move(*pi);
+      }
+      if (subcmd == "kdb-save") {
+        const std::filesystem::path target = out_path.empty() ? "design.svkdb" : out_path;
+        if (auto st = sv::kdb::SaveKdbFile(snap, target); !st.has_value()) {
+          std::fprintf(stderr, "%s\n", st.error().Format().c_str());
+          return 1;
+        }
+      } else {
+        const std::filesystem::path target = out_path.empty() ? "formal_bundle" : out_path;
+        if (auto b = sv::kdb::EmitInformalBundle(snap, target); !b.has_value()) {
+          std::fprintf(stderr, "%s\n", b.error().Format().c_str());
+          return 1;
+        }
+      }
     } else {
       const std::string d = sv::ir_rtl::DumpNetlist(*netlist);
       std::fwrite(d.data(), 1, d.size(), stdout);

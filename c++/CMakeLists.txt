@@ -41,11 +41,13 @@ if(PROJECT_IS_TOP_LEVEL)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Sanitizers.cmake")
 endif()
 
-# Tiered acyclic vertical spine (Stage 0-2: sv::base -> sv::syntax -> sv::sema -> sv::ir_rtl).
+# Tiered acyclic vertical spine (Stages 0-3: sv::base -> sv::syntax -> sv::sema -> sv::ir_rtl -> sv::ir_power -> sv::kdb).
 add_subdirectory(libs/sv_base)
 add_subdirectory(libs/sv_syntax)
 add_subdirectory(libs/sv_sema)
 add_subdirectory(libs/sv_ir_rtl)
+add_subdirectory(libs/sv_ir_power)
+add_subdirectory(libs/sv_kdb)
 
 if(SVLANG_BUILD_CLI)
   add_subdirectory(apps/svlang_cpp)
@@ -61,7 +63,7 @@ if(SVLANG_INSTALL)
   include(CMakePackageConfigHelpers)
 
   install(
-    TARGETS sv_base sv_syntax sv_sema sv_ir_rtl
+    TARGETS sv_base sv_syntax sv_sema sv_ir_rtl sv_ir_power sv_kdb
     EXPORT svlangTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
