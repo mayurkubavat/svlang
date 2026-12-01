@@ -1,0 +1,101 @@
+# svlang-sdk
+
+> Pure-C++23 (`-std=c++23 -fno-exceptions -fno-rtti`, zero third-party runtime dependencies) Hardware/EDA compiler SDK and frozen v1.0 C11 ABI (`libsvlang_sdk_c`) with IEEE 1800-2023 SystemVerilog parsing/elaboration, word-level SSA RTL netlists, IEEE 1801-2024 UPF 3.1 power intent, Salsa-style incremental queries, an OpenUSD-style layered `DesignGraph`, macro-aware transactional refactoring, a 6-SPI plugin microkernel, and zero-copy Apache Arrow C Data Interface export.
+
+## Root Documentation
+
+- [README.md](README.md): SDK overview, CMake/pkg-config installation, C++23 & C11 quickstarts, feature snippets, 5-layer architecture, and verification gates.
+- [CHANGELOG.md](CHANGELOG.md): Release history for `svlang-sdk` (`0.7.0` and `0.6.x`).
+- [CMakeLists.txt](CMakeLists.txt): Top-level CMake build, exported `sv::*` targets, and install rules (`svlang-sdk` + `svlang` + `svlang-sdk.pc`).
+- [CMakePresets.json](CMakePresets.json): Ninja presets (`dev`, `release`, `asan-ubsan`, `tsan`).
+
+## Layer & Component Documentation
+
+- [core/README.md](core/README.md): Core runtime, query, spine, refactoring, and plugin layer overview.
+- [core/base/README.md](core/base/README.md): `sv::base` — `StrongId`, `Result<T>`, `Arena`, `EpochArena`, `SideTable`, `Context`, `Logic4`, `VfsOverlay`/`VfsSnapshot`, `CancellationToken`, diagnostics.
+- [core/query/README.md](core/query/README.md): `sv::query` — Salsa-style `AnalysisHost`, `AnalysisSnapshot`, durability tiers, early cutoff, and cancellation.
+- [core/spine/README.md](core/spine/README.md): `sv::spine` — `CanonicalPath`, OpenUSD-style `OverlayRegistry` + `ExplainValueSource`, multi-domain `DesignGraph`, cones, power crossings.
+- [core/refactor/README.md](core/refactor/README.md): `sv::refactor` — Macro-aware transactional `AtomicChange` over `VfsSnapshot`/`VfsOverlay`.
+- [core/plugin/README.md](core/plugin/README.md): `sv::plugin` — 6-SPI `PluginRegistry`, `PluginManifest` JSON parser, core built-ins, host-injected `DynamicLoaderFn`.
+- [frontends/README.md](frontends/README.md): Language and domain frontends overview.
+- [frontends/sv/README.md](frontends/sv/README.md): `sv::syntax` & `sv::sema` — IEEE 1800-2023 SV `SourceManager`, lossless-trivia `Lexer`, `Preprocessor`, `Parser`, and `Elaborate`.
+- [frontends/upf/README.md](frontends/upf/README.md): `sv::ir_power` — IEEE 1801-2024 (UPF 3.1) parser, `PowerIntent`, `ValidatePowerIntent`, JSON export.
+- [ir/README.md](ir/README.md): Intermediate representations and compiled knowledge DB overview.
+- [ir/rtl/README.md](ir/rtl/README.md): `sv::ir_rtl` — Word-level SSA `Netlist`, `LowerToNetlist`, `PassManager`, BTOR2/AIGER/Yosys emitters.
+- [ir/kdb/README.md](ir/kdb/README.md): `sv::kdb` — `.svkdb` v1 persistence, `informal` formal bundles, BTOR2 CEX witness replay.
+- [tools/README.md](tools/README.md): Static linter and language server libraries overview.
+- [tools/lint/README.md](tools/lint/README.md): `sv::lint` — Static SV/UVM linter (`DOM-GRP-NNN`), waivers, macro-safe fixed-point `--fix`.
+- [tools/lsp/README.md](tools/lsp/README.md): `sv::lsp` — Zero-dependency LSP 3.17 JSON-RPC 2.0 `LspServer`.
+- [abi/README.md](abi/README.md): Frozen ABI layer overview.
+- [abi/c/README.md](abi/c/README.md): `sv::sdk_c` & `sv::c_api` — Frozen v1.0 C11 ABI (`libsvlang_sdk_c`), Arrow C Data Interface, C11 plugin SPI.
+- [bindings/README.md](bindings/README.md): Language bindings over the C11 ABI.
+- [bindings/cpp/README.md](bindings/cpp/README.md): `sv::sdk_cpp` — Header-only C++23 RAII facade (`<svsdk/session.hpp>`).
+
+## Public Headers
+
+### Frozen C11 ABI & C++23 RAII Facade (`sv::sdk_c`, `sv::sdk_cpp`)
+- [abi/c/include/svsdk/c_api.h](abi/c/include/svsdk/c_api.h): Frozen v1.0 C11 ABI handles and `svsdk_*` functions.
+- [abi/c/include/svsdk/arrow_abi.h](abi/c/include/svsdk/arrow_abi.h): Zero-dependency Apache Arrow C Data & Stream Interface structs.
+- [abi/c/include/svsdk/plugin_abi.h](abi/c/include/svsdk/plugin_abi.h): Frozen v1 C11 plugin descriptor (`svsdk_plugin_descriptor_v1`) and pass callback SPI.
+- [bindings/cpp/include/svsdk/session.hpp](bindings/cpp/include/svsdk/session.hpp): Header-only C++23 RAII facade (`svsdk::Host`, `Snapshot`, `Graph`, `ArrowTable`, `AtomicChange`, `Registry`).
+
+### Core C++23 Spine (`sv::*`)
+- [core/base/include/sv/base/ids.hpp](core/base/include/sv/base/ids.hpp): Strong 32-bit dense IDs and `Revision`.
+- [core/base/include/sv/base/error.hpp](core/base/include/sv/base/error.hpp): `Result<T>`, `Status`, `Error`, `SourceLoc`, `DidYouMean`, `SV_TRY`/`SV_ASSIGN_OR_RETURN`.
+- [core/base/include/sv/base/cancel.hpp](core/base/include/sv/base/cancel.hpp): `CancellationSource`, `CancellationToken`, `CancelReason`.
+- [core/base/include/sv/base/vfs.hpp](core/base/include/sv/base/vfs.hpp): `Durability`, `Fnv1a64`, `VfsSnapshot`, `VfsOverlay`.
+- [core/base/include/sv/base/arena.hpp](core/base/include/sv/base/arena.hpp): Monotonic bump-pointer `Arena`.
+- [core/base/include/sv/base/epoch_arena.hpp](core/base/include/sv/base/epoch_arena.hpp): Snapshot-scoped refcounted `EpochArena`.
+- [core/base/include/sv/base/side_table.hpp](core/base/include/sv/base/side_table.hpp): O(1) epoch-reset `SideTable<Id, Value>`.
+- [core/base/include/sv/base/context.hpp](core/base/include/sv/base/context.hpp): Per-session `Context`.
+- [core/base/include/sv/base/logic4.hpp](core/base/include/sv/base/logic4.hpp): Arbitrary-width planar 4-state `Logic4`.
+- [core/base/include/sv/base/diagnostic.hpp](core/base/include/sv/base/diagnostic.hpp): `DiagnosticBag` and human/JSON/SARIF renderers.
+- [core/base/include/sv/base/format.hpp](core/base/include/sv/base/format.hpp): Zero-dependency `-fno-exceptions` `sv::Format`.
+- [core/query/include/sv/query/host.hpp](core/query/include/sv/query/host.hpp): `AnalysisHost`, `AnalysisSnapshot`, `FileDelta`, `QueryStats`.
+- [core/spine/include/sv/spine/canonical_path.hpp](core/spine/include/sv/spine/canonical_path.hpp): `CanonicalPath` normalization and glob matching.
+- [core/spine/include/sv/spine/overlay.hpp](core/spine/include/sv/spine/overlay.hpp): `LayerPrecedence`, `OverlayValue`, `OverlayRegistry`, `ValueExplanation`.
+- [core/spine/include/sv/spine/design_graph.hpp](core/spine/include/sv/spine/design_graph.hpp): `DesignGraph`, `EntityKind`, `ConeSlice`, `PowerCrossing`.
+- [core/refactor/include/sv/refactor/atomic_change.hpp](core/refactor/include/sv/refactor/atomic_change.hpp): `AtomicChange`, `FileEdit`, `EditConflict`, `PreviewOptions`, `ChangePreview`.
+- [core/plugin/include/sv/plugin/registry.hpp](core/plugin/include/sv/plugin/registry.hpp): `PluginCapability`, `PluginManifest`, `PluginDescriptor`, `PluginRegistry`.
+- [frontends/sv/syntax/include/sv/syntax/source.hpp](frontends/sv/syntax/include/sv/syntax/source.hpp): `SourceManager` and macro expansion backtraces.
+- [frontends/sv/syntax/include/sv/syntax/token.hpp](frontends/sv/syntax/include/sv/syntax/token.hpp): SystemVerilog token definitions and trivia structures.
+- [frontends/sv/syntax/include/sv/syntax/lexer.hpp](frontends/sv/syntax/include/sv/syntax/lexer.hpp): `LexOptions`, `LexBuffer`, `LexSnippet`.
+- [frontends/sv/syntax/include/sv/syntax/preprocessor.hpp](frontends/sv/syntax/include/sv/syntax/preprocessor.hpp): IEEE §22 `Preprocessor`, `PreprocessOptions`, `PreprocessOutput`.
+- [frontends/sv/syntax/include/sv/syntax/ast.hpp](frontends/sv/syntax/include/sv/syntax/ast.hpp): `CompilationUnit` and SystemVerilog AST nodes.
+- [frontends/sv/syntax/include/sv/syntax/parser.hpp](frontends/sv/syntax/include/sv/syntax/parser.hpp): `FeatureFlags`, `ParseTokens`, `ParseSourceString`.
+- [frontends/sv/sema/include/sv/sema/elab.hpp](frontends/sv/sema/include/sv/sema/elab.hpp): `ElaborateOptions`, `ElaboratedDesign`, `Elaborate`.
+- [frontends/upf/include/sv/ir_power/upf.hpp](frontends/upf/include/sv/ir_power/upf.hpp): `PowerIntent`, `ParseUpf`, `ValidatePowerIntent`, `DumpPowerIntentJson`.
+- [ir/rtl/include/sv/ir_rtl/netlist.hpp](ir/rtl/include/sv/ir_rtl/netlist.hpp): Word-level SSA `Netlist`, `ValueNode`, `State`, `Memory`, `TopPort`.
+- [ir/rtl/include/sv/ir_rtl/lower.hpp](ir/rtl/include/sv/ir_rtl/lower.hpp): `LowerOptions`, `LowerToNetlist`.
+- [ir/rtl/include/sv/ir_rtl/pass_manager.hpp](ir/rtl/include/sv/ir_rtl/pass_manager.hpp): `IRPass`, `PassManager`, `ConstantFoldPass`, `BlastMemoriesPass`, `DeadCodeElimPass`, `VerifyTopologyPass`.
+- [ir/rtl/include/sv/ir_rtl/emit.hpp](ir/rtl/include/sv/ir_rtl/emit.hpp): `DumpNetlist`, `EmitBtor2`, `EmitAigerAscii`, `EmitYosysJson`.
+- [ir/kdb/include/sv/kdb/kdb.hpp](ir/kdb/include/sv/kdb/kdb.hpp): `KdbSnapshot`, `SerializeKdb`/`DeserializeKdb`, `EmitInformalBundle`, `ParseBtor2Witness`, `EmitReplayTestbench`.
+- [tools/lint/include/sv/lint/linter.hpp](tools/lint/include/sv/lint/linter.hpp): `LintOptions`, `LintBuffer`/`LintFile`, `ApplyFixes`, `ApplyFixesToFixedPoint`.
+- [tools/lsp/include/sv/lsp/server.hpp](tools/lsp/include/sv/lsp/server.hpp): `LspServer` (`HandleJsonRpc`, `RunStdio`).
+
+## Examples & Fixtures
+
+- [examples/README.md](examples/README.md): Progressive examples index and build instructions.
+- [examples/getting_started/README.md](examples/getting_started/README.md): Walkthrough of runnable standalone C11 examples.
+- [examples/getting_started/c_abi_smoke/main.c](examples/getting_started/c_abi_smoke/main.c): End-to-end C11 ABI smoke test (VFS, Snapshot, DesignGraph, JSON, Arrow, Lint).
+- [examples/getting_started/c_plugin/custom_plugin.c](examples/getting_started/c_plugin/custom_plugin.c): Custom C11 pass plugin authoring overlays via `svsdk_plugin_descriptor_v1`.
+- [examples/deep_dives/README.md](examples/deep_dives/README.md): Roadmap for Phase 2/3 production integration examples.
+- [examples/resources/sample_alu.sv](examples/resources/sample_alu.sv): Multi-instance SystemVerilog ALU fixture.
+- [examples/resources/sample_power.upf](examples/resources/sample_power.upf): Paired UPF 3.1 power-intent fixture.
+
+## AI Agent Skill & References
+
+- [skills/README.md](skills/README.md): SDK skills directory overview.
+- [skills/svlang-sdk/SKILL.md](skills/svlang-sdk/SKILL.md): Primary `svlang-sdk` engineering skill and reference router.
+- [skills/svlang-sdk/references/architecture.md](skills/svlang-sdk/references/architecture.md): 5-layer CMake target graph, include DAG, and packaging.
+- [skills/svlang-sdk/references/c_abi.md](skills/svlang-sdk/references/c_abi.md): Frozen v1.0 C11 ABI, ownership conventions, and C++23 RAII facade.
+- [skills/svlang-sdk/references/overlays_and_spine.md](skills/svlang-sdk/references/overlays_and_spine.md): `DesignGraph`, `CanonicalPath`, `OverlayRegistry`, cones, and power crossings.
+- [skills/svlang-sdk/references/plugins.md](skills/svlang-sdk/references/plugins.md): 6-SPI microkernel, JSON manifests, C11 plugins, and host dynamic loader.
+- [skills/svlang-sdk/references/arrow_data_plane.md](skills/svlang-sdk/references/arrow_data_plane.md): Zero-copy Arrow C Data Interface export and PyArrow/DuckDB/Polars import.
+- [skills/svlang-sdk/references/refactoring_and_query.md](skills/svlang-sdk/references/refactoring_and_query.md): Incremental `AnalysisHost`/`Memoize`, cancellation, and macro-safe `AtomicChange`.
+
+## Verification Gates & Tests
+
+- [scripts/gate.sh](scripts/gate.sh): 7-stage CI verification gate (fmt/DAG, Debug+headers, clang-tidy, ASan/UBSan, TSan, Release, ABI firewall, install+examples).
+- [scripts/abi_gate.sh](scripts/abi_gate.sh): Strict C11/C++23 header hygiene and `libsvlang_sdk_c` exported-symbol firewall check.
+- [tests/CMakeLists.txt](tests/CMakeLists.txt): Unit test suites (`sv_base_test`, `sv_syntax_sema_test`, `sv_ir_rtl_test`, `sv_power_kdb_test`, `sv_lint_lsp_test`, `sv_query_test`, `sv_spine_plugin_test`, `sv_refactor_test`, `sv_c_api_test`).

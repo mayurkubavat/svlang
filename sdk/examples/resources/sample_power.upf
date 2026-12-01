@@ -1,0 +1,50 @@
+# =============================================================================
+# sample_power.upf — Shared IEEE 1801-2024 (UPF 3.1) Fixture for svlang-sdk
+# =============================================================================
+# Paired with `sample_alu.sv` (`alu_top` -> `u_alu`, `u_out`).
+# =============================================================================
+
+upf_version 3.1
+set_design_top alu_top
+
+# Supply ports and nets
+create_supply_port VDD
+create_supply_port VSS
+create_supply_net VDD
+create_supply_net VDD_ALU
+create_supply_net VSS
+
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+
+# Supply sets
+create_supply_set ss_aon -function {power VDD} -function {ground VSS}
+create_supply_set ss_alu -function {power VDD_ALU} -function {ground VSS}
+
+# Power domains
+create_power_domain PD_TOP -include_scope -supply {primary ss_aon}
+create_power_domain PD_ALU -elements {u_alu} -supply {primary ss_alu}
+create_power_domain PD_OUT -elements {u_out} -supply {primary ss_aon}
+
+# Power switch for switchable ALU core domain
+create_power_switch psw_alu \
+  -domain PD_ALU \
+  -input_supply_port {in VDD} \
+  -output_supply_port {out VDD_ALU} \
+  -control_port {ctrl pwr_en} \
+  -on_state {on_state in {ctrl}}
+
+# Isolation on outputs crossing from switchable PD_ALU to always-on PD_OUT/PD_TOP
+set_isolation iso_alu \
+  -domain PD_ALU \
+  -isolation_supply_set ss_aon \
+  -clamp_value 0 \
+  -isolation_signal iso_en \
+  -isolation_sense high \
+  -applies_to outputs \
+  -location parent
+
+# Power states
+add_power_state ss_aon -state AON_ON  {-supply_expr {power == `{FULL_ON, 0.85}} -simstate NORMAL}
+add_power_state ss_alu -state ALU_ON  {-supply_expr {power == `{FULL_ON, 0.85}} -simstate NORMAL}
+add_power_state ss_alu -state ALU_OFF {-supply_expr {power == `{OFF}}           -simstate CORRUPT}

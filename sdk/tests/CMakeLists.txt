@@ -1,0 +1,45 @@
+add_executable(sv_base_test test_base.cpp)
+target_link_libraries(sv_base_test PRIVATE sv::base)
+svlang_apply_strict_cxx(sv_base_test)
+add_test(NAME sv_base_test COMMAND sv_base_test)
+
+add_executable(sv_syntax_sema_test test_syntax_sema.cpp)
+target_link_libraries(sv_syntax_sema_test PRIVATE sv::sema sv::syntax sv::base)
+svlang_apply_strict_cxx(sv_syntax_sema_test)
+add_test(NAME sv_syntax_sema_test COMMAND sv_syntax_sema_test)
+
+add_executable(sv_ir_rtl_test test_ir_rtl.cpp)
+target_link_libraries(sv_ir_rtl_test PRIVATE sv::ir_rtl sv::sema sv::syntax sv::base)
+svlang_apply_strict_cxx(sv_ir_rtl_test)
+add_test(NAME sv_ir_rtl_test COMMAND sv_ir_rtl_test)
+
+add_executable(sv_power_kdb_test test_power_kdb.cpp)
+target_link_libraries(sv_power_kdb_test PRIVATE sv::kdb sv::ir_power sv::ir_rtl sv::sema sv::syntax sv::base)
+svlang_apply_strict_cxx(sv_power_kdb_test)
+add_test(NAME sv_power_kdb_test COMMAND sv_power_kdb_test)
+
+add_executable(sv_lint_lsp_test test_lint_lsp.cpp)
+target_link_libraries(sv_lint_lsp_test PRIVATE sv::lsp sv::lint sv::ir_rtl sv::sema sv::syntax sv::base)
+target_compile_definitions(sv_lint_lsp_test PRIVATE SVLANG_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../..")
+svlang_apply_strict_cxx(sv_lint_lsp_test)
+add_test(NAME sv_lint_lsp_test COMMAND sv_lint_lsp_test)
+
+add_executable(sv_query_test test_query.cpp)
+target_link_libraries(sv_query_test PRIVATE sv::query sv::base)
+svlang_apply_strict_cxx(sv_query_test)
+add_test(NAME sv_query_test COMMAND sv_query_test)
+
+add_executable(sv_spine_plugin_test test_spine_plugin.cpp)
+target_link_libraries(sv_spine_plugin_test PRIVATE sv::plugin sv::spine sv::ir_power sv::ir_rtl sv::sema sv::syntax sv::base)
+svlang_apply_strict_cxx(sv_spine_plugin_test)
+add_test(NAME sv_spine_plugin_test COMMAND sv_spine_plugin_test)
+
+add_executable(sv_refactor_test test_refactor.cpp)
+target_link_libraries(sv_refactor_test PRIVATE sv::refactor sv::lint sv::syntax sv::base)
+svlang_apply_strict_cxx(sv_refactor_test)
+add_test(NAME sv_refactor_test COMMAND sv_refactor_test)
+
+add_executable(sv_c_api_test test_c_api.cpp)
+target_link_libraries(sv_c_api_test PRIVATE sv::sdk_cpp sv::sdk_c)
+svlang_apply_strict_cxx(sv_c_api_test)
+add_test(NAME sv_c_api_test COMMAND sv_c_api_test)
