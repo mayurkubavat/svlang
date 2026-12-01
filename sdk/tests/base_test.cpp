@@ -68,7 +68,8 @@ void TestIdsAndSideTable() {
   tbl.Set(s0, 100);
   tbl.Set(s3, 300);
   EXPECT_TRUE(tbl.Size() == 2);
-  EXPECT_TRUE(tbl.Find(s0) != nullptr && *tbl.Find(s0) == 100);
+  const int* v0 = tbl.Find(s0);
+  EXPECT_TRUE(v0 != nullptr && *v0 == 100);
   EXPECT_TRUE(tbl.Find(sv::SignalId(1)) == nullptr);
 
   tbl.Erase(s0);
@@ -80,7 +81,8 @@ void TestIdsAndSideTable() {
   EXPECT_TRUE(!tbl.Contains(s3));
   tbl.Set(s3, 999);
   EXPECT_TRUE(tbl.Size() == 1);
-  EXPECT_TRUE(*tbl.Find(s3) == 999);
+  const int* v3 = tbl.Find(s3);
+  EXPECT_TRUE(v3 != nullptr && *v3 == 999);
 }
 
 void TestArenaAndContext() {
