@@ -33,11 +33,8 @@ jobs:
       - name: Build svlang-lint (python/)
         run: python -m build --outdir dist/svlang-lint python
 
-      - name: Build svlang-sdk (sdk/bindings/python/)
-        run: python -m build --outdir dist/svlang-sdk sdk/bindings/python
-
-      - name: Validate distributions
-        run: twine check dist/svlang-lint/* dist/svlang-sdk/*
+      - name: Validate distribution
+        run: twine check dist/svlang-lint/*
 
       - uses: actions/upload-artifact@v4
         with:
@@ -63,25 +60,4 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/svlang-lint
-          skip-existing: true
-
-  publish-svlang-sdk:
-    name: publish svlang-sdk to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
-    needs: [build]
-    runs-on: ubuntu-24.04
-    environment:
-      name: pypi
-      url: https://pypi.org/p/svlang-sdk
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: python-pure-dists
-          path: dist
-
-      - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist/svlang-sdk
           skip-existing: true
