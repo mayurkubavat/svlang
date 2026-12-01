@@ -1,0 +1,14 @@
+[package]
+name = "svlang-sdk-sys"
+description = "Raw C11 FFI bindings to libsvlang_sdk_c (ABI v1.1, Apache Arrow C Data Interface, C Plugin SPI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+links = "svlang_sdk_c"
+build = "build.rs"
+
+[dependencies]

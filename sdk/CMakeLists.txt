@@ -57,10 +57,17 @@ add_subdirectory(ir/rtl)
 add_subdirectory(frontends/upf)
 add_subdirectory(core/spine)
 add_subdirectory(ir/kdb)
+add_subdirectory(ir/svdb)
+add_subdirectory(ir/views)
 add_subdirectory(tools/lint)
 add_subdirectory(core/refactor)
 add_subdirectory(core/plugin)
+add_subdirectory(frontends/systemc)
+add_subdirectory(frontends/sdc)
+add_subdirectory(frontends/rdl)
 add_subdirectory(tools/lsp)
+add_subdirectory(tools/mcp)
+add_subdirectory(tools/dap_wcp)
 add_subdirectory(abi/c)
 
 # Thin header-only C++23 RAII facade over the frozen C ABI (`<svsdk/session.hpp>`).
@@ -87,12 +94,19 @@ target_link_libraries(
             sv::sema
             sv::ir_rtl
             sv::ir_power
+            sv::ir_sc
+            sv::ir_sdc
+            sv::ir_rdl
             sv::spine
             sv::kdb
+            sv::db
+            sv::views
             sv::lint
             sv::refactor
             sv::plugin
             sv::lsp
+            sv::mcp
+            sv::dap_wcp
             sv::c_api)
 target_compile_features(sv_sdk INTERFACE cxx_std_23)
 
@@ -116,12 +130,19 @@ if(SVLANG_INSTALL)
             sv_sema
             sv_ir_rtl
             sv_ir_power
+            sv_ir_sc
+            sv_ir_sdc
+            sv_ir_rdl
             sv_spine
             sv_kdb
+            sv_db
+            sv_views
             sv_lint
             sv_refactor
             sv_plugin
             sv_lsp
+            sv_mcp
+            sv_dap_wcp
             sv_c_api
             svlang_sdk_c
             sv_sdk_cpp

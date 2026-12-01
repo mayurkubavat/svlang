@@ -1,0 +1,48 @@
+{
+  "name": "@svlang/sdk",
+  "version": "0.7.0",
+  "description": "Zero-dependency TypeScript / Node.js SDK for svlang-cpp MCP 2026-07-28 and Waveform Control Protocol (WCP)",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs",
+      "default": "./src/index.mjs"
+    },
+    "./mcp": {
+      "types": "./src/index.d.ts",
+      "import": "./src/mcp_client.mjs"
+    },
+    "./wcp": {
+      "types": "./src/index.d.ts",
+      "import": "./src/wcp_client.mjs"
+    }
+  },
+  "files": [
+    "src/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/ts_sdk.test.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "systemverilog",
+    "svlang",
+    "mcp",
+    "wcp",
+    "eda",
+    "rtl",
+    "upf",
+    "systemc",
+    "waveform"
+  ],
+  "license": "Apache-2.0",
+  "dependencies": {},
+  "devDependencies": {}
+}

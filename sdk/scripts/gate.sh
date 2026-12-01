@@ -71,6 +71,34 @@ if grep -rnE '#include[[:space:]]*[<"]sv/(query|spine|kdb|plugin|lsp)/' core/ref
     echo "ERROR: core/refactor violates acyclic include DAG!"
     exit 1
 fi
+if grep -rnE '#include[[:space:]]*[<"]sv/(kdb|lint|lsp|mcp|refactor|plugin|query)/' ir/svdb/ ; then
+    echo "ERROR: ir/svdb violates acyclic include DAG!"
+    exit 1
+fi
+if grep -rnE '#include[[:space:]]*[<"]sv/(kdb|db|lint|lsp|mcp|refactor|query)/' frontends/systemc/ ; then
+    echo "ERROR: frontends/systemc violates acyclic include DAG!"
+    exit 1
+fi
+if grep -rnE '#include[[:space:]]*[<"]sv/(kdb|db|views|lint|lsp|mcp|dap_wcp|refactor|query|ir_sc|ir_rdl)/' frontends/sdc/ ; then
+    echo "ERROR: frontends/sdc violates acyclic include DAG!"
+    exit 1
+fi
+if grep -rnE '#include[[:space:]]*[<"]sv/(kdb|db|views|lint|lsp|mcp|dap_wcp|refactor|query|ir_sc|ir_sdc)/' frontends/rdl/ ; then
+    echo "ERROR: frontends/rdl violates acyclic include DAG!"
+    exit 1
+fi
+if grep -rnE '#include[[:space:]]*[<"]sv/(kdb|lint|lsp|mcp|dap_wcp|refactor|plugin|query|ir_sc|ir_sdc|ir_rdl)/' ir/views/ ; then
+    echo "ERROR: ir/views violates acyclic include DAG!"
+    exit 1
+fi
+if grep -rnE '#include[[:space:]]*[<"]sv/(lsp|mcp|kdb|lint|refactor|plugin|query|ir_sc|ir_sdc|ir_rdl)/' tools/dap_wcp/ ; then
+    echo "ERROR: tools/dap_wcp violates acyclic include DAG!"
+    exit 1
+fi
+if grep -rnE '#include[[:space:]]*[<"]sv/(lsp|kdb|db|views|dap_wcp|ir_sc|ir_sdc|ir_rdl)/' tools/mcp/ ; then
+    echo "ERROR: tools/mcp violates acyclic include DAG!"
+    exit 1
+fi
 if grep -rnE '\b(system|popen|fork|vfork|execl|execlp|execle|execv|execvp|execve|posix_spawn|dlopen)\s*\(' core/ frontends/ ir/ tools/ abi/ ; then
     echo "ERROR: svlang/sdk core libraries must not call forbidden process/dlopen APIs!"
     exit 1
@@ -138,12 +166,19 @@ cat > "${TMP_STAGE}/consumer/main.cpp" <<'EOF'
 #include "sv/base/context.hpp"
 #include "sv/base/logic4.hpp"
 #include "sv/base/side_table.hpp"
+#include "sv/dap_wcp/dap.hpp"
+#include "sv/dap_wcp/wcp.hpp"
+#include "sv/db/svdb.hpp"
 #include "sv/ir_power/upf.hpp"
+#include "sv/ir_rdl/rdl.hpp"
 #include "sv/ir_rtl/emit.hpp"
 #include "sv/ir_rtl/lower.hpp"
+#include "sv/ir_sc/systemc.hpp"
+#include "sv/ir_sdc/sdc.hpp"
 #include "sv/kdb/kdb.hpp"
 #include "sv/lint/linter.hpp"
 #include "sv/lsp/server.hpp"
+#include "sv/mcp/server.hpp"
 #include "sv/plugin/registry.hpp"
 #include "sv/query/host.hpp"
 #include "sv/refactor/atomic_change.hpp"
@@ -151,6 +186,9 @@ cat > "${TMP_STAGE}/consumer/main.cpp" <<'EOF'
 #include "sv/spine/design_graph.hpp"
 #include "sv/syntax/parser.hpp"
 #include "sv/syntax/source.hpp"
+#include "sv/views/artifact_cache.hpp"
+#include "sv/views/merging_view.hpp"
+#include "sv/views/ui_bridge.hpp"
 
 int main() {
   sv::Context ctx;
@@ -170,6 +208,38 @@ int main() {
   if (!upf.has_value()) return 1;
   auto graph = sv::spine::DesignGraph::Build(&*elab, &*nl, &*upf);
   if (!graph.has_value() || graph->EntityCount() == 0) return 1;
+  sv::db::SvdbSnapshot db_snap;
+  db_snap.graph = *graph;
+  auto db_bytes = sv::db::SerializeSvdb(db_snap);
+  if (!db_bytes.has_value()) return 1;
+  auto db_info = sv::db::InspectSvdb(*db_bytes);
+  if (!db_info.has_value() || db_info->entity_count != graph->EntityCount()) return 1;
+  auto sc_code = sv::ir_sc::EmitSystemC(*nl);
+  if (!sc_code.has_value() || sc_code->empty()) return 1;
+  auto sdc = sv::ir_sdc::ParseSdc("create_clock -name clk -period 10.0 [get_ports a]\n", "func");
+  if (!sdc.has_value() || !sv::ir_sdc::ApplySdcOverlay(*graph, *sdc).has_value()) return 1;
+  auto rdl = sv::ir_rdl::ParseSystemRdl("addrmap csr { reg { field {} en[0:0]; } ctrl @ 0x0; };");
+  if (!rdl.has_value() || !sv::ir_rdl::IngestRdlToGraph(*graph, *rdl).has_value()) return 1;
+  sv::views::HeadlessUiBridge ui;
+  sv::dap_wcp::WcpServer wcp(ui, &*graph);
+  if (wcp.HandleMessage(R"({"type":"command","command":"greeting"})").find("greeting") ==
+      std::string::npos) {
+    return 1;
+  }
+  sv::views::MergingViewIndex mview(*graph);
+  auto page = mview.QueryViewport(sv::views::ViewportQuery{.path_glob = "**", .limit = 8});
+  if (!page.has_value() || page->items.empty()) return 1;
+  sv::views::ArtifactCache cache(4096);
+  sv::views::ArtifactKey akey{.source_tree_hash = 1, .dep_files_hash = 2, .tool_id = "smoke"};
+  if (!cache.Put(akey, {1, 2, 3}) || !cache.Get(akey).has_value()) return 1;
+  sv::dap_wcp::DapServer dap(nullptr, &*graph, &ui);
+  if (dap.HandleRequest(R"({"seq":1,"type":"request","command":"initialize"})")
+          .find("\"success\":true") == std::string::npos) {
+    return 1;
+  }
+  sv::mcp::McpServer mcp;
+  auto mcp_init = mcp.HandleLine(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+  if (!mcp_init.has_value() || mcp_init->find("2026-07-28") == std::string::npos) return 1;
   sv::kdb::KdbSnapshot snap;
   snap.netlist = std::move(*nl);
   snap.power_intent = std::move(*upf);

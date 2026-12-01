@@ -37,4 +37,4 @@ auto res = snap.Memoize<size_t>(
 
 ## Tests
 
-- [`tests/test_query.cpp`](../../tests/test_query.cpp) (`sv_query_test`)
+- [`tests/query_test.cpp`](../../tests/query_test.cpp) (`sv_query_test`)

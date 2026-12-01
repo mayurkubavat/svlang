@@ -1,0 +1,13 @@
+[package]
+name = "svlang-sdk"
+description = "Safe Rust bindings over the frozen svlang-sdk C11 ABI v1.1 (SV + RTL + UPF + SystemC + Arrow + Plugins)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+svlang-sdk-sys = { path = "../svlang-sdk-sys" }

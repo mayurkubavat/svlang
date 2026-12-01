@@ -188,10 +188,10 @@ Strict 5-layer acyclic dependency graph enforced by [`scripts/gate.sh`](scripts/
 | Layer | Directory | CMake Targets | Responsibility |
 | --- | --- | --- | --- |
 | **Layer 0 — Core Foundation** | [`core/base/`](core/base/README.md), [`core/query/`](core/query/README.md) | `sv::base`, `sv::query` | Strong IDs, `Result<T>`, `Arena`/`EpochArena`, `SideTable`, `Logic4`, `VfsOverlay`/`VfsSnapshot`, `CancellationToken`, and Salsa-style `AnalysisHost`/`AnalysisSnapshot`. |
-| **Layer 1 — Frontends** | [`frontends/sv/`](frontends/sv/README.md), [`frontends/upf/`](frontends/upf/README.md) | `sv::syntax`, `sv::sema`, `sv::ir_power` | IEEE 1800-2023 SV lexing (lossless trivia), preprocessing, parsing, elaboration, and IEEE 1801-2024 (UPF 3.1) low-power parsing & checking. |
-| **Layer 2 — IR, Spine & Plugins** | [`ir/rtl/`](ir/rtl/README.md), [`ir/kdb/`](ir/kdb/README.md), [`core/spine/`](core/spine/README.md), [`core/plugin/`](core/plugin/README.md) | `sv::ir_rtl`, `sv::kdb`, `sv::spine`, `sv::plugin` | Word-level SSA `Netlist` + `PassManager` + BTOR2/AIGER/Yosys emitters, `.svkdb` v1 + `informal` bundle/CEX bridge, multi-domain `DesignGraph` + layered overlays, and 6-SPI `PluginRegistry`. |
-| **Layer 3 — ABI & Bindings** | [`abi/c/`](abi/c/README.md), [`bindings/cpp/`](bindings/cpp/README.md) | `sv::sdk_c`, `sv::c_api`, `sv::sdk_cpp`, `sv::sdk` | Frozen v1.0 C11 ABI (`libsvlang_sdk_c`), Apache Arrow C Data Interface, C11 plugin SPI, header-only C++23 RAII facade (`<svsdk/session.hpp>`), and umbrella `sv::sdk` target. |
-| **Layer 4 — Tools & CLI** | [`tools/lint/`](tools/lint/README.md), [`tools/lsp/`](tools/lsp/README.md), [`core/refactor/`](core/refactor/README.md), `apps/cli/` | `sv::lint`, `sv::lsp`, `sv::refactor`, `svlang-cpp` | Static SV/UVM linter + fixed-point `--fix`, LSP 3.17 server, macro-aware transactional `AtomicChange`, and standalone `svlang-cpp` parity CLI. |
+| **Layer 1 — Frontends** | [`frontends/sv/`](frontends/sv/README.md), [`frontends/upf/`](frontends/upf/README.md), [`frontends/systemc/`](frontends/systemc/README.md), [`frontends/sdc/`](frontends/sdc/README.md), [`frontends/rdl/`](frontends/rdl/README.md) | `sv::syntax`, `sv::sema`, `sv::ir_power`, `sv::ir_sc`, `sv::ir_sdc`, `sv::ir_rdl` | IEEE 1800-2023 SV parser/elaborator, IEEE 1801-2024 (UPF 3.1) low-power parser/checker, IEEE 1666-2023 SystemC 3.0 & TLM-2.0, Synopsys SDC multi-mode timing overlays, and SystemRDL 2.0 / IEEE 1685 IP-XACT register maps. |
+| **Layer 2 — IR, Views & Persistence** | [`ir/rtl/`](ir/rtl/README.md), [`ir/svdb/`](ir/svdb/README.md), [`ir/views/`](ir/views/README.md), [`ir/kdb/`](ir/kdb/README.md), [`core/spine/`](core/spine/README.md), [`core/plugin/`](core/plugin/README.md) | `sv::ir_rtl`, `sv::db`, `sv::views`, `sv::kdb`, `sv::spine`, `sv::plugin` | Word-level SSA `Netlist` + `PassManager`, opt-in immutable content-addressed `.svdb` v2 container + causal traces/sidecars, Hydra 2.0 `MergingViewIndex` / `UiBridge` / DICE `ArtifactCache`, legacy `.svkdb` v1, multi-domain `DesignGraph` + layered overlays, and 6-SPI `PluginRegistry`. |
+| **Layer 3 — ABI & Bindings** | [`abi/c/`](abi/c/README.md), [`bindings/cpp/`](bindings/cpp/README.md), [`bindings/python/`](bindings/python/README.md), [`bindings/rust/`](bindings/rust/README.md), [`bindings/ts/`](bindings/ts/README.md) | `sv::sdk_c`, `sv::c_api`, `sv::sdk_cpp`, `sv::sdk`, Python `svlang-sdk`, Rust `svlang-sdk`, TypeScript `@svlang/sdk` | Frozen v1.1 C11 ABI (`libsvlang_sdk_c`, 39 `svsdk_*` symbols), Apache Arrow C Data Interface, C11 plugin SPI, C++23 RAII, Python PyCapsule, Safe Rust, and TypeScript/Node.js MCP+WCP bindings. |
+| **Layer 4 — Tools, MCP, DAP/WCP & CLI** | [`tools/lint/`](tools/lint/README.md), [`tools/lsp/`](tools/lsp/README.md), [`tools/mcp/`](tools/mcp/README.md), [`tools/dap_wcp/`](tools/dap_wcp/README.md), [`core/refactor/`](core/refactor/README.md), `apps/cli/` | `sv::lint`, `sv::lsp`, `sv::mcp`, `sv::dap_wcp`, `sv::refactor`, `svlang-cpp` | Static SV/UVM linter + `--fix`, LSP 3.17 server, native MCP 2026-07-28 server SDK (`TaskStore`, 15 DB-free tools, `RegisterTool`), DAP v1.71 + Surfer-compatible WCP servers, macro-aware transactional `AtomicChange`, and `svlang-cpp` CLI (`check`, `lint`, `lsp`, `mcp`, ...). |
 
 ---
 
@@ -206,15 +206,25 @@ Strict 5-layer acyclic dependency graph enforced by [`scripts/gate.sh`](scripts/
 - **Frontends ([`frontends/README.md`](frontends/README.md))**
   - [`frontends/sv/README.md`](frontends/sv/README.md) — `sv::syntax` & `sv::sema` (IEEE 1800-2023 SV parser & elaborator)
   - [`frontends/upf/README.md`](frontends/upf/README.md) — `sv::ir_power` (IEEE 1801-2024 UPF 3.1 parser & LP checker)
-- **IR & Persistence ([`ir/README.md`](ir/README.md))**
-  - [`ir/rtl/README.md`](ir/rtl/README.md) — `sv::ir_rtl` (word-level SSA `Netlist`, `PassManager`, BTOR2/AIGER/Yosys emitters)
-  - [`ir/kdb/README.md`](ir/kdb/README.md) — `sv::kdb` (`.svkdb` v1, `informal` formal bundles, BTOR2 CEX replay)
+  - [`frontends/systemc/README.md`](frontends/systemc/README.md) — `sv::ir_sc` (IEEE 1666-2023 SystemC 3.0 & TLM-2.0 frontend/emitter)
+  - [`frontends/sdc/README.md`](frontends/sdc/README.md) — `sv::ir_sdc` (Synopsys SDC multi-mode timing constraint parser & overlays)
+  - [`frontends/rdl/README.md`](frontends/rdl/README.md) — `sv::ir_rdl` (SystemRDL 2.0 & IEEE 1685 IP-XACT register-map frontend)
+- **IR, Views & Persistence ([`ir/README.md`](ir/README.md))**
+  - [`ir/rtl/README.md`](ir/rtl/README.md) — `sv::ir_rtl` (word-level SSA `Netlist`, `PassManager`, emitters)
+  - [`ir/svdb/README.md`](ir/svdb/README.md) — `sv::db` (opt-in immutable `.svdb` v2 snapshots, causal traces, sidecars)
+  - [`ir/views/README.md`](ir/views/README.md) — `sv::views` (Hydra 2.0 `MergingViewIndex`, `UiBridge`, DICE `ArtifactCache`)
+  - [`ir/kdb/README.md`](ir/kdb/README.md) — `sv::kdb` (legacy `.svkdb` v1, `informal` formal bundles, BTOR2 CEX replay)
 - **Tools ([`tools/README.md`](tools/README.md))**
   - [`tools/lint/README.md`](tools/lint/README.md) — `sv::lint` (static linter, waivers, `--fix`)
   - [`tools/lsp/README.md`](tools/lsp/README.md) — `sv::lsp` (LSP 3.17 JSON-RPC server)
+  - [`tools/mcp/README.md`](tools/mcp/README.md) — `sv::mcp` (extensible native MCP 2026-07-28 server SDK + `TaskStore`)
+  - [`tools/dap_wcp/README.md`](tools/dap_wcp/README.md) — `sv::dap_wcp` (DAP v1.71 trace stepper & Surfer-compatible WCP server)
 - **ABI & Language Bindings ([`abi/README.md`](abi/README.md), [`bindings/README.md`](bindings/README.md))**
-  - [`abi/c/README.md`](abi/c/README.md) — `sv::sdk_c` & `sv::c_api` (frozen v1.0 C11 ABI, Arrow C Data Interface, C plugin SPI)
+  - [`abi/c/README.md`](abi/c/README.md) — `sv::sdk_c` & `sv::c_api` (frozen v1.1 C11 ABI, Arrow C Data Interface, C plugin SPI)
   - [`bindings/cpp/README.md`](bindings/cpp/README.md) — `sv::sdk_cpp` (header-only C++23 RAII `<svsdk/session.hpp>`)
+  - [`bindings/python/README.md`](bindings/python/README.md) — Python `svlang-sdk` (`ctypes` + Arrow PyCapsule)
+  - [`bindings/rust/README.md`](bindings/rust/README.md) — Rust `svlang-sdk-sys` + `svlang-sdk` (safe RAII, zero external crates)
+  - [`bindings/ts/README.md`](bindings/ts/README.md) — TypeScript/Node.js `@svlang/sdk` (MCP 2026-07-28 + `AbortSignal` + WCP)
 - **Examples, Agent Skills & Metadata**
   - [`examples/README.md`](examples/README.md) — standalone C11 examples, fixtures, and deep-dive roadmap
   - [`skills/svlang-sdk/SKILL.md`](skills/svlang-sdk/SKILL.md) — AI agent engineering skill & topic references

@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -9,12 +10,17 @@
 #include <vector>
 
 #include "sv/base/diagnostic.hpp"
+#include "sv/db/svdb.hpp"
 #include "sv/ir_power/upf.hpp"
+#include "sv/ir_rdl/rdl.hpp"
 #include "sv/ir_rtl/emit.hpp"
 #include "sv/ir_rtl/lower.hpp"
+#include "sv/ir_sc/systemc.hpp"
+#include "sv/ir_sdc/sdc.hpp"
 #include "sv/kdb/kdb.hpp"
 #include "sv/lint/linter.hpp"
 #include "sv/lsp/server.hpp"
+#include "sv/mcp/server.hpp"
 #include "sv/sema/elab.hpp"
 #include "sv/syntax/lexer.hpp"
 #include "sv/syntax/parser.hpp"
@@ -69,7 +75,7 @@ int main(int argc, char** argv) {
   if (subcmd != "check" && subcmd != "hier" && subcmd != "lex" && subcmd != "netlist" &&
       subcmd != "btor2" && subcmd != "aiger" && subcmd != "yosys" && subcmd != "upf-check" &&
       subcmd != "kdb-save" && subcmd != "kdb-info" && subcmd != "formal-bundle" &&
-      subcmd != "cex-replay" && subcmd != "lint" && subcmd != "lsp") {
+      subcmd != "cex-replay" && subcmd != "lint" && subcmd != "lsp" && subcmd != "mcp") {
     std::fprintf(stderr, "svlang-cpp: unknown subcommand '%s'\n", argv[1]);
     PrintUsage();
     return static_cast<int>(sv::ExitCode::kUsage);
@@ -78,6 +84,14 @@ int main(int argc, char** argv) {
   if (subcmd == "lsp") {
     sv::lsp::LspServer server;
     return server.RunStdio();
+  }
+
+  if (subcmd == "mcp") {
+    sv::mcp::McpServer server;
+    (void)sv::ir_sc::RegisterSystemCPlugin(server.Plugins());
+    (void)sv::ir_sdc::RegisterSdcPlugin(server.Plugins());
+    (void)sv::ir_rdl::RegisterRdlPlugin(server.Plugins());
+    return server.RunStdio(std::cin, std::cout);
   }
 
   sv::syntax::SourceManager sources;

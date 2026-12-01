@@ -41,4 +41,4 @@ if (graph.has_value()) {
 
 ## Tests
 
-- [`tests/test_spine_plugin.cpp`](../../tests/test_spine_plugin.cpp) (`sv_spine_plugin_test`)
+- [`tests/spine_plugin_test.cpp`](../../tests/spine_plugin_test.cpp) (`sv_spine_plugin_test`)

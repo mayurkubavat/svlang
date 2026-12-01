@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/svlang-sdk-sys",
+    "crates/svlang-sdk",
+]
+
+[workspace.package]
+version = "0.7.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.75"
+repository = "https://github.com/mayurkubavat/svlang"
+keywords = ["systemverilog", "verilog", "eda", "upf", "systemc"]
+categories = ["api-bindings", "compilers", "development-tools"]

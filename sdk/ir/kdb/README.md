@@ -31,4 +31,4 @@ auto bundle = sv::kdb::EmitInformalBundle(*restored, "out/formal_bundle");
 
 ## Tests
 
-- [`tests/test_power_kdb.cpp`](../../tests/test_power_kdb.cpp) (`sv_power_kdb_test`)
+- [`tests/power_kdb_test.cpp`](../../tests/power_kdb_test.cpp) (`sv_power_kdb_test`)

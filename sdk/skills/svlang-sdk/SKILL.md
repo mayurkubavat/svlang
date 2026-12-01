@@ -1,11 +1,11 @@
 ---
 name: svlang-sdk
-description: Build EDA tools, custom analysis passes, microkernel plugins, C11/C++23/Python/Rust bindings, SystemVerilog + UPF low-power analyzers, Arrow columnar pipelines, macro-safe refactoring tools, and LSP/MCP servers on top of svlang-sdk. Use whenever authoring code against sv::* C++23 SDK libraries, svsdk/* C11 ABI headers, or svsdk::* C++23 RAII wrappers.
+description: Build EDA tools, custom analysis passes, microkernel plugins, C11/C++23/Python/Rust/TypeScript bindings, SystemVerilog + UPF + SystemC + SDC + SystemRDL/IP-XACT analyzers, Arrow columnar pipelines, macro-safe refactoring tools, and LSP/MCP/DAP/WCP servers on top of svlang-sdk. Use whenever authoring code against sv::* C++23 SDK libraries, svsdk/* C11 ABI headers, or svsdk::* C++23 RAII wrappers.
 ---
 
 # svlang-sdk Engineering Skill
 
-`svlang-sdk` (v0.7.0) is a zero-dependency, pure-C++23 and frozen-C11-ABI Hardware/EDA compiler SDK covering IEEE 1800-2023 SystemVerilog parsing/elaboration, word-level RTL netlists, IEEE 1801-2024 (UPF 3.1) power intent, a multi-domain `DesignGraph` with OpenUSD-style layered overlays, a 6-SPI plugin microkernel, Apache Arrow C Data Interface columnar export, Salsa-style incremental queries, and macro-aware transactional refactoring.
+`svlang-sdk` (v0.7.0) is a zero-dependency, pure-C++23 and frozen-C11-ABI Hardware/EDA compiler SDK covering IEEE 1800-2023 SystemVerilog parsing/elaboration, word-level RTL netlists, IEEE 1801-2024 (UPF 3.1) power intent, IEEE 1666-2023 SystemC 3.0 & TLM-2.0, Synopsys SDC multi-mode timing overlays, SystemRDL 2.0 / IEEE 1685 IP-XACT register maps, opt-in `.svdb` v2 snapshots, Hydra 2.0 `MergingViewIndex` / `UiBridge` / DICE `ArtifactCache`, a multi-domain `DesignGraph` with OpenUSD-style layered overlays, a 6-SPI plugin microkernel, Apache Arrow C Data Interface columnar export, Salsa-style incremental queries, macro-aware transactional refactoring, and native LSP/MCP/DAP/WCP servers.
 
 ## Reference Routing Table
 
@@ -67,5 +67,5 @@ cmake --install build/release --prefix /tmp/svlang-sdk-prefix
 
 ## Quick Choosing Guide: Which Surface Should I Target?
 
-- **Writing an external tool in C11, Python, Rust, or Go (or shipping an ABI-stable C++ plugin/app)**: Link `sv::sdk_c` (`<svsdk/c_api.h>`, `<svsdk/arrow_abi.h>`, `<svsdk/plugin_abi.h>`) or header-only `sv::sdk_cpp` (`<svsdk/session.hpp>`).
-- **Writing an in-tree or tightly coupled C++23 compiler/simulator/verifier**: Link `sv::sdk` (umbrella) or minimal per-layer targets (`sv::base`, `sv::query`, `sv::syntax`, `sv::sema`, `sv::ir_rtl`, `sv::ir_power`, `sv::spine`, `sv::plugin`, `sv::refactor`, `sv::kdb`, `sv::lint`, `sv::lsp`).
+- **Writing an external tool in C11, Python, Rust, TypeScript/Node.js, or Go (or shipping an ABI-stable C++ plugin/app)**: Link `sv::sdk_c` (`<svsdk/c_api.h>`, `<svsdk/arrow_abi.h>`, `<svsdk/plugin_abi.h>`), header-only `sv::sdk_cpp` (`<svsdk/session.hpp>`), `bindings/python/`, `bindings/rust/`, or `bindings/ts/` (`@svlang/sdk` over `svlang-cpp mcp` / WCP).
+- **Writing an in-tree or tightly coupled C++23 compiler/simulator/verifier**: Link `sv::sdk` (umbrella) or minimal per-layer targets (`sv::base`, `sv::query`, `sv::syntax`, `sv::sema`, `sv::ir_rtl`, `sv::ir_power`, `sv::ir_sc`, `sv::ir_sdc`, `sv::ir_rdl`, `sv::spine`, `sv::plugin`, `sv::refactor`, `sv::db`, `sv::views`, `sv::kdb`, `sv::lint`, `sv::lsp`, `sv::mcp`, `sv::dap_wcp`).

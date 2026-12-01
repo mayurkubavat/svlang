@@ -37,4 +37,4 @@ for (size_t i = 0; i < table->RowCount(); ++i) {
 
 ## Tests
 
-- [`tests/test_c_api.cpp`](../../tests/test_c_api.cpp) (`sv_c_api_test`)
+- [`tests/c_api_test.cpp`](../../tests/c_api_test.cpp) (`sv_c_api_test`)

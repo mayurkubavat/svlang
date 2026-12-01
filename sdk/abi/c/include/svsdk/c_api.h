@@ -56,7 +56,7 @@ extern "C" {
 #endif
 
 #define SVSDK_ABI_VERSION_MAJOR 1u
-#define SVSDK_ABI_VERSION_MINOR 0u
+#define SVSDK_ABI_VERSION_MINOR 1u
 
 #ifndef SVSDK_STATUS_T_DEFINED
 #define SVSDK_STATUS_T_DEFINED
@@ -172,6 +172,19 @@ SVSDK_API svsdk_status_t svsdk_graph_export_entities_arrow(const svsdk_graph_t* 
                                                            struct ArrowSchema* out_schema,
                                                            struct ArrowArray* out_array,
                                                            svsdk_error_t** out_err);
+
+/* ---------------------------------------------------------------------------
+ * Opt-In Immutable `.svdb` Snapshot Persistence (ABI v1.1 Additive)
+ * --------------------------------------------------------------------------- */
+
+SVSDK_API svsdk_status_t svsdk_graph_save_svdb(const svsdk_graph_t* graph, const char* file_path,
+                                               svsdk_error_t** out_err);
+
+SVSDK_API svsdk_status_t svsdk_graph_load_svdb(const char* file_path, svsdk_graph_t** out_graph,
+                                               svsdk_error_t** out_err);
+
+SVSDK_API svsdk_status_t svsdk_svdb_inspect_json(const char* file_path, char** out_json,
+                                                 svsdk_error_t** out_err);
 
 /* ---------------------------------------------------------------------------
  * Static Linting & Macro-Aware Transactional AtomicChange

@@ -44,4 +44,4 @@ See full standalone C11 examples in [`examples/getting_started/c_abi_smoke/main.
 ## Verification & Tests
 
 - ABI firewall & C11/C++23 header gate: [`scripts/abi_gate.sh`](../../scripts/abi_gate.sh)
-- Test suite: [`tests/test_c_api.cpp`](../../tests/test_c_api.cpp) (`sv_c_api_test`)
+- Test suite: [`tests/c_api_test.cpp`](../../tests/c_api_test.cpp) (`sv_c_api_test`)

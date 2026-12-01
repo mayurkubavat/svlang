@@ -37,4 +37,4 @@ if (upf.has_value()) {
 
 ## Tests
 
-- [`tests/test_power_kdb.cpp`](../../tests/test_power_kdb.cpp) (`sv_power_kdb_test`)
+- [`tests/power_kdb_test.cpp`](../../tests/power_kdb_test.cpp) (`sv_power_kdb_test`)

@@ -38,4 +38,4 @@ if (unit.has_value()) {
 
 ## Tests
 
-- [`tests/test_syntax_sema.cpp`](../../tests/test_syntax_sema.cpp) (`sv_syntax_sema_test`)
+- [`tests/syntax_sema_test.cpp`](../../tests/syntax_sema_test.cpp) (`sv_syntax_sema_test`)

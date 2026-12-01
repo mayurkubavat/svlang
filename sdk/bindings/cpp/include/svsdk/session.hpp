@@ -298,6 +298,35 @@ class Graph {
     return ArrowTable(schema, array);
   }
 
+  [[nodiscard]] Status SaveSvdb(const std::string& file_path) const {
+    svsdk_error_t* err = nullptr;
+    const svsdk_status_t st = svsdk_graph_save_svdb(raw_, file_path.c_str(), &err);
+    if (st != SVSDK_OK) {
+      return std::unexpected(detail::TakeError(st, err));
+    }
+    return {};
+  }
+
+  [[nodiscard]] static Result<Graph> LoadSvdb(const std::string& file_path) {
+    svsdk_graph_t* loaded = nullptr;
+    svsdk_error_t* err = nullptr;
+    const svsdk_status_t st = svsdk_graph_load_svdb(file_path.c_str(), &loaded, &err);
+    if (st != SVSDK_OK) {
+      return std::unexpected(detail::TakeError(st, err));
+    }
+    return Graph(loaded);
+  }
+
+  [[nodiscard]] static Result<std::string> InspectSvdbJson(const std::string& file_path) {
+    char* json = nullptr;
+    svsdk_error_t* err = nullptr;
+    const svsdk_status_t st = svsdk_svdb_inspect_json(file_path.c_str(), &json, &err);
+    if (st != SVSDK_OK) {
+      return std::unexpected(detail::TakeError(st, err));
+    }
+    return detail::TakeCString(json);
+  }
+
  private:
   svsdk_graph_t* raw_ = nullptr;
 };

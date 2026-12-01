@@ -35,4 +35,4 @@ if (nl.has_value()) {
 
 ## Tests
 
-- [`tests/test_ir_rtl.cpp`](../../tests/test_ir_rtl.cpp) (`sv_ir_rtl_test`)
+- [`tests/ir_rtl_test.cpp`](../../tests/ir_rtl_test.cpp) (`sv_ir_rtl_test`)

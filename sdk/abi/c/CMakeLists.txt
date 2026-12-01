@@ -16,10 +16,14 @@ set(_SV_C_API_PRIVATE_LIBS
   sv::sema
   sv::ir_rtl
   sv::ir_power
+  sv::ir_sc
+  sv::ir_sdc
+  sv::ir_rdl
   sv::spine
   sv::refactor
   sv::plugin
   sv::kdb
+  sv::db
   sv::lint
 )
 

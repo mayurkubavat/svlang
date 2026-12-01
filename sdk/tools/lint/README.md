@@ -31,4 +31,4 @@ auto json = sv::lint::RenderLintJson(res);
 
 ## Tests
 
-- [`tests/test_lint_lsp.cpp`](../../tests/test_lint_lsp.cpp) (`sv_lint_lsp_test`)
+- [`tests/lint_lsp_test.cpp`](../../tests/lint_lsp_test.cpp) (`sv_lint_lsp_test`)

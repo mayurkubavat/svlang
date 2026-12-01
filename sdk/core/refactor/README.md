@@ -38,4 +38,4 @@ if (applied.has_value() && applied->ok) {
 
 ## Tests
 
-- [`tests/test_refactor.cpp`](../../tests/test_refactor.cpp) (`sv_refactor_test`)
+- [`tests/refactor_test.cpp`](../../tests/refactor_test.cpp) (`sv_refactor_test`)

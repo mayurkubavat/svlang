@@ -20,16 +20,26 @@
 - [frontends/README.md](frontends/README.md): Language and domain frontends overview.
 - [frontends/sv/README.md](frontends/sv/README.md): `sv::syntax` & `sv::sema` — IEEE 1800-2023 SV `SourceManager`, lossless-trivia `Lexer`, `Preprocessor`, `Parser`, and `Elaborate`.
 - [frontends/upf/README.md](frontends/upf/README.md): `sv::ir_power` — IEEE 1801-2024 (UPF 3.1) parser, `PowerIntent`, `ValidatePowerIntent`, JSON export.
-- [ir/README.md](ir/README.md): Intermediate representations and compiled knowledge DB overview.
-- [ir/rtl/README.md](ir/rtl/README.md): `sv::ir_rtl` — Word-level SSA `Netlist`, `LowerToNetlist`, `PassManager`, BTOR2/AIGER/Yosys emitters.
-- [ir/kdb/README.md](ir/kdb/README.md): `sv::kdb` — `.svkdb` v1 persistence, `informal` formal bundles, BTOR2 CEX witness replay.
-- [tools/README.md](tools/README.md): Static linter and language server libraries overview.
+- [frontends/systemc/README.md](frontends/systemc/README.md): `sv::ir_sc` — IEEE 1666-2023 SystemC 3.0 & TLM-2.0 bidirectional RTL/UVM emitter/parser, hierarchy/socket ingestion, `svlang.frontend.systemc` plugin.
+- [frontends/sdc/README.md](frontends/sdc/README.md): `sv::ir_sdc` — Synopsys SDC timing constraint parser (`ParseSdc`), multi-mode named overlays (`ApplySdcOverlay`), JSON export, `svlang.frontend.sdc` plugin.
+- [frontends/rdl/README.md](frontends/rdl/README.md): `sv::ir_rdl` — SystemRDL 2.0 (`ParseSystemRdl`) & IEEE 1685 IP-XACT XML (`ParseIpXactXml`) register-map parser, `IngestRdlToGraph`, `svlang.frontend.rdl` plugin.
+- [ir/README.md](ir/README.md): Intermediate representations, views, and opt-in binary snapshots overview.
+- [ir/rtl/README.md](ir/rtl/README.md): `sv::ir_rtl` — Word-level SSA `Netlist`, `LowerToNetlist`, `PassManager`, emitters.
+- [ir/svdb/README.md](ir/svdb/README.md): `sv::db` — Opt-in immutable content-addressed `.svdb` v2 binary container (`SvdbSnapshot`, `CausalTrace`, `SidecarLink`).
+- [ir/views/README.md](ir/views/README.md): `sv::views` — Hydra 2.0 `MergingViewIndex`, host-agnostic `UiBridge`/`HeadlessUiBridge` + HITL `UiDecision`, DICE-style `ArtifactCache`.
+- [ir/kdb/README.md](ir/kdb/README.md): `sv::kdb` — Legacy `.svkdb` v1 persistence, `informal` formal bundles, BTOR2 CEX witness replay.
+- [tools/README.md](tools/README.md): Static linter, LSP, native MCP, and DAP/WCP debug server libraries overview.
 - [tools/lint/README.md](tools/lint/README.md): `sv::lint` — Static SV/UVM linter (`DOM-GRP-NNN`), waivers, macro-safe fixed-point `--fix`.
 - [tools/lsp/README.md](tools/lsp/README.md): `sv::lsp` — Zero-dependency LSP 3.17 JSON-RPC 2.0 `LspServer`.
+- [tools/mcp/README.md](tools/mcp/README.md): `sv::mcp` — Extensible native MCP 2026-07-28 stdio JSON-RPC 2.0 `McpServer` & `TaskStore` (15 DB-free tools + `RegisterTool`).
+- [tools/dap_wcp/README.md](tools/dap_wcp/README.md): `sv::dap_wcp` — DAP v1.71 interactive trace stepper (`DapServer`) & Surfer-compatible WCP server (`WcpServer`).
 - [abi/README.md](abi/README.md): Frozen ABI layer overview.
-- [abi/c/README.md](abi/c/README.md): `sv::sdk_c` & `sv::c_api` — Frozen v1.0 C11 ABI (`libsvlang_sdk_c`), Arrow C Data Interface, C11 plugin SPI.
-- [bindings/README.md](bindings/README.md): Language bindings over the C11 ABI.
+- [abi/c/README.md](abi/c/README.md): `sv::sdk_c` & `sv::c_api` — Frozen v1.1 C11 ABI (`libsvlang_sdk_c`, 39 `svsdk_*` symbols), Arrow C Data Interface, C11 plugin SPI.
+- [bindings/README.md](bindings/README.md): Language bindings over the C11 ABI & MCP/WCP protocols.
 - [bindings/cpp/README.md](bindings/cpp/README.md): `sv::sdk_cpp` — Header-only C++23 RAII facade (`<svsdk/session.hpp>`).
+- [bindings/python/README.md](bindings/python/README.md): Official Python `svlang-sdk` (`ctypes` + Apache Arrow PyCapsule `__arrow_c_array__`).
+- [bindings/rust/README.md](bindings/rust/README.md): Official Safe Rust `svlang-sdk-sys` + `svlang-sdk` (zero external crates, RAII `Drop`, Arrow `into_raw`).
+- [bindings/ts/README.md](bindings/ts/README.md): Official TypeScript/Node.js `@svlang/sdk` (zero external runtime deps, MCP 2026-07-28 client, `AbortSignal`, WCP client).
 
 ## Public Headers
 
@@ -65,13 +75,24 @@
 - [frontends/sv/syntax/include/sv/syntax/parser.hpp](frontends/sv/syntax/include/sv/syntax/parser.hpp): `FeatureFlags`, `ParseTokens`, `ParseSourceString`.
 - [frontends/sv/sema/include/sv/sema/elab.hpp](frontends/sv/sema/include/sv/sema/elab.hpp): `ElaborateOptions`, `ElaboratedDesign`, `Elaborate`.
 - [frontends/upf/include/sv/ir_power/upf.hpp](frontends/upf/include/sv/ir_power/upf.hpp): `PowerIntent`, `ParseUpf`, `ValidatePowerIntent`, `DumpPowerIntentJson`.
+- [frontends/systemc/include/sv/ir_sc/systemc.hpp](frontends/systemc/include/sv/ir_sc/systemc.hpp): `EmitSystemC`, `ParseSystemCModule`, `EmitSystemVerilog`, `EmitUvmTestbench`, `ExtractSystemCHierarchy`, `IngestSystemCToGraph`, `RegisterSystemCPlugin`.
+- [frontends/sdc/include/sv/ir_sdc/sdc.hpp](frontends/sdc/include/sv/ir_sdc/sdc.hpp): `SdcConstraints`, `ParseSdc`, `ApplySdcOverlay`, `DumpSdcJson`, `RegisterSdcPlugin`.
+- [frontends/rdl/include/sv/ir_rdl/rdl.hpp](frontends/rdl/include/sv/ir_rdl/rdl.hpp): `RdlAddrMap`, `ParseSystemRdl`, `ParseIpXactXml`, `IngestRdlToGraph`, `DumpRdlJson`, `RegisterRdlPlugin`.
 - [ir/rtl/include/sv/ir_rtl/netlist.hpp](ir/rtl/include/sv/ir_rtl/netlist.hpp): Word-level SSA `Netlist`, `ValueNode`, `State`, `Memory`, `TopPort`.
 - [ir/rtl/include/sv/ir_rtl/lower.hpp](ir/rtl/include/sv/ir_rtl/lower.hpp): `LowerOptions`, `LowerToNetlist`.
 - [ir/rtl/include/sv/ir_rtl/pass_manager.hpp](ir/rtl/include/sv/ir_rtl/pass_manager.hpp): `IRPass`, `PassManager`, `ConstantFoldPass`, `BlastMemoriesPass`, `DeadCodeElimPass`, `VerifyTopologyPass`.
 - [ir/rtl/include/sv/ir_rtl/emit.hpp](ir/rtl/include/sv/ir_rtl/emit.hpp): `DumpNetlist`, `EmitBtor2`, `EmitAigerAscii`, `EmitYosysJson`.
+- [ir/svdb/include/sv/db/svdb.hpp](ir/svdb/include/sv/db/svdb.hpp): `SvdbSnapshot`, `CausalTrace`, `SidecarLink`, `SerializeSvdb`/`DeserializeSvdb`/`InspectSvdb`.
+- [ir/views/include/sv/views/merging_view.hpp](ir/views/include/sv/views/merging_view.hpp): `ViewportQuery`, `MergedViewportPage`, `MergingViewIndex` (Hydra 2.0 lazy fusion).
+- [ir/views/include/sv/views/ui_bridge.hpp](ir/views/include/sv/views/ui_bridge.hpp): `UiState`, `UiCommand`, `UiDecision`, `UiBridge`, `HeadlessUiBridge`.
+- [ir/views/include/sv/views/artifact_cache.hpp](ir/views/include/sv/views/artifact_cache.hpp): `ArtifactKey`, `CacheStats`, `ArtifactCache` (DICE-style CAS).
 - [ir/kdb/include/sv/kdb/kdb.hpp](ir/kdb/include/sv/kdb/kdb.hpp): `KdbSnapshot`, `SerializeKdb`/`DeserializeKdb`, `EmitInformalBundle`, `ParseBtor2Witness`, `EmitReplayTestbench`.
 - [tools/lint/include/sv/lint/linter.hpp](tools/lint/include/sv/lint/linter.hpp): `LintOptions`, `LintBuffer`/`LintFile`, `ApplyFixes`, `ApplyFixesToFixedPoint`.
 - [tools/lsp/include/sv/lsp/server.hpp](tools/lsp/include/sv/lsp/server.hpp): `LspServer` (`HandleJsonRpc`, `RunStdio`).
+- [tools/mcp/include/sv/mcp/task_store.hpp](tools/mcp/include/sv/mcp/task_store.hpp): 2026-07-28 `io.modelcontextprotocol/tasks` thread-safe `TaskStore`.
+- [tools/mcp/include/sv/mcp/server.hpp](tools/mcp/include/sv/mcp/server.hpp): Extensible native `McpServer` (`RegisterTool`, `HandleLine`, `RunStdio`).
+- [tools/dap_wcp/include/sv/dap_wcp/dap.hpp](tools/dap_wcp/include/sv/dap_wcp/dap.hpp): `DapServer` (DAP v1.71 interactive sim & formal trace stepper).
+- [tools/dap_wcp/include/sv/dap_wcp/wcp.hpp](tools/dap_wcp/include/sv/dap_wcp/wcp.hpp): `WcpServer` (Surfer-compatible Waveform Control Protocol server).
 
 ## Examples & Fixtures
 
@@ -98,4 +119,4 @@
 
 - [scripts/gate.sh](scripts/gate.sh): 7-stage CI verification gate (fmt/DAG, Debug+headers, clang-tidy, ASan/UBSan, TSan, Release, ABI firewall, install+examples).
 - [scripts/abi_gate.sh](scripts/abi_gate.sh): Strict C11/C++23 header hygiene and `libsvlang_sdk_c` exported-symbol firewall check.
-- [tests/CMakeLists.txt](tests/CMakeLists.txt): Unit test suites (`sv_base_test`, `sv_syntax_sema_test`, `sv_ir_rtl_test`, `sv_power_kdb_test`, `sv_lint_lsp_test`, `sv_query_test`, `sv_spine_plugin_test`, `sv_refactor_test`, `sv_c_api_test`).
+- [tests/CMakeLists.txt](tests/CMakeLists.txt): Unit test suites (`sv_base_test`, `sv_syntax_sema_test`, `sv_ir_rtl_test`, `sv_power_kdb_test`, `sv_lint_lsp_test`, `sv_query_test`, `sv_spine_plugin_test`, `sv_refactor_test`, `sv_c_api_test`, `sv_db_test`, `sv_systemc_test`, `sv_mcp_test`, `sv_sdc_rdl_test`, `sv_views_dap_wcp_test`).

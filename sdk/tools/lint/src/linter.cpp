@@ -569,15 +569,15 @@ LintResult LintBuffer(std::string_view filename, std::string_view content,
   };
   detail::RunRtlRules(ctx);
   detail::RunSvaRules(ctx);
-  detail::RunStyleDepSecRules(ctx);
-  detail::RunWave3Rules(ctx);
-  detail::RunWave4Rules(ctx);
-  detail::RunWave5Rules(ctx);
-  detail::RunWave6CovOopRules(ctx);
-  detail::RunWave6RndRules(ctx);
-  detail::RunWave7Rules(ctx);
-  detail::RunWave8UvmARules(ctx);
-  detail::RunWave8UvmBRules(ctx);
+  detail::RunStyleSecurityRules(ctx);
+  detail::RunTypesReadabilityRules(ctx);
+  detail::RunPerfDesignRules(ctx);
+  detail::RunCorrectnessConcurrencyRules(ctx);
+  detail::RunCoverageOopRules(ctx);
+  detail::RunRandomizationRules(ctx);
+  detail::RunMethodologyRules(ctx);
+  detail::RunUvmComponentsRules(ctx);
+  detail::RunUvmSeqRalTlmRules(ctx);
 
   // 2c. Basic semantic undeclared-identifier / constant-OOB compiler check for `CMP-ERR-001`.
   if (parsed_unit.has_value() && IsRuleEnabled(options, "CMP-ERR-001")) {

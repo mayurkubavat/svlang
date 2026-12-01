@@ -37,4 +37,4 @@ sv::Result<sv::Revision> StageFile(sv::VfsOverlay& vfs, sv::CancellationToken ca
 
 ## Tests
 
-- [`tests/test_base.cpp`](../../tests/test_base.cpp) (`sv_base_test`)
+- [`tests/base_test.cpp`](../../tests/base_test.cpp) (`sv_base_test`)
