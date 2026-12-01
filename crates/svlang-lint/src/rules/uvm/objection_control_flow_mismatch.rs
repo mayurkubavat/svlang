@@ -80,18 +80,24 @@ fn objection_call(c: &Cst, stmt: NodeId) -> Option<(Half, String)> {
             "drop_objection" => Half::Drop,
             _ => continue,
         };
-        let handle: String = receiver(c, n).map(|r| c.text(r)).unwrap_or_default().split_whitespace().collect();
+        let handle = receiver(c, n).map(|r| c.tree.bare_text(r)).unwrap_or_default();
         return Some((half, handle));
     }
-    // Not a call the tree shows (inside a macro argument, say).
-    let text = c.text(e);
-    if text.contains("raise_objection") {
-        Some((Half::Raise, String::new()))
-    } else if text.contains("drop_objection") {
-        Some((Half::Drop, String::new()))
-    } else {
-        None
+    // Not a call the tree shows (inside a macro argument, say). Inspect only
+    // non-trivia identifier tokens so comments or string literals mentioning
+    // `raise_objection`/`drop_objection` never trigger false objection events.
+    for t in c.tree.token_range(e) {
+        let tok = &c.tree.tokens[t as usize];
+        if tok.kind != svlang::lexer::Kind::Identifier {
+            continue;
+        }
+        match tok.text.as_ref() {
+            "raise_objection" => return Some((Half::Raise, String::new())),
+            "drop_objection" => return Some((Half::Drop, String::new())),
+            _ => {}
+        }
     }
+    None
 }
 
 /// The objection handles a routine raises or drops, in source order.
@@ -193,7 +199,7 @@ impl Flow<'_, '_> {
             }
             IfStmt => {
                 let Some((cond, then, els)) = if_parts(c, n) else { return (false, st) };
-                let cond: String = c.text(cond).split_whitespace().collect();
+                let cond = c.tree.bare_text(cond);
                 // Held under this very condition: it is held in the 'if'
                 // branch and not in the 'else' branch.
                 let (st_then, st_else) = match st {

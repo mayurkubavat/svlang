@@ -11,7 +11,8 @@ pub(crate) fn config_db_cross_component(_: &svlang_model::Design, csts: &[Cst], 
     // Only literal field names name a field: two wrappers forwarding a
     // `field_name` variable are not the same configuration.
     for g in calls.iter().filter(|k| !k.set && k.literal) {
-        for s in calls.iter().filter(|k| k.set && k.literal && k.field == g.field && k.ty != g.ty) {
+        for s in calls.iter().filter(|k| k.set && k.literal && k.class != g.class && k.field == g.field && k.ty != g.ty)
+        {
             // A type declared in the calling class (`CFG_T`, a type parameter
             // of dv_base_agent): which type it is depends on the
             // specialization, so the two cannot be told apart. The C++ rule

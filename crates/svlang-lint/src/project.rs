@@ -435,7 +435,13 @@ impl Config {
                 .filter_map(|s| {
                     let p = Pattern::new(s, &base);
                     if p.0.is_none() {
-                        c.warnings.push(format!("{what}: '{s}' uses an unset environment variable; pattern ignored"));
+                        // `$UVM_HOME` ships in starter configs as an optional library root;
+                        // silently skip it when unset (e.g. when UVM is passed via `-I` or
+                        // unused), while still warning on custom unset env vars and CLI flags.
+                        if !(what == "library_paths" && is_optional_uvm_home(s)) {
+                            c.warnings
+                                .push(format!("{what}: '{s}' uses an unset environment variable; pattern ignored"));
+                        }
                         None
                     } else {
                         Some(p)
@@ -764,6 +770,15 @@ impl Config {
     }
 }
 
+/// True for starter-config optional `$UVM_HOME` library path patterns.
+fn is_optional_uvm_home(s: &str) -> bool {
+    matches!(s, "$UVM_HOME" | "${UVM_HOME}")
+        || s.starts_with("$UVM_HOME/")
+        || s.starts_with("${UVM_HOME}/")
+        || s.starts_with("$UVM_HOME\\")
+        || s.starts_with("${UVM_HOME}\\")
+}
+
 fn anchor(s: &str, base: &Path) -> String {
     let e = expand_env(s).unwrap_or_else(|| s.to_string());
     let p = Path::new(&e);
@@ -812,5 +827,37 @@ mod tests {
         let t = today();
         assert_eq!(t.len(), 10);
         assert!(t.starts_with("20"));
+    }
+
+    #[test]
+    fn optional_uvm_home_in_config_library_paths_is_quiet_when_unset() {
+        assert!(is_optional_uvm_home("$UVM_HOME"));
+        assert!(is_optional_uvm_home("${UVM_HOME}"));
+        assert!(is_optional_uvm_home("$UVM_HOME/src"));
+        assert!(!is_optional_uvm_home("$CUSTOM_VIP_ROOT"));
+        assert!(!is_optional_uvm_home("$UVM_HOME_EXTRA"));
+
+        let tmp = std::env::temp_dir().join(format!("svlang_proj_test_{}.json", std::process::id()));
+        std::fs::write(&tmp, r#"{"library_paths": ["$UVM_HOME", "$SVLANG_LINT_SURELY_UNSET_VAR"]}"#).unwrap();
+        let cfg = Config::load(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            !cfg.warnings.iter().any(|w| w.contains("$UVM_HOME")),
+            "unset $UVM_HOME in config library_paths should not warn: {:?}",
+            cfg.warnings
+        );
+        assert!(
+            cfg.warnings.iter().any(|w| w.contains("$SVLANG_LINT_SURELY_UNSET_VAR")),
+            "custom unset env var in config library_paths must still warn: {:?}",
+            cfg.warnings
+        );
+
+        let mut cli_cfg = Config::default();
+        cli_cfg.add_library_globs(&["$SVLANG_LINT_SURELY_UNSET_VAR".into()], Path::new("/"));
+        assert!(
+            cli_cfg.warnings.iter().any(|w| w.contains("--library: '$SVLANG_LINT_SURELY_UNSET_VAR'")),
+            "explicit CLI --library with unset var must still warn: {:?}",
+            cli_cfg.warnings
+        );
     }
 }

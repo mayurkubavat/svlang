@@ -229,6 +229,94 @@ inline size_t FindWord(std::string_view haystack, std::string_view word, size_t 
   return std::string_view::npos;
 }
 
+/// Result of locating a top-level assignment operator (`=`, `<=`, `+=`, `-=`, etc.) on a trimmed
+/// SystemVerilog statement fragment while skipping comparisons (`==`, `!=`, `<=` in conditions,
+/// `>=`).
+struct AssignOpMatch {
+  size_t op_pos = std::string_view::npos;
+  size_t rhs_start = std::string_view::npos;
+  bool is_compound = false;
+
+  [[nodiscard]] bool Found() const noexcept { return op_pos != std::string_view::npos; }
+};
+
+/// Finds the first top-level (paren/bracket depth 0) assignment operator in trimmed statement `t`.
+inline AssignOpMatch FindAssignOp(std::string_view t) noexcept {
+  auto starts_with_kw = [&](std::string_view kw) noexcept -> bool {
+    return t.starts_with(kw) && (t.size() == kw.size() || !IsIdentChar(t[kw.size()]));
+  };
+  const bool non_nba_stmt = starts_with_kw("if") || starts_with_kw("while") ||
+                            starts_with_kw("return") || starts_with_kw("assert") ||
+                            starts_with_kw("assume") || starts_with_kw("cover") ||
+                            starts_with_kw("wait") || starts_with_kw("case") ||
+                            starts_with_kw("casex") || starts_with_kw("casez");
+
+  int paren_depth = 0;
+  int bracket_depth = 0;
+  for (size_t i = 0; i < t.size(); ++i) {
+    const char c = t[i];
+    if (c == '(') {
+      ++paren_depth;
+      continue;
+    }
+    if (c == ')') {
+      if (paren_depth > 0) {
+        --paren_depth;
+      }
+      continue;
+    }
+    if (c == '[') {
+      ++bracket_depth;
+      continue;
+    }
+    if (c == ']') {
+      if (bracket_depth > 0) {
+        --bracket_depth;
+      }
+      continue;
+    }
+    if (paren_depth != 0 || bracket_depth != 0 || c != '=') {
+      continue;
+    }
+    const char prev = (i > 0) ? t[i - 1] : '\0';
+    const char next = (i + 1 < t.size()) ? t[i + 1] : '\0';
+    // Skip equality / inequality / wild-equality (`==`, `===`, `==?`, `!=`, `!==`, `!=?`).
+    if (next == '=') {
+      ++i;
+      if (i + 1 < t.size() && (t[i + 1] == '=' || t[i + 1] == '?')) {
+        ++i;
+      }
+      continue;
+    }
+    if (prev == '=' || prev == '!') {
+      continue;
+    }
+    // Check shift-assign (`<<<=`, `>>>=`, `<<=`, `>>=`) before `>=` / `<=`.
+    if ((prev == '<' || prev == '>') && i >= 2 && t[i - 2] == prev) {
+      const size_t start = (i >= 3 && t[i - 3] == prev) ? (i - 3) : (i - 2);
+      return AssignOpMatch{.op_pos = start, .rhs_start = i + 1, .is_compound = true};
+    }
+    // `>=` is always a comparison.
+    if (prev == '>') {
+      continue;
+    }
+    // `<=` is a nonblocking assignment only on non-condition/non-return statements.
+    if (prev == '<') {
+      if (non_nba_stmt) {
+        continue;
+      }
+      return AssignOpMatch{.op_pos = i - 1, .rhs_start = i + 1, .is_compound = false};
+    }
+    // Single-char compound assignments: `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`.
+    if (prev == '+' || prev == '-' || prev == '*' || prev == '/' || prev == '%' || prev == '&' ||
+        prev == '|' || prev == '^') {
+      return AssignOpMatch{.op_pos = i - 1, .rhs_start = i + 1, .is_compound = true};
+    }
+    return AssignOpMatch{.op_pos = i, .rhs_start = i + 1, .is_compound = false};
+  }
+  return {};
+}
+
 /// Modular rule-family entry points.
 void RunRtlRules(LintContext& ctx);
 void RunSvaRules(LintContext& ctx);

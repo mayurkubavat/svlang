@@ -49,3 +49,33 @@ class good_cfg_wrappers_c extends uvm_component;
     return uvm_config_db#(string)::get(this, "", field_name, value);
   endfunction : get_str
 endclass : good_cfg_wrappers_c
+
+// Cross-component bit configuration with 1'b1 literal matches specialization T=bit.
+class good_bit_scb_c extends uvm_scoreboard;
+  `uvm_component_utils(good_bit_scb_c)
+  bit check_sram;
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+
+  function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    void'(uvm_config_db#(bit)::get(this, "", "check_sram", check_sram));
+  endfunction
+endclass
+
+class good_bit_env_c extends uvm_env;
+  `uvm_component_utils(good_bit_env_c)
+  good_bit_scb_c scb;
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+
+  function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    uvm_config_db#(bit)::set(this, "*", "check_sram", 1'b1);
+    scb = good_bit_scb_c::type_id::create("scb", this);
+  endfunction
+endclass

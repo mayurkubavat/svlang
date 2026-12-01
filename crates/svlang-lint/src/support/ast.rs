@@ -104,13 +104,44 @@ const MUTATING_METHODS: &[&str] = &[
     "try_get",
 ];
 
+/// Walks index/slice sub-expressions inside an assignment LHS (`arr[m_idx] = v`)
+/// as reads without marking the assigned target base itself as read.
+fn usage_lhs_indices(c: &Cst, lhs: NodeId, unwritten: bool, u: &mut Usage) {
+    let k = kids(c, lhs);
+    match c.kind(lhs) {
+        SelectExpr => {
+            if let Some(&base) = k.first() {
+                usage_lhs_indices(c, base, unwritten, u);
+            }
+            for &idx in k.iter().skip(1) {
+                usage(c, idx, unwritten, u);
+            }
+        }
+        MemberExpr => {
+            if let Some(&base) = k.first() {
+                usage_lhs_indices(c, base, unwritten, u);
+            }
+        }
+        ConcatExpr => {
+            for x in k {
+                usage_lhs_indices(c, x, unwritten, u);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Records property reads, assignments, increments, and mutating collection calls.
 pub(crate) fn usage(c: &Cst, n: NodeId, unwritten: bool, u: &mut Usage) {
     let k = kids(c, n);
     match c.kind(n) {
         BinaryExpr => {
             let op = c.toks(n).next().map(|t| c.text_of(t)).unwrap_or("");
-            if matches!(op, "=" | "+=" | "-=" | "*=" | "/=") && k.len() == 2 {
+            if matches!(
+                op,
+                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "<<<=" | ">>>="
+            ) && k.len() == 2
+            {
                 let lhs = c.last_text(k[0]).to_string();
                 if op != "=" {
                     u.read.insert(lhs.clone());
@@ -119,8 +150,12 @@ pub(crate) fn usage(c: &Cst, n: NodeId, unwritten: bool, u: &mut Usage) {
                 let mut roots = Vec::new();
                 root_prop_names(c, k[0], &mut roots);
                 for r in roots {
+                    if op != "=" {
+                        u.read.insert(r.clone());
+                    }
                     u.written.insert(r);
                 }
+                usage_lhs_indices(c, k[0], unwritten, u);
                 usage(c, k[1], unwritten, u);
                 return;
             }
@@ -142,30 +177,37 @@ pub(crate) fn usage(c: &Cst, n: NodeId, unwritten: bool, u: &mut Usage) {
             }
         }
         PrefixExpr | PostfixExpr => {
-            if let Some(&operand) = k.first() {
-                let name = c.last_text(operand).to_string();
-                u.written.insert(name.clone());
-                if !unwritten {
-                    return;
+            let op = c.toks(n).next().map(|t| c.text_of(t)).unwrap_or("");
+            if matches!(op, "++" | "--") {
+                if let Some(&operand) = k.first() {
+                    let name = c.last_text(operand).to_string();
+                    u.written.insert(name.clone());
+                    let mut roots = Vec::new();
+                    root_prop_names(c, operand, &mut roots);
+                    for r in roots {
+                        u.written.insert(r);
+                    }
+                    let standalone = c.parent(n).is_some_and(|p| c.kind(p) == ExprStmt);
+                    if !unwritten && standalone {
+                        usage_lhs_indices(c, operand, unwritten, u);
+                        return;
+                    }
+                    u.read.insert(name);
                 }
-                u.read.insert(name);
             }
         }
         NameExpr => {
             if let Some(t) = c.first_tok(n) {
-                let base_of_select =
-                    c.parent(n).is_some_and(|p| c.kind(p) == SelectExpr && kids(c, p).first() == Some(&n));
-                if is_ident(c, t) && !base_of_select {
+                if is_ident(c, t) {
                     u.read.insert(c.text_of(t).to_string());
                 }
             }
         }
         MemberExpr | ScopedExpr => {
             // The name after `.` or `::` is an IdentifierName when the whole
-            // is a name and no select or parameter list follows it.
-            let base_of_select = c.parent(n).is_some_and(|p| c.kind(p) == SelectExpr && kids(c, p).first() == Some(&n));
+            // is a name and no parameter list follows it.
             let whole_name = c.kind(n) == ScopedExpr || k.first().is_some_and(|&b| is_name(c, b));
-            if whole_name && !base_of_select && c.tree.child(n, ParamList).is_none() {
+            if whole_name && c.tree.child(n, ParamList).is_none() {
                 if let Some(t) = last_tok(c, n).filter(|&t| is_ident(c, t)) {
                     u.read.insert(c.text_of(t).to_string());
                 }

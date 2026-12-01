@@ -367,15 +367,32 @@ void RunUvmComponentsRules(LintContext& ctx) {
 
   // UVM-CFG-001 (same/any type mismatch) & UVM-CFG-005 (cross-component type mismatch).
   if (ctx.Enabled("UVM-CFG-001") || ctx.Enabled("UVM-CFG-005")) {
+    const auto normalize_cfg_ty = [](std::string_view raw) {
+      std::string out;
+      out.reserve(raw.size());
+      for (char ch : raw) {
+        if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r') {
+          out.push_back(ch);
+        }
+      }
+      if (out == "bit[0:0]") {
+        return std::string("bit");
+      }
+      if (out == "logic[0:0]") {
+        return std::string("logic");
+      }
+      return out;
+    };
     for (const auto& g : cfg_calls) {
       if (g.op != "get" || !IsStringLiteral8A(g.key_arg) || g.type_is_param) {
         continue;
       }
+      const std::string g_norm = normalize_cfg_ty(g.type_arg);
       for (const auto& s : cfg_calls) {
         if (s.op != "set" || s.key_arg != g.key_arg || s.type_is_param) {
           continue;
         }
-        if (s.type_arg != g.type_arg) {
+        if (normalize_cfg_ty(s.type_arg) != g_norm) {
           const auto [ln, col] = ctx.LineCol(g.pos);
           if (ctx.Enabled("UVM-CFG-001") && s.owner_cls == g.owner_cls) {
             ctx.Emit("UVM-CFG-001", LintSeverity::kError, ln, col, 13,

@@ -444,9 +444,24 @@ class Elaborator {
         }
         RecordElabError(DiagnosticCode::kElabConstExpr, ust.error());
       }
+      PortDir pdir = port.dir;
+      // IEEE 1800-2023 §23.2.2.3: `interface_port_header` does NOT inherit sticky port direction
+      // from a preceding ANSI port, whereas a `typedef` data-type port DOES inherit sticky dir.
+      if (!port.has_explicit_dir && rt->kind == BaseTypeKind::kNamed) {
+        const size_t hash_pos = rt->type_name.find('#');
+        const std::string_view base_name =
+            (hash_pos == std::string::npos) ? std::string_view(rt->type_name)
+                                            : std::string_view(rt->type_name).substr(0, hash_pos);
+        if (base_name == "interface" || !rt->modport_name.empty()) {
+          pdir = PortDir::kNone;
+        } else if (const auto mit = modules_.find(std::string(base_name));
+                   mit != modules_.end() && mit->second->is_interface) {
+          pdir = PortDir::kNone;
+        }
+      }
       out.ports.push_back(ElaboratedSignal{
           .name = port.name,
-          .port_dir = port.dir,
+          .port_dir = pdir,
           .type = std::move(*rt),
           .unpacked_dims = std::move(udims),
           .init_expr = port.default_value.get(),
@@ -1040,15 +1055,23 @@ class Elaborator {
         [&](const auto& node) {
           using T = std::decay_t<decltype(node)>;
           if constexpr (std::is_same_v<T, BlockStmt>) {
+            ScopeEnv local_env = env;
+            for (const std::unique_ptr<TypedefDecl>& td : node.local_typedefs) {
+              if (td != nullptr) {
+                if (auto rt = ResolveType(td->type, local_env); rt.has_value()) {
+                  local_env.typedefs.insert_or_assign(td->name, std::move(*rt));
+                }
+              }
+            }
             for (const VarDecl& lv : node.local_vars) {
               if (!lv.type.class_param_args.empty()) {
-                const auto resolved = ResolveType(lv.type, env);
+                const auto resolved = ResolveType(lv.type, local_env);
                 (void)resolved;
               }
             }
             for (const StmtPtr& sub : node.stmts) {
               if (sub != nullptr) {
-                ScanStmtClassSpecs(*sub, env);
+                ScanStmtClassSpecs(*sub, local_env);
               }
             }
           } else if constexpr (std::is_same_v<T, IfStmt>) {

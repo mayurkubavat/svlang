@@ -599,12 +599,66 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
 
   // SVL-DED-005 (unread class property) & SVL-DED-006 (unwritten class property).
   if ((ctx.Enabled("SVL-DED-005") || ctx.Enabled("SVL-DED-006")) && ctx.unit != nullptr) {
+    // Collect AST classes from $unit, packages, and modules in the primary file.
+    std::vector<const syntax::ClassDecl*> ast_classes;
+    auto collect_items = [&](const std::vector<syntax::ModuleItem>& items) {
+      for (const auto& it : items) {
+        if (const auto* ac = std::get_if<syntax::ClassDecl>(&it.node);
+            ac != nullptr && ctx.InPrimaryFile(ac->loc)) {
+          ast_classes.push_back(ac);
+        }
+      }
+    };
+    collect_items(ctx.unit->unit_items);
+    for (const auto& pkg : ctx.unit->packages) {
+      collect_items(pkg.items);
+    }
+    for (const auto& mod : ctx.unit->modules) {
+      collect_items(mod.items);
+    }
+
+    auto has_whole_receiver_call = [](std::string_view s, std::string_view name,
+                                      std::string_view method_prefix) -> bool {
+      size_t pos = 0;
+      while ((pos = FindWord(s, name, pos)) != std::string_view::npos) {
+        const size_t after = pos + name.size();
+        if (s.substr(after).starts_with(method_prefix)) {
+          // Ensure it is `name.method` or `this.name.method` (not `other.name.method`).
+          if (pos == 0 || s[pos - 1] != '.' ||
+              (pos >= 5 && s.substr(pos - 5, 5) == "this." &&
+               (pos == 5 || !IsIdentChar(s[pos - 6])))) {
+            return true;
+          }
+        }
+        pos += name.size();
+      }
+      return false;
+    };
+
     for (const ClassInfo4& cls : ScanClasses4(masked, ctx)) {
       const std::string_view body = masked.substr(cls.start, cls.end - cls.start);
-      // Find corresponding AST class for clean field list.
-      for (const auto& it : ctx.unit->unit_items) {
-        const auto* ac = std::get_if<syntax::ClassDecl>(&it.node);
-        if (ac == nullptr || ac->name != cls.name || !ctx.InPrimaryFile(ac->loc)) {
+      const auto blines = SplitLinesWithOffsets(body);
+
+      // Lazily compute external `.prop` reads outside this class in the same file.
+      bool external_reads_built = false;
+      std::unordered_set<std::string> same_file_ext_reads;
+      auto ensure_external_reads = [&]() {
+        if (external_reads_built) {
+          return;
+        }
+        external_reads_built = true;
+        std::vector<std::string> ext;
+        if (cls.start > 0) {
+          CollectExternalMemberReads(masked.substr(0, cls.start), ext);
+        }
+        if (cls.end < masked.size()) {
+          CollectExternalMemberReads(masked.substr(cls.end), ext);
+        }
+        same_file_ext_reads.insert(ext.begin(), ext.end());
+      };
+
+      for (const syntax::ClassDecl* ac : ast_classes) {
+        if (ac->name != cls.name) {
           continue;
         }
         for (const auto& f : ac->fields) {
@@ -613,40 +667,162 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
           }
           bool has_write = false;
           bool has_read = false;
-          const auto blines = SplitLinesWithOffsets(body);
-          for (const auto& [bl, _] : blines) {
-            const std::string_view t = Trim4(bl);
-            if (FindWord(t, f.name) == std::string_view::npos) {
-              continue;
+
+          auto scan_frag = [&](std::string_view frag) {
+            frag = Trim4(frag);
+            if (frag.empty() || FindWord(frag, f.name) == std::string_view::npos) {
+              return;
             }
-            if (t.find(f.name + ";") != std::string_view::npos &&
-                t.find('=') == std::string_view::npos && t.find('(') == std::string_view::npos) {
+            const AssignOpMatch assign = FindAssignOp(frag);
+            if (assign.Found()) {
+              const std::string_view lhs = Trim4(frag.substr(0, assign.op_pos));
+              const std::string_view rhs = frag.substr(assign.rhs_start);
+              if (FindWord(rhs, f.name) != std::string_view::npos) {
+                has_read = true;
+              }
+              // Walk `lhs` tracking paren/bracket depth: occurrences inside `(...)` (e.g.
+              // `if (flag) x = 1`) or `[...]` (e.g. `arr[idx] = v`) are reads, not writes.
+              int pdepth = 0;
+              int bdepth = 0;
+              for (size_t i = 0; i < lhs.size(); ++i) {
+                const char c = lhs[i];
+                if (c == '(') {
+                  ++pdepth;
+                  continue;
+                }
+                if (c == ')') {
+                  if (pdepth > 0) {
+                    --pdepth;
+                  }
+                  continue;
+                }
+                if (c == '[') {
+                  ++bdepth;
+                  continue;
+                }
+                if (c == ']') {
+                  if (bdepth > 0) {
+                    --bdepth;
+                  }
+                  continue;
+                }
+                if (lhs.substr(i).starts_with(f.name)) {
+                  const bool left_ok = (i == 0) || !IsIdentChar(lhs[i - 1]);
+                  const bool right_ok =
+                      (i + f.name.size() >= lhs.size()) || !IsIdentChar(lhs[i + f.name.size()]);
+                  if (left_ok && right_ok) {
+                    if (pdepth > 0 || bdepth > 0) {
+                      has_read = true;
+                    } else {
+                      has_write = true;
+                      if (assign.is_compound) {
+                        has_read = true;
+                      }
+                    }
+                    i += f.name.size() - 1;
+                  }
+                }
+              }
+              return;
+            }
+
+            // No top-level assignment: check standalone `++`/`--` vs expression `++`/`--`.
+            const std::string inc_post = f.name + "++";
+            const std::string dec_post = f.name + "--";
+            const std::string inc_pre = "++" + f.name;
+            const std::string dec_pre = "--" + f.name;
+            const bool has_inc_dec = (frag.find(inc_post) != std::string_view::npos ||
+                                      frag.find(dec_post) != std::string_view::npos ||
+                                      frag.find(inc_pre) != std::string_view::npos ||
+                                      frag.find(dec_pre) != std::string_view::npos);
+            if (has_inc_dec) {
+              has_write = true;
+              const bool bare_stmt =
+                  (frag == inc_post || frag == dec_post || frag == inc_pre || frag == dec_pre ||
+                   frag == ("this." + inc_post) || frag == ("this." + dec_post) ||
+                   frag == ("++this." + f.name) || frag == ("--this." + f.name));
+              if (!bare_stmt) {
+                has_read = true;
+              }
+              return;
+            }
+
+            // Container mutators (`push_back`, `push_front`, `insert`, `delete`, `pop_back/front`).
+            if (has_whole_receiver_call(frag, f.name, ".push_") ||
+                has_whole_receiver_call(frag, f.name, ".insert(") ||
+                has_whole_receiver_call(frag, f.name, ".delete(")) {
+              has_write = true;
+              // Check if `f.name` is also read inside the call arguments.
+              if (const size_t lp = frag.find('(');
+                  lp != std::string_view::npos &&
+                  FindWord(frag.substr(lp + 1), f.name) != std::string_view::npos) {
+                has_read = true;
+              }
+              return;
+            }
+            if (has_whole_receiver_call(frag, f.name, ".pop_")) {
+              has_write = true;
+              const bool discarded = frag.starts_with(f.name + ".pop_") ||
+                                     frag.starts_with("this." + f.name + ".pop_") ||
+                                     frag.starts_with("void'(" + f.name + ".pop_") ||
+                                     frag.starts_with("void'(this." + f.name + ".pop_");
+              if (!discarded) {
+                has_read = true;
+              }
+              return;
+            }
+
+            // All other occurrences (comparisons `==`/`!=`/`<=`/`>=`, unary `!flag`/`~mask`,
+            // indexed/assoc-array reads `arr[k]`, `return x + m_bias`, call args, etc.) are reads.
+            has_read = true;
+          };
+
+          for (const auto& [bl, boff] : blines) {
+            const uint32_t line_no = ctx.LineCol(cls.start + boff).first;
+            if (line_no == f.loc.line) {
               continue;  // Declaration line.
             }
-            const size_t eq = t.find('=');
-            const size_t fp = FindWord(t, f.name);
-            if (t.find(f.name + "++") != std::string_view::npos ||
-                t.find(f.name + "--") != std::string_view::npos) {
-              has_write = true;
-              if (eq != std::string_view::npos || t.find("return") != std::string_view::npos ||
-                  t.find('(') != std::string_view::npos) {
-                has_read = true;
+            if (FindWord(bl, f.name) == std::string_view::npos) {
+              continue;
+            }
+            // Split line into `;`-separated statement fragments at paren/bracket depth 0.
+            size_t seg_start = 0;
+            int sp = 0;
+            int sb = 0;
+            for (size_t i = 0; i < bl.size(); ++i) {
+              const char c = bl[i];
+              if (c == '(') {
+                ++sp;
+              } else if (c == ')' && sp > 0) {
+                --sp;
+              } else if (c == '[') {
+                ++sb;
+              } else if (c == ']' && sb > 0) {
+                --sb;
+              } else if (c == ';' && sp == 0 && sb == 0) {
+                scan_frag(bl.substr(seg_start, i - seg_start));
+                seg_start = i + 1;
               }
-            } else if (t.find(f.name + ".push_") != std::string_view::npos ||
-                       t.find(f.name + ".pop_") != std::string_view::npos ||
-                       t.find(f.name + ".insert(") != std::string_view::npos ||
-                       t.find(f.name + ".delete(") != std::string_view::npos) {
-              has_write = true;
-            } else if (eq != std::string_view::npos && (eq + 1 >= t.size() || t[eq + 1] != '=') &&
-                       fp < eq) {
-              has_write = true;
-              if (FindWord(t.substr(eq + 1), f.name) != std::string_view::npos) {
-                has_read = true;
-              }
-            } else {
-              has_read = true;
+            }
+            if (seg_start < bl.size()) {
+              scan_frag(bl.substr(seg_start));
             }
           }
+
+          // Public (non-`local`, non-`protected`) properties may be read externally via `.prop`
+          // in other classes in the same file or across sibling linted files.
+          if (!has_read && !f.is_local && !f.is_protected) {
+            if (std::ranges::find(ctx.options.external_member_reads, f.name) !=
+                ctx.options.external_member_reads.end()) {
+              has_read = true;
+            } else {
+              ensure_external_reads();
+              if (same_file_ext_reads.contains(f.name)) {
+                has_read = true;
+              }
+            }
+          }
+
           if (ctx.Enabled("SVL-DED-005") && has_write && !has_read) {
             ctx.Emit("SVL-DED-005", LintSeverity::kWarning, f.loc.line, f.loc.column,
                      static_cast<uint32_t>(f.name.size()),

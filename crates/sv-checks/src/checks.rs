@@ -696,6 +696,25 @@ impl Ctx<'_> {
                     }
                 }
             }
+            NewExpr => {
+                // IEEE 1800-2023 Annex A.2.4, A.6.2, A.8.4 & §8.7: `class_new` /
+                // `dynamic_array_new` is only valid as the RHS of a variable
+                // declaration initializer (`Declarator`) or blocking assignment
+                // (`BinaryExpr` with `=`).
+                let legal_rhs = match up(parent, n) {
+                    Some(p) if t.kind(p) == Declarator => true,
+                    Some(p) if t.kind(p) == BinaryExpr => {
+                        toks(t, p).first() == Some(&"=") && t.children(p).nth(1) == Some(n)
+                    }
+                    _ => false,
+                };
+                if !legal_rhs {
+                    err(
+                        n,
+                        "'new' is only legal on the right-hand side of a variable declaration or blocking assignment (IEEE 1800-2023 §8.7)".into(),
+                    );
+                }
+            }
             ReturnStmt => {
                 // In a fork, or with a value in a void function.
                 let mut cur = up(parent, n);

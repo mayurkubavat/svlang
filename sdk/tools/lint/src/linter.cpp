@@ -743,6 +743,251 @@ Result<LintResult> LintFile(const std::filesystem::path& path, const LintOptions
   return LintBuffer(path.string(), ss.str(), eff);
 }
 
+void CollectTlmConnectedPorts(std::string_view content, std::vector<std::string>& out) {
+  const std::string masked = detail::MaskComments(content, /*mask_strings=*/true);
+  std::unordered_set<std::string> seen(out.begin(), out.end());
+  auto add_port = [&](std::string_view name) {
+    if (name.empty()) {
+      return;
+    }
+    const auto c0 = static_cast<unsigned char>(name[0]);
+    if (std::isalpha(c0) == 0 && name[0] != '_') {
+      return;
+    }
+    std::string s(name);
+    if (seen.insert(s).second) {
+      out.push_back(std::move(s));
+    }
+  };
+  auto extract_trailing_ident = [&](size_t end_pos) -> std::string_view {
+    size_t idx = end_pos;
+    while (idx > 0 && (masked[idx - 1] == ' ' || masked[idx - 1] == '\t')) {
+      --idx;
+    }
+    // Skip trailing subscripts like `mon.ap[0].connect(...)`.
+    while (idx > 0 && masked[idx - 1] == ']') {
+      int depth = 1;
+      --idx;
+      while (idx > 0 && depth > 0) {
+        --idx;
+        if (masked[idx] == ']') {
+          ++depth;
+        } else if (masked[idx] == '[') {
+          --depth;
+        }
+      }
+      while (idx > 0 && (masked[idx - 1] == ' ' || masked[idx - 1] == '\t')) {
+        --idx;
+      }
+    }
+    const size_t id_end = idx;
+    while (idx > 0 && detail::IsIdentChar(masked[idx - 1])) {
+      --idx;
+    }
+    return std::string_view(masked).substr(idx, id_end - idx);
+  };
+
+  constexpr std::string_view kConnect = ".connect(";
+  size_t pos = 0;
+  while ((pos = masked.find(kConnect, pos)) != std::string_view::npos) {
+    // 1. Receiver port before `.connect(` (e.g., `mon.ap.connect(...)` -> `ap`).
+    add_port(extract_trailing_ident(pos));
+
+    // 2. Target port inside `.connect(<target>)` (e.g., `mon.ap.connect(agent.ap_out)` ->
+    // `ap_out`).
+    size_t p = pos + kConnect.size();
+    int depth = 1;
+    while (p < masked.size() && depth > 0) {
+      if (masked[p] == '(') {
+        ++depth;
+      } else if (masked[p] == ')') {
+        --depth;
+      }
+      if (depth > 0) {
+        ++p;
+      }
+    }
+    if (depth == 0 && p > pos + kConnect.size()) {
+      add_port(extract_trailing_ident(p));
+    }
+    pos += kConnect.size();
+  }
+}
+
+void CollectExternalMemberReads(std::string_view content, std::vector<std::string>& out) {
+  const std::string masked = detail::MaskComments(content, /*mask_strings=*/true);
+  std::unordered_set<std::string> seen(out.begin(), out.end());
+  for (const auto& [raw_line, _] : detail::SplitLinesWithOffsets(masked)) {
+    // Split line into `;`-separated statement fragments at paren/bracket depth 0.
+    size_t seg_start = 0;
+    int split_p = 0;
+    int split_b = 0;
+    auto process_frag = [&](std::string_view frag) {
+      frag = Trim(frag);
+      if (frag.empty() || frag.find('.') == std::string_view::npos) {
+        return;
+      }
+      const detail::AssignOpMatch assign = detail::FindAssignOp(frag);
+      int pdepth = 0;
+      int bdepth = 0;
+      for (size_t i = 0; i < frag.size(); ++i) {
+        const char c = frag[i];
+        if (c == '(') {
+          ++pdepth;
+          continue;
+        }
+        if (c == ')') {
+          if (pdepth > 0) {
+            --pdepth;
+          }
+          continue;
+        }
+        if (c == '[') {
+          ++bdepth;
+          continue;
+        }
+        if (c == ']') {
+          if (bdepth > 0) {
+            --bdepth;
+          }
+          continue;
+        }
+        if (c != '.' || i == 0 || i + 1 >= frag.size()) {
+          continue;
+        }
+        const char prev = frag[i - 1];
+        if (!detail::IsIdentChar(prev) && prev != ']' && prev != ')') {
+          continue;
+        }
+        const auto next_uc = static_cast<unsigned char>(frag[i + 1]);
+        if (std::isalpha(next_uc) == 0 && frag[i + 1] != '_') {
+          continue;
+        }
+        // Reject `this.<prop>` and `super.<prop>` (internal accesses, not external reads).
+        if (detail::IsIdentChar(prev)) {
+          size_t ps = i;
+          while (ps > 0 && detail::IsIdentChar(frag[ps - 1])) {
+            --ps;
+          }
+          const std::string_view recv = frag.substr(ps, i - ps);
+          if (recv == "this" || recv == "super") {
+            continue;
+          }
+        }
+        size_t end = i + 1;
+        while (end < frag.size() && detail::IsIdentChar(frag[end])) {
+          ++end;
+        }
+        const std::string_view prop = frag.substr(i + 1, end - (i + 1));
+        size_t after = end;
+        while (after < frag.size() && (frag[after] == ' ' || frag[after] == '\t')) {
+          ++after;
+        }
+        // Skip method calls (`obj.method(...)`).
+        if (after < frag.size() && frag[after] == '(') {
+          continue;
+        }
+        // Skip standalone increment/decrement mutations (`obj.prop++`).
+        if (after + 1 < frag.size() &&
+            ((frag[after] == '+' && frag[after + 1] == '+') ||
+             (frag[after] == '-' && frag[after + 1] == '-')) &&
+            !assign.Found() && pdepth == 0 && bdepth == 0 &&
+            detail::FindWord(frag, "return") == std::string_view::npos) {
+          continue;
+        }
+        // Skip pure assignment LHS (`obj.prop = val`, `obj.arr[k] = val`).
+        if (assign.Found() && !assign.is_compound && i < assign.op_pos && pdepth == 0 &&
+            bdepth == 0) {
+          continue;
+        }
+        std::string s(prop);
+        if (seen.insert(s).second) {
+          out.push_back(std::move(s));
+        }
+      }
+    };
+
+    for (size_t i = 0; i < raw_line.size(); ++i) {
+      const char c = raw_line[i];
+      if (c == '(') {
+        ++split_p;
+      } else if (c == ')' && split_p > 0) {
+        --split_p;
+      } else if (c == '[') {
+        ++split_b;
+      } else if (c == ']' && split_b > 0) {
+        --split_b;
+      } else if (c == ';' && split_p == 0 && split_b == 0) {
+        process_frag(raw_line.substr(seg_start, i - seg_start));
+        seg_start = i + 1;
+      }
+    }
+    if (seg_start < raw_line.size()) {
+      process_frag(raw_line.substr(seg_start));
+    }
+  }
+}
+
+Result<LintResult> LintFiles(const std::vector<std::filesystem::path>& paths,
+                             const LintOptions& options) {
+  std::vector<std::string> contents;
+  contents.reserve(paths.size());
+  for (const auto& p : paths) {
+    std::ifstream ifs(p);
+    if (!ifs.is_open()) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, sv::Format("failed to open '{}'", p.string())));
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    contents.push_back(ss.str());
+  }
+
+  std::vector<std::vector<std::string>> per_file_tlm(paths.size());
+  std::vector<std::vector<std::string>> per_file_reads(paths.size());
+  if (paths.size() > 1) {
+    for (size_t i = 0; i < paths.size(); ++i) {
+      CollectTlmConnectedPorts(contents[i], per_file_tlm[i]);
+      CollectExternalMemberReads(contents[i], per_file_reads[i]);
+    }
+  }
+
+  LintResult combined;
+  for (size_t i = 0; i < paths.size(); ++i) {
+    LintOptions eff = options;
+    eff.include_dirs.push_back(paths[i].parent_path());
+    if (paths.size() > 1) {
+      std::unordered_set<std::string> seen_tlm(eff.external_tlm_connects.begin(),
+                                               eff.external_tlm_connects.end());
+      std::unordered_set<std::string> seen_reads(eff.external_member_reads.begin(),
+                                                 eff.external_member_reads.end());
+      for (size_t j = 0; j < paths.size(); ++j) {
+        if (j == i) {
+          continue;
+        }
+        for (const std::string& p : per_file_tlm[j]) {
+          if (seen_tlm.insert(p).second) {
+            eff.external_tlm_connects.push_back(p);
+          }
+        }
+        for (const std::string& r : per_file_reads[j]) {
+          if (seen_reads.insert(r).second) {
+            eff.external_member_reads.push_back(r);
+          }
+        }
+      }
+    }
+    LintResult res = LintBuffer(paths[i].string(), contents[i], eff);
+    combined.waived_count += res.waived_count;
+    combined.error_count += res.error_count;
+    combined.warning_count += res.warning_count;
+    for (auto& f : res.findings) {
+      combined.findings.push_back(std::move(f));
+    }
+  }
+  return combined;
+}
+
 namespace {
 
 std::vector<std::string_view> ExtractMacroCalls(std::string_view text) {

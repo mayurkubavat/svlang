@@ -1041,7 +1041,9 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
         continue;
       }
       if (ty == "uvm_analysis_port" && ctx.Enabled("UVM-TLM-001")) {
-        if (masked.find(pname + ".connect(") == std::string_view::npos &&
+        const bool connected_ext = std::ranges::find(ctx.options.external_tlm_connects, pname) !=
+                                   ctx.options.external_tlm_connects.end();
+        if (!connected_ext && masked.find(pname + ".connect(") == std::string_view::npos &&
             masked.find(pname + ".write(") == std::string_view::npos) {
           const auto [ln, col] = ctx.LineCol(c.start + coff);
           ctx.Emit("UVM-TLM-001", LintSeverity::kWarning, ln, col,
@@ -1050,7 +1052,9 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
         }
       }
       if (ty == "uvm_seq_item_pull_port" && ctx.Enabled("UVM-TLM-003")) {
-        if (masked.find(pname + ".connect(") == std::string_view::npos) {
+        const bool connected_ext = std::ranges::find(ctx.options.external_tlm_connects, pname) !=
+                                   ctx.options.external_tlm_connects.end();
+        if (!connected_ext && masked.find(pname + ".connect(") == std::string_view::npos) {
           const auto [ln, col] = ctx.LineCol(c.start + coff);
           ctx.Emit("UVM-TLM-003", LintSeverity::kError, ln, col,
                    static_cast<uint32_t>(pname.size()),

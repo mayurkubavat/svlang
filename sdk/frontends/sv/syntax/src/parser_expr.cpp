@@ -463,8 +463,16 @@ Result<ExprPtr> Parser::ParsePrimary() {
       }
       chain.push_back(ScopeSegment{.name = std::move(cur_name), .param_args = std::move(seg_args)});
       if (Match(TokenKind::kKwNew)) {
-        cur_name = "new";
-        break;
+        // IEEE 1800-2023 §8.8 typed constructor call: `D::new(args)`, `pkg::D::new(args)`,
+        // `D#(8)::new(args)`, or `D::new`.
+        NewExpr ne;
+        ne.class_scope = chain.back().name;
+        ne.scope_chain = std::move(chain);
+        if (Match(TokenKind::kLParen)) {
+          SV_RETURN_IF_ERROR(ParseCallArgList(ne.args, ne.arg_names, /*allow_type_arg=*/false));
+          SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+        }
+        return std::make_unique<Expr>(Expr{.node = std::move(ne), .loc = loc});
       }
       SV_ASSIGN_OR_RETURN(cur_name, ExpectIdent("scoped identifier"));
     }

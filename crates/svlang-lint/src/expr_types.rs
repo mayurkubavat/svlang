@@ -779,11 +779,10 @@ pub(crate) struct InstTypes {
     pub defs: HashMap<(usize, NodeId), Vec<HashMap<NodeId, usize>>>,
 }
 
-/// For each `uvm_config_db#(T)::set/get` call: the value argument's own
-/// type and matching form, and the matching form of `T`.
-/// The value's type, its canonical text, and whether Slang converts it to
-/// `T`: one entry, or (flagged true) one per specialization of the generic
-/// class around.
+/// For each `uvm_config_db#(T)::set/get` call: the specialization type `T`
+/// (falling back to the value argument's type when `T` cannot be resolved),
+/// its canonical matching form, and a compatibility flag: one entry, or
+/// (flagged true) one per specialization of the generic class around.
 pub(crate) type CfgDbTypes = HashMap<(usize, NodeId), (bool, Vec<(ETy, String, bool)>)>;
 
 /// Per specialization of the generic class around them: the type and its
@@ -791,15 +790,9 @@ pub(crate) type CfgDbTypes = HashMap<(usize, NodeId), (bool, Vec<(ETy, String, b
 pub(crate) type SpecTypes = HashMap<(usize, NodeId), Vec<Option<(ETy, String)>>>;
 
 /// A `uvm_config_db#(T)::set/get` call `n`: None when it is not one, else
-/// its value's type, canonical text and whether slang converts it to `T`
-/// (None when the value does not type).
-fn cfgdb_entry(
-    tc: &Cst,
-    ty: &mut Typer,
-    o: &TypeOracle,
-    n: NodeId,
-    ifaces: &mut Option<svlang::semantic::fx::FxSet<String>>,
-) -> Option<Option<(ETy, String, bool)>> {
+/// its specialization type `T` (or value type fallback) and canonical text
+/// (None when the call lacks a value argument or neither type resolves).
+fn cfgdb_entry(tc: &Cst, ty: &mut Typer, o: &TypeOracle, n: NodeId) -> Option<Option<(ETy, String, bool)>> {
     let i = tc.index();
     let &callee = kids(tc, n).first()?;
     if tc.kind(callee) != ScopedExpr {
@@ -812,40 +805,16 @@ fn cfgdb_entry(
     }
     let args = call_args(tc, n);
     let Some(&v) = args.get(3) else { return Some(None) };
-    let vt = match ty.self_type(v) {
-        Some(x) => x,
-        // An interface instance handed to a virtual interface `T`: its
-        // type prints as the interface's specialization.
-        None if tc.kind(v) == NameExpr => {
-            let Some(t) = targ.as_ref() else { return Some(None) };
-            let ct = o.canonical(t);
-            let base = ct.split('#').next().unwrap_or("");
-            if !ifaces.get_or_insert_with(|| interface_names(tc.all)).contains(base) {
-                return Some(None);
-            }
-            svlang::semantic::oracle::TypeInfo::other(ct)
-        }
-        None => return Some(None),
-    };
-    let vc = o.canonical(&vt);
-    // Slang converts the actual unless its type is equivalent to T.
-    let converted = targ.is_some_and(|t| match (t.integral, vt.integral) {
-        (Some(a), Some(b)) => a != b,
-        _ => o.canonical(&t) != vc,
-    });
-    Some(Some((vt, vc, converted)))
-}
-
-/// The names of the interfaces declared in the compile.
-fn interface_names(all: &[svlang::syntax::Tree]) -> svlang::semantic::fx::FxSet<String> {
-    let mut out = svlang::semantic::fx::FxSet::default();
-    for (i, t) in all.iter().enumerate() {
-        let c = Cst::new(t, i, svlang::semantic::Locator::default());
-        for n in c.nodes(InterfaceDecl) {
-            out.insert(crate::support::slang_ast::decl_name(&c, n));
-        }
+    // Per IEEE 1800.2-2020 §C.4.2, uvm_config_db#(T)::set/get keys strictly on
+    // the specialization type parameter T, not the 4th value expression's type
+    // (e.g., literal `1'b1` passed to `uvm_config_db#(bit)::set` has T = `bit`).
+    if let Some(t) = targ {
+        let ct = o.canonical(&t);
+        return Some(Some((t, ct, false)));
     }
-    out
+    let Some(vt) = ty.self_type(v) else { return Some(None) };
+    let vc = o.canonical(&vt);
+    Some(Some((vt, vc, false)))
 }
 
 fn facts(c: &Cst) -> Facts {
@@ -864,7 +833,6 @@ fn build_facts(c: &Cst) -> Facts {
     let mut one_bit = svlang::semantic::fx::FxSet::default();
     let mut in_generic: HashMap<(usize, usize, usize), Vec<NodeId>> = HashMap::default();
     let mut cfgdb: CfgDbTypes = HashMap::default();
-    let mut ifaces: Option<svlang::semantic::fx::FxSet<String>> = None;
     let mut cfg_generic: HashMap<(usize, usize, usize), Vec<NodeId>> = HashMap::default();
     let mut scoped_calls: Vec<(usize, NodeId)> = Vec::new();
     for (i, t) in c.all.iter().enumerate() {
@@ -1030,11 +998,11 @@ fn build_facts(c: &Cst) -> Facts {
         for n in nodes {
             match o.specs_at(i, n) {
                 // Typed per specialization below.
-                Some((g, k)) if cfgdb_entry(tc, &mut ty, &o, n, &mut ifaces).is_some() => {
+                Some((g, k)) if cfgdb_entry(tc, &mut ty, &o, n).is_some() => {
                     cfg_generic.entry((i, g, k)).or_default().push(n);
                 }
                 _ => {
-                    if let Some(x) = cfgdb_entry(tc, &mut ty, &o, n, &mut ifaces) {
+                    if let Some(x) = cfgdb_entry(tc, &mut ty, &o, n) {
                         cfgdb.insert((i, n), (false, x.into_iter().collect()));
                     }
                 }
@@ -1058,7 +1026,7 @@ fn build_facts(c: &Cst) -> Facts {
             let mut ty = Typer::new(tc, &o);
             for &n in &nodes {
                 let e = cfgdb.entry((i, n)).or_insert((true, Vec::new()));
-                if let Some(Some(x)) = cfgdb_entry(tc, &mut ty, &o, n, &mut ifaces) {
+                if let Some(Some(x)) = cfgdb_entry(tc, &mut ty, &o, n) {
                     e.1.push(x);
                 }
             }

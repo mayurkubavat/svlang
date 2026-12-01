@@ -721,15 +721,30 @@ Status Parser::ParsePortList(std::vector<PortDecl>& out) {
 
   while (!AtEof() && !Check(TokenKind::kRParen)) {
     const SourceLoc loc = Peek().loc;
+    bool explicit_dir = false;
     bool saw_header = false;
     if (IsDirectionToken(Peek().kind)) {
       sticky_dir = TokenToPortDir(Advance().kind);
       sticky_type = DataType{};
+      explicit_dir = true;
       saw_header = true;
     }
 
-    // Check for explicit type, net kind, packed range, or interface port (`bus_if.master p`).
-    if (IsBuiltinTypeStart(Peek().kind)) {
+    // Check for generic interface port (`interface [.modport] p`), explicit type, net kind,
+    // packed range, or named/interface port (`bus_if.master p`, `my_if p`, `my_t p`).
+    if (Match(TokenKind::kKwInterface)) {
+      if (!explicit_dir) {
+        sticky_dir = PortDir::kNone;
+      }
+      sticky_type = DataType{};
+      sticky_type.kind = BaseTypeKind::kNamed;
+      sticky_type.type_name = "interface";
+      sticky_type.loc = loc;
+      if (Match(TokenKind::kDot)) {
+        SV_ASSIGN_OR_RETURN(sticky_type.modport_name, ExpectIdent("modport name"));
+      }
+      saw_header = true;
+    } else if (IsBuiltinTypeStart(Peek().kind)) {
       SV_ASSIGN_OR_RETURN(sticky_type, ParseDataType());
       saw_header = true;
     } else if (Check(TokenKind::kLBracket)) {
@@ -738,12 +753,16 @@ Status Parser::ParsePortList(std::vector<PortDecl>& out) {
       saw_header = true;
     } else if (IsNamedTypeBeforeIdent()) {
       SV_ASSIGN_OR_RETURN(sticky_type, ParseDataType());
+      if (!explicit_dir && !sticky_type.modport_name.empty()) {
+        sticky_dir = PortDir::kNone;
+      }
       saw_header = true;
     }
 
     SV_ASSIGN_OR_RETURN(std::string name, ExpectIdent("port name"));
     PortDecl port;
     port.dir = sticky_dir;
+    port.has_explicit_dir = explicit_dir;
     port.type = CloneDataType(sticky_type);
     port.name = std::move(name);
     port.loc = loc;
@@ -782,6 +801,7 @@ Status Parser::ParseNonAnsiPortDecl(ModuleDecl& mod) {
     auto it = std::ranges::find_if(mod.ports, [&](const PortDecl& p) { return p.name == name; });
     if (it != mod.ports.end()) {
       it->dir = dir;
+      it->has_explicit_dir = true;
       it->type = CloneDataType(base_type);
       it->unpacked_dims = std::move(unpacked);
       it->default_value = std::move(init);
@@ -792,6 +812,7 @@ Status Parser::ParseNonAnsiPortDecl(ModuleDecl& mod) {
           .name = std::move(name),
           .unpacked_dims = std::move(unpacked),
           .default_value = std::move(init),
+          .has_explicit_dir = true,
           .loc = loc,
       });
     }

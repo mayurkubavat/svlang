@@ -49,3 +49,31 @@ class cfg001_wrappers extends uvm_component;
     return uvm_config_db#(string)::get(this, "", field_name, value);
   endfunction
 endclass
+
+// Literal values passed to bit / bit[7:0] / logic specializations key on T,
+// not on the literal's self-type (IEEE 1800.2-2020 §C.4.2).
+class cfg001_literals extends uvm_component;
+  bit       flag_bit;
+  bit       flag_int;
+  bit       flag_vec0;
+  bit [7:0] cfg_byte;
+  logic     cfg_logic;
+  bit       cfg_unbased;
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+  function void build_phase(uvm_phase phase);
+    uvm_config_db#(bit)::set(this, "*", "flag_bit", 1'b1);
+    void'(uvm_config_db#(bit)::get(this, "", "flag_bit", flag_bit));
+    uvm_config_db#(bit)::set(this, "*", "flag_int", 1);
+    void'(uvm_config_db#(bit)::get(this, "", "flag_int", flag_int));
+    uvm_config_db#(bit[0:0])::set(this, "*", "flag_vec0", 1'b1);
+    void'(uvm_config_db#(bit)::get(this, "", "flag_vec0", flag_vec0));
+    uvm_config_db#(bit [7:0])::set(this, "*", "cfg_byte", 8);
+    void'(uvm_config_db#(bit [7:0])::get(this, "", "cfg_byte", cfg_byte));
+    uvm_config_db#(logic)::set(this, "*", "cfg_logic", 1'b1);
+    void'(uvm_config_db#(logic)::get(this, "", "cfg_logic", cfg_logic));
+    uvm_config_db#(bit)::set(this, "*", "cfg_unbased", '1);
+    void'(uvm_config_db#(bit)::get(this, "", "cfg_unbased", cfg_unbased));
+  endfunction
+endclass

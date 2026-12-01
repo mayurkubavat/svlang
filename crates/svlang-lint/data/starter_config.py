@@ -9,6 +9,7 @@ from svlang_lint.config import ProjectConfig, RuleConfig, Waiver, Severity
 
 class Project(ProjectConfig):
     # Third-party code: compiled so your testbench elaborates, never reported.
+    # "$UVM_HOME" is active whenever UVM_HOME is set and silently skipped otherwise.
     library_paths = [
         "$UVM_HOME",
         # "vip/**",

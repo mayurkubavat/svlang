@@ -149,6 +149,14 @@ class SpecDiscoverer {
       if (const auto tit = senv.type_params.find(dt.type_name); tit != senv.type_params.end()) {
         return tit->second;
       }
+      if (!dt.package_name.empty()) {
+        if (const auto pit = pkg_envs_.find(dt.package_name); pit != pkg_envs_.end()) {
+          if (const auto t = pit->second.typedefs.find(dt.type_name);
+              t != pit->second.typedefs.end()) {
+            return t->second;
+          }
+        }
+      }
       if (const auto uit = unit_scope_.typedefs.find(dt.type_name);
           uit != unit_scope_.typedefs.end()) {
         return uit->second;
@@ -410,6 +418,11 @@ class SpecDiscoverer {
           } else if constexpr (std::is_same_v<T, CastExpr>) {
             ScanExpr(node.operand.get(), senv);
           } else if constexpr (std::is_same_v<T, NewExpr>) {
+            for (const ScopeSegment& seg : node.scope_chain) {
+              if (!seg.param_args.empty()) {
+                (void)RegisterSpec(seg.name, seg.param_args, senv);
+              }
+            }
             ScanExpr(node.array_size.get(), senv);
             for (const ExprPtr& a : node.args) {
               ScanExpr(a.get(), senv);
@@ -431,12 +444,19 @@ class SpecDiscoverer {
         [&](const auto& node) {
           using T = std::decay_t<decltype(node)>;
           if constexpr (std::is_same_v<T, BlockStmt>) {
+            SubstEnv local_env = senv;
+            for (const std::unique_ptr<TypedefDecl>& td : node.local_typedefs) {
+              if (td != nullptr) {
+                ResolvedType trt = ResolveSimpleType(td->type, local_env);
+                local_env.type_params.insert_or_assign(td->name, std::move(trt));
+              }
+            }
             for (const VarDecl& lv : node.local_vars) {
-              ScanDataType(lv.type, senv);
-              ScanExpr(lv.init.get(), senv);
+              ScanDataType(lv.type, local_env);
+              ScanExpr(lv.init.get(), local_env);
             }
             for (const StmtPtr& st : node.stmts) {
-              ScanStmt(st.get(), senv);
+              ScanStmt(st.get(), local_env);
             }
           } else if constexpr (std::is_same_v<T, ForkStmt>) {
             for (const StmtPtr& br : node.branches) {
@@ -492,17 +512,22 @@ class SpecDiscoverer {
   }
 
   void ScanSubprogram(const SubprogramDecl& sub, const SubstEnv& senv) {
-    ScanDataType(sub.return_type, senv);
+    SubstEnv local_env = senv;
+    ScanDataType(sub.return_type, local_env);
     for (const SubprogramArg& a : sub.args) {
-      ScanDataType(a.type, senv);
-      ScanExpr(a.default_value.get(), senv);
+      ScanDataType(a.type, local_env);
+      ScanExpr(a.default_value.get(), local_env);
+    }
+    for (const TypedefDecl& td : sub.local_typedefs) {
+      ResolvedType trt = ResolveSimpleType(td.type, local_env);
+      local_env.type_params.insert_or_assign(td.name, std::move(trt));
     }
     for (const VarDecl& lv : sub.local_vars) {
-      ScanDataType(lv.type, senv);
-      ScanExpr(lv.init.get(), senv);
+      ScanDataType(lv.type, local_env);
+      ScanExpr(lv.init.get(), local_env);
     }
     for (const StmtPtr& st : sub.body) {
-      ScanStmt(st.get(), senv);
+      ScanStmt(st.get(), local_env);
     }
   }
 
@@ -525,16 +550,21 @@ class SpecDiscoverer {
   }
 
   void ScanModuleItems(const std::vector<ModuleItem>& items, const SubstEnv& senv) {
+    SubstEnv local_env = senv;
     for (const ModuleItem& item : items) {
       if (const auto* vd = std::get_if<VarDecl>(&item.node); vd != nullptr) {
-        ScanDataType(vd->type, senv);
-        ScanExpr(vd->init.get(), senv);
+        ScanDataType(vd->type, local_env);
+        ScanExpr(vd->init.get(), local_env);
       } else if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {
-        ScanDataType(td->type, senv);
+        ResolvedType trt = ResolveSimpleType(td->type, local_env);
+        local_env.type_params.insert_or_assign(td->name, std::move(trt));
       } else if (const auto* proc = std::get_if<ProcessDecl>(&item.node); proc != nullptr) {
-        ScanStmt(proc->body.get(), senv);
+        ScanStmt(proc->body.get(), local_env);
       } else if (const auto* sub = std::get_if<SubprogramDecl>(&item.node); sub != nullptr) {
-        ScanSubprogram(*sub, senv);
+        ScanSubprogram(*sub, local_env);
+      } else if (const auto* cls = std::get_if<ClassDecl>(&item.node);
+                 cls != nullptr && cls->params.empty()) {
+        ScanClassBody(*cls, local_env);
       }
     }
   }

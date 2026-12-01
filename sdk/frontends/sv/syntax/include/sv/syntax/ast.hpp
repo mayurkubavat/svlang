@@ -311,6 +311,8 @@ struct NewExpr {
   ExprPtr array_size;  ///< Non-null for `new[n]` dynamic array allocation.
   std::vector<ExprPtr> args;
   std::vector<std::string> arg_names;  ///< Parallel to `args`; non-empty for `new(.field(val))`.
+  std::string class_scope;  ///< Non-empty for IEEE 1800-2023 §8.8 `D::new(...)` (target class).
+  std::vector<ScopeSegment> scope_chain;  ///< Full `pkg::D#(T)::new(...)` scope chain.
 };
 
 /// Explicit data-type argument expression (e.g. `$bits(byte)`, `$bits(logic [15:0])`).
@@ -579,7 +581,8 @@ struct PortDecl {
   std::string name;
   std::vector<RangeDim> unpacked_dims;
   ExprPtr default_value;
-  bool is_untyped = false;  ///< True for untyped `checker` formal arguments.
+  bool is_untyped = false;        ///< True for untyped `checker` formal arguments.
+  bool has_explicit_dir = false;  ///< True if `input`/`output`/`inout`/`ref` appeared on this port.
   SourceLoc loc = SourceLoc::Unknown();
 };
 

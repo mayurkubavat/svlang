@@ -1692,6 +1692,7 @@ impl<'b, 't> Elab<'b, 't> {
         let env = self.env();
         let mut dir = PortDir::Inout;
         let mut cur_dt: Option<NodeRef> = None;
+        let mut cur_iface: Option<RtlType> = None;
         let mut explicit_net = false;
         let mut cur_net_kw: Option<&str> = None;
         let mut explicit_var = false;
@@ -1701,11 +1702,13 @@ impl<'b, 't> Elab<'b, 't> {
             let dt = b.child(p, DataType);
             let Some(d) = b.child(p, Declarator) else { continue };
             let Some((pname, _)) = b.name_of(d) else { continue };
-            // Interface port (`interface p`, `bus.master p`, or `bus p`).
+            // Interface port (`interface p`, `bus.master p`, `bus p`, or comma-chained `bus p1, p2`).
             let is_iface_name = |nm: &str| self.defs.get(nm).is_some_and(|x| b.kind(x.decl) == InterfaceDecl);
             if own.first() == Some(&"interface") {
                 let mp = (own.get(1) == Some(&".")).then(|| own.get(2).map(|s| s.to_string())).flatten();
                 let ty = RtlType::Interface { def: "interface".into(), modport: mp };
+                cur_iface = Some(ty.clone());
+                cur_dt = None;
                 if let Some(sid) = self.add_symbol(
                     &pname,
                     "",
@@ -1724,6 +1727,8 @@ impl<'b, 't> Elab<'b, 't> {
             }
             if dt.is_none() && own.get(1) == Some(&".") && own.first().is_some_and(|n| is_iface_name(n)) {
                 let ty = RtlType::Interface { def: own[0].to_string(), modport: own.get(2).map(|s| s.to_string()) };
+                cur_iface = Some(ty.clone());
+                cur_dt = None;
                 if let Some(sid) = self.add_symbol(
                     &pname,
                     "",
@@ -1745,6 +1750,8 @@ impl<'b, 't> Elab<'b, 't> {
                     let dtoks = b.toks_of(dnode);
                     if dtoks.len() == 1 && is_iface_name(dtoks[0]) {
                         let ty = RtlType::Interface { def: dtoks[0].to_string(), modport: None };
+                        cur_iface = Some(ty.clone());
+                        cur_dt = None;
                         if let Some(sid) = self.add_symbol(
                             &pname,
                             "",
@@ -1767,7 +1774,27 @@ impl<'b, 't> Elab<'b, 't> {
             let port_net_kw = own.iter().find(|t| NET_KEYWORDS.contains(t)).copied();
             let has_net = port_net_kw.is_some();
             let has_var = own.contains(&"var");
+            if new_dir.is_none() && dt.is_none() && !has_net && !has_var {
+                if let Some(ty) = cur_iface.clone() {
+                    if let Some(sid) = self.add_symbol(
+                        &pname,
+                        "",
+                        SymbolKind::Port { dir: PortDir::Inout, is_net: false },
+                        ty,
+                        None,
+                        d,
+                        None,
+                        None,
+                    ) {
+                        if let Some(&inst_id) = self.design_stack.last() {
+                            self.design.instances[inst_id.0 as usize].ports.push(sid);
+                        }
+                    }
+                    continue;
+                }
+            }
             if new_dir.is_some() || dt.is_some() || has_net || has_var {
+                cur_iface = None;
                 if let Some(nd) = new_dir {
                     dir = nd;
                 }

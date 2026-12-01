@@ -37,3 +37,36 @@ class good_timed_test extends uvm_test;
     #100 phase.drop_objection(this);
   endtask
 endclass
+
+// A comment mentioning drop_objection directly above a statement after
+// fork..join_none + for/break must never trigger a phantom objection drop.
+class good_comment_trivia_test extends uvm_test;
+  `uvm_component_utils(good_comment_trivia_test)
+  bit done;
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+
+  function void cancel_all();
+  endfunction
+
+  task bg_worker();
+    #10;
+  endtask
+
+  task run_phase(uvm_phase phase);
+    phase.raise_objection(this);
+    fork
+      bg_worker();
+    join_none
+    for (int i = 0; i < 10; i++) begin
+      #1;
+      if (done) break;
+    end
+    // Clean up background tasks before drop_objection
+    cancel_all();
+    // Drop the phase objection cleanly
+    phase.drop_objection(this);
+  endtask
+endclass

@@ -1214,3 +1214,164 @@ fn formal_ready_preset_and_guideline_selector_work() {
     let parsed = svlang_lint::catalog::parse_guideline_selectors(&["formal-ready".to_string()]).unwrap();
     assert_eq!(parsed, vec!["formal-ready"]);
 }
+
+/// Regression tests for SVLANG-BUG-01..04 (zero false positives + true positives intact).
+#[test]
+fn svlang_bug_01_cfg_db_specialization_type() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let inc = format!("+incdir+{}", root.join("testdata/common").display());
+    for id in ["UVM-CFG-001", "UVM-CFG-005"] {
+        let dir = root.join("testdata/rules/uvm").join(id);
+        let (d_good, t_good) =
+            svlang_model::load_with_trees(&[inc.clone(), dir.join("good.sv").display().to_string()]).unwrap();
+        let (_, found_good) = svlang_lint::lint_all(&d_good, &t_good, |r| r == id);
+        assert!(found_good.is_empty(), "{id}/good.sv unexpected findings: {found_good:?}");
+
+        let (d_bad, t_bad) =
+            svlang_model::load_with_trees(&[inc.clone(), dir.join("bad.sv").display().to_string()]).unwrap();
+        let (_, found_bad) = svlang_lint::lint_all(&d_bad, &t_bad, |r| r == id);
+        assert!(!found_bad.is_empty(), "{id}/bad.sv should report mismatch");
+    }
+}
+
+#[test]
+fn svlang_bug_02_tlm_parent_connect_single_and_multifile() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let inc = format!("+incdir+{}", root.join("testdata/common").display());
+    // Single-file parent env connect (good.sv) + unconnected port (bad.sv).
+    let dir = root.join("testdata/rules/uvm/UVM-TLM-001");
+    let (d_good, t_good) =
+        svlang_model::load_with_trees(&[inc.clone(), dir.join("good.sv").display().to_string()]).unwrap();
+    let (_, found_good) = svlang_lint::lint_all(&d_good, &t_good, |r| r == "UVM-TLM-001");
+    assert!(found_good.is_empty(), "UVM-TLM-001/good.sv unexpected findings: {found_good:?}");
+
+    let (d_bad, t_bad) =
+        svlang_model::load_with_trees(&[inc.clone(), dir.join("bad.sv").display().to_string()]).unwrap();
+    let (_, found_bad) = svlang_lint::lint_all(&d_bad, &t_bad, |r| r == "UVM-TLM-001");
+    assert_eq!(found_bad.len(), 1, "UVM-TLM-001/bad.sv should flag m_item_port: {found_bad:?}");
+
+    // Multi-file: monitor in file A, parent env connecting mon.ap in file B,
+    // plus an unrelated monitor with same port name `ap` left unconnected (must still fire!).
+    let mock = std::fs::read_to_string(root.join("testdata/common/uvm_mock.svh")).unwrap();
+    let mon_src = format!(
+        "{mock}\n\
+         class mf_mon_a extends uvm_monitor;\n\
+           uvm_analysis_port#(int) ap;\n\
+           function new(string name, uvm_component parent); super.new(name, parent); endfunction\n\
+         endclass\n\
+         class mf_mon_b extends uvm_monitor;\n\
+           uvm_analysis_port#(int) ap;\n\
+           function new(string name, uvm_component parent); super.new(name, parent); endfunction\n\
+         endclass\n"
+    );
+    let env_src = "\
+         class mf_scb extends uvm_scoreboard;\n\
+           uvm_analysis_imp#(int, mf_scb) ap_imp;\n\
+           function new(string name, uvm_component parent); super.new(name, parent); endfunction\n\
+         endclass\n\
+         class mf_env extends uvm_env;\n\
+           mf_mon_a mon_a;\n\
+           mf_mon_b mon_b;\n\
+           mf_scb scb;\n\
+           function new(string name, uvm_component parent); super.new(name, parent); endfunction\n\
+           function void connect_phase(uvm_phase phase);\n\
+             super.connect_phase(phase);\n\
+             mon_a.ap.connect(scb.ap_imp);\n\
+           endfunction\n\
+         endclass\n";
+    let trees = vec![
+        svlang::syntax::parse_source(&mon_src, "mon.sv", Default::default()),
+        svlang::syntax::parse_source(env_src, "env.sv", Default::default()),
+    ];
+    let d = svlang_model::build(&trees);
+    let (_, found) = svlang_lint::lint_all(&d, &trees, |r| r == "UVM-TLM-001");
+    assert_eq!(found.len(), 1, "expected only mf_mon_b::ap unconnected: {found:?}");
+    assert!(found[0].message.contains("mf_mon_b"), "unexpected finding: {}", found[0].message);
+}
+
+#[test]
+fn svlang_bug_03_objection_comment_trivia_and_strings() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let inc = format!("+incdir+{}", root.join("testdata/common").display());
+    let dir = root.join("testdata/rules/uvm/UVM-OBJ-003");
+    let (d_good, t_good) =
+        svlang_model::load_with_trees(&[inc.clone(), dir.join("good.sv").display().to_string()]).unwrap();
+    let (_, found_good) = svlang_lint::lint_all(&d_good, &t_good, |r| r == "UVM-OBJ-003");
+    assert!(found_good.is_empty(), "UVM-OBJ-003/good.sv unexpected findings: {found_good:?}");
+
+    let (d_bad, t_bad) = svlang_model::load_with_trees(&[inc, dir.join("bad.sv").display().to_string()]).unwrap();
+    let (_, found_bad) = svlang_lint::lint_all(&d_bad, &t_bad, |r| r == "UVM-OBJ-003");
+    assert_eq!(found_bad.len(), 2, "UVM-OBJ-003/bad.sv should still report 2 violations: {found_bad:?}");
+}
+
+#[test]
+fn svlang_bug_04_unread_class_property_unary_select_and_external() {
+    let src = "\
+        class uvm_void; endclass\n\
+        class uvm_object extends uvm_void;\n\
+          function new(string name = \"\"); endfunction\n\
+        endclass\n\
+        class uvm_component extends uvm_object;\n\
+          function new(string name, uvm_component parent); super.new(name); endfunction\n\
+        endclass\n\
+        class uvm_scoreboard extends uvm_component;\n\
+          function new(string name, uvm_component parent); super.new(name, parent); endfunction\n\
+        endclass\n\
+        class uvm_env extends uvm_component;\n\
+          function new(string name, uvm_component parent); super.new(name, parent); endfunction\n\
+        endclass\n\
+        class uvm_analysis_imp #(type T = int, type IMP = int) extends uvm_component;\n\
+          function new(string name, uvm_component parent); super.new(name, parent); endfunction\n\
+        endclass\n\
+        class scb_ok extends uvm_scoreboard;\n\
+          uvm_analysis_imp#(int, scb_ok) ap_imp;\n\
+          logic [15:0] pending_exp[int];\n\
+          int          idx_prop;\n\
+          protected bit m_check;\n\
+          protected bit [7:0] m_mask;\n\
+          int          pub_cnt;\n\
+          local int    m_dead_local;\n\
+          int          m_dead_pub;\n\
+          function new(string name, uvm_component parent);\n\
+            super.new(name, parent);\n\
+            ap_imp = new(\"ap_imp\", this);\n\
+            m_check = 1'b1;\n\
+            m_mask = 8'hFF;\n\
+            idx_prop = 3;\n\
+            pub_cnt = 0;\n\
+          endfunction\n\
+          function void record(logic [15:0] v);\n\
+            pending_exp[idx_prop] = v;\n\
+            m_dead_local++;\n\
+            m_dead_pub++;\n\
+          endfunction\n\
+          function int check(logic [15:0] got);\n\
+            if (!m_check) return 0;\n\
+            if (got !== pending_exp[idx_prop]) pub_cnt++;\n\
+            return int'(~m_mask);\n\
+          endfunction\n\
+        endclass\n\
+        class reader_ext;\n\
+          function int get_cnt(scb_ok s);\n\
+            return s.pub_cnt;\n\
+          endfunction\n\
+          function int fake_local(int m_dead_local);\n\
+            return m_dead_local;\n\
+          endfunction\n\
+        endclass\n\
+        class parent_env extends uvm_env;\n\
+          scb_ok scb;\n\
+          function new(string name, uvm_component parent); super.new(name, parent); endfunction\n\
+          function void build();\n\
+            scb = new(\"scb\", this);\n\
+          endfunction\n\
+        endclass\n";
+    let tree = svlang::syntax::parse_source(src, "ded005.sv", Default::default());
+    let d = svlang_model::build(std::slice::from_ref(&tree));
+    let (_, found) = svlang_lint::lint_all(&d, std::slice::from_ref(&tree), |r| r == "SVL-DED-005");
+    let flagged: Vec<&str> = found
+        .iter()
+        .map(|f| f.message.strip_prefix("Class property '").and_then(|s| s.split('\'').next()).unwrap_or(""))
+        .collect();
+    assert_eq!(flagged, vec!["m_dead_local", "m_dead_pub"], "unexpected SVL-DED-005 findings: {found:?}");
+}

@@ -131,13 +131,22 @@ pub(crate) fn field_arg(c: &Cst, a: NodeId) -> String {
     t.to_string()
 }
 
+/// Normalizes equivalent SystemVerilog type spellings for `uvm_config_db#(T)`
+/// comparison (e.g., `bit[0:0]` <-> `bit`, `logic[0:0]` <-> `logic`,
+/// `virtual interface X` <-> `virtual X`).
+fn normalize_cfg_type(ty: &str) -> String {
+    let s = ty.strip_prefix("virtual interface ").map(|rest| format!("virtual {rest}")).unwrap_or_else(|| ty.into());
+    match s.as_str() {
+        "bit[0:0]" | "bit unsigned[0:0]" => "bit".to_string(),
+        "logic[0:0]" | "logic unsigned[0:0]" => "logic".to_string(),
+        "bit signed[0:0]" => "bit signed".to_string(),
+        "logic signed[0:0]" => "logic signed".to_string(),
+        _ => s,
+    }
+}
+
 pub(crate) fn config_db_calls(csts: &[Cst]) -> Vec<CfgCall> {
     let mut out = Vec::new();
-    // How slang prints the formal's type `T`.
-    let in_pkg = csts
-        .iter()
-        .any(|c| c.nodes(PackageDecl).into_iter().any(|p| crate::support::slang_ast::decl_name(c, p) == "uvm_pkg"));
-    let formal = if in_pkg { "uvm_pkg::uvm_config_db::T" } else { "uvm_config_db::T" };
     for c in csts {
         let cfg = crate::expr_types::cfgdb_types(c);
         let ix = c.index();
@@ -158,19 +167,22 @@ pub(crate) fn config_db_calls(csts: &[Cst]) -> Vec<CfgCall> {
             }
             let literal = c.kind(strip(c, f)) == Literal && c.tree.bare_text(strip(c, f)).starts_with('"');
             let set = name == "set";
-            let v = strip(c, args[3]);
-            let unbased = c.kind(v) == Literal && c.tree.bare_text(v).starts_with('\'');
             let class = crate::support::slang_ast::enclosing_class(c, e)
                 .map(|k| crate::support::slang_ast::decl_name(c, k))
                 .unwrap_or_default();
             let Some(t) = c.first_tok(e) else { continue };
             // A generic class's body: once per specialization, typed there.
             let visits = if *generic { 1 } else { ast_visits(c, e) };
-            for (ty, _, converted) in entries {
-                let ty = if set && (unbased || *converted) { formal.to_string() } else { ty.text.clone() };
+            for (ty, canon, _) in entries {
+                // Preserve class-scoped type parameter names (e.g. `cls::CFG_T`)
+                // so UVM-CFG-001/005 skip unspecialized generic wrappers, while
+                // otherwise using the canonicalized specialization type T.
+                let class_scoped = !class.is_empty()
+                    && (ty.text.starts_with(&format!("{class}::")) || ty.text.contains(&format!("::{class}::")));
+                let resolved = if class_scoped { ty.text.clone() } else { normalize_cfg_type(canon) };
                 out.push(CfgCall {
                     set,
-                    ty,
+                    ty: resolved,
                     class: class.clone(),
                     field: field.clone(),
                     inst: args.get(1).map(|&a| field_arg(c, a)).unwrap_or_default(),

@@ -713,7 +713,7 @@ fn ieee1800_2023_conformance_suite_positive_and_negative() {
         .filter(|p| p.extension().is_some_and(|ext| ext == "sv"))
         .collect();
     pos_files.sort();
-    assert_eq!(pos_files.len(), 2);
+    assert_eq!(pos_files.len(), 3);
     for path in &pos_files {
         let name = path.file_name().unwrap().to_str().unwrap();
         let comp = Driver::new().add_file(path).compile().expect("positive 2023 file must compile");
@@ -726,6 +726,43 @@ fn ieee1800_2023_conformance_suite_positive_and_negative() {
             }
         }
     }
+
+    // Comma-chained interface ports after directional port (`input logic clk, my_if b1, b2`)
+    // must lower cleanly to `sv-netlist` without leaking `input` or losing `b2`'s interface type.
+    let if_chain = Driver::new()
+        .add_source(
+            "if_chain.sv",
+            "interface my_if; logic a, b; endinterface\n\
+             module child(input logic clk, my_if b1, b2);\n\
+               always_ff @(posedge clk) begin b1.b <= b1.a; b2.b <= b2.a; end\n\
+             endmodule\n\
+             module top;\n\
+               logic clk = 1'b0;\n\
+               my_if u1(); my_if u2();\n\
+               child c1(clk, u1, u2);\n\
+             endmodule\n",
+        )
+        .compile()
+        .expect("if_chain must compile");
+    let (if_diags, _) = if_chain.check();
+    assert!(if_diags.is_empty(), "expected 0 diagnostics on if_chain, got {if_diags:?}");
+    match if_chain.lower_netlist(&LowerConfig::default()) {
+        LowerOutcome::Lowered(nl) => assert!(nl.states.len() >= 2, "expected states for u1.b and u2.b"),
+        other => panic!("expected Lowered on if_chain, got {other:?}"),
+    }
+
+    // Policy A negative suite: `new(...)` in `return` or call-argument expression context.
+    let new_neg = Driver::new()
+        .add_file(base.join("negative/class_new_expr_errors.sv"))
+        .compile()
+        .expect("class_new_expr_errors.sv must parse");
+    let (new_diags, _) = new_neg.check();
+    let new_msgs: Vec<String> = new_diags.iter().map(|d| d.message.clone()).collect();
+    assert_eq!(
+        new_msgs.iter().filter(|m| m.contains("'new' is only legal on the right-hand side")).count(),
+        2,
+        "expected 2 IEEE §8.7 diagnostics (return new + arg new), got {new_msgs:?}"
+    );
 
     // 2. Negative suite: verify all expected diagnostics fire cleanly.
     let oop_neg = Driver::new()

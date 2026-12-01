@@ -7,6 +7,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "sv/base/diagnostic.hpp"
@@ -219,10 +220,49 @@ int main(int argc, char** argv) {
       std::fputs("svlang-cpp lint: no input files\n", stderr);
       return static_cast<int>(sv::ExitCode::kUsage);
     }
+    std::vector<std::vector<std::string>> per_file_tlm(files.size());
+    std::vector<std::vector<std::string>> per_file_reads(files.size());
+    if (files.size() > 1) {
+      for (size_t i = 0; i < files.size(); ++i) {
+        std::ifstream ifs(files[i], std::ios::binary);
+        if (!ifs.is_open()) {
+          continue;
+        }
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        const std::string buf = ss.str();
+        sv::lint::CollectTlmConnectedPorts(buf, per_file_tlm[i]);
+        sv::lint::CollectExternalMemberReads(buf, per_file_reads[i]);
+      }
+    }
+
     sv::lint::LintResult combined;
-    for (const auto& fpath : files) {
+    for (size_t i = 0; i < files.size(); ++i) {
+      const auto& fpath = files[i];
       sv::lint::LintOptions file_opts = lint_opts;
-      file_opts.include_dirs.push_back(fpath.parent_path());
+      if (files.size() > 1) {
+        std::unordered_set<std::string> seen_tlm(file_opts.external_tlm_connects.begin(),
+                                                 file_opts.external_tlm_connects.end());
+        std::unordered_set<std::string> seen_reads(file_opts.external_member_reads.begin(),
+                                                   file_opts.external_member_reads.end());
+        for (size_t j = 0; j < files.size(); ++j) {
+          if (j == i) {
+            continue;
+          }
+          for (const std::string& p : per_file_tlm[j]) {
+            if (seen_tlm.insert(p).second) {
+              file_opts.external_tlm_connects.push_back(p);
+            }
+          }
+          for (const std::string& r : per_file_reads[j]) {
+            if (seen_reads.insert(r).second) {
+              file_opts.external_member_reads.push_back(r);
+            }
+          }
+        }
+      }
+      sv::lint::LintOptions fix_file_opts = file_opts;
+      fix_file_opts.include_dirs.push_back(fpath.parent_path());
 
       if (do_fix || fix_dry_run) {
         std::ifstream ifs(fpath, std::ios::binary);
@@ -235,7 +275,7 @@ int main(int argc, char** argv) {
         const std::string orig = ss.str();
 
         if (fix_dry_run && !do_fix) {
-          sv::lint::LintOptions chk_opts = file_opts;
+          sv::lint::LintOptions chk_opts = fix_file_opts;
           if (!chk_opts.select.empty() && !sv::lint::IsRuleEnabled(chk_opts, "CMP-ERR-001")) {
             chk_opts.select.emplace_back("CMP-ERR-001");
           }
@@ -256,7 +296,7 @@ int main(int argc, char** argv) {
           }
         } else {
           const std::string fixed =
-              sv::lint::ApplyFixesToFixedPoint(fpath.string(), orig, file_opts, fix_opts, 10);
+              sv::lint::ApplyFixesToFixedPoint(fpath.string(), orig, fix_file_opts, fix_opts, 10);
           if (fixed != orig) {
             std::ofstream ofs(fpath, std::ios::binary | std::ios::trunc);
             ofs.write(fixed.data(), static_cast<std::streamsize>(fixed.size()));
@@ -264,7 +304,7 @@ int main(int argc, char** argv) {
         }
       }
 
-      auto res = sv::lint::LintFile(fpath, lint_opts);
+      auto res = sv::lint::LintFile(fpath, file_opts);
       if (!res.has_value()) {
         std::fprintf(stderr, "%s\n", res.error().Format().c_str());
         return 1;

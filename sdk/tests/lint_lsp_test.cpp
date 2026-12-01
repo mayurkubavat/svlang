@@ -1,5 +1,6 @@
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -218,6 +219,158 @@ endmodule
   TEST_CHECK(untouched == broken_src);
 }
 
+void TestMultiFileUvmTlmAndUnreadProperty() {
+  using namespace sv::lint;
+
+  // 1. Multi-file UVM-TLM-001: `mon.ap.connect(scb.ap_imp)` in `env.sv` suppresses false positive
+  //    on `mon.sv`'s `ap` while still flagging truly unconnected `orphan_ap`.
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "svlang_sdk_multifile_lint_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+
+  const std::filesystem::path mon_path = tmp_dir / "mon.sv";
+  const std::filesystem::path env_path = tmp_dir / "env.sv";
+  {
+    std::ofstream ofs(mon_path);
+    ofs << "class my_mon extends uvm_monitor;\n"
+        << "  uvm_analysis_port#(int) ap;\n"
+        << "  uvm_analysis_port#(int) orphan_ap;\n"
+        << "  function new(string name, uvm_component parent);\n"
+        << "    super.new(name, parent);\n"
+        << "  endfunction\n"
+        << "endclass\n";
+  }
+  {
+    std::ofstream ofs(env_path);
+    ofs << "class my_env extends uvm_env;\n"
+        << "  my_mon mon;\n"
+        << "  my_scb scb;\n"
+        << "  function void connect_phase(uvm_phase phase);\n"
+        << "    mon.ap.connect(scb.ap_imp);\n"
+        << "  endfunction\n"
+        << "endclass\n";
+  }
+
+  LintOptions tlm_opts;
+  tlm_opts.select = {"UVM-TLM-001"};
+  const auto single_res = LintFile(mon_path, tlm_opts);
+  TEST_CHECK(single_res.has_value());
+  if (single_res.has_value()) {
+    TEST_CHECK(single_res->findings.size() == 2);
+  }
+  const auto multi_res = LintFiles({mon_path, env_path}, tlm_opts);
+  TEST_CHECK(multi_res.has_value());
+  if (multi_res.has_value()) {
+    TEST_CHECK(multi_res->findings.size() == 1);
+    if (multi_res->findings.size() == 1) {
+      TEST_CHECK(multi_res->findings[0].message.find("orphan_ap") != std::string::npos);
+    }
+  }
+
+  // 2. SVL-DED-005 regressions: assoc-array reads, `return x + m_bias;`, package-scoped classes,
+  //    unary `!flag`/`~mask`, comparisons `==`/`<=`, compound `+=`, public external `.prop` reads,
+  //    and true-positive unread `local` field.
+  const std::string ded_src = R"(
+package ded_pkg;
+  class pkg_unread_c;
+    local int m_pkg_dead;
+    int m_bias;
+    int m_pending[int];
+    bit m_flag;
+    int m_mask;
+    int m_acc;
+    int m_cmp;
+
+    function void update(int k, int v);
+      m_pkg_dead = v;
+      m_bias = 3;
+      m_pending[k] = v;
+      m_flag = 1'b1;
+      m_mask = 8'hFF;
+      m_acc = 0;
+      m_acc += v;
+      m_cmp = v;
+    endfunction
+
+    function int compute(int x, int k);
+      if (!m_flag) return 0;
+      if (m_cmp <= 5) return ~m_mask;
+      if (m_pending[k] == 0) return x + m_bias;
+      return m_pending[k];
+    endfunction
+  endclass
+endpackage
+
+class pub_holder;
+  int pub_val;
+  local int priv_dead;
+  function void set(int v);
+    pub_val = v;
+    priv_dead = v;
+  endfunction
+endclass
+
+class pub_reader;
+  function int read_it(pub_holder h);
+    return h.pub_val + h.priv_dead;
+  endfunction
+endclass
+)";
+  LintOptions ded_opts;
+  ded_opts.select = {"SVL-DED-005"};
+  const auto ded_res = LintBuffer("ded_reg.sv", ded_src, ded_opts);
+  // Expect exactly 2 findings: `m_pkg_dead` (in package) and `priv_dead` (local, cannot be
+  // suppressed by external `.priv_dead`).
+  TEST_CHECK(ded_res.findings.size() == 2);
+  bool saw_pkg_dead = false;
+  bool saw_priv_dead = false;
+  for (const auto& f : ded_res.findings) {
+    if (f.message.find("m_pkg_dead") != std::string::npos) {
+      saw_pkg_dead = true;
+    }
+    if (f.message.find("priv_dead") != std::string::npos) {
+      saw_priv_dead = true;
+    }
+  }
+  TEST_CHECK(saw_pkg_dead);
+  TEST_CHECK(saw_priv_dead);
+
+  // 3. Cross-file public property read via `LintFiles`.
+  const std::filesystem::path prod_path = tmp_dir / "prod.sv";
+  const std::filesystem::path cons_path = tmp_dir / "cons.sv";
+  {
+    std::ofstream ofs(prod_path);
+    ofs << "class prod_c;\n"
+        << "  int ext_pub;\n"
+        << "  local int ext_priv_dead;\n"
+        << "  function void write_both(int v);\n"
+        << "    ext_pub = v;\n"
+        << "    ext_priv_dead = v;\n"
+        << "  endfunction\n"
+        << "endclass\n";
+  }
+  {
+    std::ofstream ofs(cons_path);
+    ofs << "class cons_c;\n"
+        << "  function int use_prod(prod_c p);\n"
+        << "    return p.ext_pub;\n"
+        << "  endfunction\n"
+        << "endclass\n";
+  }
+  const auto xfile_ded = LintFiles({prod_path, cons_path}, ded_opts);
+  TEST_CHECK(xfile_ded.has_value());
+  if (xfile_ded.has_value()) {
+    TEST_CHECK(xfile_ded->findings.size() == 1);
+    if (xfile_ded->findings.size() == 1) {
+      TEST_CHECK(xfile_ded->findings[0].message.find("ext_priv_dead") != std::string::npos);
+    }
+  }
+
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -225,6 +378,7 @@ int main() {
   TestRealTestdataRuleFixtures();
   TestLspServerEndToEndSession();
   TestFixEngineSafetyMacrosAndFixedPoint();
+  TestMultiFileUvmTlmAndUnreadProperty();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_lint_lsp_test: %d failure(s)\n", g_failures);
     return 1;

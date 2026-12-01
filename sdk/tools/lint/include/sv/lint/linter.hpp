@@ -84,6 +84,12 @@ struct LintOptions {
   std::vector<std::filesystem::path> include_dirs;
   bool respect_waivers = true;
   bool report_unused_waivers = false;
+  /// Port names connected via `.connect(...)` across sibling files in a multi-file lint session
+  /// (used by `UVM-TLM-001` / `UVM-TLM-003`).
+  std::vector<std::string> external_tlm_connects;
+  /// Public property names read via `.<prop>` across sibling files in a multi-file lint session
+  /// (used by `SVL-DED-005` for non-`local`/non-`protected` properties).
+  std::vector<std::string> external_member_reads;
 };
 
 struct LintResult {
@@ -107,6 +113,20 @@ struct LintResult {
 /// Runs the C++23 static linter on a SystemVerilog file on disk.
 [[nodiscard]] Result<LintResult> LintFile(const std::filesystem::path& path,
                                           const LintOptions& options = {});
+
+/// Scans a SystemVerilog source buffer (masking comments/strings) and appends port names
+/// connected via `<port>.connect(...)` (or `.<port>.connect(...)`) to `out`.
+void CollectTlmConnectedPorts(std::string_view content, std::vector<std::string>& out);
+
+/// Scans a SystemVerilog source buffer (masking comments/strings) and appends public member
+/// property names read via `.<prop>` (excluding `this.`/`super.`, method calls, and pure writes)
+/// to `out`.
+void CollectExternalMemberReads(std::string_view content, std::vector<std::string>& out);
+
+/// Runs the C++23 static linter across multiple SystemVerilog files on disk, sharing cross-file
+/// TLM port connections (`UVM-TLM-001`/`003`) and public member reads (`SVL-DED-005`).
+[[nodiscard]] Result<LintResult> LintFiles(const std::vector<std::filesystem::path>& paths,
+                                           const LintOptions& options = {});
 
 /// Returns true if replacing `source[offset..offset+length]` with `replacement` would remove
 /// a preprocessor macro invocation (`` `ident ``) that was present in the replaced span.
