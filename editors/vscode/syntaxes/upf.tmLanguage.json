@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "UPF",
+  "scopeName": "source.upf",
+  "patterns": [
+    { "name": "comment.line.number-sign.upf", "match": "#.*$" },
+    { "name": "string.quoted.double.upf", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.upf", "match": "\\\\." }] },
+    { "name": "keyword.control.upf", "match": "\\b(upf_version|set_design_top|set_scope|create_power_domain|create_supply_port|create_supply_net|create_supply_set|connect_supply_net|associate_supply_set|create_power_switch|map_power_switch|set_isolation|map_isolation_cell|set_level_shifter|map_level_shifter_cell|set_retention|map_retention_cell|add_power_state|create_pst|add_pst_state|load_upf|set_port_attributes|set_design_attributes|find_objects)\\b" },
+    { "name": "entity.other.attribute-name.upf", "match": "(?<=\\s)-[A-Za-z_][A-Za-z0-9_]*" },
+    { "name": "variable.other.upf", "match": "\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[^}]+\\}" },
+    { "name": "constant.numeric.upf", "match": "\\b\\d+(?:\\.\\d+)?\\b" }
+  ]
+}

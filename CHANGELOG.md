@@ -4,6 +4,28 @@ What changed in each release of the svlang crates (`svlang`, `sv-*`,
 `svlang-model`, `svlang-lint`, `svlang-lsp`, `svlang-cli`), `pysvlang`, and the
 `svlang.svlang` VS Code / Open VSX extension. They share one version number.
 
+## 0.7.0 (2026-11-30)
+
+### Linter & IEEE 1800-2023 Conformance Fixes (`svlang-lint`, `sv-semantic`, `sv-checks`)
+
+- **`UVM-CFG-001` / `UVM-CFG-005` specialization typing:** `uvm_config_db#(T)::set`/`get` now keys on canonicalized specialization parameter `T` (`bit[0:0]` == `bit`, `logic[0:0]` == `logic`) per IEEE 1800.2-2020 §C.4.2, eliminating false mismatches on literal values (`1'b1`, `1`, `'1`, `8`) and removing the synthetic `'uvm_config_db::T'` rewrite.
+- **`UVM-TLM-001` parent `connect_phase` tracking:** Upgraded to `Check::Mixed` so `mon.ap.connect(scb.ap_imp)` in a parent `uvm_env`/`uvm_agent` (single-file or multi-file) resolves child ports with class-type disambiguation.
+- **`UVM-OBJ-003` comment-trivia immunity:** Objection call detection now inspects only non-trivia `Identifier` tokens, preventing comments mentioning `drop_objection` from fabricating phantom objection calls.
+- **`SVL-DED-005` (`UnreadClassProperty`) precision:** Fixed unary operators (`!`, `~`, `-`, `&`, `|`) being misclassified as write-only `++`/`--`, fixed RHS indexed/associative-array reads (`arr[k]`) and LHS index expressions (`arr[idx] = v`), added cross-file `.prop` read tracking for public properties, and skipped UVM child component/TLM handles.
+- **Quiet optional `$UVM_HOME` in config `library_paths`:** Unset `$UVM_HOME` in `.svlang-lint/config.py` is silently skipped when UVM is already supplied via `-I` or auto-detected, while explicit CLI `--library '$UVM_HOME'` and custom unset env vars still warn.
+- **Comma-chained ANSI interface ports (`sv-semantic`):** `module child(input logic clk, my_if b1, b2);` now carries the interface port type cleanly to `b2` instead of leaking `input logic`.
+- **Strict IEEE 1800-2023 §8.7 `new` placement (`sv-checks`):** `new(...)` outside a variable declaration initializer or blocking assignment RHS (`return new(x);`, `f(new(42));`) is now diagnosed cleanly.
+
+### Pure-C++23 `svlang-sdk` (`sdk/`, `libsvlang_sdk_c` ABI v1.1)
+
+- Shipped the layered zero-dependency C++23 Hardware/EDA SDK (`sv::base`, `sv::query`, `sv::spine`, `sv::refactor`, `sv::plugin`, `sv::syntax`, `sv::sema`, `sv::ir_rtl`, `sv::ir_power`, `sv::ir_sc`, `sv::ir_sdc`, `sv::ir_rdl`, `sv::db` `.svdb` v2, `sv::views`, `sv::lint` 428/428 parity, `sv::lsp`, `sv::mcp` 2026-07-28, `sv::dap_wcp`), frozen C11 ABI (`libsvlang_sdk_c`), Apache Arrow C Data Interface, and official C++23, Python (PyCapsule), Safe Rust, and TypeScript (`@svlang/sdk`) bindings.
+
+### VS Code / Open VSX Extension (`svlang.svlang` 0.7.0)
+
+- Bundles `svlang 0.7.0` with all compiler and lint precision fixes above.
+- Adds syntax highlighting and language configuration for IEEE 1801-2024 **UPF** (`.upf`), Synopsys **SDC** (`.sdc`), and **SystemRDL 2.0** (`.rdl`).
+- Adds `svlang.mcp.sdkBinaryPath` and `svlang: Copy MCP Server Config (svlang-cpp mcp)` for one-click AI agent setup with `svlang-sdk`.
+
 ## 0.6.2 (2026-11-26)
 
 ### Netlist: bit-level combinational-loop check (`sv-netlist`)

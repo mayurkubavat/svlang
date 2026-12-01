@@ -1,8 +1,8 @@
 {
   "name": "svlang",
   "displayName": "svlang — SystemVerilog & UVM",
-  "description": "IEEE 1800-2023 SystemVerilog and UVM language server, semantic highlighting, RTL/signal tracing, and static linter (475 rules, quick fixes).",
-  "version": "0.6.2",
+  "description": "IEEE 1800-2023 SystemVerilog, UVM, UPF, SDC & SystemRDL language support, semantic highlighting, RTL/signal tracing, static linter (475 rules, quick fixes), and MCP integration.",
+  "version": "0.7.0",
   "publisher": "svlang",
   "license": "Apache-2.0",
   "engines": {
@@ -284,6 +284,12 @@
             "scope": "machine-overridable",
             "markdownDescription": "Path to the `svlang` executable (launched as `svlang lsp`). Left as `svlang`, the bundled platform binary is used, else `PATH`."
           },
+          "svlang.mcp.sdkBinaryPath": {
+            "type": "string",
+            "default": "svlang-cpp",
+            "scope": "machine-overridable",
+            "markdownDescription": "Path to the `svlang-sdk` CLI (`svlang-cpp`, launched as `svlang-cpp mcp`) used by `svlang: Copy MCP Server Config`."
+          },
           "svlang.trace.server": {
             "type": "string",
             "default": "off",
@@ -357,6 +363,10 @@
       {
         "command": "svlang.restartServer",
         "title": "svlang: Restart Language Server"
+      },
+      {
+        "command": "svlang.copyMcpConfig",
+        "title": "svlang: Copy MCP Server Config (svlang-cpp mcp)"
       }
     ],
     "views": {
@@ -443,6 +453,42 @@
           ".vc"
         ],
         "configuration": "./filelist-language-configuration.json"
+      },
+      {
+        "id": "upf",
+        "aliases": [
+          "UPF",
+          "Unified Power Format",
+          "upf"
+        ],
+        "extensions": [
+          ".upf"
+        ],
+        "configuration": "./tcl-language-configuration.json"
+      },
+      {
+        "id": "sdc",
+        "aliases": [
+          "SDC",
+          "Synopsys Design Constraints",
+          "sdc"
+        ],
+        "extensions": [
+          ".sdc"
+        ],
+        "configuration": "./tcl-language-configuration.json"
+      },
+      {
+        "id": "systemrdl",
+        "aliases": [
+          "SystemRDL",
+          "systemrdl",
+          "rdl"
+        ],
+        "extensions": [
+          ".rdl"
+        ],
+        "configuration": "./rdl-language-configuration.json"
       }
     ],
     "grammars": [
@@ -460,6 +506,21 @@
         "language": "sv-filelist",
         "scopeName": "source.sv-filelist",
         "path": "./syntaxes/sv-filelist.tmLanguage.json"
+      },
+      {
+        "language": "upf",
+        "scopeName": "source.upf",
+        "path": "./syntaxes/upf.tmLanguage.json"
+      },
+      {
+        "language": "sdc",
+        "scopeName": "source.sdc",
+        "path": "./syntaxes/sdc.tmLanguage.json"
+      },
+      {
+        "language": "systemrdl",
+        "scopeName": "source.systemrdl",
+        "path": "./syntaxes/systemrdl.tmLanguage.json"
       }
     ],
     "snippets": [

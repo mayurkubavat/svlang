@@ -295,6 +295,28 @@ function registerCommands(context: vscode.ExtensionContext) {
             await stopServer();
             await startServer(context);
             vscode.window.showInformationMessage('svlang language server restarted.');
+        }),
+        vscode.commands.registerCommand('svlang.copyMcpConfig', async () => {
+            const bin = vscode.workspace
+                .getConfiguration('svlang')
+                .get<string>('mcp.sdkBinaryPath', 'svlang-cpp')
+                .trim() || 'svlang-cpp';
+            const snippet = JSON.stringify(
+                {
+                    mcpServers: {
+                        'svlang-sdk': {
+                            command: bin,
+                            args: ['mcp']
+                        }
+                    }
+                },
+                null,
+                2
+            );
+            await vscode.env.clipboard.writeText(snippet);
+            vscode.window.showInformationMessage(
+                `Copied svlang-sdk MCP server config (${bin} mcp) to clipboard.`
+            );
         })
     );
 }
@@ -346,6 +368,11 @@ async function showControlMenu(context: vscode.ExtensionContext) {
             label: '$(type-hierarchy) Refresh RTL Module Hierarchy',
             description: 'Update Explorer -> RTL Hierarchy',
             run: () => vscode.commands.executeCommand('svlang.refreshRtlHierarchy')
+        },
+        {
+            label: '$(plug) Copy MCP Server Config (svlang-cpp mcp)',
+            description: 'Copy JSON config for VS Code / Antigravity / agent hosts',
+            run: () => vscode.commands.executeCommand('svlang.copyMcpConfig')
         },
         {
             label: '$(gear) Open svlang Settings',

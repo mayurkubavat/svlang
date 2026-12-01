@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "SDC",
+  "scopeName": "source.sdc",
+  "patterns": [
+    { "name": "comment.line.number-sign.sdc", "match": "#.*$" },
+    { "name": "string.quoted.double.sdc", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.sdc", "match": "\\\\." }] },
+    { "name": "keyword.control.sdc", "match": "\\b(set_sdc_version|set_units|create_clock|create_generated_clock|set_clock_groups|set_clock_uncertainty|set_clock_latency|set_clock_transition|set_input_delay|set_output_delay|set_false_path|set_multicycle_path|set_max_delay|set_min_delay|set_disable_timing|set_case_analysis|set_load|set_driving_cell|set_max_fanout|set_max_transition|set_max_capacitance|group_path|get_ports|get_pins|get_nets|get_cells|get_clocks|all_inputs|all_outputs|all_clocks|all_registers|current_design)\\b" },
+    { "name": "entity.other.attribute-name.sdc", "match": "(?<=\\s)-[A-Za-z_][A-Za-z0-9_]*" },
+    { "name": "variable.other.sdc", "match": "\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[^}]+\\}" },
+    { "name": "constant.numeric.sdc", "match": "\\b\\d+(?:\\.\\d+)?\\b" }
+  ]
+}

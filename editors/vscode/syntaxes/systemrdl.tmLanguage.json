@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "SystemRDL",
+  "scopeName": "source.systemrdl",
+  "patterns": [
+    { "name": "comment.block.systemrdl", "begin": "/\\*", "end": "\\*/" },
+    { "name": "comment.line.double-slash.systemrdl", "match": "//.*$" },
+    { "name": "string.quoted.double.systemrdl", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.systemrdl", "match": "\\\\." }] },
+    { "name": "keyword.control.systemrdl", "match": "\\b(addrmap|regfile|reg|field|mem|signal|enum|struct|constraint|property|default|external|internal|alias|abstract|encode|this|true|false)\\b" },
+    { "name": "support.type.property-name.systemrdl", "match": "\\b(name|desc|sw|hw|rclr|rset|woset|woclr|onread|onwrite|reset|resetsignal|singlepulse|swwe|swwel|swmod|swacc|hwenable|hwmask|intr|nonsticky|sticky|stickybit|regwidth|accesswidth|alignment|addressing|bigendian|littleendian|lsb0|msb0|mementries|memwidth)\\b" },
+    { "name": "constant.numeric.systemrdl", "match": "\\b(?:0[xX][0-9a-fA-F_]+|\\d+'[bBoOdDhH][0-9a-fA-FxXzZ_]+|\\d+)\\b" }
+  ]
+}

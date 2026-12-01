@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.0
+
+- **Bundles `svlang 0.7.0` (Lint & IEEE 1800-2023 Precision Fixes)**:
+  - Fixed `UVM-CFG-001` / `UVM-CFG-005` false positives on `uvm_config_db#(bit)::set(..., 1'b1)` and literal conversions (`bit[0:0]` == `bit`, removed synthetic `'uvm_config_db::T'`).
+  - Fixed `UVM-TLM-001` false positives when `mon.ap.connect(scb.ap_imp)` happens in a parent `uvm_env::connect_phase` (single- and multi-file).
+  - Fixed `UVM-OBJ-003` comment-trivia false positives when comments mention `drop_objection`.
+  - Fixed `SVL-DED-005` (`UnreadClassProperty`) false positives on unary `!`/`~` reads, associative-array/indexed reads, cross-file public `.prop` reads, and UVM child component/TLM handles.
+  - Silenced noisy unset `$UVM_HOME` warnings from default `.svlang-lint/config.py` when `-I` or auto-detected UVM is used.
+  - Fixed comma-chained ANSI interface ports after directional ports (`input logic clk, my_if b1, b2`) and added IEEE 1800-2023 §8.7 diagnostics for bare `new(...)` in expression contexts.
+- **Multi-Domain Hardware Language Support (`UPF`, `SDC`, `SystemRDL`)**:
+  - Added syntax highlighting and editor language configurations for IEEE 1801-2024 **UPF** (`.upf`), Synopsys **SDC** (`.sdc`), and **SystemRDL 2.0** (`.rdl`).
+- **`svlang-sdk` Native MCP Server Integration Helper**:
+  - Added `svlang.mcp.sdkBinaryPath` setting and `svlang: Copy MCP Server Config (svlang-cpp mcp)` command (accessible from the Command Palette and Status Bar Control Menu).
+
 ## 0.6.2
 
 - Bundles svlang 0.6.2 (netlist and Btor2 fixes; no extension changes).
