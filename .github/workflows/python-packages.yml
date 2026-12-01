@@ -1,0 +1,87 @@
+name: Python Packages (svlang-lint & svlang-sdk)
+
+# Builds and publishes the pure-Python `svlang-lint` (python/) and `svlang-sdk`
+# (sdk/bindings/python/) distributions to PyPI via Trusted Publishing (OIDC).
+# Each project must have a matching PyPI Trusted Publisher configured for
+# repository `mayurkubavat/svlang`, workflow `python-packages.yml`, environment `pypi`.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish svlang-lint and svlang-sdk to PyPI via Trusted Publishing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build & twine
+        run: python -m pip install --upgrade pip build twine
+
+      - name: Build svlang-lint (python/)
+        run: python -m build --outdir dist/svlang-lint python
+
+      - name: Build svlang-sdk (sdk/bindings/python/)
+        run: python -m build --outdir dist/svlang-sdk sdk/bindings/python
+
+      - name: Validate distributions
+        run: twine check dist/svlang-lint/* dist/svlang-sdk/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-pure-dists
+          path: dist/
+
+  publish-svlang-lint:
+    name: publish svlang-lint to PyPI
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    needs: [build]
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/svlang-lint
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-pure-dists
+          path: dist
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/svlang-lint
+          skip-existing: true
+
+  publish-svlang-sdk:
+    name: publish svlang-sdk to PyPI
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    needs: [build]
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/svlang-sdk
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-pure-dists
+          path: dist
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/svlang-sdk
+          skip-existing: true

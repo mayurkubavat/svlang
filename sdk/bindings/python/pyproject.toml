@@ -7,9 +7,14 @@ name = "svlang-sdk"
 version = "0.7.0"
 description = "Zero-build-dependency Python bindings for the svlang EDA Compiler SDK (ctypes + Apache Arrow PyCapsule Interface)"
 readme = "README.md"
+authors = [{ name = "Mayur Kubavat", email = "mkubavat01@gmail.com" }]
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/mayurkubavat/svlang"
+Repository = "https://github.com/mayurkubavat/svlang"
 
 [project.optional-dependencies]
 arrow = ["pyarrow>=14.0"]
