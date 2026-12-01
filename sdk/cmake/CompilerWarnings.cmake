@@ -21,7 +21,9 @@ function(svlang_apply_strict_cxx target_name)
     -Wnon-virtual-dtor
     -Woverloaded-virtual
   )
-  if(SVLANG_HAS_WNO_MISSING_DESIG_INIT)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(${target_name} PRIVATE -Wno-missing-field-initializers)
+  elseif(SVLANG_HAS_WNO_MISSING_DESIG_INIT)
     target_compile_options(${target_name} PRIVATE -Wno-missing-designated-field-initializers)
   endif()
   if(SVLANG_ENABLE_WARNINGS_AS_ERRORS)
