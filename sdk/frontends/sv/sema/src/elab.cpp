@@ -105,6 +105,9 @@ class Elaborator {
 
     if (unit_.modules.empty()) {
       if (opts_.allow_no_modules && !opts_.top_module.has_value()) {
+        detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, unit_scope_,
+                                                class_specializations_);
+        design.class_specializations = std::move(class_specializations_);
         return design;
       }
       const Error err =
