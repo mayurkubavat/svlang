@@ -244,7 +244,14 @@ bool CanonicalPath::MatchesGlob(std::string_view pattern) const {
   const size_t plen = pattern.size();
   const size_t slen = path_.size();
   const size_t stride = slen + 1;
-  std::vector<uint8_t> dp((plen + 1) * stride, 0u);
+  const size_t cells = (plen + 1) * stride;
+  if (cells == 0) {
+    return false;
+  }
+  std::vector<uint8_t> dp(cells, 0u);
+  if (dp.empty()) {
+    return false;
+  }
   auto at = [&](size_t pi, size_t si) -> uint8_t& { return dp[(pi * stride) + si]; };
 
   at(0, 0) = 1u;
