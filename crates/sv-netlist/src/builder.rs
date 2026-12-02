@@ -543,6 +543,10 @@ impl NetBuilder {
             let rewritten =
                 cycles.iter().flatten().zip(&kinds_before).any(|(&i, k)| format!("{:?}", self.nodes[i].kind) != *k);
             if self.nodes.len() == before && !rewritten {
+                if self.break_false_boolean_loops(&cycles) {
+                    cycles = self.combinational_cycles();
+                    continue;
+                }
                 break;
             }
             // What a split leaves behind is split in turn, down to single drivers.

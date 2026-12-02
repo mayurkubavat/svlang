@@ -52,6 +52,7 @@
 //! ```
 
 mod builder;
+mod comb_loop;
 mod drivers;
 pub mod dump;
 mod expr_lower;

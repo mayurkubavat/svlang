@@ -1977,3 +1977,162 @@ endmodule
         other => panic!("expected combinational loop error, got {other:?}"),
     }
 }
+
+#[test]
+fn false_comb_loops_broken_and_true_loops_still_rejected() {
+    // 1. CIRCT OR-of-ANDs cover (`prim_sha2_pad` pattern):
+    //    `rvalid` syntactically depends on `rready` via `(g36 & g24) | (~g24 & g36)`
+    //    and `(g33 & rready) | (g33 & ~rready)`, while `rready` depends on `rvalid`.
+    let sha_pad = r#"
+module sha_pad_like (
+    input  logic en,
+    input  logic g1,
+    input  logic g32,
+    input  logic g33,
+    input  logic g36,
+    output logic rvalid,
+    output logic rready
+);
+    wire g24 = rready & g1;
+    wire g34 = rready & g33;
+    wire g35 = g33 & ~rready;
+    wire g37 = ~g24 & g36;
+    wire g38 = g36 & g24;
+    assign rvalid = en & (g38 | g37 | g35 | g34 | g32);
+    assign rready = en & rvalid;
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(sha_pad));
+    let mut sim = NetlistSim::new(&nl);
+    for bits in 0i128..32 {
+        let en = bits & 1;
+        let g1 = (bits >> 1) & 1;
+        let g32 = (bits >> 2) & 1;
+        let g33 = (bits >> 3) & 1;
+        let g36 = (bits >> 4) & 1;
+        sim.set_u("en", en);
+        sim.set_u("g1", g1);
+        sim.set_u("g32", g32);
+        sim.set_u("g33", g33);
+        sim.set_u("g36", g36);
+        let expect = en & (g36 | g33 | g32);
+        assert_eq!(sim.out_i("rvalid"), expect, "bits={bits:#b}");
+        assert_eq!(sim.out_i("rready"), expect, "bits={bits:#b}");
+    }
+
+    // 2. CIRCT De Morgan domino + mutually-exclusive mux (`keymgr_dpe_ctrl` pattern):
+    //    `p` is `~g0 & ~g1 & ~g2` over mutually exclusive branches on `req0`/`req1`
+    //    that cancel identically to `~st`, AND `req0` uses a nested mux on `fault`
+    //    whose branches agree when `s26` is active.
+    let keymgr_like = r#"
+module keymgr_like (
+    input  logic s_ee,
+    input  logic s_49,
+    input  logic s_23,
+    input  logic s_26,
+    input  logic en,
+    input  logic start,
+    output logic op_busy,
+    output logic fault
+);
+    wire g10, g38;
+    wire eq_req0 = (g38 === 1'b1);
+    wire eq_req1 = (g10 === 1'b1);
+    wire g18 = ~eq_req0 & s_ee;
+    wire g2  = ~eq_req1 & g18;
+    wire g1  = g18 & eq_req1;
+    wire g0  = s_ee & eq_req0;
+    assign op_busy = ~g0 & ~g1 & ~g2;
+
+    wire g52 = ~en | fault;
+    wire g53 = s_23 & en;
+    wire g57 = ~s_23 & ~s_49;
+    wire g65 = s_26 & g57;
+    wire g66 = g65 & g52;
+    wire g71 = s_23 & ~s_49;
+    wire g72 = (~g52 & g65) | (en & g71);
+    wire g74 = ~fault & s_49;
+    wire g75 = s_49 & fault;
+    assign g10 = ~g75 & ~g74 & (g72 ? (~g53 & start) : (g66 ? start : op_busy));
+    assign g38 = g10 & start;
+    assign fault = g38 | op_busy;
+endmodule
+"#;
+    let knl = expect_lowered(lower_src(keymgr_like));
+    let mut ksim = NetlistSim::new(&knl);
+    for bits in 0i128..64 {
+        let s_ee = bits & 1;
+        let s_49 = (bits >> 1) & 1;
+        let s_23 = (bits >> 2) & 1;
+        let s_26 = (bits >> 3) & 1;
+        let en = (bits >> 4) & 1;
+        let start = (bits >> 5) & 1;
+        ksim.set_u("s_ee", s_ee);
+        ksim.set_u("s_49", s_49);
+        ksim.set_u("s_23", s_23);
+        ksim.set_u("s_26", s_26);
+        ksim.set_u("en", en);
+        ksim.set_u("start", start);
+        let exp_busy = 1 - s_ee;
+        // Exact closed form independent of `fault`:
+        // g10 = ~s_49 & ((en & s_23) ? 0 : (s_26 & ~s_23) ? start : exp_busy)
+        let exp_g10 = if s_49 != 0 || (en & s_23) != 0 {
+            0
+        } else if (s_26 & (1 - s_23)) != 0 {
+            start
+        } else {
+            exp_busy
+        };
+        let exp_fault = (exp_g10 & start) | exp_busy;
+        assert_eq!(ksim.out_i("op_busy"), exp_busy, "bits={bits:#b}");
+        assert_eq!(ksim.out_i("fault"), exp_fault, "bits={bits:#b}");
+    }
+
+    // 3. Classic mutually-exclusive mux false loop: `a = sel ? b : x; b = ~sel ? a : y;`
+    let mux_false = r#"
+module mux_false (input logic sel, x, y, output logic a, b);
+    assign a = sel ? b : x;
+    assign b = ~sel ? a : y;
+endmodule
+"#;
+    let mnl = expect_lowered(lower_src(mux_false));
+    let mut msim = NetlistSim::new(&mnl);
+    for bits in 0i128..8 {
+        let sel = bits & 1;
+        let x = (bits >> 1) & 1;
+        let y = (bits >> 2) & 1;
+        msim.set_u("sel", sel);
+        msim.set_u("x", x);
+        msim.set_u("y", y);
+        let exp_a = if sel != 0 { y } else { x };
+        let exp_b = if sel == 0 { x } else { y };
+        assert_eq!(msim.out_i("a"), exp_a, "bits={bits:#b}");
+        assert_eq!(msim.out_i("b"), exp_b, "bits={bits:#b}");
+    }
+
+    // 4. Genuine combinational loops MUST still fail closed!
+    for (label, src) in [
+        (
+            "same-polarity mux loop",
+            "module m (input logic sel, x, y, output logic a, b); assign a = sel ? b : x; assign b = sel ? a : y; endmodule",
+        ),
+        (
+            "self-latched mux loop",
+            "module m (input logic sel, d, output logic q); assign q = sel ? q : d; endmodule",
+        ),
+        (
+            "and-or feedback loop",
+            "module m (input logic c, d, output logic a, b); assign a = b & c; assign b = a | d; endmodule",
+        ),
+    ] {
+        match lower_src(src) {
+            LowerOutcome::Error(ds) => {
+                assert!(
+                    ds.iter().any(|d| d.message.contains("combinational loop")),
+                    "{label}: expected combinational loop error, got {ds:#?}"
+                );
+            }
+            other => panic!("{label}: expected combinational loop Error, got {other:?}"),
+        }
+    }
+}

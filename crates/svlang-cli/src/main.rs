@@ -61,6 +61,7 @@ options:
                           input NAME is low then high for HALF model steps each
                           (default 1), its wave moved PHASE steps later (repeatable)
   --both-edges            btor2, aiger: accept both edges of the one clock
+  --x-zero                btor2, aiger: lower X/Z constant bits as 0 instead of free inputs
   --blast-memories N      netlist, btor2, aiger, yosys: expand memories of depth <= N
   --four-state            netlist, btor2, aiger, yosys: keep ===, !== and $isunknown
   --skip-initial-checks   leave out initial-block assertions over signals
@@ -85,6 +86,7 @@ struct Opts {
     skip_cycles: u32,
     covers: bool,
     both_edges: bool,
+    x_zero: bool,
     clocks: Vec<svlang::btor2::Clock>,
     lower: LowerConfig,
     compile_args: Vec<String>,
@@ -107,6 +109,7 @@ fn parse(args: &[String]) -> Result<Opts, Usage> {
             "--properties" => o.properties = true,
             "--covers" => o.covers = true,
             "--both-edges" => o.both_edges = true,
+            "--x-zero" => o.x_zero = true,
             "--clock" => {
                 let v = value(a, &mut it)?;
                 let mut parts = v.split(':');
@@ -253,6 +256,7 @@ fn btor2_options(o: &Opts) -> svlang::btor2::Options {
     opts.trace_outputs = o.trace_outputs;
     opts.covers = o.covers;
     opts.both_edges = o.both_edges;
+    opts.x_is_zero |= o.x_zero;
     opts.clocks.clone_from(&o.clocks);
     opts
 }

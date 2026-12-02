@@ -101,6 +101,40 @@ fn name_prefix_is_used_for_invented_names() {
 }
 
 #[test]
+fn x_is_zero_lowers_literal_and_oob_x_to_zero() {
+    let nl = netlist(
+        "module xz(\n\
+           input logic clk, s,\n\
+           input logic [1:0] idx,\n\
+           input logic [2:0][3:0] tbl,\n\
+           output logic [3:0] y,\n\
+           output logic [3:0] e\n\
+         );\n\
+           assign y = s ? 4'b10x1 : 4'b01z0;\n\
+           assign e = tbl[idx];\n\
+           always @(posedge clk) assert (y != 4'd0 || e != 4'd0);\n\
+         endmodule\n",
+    );
+    // Default keeps X/Z constant bits and out-of-range table reads as free inputs.
+    let free = write(&nl, &Options::default()).unwrap().btor2;
+    assert!(
+        lines(&free, "input").iter().filter(|l| l.contains("svlang_x_")).count() >= 2,
+        "expected free X inputs by default:\n{free}"
+    );
+
+    // `x_is_zero` turns every X/Z constant bit (literal and out-of-range read) into 0.
+    let mut o = Options::default();
+    o.x_is_zero = true;
+    let zero = write(&nl, &o).unwrap().btor2;
+    assert!(
+        !lines(&zero, "input").iter().any(|l| l.contains("svlang_x_")),
+        "expected no free X inputs when x_is_zero=true:\n{zero}"
+    );
+    assert!(lines(&zero, "const").iter().any(|l| l.ends_with(" 1001")), "expected 4'b10x1 -> 4'b1001:\n{zero}");
+    assert!(lines(&zero, "const").iter().any(|l| l.ends_with(" 0100")), "expected 4'b01z0 -> 4'b0100:\n{zero}");
+}
+
+#[test]
 fn two_clocks_are_rejected() {
     let e = write(
         &netlist(

@@ -55,7 +55,8 @@
 //! - `(* anyconst *)` holds one free value for the whole trace, `(* anyseq *)`,
 //!   cut points, black-box outputs and undriven bits are free on every step;
 //! - an X or Z bit of a constant (`'x`, an out-of-range read) is any value:
-//!   a free input bit on every step, like an undriven bit;
+//!   a free input bit on every step, like an undriven bit (unless [`Options::x_is_zero`]
+//!   is set, in which case X/Z constant bits become 0);
 //! - an immediate assertion is a `bad` line named by its label, an immediate
 //!   assumption a `constraint`;
 //! - a concurrent property (`assert property`, `assume property`, `cover property`) is
@@ -143,6 +144,10 @@ pub struct Options {
     /// Two designs compared this way start from the same state even when they have no reset.
     /// Off by default (such a register starts free); `SVLANG_BTOR2_ZERO_INIT=1` turns it on.
     pub zero_init: bool,
+    /// Lower X and Z bits of constants (`'x`, out-of-range array reads) as 0 instead of fresh
+    /// free `<prefix>_x_<n>` inputs, matching synthesis refinement (such as CIRCT) and
+    /// Verilator's `--x-assign 0`. Off by default; `SVLANG_BTOR2_X_IS_ZERO=1` turns it on.
+    pub x_is_zero: bool,
 }
 
 /// A reset that the model applies: `value` is true in each of the first `steps` model steps
@@ -186,6 +191,7 @@ impl Default for Options {
             clocks: Vec::new(),
             reset: None,
             zero_init: std::env::var("SVLANG_BTOR2_ZERO_INIT").is_ok_and(|v| v == "1"),
+            x_is_zero: std::env::var("SVLANG_BTOR2_X_IS_ZERO").is_ok_and(|v| v == "1"),
         }
     }
 }
@@ -824,9 +830,12 @@ impl<'n> Writer<'n> {
         self.op("ite", w, &[c, t, e], "")
     }
 
-    /// A constant; its X and Z bits are free on every step.
+    /// A constant; its X and Z bits are free on every step unless [`Options::x_is_zero`] is set.
     fn constant(&mut self, c: &CVal, w: u32) -> u32 {
         let known = self.konst(bits(c, w));
+        if self.opts.x_is_zero {
+            return known;
+        }
         let mask: String = (0..w)
             .rev()
             .map(|i| match c.bit_state(i) {
