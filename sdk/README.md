@@ -1,12 +1,20 @@
-# `svlang-sdk` — Pure C++23 & Frozen C11 ABI Hardware/EDA Compiler SDK
+# `svlang-sdk` — Pure C++23 & Frozen C11/Arrow Multi-Domain Hardware/EDA Compiler SDK
 
-`svlang-sdk` (`v0.7.0`) is a zero-dependency, pure-C++23 (`-std=c++23 -fno-exceptions -fno-rtti`) Hardware/EDA compiler spine and binary-stable C11 SDK covering IEEE 1800-2023 SystemVerilog parsing and elaboration, word-level RTL netlists, IEEE 1801-2024 (UPF 3.1) power intent, static linting & LSP 3.17, Salsa-style incremental queries, an OpenUSD-style layered `DesignGraph`, macro-aware transactional refactoring, a 6-SPI plugin microkernel, and zero-copy Apache Arrow C Data Interface export (`libsvlang_sdk_c`).
+`svlang-sdk` (`v0.7.0`) is a zero-dependency, pure-C++23 (`-std=c++23 -fno-exceptions -fno-rtti`) multi-domain Hardware/EDA compiler spine and binary-stable C11 SDK unifying **IEEE 1800-2023 SystemVerilog/SVA**, **IEEE 1801-2024 (UPF 3.1)** power intent, **IEEE 1666-2023 SystemC 3.0 & TLM-2.0**, **Synopsys SDC** multi-mode timing constraints, and **Accellera SystemRDL 2.0 / IEEE 1685 IP-XACT** register maps over one dense `EntityId` graph. It powers Salsa-style incremental queries with epoch-scoped memory, OpenUSD-style non-destructive domain overlays (`ExplainValueSource`), word-level SSA RTL netlists, immutable `.svdb` v2 snapshots, Hydra-style merging views, macro-aware transactional refactoring (`AtomicChange`), a 6-SPI plugin microkernel, a zero-copy Apache Arrow C Data Interface data plane (`libsvlang_sdk_c`), official C++23 / Python / Safe Rust / TypeScript bindings, and uniform LSP 3.17, native MCP 2026-07-28, DAP v1.71, and Surfer WCP servers.
 
 - **Zero third-party runtime dependencies** — pure C++23 STL + strict C11 headers (`svsdk/{c_api,arrow_abi,plugin_abi}.h`).
-- **Frozen v1.0 C11 ABI firewall** — `libsvlang_sdk_c` exports *only* `svsdk_*` C symbols (zero leaked C++ `_Z*` symbols, enforced by [`scripts/abi_gate.sh`](scripts/abi_gate.sh)).
-- **Header-only C++23 RAII facade** — `<svsdk/session.hpp>` (`sv::sdk_cpp`) wraps `libsvlang_sdk_c` using `std::expected` with zero internal `sv/*` headers.
-- **Zero-copy columnar data plane** — exports `DesignGraph` entity tables directly via the official Apache Arrow C Data Interface (`ARROW_C_DATA_INTERFACE`) for PyArrow, DuckDB, Polars, or `arrow-rs`.
+- **Frozen v1.1 C11 ABI firewall** — `libsvlang_sdk_c` exports *only* 39 `svsdk_*` C symbols (zero leaked C++ `_Z*` symbols, enforced by [`scripts/abi_gate.sh`](scripts/abi_gate.sh)).
+- **Polyglot bindings without C++ ABI lock-in** — official [C++23 RAII](bindings/cpp/README.md) (`<svsdk/session.hpp>`), [Python PyCapsule](bindings/python/README.md) (`svlang-sdk`), [Safe Rust](bindings/rust/README.md) (`svlang-sdk`), and [TypeScript/Node.js](bindings/ts/README.md) (`@svlang/sdk`).
+- **Zero-copy columnar data plane** — exports `DesignGraph` entity tables directly via the header-only Apache Arrow C Data Interface (`ARROW_C_DATA_INTERFACE`) for PyArrow, DuckDB, Polars, or `arrow-rs`.
 - **Host-isolated microkernel** — zero direct filesystem I/O or `dlopen`/`system`/`popen` in core libraries; external dynamic plugins load exclusively via host-injected callbacks.
+
+### Which Layer Should You Target?
+
+| Audience | Recommended Entry Point | Why |
+| --- | --- | --- |
+| **Compiled EDA Engine Authors** (simulators, formal provers, synthesis frontends) | Layers 0–2 (`find_package(svlang-sdk)` → `sv::sdk` / `sv::syntax`, `sv::sema`, `sv::ir_*`) | Direct zero-overhead C++23 types, SSA `Netlist`, `AnalysisHost`, and `DesignGraph` |
+| **DV / CAD Sign-Off Script & Tool Builders** (UPF/SDC/RDL auditors, coverage/cone analytics, custom lint passes) | Layer 3 (`libsvlang_sdk_c` via Python `svlang-sdk` + PyArrow, Safe Rust `svlang-sdk`, or strict C11) | Survives compiler upgrades with zero C++ rebuilds; zero-copy Arrow tables into Polars/DuckDB/PyArrow |
+| **IDE & Agentic AI Workflows** | Layer 4 (`svlang-cpp lsp`, `svlang-cpp mcp`, `sv::dap_wcp`, TypeScript `@svlang/sdk`) | Snapshot-enforced read-only isolation, `budget_bytes` clamping, and cooperative cancellation |
 
 ---
 
@@ -66,11 +74,14 @@ int main() {
 }
 ```
 
-### Pure C11 ABI (`sv::sdk_c`, `<svsdk/c_api.h>`)
+### Polyglot Small-Tool Examples (<150 LOC Each)
 
-See the standalone, CI-verified C11 examples under [`examples/getting_started/`](examples/getting_started/README.md):
-- [`examples/getting_started/c_abi_smoke/main.c`](examples/getting_started/c_abi_smoke/main.c) — VFS -> Snapshot -> DesignGraph -> JSON & Arrow -> Lint.
-- [`examples/getting_started/c_plugin/custom_plugin.c`](examples/getting_started/c_plugin/custom_plugin.c) — `svsdk_plugin_descriptor_v1` custom pass authoring overlays.
+See all five runnable small-tool examples under [`examples/getting_started/`](examples/getting_started/README.md):
+- [`c_abi_smoke/main.c`](examples/getting_started/c_abi_smoke/main.c) — Strict C11 end-to-end VFS -> Snapshot -> DesignGraph -> JSON & Arrow -> Lint.
+- [`c_plugin/custom_plugin.c`](examples/getting_started/c_plugin/custom_plugin.c) — Strict C11 `svsdk_plugin_descriptor_v1` custom pass authoring overlays.
+- [`python_upf_audit/upf_crossing_audit.py`](examples/getting_started/python_upf_audit/upf_crossing_audit.py) — Python + PyArrow zero-copy UPF crossing & provenance auditor (`68` LOC).
+- [`cpp_sdc_rdl_audit/sdc_rdl_drift_audit.cpp`](examples/getting_started/cpp_sdc_rdl_audit/sdc_rdl_drift_audit.cpp) — C++23 multi-domain SDC clock & SystemRDL CSR drift auditor (`81` LOC).
+- [`rust_cone_svdb_audit/src/main.rs`](examples/getting_started/rust_cone_svdb_audit/src/main.rs) — Safe Rust fanin-cone slicing, Arrow export, and `.svdb` v2 round-trip check (`62` LOC).
 
 ---
 
@@ -164,19 +175,18 @@ desc.on_pass = [](sv::spine::DesignGraph& g, const sv::CancellationToken& c) -> 
 
 ### 5. Zero-Copy Apache Arrow C Data Interface / PyArrow
 
-`svsdk_graph_export_entities_arrow` exports a 6-column Arrow StructArray (`entity_id:I`, `parent_id:I`, `kind:u`, `name:u`, `path:u`, `width:I`) with self-contained release callbacks — importable directly into PyArrow, DuckDB, or Polars without copying buffers:
+`svsdk_graph_export_entities_arrow` exports a 6-column Arrow StructArray (`entity_id:I`, `parent_id:I`, `kind:u`, `name:u`, `path:u`, `width:I`) with self-contained release callbacks — importable zero-copy into PyArrow, DuckDB, or Polars via the official Python [`svlang-sdk`](bindings/python/README.md) package's PyCapsule protocol (`__arrow_c_array__`):
 
 ```python
-import ctypes, pyarrow as pa
+import pyarrow as pa
+from svlang_sdk import Durability, Host
 
-lib = ctypes.CDLL("libsvlang_sdk_c.so")  # or .dylib on macOS
-# Allocate ArrowSchema & ArrowArray buffers (matching svsdk/arrow_abi.h) and call:
-# lib.svsdk_graph_export_entities_arrow(graph, ctypes.byref(schema), ctypes.byref(array), None)
-struct_arr = pa.Array._import_from_c(ctypes.addressof(array), ctypes.addressof(schema))
-table = pa.Table.from_arrays(
-    [struct_arr.field(i) for i in range(struct_arr.type.num_fields)],
-    names=[f.name for f in struct_arr.type],
-)
+with Host() as host:
+    host.set_file("rtl/top.sv", "module top(input logic a, output logic y); assign y = a; endmodule\n", Durability.LOW)
+    with host.take_snapshot() as snap:
+        with snap.build_graph("top") as graph:
+            pa_arr = pa.array(graph.entities_arrow())  # zero-copy PyCapsule import
+            print(pa_arr.field("name").to_pylist(), pa_arr.field("kind").to_pylist())
 ```
 
 ---
@@ -237,6 +247,13 @@ Strict 5-layer acyclic dependency graph enforced by [`scripts/gate.sh`](scripts/
 
 ```bash
 ./scripts/gate.sh                                    # 7-stage gate: fmt/DAG, dev+headers, clang-tidy, ASan/UBSan, TSan, Release, abi_gate, install+examples
-./scripts/abi_gate.sh                                # Strict C11/C++23 header hygiene + libsvlang_sdk_c symbol export firewall
+./scripts/abi_gate.sh                                # Strict C11/C++23 header hygiene + libsvlang_sdk_c symbol export firewall (39 svsdk_* / 0 _Z*)
+python3 ./scripts/lint_parity_gate.py --all          # Paired bad.sv/good.sv lint fixture & --fix parity (428/428)
 python3 ./scripts/diff_rust_gate.py                  # Differential parity vs Rust svlang + lossless trivia check
 ```
+
+## Publication & Citation
+
+If you use `svlang-sdk` in academic or industrial work, please cite:
+
+> M. Kubavat, M. Kubavat, and Y. Kubavat, "svlang-sdk: A Zero-Dependency Multi-Domain Compiler SDK for Modular VLSI Frontend Verification and EDA," arXiv preprint [arXiv:2612.03431](https://arxiv.org/abs/2612.03431), Dec. 2026.

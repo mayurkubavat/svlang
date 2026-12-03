@@ -1,0 +1,10 @@
+[package]
+name = "rust_cone_svdb_audit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+svlang-sdk = { path = "../../../bindings/rust/crates/svlang-sdk" }

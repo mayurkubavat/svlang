@@ -1,8 +1,16 @@
 # Getting Started Examples
 
-Minimal, standalone CMake projects demonstrating how downstream tools consume an installed `svlang-sdk` package via `find_package(svlang-sdk CONFIG REQUIRED)` and link only the frozen C ABI shared library (`sv::sdk_c` -> `libsvlang_sdk_c`).
+Five minimal, standalone polyglot examples (<150 LOC each) demonstrating how downstream tools consume an installed `svlang-sdk` package across C11, C++23, Python/PyArrow, and Safe Rust:
 
-Both examples compile as strict C11 (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) with zero C++ headers and are continuously verified in step `[7/7]` of `sdk/scripts/gate.sh`.
+| Example | Language | LOC | SDK Surface | Verified Task |
+| :--- | :--- | ---: | :--- | :--- |
+| [`c_abi_smoke/`](c_abi_smoke/main.c) | C11 | 141 | Layer 3 (`sv::sdk_c`) | VFS -> Snapshot -> DesignGraph -> JSON/Arrow -> Lint |
+| [`c_plugin/`](c_plugin/custom_plugin.c) | C11 | 123 | Layer 3 (6-SPI ABI) | Custom deterministic pass + overlay provenance |
+| [`python_upf_audit/`](python_upf_audit/upf_crossing_audit.py) | Python | 68 | Layer 3 (PyCapsule) | Zero-copy PyArrow UPF crossing & provenance audit |
+| [`cpp_sdc_rdl_audit/`](cpp_sdc_rdl_audit/sdc_rdl_drift_audit.cpp) | C++23 | 81 | Layers 1–2 (`sv::sdk`) | SDC clock & SystemRDL CSR drift audit vs. RTL |
+| [`rust_cone_svdb_audit/`](rust_cone_svdb_audit/src/main.rs) | Safe Rust | 62 | Layer 3 (`svlang-sdk`) | Fanin cone, 6-col Arrow export, and `.svdb` v2 round-trip |
+
+The two C11 examples compile as strict C11 (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) with zero C++ headers and are continuously verified in step `[7/7]` of `sdk/scripts/gate.sh`.
 
 ## 1. `c_abi_smoke/` — End-to-End C11 ABI Walkthrough
 
@@ -36,7 +44,7 @@ cmake --build /tmp/build_c_abi_smoke
 Expected output:
 
 ```text
-c_abi_smoke OK: abi=1.0 rev=2 entities=<N> y_id=<ID>
+c_abi_smoke OK: abi=1.1 rev=2 entities=<N> y_id=<ID>
 ```
 
 ---
@@ -68,6 +76,43 @@ Expected output:
 ```text
 c_plugin OK: runs=1 entities=<N> overlay_verified=1
 ```
+
+## 3. `python_upf_audit/` — Zero-Copy Python + PyArrow UPF Crossing Auditor
+
+- **Source**: [`python_upf_audit/upf_crossing_audit.py`](python_upf_audit/upf_crossing_audit.py)
+
+```bash
+PYTHONPATH=bindings/python SVLANG_SDK_LIB=/tmp/svlang-sdk-prefix/lib/libsvlang_sdk_c.dylib \
+  python3 examples/getting_started/python_upf_audit/upf_crossing_audit.py
+```
+
+---
+
+## 4. `cpp_sdc_rdl_audit/` — Multi-Domain C++23 SDC + SystemRDL Drift Auditor
+
+- **Source**: [`cpp_sdc_rdl_audit/sdc_rdl_drift_audit.cpp`](cpp_sdc_rdl_audit/sdc_rdl_drift_audit.cpp)
+- **CMake**: [`cpp_sdc_rdl_audit/CMakeLists.txt`](cpp_sdc_rdl_audit/CMakeLists.txt)
+
+```bash
+cmake -S examples/getting_started/cpp_sdc_rdl_audit -B /tmp/build_cpp_sdc_rdl_audit -G Ninja \
+  -DCMAKE_PREFIX_PATH=/tmp/svlang-sdk-prefix
+cmake --build /tmp/build_cpp_sdc_rdl_audit
+/tmp/build_cpp_sdc_rdl_audit/sdc_rdl_drift_audit
+```
+
+---
+
+## 5. `rust_cone_svdb_audit/` — Safe Rust Fanin-Cone, Arrow & `.svdb` v2 Auditor
+
+- **Source**: [`rust_cone_svdb_audit/src/main.rs`](rust_cone_svdb_audit/src/main.rs)
+- **Cargo**: [`rust_cone_svdb_audit/Cargo.toml`](rust_cone_svdb_audit/Cargo.toml)
+
+```bash
+SVLANG_SDK_LIB_DIR=/tmp/svlang-sdk-prefix/lib \
+  cargo run --manifest-path examples/getting_started/rust_cone_svdb_audit/Cargo.toml
+```
+
+---
 
 ## Using `pkg-config` Instead of CMake
 

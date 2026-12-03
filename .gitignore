@@ -99,3 +99,9 @@ credentials*.json
 # The playground module, built by crates/svlang-wasm/www/build.sh
 crates/svlang-wasm/www/svlang.wasm
 sv-reference/
+
+# Local verification/formal scratch outputs and standalone example build dirs
+informal_work/
+results.xml
+sdk/examples/**/target/
+sdk/examples/**/Cargo.lock

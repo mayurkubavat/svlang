@@ -6,8 +6,8 @@ Progressive examples and shared hardware fixtures for building EDA tools, custom
 
 | Path | Audience & Purpose | Status |
 | :--- | :--- | :--- |
-| [`getting_started/`](getting_started/README.md) | Minimal, standalone pure-C11 examples linking installed `sv::sdk_c` (`c_abi_smoke`, `c_plugin`) | Runnable & CI-gated |
-| [`deep_dives/`](deep_dives/README.md) | Production integration patterns (C++23 RAII, Arrow/PyArrow zero-copy, macro-safe refactoring, incremental query hosts) | Roadmap (Phase 2/3) |
+| [`getting_started/`](getting_started/README.md) | Five standalone polyglot small-tool examples (<150 LOC each) across C11, C++23, Python/PyArrow, and Safe Rust | Runnable & verified |
+| [`deep_dives/`](deep_dives/README.md) | Production integration patterns (C++23 RAII, Arrow/PyArrow zero-copy, macro-safe refactoring, incremental query hosts) | Reference guide |
 | [`resources/`](resources/) | Shared IEEE 1800-2023 RTL ([`sample_alu.sv`](resources/sample_alu.sv)) and IEEE 1801-2024 UPF ([`sample_power.upf`](resources/sample_power.upf)) fixtures | Ready to use |
 
 ## Prerequisites

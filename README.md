@@ -12,6 +12,7 @@ Pure-Rust **IEEE 1800-2023 SystemVerilog** and **IEEE 1800.2 UVM** compiler SDK,
 - **IDE Extension ([`svlang.svlang`](editors/vscode/README.md))**: VS Code, Cursor & Antigravity — compiler-backed semantic highlighting, `` `ifdef `` dimming, RTL hierarchy & signal driver/load tracing, live syntax/semantic checks (`CMP-ERR-001`), and on-demand or on-save static linting with one-click quick fixes.
 - **Unified CLI ([`svlang-cli`](crates/svlang-cli/README.md))**: one native `svlang` binary for `check`, `lint`, `lsp`, `filelist`, `map`, `hier`, `cst`, `netlist`, `btor2`, `aiger`, and `yosys`.
 - **Compiler & Netlist SDK ([`svlang`](crates/svlang/README.md) / [`pysvlang`](crates/svlang-py/README.md))**: simulator filelists, preprocessing, lossless CSTs, elaboration, IEEE 1800 §11.6/§11.8 expression typing, SVA automata, and word-level RTL netlists from Rust or Python.
+- **Multi-Domain C++23 & Frozen C11/Arrow SDK ([`svlang-sdk`](sdk/README.md))**: zero-dependency C++23 (`-fno-exceptions -fno-rtti`) hardware compiler spine unifying SystemVerilog 1800-2023, UPF 3.1, SystemC 3.0/TLM-2.0, SDC, and SystemRDL 2.0/IP-XACT over one `EntityId` graph with OpenUSD-style overlays, `.svdb` v2 snapshots, native MCP 2026-07-28, and a frozen 39-symbol C11/Apache Arrow ABI with C++23, Python, Safe Rust, and TypeScript bindings.
 
 ---
 
@@ -149,7 +150,22 @@ python3 python/tests/test_python_rules.py          # Python rule SDK tests
 
 ## Citing
 
-If you use this project in research or industrial publications, please cite:
+If you use `svlang-sdk` (`sdk/`) in research or industrial publications, please cite:
+
+> M. Kubavat, M. Kubavat, and Y. Kubavat, "svlang-sdk: A Zero-Dependency Multi-Domain Compiler SDK for Modular VLSI Frontend Verification and EDA," arXiv preprint [arXiv:2612.03431](https://arxiv.org/abs/2612.03431), Dec. 2026.
+
+```bibtex
+@misc{kubavat2026svlangsdk,
+  author       = {Kubavat, Mayur and Kubavat, Milan and Kubavat, Yash},
+  title        = {{svlang-sdk}: A Zero-Dependency Multi-Domain Compiler {SDK} for Modular {VLSI} Frontend Verification and {EDA}},
+  howpublished = {arXiv:2612.03431},
+  year         = {2026},
+  month        = dec,
+  url          = {https://arxiv.org/abs/2612.03431}
+}
+```
+
+If you use the Rust `svlang` / `svlang-lint` compiler and linter, please cite:
 
 > M. Kubavat, "svlang and svlang-lint: A Pure-Rust IEEE 1800-2023 SystemVerilog Compiler Front End and Semantic Static Analyzer for Hardware Design and Verification," preprint (Version 1), Research Square, Nov. 2026. doi: [10.21203/rs.3.rs-11813840/v1](https://doi.org/10.21203/rs.3.rs-11813840/v1)
 
