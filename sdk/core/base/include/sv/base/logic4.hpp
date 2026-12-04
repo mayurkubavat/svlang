@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -98,17 +99,29 @@ enum class NetKind : uint8_t {
   }
 }
 
-/// Owned arbitrary-width planar 4-state logic vector.
+/// Owned arbitrary-width planar 4-state logic vector with 128-bit inline SBO.
 class Logic4 {
  public:
-  Logic4() : Logic4(1, false) {}
+  static constexpr size_t kInlineWords = 4u;  ///< 128 bits inline with zero heap allocation.
+
+  Logic4() noexcept = default;
   explicit Logic4(uint32_t width, bool is_signed = false);
+  Logic4(const Logic4& other) = default;
+  Logic4& operator=(const Logic4& other) = default;
+  Logic4(Logic4&& other) noexcept;
+  Logic4& operator=(Logic4&& other) noexcept;
+  ~Logic4() = default;
 
   [[nodiscard]] static Logic4 Zero(uint32_t width, bool is_signed = false);
   [[nodiscard]] static Logic4 AllX(uint32_t width, bool is_signed = false);
   [[nodiscard]] static Logic4 AllZ(uint32_t width, bool is_signed = false);
   [[nodiscard]] static Logic4 FromU64(uint32_t width, uint64_t value, bool is_signed = false);
   [[nodiscard]] static Logic4 FromI64(uint32_t width, int64_t value, bool is_signed = true);
+  [[nodiscard]] static Logic4 FromWordPair(uint32_t width, bool is_signed, uint32_t val_word,
+                                           uint32_t xz_word) noexcept;
+  [[nodiscard]] static Logic4 FromPlanesSpan(uint32_t width, bool is_signed,
+                                             std::span<const uint32_t> val_words,
+                                             std::span<const uint32_t> xz_words);
   [[nodiscard]] static Logic4 FromPlanes(uint32_t width, bool is_signed,
                                          std::vector<uint32_t> val_words,
                                          std::vector<uint32_t> xz_words);
@@ -118,8 +131,12 @@ class Logic4 {
 
   [[nodiscard]] uint32_t Width() const noexcept { return width_; }
   [[nodiscard]] bool IsSigned() const noexcept { return signed_; }
-  [[nodiscard]] std::span<const uint32_t> ValWords() const noexcept { return val_words_; }
-  [[nodiscard]] std::span<const uint32_t> XzWords() const noexcept { return xz_words_; }
+  [[nodiscard]] std::span<const uint32_t> ValWords() const noexcept {
+    return {ValData(), word_count_};
+  }
+  [[nodiscard]] std::span<const uint32_t> XzWords() const noexcept {
+    return {XzData(), word_count_};
+  }
 
   [[nodiscard]] Bit4 Bit(uint32_t index) const noexcept;
   void SetBit(uint32_t index, Bit4 bit) noexcept;
@@ -165,11 +182,25 @@ class Logic4 {
 
  private:
   void MaskTop() noexcept;
+  [[nodiscard]] const uint32_t* ValData() const noexcept {
+    return heap_words_.empty() ? inline_val_.data() : heap_words_.data();
+  }
+  [[nodiscard]] const uint32_t* XzData() const noexcept {
+    return heap_words_.empty() ? inline_xz_.data() : (heap_words_.data() + word_count_);
+  }
+  [[nodiscard]] uint32_t* ValDataMut() noexcept {
+    return heap_words_.empty() ? inline_val_.data() : heap_words_.data();
+  }
+  [[nodiscard]] uint32_t* XzDataMut() noexcept {
+    return heap_words_.empty() ? inline_xz_.data() : (heap_words_.data() + word_count_);
+  }
 
-  uint32_t width_ = 1;
+  uint32_t width_ = 1u;
+  uint32_t word_count_ = 1u;
   bool signed_ = false;
-  std::vector<uint32_t> val_words_;
-  std::vector<uint32_t> xz_words_;
+  std::array<uint32_t, kInlineWords> inline_val_{};
+  std::array<uint32_t, kInlineWords> inline_xz_{};
+  std::vector<uint32_t> heap_words_;
 };
 
 }  // namespace sv

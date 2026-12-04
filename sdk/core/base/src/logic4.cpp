@@ -3,20 +3,58 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cstring>
 
 namespace sv {
 
 Logic4::Logic4(uint32_t width, bool is_signed)
     : width_(width == 0 ? 1u : width),
-      signed_(is_signed),
-      val_words_(WordCount(width_), 0u),
-      xz_words_(WordCount(width_), 0u) {}
+      word_count_(static_cast<uint32_t>(WordCount(width_))),
+      signed_(is_signed) {
+  if (word_count_ > kInlineWords) {
+    heap_words_.assign(static_cast<size_t>(word_count_) * 2u, 0u);
+  }
+}
+
+Logic4::Logic4(Logic4&& other) noexcept
+    : width_(other.width_),
+      word_count_(other.word_count_),
+      signed_(other.signed_),
+      inline_val_(other.inline_val_),
+      inline_xz_(other.inline_xz_),
+      heap_words_(std::move(other.heap_words_)) {
+  other.width_ = 1u;
+  other.word_count_ = 1u;
+  other.signed_ = false;
+  other.inline_val_.fill(0u);
+  other.inline_xz_.fill(0u);
+  other.heap_words_.clear();
+}
+
+Logic4& Logic4::operator=(Logic4&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+  width_ = other.width_;
+  word_count_ = other.word_count_;
+  signed_ = other.signed_;
+  inline_val_ = other.inline_val_;
+  inline_xz_ = other.inline_xz_;
+  heap_words_ = std::move(other.heap_words_);
+  other.width_ = 1u;
+  other.word_count_ = 1u;
+  other.signed_ = false;
+  other.inline_val_.fill(0u);
+  other.inline_xz_.fill(0u);
+  other.heap_words_.clear();
+  return *this;
+}
 
 void Logic4::MaskTop() noexcept {
-  if (!val_words_.empty()) {
+  if (word_count_ > 0u) {
     const uint32_t mask = TopWordMask(width_);
-    val_words_.back() &= mask;
-    xz_words_.back() &= mask;
+    ValDataMut()[word_count_ - 1u] &= mask;
+    XzDataMut()[word_count_ - 1u] &= mask;
   }
 }
 
@@ -26,24 +64,28 @@ Logic4 Logic4::Zero(uint32_t width, bool is_signed) {
 
 Logic4 Logic4::AllX(uint32_t width, bool is_signed) {
   Logic4 out(width, is_signed);
-  std::ranges::fill(out.xz_words_, 0xFFFF'FFFFu);
+  uint32_t* xz = out.XzDataMut();
+  std::fill(xz, xz + out.word_count_, 0xFFFF'FFFFu);
   out.MaskTop();
   return out;
 }
 
 Logic4 Logic4::AllZ(uint32_t width, bool is_signed) {
   Logic4 out(width, is_signed);
-  std::ranges::fill(out.val_words_, 0xFFFF'FFFFu);
-  std::ranges::fill(out.xz_words_, 0xFFFF'FFFFu);
+  uint32_t* val = out.ValDataMut();
+  uint32_t* xz = out.XzDataMut();
+  std::fill(val, val + out.word_count_, 0xFFFF'FFFFu);
+  std::fill(xz, xz + out.word_count_, 0xFFFF'FFFFu);
   out.MaskTop();
   return out;
 }
 
 Logic4 Logic4::FromU64(uint32_t width, uint64_t value, bool is_signed) {
   Logic4 out(width, is_signed);
-  out.val_words_[0] = static_cast<uint32_t>(value & 0xFFFF'FFFFu);
-  if (out.val_words_.size() > 1) {
-    out.val_words_[1] = static_cast<uint32_t>(value >> 32u);
+  uint32_t* val = out.ValDataMut();
+  val[0] = static_cast<uint32_t>(value & 0xFFFF'FFFFu);
+  if (out.word_count_ > 1u) {
+    val[1] = static_cast<uint32_t>(value >> 32u);
   }
   out.MaskTop();
   return out;
@@ -51,12 +93,46 @@ Logic4 Logic4::FromU64(uint32_t width, uint64_t value, bool is_signed) {
 
 Logic4 Logic4::FromI64(uint32_t width, int64_t value, bool is_signed) {
   Logic4 out(width, is_signed);
+  uint32_t* val = out.ValDataMut();
   const uint32_t fill = value < 0 ? 0xFFFF'FFFFu : 0u;
-  std::ranges::fill(out.val_words_, fill);
+  if (fill != 0u) {
+    std::fill(val, val + out.word_count_, fill);
+  }
   const auto bits = static_cast<uint64_t>(value);
-  out.val_words_[0] = static_cast<uint32_t>(bits & 0xFFFF'FFFFu);
-  if (out.val_words_.size() > 1) {
-    out.val_words_[1] = static_cast<uint32_t>(bits >> 32u);
+  val[0] = static_cast<uint32_t>(bits & 0xFFFF'FFFFu);
+  if (out.word_count_ > 1u) {
+    val[1] = static_cast<uint32_t>(bits >> 32u);
+  }
+  out.MaskTop();
+  return out;
+}
+
+Logic4 Logic4::FromWordPair(uint32_t width, bool is_signed, uint32_t val_word,
+                            uint32_t xz_word) noexcept {
+  Logic4 out;
+  const uint32_t w = width == 0 ? 1u : (width > 32u ? 32u : width);
+  const uint32_t mask = TopWordMask(w);
+  out.width_ = w;
+  out.word_count_ = 1u;
+  out.signed_ = is_signed;
+  out.inline_val_[0] = val_word & mask;
+  out.inline_xz_[0] = xz_word & mask;
+  return out;
+}
+
+Logic4 Logic4::FromPlanesSpan(uint32_t width, bool is_signed, std::span<const uint32_t> val_words,
+                              std::span<const uint32_t> xz_words) {
+  Logic4 out(width, is_signed);
+  const size_t wc = out.word_count_;
+  uint32_t* dst_v = out.ValDataMut();
+  uint32_t* dst_x = out.XzDataMut();
+  const size_t copy_v = std::min(wc, val_words.size());
+  const size_t copy_x = std::min(wc, xz_words.size());
+  if (copy_v > 0u) {
+    std::memcpy(dst_v, val_words.data(), copy_v * sizeof(uint32_t));
+  }
+  if (copy_x > 0u) {
+    std::memcpy(dst_x, xz_words.data(), copy_x * sizeof(uint32_t));
   }
   out.MaskTop();
   return out;
@@ -64,14 +140,7 @@ Logic4 Logic4::FromI64(uint32_t width, int64_t value, bool is_signed) {
 
 Logic4 Logic4::FromPlanes(uint32_t width, bool is_signed, std::vector<uint32_t> val_words,
                           std::vector<uint32_t> xz_words) {
-  Logic4 out(width, is_signed);
-  const size_t wc = WordCount(out.width_);
-  val_words.resize(wc, 0u);
-  xz_words.resize(wc, 0u);
-  out.val_words_ = std::move(val_words);
-  out.xz_words_ = std::move(xz_words);
-  out.MaskTop();
-  return out;
+  return FromPlanesSpan(width, is_signed, val_words, xz_words);
 }
 
 Bit4 Logic4::Bit(uint32_t index) const noexcept {
@@ -80,8 +149,8 @@ Bit4 Logic4::Bit(uint32_t index) const noexcept {
   }
   const size_t wi = index / 32u;
   const uint32_t bi = index % 32u;
-  const bool v = ((val_words_[wi] >> bi) & 1u) != 0u;
-  const bool x = ((xz_words_[wi] >> bi) & 1u) != 0u;
+  const bool v = ((ValData()[wi] >> bi) & 1u) != 0u;
+  const bool x = ((XzData()[wi] >> bi) & 1u) != 0u;
   if (!x) {
     return v ? Bit4::kOne : Bit4::kZero;
   }
@@ -96,25 +165,35 @@ void Logic4::SetBit(uint32_t index, Bit4 bit) noexcept {
   const uint32_t mask = 1u << (index % 32u);
   const bool v = (bit == Bit4::kOne || bit == Bit4::kZ);
   const bool x = (bit == Bit4::kX || bit == Bit4::kZ);
+  uint32_t* val = ValDataMut();
+  uint32_t* xz = XzDataMut();
   if (v) {
-    val_words_[wi] |= mask;
+    val[wi] |= mask;
   } else {
-    val_words_[wi] &= ~mask;
+    val[wi] &= ~mask;
   }
   if (x) {
-    xz_words_[wi] |= mask;
+    xz[wi] |= mask;
   } else {
-    xz_words_[wi] &= ~mask;
+    xz[wi] &= ~mask;
   }
 }
 
 bool Logic4::IsKnown() const noexcept {
-  return std::ranges::all_of(xz_words_, [](uint32_t w) { return w == 0u; });
+  const uint32_t* xz = XzData();
+  for (uint32_t i = 0; i < word_count_; ++i) {
+    if (xz[i] != 0u) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool Logic4::HasX() const noexcept {
-  for (size_t i = 0; i < val_words_.size(); ++i) {
-    if ((~val_words_[i] & xz_words_[i]) != 0u) {
+  const uint32_t* val = ValData();
+  const uint32_t* xz = XzData();
+  for (uint32_t i = 0; i < word_count_; ++i) {
+    if ((~val[i] & xz[i]) != 0u) {
       return true;
     }
   }
@@ -122,8 +201,10 @@ bool Logic4::HasX() const noexcept {
 }
 
 bool Logic4::HasZ() const noexcept {
-  for (size_t i = 0; i < val_words_.size(); ++i) {
-    if ((val_words_[i] & xz_words_[i]) != 0u) {
+  const uint32_t* val = ValData();
+  const uint32_t* xz = XzData();
+  for (uint32_t i = 0; i < word_count_; ++i) {
+    if ((val[i] & xz[i]) != 0u) {
       return true;
     }
   }
@@ -134,22 +215,26 @@ std::optional<uint64_t> Logic4::ToU64() const noexcept {
   if (!IsKnown()) {
     return std::nullopt;
   }
-  for (size_t i = 2; i < val_words_.size(); ++i) {
-    if (val_words_[i] != 0u) {
+  const uint32_t* val = ValData();
+  for (uint32_t i = 2u; i < word_count_; ++i) {
+    if (val[i] != 0u) {
       return std::nullopt;
     }
   }
-  uint64_t result = val_words_[0];
-  if (val_words_.size() > 1) {
-    result |= (static_cast<uint64_t>(val_words_[1]) << 32u);
+  uint64_t result = val[0];
+  if (word_count_ > 1u) {
+    result |= (static_cast<uint64_t>(val[1]) << 32u);
   }
   return result;
 }
 
 Logic4 Logic4::ToTwoState() const {
   Logic4 out(width_, signed_);
-  for (size_t i = 0; i < val_words_.size(); ++i) {
-    out.val_words_[i] = val_words_[i] & ~xz_words_[i];
+  const uint32_t* src_v = ValData();
+  const uint32_t* src_x = XzData();
+  uint32_t* dst_v = out.ValDataMut();
+  for (uint32_t i = 0; i < word_count_; ++i) {
+    dst_v[i] = src_v[i] & ~src_x[i];
   }
   out.MaskTop();
   return out;
@@ -161,14 +246,30 @@ Logic4 Logic4::Resize(uint32_t new_width, bool target_signed) const {
     return *this;
   }
   Logic4 out(w, target_signed);
-  const uint32_t copy_bits = std::min(width_, w);
-  for (uint32_t i = 0; i < copy_bits; ++i) {
-    out.SetBit(i, Bit(i));
-  }
+  const uint32_t copy_wc = std::min(word_count_, out.word_count_);
+  const uint32_t* src_v = ValData();
+  const uint32_t* src_x = XzData();
+  uint32_t* dst_v = out.ValDataMut();
+  uint32_t* dst_x = out.XzDataMut();
+  std::memcpy(dst_v, src_v, static_cast<size_t>(copy_wc) * sizeof(uint32_t));
+  std::memcpy(dst_x, src_x, static_cast<size_t>(copy_wc) * sizeof(uint32_t));
+
   if (w > width_ && signed_ && target_signed) {
-    const Bit4 msb = Bit(width_ - 1);
-    for (uint32_t i = width_; i < w; ++i) {
-      out.SetBit(i, msb);
+    const Bit4 msb = Bit(width_ - 1u);
+    if (msb != Bit4::kZero) {
+      const uint32_t fill_v = (msb == Bit4::kOne || msb == Bit4::kZ) ? 0xFFFF'FFFFu : 0u;
+      const uint32_t fill_x = (msb == Bit4::kX || msb == Bit4::kZ) ? 0xFFFF'FFFFu : 0u;
+      const uint32_t rem = width_ % 32u;
+      if (rem != 0u) {
+        const uint32_t hi_mask = ~((1u << rem) - 1u);
+        const uint32_t top_idx = word_count_ - 1u;
+        dst_v[top_idx] |= (fill_v & hi_mask);
+        dst_x[top_idx] |= (fill_x & hi_mask);
+      }
+      for (uint32_t i = word_count_; i < out.word_count_; ++i) {
+        dst_v[i] = fill_v;
+        dst_x[i] = fill_x;
+      }
     }
   }
   out.MaskTop();
@@ -176,8 +277,10 @@ Logic4 Logic4::Resize(uint32_t new_width, bool target_signed) const {
 }
 
 bool Logic4::IsTrue() const noexcept {
-  for (size_t i = 0; i < val_words_.size(); ++i) {
-    if ((val_words_[i] & ~xz_words_[i]) != 0u) {
+  const uint32_t* val = ValData();
+  const uint32_t* xz = XzData();
+  for (uint32_t i = 0; i < word_count_; ++i) {
+    if ((val[i] & ~xz[i]) != 0u) {
       return true;
     }
   }
@@ -186,10 +289,14 @@ bool Logic4::IsTrue() const noexcept {
 
 Logic4 Logic4::BitNot() const {
   Logic4 out(width_, signed_);
-  for (size_t i = 0; i < val_words_.size(); ++i) {
-    const uint32_t x = xz_words_[i];
-    out.val_words_[i] = (~val_words_[i]) & ~x;
-    out.xz_words_[i] = x;
+  const uint32_t* src_v = ValData();
+  const uint32_t* src_x = XzData();
+  uint32_t* dst_v = out.ValDataMut();
+  uint32_t* dst_x = out.XzDataMut();
+  for (uint32_t i = 0; i < word_count_; ++i) {
+    const uint32_t x = src_x[i];
+    dst_v[i] = (~src_v[i]) & ~x;
+    dst_x[i] = x;
   }
   out.MaskTop();
   return out;
@@ -197,18 +304,32 @@ Logic4 Logic4::BitNot() const {
 
 Logic4 Logic4::BitAnd(const Logic4& rhs) const {
   const uint32_t w = std::max(width_, rhs.width_);
-  const Logic4 a = Resize(w, signed_);
-  const Logic4 b = rhs.Resize(w, rhs.signed_);
-  Logic4 out(w, signed_ && rhs.signed_);
-  for (size_t i = 0; i < out.val_words_.size(); ++i) {
-    const uint32_t a0 = ~a.val_words_[i] & ~a.xz_words_[i];
-    const uint32_t b0 = ~b.val_words_[i] & ~b.xz_words_[i];
-    const uint32_t a1 = a.val_words_[i] & ~a.xz_words_[i];
-    const uint32_t b1 = b.val_words_[i] & ~b.xz_words_[i];
-    const uint32_t known_zero = a0 | b0;
-    const uint32_t known_one = a1 & b1;
-    out.val_words_[i] = known_one;
-    out.xz_words_[i] = ~(known_zero | known_one);
+  const bool s = signed_ && rhs.signed_;
+  Logic4 out(w, s);
+  const uint32_t wc = out.word_count_;
+  uint32_t* dst_v = out.ValDataMut();
+  uint32_t* dst_x = out.XzDataMut();
+
+  auto run_loop = [&](const uint32_t* av, const uint32_t* ax, const uint32_t* bv,
+                      const uint32_t* bx) {
+    for (uint32_t i = 0; i < wc; ++i) {
+      const uint32_t a0 = ~av[i] & ~ax[i];
+      const uint32_t b0 = ~bv[i] & ~bx[i];
+      const uint32_t a1 = av[i] & ~ax[i];
+      const uint32_t b1 = bv[i] & ~bx[i];
+      const uint32_t known_zero = a0 | b0;
+      const uint32_t known_one = a1 & b1;
+      dst_v[i] = known_one;
+      dst_x[i] = ~(known_zero | known_one);
+    }
+  };
+
+  if (width_ == rhs.width_) {
+    run_loop(ValData(), XzData(), rhs.ValData(), rhs.XzData());
+  } else {
+    const Logic4 a = (width_ == w) ? *this : Resize(w, signed_);
+    const Logic4 b = (rhs.width_ == w) ? rhs : rhs.Resize(w, rhs.signed_);
+    run_loop(a.ValData(), a.XzData(), b.ValData(), b.XzData());
   }
   out.MaskTop();
   return out;
@@ -216,18 +337,32 @@ Logic4 Logic4::BitAnd(const Logic4& rhs) const {
 
 Logic4 Logic4::BitOr(const Logic4& rhs) const {
   const uint32_t w = std::max(width_, rhs.width_);
-  const Logic4 a = Resize(w, signed_);
-  const Logic4 b = rhs.Resize(w, rhs.signed_);
-  Logic4 out(w, signed_ && rhs.signed_);
-  for (size_t i = 0; i < out.val_words_.size(); ++i) {
-    const uint32_t a0 = ~a.val_words_[i] & ~a.xz_words_[i];
-    const uint32_t b0 = ~b.val_words_[i] & ~b.xz_words_[i];
-    const uint32_t a1 = a.val_words_[i] & ~a.xz_words_[i];
-    const uint32_t b1 = b.val_words_[i] & ~b.xz_words_[i];
-    const uint32_t known_one = a1 | b1;
-    const uint32_t known_zero = a0 & b0;
-    out.val_words_[i] = known_one;
-    out.xz_words_[i] = ~(known_one | known_zero);
+  const bool s = signed_ && rhs.signed_;
+  Logic4 out(w, s);
+  const uint32_t wc = out.word_count_;
+  uint32_t* dst_v = out.ValDataMut();
+  uint32_t* dst_x = out.XzDataMut();
+
+  auto run_loop = [&](const uint32_t* av, const uint32_t* ax, const uint32_t* bv,
+                      const uint32_t* bx) {
+    for (uint32_t i = 0; i < wc; ++i) {
+      const uint32_t a0 = ~av[i] & ~ax[i];
+      const uint32_t b0 = ~bv[i] & ~bx[i];
+      const uint32_t a1 = av[i] & ~ax[i];
+      const uint32_t b1 = bv[i] & ~bx[i];
+      const uint32_t known_one = a1 | b1;
+      const uint32_t known_zero = a0 & b0;
+      dst_v[i] = known_one;
+      dst_x[i] = ~(known_one | known_zero);
+    }
+  };
+
+  if (width_ == rhs.width_) {
+    run_loop(ValData(), XzData(), rhs.ValData(), rhs.XzData());
+  } else {
+    const Logic4 a = (width_ == w) ? *this : Resize(w, signed_);
+    const Logic4 b = (rhs.width_ == w) ? rhs : rhs.Resize(w, rhs.signed_);
+    run_loop(a.ValData(), a.XzData(), b.ValData(), b.XzData());
   }
   out.MaskTop();
   return out;
@@ -235,13 +370,27 @@ Logic4 Logic4::BitOr(const Logic4& rhs) const {
 
 Logic4 Logic4::BitXor(const Logic4& rhs) const {
   const uint32_t w = std::max(width_, rhs.width_);
-  const Logic4 a = Resize(w, signed_);
-  const Logic4 b = rhs.Resize(w, rhs.signed_);
-  Logic4 out(w, signed_ && rhs.signed_);
-  for (size_t i = 0; i < out.val_words_.size(); ++i) {
-    const uint32_t x = a.xz_words_[i] | b.xz_words_[i];
-    out.val_words_[i] = (a.val_words_[i] ^ b.val_words_[i]) & ~x;
-    out.xz_words_[i] = x;
+  const bool s = signed_ && rhs.signed_;
+  Logic4 out(w, s);
+  const uint32_t wc = out.word_count_;
+  uint32_t* dst_v = out.ValDataMut();
+  uint32_t* dst_x = out.XzDataMut();
+
+  auto run_loop = [&](const uint32_t* av, const uint32_t* ax, const uint32_t* bv,
+                      const uint32_t* bx) {
+    for (uint32_t i = 0; i < wc; ++i) {
+      const uint32_t x = ax[i] | bx[i];
+      dst_v[i] = (av[i] ^ bv[i]) & ~x;
+      dst_x[i] = x;
+    }
+  };
+
+  if (width_ == rhs.width_) {
+    run_loop(ValData(), XzData(), rhs.ValData(), rhs.XzData());
+  } else {
+    const Logic4 a = (width_ == w) ? *this : Resize(w, signed_);
+    const Logic4 b = (rhs.width_ == w) ? rhs : rhs.Resize(w, rhs.signed_);
+    run_loop(a.ValData(), a.XzData(), b.ValData(), b.XzData());
   }
   out.MaskTop();
   return out;
@@ -253,15 +402,25 @@ Logic4 Logic4::Add(const Logic4& rhs) const {
   if (!IsKnown() || !rhs.IsKnown()) {
     return AllX(w, s);
   }
-  const Logic4 a = Resize(w, s);
-  const Logic4 b = rhs.Resize(w, s);
   Logic4 out(w, s);
-  uint64_t carry = 0;
-  for (size_t i = 0; i < out.val_words_.size(); ++i) {
-    const uint64_t sum =
-        static_cast<uint64_t>(a.val_words_[i]) + static_cast<uint64_t>(b.val_words_[i]) + carry;
-    out.val_words_[i] = static_cast<uint32_t>(sum & 0xFFFF'FFFFu);
-    carry = sum >> 32u;
+  const uint32_t wc = out.word_count_;
+  uint32_t* dst_v = out.ValDataMut();
+
+  auto run_loop = [&](const uint32_t* av, const uint32_t* bv) {
+    uint64_t carry = 0;
+    for (uint32_t i = 0; i < wc; ++i) {
+      const uint64_t sum = static_cast<uint64_t>(av[i]) + static_cast<uint64_t>(bv[i]) + carry;
+      dst_v[i] = static_cast<uint32_t>(sum & 0xFFFF'FFFFu);
+      carry = sum >> 32u;
+    }
+  };
+
+  if (width_ == rhs.width_) {
+    run_loop(ValData(), rhs.ValData());
+  } else {
+    const Logic4 a = Resize(w, s);
+    const Logic4 b = rhs.Resize(w, s);
+    run_loop(a.ValData(), b.ValData());
   }
   out.MaskTop();
   return out;
@@ -273,20 +432,31 @@ Logic4 Logic4::Sub(const Logic4& rhs) const {
   if (!IsKnown() || !rhs.IsKnown()) {
     return AllX(w, s);
   }
-  const Logic4 a = Resize(w, s);
-  const Logic4 b = rhs.Resize(w, s);
   Logic4 out(w, s);
-  uint64_t borrow = 0;
-  for (size_t i = 0; i < out.val_words_.size(); ++i) {
-    const uint64_t av = a.val_words_[i];
-    const uint64_t bv = static_cast<uint64_t>(b.val_words_[i]) + borrow;
-    if (av >= bv) {
-      out.val_words_[i] = static_cast<uint32_t>(av - bv);
-      borrow = 0;
-    } else {
-      out.val_words_[i] = static_cast<uint32_t>((1ull << 32u) + av - bv);
-      borrow = 1;
+  const uint32_t wc = out.word_count_;
+  uint32_t* dst_v = out.ValDataMut();
+
+  auto run_loop = [&](const uint32_t* av, const uint32_t* bv) {
+    uint64_t borrow = 0;
+    for (uint32_t i = 0; i < wc; ++i) {
+      const uint64_t a_val = av[i];
+      const uint64_t b_val = static_cast<uint64_t>(bv[i]) + borrow;
+      if (a_val >= b_val) {
+        dst_v[i] = static_cast<uint32_t>(a_val - b_val);
+        borrow = 0;
+      } else {
+        dst_v[i] = static_cast<uint32_t>((1ull << 32u) + a_val - b_val);
+        borrow = 1;
+      }
     }
+  };
+
+  if (width_ == rhs.width_) {
+    run_loop(ValData(), rhs.ValData());
+  } else {
+    const Logic4 a = Resize(w, s);
+    const Logic4 b = rhs.Resize(w, s);
+    run_loop(a.ValData(), b.ValData());
   }
   out.MaskTop();
   return out;
@@ -296,9 +466,34 @@ Logic4 Logic4::Shl(uint32_t shift) const {
   if (shift >= width_) {
     return Zero(width_, signed_);
   }
+  if (shift == 0u) {
+    return *this;
+  }
   Logic4 out(width_, signed_);
-  for (uint32_t i = shift; i < width_; ++i) {
-    out.SetBit(i, Bit(i - shift));
+  const uint32_t word_shift = shift / 32u;
+  const uint32_t bit_shift = shift % 32u;
+  const uint32_t* src_v = ValData();
+  const uint32_t* src_x = XzData();
+  uint32_t* dst_v = out.ValDataMut();
+  uint32_t* dst_x = out.XzDataMut();
+  if (bit_shift == 0u) {
+    for (uint32_t i = word_shift; i < word_count_; ++i) {
+      dst_v[i] = src_v[i - word_shift];
+      dst_x[i] = src_x[i - word_shift];
+    }
+  } else {
+    const uint32_t rshift = 32u - bit_shift;
+    for (uint32_t i = word_shift; i < word_count_; ++i) {
+      const uint32_t src_i = i - word_shift;
+      uint32_t vv = src_v[src_i] << bit_shift;
+      uint32_t xx = src_x[src_i] << bit_shift;
+      if (src_i > 0u) {
+        vv |= (src_v[src_i - 1u] >> rshift);
+        xx |= (src_x[src_i - 1u] >> rshift);
+      }
+      dst_v[i] = vv;
+      dst_x[i] = xx;
+    }
   }
   out.MaskTop();
   return out;
@@ -308,9 +503,34 @@ Logic4 Logic4::Shr(uint32_t shift) const {
   if (shift >= width_) {
     return Zero(width_, signed_);
   }
+  if (shift == 0u) {
+    return *this;
+  }
   Logic4 out(width_, signed_);
-  for (uint32_t i = 0; i + shift < width_; ++i) {
-    out.SetBit(i, Bit(i + shift));
+  const uint32_t word_shift = shift / 32u;
+  const uint32_t bit_shift = shift % 32u;
+  const uint32_t* src_v = ValData();
+  const uint32_t* src_x = XzData();
+  uint32_t* dst_v = out.ValDataMut();
+  uint32_t* dst_x = out.XzDataMut();
+  if (bit_shift == 0u) {
+    for (uint32_t i = 0; i + word_shift < word_count_; ++i) {
+      dst_v[i] = src_v[i + word_shift];
+      dst_x[i] = src_x[i + word_shift];
+    }
+  } else {
+    const uint32_t lshift = 32u - bit_shift;
+    for (uint32_t i = 0; i + word_shift < word_count_; ++i) {
+      const uint32_t src_i = i + word_shift;
+      uint32_t vv = src_v[src_i] >> bit_shift;
+      uint32_t xx = src_x[src_i] >> bit_shift;
+      if (src_i + 1u < word_count_) {
+        vv |= (src_v[src_i + 1u] << lshift);
+        xx |= (src_x[src_i + 1u] << lshift);
+      }
+      dst_v[i] = vv;
+      dst_x[i] = xx;
+    }
   }
   out.MaskTop();
   return out;
@@ -319,23 +539,52 @@ Logic4 Logic4::Shr(uint32_t shift) const {
 Logic4 Logic4::ResolveTri(std::span<const Logic4> drivers, uint32_t width, NetKind net_kind) {
   const uint32_t w = width == 0 ? 1u : width;
   const size_t wc = WordCount(w);
-  std::vector<uint32_t> seen_zero(wc, 0u);
-  std::vector<uint32_t> seen_one(wc, 0u);
-  std::vector<uint32_t> seen_x(wc, 0u);
+  std::array<uint32_t, kInlineWords> s0_buf{};
+  std::array<uint32_t, kInlineWords> s1_buf{};
+  std::array<uint32_t, kInlineWords> sx_buf{};
+  std::vector<uint32_t> s0_heap;
+  std::vector<uint32_t> s1_heap;
+  std::vector<uint32_t> sx_heap;
+  uint32_t* seen_zero = s0_buf.data();
+  uint32_t* seen_one = s1_buf.data();
+  uint32_t* seen_x = sx_buf.data();
+  if (wc > kInlineWords) {
+    s0_heap.assign(wc, 0u);
+    s1_heap.assign(wc, 0u);
+    sx_heap.assign(wc, 0u);
+    seen_zero = s0_heap.data();
+    seen_one = s1_heap.data();
+    seen_x = sx_heap.data();
+  }
 
   for (const Logic4& drv : drivers) {
-    const Logic4 sized = drv.Width() == w ? drv : drv.Resize(w, false);
-    for (size_t i = 0; i < wc; ++i) {
-      const uint32_t v = sized.val_words_[i];
-      const uint32_t x = sized.xz_words_[i];
-      seen_zero[i] |= (~v & ~x);
-      seen_one[i] |= (v & ~x);
-      seen_x[i] |= (~v & x);
+    if (drv.Width() == w) {
+      const uint32_t* dv = drv.ValData();
+      const uint32_t* dx = drv.XzData();
+      for (size_t i = 0; i < wc; ++i) {
+        const uint32_t v = dv[i];
+        const uint32_t x = dx[i];
+        seen_zero[i] |= (~v & ~x);
+        seen_one[i] |= (v & ~x);
+        seen_x[i] |= (~v & x);
+      }
+    } else {
+      const Logic4 sized = drv.Resize(w, false);
+      const uint32_t* dv = sized.ValData();
+      const uint32_t* dx = sized.XzData();
+      for (size_t i = 0; i < wc; ++i) {
+        const uint32_t v = dv[i];
+        const uint32_t x = dx[i];
+        seen_zero[i] |= (~v & ~x);
+        seen_one[i] |= (v & ~x);
+        seen_x[i] |= (~v & x);
+      }
     }
   }
 
-  std::vector<uint32_t> out_val(wc, 0u);
-  std::vector<uint32_t> out_xz(wc, 0u);
+  Logic4 out(w, false);
+  uint32_t* out_val = out.ValDataMut();
+  uint32_t* out_xz = out.XzDataMut();
   for (size_t i = 0; i < wc; ++i) {
     const uint32_t driven = seen_zero[i] | seen_one[i] | seen_x[i];
     const uint32_t conflict = (seen_zero[i] & seen_one[i]) | seen_x[i];
@@ -363,7 +612,8 @@ Logic4 Logic4::ResolveTri(std::span<const Logic4> drivers, uint32_t width, NetKi
     out_val[i] = pure_one | undriven_val;
     out_xz[i] = conflict | undriven_xz;
   }
-  return FromPlanes(w, false, std::move(out_val), std::move(out_xz));
+  out.MaskTop();
+  return out;
 }
 
 std::optional<Logic4> Logic4::ParseSvLiteral(std::string_view raw) {
@@ -607,7 +857,12 @@ std::string Logic4::ToVcdBits() const {
 }
 
 bool Logic4::operator==(const Logic4& rhs) const noexcept {
-  return width_ == rhs.width_ && val_words_ == rhs.val_words_ && xz_words_ == rhs.xz_words_;
+  if (width_ != rhs.width_) {
+    return false;
+  }
+  const size_t bytes = static_cast<size_t>(word_count_) * sizeof(uint32_t);
+  return std::memcmp(ValData(), rhs.ValData(), bytes) == 0 &&
+         std::memcmp(XzData(), rhs.XzData(), bytes) == 0;
 }
 
 }  // namespace sv
