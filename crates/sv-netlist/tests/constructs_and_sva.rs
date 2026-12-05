@@ -2136,3 +2136,176 @@ endmodule
         }
     }
 }
+
+#[test]
+fn regression_seven_ieee_1800_2023_constructs() {
+    // 1. Unpacked struct default member initializers (partial patterns + uninitialized declarations).
+    let s_src = r#"
+package p;
+    localparam int K = 5;
+    typedef struct {
+        int a = K;
+        int b = 2;
+    } s_t;
+endpackage
+module top(output int oa, output int ob, output int ua, output int ub);
+    p::s_t x;
+    p::s_t u;
+    always_comb x = '{a: 10};
+    assign oa = x.a;
+    assign ob = x.b;
+    assign ua = u.a;
+    assign ub = u.b;
+endmodule
+"#;
+    let snl = expect_lowered(lower_src(s_src));
+    let mut ssim = NetlistSim::new(&snl);
+    assert_eq!(ssim.out_i("oa"), 10);
+    assert_eq!(ssim.out_i("ob"), 2);
+    assert_eq!(ssim.out_i("ua"), 5);
+    assert_eq!(ssim.out_i("ub"), 2);
+
+    // 2. Multidimensional foreach: omitted dimension (`foreach (a[, j])`), indexed prefix (`arr[0].sub[i, j]`),
+    //    and unpacked array of PackedStruct (no spurious bit dimension).
+    let f_src = r#"
+module top(output logic [7:0] cnt, output logic [7:0] sum, output logic [7:0] psum);
+    logic [7:0] a [0:2][0:3];
+    typedef struct { logic [7:0] sub [0:1][0:1]; } rec_t;
+    rec_t arr [0:1];
+    typedef struct packed { logic [3:0] hi; logic [3:0] lo; } ps_t;
+    ps_t parr [0:3];
+    always_comb begin
+        cnt = 8'd0;
+        foreach (a[, j]) cnt = cnt + 8'd1;
+        arr[0].sub[0][0] = 8'd1; arr[0].sub[0][1] = 8'd2;
+        arr[0].sub[1][0] = 8'd3; arr[0].sub[1][1] = 8'd4;
+        arr[1].sub[0][0] = 8'd0; arr[1].sub[0][1] = 8'd0;
+        arr[1].sub[1][0] = 8'd0; arr[1].sub[1][1] = 8'd0;
+        sum = 8'd0;
+        foreach (arr[0].sub[i, j]) sum = sum + arr[0].sub[i][j];
+        psum = 8'd0;
+        foreach (parr[i]) begin
+            parr[i] = {4'(i), 4'(i)};
+            psum = psum + parr[i].lo;
+        end
+    end
+endmodule
+"#;
+    let fnl = expect_lowered(lower_src(f_src));
+    let mut fsim = NetlistSim::new(&fnl);
+    assert_eq!(fsim.out_i("cnt"), 4);
+    assert_eq!(fsim.out_i("sum"), 10);
+    assert_eq!(fsim.out_i("psum"), 6);
+
+    let bad_foreach = r#"
+module top(output logic [7:0] sum);
+    typedef struct packed { logic [3:0] hi; logic [3:0] lo; } ps_t;
+    ps_t arr [0:3];
+    always_comb begin
+        sum = 8'd0;
+        foreach (arr[i, j]) sum = sum + 8'd1;
+    end
+endmodule
+"#;
+    assert!(matches!(lower_src(bad_foreach), LowerOutcome::Error(_)));
+
+    // 4 & 5. Typecast inside packed range + `wire p::C#(8)::vec_t`, `wire p::t signed`, `wire type(x)`.
+    let tc_src = r#"
+package p;
+    typedef logic [7:0] t;
+    class C #(parameter int W = 4);
+        typedef logic [W-1:0] vec_t;
+    endclass
+endpackage
+module top #(parameter int W = 8) (
+    input  logic [int unsigned'(W)-1:0] a,
+    input  logic [logic [7:0]'(W)-1:0]  b,
+    input  logic [p::t'(W)-1:0]         c,
+    output logic [7:0]                  y1,
+    output logic signed [7:0]           y2,
+    output logic [7:0]                  y3
+);
+    wire p::C#(8)::vec_t w1 = p::C#(8)::vec_t'(a);
+    wire p::t signed     w2 = b;
+    wire type(c)         w3 = c;
+    assign y1 = w1;
+    assign y2 = w2;
+    assign y3 = w3;
+endmodule
+"#;
+    let tnl = expect_lowered(lower_src(tc_src));
+    let mut tsim = NetlistSim::new(&tnl);
+    tsim.set_u("a", 0x5A);
+    tsim.set_u("b", 0xF0);
+    tsim.set_u("c", 0x3C);
+    assert_eq!(tsim.out_i("y1"), 0x5A);
+    assert_eq!(tsim.out_i("y2"), -16);
+    assert_eq!(tsim.out_i("y3"), 0x3C);
+
+    // 6. Typed assignment patterns in localparams + size-casted assignment patterns (`4'{...}`, `W'{default: ...}`).
+    let ap_src = r#"
+package p;
+    typedef struct packed { logic [3:0] hi; logic [3:0] lo; } s_t;
+    localparam s_t PQ = s_t'{hi: 4'hC, lo: 4'h3};
+endpackage
+module top #(parameter int W = 4) (
+    output logic [7:0]   o1,
+    output logic [7:0]   o2,
+    output logic [3:0]   o3,
+    output logic [W-1:0] o4
+);
+    typedef struct packed { logic [3:0] hi; logic [3:0] lo; } ls_t;
+    localparam ls_t P = ls_t'{hi: 4'hA, lo: 4'h5};
+    localparam p::s_t Q = p::s_t'{hi: 4'hB, lo: 4'h6};
+    localparam logic [3:0] S = 4'{1'b1, 1'b0, 1'b1, 1'b0};
+    assign o1 = P;
+    assign o2 = Q ^ p::PQ;
+    assign o3 = 4'{1'b1, 1'b0, 1'b1, 1'b0} & S;
+    assign o4 = W'{default: 1'b1};
+endmodule
+"#;
+    let anl = expect_lowered(lower_src(ap_src));
+    let mut asim = NetlistSim::new(&anl);
+    assert_eq!(asim.out_i("o1"), 0xA5);
+    assert_eq!(asim.out_i("o2"), 0x75);
+    assert_eq!(asim.out_i("o3"), 0b1010);
+    assert_eq!(asim.out_i("o4"), 0b1111);
+
+    // 7. Parameterized SVA cycle delays (`##p::D`, `##u.D`, `$` via sequence formal).
+    let sva_src = r#"
+package p;
+    localparam int D = 2;
+endpackage
+module sub;
+    localparam int D = 3;
+endmodule
+module top(input logic clk, input logic a, input logic b);
+    sub u();
+    sequence s(M);
+        a ##[0:M] b;
+    endsequence
+    p_pkg: assert property (@(posedge clk) a |-> ##p::D b);
+    p_hier: assert property (@(posedge clk) a |-> ##u.D b);
+    p_inf: assert property (@(posedge clk) s($));
+endmodule
+"#;
+    let svnl = expect_lowered(lower_src(sva_src));
+    assert_eq!(svnl.properties.len(), 3);
+    let p_pkg = svnl.properties.iter().find(|p| p.label.as_deref() == Some("p_pkg")).unwrap();
+    assert!(matches!(
+        &p_pkg.expr,
+        PropExpr::OverlappedImplication { rhs, .. }
+            if matches!(rhs.as_ref(), PropExpr::Seq(SeqExpr::Delay { range, .. }) if *range == CycleRange::exact(2))
+    ));
+    let p_hier = svnl.properties.iter().find(|p| p.label.as_deref() == Some("p_hier")).unwrap();
+    assert!(matches!(
+        &p_hier.expr,
+        PropExpr::OverlappedImplication { rhs, .. }
+            if matches!(rhs.as_ref(), PropExpr::Seq(SeqExpr::Delay { range, .. }) if *range == CycleRange::exact(3))
+    ));
+    let p_inf = svnl.properties.iter().find(|p| p.label.as_deref() == Some("p_inf")).unwrap();
+    assert!(matches!(
+        &p_inf.expr,
+        PropExpr::Seq(SeqExpr::Delay { range, .. }) if *range == CycleRange::unbounded(0)
+    ));
+}

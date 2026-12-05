@@ -427,8 +427,9 @@ fn loop_header(t: &Tree, n: NodeId) -> Vec<&str> {
     let ident = |x: &str| x.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
     match head.first() {
         Some(&"foreach") => {
-            let Some(open) = head.iter().position(|x| *x == "[") else { return Vec::new() };
-            head[open + 1..].iter().take_while(|x| **x != "]").copied().filter(|x| ident(x)).collect()
+            let Some(close) = head.iter().rposition(|x| *x == "]") else { return Vec::new() };
+            let Some(open) = head[..close].iter().rposition(|x| *x == "[") else { return Vec::new() };
+            head[open + 1..close].iter().copied().filter(|x| ident(x)).collect()
         }
         Some(&"for") => (1..head.len())
             .filter(|&i| head.get(i + 1) == Some(&"=") && !matches!(head[i - 1], "(" | "," | ";"))

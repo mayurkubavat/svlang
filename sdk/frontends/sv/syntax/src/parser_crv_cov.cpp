@@ -92,17 +92,40 @@ Result<AstConstraintItem> Parser::ParseConstraintItem() {
     return AstConstraintItem{.node = std::move(uq), .loc = loc};
   }
 
-  // 3. `foreach (arr[i]) { ... }` or `foreach (arr[i]) item;` (IEEE 1800 §18.5.8)
+  // 3. `foreach (arr[i, j]) { ... }` or `foreach (a.b[, j]) item;` (IEEE 1800 §18.5.8.1)
   if (Match(TokenKind::kKwForeach)) {
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'foreach'"));
-    SV_ASSIGN_OR_RETURN(std::string arr_name, ExpectIdent("array name in 'foreach'"));
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kLBracket, "'[' in 'foreach'"));
-    SV_ASSIGN_OR_RETURN(std::string iter_var, ExpectIdent("iterator name in 'foreach'"));
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']' in 'foreach'"));
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')' after 'foreach'"));
     AstForeachConstraint fe;
-    fe.array_name = std::move(arr_name);
-    fe.iter_var = std::move(iter_var);
+    SV_RETURN_IF_ERROR(ParseForeachHeader(loc, fe.array_expr, fe.iter_vars));
+    // Populate legacy `array_name` & `iter_var` for downstream consumers.
+    auto format_arr_name = [](const auto& self, const Expr* e) -> std::string {
+      if (e == nullptr) {
+        return {};
+      }
+      if (const auto* id = std::get_if<IdentExpr>(&e->node); id != nullptr) {
+        return id->package_scope.empty() ? id->name : (id->package_scope + "::" + id->name);
+      }
+      if (const auto* m = std::get_if<MemberExpr>(&e->node); m != nullptr) {
+        const std::string base = self(self, m->base.get());
+        return base.empty() ? m->member : (base + "." + m->member);
+      }
+      if (const auto* ix = std::get_if<IndexExpr>(&e->node); ix != nullptr) {
+        return self(self, ix->base.get());
+      }
+      if (std::holds_alternative<ThisExpr>(e->node)) {
+        return "this";
+      }
+      if (std::holds_alternative<SuperExpr>(e->node)) {
+        return "super";
+      }
+      return {};
+    };
+    fe.array_name = format_arr_name(format_arr_name, fe.array_expr.get());
+    for (const std::string& iv : fe.iter_vars) {
+      if (!iv.empty()) {
+        fe.iter_var = iv;
+        break;
+      }
+    }
     if (Check(TokenKind::kLBrace)) {
       SV_RETURN_IF_ERROR(ParseConstraintBlockItems(fe.body));
     } else {
@@ -278,6 +301,17 @@ Result<CovergroupDecl> Parser::ParseCovergroupDecl() {
         Peek(1).Is(TokenKind::kDot)) {
       SV_ASSIGN_OR_RETURN(AstCovOptionAssign opt, ParseCovOptionAssign());
       cg.options.push_back(std::move(opt));
+      continue;
+    }
+    // IEEE 1800-2023 §19.3 `typedef` and `function` declarations inside `covergroup`.
+    if (Check(TokenKind::kKwTypedef)) {
+      SV_ASSIGN_OR_RETURN(TypedefDecl td, ParseSingleTypedef());
+      cg.typedefs.push_back(std::move(td));
+      continue;
+    }
+    if (Check(TokenKind::kKwFunction)) {
+      SV_ASSIGN_OR_RETURN(SubprogramDecl fn, ParseSubprogramDecl(false, false, false));
+      cg.functions.push_back(std::move(fn));
       continue;
     }
     // Optional `label :` prefix before `coverpoint` or `cross`
@@ -568,6 +602,18 @@ Result<AstCrossSelectExprPtr> Parser::ParseCrossSelectAtom() {
   if (Match(TokenKind::kLParen)) {
     SV_ASSIGN_OR_RETURN(AstCrossSelectExprPtr inner, ParseCrossSelectOr());
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    if (Match(TokenKind::kKwWith)) {
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'with'"));
+      SV_ASSIGN_OR_RETURN(ExprPtr ignored_w, ParseExpr());
+      (void)ignored_w;
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      if (Match(TokenKind::kKwMatches)) {
+        if (!Match(TokenKind::kDollar)) {
+          SV_ASSIGN_OR_RETURN(ExprPtr ignored_m, ParseExpr());
+          (void)ignored_m;
+        }
+      }
+    }
     return inner;
   }
   if (Check(TokenKind::kIdent) && Peek().text == "binsof") {
@@ -583,6 +629,18 @@ Result<AstCrossSelectExprPtr> Parser::ParseCrossSelectAtom() {
       Advance();  // 'intersect'
       bs.has_intersect = true;
       SV_RETURN_IF_ERROR(ParseBinRangeList(bs.intersect_ranges));
+    }
+    if (Match(TokenKind::kKwWith)) {
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'with'"));
+      SV_ASSIGN_OR_RETURN(ExprPtr ignored_w, ParseExpr());
+      (void)ignored_w;
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      if (Match(TokenKind::kKwMatches)) {
+        if (!Match(TokenKind::kDollar)) {
+          SV_ASSIGN_OR_RETURN(ExprPtr ignored_m, ParseExpr());
+          (void)ignored_m;
+        }
+      }
     }
     return std::make_unique<AstCrossSelectExpr>(AstCrossSelectExpr{.node = std::move(bs)});
   }
@@ -617,6 +675,13 @@ Result<AstCrossDecl> Parser::ParseCrossDecl(std::string label, uint32_t& anon_co
         Peek(1).Is(TokenKind::kDot)) {
       SV_ASSIGN_OR_RETURN(AstCovOptionAssign opt, ParseCovOptionAssign());
       cx.options.push_back(std::move(opt));
+    } else if (Check(TokenKind::kKwFunction)) {
+      // IEEE 1800-2023 §19.6.1.2 `function` declaration inside `cross { ... }`.
+      SV_ASSIGN_OR_RETURN(SubprogramDecl fn, ParseSubprogramDecl(false, false, false));
+      cx.functions.push_back(std::move(fn));
+    } else if (Check(TokenKind::kKwTypedef)) {
+      SV_ASSIGN_OR_RETURN(TypedefDecl td, ParseSingleTypedef());
+      cx.typedefs.push_back(std::move(td));
     } else if (Check(TokenKind::kIdent) && (Peek().text == "bins" || Peek().text == "ignore_bins" ||
                                             Peek().text == "illegal_bins")) {
       AstCrossBinDecl cbd;
@@ -625,11 +690,35 @@ Result<AstCrossDecl> Parser::ParseCrossDecl(std::string label, uint32_t& anon_co
       cbd.kind = (kw == "ignore_bins") ? 4 : ((kw == "illegal_bins") ? 5 : 0);
       SV_ASSIGN_OR_RETURN(cbd.name, ExpectIdent("cross bin name"));
       SV_RETURN_IF_ERROR(Expect(TokenKind::kAssign, "'='"));
-      SV_ASSIGN_OR_RETURN(cbd.select, ParseCrossSelectOr());
-      if (Match(TokenKind::kKwIff)) {
-        SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'iff'"));
-        SV_ASSIGN_OR_RETURN(cbd.iff_expr, ParseExpr());
-        SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      // Speculatively parse `binsof(...)` select expression; fall back to general
+      // `cross_set_expression` (e.g. function call `my_func(1)`, ternary, queue expr, §19.6.1.2).
+      const size_t saved_pos = pos_;
+      if (auto sel = ParseCrossSelectOr();
+          sel.has_value() && (Check(TokenKind::kSemicolon) || Check(TokenKind::kKwIff) ||
+                              Check(TokenKind::kKwWith) || Check(TokenKind::kKwMatches))) {
+        cbd.select = std::move(*sel);
+      } else {
+        pos_ = saved_pos;
+        SV_ASSIGN_OR_RETURN(cbd.select_expr, ParseExpr());
+      }
+      while (Check(TokenKind::kKwWith) || Check(TokenKind::kKwMatches) ||
+             Check(TokenKind::kKwIff)) {
+        if (Match(TokenKind::kKwWith)) {
+          SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'with'"));
+          SV_ASSIGN_OR_RETURN(cbd.with_expr, ParseExpr());
+          SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+        } else if (Match(TokenKind::kKwMatches)) {
+          if (Match(TokenKind::kDollar)) {
+            cbd.matches_expr =
+                std::make_unique<Expr>(Expr{.node = DollarExpr{}, .loc = tokens_[pos_ - 1].loc});
+          } else {
+            SV_ASSIGN_OR_RETURN(cbd.matches_expr, ParseExpr());
+          }
+        } else if (Match(TokenKind::kKwIff)) {
+          SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'iff'"));
+          SV_ASSIGN_OR_RETURN(cbd.iff_expr, ParseExpr());
+          SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+        }
       }
       SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
       cx.bins.push_back(std::move(cbd));

@@ -775,20 +775,51 @@ impl<'t> Builder<'t> {
                 _ => {}
             }
         }
-        let path: Vec<&str> = toks[2..open].iter().copied().filter(|t| *t != ".").collect();
         let mut ty = Ty::Unknown;
-        for (k, seg) in path.iter().enumerate() {
-            ty = if k == 0 {
-                match self.lookup_val(w, seg) {
+        let mut first_seg = true;
+        let mut idx = 2usize;
+        while idx < open {
+            let tok = toks[idx];
+            if tok == "." {
+                idx += 1;
+                continue;
+            }
+            if tok == "[" {
+                let mut bdepth = 0usize;
+                while idx < open {
+                    match toks[idx] {
+                        "[" => bdepth += 1,
+                        "]" => {
+                            bdepth -= 1;
+                            idx += 1;
+                            if bdepth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+                ty = match ty {
+                    Ty::Array { elem, .. } => *elem,
+                    _ => Ty::Unknown,
+                };
+                continue;
+            }
+            ty = if first_seg {
+                first_seg = false;
+                match self.lookup_val(w, tok) {
                     Some(Val::Var(t, _)) => t,
                     _ => Ty::Unknown,
                 }
             } else {
-                match self.member_of(&ty, seg) {
+                match self.member_of(&ty, tok) {
                     Some(Val::Var(t, _)) => t,
                     _ => Ty::Unknown,
                 }
             };
+            idx += 1;
         }
         let mut vars: Vec<Option<&str>> = vec![None];
         for t in &toks[open + 1..close] {

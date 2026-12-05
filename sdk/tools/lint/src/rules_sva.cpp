@@ -88,6 +88,9 @@ void CollectExprIdents(const Expr* e, std::set<std::string>& out) {
           for (const auto& a : n.args) {
             CollectExprIdents(a.get(), out);
           }
+        } else if constexpr (std::is_same_v<T, syntax::AssignExpr>) {
+          CollectExprIdents(n.lhs.get(), out);
+          CollectExprIdents(n.rhs.get(), out);
         }
       },
       e->node);

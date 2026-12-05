@@ -48,7 +48,8 @@ const BUILTINS: &[&str] = &[
     "index",
     "randomize",
     "new",
-    // The queue type a cross's functions return (19.6.1.3).
+    // The element and queue types a cross's functions use (19.6.1.2, 19.6.1.3).
+    "CrossValType",
     "CrossQueueType",
 ];
 

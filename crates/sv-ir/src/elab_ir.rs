@@ -91,6 +91,15 @@ pub struct PackedField {
     pub bounds: Option<(i128, i128)>,
 }
 
+/// Optional member default initializer on an unpacked `struct` field (IEEE 1800-2023 §7.2.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldDefault {
+    /// CST `(tree, node)` of the member's default initializer expression.
+    pub expr: (usize, NodeId),
+    /// Pre-folded constant value when the member is packed and evaluated at elaboration time.
+    pub cval: Option<CVal>,
+}
+
 /// Elaborated SystemVerilog data type for RTL binding, typing, and netlist lowering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RtlType {
@@ -172,6 +181,9 @@ pub enum RtlType {
         is_union: bool,
         /// Members in declaration order.
         fields: Vec<(String, RtlType)>,
+        /// Optional per-member default initializers (empty when no member declares a default;
+        /// otherwise aligned by index with `fields`).
+        defaults: Vec<Option<FieldDefault>>,
     },
     /// Interface port or handle (`bus` or `bus.master`).
     Interface {

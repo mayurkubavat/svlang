@@ -451,7 +451,31 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           std::optional<uint32_t> target_w;
           std::optional<bool> target_sg;
           bool to_two_state = false;
-          if (node.target_type == "signed") {
+          if (node.target_data_type != nullptr) {
+            const DataType& tdt = *node.target_data_type;
+            SV_ASSIGN_OR_RETURN(const uint32_t w, EvalTypeBitWidthElab(tdt, env, pkg_envs));
+            target_w = std::max<uint32_t>(1u, w);
+            if (tdt.kind == BaseTypeKind::kNamed) {
+              const ElabScopeEnv* lookup = &env;
+              if (!tdt.package_name.empty()) {
+                if (const auto pit = pkg_envs.find(tdt.package_name); pit != pkg_envs.end()) {
+                  lookup = &pit->second;
+                }
+              }
+              if (const auto tit = lookup->typedefs.find(tdt.type_name);
+                  tit != lookup->typedefs.end()) {
+                target_sg = tit->second.is_signed;
+                to_two_state = !tit->second.four_state;
+              } else {
+                target_sg = tdt.is_signed;
+              }
+            } else {
+              target_sg = tdt.is_signed;
+              to_two_state = (tdt.kind == BaseTypeKind::kBit || tdt.kind == BaseTypeKind::kByte ||
+                              tdt.kind == BaseTypeKind::kShortint ||
+                              tdt.kind == BaseTypeKind::kInt || tdt.kind == BaseTypeKind::kLongint);
+            }
+          } else if (node.target_type == "signed") {
             target_sg = true;
           } else if (node.target_type == "unsigned") {
             target_sg = false;
@@ -482,10 +506,24 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
             target_w = 1u;
             target_sg = false;
           } else if (!node.target_type.empty()) {
-            if (const auto tit = env.typedefs.find(node.target_type); tit != env.typedefs.end()) {
+            const ElabScopeEnv* lookup = &env;
+            if (!node.package_scope.empty()) {
+              if (const auto pit = pkg_envs.find(node.package_scope); pit != pkg_envs.end()) {
+                lookup = &pit->second;
+              }
+            }
+            if (const auto tit = lookup->typedefs.find(node.target_type);
+                tit != lookup->typedefs.end()) {
               target_w = tit->second.width;
               target_sg = tit->second.is_signed;
               to_two_state = !tit->second.four_state;
+            } else if (const auto pit = lookup->params.find(node.target_type);
+                       pit != lookup->params.end()) {
+              if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+                if (const auto u = lv->ToU64(); u.has_value() && *u > 0u) {
+                  target_w = static_cast<uint32_t>(*u);
+                }
+              }
             }
           } else if (node.width_expr != nullptr) {
             SV_ASSIGN_OR_RETURN(const int64_t w, EvalElabConstI64(*node.width_expr, env, pkg_envs));
@@ -503,6 +541,17 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
             return ConstValue{std::move(out)};
           }
           return inner;
+        } else if constexpr (std::is_same_v<T, AssignExpr>) {
+          SV_ASSIGN_OR_RETURN(ConstValue rv,
+                              EvalElabConst(*node.rhs, env, pkg_envs, ctx_width, ctx_signed));
+          if (node.compound_op.has_value()) {
+            SV_ASSIGN_OR_RETURN(Logic4 lv, ExpectLogicConst(EvalElabConst(*node.lhs, env, pkg_envs,
+                                                                          ctx_width, ctx_signed),
+                                                            e.loc));
+            SV_ASSIGN_OR_RETURN(Logic4 rlv, ExpectLogicConst(std::move(rv), e.loc));
+            return ConstValue{EvalConstBinaryLogic(*node.compound_op, lv, rlv)};
+          }
+          return rv;
         } else {
           return EvalElabComplexExpr(e, env, pkg_envs);
         }
@@ -516,6 +565,7 @@ Result<ResolvedType> ResolveStructOrUnionElab(
   rt.kind = dt.kind;
   rt.net_kind = dt.net_kind;
   rt.is_signed = dt.is_signed;
+  rt.is_packed = dt.is_packed;
   rt.type_name = dt.type_name;
   rt.modport_name = dt.modport_name;
 

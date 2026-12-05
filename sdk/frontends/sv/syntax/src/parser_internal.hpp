@@ -94,8 +94,9 @@ class Parser {
   Status ParseNonAnsiPortDecl(ModuleDecl& mod);
   Status ParseModuleItem(std::vector<ModuleItem>& items);
   Status ParseSvaSeqSteps(std::vector<SvaSeqStep>& out);
-  Status ParseSvaDelayRange(uint32_t& d_min, uint32_t& d_max);
-  Status ParseSvaRangeBounds(uint32_t& r_min, uint32_t& r_max);
+  Status ParseSvaDelayRange(uint32_t& d_min, uint32_t& d_max, ExprPtr& min_expr, ExprPtr& max_expr);
+  Status ParseSvaRangeBounds(uint32_t& r_min, uint32_t& r_max, ExprPtr& min_expr,
+                             ExprPtr& max_expr);
   Result<SvaSeqExprPtr> ParseSvaSeqExpr();
   Result<SvaSeqExprPtr> ParseSvaSeqOr();
   Result<SvaSeqExprPtr> ParseSvaSeqAnd();
@@ -152,7 +153,10 @@ class Parser {
   void ParseOptionalSigning(DataType& dt) noexcept;
   Status ParsePackedDims(std::vector<RangeDim>& dims);
   Status ParseUnpackedDims(std::vector<RangeDim>& dims);
-  Result<RangeDim> ParseSingleDim();
+  Result<RangeDim> ParseSingleDim(bool allow_assoc = true);
+  Status ParseForeachHeader(SourceLoc loc, ExprPtr& array_expr,
+                            std::vector<std::string>& loop_vars);
+  Result<AssignPatternExpr> ParseAssignPatternBody(SourceLoc loc);
   Result<StmtPtr> ParseStmt();
   Result<StmtPtr> ParseForStmt(SourceLoc loc);
   Result<StmtPtr> ParseAssignOrExprStmt(SourceLoc loc, bool expect_semi);

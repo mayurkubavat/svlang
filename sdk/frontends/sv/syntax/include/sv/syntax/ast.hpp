@@ -46,9 +46,13 @@ using StmtPtr = std::unique_ptr<Stmt>;
 enum class NetKind : uint8_t {
   kNone = 0,  ///< Variable (`logic`, `reg`, `bit`, `int`, ...).
   kWire,
+  kUwire,
   kTri,
   kTri0,
   kTri1,
+  kTriand,
+  kTrior,
+  kTrireg,
   kWand,
   kWor,
   kSupply0,
@@ -102,9 +106,18 @@ struct RangeDim {
       assoc_key_type;  ///< Key type name for associative arrays (`"int"`, `"string"`, `"*"`).
 };
 
+enum class AstRandQual : uint8_t {
+  kNone = 0,
+  kRand,
+  kRandc,
+};
+
 struct StructFieldDecl {
   std::unique_ptr<DataType> type;
   std::string name;
+  std::vector<RangeDim> unpacked_dims;
+  ExprPtr default_init;
+  AstRandQual rand_qual = AstRandQual::kNone;
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -124,6 +137,7 @@ struct ClassParamArg {
 struct DataType {
   BaseTypeKind kind = BaseTypeKind::kLogic;
   NetKind net_kind = NetKind::kNone;
+  bool is_packed = false;
   bool is_signed = false;
   bool explicit_unsigned = false;
   std::string type_name;     ///< For `kNamed` or `kVirtualInterface` (interface name).
@@ -255,6 +269,11 @@ struct PatternItem {
 };
 
 struct AssignPatternExpr {
+  std::string target_type;                     ///< Optional type name (`s_t'{...}`).
+  std::string package_scope;                   ///< Optional `pkg::` (`pkg::s_t'{...}`).
+  std::vector<ScopeSegment> scope_chain;       ///< Full scope chain when parameterized.
+  std::unique_ptr<DataType> target_data_type;  ///< Optional builtin/complex type (`int'{...}`).
+  ExprPtr size_expr;                           ///< Optional size/count prefix (`4'{...}`).
   std::vector<PatternItem> items;
 };
 
@@ -302,8 +321,12 @@ struct CallExpr {
 };
 
 struct CastExpr {
-  std::string target_type;  ///< Type name, `"signed"`, `"unsigned"`, or empty for width cast.
-  ExprPtr width_expr;       ///< Non-null for `N'(expr)`.
+  std::string target_type;                ///< Type name, `"signed"`, `"unsigned"`, or empty.
+  std::string package_scope;              ///< Optional `pkg::` qualifier (`pkg::t'(x)`).
+  std::vector<ScopeSegment> scope_chain;  ///< Full scope chain when parameterized.
+  std::unique_ptr<DataType>
+      target_data_type;  ///< Full type for `int unsigned'(x)`, `logic [7:0]'(x)`.
+  ExprPtr width_expr;    ///< Non-null for `N'(expr)`.
   ExprPtr operand;
 };
 
@@ -344,12 +367,19 @@ struct StreamExpr {
   std::vector<ExprPtr> elements;
 };
 
+/// IEEE 1800-2023 §11.3.6 assignment operator inside an expression: `(a = b)`, `(a += 1)`.
+struct AssignExpr {
+  std::optional<BinaryOp> compound_op;  ///< `std::nullopt` for `=`, set for `+=`, `-=`, etc.
+  ExprPtr lhs;
+  ExprPtr rhs;
+};
+
 using ExprVariant =
     std::variant<IntLiteralExpr, RealLiteralExpr, TimeLiteralExpr, StringLiteralExpr, DollarExpr,
                  NullExpr, ThisExpr, SuperExpr, IdentExpr, MemberExpr, IndexExpr, SliceExpr,
                  ConcatExpr, ReplicateExpr, AssignPatternExpr, UnaryExpr, BinaryExpr, TernaryExpr,
                  InsideExpr, CallExpr, CastExpr, NewExpr, TypeArgExpr, TaggedExpr, MatchesExpr,
-                 StreamExpr>;
+                 StreamExpr, AssignExpr>;
 
 struct Expr {
   ExprVariant node;
@@ -375,12 +405,6 @@ struct EventTerm {
 struct EventControl {
   bool is_star = false;  ///< `@*` or `@(*)`
   std::vector<EventTerm> terms;
-};
-
-enum class AstRandQual : uint8_t {
-  kNone = 0,
-  kRand,
-  kRandc,
 };
 
 struct VarDecl {
@@ -805,7 +829,9 @@ struct AstUniqueConstraint {
 
 struct AstForeachConstraint {
   std::string array_name;
+  ExprPtr array_expr;
   std::string iter_var;
+  std::vector<std::string> iter_vars;
   std::vector<AstConstraintItem> body;
 };
 
@@ -903,6 +929,9 @@ struct AstCrossBinDecl {
   std::string name;
   uint8_t kind = 0;  ///< `0`=explicit, `4`=ignore, `5`=illegal (matches `ir::BinKind`).
   AstCrossSelectExprPtr select;
+  ExprPtr select_expr;   ///< Optional expression/function-call RHS (IEEE §19.6.1.2).
+  ExprPtr with_expr;     ///< Optional `with (expr)` clause on cross bins.
+  ExprPtr matches_expr;  ///< Optional `matches expr` clause on cross bins.
   ExprPtr iff_expr;
   SourceLoc loc = SourceLoc::Unknown();
 };
@@ -913,6 +942,8 @@ struct AstCrossDecl {
   ExprPtr iff_expr;
   std::vector<AstCrossBinDecl> bins;
   std::vector<AstCovOptionAssign> options;
+  std::vector<TypedefDecl> typedefs;
+  std::vector<SubprogramDecl> functions;
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -922,6 +953,8 @@ struct CovergroupDecl {
   std::vector<SubprogramArg> sample_args;
   std::optional<EventControl> event;
   std::vector<AstCovOptionAssign> options;
+  std::vector<TypedefDecl> typedefs;
+  std::vector<SubprogramDecl> functions;
   std::vector<AstCoverpointDecl> coverpoints;
   std::vector<AstCrossDecl> crosses;
   SourceLoc loc = SourceLoc::Unknown();
@@ -981,6 +1014,8 @@ struct SvaSeqExpr {
   SvaSeqExprPtr rhs;
   uint32_t min_val = 0;
   uint32_t max_val = 0;
+  ExprPtr min_expr;
+  ExprPtr max_expr;
   SvaRepeatKind repeat_kind = SvaRepeatKind::kNone;
   std::vector<SvaLocalAssignAst> match_items;
   SourceLoc loc = SourceLoc::Unknown();
@@ -1016,6 +1051,8 @@ struct SvaPropExpr {
   bool has_range = false;
   uint32_t range_min = 0;
   uint32_t range_max = kSvaUnbounded;
+  ExprPtr range_min_expr;
+  ExprPtr range_max_expr;
   SvaSeqExprPtr seq;
   ExprPtr cond;
   SvaPropExprPtr lhs;
@@ -1027,6 +1064,8 @@ struct SvaPropExpr {
 struct SvaSeqStep {
   uint32_t min_delay = 0;  ///< Cycle delay from previous step (`0` for first step).
   uint32_t max_delay = 0;  ///< Equal to `min_delay` for fixed `##N`.
+  ExprPtr min_delay_expr;
+  ExprPtr max_delay_expr;
   ExprPtr expr;
   std::string seq_ref;  ///< Non-empty when referencing a named `sequence`.
   std::vector<ExprPtr> seq_args;

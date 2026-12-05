@@ -481,6 +481,396 @@ endmodule
   }
 }
 
+void TestStructDefaultInitializers() {
+  // 1. Unpacked struct default member initializers & unpacked field dims (IEEE §7.2.2)
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto unit = sv::syntax::ParseSourceString(sm, "struct_init.sv", R"sv(
+typedef struct {
+  int a = 1;
+  logic [7:0] b = 8'hFF;
+  int arr[4];
+} s_t;
+
+module top (input logic clk, output logic [7:0] y);
+  s_t s;
+  assign y = s.b;
+endmodule
+)sv",
+                                              {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      const auto* td = std::get_if<sv::syntax::TypedefDecl>(&unit->unit_items[0].node);
+      EXPECT_TRUE(td != nullptr);
+      if (td != nullptr) {
+        EXPECT_TRUE(!td->type.is_packed);
+        EXPECT_TRUE(td->type.struct_fields.size() == 3);
+        EXPECT_TRUE(td->type.struct_fields[0].default_init != nullptr);
+        EXPECT_TRUE(td->type.struct_fields[1].default_init != nullptr);
+        EXPECT_TRUE(td->type.struct_fields[2].unpacked_dims.size() == 1);
+      }
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*unit, opts);
+      EXPECT_TRUE(elab.has_value());
+    }
+  }
+
+  // 2. Packed struct MUST reject default member initializers (IEEE §7.2.2)
+  {
+    sv::syntax::SourceManager sm;
+    auto unit = sv::syntax::ParseSourceString(sm, "bad_packed_struct.sv", R"sv(
+typedef struct packed {
+  logic [7:0] a = 8'hFF;
+} bad_s_t;
+module m; endmodule
+)sv");
+    EXPECT_TRUE(!unit.has_value());
+  }
+
+  // 3. Unions (packed or unpacked) MUST reject default member initializers (IEEE §7.2.2)
+  {
+    sv::syntax::SourceManager sm;
+    auto u1 = sv::syntax::ParseSourceString(sm, "bad_union.sv", R"sv(
+typedef union {
+  int a = 1;
+  logic [31:0] b;
+} bad_u_t;
+module m; endmodule
+)sv");
+    EXPECT_TRUE(!u1.has_value());
+
+    auto u2 = sv::syntax::ParseSourceString(sm, "bad_punion.sv", R"sv(
+typedef union packed {
+  logic [7:0] a = 8'h1;
+  logic [7:0] b;
+} bad_pu_t;
+module m; endmodule
+)sv");
+    EXPECT_TRUE(!u2.has_value());
+  }
+}
+
+void TestMultidimForeachAndCrossFunctions() {
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(
+      sm, "foreach_cross.sv", R"sv(
+class Tx;
+  rand bit [7:0] arr[2][3][4];
+  rand struct { bit [7:0] b[2][2]; } a;
+  constraint c_md {
+    foreach (arr[i, j]) arr[i][j][0] < 10;
+    foreach (arr[, j]) arr[0][j][0] < 20;
+    foreach (arr[i, , k]) arr[i][0][k] < 30;
+    foreach (a.b[i, j]) a.b[i][j] < 40;
+    foreach (this.arr[i, j, k]) this.arr[i][j][k] < 50;
+  }
+endclass
+
+covergroup cg (input int lim);
+  typedef int my_int_t;
+  function int helper(int x);
+    return x + 1;
+  endfunction
+  cp_a: coverpoint lim { bins low = {[0:3]}; }
+  cp_b: coverpoint lim { bins high = {[4:7]}; }
+  cx: cross cp_a, cp_b {
+    function CrossQueueType my_func(int n);
+      CrossQueueType q;
+      CrossValType v;
+      q.push_back(v);
+      return q;
+    endfunction
+    bins b1 = my_func(1);
+    bins b2 = (lim > 0) ? my_func(1) : my_func(2);
+    bins b3 = binsof(cp_a) with (cp_a > 1) matches 1;
+  }
+endgroup
+
+module top (output int res);
+  localparam int ARR[3] = '{10, 20, 30};
+  function automatic int sum_arr();
+    int s = 0;
+    foreach (ARR[i]) s += ARR[i];
+    return s;
+  endfunction
+  localparam int S = sum_arr();
+
+  typedef struct { int b[2]; } inner_t;
+  inner_t mat[2][2];
+  initial begin
+    foreach (mat[0][1].b[k]) begin
+      mat[0][1].b[k] = k;
+    end
+  end
+  assign res = S;
+endmodule
+)sv",
+      {}, sv::syntax::FeatureFlags{.enable_crv = true, .enable_coverage = true}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+
+  // Verify AstForeachConstraint multi-dim & sparse dims.
+  bool checked_constraints = false;
+  bool checked_cross_fn = false;
+  for (const auto& item : unit->unit_items) {
+    if (const auto* cls = std::get_if<sv::syntax::ClassDecl>(&item.node);
+        cls != nullptr && cls->name == "Tx") {
+      EXPECT_TRUE(cls->constraints.size() == 1 && cls->constraints[0].items.size() == 5);
+      if (cls->constraints.size() == 1 && cls->constraints[0].items.size() == 5) {
+        const auto* f0 =
+            std::get_if<sv::syntax::AstForeachConstraint>(&cls->constraints[0].items[0].node);
+        const auto* f1 =
+            std::get_if<sv::syntax::AstForeachConstraint>(&cls->constraints[0].items[1].node);
+        const auto* f2 =
+            std::get_if<sv::syntax::AstForeachConstraint>(&cls->constraints[0].items[2].node);
+        const auto* f3 =
+            std::get_if<sv::syntax::AstForeachConstraint>(&cls->constraints[0].items[3].node);
+        EXPECT_TRUE(f0 != nullptr && f0->iter_vars.size() == 2 && f0->iter_vars[0] == "i" &&
+                    f0->iter_vars[1] == "j");
+        EXPECT_TRUE(f1 != nullptr && f1->iter_vars.size() == 2 && f1->iter_vars[0].empty() &&
+                    f1->iter_vars[1] == "j");
+        EXPECT_TRUE(f2 != nullptr && f2->iter_vars.size() == 3 && f2->iter_vars[0] == "i" &&
+                    f2->iter_vars[1].empty() && f2->iter_vars[2] == "k");
+        EXPECT_TRUE(f3 != nullptr && f3->array_name == "a.b" && f3->iter_vars.size() == 2);
+        checked_constraints = true;
+      }
+    }
+    if (const auto* cg = std::get_if<sv::syntax::CovergroupDecl>(&item.node);
+        cg != nullptr && cg->name == "cg") {
+      EXPECT_TRUE(cg->typedefs.size() == 1 && cg->functions.size() == 1);
+      EXPECT_TRUE(cg->crosses.size() == 1 && cg->crosses[0].functions.size() == 1 &&
+                  cg->crosses[0].bins.size() == 3);
+      if (cg->crosses.size() == 1 && cg->crosses[0].bins.size() == 3) {
+        EXPECT_TRUE(cg->crosses[0].bins[0].select_expr != nullptr);
+        EXPECT_TRUE(cg->crosses[0].bins[1].select_expr != nullptr);
+        EXPECT_TRUE(cg->crosses[0].bins[2].select != nullptr);
+        checked_cross_fn = true;
+      }
+    }
+  }
+  EXPECT_TRUE(checked_constraints);
+  EXPECT_TRUE(checked_cross_fn);
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  EXPECT_TRUE(elab.has_value());
+  if (elab.has_value()) {
+    const auto it = elab->roots[0].params.find("S");
+    EXPECT_TRUE(it != elab->roots[0].params.end());
+    if (it != elab->roots[0].params.end()) {
+      const auto* lv = std::get_if<sv::Logic4>(&it->second);
+      EXPECT_TRUE(lv != nullptr && lv->ToU64() == 60u);
+    }
+  }
+}
+
+void TestCastInPackedRangeAndWirePkgType() {
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "cast_wire_pkg.sv", R"sv(
+package my_pkg;
+  typedef logic [7:0] byte_t;
+  typedef struct packed {
+    logic [7:0] hi;
+    logic [7:0] lo;
+  } pair_t;
+  typedef logic [15:0] w_t;
+endpackage
+
+module top #(parameter int W = 8) (
+  input  wire my_pkg::byte_t din,
+  output wire my_pkg::pair_t dout
+);
+  logic [int'(W)-1:0]          s1;
+  logic [unsigned'(W)-1:0]     s2;
+  logic [signed'(W)-1:0]       s3;
+  logic [8'(W)-1:0]            s4;
+  logic [int unsigned'(W)-1:0] s5;
+  logic [my_pkg::w_t'(W)-1:0]  s6;
+  logic [logic [7:0]'(W)-1:0]  s7;
+
+  wire my_pkg::byte_t w1;
+  tri  my_pkg::pair_t w2;
+  uwire my_pkg::byte_t w3;
+
+  assign w1 = din;
+  assign w3 = din;
+  assign w2 = {w1, w3};
+  assign dout = w2;
+endmodule
+)sv",
+                                            {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  EXPECT_TRUE(elab.has_value());
+  if (!elab.has_value()) {
+    return;
+  }
+  const auto& root = elab->roots[0];
+  auto check_sig = [&](std::string_view name, uint32_t expected_w, bool expect_net) {
+    for (const auto& p : root.ports) {
+      if (p.name == name) {
+        EXPECT_TRUE(p.type.width == expected_w);
+        if (expect_net) {
+          EXPECT_TRUE(p.type.net_kind != sv::syntax::NetKind::kNone);
+        }
+        return;
+      }
+    }
+    for (const auto& s : root.signals) {
+      if (s.name == name) {
+        EXPECT_TRUE(s.type.width == expected_w);
+        if (expect_net) {
+          EXPECT_TRUE(s.type.net_kind != sv::syntax::NetKind::kNone);
+        }
+        return;
+      }
+    }
+    EXPECT_TRUE(false);
+  };
+  check_sig("s1", 8u, false);
+  check_sig("s2", 8u, false);
+  check_sig("s3", 8u, false);
+  check_sig("s4", 8u, false);
+  check_sig("s5", 8u, false);
+  check_sig("s6", 8u, false);
+  check_sig("s7", 8u, false);
+  check_sig("din", 8u, true);
+  check_sig("dout", 16u, true);
+  check_sig("w1", 8u, true);
+  check_sig("w2", 16u, true);
+  check_sig("w3", 8u, true);
+}
+
+void TestTypedAssignPatternAssignExprAndParamSva() {
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "pat_assign_sva.sv", R"sv(
+package p_pkg;
+  typedef struct packed {
+    logic [7:0] hi;
+    logic [7:0] lo;
+  } pair_t;
+  localparam int D = 2;
+endpackage
+
+module top #(parameter int D = 3, parameter int MIN = 1, parameter int MAX = 4) (
+  input logic clk,
+  input logic req,
+  input logic ack,
+  output logic [15:0] out_pair
+);
+  typedef struct packed {
+    logic [7:0] a;
+    logic [7:0] b;
+  } s_t;
+
+  localparam s_t          P1 = s_t'{a: 8'hAA, b: 8'h55};
+  localparam p_pkg::pair_t P2 = p_pkg::pair_t'{8'h12, 8'h34};
+  localparam int          P3 = int'{0};
+  localparam logic [7:0]  P4 = logic [7:0]'{default: 1'b1};
+  localparam logic [3:0]  P5 = 4'{1'b1, 1'b0, 1'b1, 1'b0};
+
+  assign out_pair = P1;
+
+  int a, b, c;
+  initial begin
+    if ((a = 5) == 5) begin
+      c = (a += 2) + (b = 3);
+      if ((a -= 1) == 6) c = a;
+    end
+  end
+
+  assert property (@(posedge clk) req |-> ##D ack);
+  assert property (@(posedge clk) req |-> ##(D + 1) ack);
+  assert property (@(posedge clk) req |-> ##p_pkg::D ack);
+  assert property (@(posedge clk) req |-> ##[MIN:MAX] ack);
+  assert property (@(posedge clk) req |-> ##[MIN:$] ack);
+  assert property (@(posedge clk) req [*D] |-> ack);
+  assert property (@(posedge clk) req [*MIN:MAX] |-> ack);
+  assert property (@(posedge clk) req [->1:MAX] |-> ack);
+  assert property (@(posedge clk) req [=D] |-> ack);
+  assert property (@(posedge clk) always [MIN:MAX] (req -> ack));
+  assert property (@(posedge clk) eventually [MIN:MAX] ack);
+endmodule
+)sv",
+                                            {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  EXPECT_TRUE(elab.has_value());
+  if (!elab.has_value()) {
+    return;
+  }
+  const auto& root = elab->roots[0];
+  auto check_param = [&](std::string_view name, uint64_t expected) {
+    const auto it = root.params.find(std::string(name));
+    EXPECT_TRUE(it != root.params.end());
+    if (it != root.params.end()) {
+      const auto* lv = std::get_if<sv::Logic4>(&it->second);
+      EXPECT_TRUE(lv != nullptr && lv->ToU64() == expected);
+    }
+  };
+  check_param("P1", 0xAA55u);
+  check_param("P2", 0x1234u);
+  check_param("P3", 0u);
+  check_param("P4", 0xFFu);
+  check_param("P5", 0xAu);
+  EXPECT_TRUE(root.concurrent_asserts.size() == 11u);
+}
+
+void TestFourStateEnumMemberValue() {
+  const std::string src = R"sv(
+module top;
+  enum integer { a = 0, b = {32{1'bx}}, c = 1 } val;
+endmodule
+)sv";
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "enum_xx.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+}
+
 }  // namespace
 
 int main() {
@@ -490,6 +880,11 @@ int main() {
   TestClassMixinTypedefDiscovery();
   TestInterfacePortStickyDirection();
   TestScopedTypedConstructorNewExpr();
+  TestStructDefaultInitializers();
+  TestMultidimForeachAndCrossFunctions();
+  TestCastInPackedRangeAndWirePkgType();
+  TestTypedAssignPatternAssignExprAndParamSva();
+  TestFourStateEnumMemberValue();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

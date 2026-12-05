@@ -222,6 +222,9 @@ void CollectReadIdents(const Expr* e, std::set<std::string>& out) {
           for (const auto& el : node.elements) {
             CollectReadIdents(el.get(), out);
           }
+        } else if constexpr (std::is_same_v<T, syntax::AssignExpr>) {
+          CollectReadIdents(node.lhs.get(), out);
+          CollectReadIdents(node.rhs.get(), out);
         }
       },
       e->node);

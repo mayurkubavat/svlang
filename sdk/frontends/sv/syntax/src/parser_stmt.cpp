@@ -245,67 +245,10 @@ Result<StmtPtr> Parser::ParseStmt() {
     return ParseForStmt(loc);
   }
 
-  // `foreach (arr[i, j]) body` (supports `this.arr[i]`, `pkg::arr[i]`, `a[i].b[j]`)
+  // `foreach (arr[i, j]) body` (supports `this.arr[i]`, `pkg::arr[i]`, `a[i][j].b[k]`)
   if (Match(TokenKind::kKwForeach)) {
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
     ForeachStmt fe;
-    if (Match(TokenKind::kKwThis)) {
-      fe.array_expr = std::make_unique<Expr>(Expr{.node = ThisExpr{}, .loc = loc});
-    } else if (Match(TokenKind::kKwSuper)) {
-      fe.array_expr = std::make_unique<Expr>(Expr{.node = SuperExpr{}, .loc = loc});
-    } else {
-      SV_ASSIGN_OR_RETURN(std::string arr_name, ExpectIdent("foreach array"));
-      std::string pkg_scope;
-      if (Match(TokenKind::kDoubleColon)) {
-        pkg_scope = std::move(arr_name);
-        SV_ASSIGN_OR_RETURN(arr_name, ExpectIdent("foreach scoped array"));
-      }
-      fe.array_expr = std::make_unique<Expr>(Expr{
-          .node = IdentExpr{.package_scope = std::move(pkg_scope), .name = std::move(arr_name)},
-          .loc = loc});
-    }
-    while (true) {
-      if (Match(TokenKind::kDot)) {
-        SV_ASSIGN_OR_RETURN(std::string mem, ExpectMemberName());
-        fe.array_expr = std::make_unique<Expr>(
-            Expr{.node = MemberExpr{.base = std::move(fe.array_expr), .member = std::move(mem)},
-                 .loc = loc});
-        continue;
-      }
-      if (Check(TokenKind::kLBracket)) {
-        // Peek past matching `]` to see if `.member` follows (e.g. `successors[s].preds[p]`).
-        size_t look = 1;
-        int depth = 1;
-        while (pos_ + look < tokens_.size() && depth > 0) {
-          if (Peek(look).Is(TokenKind::kLBracket)) {
-            ++depth;
-          } else if (Peek(look).Is(TokenKind::kRBracket)) {
-            --depth;
-          }
-          ++look;
-        }
-        if (depth == 0 && Peek(look).Is(TokenKind::kDot)) {
-          Advance();  // '['
-          SV_ASSIGN_OR_RETURN(ExprPtr idx, ParseExpr());
-          SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
-          fe.array_expr = std::make_unique<Expr>(
-              Expr{.node = IndexExpr{.base = std::move(fe.array_expr), .index = std::move(idx)},
-                   .loc = loc});
-          continue;
-        }
-      }
-      break;
-    }
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kLBracket, "'['"));
-    do {
-      if (Check(TokenKind::kIdent)) {
-        fe.loop_vars.push_back(Advance().text);
-      } else {
-        fe.loop_vars.emplace_back();
-      }
-    } while (Match(TokenKind::kComma));
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    SV_RETURN_IF_ERROR(ParseForeachHeader(loc, fe.array_expr, fe.loop_vars));
     SV_ASSIGN_OR_RETURN(fe.body, ParseStmt());
     return std::make_unique<Stmt>(Stmt{.node = std::move(fe), .loc = loc});
   }
@@ -702,6 +645,68 @@ Result<ExprPtr> Parser::ParseDelayExpr() {
     return e;
   }
   return ParsePrimaryAndPostfix();
+}
+
+Status Parser::ParseForeachHeader(SourceLoc loc, ExprPtr& array_expr,
+                                  std::vector<std::string>& loop_vars) {
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+  if (Match(TokenKind::kKwThis)) {
+    array_expr = std::make_unique<Expr>(Expr{.node = ThisExpr{}, .loc = loc});
+  } else if (Match(TokenKind::kKwSuper)) {
+    array_expr = std::make_unique<Expr>(Expr{.node = SuperExpr{}, .loc = loc});
+  } else {
+    SV_ASSIGN_OR_RETURN(std::string arr_name, ExpectIdent("foreach array"));
+    std::string pkg_scope;
+    if (Match(TokenKind::kDoubleColon)) {
+      pkg_scope = std::move(arr_name);
+      SV_ASSIGN_OR_RETURN(arr_name, ExpectIdent("foreach scoped array"));
+    }
+    array_expr = std::make_unique<Expr>(
+        Expr{.node = IdentExpr{.package_scope = std::move(pkg_scope), .name = std::move(arr_name)},
+             .loc = loc});
+  }
+  while (true) {
+    if (Match(TokenKind::kDot)) {
+      SV_ASSIGN_OR_RETURN(std::string mem, ExpectMemberName());
+      array_expr = std::make_unique<Expr>(Expr{
+          .node = MemberExpr{.base = std::move(array_expr), .member = std::move(mem)}, .loc = loc});
+      continue;
+    }
+    if (Check(TokenKind::kLBracket)) {
+      // Peek past matching `]` — any `[idx]` NOT immediately followed by `)` is part of the
+      // hierarchical/indexed array prefix (e.g., `a[i][j].b[k]` or `a[0][j]`).
+      size_t look = 1;
+      int depth = 1;
+      while (pos_ + look < tokens_.size() && depth > 0) {
+        if (Peek(look).Is(TokenKind::kLBracket)) {
+          ++depth;
+        } else if (Peek(look).Is(TokenKind::kRBracket)) {
+          --depth;
+        }
+        ++look;
+      }
+      if (depth == 0 && (Peek(look).Is(TokenKind::kDot) || Peek(look).Is(TokenKind::kLBracket))) {
+        Advance();  // '['
+        SV_ASSIGN_OR_RETURN(ExprPtr idx, ParseExpr());
+        SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+        array_expr = std::make_unique<Expr>(Expr{
+            .node = IndexExpr{.base = std::move(array_expr), .index = std::move(idx)}, .loc = loc});
+        continue;
+      }
+    }
+    break;
+  }
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kLBracket, "'['"));
+  do {
+    if (Check(TokenKind::kIdent)) {
+      loop_vars.push_back(Advance().text);
+    } else {
+      loop_vars.emplace_back();
+    }
+  } while (Match(TokenKind::kComma));
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  return OkStatus();
 }
 
 }  // namespace sv::syntax::detail

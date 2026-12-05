@@ -66,28 +66,96 @@ impl<'t> Builder<'t> {
             && own.iter().all(|t| matches!(*t, "signed" | "unsigned" | "parameter" | "localparam"))
             && (!own.is_empty() || self.child(dt, Dim).is_some());
         if kw.is_none() && !implicit {
-            let toks = self.toks_of(dt);
-            // A type parameter: bound, or its default in a design unit.
-            if let [name] = toks.as_slice() {
-                if let Some(bd) = env.get(*name) {
-                    return self.int_shape(bd.node, bd.scope, &bd.env, depth + 1);
+            // `type(...)` operator (IEEE 1800-2023 §6.23).
+            if own.first() == Some(&"type") {
+                let arg = self.children(dt).into_iter().find(|c| self.kind(*c) != Dim)?;
+                let rty = self.rtl_type_of_type_op(arg, scope, env, None, depth + 1);
+                let (mut w, mut sg, _) = rty.integral_shape()?;
+                if own.contains(&"signed") {
+                    sg = true;
+                } else if own.contains(&"unsigned") {
+                    sg = false;
                 }
-                let mut cur = Some(scope);
-                while let Some(c) = cur {
-                    if let Some(d) = self.scopes[c].type_params.get(*name) {
-                        return self.int_shape((*d)?, c, env, depth + 1);
+                for d in self.children(dt) {
+                    if self.kind(d) == Dim {
+                        let (a, b) = self.dim_range_depth(d, scope, env, depth + 1)?;
+                        let cnt = range_len_u32(a, b, MAX_BIT_WIDTH)?;
+                        w = w.checked_mul(cnt).filter(|&tw| tw <= MAX_BIT_WIDTH)?;
                     }
-                    cur = self.scopes[c].parent;
                 }
+                return Some((w, sg));
             }
-            // A typedef of an integral type.
-            if toks.len() == 1 || toks.contains(&"::") {
-                if let Some(Found::Typedef(t, s)) = self.lookup_type(dt, scope) {
+            // A typedef of an integral type (including `pkg::C#(8)::vec_t` and `pkg::t signed`).
+            let segs = self.type_path_segments(dt);
+            if !segs.is_empty() {
+                if let [(name, None)] = segs.as_slice() {
+                    if let Some(bd) = env.get(*name) {
+                        let saved = bd.vals.clone().map(|v| self.inst.replace(v));
+                        let r = self.int_shape(bd.node, bd.scope, &bd.env, depth + 1);
+                        if let Some(sv) = saved {
+                            *self.inst.borrow_mut() = sv;
+                        }
+                        if let Some((mut w, mut sg)) = r {
+                            if own.contains(&"signed") {
+                                sg = true;
+                            } else if own.contains(&"unsigned") {
+                                sg = false;
+                            }
+                            for d in self.children(dt) {
+                                if self.kind(d) == Dim {
+                                    let (a, b) = self.dim_range_depth(d, scope, env, depth + 1)?;
+                                    let cnt = range_len_u32(a, b, MAX_BIT_WIDTH)?;
+                                    w = w.checked_mul(cnt).filter(|&tw| tw <= MAX_BIT_WIDTH)?;
+                                }
+                            }
+                            return Some((w, sg));
+                        }
+                    }
+                    let mut cur = Some(scope);
+                    while let Some(c) = cur {
+                        if let Some(d) = self.scopes[c].type_params.get(*name) {
+                            return self.int_shape((*d)?, c, env, depth + 1);
+                        }
+                        cur = self.scopes[c].parent;
+                    }
+                    if let Some(t) = self.block_typedef(name, dt) {
+                        if self.child(t, Dim).is_none() {
+                            if let Some(inner) = self.child(t, DataType) {
+                                let (mut w, mut sg) = self.int_shape(inner, scope, env, depth + 1)?;
+                                if own.contains(&"signed") {
+                                    sg = true;
+                                } else if own.contains(&"unsigned") {
+                                    sg = false;
+                                }
+                                for d in self.children(dt) {
+                                    if self.kind(d) == Dim {
+                                        let (a, b) = self.dim_range_depth(d, scope, env, depth + 1)?;
+                                        let cnt = range_len_u32(a, b, MAX_BIT_WIDTH)?;
+                                        w = w.checked_mul(cnt).filter(|&tw| tw <= MAX_BIT_WIDTH)?;
+                                    }
+                                }
+                                return Some((w, sg));
+                            }
+                        }
+                    }
+                }
+                if let Some((Found::Typedef(t, s), tenv)) = self.lookup_type_with_env(dt, scope, env) {
                     let inner = self.child(t, DataType)?;
                     if self.child(t, Dim).is_some() {
                         return None;
                     }
-                    let (mut w, sg) = self.int_shape(inner, s, env, depth + 1)?;
+                    let saved_inst = matches!(self.scopes[s].kind, ScopeKind::Class(_))
+                        .then(|| self.inst.replace(crate::elab::Vals::default()));
+                    let inner_res = self.int_shape(inner, s, &tenv, depth + 1);
+                    if let Some(sv) = saved_inst {
+                        *self.inst.borrow_mut() = sv;
+                    }
+                    let (mut w, mut sg) = inner_res?;
+                    if own.contains(&"signed") {
+                        sg = true;
+                    } else if own.contains(&"unsigned") {
+                        sg = false;
+                    }
                     // `pkg::t [N-1:0]`: the use site's own packed dimensions.
                     for d in self.children(dt) {
                         if self.kind(d) == Dim {
@@ -151,11 +219,169 @@ impl<'t> Builder<'t> {
         Some((w, s))
     }
 
+    pub(crate) fn type_path_segments(&self, dt: NodeRef) -> Vec<(&str, Option<NodeRef>)> {
+        let t = self.tree(dt);
+        match self.kind(dt) {
+            DataType => {
+                let mut segs: Vec<(&str, Option<NodeRef>)> = Vec::new();
+                for ch in &t.node(dt.node).children {
+                    match *ch {
+                        sv_syntax::Child::Token(ti) => {
+                            let tok = &t.tokens[ti as usize];
+                            if tok.kind.is_trivia() {
+                                continue;
+                            }
+                            let s = &*tok.text;
+                            if s == "[" {
+                                break;
+                            }
+                            if matches!(s, "::" | "signed" | "unsigned") {
+                                continue;
+                            }
+                            if matches!(
+                                s,
+                                "struct"
+                                    | "union"
+                                    | "enum"
+                                    | "virtual"
+                                    | "interface"
+                                    | "type"
+                                    | "untyped"
+                                    | "sequence"
+                                    | "property"
+                                    | "."
+                            ) || INT_TYPES.contains(&s)
+                                || matches!(
+                                    s,
+                                    "real" | "shortreal" | "realtime" | "string" | "chandle" | "event" | "void"
+                                )
+                            {
+                                return Vec::new();
+                            }
+                            segs.push((s, None));
+                        }
+                        sv_syntax::Child::Node(nid) => {
+                            let k = t.kind(nid);
+                            if k == Dim {
+                                break;
+                            }
+                            if k == ParamList {
+                                if let Some(last) = segs.last_mut() {
+                                    last.1 = Some(NodeRef { tree: dt.tree, node: nid });
+                                }
+                            }
+                        }
+                    }
+                }
+                segs
+            }
+            NameExpr => {
+                let own = self.own_tokens(dt);
+                let Some(&name) = own.first() else { return Vec::new() };
+                if matches!(name, "type" | "this" | "super" | "null" | "$" | "local") {
+                    return Vec::new();
+                }
+                let pl = self.child(dt, ParamList);
+                vec![(name, pl)]
+            }
+            ScopedExpr => {
+                let mut segs = Vec::new();
+                if let Some(lhs) =
+                    self.children(dt).into_iter().find(|c| matches!(self.kind(*c), NameExpr | ScopedExpr))
+                {
+                    segs = self.type_path_segments(lhs);
+                }
+                if segs.is_empty() {
+                    return Vec::new();
+                }
+                let own = self.own_tokens(dt);
+                let Some(&name) = own.iter().rev().find(|&&tok| tok != "::") else { return Vec::new() };
+                let pl = self.child(dt, ParamList);
+                segs.push((name, pl));
+                segs
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn lookup_type_with_env(&self, dt: NodeRef, scope: usize, env: &Env) -> Option<(Found, Env)> {
+        let segs = self.type_path_segments(dt);
+        match segs.len() {
+            0 => None,
+            1 => {
+                let f = self.lookup(segs[0].0, scope, 0)?;
+                let out_env = match (&f, segs[0].1) {
+                    (Found::Class(c), Some(pl)) => self.bind_args_from_pl(*c, pl, scope, env),
+                    _ => env.clone(),
+                };
+                Some((f, out_env))
+            }
+            _ => {
+                let (mut cur_scope, mut cur_env) = if let Some(&p) = self.packages.get(segs[0].0) {
+                    (p, env.clone())
+                } else {
+                    match self.lookup(segs[0].0, scope, 0)? {
+                        Found::Class(c) => {
+                            let ce = match segs[0].1 {
+                                Some(pl) => self.bind_args_from_pl(c, pl, scope, env),
+                                None => Env::default(),
+                            };
+                            (self.classes[c].scope, ce)
+                        }
+                        Found::Typedef(t, s) => {
+                            let info = self.resolve_typedef(t, s, env, 1);
+                            let Resolved::Class(c) = info.resolved else { return None };
+                            (self.classes[c].scope, info.args)
+                        }
+                        _ => return None,
+                    }
+                };
+                for (k, &(seg, pl)) in segs[1..].iter().enumerate() {
+                    let last = k == segs.len() - 2;
+                    let f = self.lookup_in(seg, cur_scope, 1)?;
+                    if last {
+                        let out_env = match (&f, pl) {
+                            (Found::Class(c), Some(p)) => self.bind_args_from_pl(*c, p, scope, env),
+                            _ => cur_env,
+                        };
+                        return Some((f, out_env));
+                    }
+                    match f {
+                        Found::Class(c) => {
+                            cur_scope = self.classes[c].scope;
+                            cur_env = match pl {
+                                Some(p) => self.bind_args_from_pl(c, p, scope, env),
+                                None => Env::default(),
+                            };
+                        }
+                        Found::Typedef(t, s) => {
+                            let info = self.resolve_typedef(t, s, &cur_env, 1);
+                            let Resolved::Class(c) = info.resolved else { return None };
+                            cur_scope = self.classes[c].scope;
+                            cur_env = info.args;
+                        }
+                        _ => return None,
+                    }
+                }
+                None
+            }
+        }
+    }
+
     pub(crate) fn lookup_type_pub(&self, dt: NodeRef, scope: usize) -> Option<Found> {
         self.lookup_type(dt, scope)
     }
 
     pub(crate) fn lookup_type(&self, dt: NodeRef, scope: usize) -> Option<Found> {
+        let segs = self.type_path_segments(dt);
+        if !segs.is_empty() {
+            let path: Vec<&str> = segs.into_iter().map(|(s, _)| s).collect();
+            return match path.len() {
+                0 => None,
+                1 => self.lookup(path[0], scope, 0),
+                _ => self.lookup_path(&path, scope, 0),
+            };
+        }
         let toks = self.toks_of(dt);
         let path: Vec<&str> =
             toks.iter().take_while(|t| **t != "#" && **t != "[").filter(|t| **t != "::").copied().collect();
@@ -232,7 +458,14 @@ impl<'t> Builder<'t> {
         depth: usize,
     ) -> Option<CVal> {
         let v = match (env.get(name), self.scopes[s].kind) {
-            (Some(b), ScopeKind::Class(_)) => self.eval(b.node, b.scope, &b.env, depth + 1)?,
+            (Some(b), ScopeKind::Class(_)) => {
+                let saved = b.vals.clone().map(|v| self.inst.replace(v));
+                let r = self.eval(b.node, b.scope, &b.env, depth + 1);
+                if let Some(sv) = saved {
+                    *self.inst.borrow_mut() = sv;
+                }
+                r?
+            }
             _ => match dt {
                 Some(d) => return self.eval_typed(val?, packed::Ty::of(d, s), s, env, depth + 1),
                 None => self.eval(val?, s, env, depth + 1)?,
@@ -488,7 +721,11 @@ impl<'t> Builder<'t> {
             ParenExpr => self.eval(*kids.first()?, scope, env, depth + 1),
             CastExpr => {
                 let target = *kids.first()?;
-                let a = self.eval(*kids.get(1)?, scope, env, depth + 1)?;
+                let inner = *kids.get(1)?;
+                if self.kind(inner) == AssignPattern {
+                    return self.eval_cast_assign_pattern(target, inner, scope, env, depth + 1);
+                }
+                let a = self.eval(inner, scope, env, depth + 1)?;
                 let toks = self.toks_of(target);
                 match toks.as_slice() {
                     ["signed"] => Some(a.cast(a.w, true)),
@@ -496,6 +733,19 @@ impl<'t> Builder<'t> {
                     ["const"] => Some(a),
                     [kw] if INT_TYPES.contains(kw) => {
                         let (w, s) = int_width(kw);
+                        Some(a.cast(w, s))
+                    }
+                    _ if self.kind(target) == TypeExpr => {
+                        let dt = self.child(target, DataType)?;
+                        let (w, s) = self.int_shape(dt, scope, env, depth + 1).or_else(|| {
+                            self.rtl_data_type(dt, scope, env, None, depth + 1).integral_shape().map(|(w, s, _)| (w, s))
+                        })?;
+                        Some(a.cast(w, s))
+                    }
+                    _ if toks.first() == Some(&"type") && toks.get(1) == Some(&"(") => {
+                        let arg = self.children(target).into_iter().next()?;
+                        let rty = self.rtl_type_of_type_op(arg, scope, env, None, depth + 1);
+                        let (w, s, _) = rty.integral_shape()?;
                         Some(a.cast(w, s))
                     }
                     _ if matches!(self.kind(target), NameExpr | ScopedExpr)
@@ -666,7 +916,7 @@ impl<'t> Builder<'t> {
     }
 
     /// The type of a signal of the instance being elaborated, or of a member/element of one.
-    fn signal_type(&self, e: NodeRef, scope: usize, env: &Env, depth: usize) -> Option<RtlType> {
+    pub(crate) fn signal_type(&self, e: NodeRef, scope: usize, env: &Env, depth: usize) -> Option<RtlType> {
         if self.sig_off.get() > 0 || depth > 64 {
             return None;
         }
@@ -1654,7 +1904,9 @@ fn body_is_expr(k: SyntaxKind) -> bool {
             | SelectExpr
             | CallExpr
             | ConcatExpr
+            | AssignPattern
             | CastExpr
+            | TypeExpr
     )
 }
 

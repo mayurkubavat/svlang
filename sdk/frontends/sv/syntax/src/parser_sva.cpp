@@ -7,31 +7,14 @@
 namespace sv::syntax::detail {
 
 Status Parser::ParseSvaSeqSteps(std::vector<SvaSeqStep>& out) {
-  auto parse_delay = [&](uint32_t& d_min, uint32_t& d_max) -> Status {
-    if (Match(TokenKind::kLBracket)) {
-      const Token t0 = Advance();
-      d_min = static_cast<uint32_t>(std::strtoul(t0.text.c_str(), nullptr, 10));
-      SV_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':'"));
-      if (Match(TokenKind::kDollar)) {
-        d_max = d_min + 64u;
-      } else {
-        const Token t1 = Advance();
-        d_max = static_cast<uint32_t>(std::strtoul(t1.text.c_str(), nullptr, 10));
-      }
-      SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
-    } else {
-      const Token t0 = Advance();
-      d_min = static_cast<uint32_t>(std::strtoul(t0.text.c_str(), nullptr, 10));
-      d_max = d_min;
-    }
-    return OkStatus();
-  };
-
-  auto parse_one_step = [&](uint32_t min_d, uint32_t max_d) -> Status {
+  auto parse_one_step = [&](uint32_t min_d, uint32_t max_d, ExprPtr min_e,
+                            ExprPtr max_e) -> Status {
     SV_ASSIGN_OR_RETURN(ExprPtr e, ParseExpr());
     SvaSeqStep step;
     step.min_delay = min_d;
     step.max_delay = max_d;
+    step.min_delay_expr = std::move(min_e);
+    step.max_delay_expr = std::move(max_e);
     step.expr = std::move(e);
     out.push_back(std::move(step));
     return OkStatus();
@@ -39,15 +22,20 @@ Status Parser::ParseSvaSeqSteps(std::vector<SvaSeqStep>& out) {
 
   uint32_t init_min = 0;
   uint32_t init_max = 0;
+  ExprPtr init_min_e;
+  ExprPtr init_max_e;
   if (Match(TokenKind::kDoubleHash)) {
-    SV_RETURN_IF_ERROR(parse_delay(init_min, init_max));
+    SV_RETURN_IF_ERROR(ParseSvaDelayRange(init_min, init_max, init_min_e, init_max_e));
   }
-  SV_RETURN_IF_ERROR(parse_one_step(init_min, init_max));
+  SV_RETURN_IF_ERROR(
+      parse_one_step(init_min, init_max, std::move(init_min_e), std::move(init_max_e)));
   while (Match(TokenKind::kDoubleHash)) {
     uint32_t d_min = 0;
     uint32_t d_max = 0;
-    SV_RETURN_IF_ERROR(parse_delay(d_min, d_max));
-    SV_RETURN_IF_ERROR(parse_one_step(d_min, d_max));
+    ExprPtr min_e;
+    ExprPtr max_e;
+    SV_RETURN_IF_ERROR(ParseSvaDelayRange(d_min, d_max, min_e, max_e));
+    SV_RETURN_IF_ERROR(parse_one_step(d_min, d_max, std::move(min_e), std::move(max_e)));
   }
   return OkStatus();
 }

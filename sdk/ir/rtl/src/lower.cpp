@@ -113,6 +113,7 @@ class RtlLowerer {
     bool is_net = false;
     uint32_t packed_elem_width = 0;
     std::vector<std::pair<int32_t, int32_t>> packed_dims;
+    std::vector<sema::ResolvedUnpackedDim> unpacked_dims;
     std::vector<sema::ResolvedStructField> struct_fields;
     PortDir port_dir = PortDir::kNone;
     ValueId value = ValueId::Invalid();
@@ -274,12 +275,19 @@ class RtlLowerer {
       info.is_net = (s.type.net_kind != syntax::NetKind::kNone);
       info.packed_elem_width = s.type.packed_elem_width;
       info.packed_dims = s.type.packed_dims;
+      info.unpacked_dims = s.unpacked_dims;
       info.struct_fields = s.type.struct_fields;
       info.port_dir = s.port_dir;
       info.loc = s.loc;
 
       if (!s.unpacked_dims.empty() && s.unpacked_dims[0].count > 0) {
-        const uint32_t depth = s.unpacked_dims[0].count;
+        uint64_t total_depth = 1u;
+        for (const sema::ResolvedUnpackedDim& ud : s.unpacked_dims) {
+          if (ud.count > 0u) {
+            total_depth *= ud.count;
+          }
+        }
+        const auto depth = static_cast<uint32_t>(std::max<uint64_t>(1u, total_depth));
         const uint32_t aw = CeilLog2(depth);
         info.mem_id = nl_.AddMemory(key, aw, info.width, depth, s.loc);
         info.mem_depth = depth;
@@ -339,6 +347,12 @@ class RtlLowerer {
             }
           } else if constexpr (std::is_same_v<T, AssignStmt>) {
             CollectLhsBaseNames(node.lhs.get(), out);
+          } else if constexpr (std::is_same_v<T, ExprStmt>) {
+            if (node.expr != nullptr) {
+              if (const auto* ae = std::get_if<AssignExpr>(&node.expr->node); ae != nullptr) {
+                CollectLhsBaseNames(ae->lhs.get(), out);
+              }
+            }
           } else if constexpr (std::is_same_v<T, IfStmt>) {
             CollectAssignedLhsNames(node.then_branch.get(), out);
             CollectAssignedLhsNames(node.else_branch.get(), out);
@@ -346,7 +360,7 @@ class RtlLowerer {
             for (const CaseItem& ci : node.items) {
               CollectAssignedLhsNames(ci.body.get(), out);
             }
-          } else if constexpr (std::is_same_v<T, ForStmt>) {
+          } else if constexpr (std::is_same_v<T, ForStmt> || std::is_same_v<T, ForeachStmt>) {
             CollectAssignedLhsNames(node.body.get(), out);
           } else if constexpr (std::is_same_v<T, EventCtrlStmt>) {
             CollectAssignedLhsNames(node.body.get(), out);
@@ -367,6 +381,8 @@ class RtlLowerer {
       CollectLhsBaseNames(sl->base.get(), out);
     } else if (const auto* idx = std::get_if<IndexExpr>(&e->node); idx != nullptr) {
       CollectLhsBaseNames(idx->base.get(), out);
+    } else if (const auto* mem = std::get_if<MemberExpr>(&e->node); mem != nullptr) {
+      CollectLhsBaseNames(mem->base.get(), out);
     } else if (const auto* cat = std::get_if<ConcatExpr>(&e->node); cat != nullptr) {
       for (const ExprPtr& el : cat->elements) {
         CollectLhsBaseNames(el.get(), out);
@@ -389,6 +405,12 @@ class RtlLowerer {
             }
           } else if constexpr (std::is_same_v<T, AssignStmt>) {
             CollectLhsExprRanges(inst, node.lhs.get(), out);
+          } else if constexpr (std::is_same_v<T, ExprStmt>) {
+            if (node.expr != nullptr) {
+              if (const auto* ae = std::get_if<AssignExpr>(&node.expr->node); ae != nullptr) {
+                CollectLhsExprRanges(inst, ae->lhs.get(), out);
+              }
+            }
           } else if constexpr (std::is_same_v<T, IfStmt>) {
             CollectAssignedLhsRanges(inst, node.then_branch.get(), out);
             CollectAssignedLhsRanges(inst, node.else_branch.get(), out);
@@ -396,7 +418,7 @@ class RtlLowerer {
             for (const CaseItem& ci : node.items) {
               CollectAssignedLhsRanges(inst, ci.body.get(), out);
             }
-          } else if constexpr (std::is_same_v<T, ForStmt>) {
+          } else if constexpr (std::is_same_v<T, ForStmt> || std::is_same_v<T, ForeachStmt>) {
             CollectAssignedLhsRanges(inst, node.body.get(), out);
           } else if constexpr (std::is_same_v<T, EventCtrlStmt>) {
             CollectAssignedLhsRanges(inst, node.body.get(), out);
@@ -950,7 +972,11 @@ class RtlLowerer {
             SV_ASSIGN_OR_RETURN(rhs_v, ResolveSignalValue(drv->source_key, drv->loc));
           } else {
             GenCtxGuard guard(cur_gen_ctx_, drv->gen_ctx);
-            SV_ASSIGN_OR_RETURN(rhs_v, LowerExpr(*drv->inst, drv->rhs, {}));
+            const SignalInfo* prev_tgt = cur_target_sig_;
+            cur_target_sig_ = &si;
+            auto rv = LowerExpr(*drv->inst, drv->rhs, {});
+            cur_target_sig_ = prev_tgt;
+            SV_ASSIGN_OR_RETURN(rhs_v, std::move(rv));
           }
           base_val = nl_.Resize(rhs_v, si.width, si.is_signed, drv->loc);
         } else {
@@ -1205,9 +1231,29 @@ class RtlLowerer {
           } else if constexpr (std::is_same_v<T, EventCtrlStmt>) {
             return ExecStmt(inst, node.body.get(), path_cond, env, is_seq, clk);
           } else if constexpr (std::is_same_v<T, AssignStmt>) {
-            SV_ASSIGN_OR_RETURN(ValueId rhs_v, LowerExpr(inst, node.rhs.get(), env));
+            const SignalInfo* prev_tgt = cur_target_sig_;
+            if (node.lhs != nullptr) {
+              if (const auto* lid = std::get_if<IdentExpr>(&node.lhs->node); lid != nullptr) {
+                if (const auto sit = signals_.find(ResolveScopedKey(inst, lid->name));
+                    sit != signals_.end()) {
+                  cur_target_sig_ = &sit->second;
+                }
+              }
+            }
+            auto rhs_res = LowerExpr(inst, node.rhs.get(), env);
+            cur_target_sig_ = prev_tgt;
+            SV_ASSIGN_OR_RETURN(ValueId rhs_v, std::move(rhs_res));
             return AssignLhs(inst, node.lhs.get(), rhs_v, node.compound_op, path_cond, env, is_seq,
                              clk, stmt->loc);
+          } else if constexpr (std::is_same_v<T, ExprStmt>) {
+            if (node.expr != nullptr) {
+              if (const auto* ae = std::get_if<AssignExpr>(&node.expr->node); ae != nullptr) {
+                SV_ASSIGN_OR_RETURN(ValueId rhs_v, LowerExpr(inst, ae->rhs.get(), env));
+                return AssignLhs(inst, ae->lhs.get(), rhs_v, ae->compound_op, path_cond, env,
+                                 is_seq, clk, stmt->loc);
+              }
+            }
+            return OkStatus();
           } else if constexpr (std::is_same_v<T, IfStmt>) {
             SV_ASSIGN_OR_RETURN(ValueId c_raw, LowerExpr(inst, node.cond.get(), env));
             const ValueId cond = nl_.ToBool(c_raw, stmt->loc);
@@ -1286,10 +1332,12 @@ class RtlLowerer {
           } else if constexpr (std::is_same_v<T, ForStmt>) {
             // Static constant-bounded `for` unrolling.
             auto loop_env = env;
+            const auto saved_loop_consts = active_loop_consts_;
             std::unordered_map<std::string, int64_t> loop_consts;
             for (const VarDecl& iv : node.init_vars) {
               const int64_t v = TryEvalConstI64(inst, iv.init.get()).value_or(0);
               loop_consts[iv.name] = v;
+              active_loop_consts_[iv.name] = v;
               loop_env[iv.name] = nl_.AddConstU64(32, static_cast<uint64_t>(v), true, iv.loc);
             }
             for (const StmtPtr& is : node.init_stmts) {
@@ -1297,6 +1345,7 @@ class RtlLowerer {
                 if (const auto* id = std::get_if<IdentExpr>(&as->lhs->node); id != nullptr) {
                   const int64_t v = TryEvalConstI64(inst, as->rhs.get()).value_or(0);
                   loop_consts[id->name] = v;
+                  active_loop_consts_[id->name] = v;
                   loop_env[id->name] = nl_.AddConstU64(32, static_cast<uint64_t>(v), true, is->loc);
                 }
               }
@@ -1308,10 +1357,103 @@ class RtlLowerer {
                   break;
                 }
               }
-              SV_RETURN_IF_ERROR(ExecStmt(inst, node.body.get(), path_cond, loop_env, is_seq, clk));
+              Status body_st = ExecStmt(inst, node.body.get(), path_cond, loop_env, is_seq, clk);
+              if (!body_st.has_value()) {
+                active_loop_consts_ = saved_loop_consts;
+                return body_st;
+              }
               for (const StmtPtr& ss : node.step_stmts) {
                 ApplyLoopStep(inst, ss.get(), loop_consts, loop_env);
               }
+              for (const auto& [k, v] : loop_consts) {
+                active_loop_consts_[k] = v;
+              }
+            }
+            active_loop_consts_ = saved_loop_consts;
+            for (auto& [k, v] : env) {
+              if (auto it = loop_env.find(k); it != loop_env.end()) {
+                v = it->second;
+              }
+            }
+            return OkStatus();
+          } else if constexpr (std::is_same_v<T, ForeachStmt>) {
+            // Static unrolling of `foreach (arr[i, j])` (IEEE §12.7.3).
+            std::vector<std::pair<int64_t, int64_t>> dims;
+            size_t leading_indices = 0;
+            const Expr* base_e = node.array_expr.get();
+            while (base_e != nullptr) {
+              if (const auto* ix = std::get_if<IndexExpr>(&base_e->node); ix != nullptr) {
+                ++leading_indices;
+                base_e = ix->base.get();
+              } else {
+                break;
+              }
+            }
+            if (base_e != nullptr) {
+              if (const auto* id = std::get_if<IdentExpr>(&base_e->node); id != nullptr) {
+                const std::string key = ResolveScopedKey(inst, id->name);
+                if (const auto sit = signals_.find(key); sit != signals_.end()) {
+                  const SignalInfo& si = sit->second;
+                  for (const sema::ResolvedUnpackedDim& ud : si.unpacked_dims) {
+                    if (ud.count > 0u) {
+                      dims.emplace_back(ud.left, ud.right);
+                    }
+                  }
+                  if (!si.packed_dims.empty()) {
+                    for (const auto& [hi, lo] : si.packed_dims) {
+                      dims.emplace_back(hi, lo);
+                    }
+                  } else if (si.width > 1u) {
+                    dims.emplace_back(si.msb, si.lsb);
+                  }
+                } else if (auto tbl = LookupArrayParamTable(inst, id->package_scope, id->name);
+                           tbl.has_value() && !tbl->elements.empty()) {
+                  dims.emplace_back(
+                      tbl->low_bound,
+                      tbl->low_bound + static_cast<int64_t>(tbl->elements.size()) - 1);
+                }
+              }
+            }
+            auto loop_env = env;
+            const auto saved_loop_consts = active_loop_consts_;
+            uint32_t total_iters = 0;
+            auto run_dim = [&](const auto& self, size_t d) -> Status {
+              if (d >= node.loop_vars.size()) {
+                if (++total_iters > opts_.max_loop_iters) {
+                  return OkStatus();
+                }
+                return ExecStmt(inst, node.body.get(), path_cond, loop_env, is_seq, clk);
+              }
+              const std::string& lvar = node.loop_vars[d];
+              if (lvar.empty()) {
+                // IEEE §12.7.3: omitted loop variable performs no iteration for this dimension,
+                // passing straight through to inner dimensions.
+                return self(self, d + 1u);
+              }
+              const size_t dim_idx = leading_indices + d;
+              if (dim_idx >= dims.size()) {
+                return OkStatus();
+              }
+              const int64_t left = dims[dim_idx].first;
+              const int64_t right = dims[dim_idx].second;
+              const int64_t step = (left <= right) ? 1 : -1;
+              for (int64_t v = left;; v += step) {
+                if (total_iters >= opts_.max_loop_iters) {
+                  break;
+                }
+                active_loop_consts_[lvar] = v;
+                loop_env[lvar] = nl_.AddConstU64(32, static_cast<uint64_t>(v), true, stmt->loc);
+                SV_RETURN_IF_ERROR(self(self, d + 1u));
+                if (v == right) {
+                  break;
+                }
+              }
+              return OkStatus();
+            };
+            Status st = run_dim(run_dim, 0u);
+            active_loop_consts_ = saved_loop_consts;
+            if (!st.has_value()) {
+              return st;
             }
             for (auto& [k, v] : env) {
               if (auto it = loop_env.find(k); it != loop_env.end()) {
@@ -1406,21 +1548,62 @@ class RtlLowerer {
       return OkStatus();
     }
     if (const auto* idx = std::get_if<IndexExpr>(&lhs->node); idx != nullptr) {
-      if (const auto* bid = std::get_if<IdentExpr>(&idx->base->node); bid != nullptr) {
-        const std::string key = ResolveScopedKey(inst, bid->name);
-        auto it = signals_.find(key);
-        if (it != signals_.end()) {
-          if (const auto mid = it->second.mem_id; mid.has_value()) {
-            SV_ASSIGN_OR_RETURN(ValueId addr_v, LowerExpr(inst, idx->index.get(), env));
-            Memory& mem = nl_.memories[mid->Index()];
-            mem.writes.push_back(MemWritePort{
-                .clock = clk,
-                .enable = path_cond,
-                .addr = nl_.Resize(addr_v, mem.addr_width, false, loc),
-                .data = nl_.Resize(rhs_v, mem.data_width, false, loc),
-                .loc = loc,
-            });
-            return OkStatus();
+      // Handle single- and multi-dimensional unpacked memory writes (`mem[i]` or `mem[i][j]`).
+      std::vector<const Expr*> idx_chain;
+      const Expr* cur = lhs;
+      while (cur != nullptr) {
+        if (const auto* ix = std::get_if<IndexExpr>(&cur->node); ix != nullptr) {
+          idx_chain.push_back(ix->index.get());
+          cur = ix->base.get();
+        } else {
+          break;
+        }
+      }
+      if (cur != nullptr) {
+        if (const auto* bid = std::get_if<IdentExpr>(&cur->node); bid != nullptr) {
+          const std::string key = ResolveScopedKey(inst, bid->name);
+          auto it = signals_.find(key);
+          if (it != signals_.end()) {
+            const SignalInfo& si = it->second;
+            if (const auto mid = si.mem_id; mid.has_value()) {
+              std::ranges::reverse(idx_chain);
+              const size_t n_unpacked = std::min(idx_chain.size(), si.unpacked_dims.size());
+              Memory& mem = nl_.memories[mid->Index()];
+              ValueId flat_addr = ValueId::Invalid();
+              if (n_unpacked == 1u && si.unpacked_dims[0].left == 0 &&
+                  si.unpacked_dims[0].right >= 0) {
+                SV_ASSIGN_OR_RETURN(flat_addr, LowerExpr(inst, idx_chain[0], env));
+              } else {
+                const uint32_t aw = std::max<uint32_t>(mem.addr_width, 32u);
+                flat_addr = nl_.AddConstU64(aw, 0u, false, loc);
+                for (size_t d = 0; d < n_unpacked; ++d) {
+                  const sema::ResolvedUnpackedDim& ud = si.unpacked_dims[d];
+                  SV_ASSIGN_OR_RETURN(ValueId iv, LowerExpr(inst, idx_chain[d], env));
+                  const ValueId iv_w = nl_.Resize(iv, aw, false, loc);
+                  ValueId norm = iv_w;
+                  if (ud.left != 0 || ud.left > ud.right) {
+                    const ValueId lc =
+                        nl_.AddConstU64(aw, static_cast<uint64_t>(ud.left), false, loc);
+                    norm = (ud.left <= ud.right)
+                               ? nl_.AddOp(NetOp::kSub, aw, false, {iv_w, lc}, loc)
+                               : nl_.AddOp(NetOp::kSub, aw, false, {lc, iv_w}, loc);
+                  }
+                  if (d > 0u) {
+                    const ValueId cnt = nl_.AddConstU64(aw, ud.count, false, loc);
+                    flat_addr = nl_.AddOp(NetOp::kMul, aw, false, {flat_addr, cnt}, loc);
+                  }
+                  flat_addr = nl_.AddOp(NetOp::kAdd, aw, false, {flat_addr, norm}, loc);
+                }
+              }
+              mem.writes.push_back(MemWritePort{
+                  .clock = clk,
+                  .enable = path_cond,
+                  .addr = nl_.Resize(flat_addr, mem.addr_width, false, loc),
+                  .data = nl_.Resize(rhs_v, mem.data_width, false, loc),
+                  .loc = loc,
+              });
+              return OkStatus();
+            }
           }
         }
       }
@@ -1616,6 +1799,73 @@ class RtlLowerer {
             }
             return nl_.AddConcat(std::move(rep), e->loc);
           } else if constexpr (std::is_same_v<T, IndexExpr>) {
+            // Check multi-dimensional or single-dimensional unpacked memory reads first.
+            {
+              std::vector<const Expr*> idx_chain;
+              const Expr* cur = e;
+              while (cur != nullptr) {
+                if (const auto* ix = std::get_if<IndexExpr>(&cur->node); ix != nullptr) {
+                  idx_chain.push_back(ix->index.get());
+                  cur = ix->base.get();
+                } else {
+                  break;
+                }
+              }
+              if (cur != nullptr) {
+                if (const auto* bid = std::get_if<IdentExpr>(&cur->node); bid != nullptr) {
+                  const std::string key = ResolveScopedKey(inst, bid->name);
+                  if (auto it = signals_.find(key);
+                      it != signals_.end() && it->second.mem_id.has_value()) {
+                    const SignalInfo& si = it->second;
+                    std::ranges::reverse(idx_chain);
+                    const size_t n_unpacked = std::min(idx_chain.size(), si.unpacked_dims.size());
+                    const Memory& mem = nl_.memories[si.mem_id->Index()];
+                    ValueId flat_addr = ValueId::Invalid();
+                    if (n_unpacked == 1u && si.unpacked_dims[0].left == 0 &&
+                        si.unpacked_dims[0].right >= 0) {
+                      SV_ASSIGN_OR_RETURN(flat_addr, LowerExpr(inst, idx_chain[0], env));
+                    } else {
+                      const uint32_t aw = std::max<uint32_t>(mem.addr_width, 32u);
+                      flat_addr = nl_.AddConstU64(aw, 0u, false, e->loc);
+                      for (size_t d = 0; d < n_unpacked; ++d) {
+                        const sema::ResolvedUnpackedDim& ud = si.unpacked_dims[d];
+                        SV_ASSIGN_OR_RETURN(ValueId iv, LowerExpr(inst, idx_chain[d], env));
+                        const ValueId iv_w = nl_.Resize(iv, aw, false, e->loc);
+                        ValueId norm = iv_w;
+                        if (ud.left != 0 || ud.left > ud.right) {
+                          const ValueId lc =
+                              nl_.AddConstU64(aw, static_cast<uint64_t>(ud.left), false, e->loc);
+                          norm = (ud.left <= ud.right)
+                                     ? nl_.AddOp(NetOp::kSub, aw, false, {iv_w, lc}, e->loc)
+                                     : nl_.AddOp(NetOp::kSub, aw, false, {lc, iv_w}, e->loc);
+                        }
+                        if (d > 0u) {
+                          const ValueId cnt = nl_.AddConstU64(aw, ud.count, false, e->loc);
+                          flat_addr = nl_.AddOp(NetOp::kMul, aw, false, {flat_addr, cnt}, e->loc);
+                        }
+                        flat_addr = nl_.AddOp(NetOp::kAdd, aw, false, {flat_addr, norm}, e->loc);
+                      }
+                    }
+                    ValueId word = nl_.AddMemRead(*si.mem_id, flat_addr, e->loc);
+                    // Handle any trailing packed bit/slice indices on the memory word.
+                    for (size_t d = n_unpacked; d < idx_chain.size(); ++d) {
+                      if (auto ci = TryEvalConstI64(inst, idx_chain[d]);
+                          ci.has_value() && *ci >= 0) {
+                        const auto bit = static_cast<uint32_t>(*ci);
+                        word = nl_.AddSlice(word, bit, bit, e->loc);
+                      } else {
+                        SV_ASSIGN_OR_RETURN(ValueId iv, LowerExpr(inst, idx_chain[d], env));
+                        const uint32_t ww = nl_.values[word.Index()].width;
+                        const ValueId sh =
+                            nl_.AddOp(NetOp::kLShr, ww, false, {word, nl_.Resize(iv, ww)}, e->loc);
+                        word = nl_.AddSlice(sh, 0u, 0u, e->loc);
+                      }
+                    }
+                    return word;
+                  }
+                }
+              }
+            }
             if (auto pr = ResolvePackedIndexRange(inst, e); pr.has_value()) {
               if (auto eit = env.find(pr->key); eit != env.end()) {
                 return nl_.AddSlice(eit->second, pr->hi, pr->lo, e->loc);
@@ -1629,13 +1879,6 @@ class RtlLowerer {
               return nl_.AddSlice(sig_v, pr->hi, pr->lo, e->loc);
             }
             if (const auto* bid = std::get_if<IdentExpr>(&node.base->node); bid != nullptr) {
-              const std::string key = ResolveScopedKey(inst, bid->name);
-              if (auto it = signals_.find(key); it != signals_.end()) {
-                if (it->second.mem_id.has_value()) {
-                  SV_ASSIGN_OR_RETURN(ValueId addr, LowerExpr(inst, node.index.get(), env));
-                  return nl_.AddMemRead(*it->second.mem_id, addr, e->loc);
-                }
-              }
               if (auto tbl = LookupArrayParamTable(inst, bid->package_scope, bid->name);
                   tbl.has_value() && !tbl->elements.empty()) {
                 if (auto ci = TryEvalConstI64(inst, node.index.get()); ci.has_value()) {
@@ -1749,17 +1992,342 @@ class RtlLowerer {
             return nl_.AddConstU64(1, 0, false, e->loc);
           } else if constexpr (std::is_same_v<T, CastExpr>) {
             SV_ASSIGN_OR_RETURN(ValueId v, LowerExpr(inst, node.operand.get(), env));
-            if (node.width_expr != nullptr) {
+            uint32_t dst_w = nl_.values[v.Index()].width;
+            bool dst_sg = nl_.values[v.Index()].is_signed;
+            bool has_target = false;
+            if (node.target_data_type != nullptr) {
+              const auto resolved = ResolveDataTypeWidthAndSign(inst, *node.target_data_type);
+              dst_w = resolved.first;
+              dst_sg = resolved.second;
+              has_target = true;
+            } else if (node.target_type == "signed") {
+              dst_sg = true;
+              has_target = true;
+            } else if (node.target_type == "unsigned") {
+              dst_sg = false;
+              has_target = true;
+            } else if (node.target_type == "byte") {
+              dst_w = 8u;
+              dst_sg = true;
+              has_target = true;
+            } else if (node.target_type == "shortint") {
+              dst_w = 16u;
+              dst_sg = true;
+              has_target = true;
+            } else if (node.target_type == "int" || node.target_type == "integer") {
+              dst_w = 32u;
+              dst_sg = true;
+              has_target = true;
+            } else if (node.target_type == "longint") {
+              dst_w = 64u;
+              dst_sg = true;
+              has_target = true;
+            } else if (node.target_type == "bit" || node.target_type == "logic") {
+              dst_w = 1u;
+              dst_sg = false;
+              has_target = true;
+            } else if (!node.target_type.empty()) {
+              if (const auto* rt = LookupTypedef(inst, node.package_scope, node.target_type);
+                  rt != nullptr) {
+                dst_w = std::max<uint32_t>(1u, rt->width);
+                dst_sg = rt->is_signed;
+                has_target = true;
+              } else if (auto pw = LookupParamI64(inst, node.package_scope, node.target_type);
+                         pw.has_value() && *pw > 0) {
+                dst_w = static_cast<uint32_t>(*pw);
+                has_target = true;
+              }
+            } else if (node.width_expr != nullptr) {
               if (auto w = TryEvalConstI64(inst, node.width_expr.get()); w.has_value() && *w > 0) {
-                return nl_.Resize(v, static_cast<uint32_t>(*w), nl_.values[v.Index()].is_signed,
-                                  e->loc);
+                dst_w = static_cast<uint32_t>(*w);
+                has_target = true;
               }
             }
+            if (has_target) {
+              return nl_.Resize(v, dst_w, dst_sg, e->loc);
+            }
             return v;
+          } else if constexpr (std::is_same_v<T, AssignPatternExpr>) {
+            return LowerAssignPattern(inst, node, env, cur_target_sig_, e->loc);
+          } else if constexpr (std::is_same_v<T, AssignExpr>) {
+            SV_ASSIGN_OR_RETURN(ValueId rv, LowerExpr(inst, node.rhs.get(), env));
+            if (node.compound_op.has_value()) {
+              SV_ASSIGN_OR_RETURN(ValueId lv, LowerExpr(inst, node.lhs.get(), env));
+              return LowerBinaryOp(*node.compound_op, lv, rv, e->loc);
+            }
+            return rv;
           }
           return nl_.AddConstU64(1, 0, false, e->loc);
         },
         e->node);
+  }
+
+  const sema::ResolvedType* LookupTypedef(const sema::ElaboratedInstance& inst,
+                                          std::string_view pkg_scope, std::string_view name) const {
+    if (!pkg_scope.empty()) {
+      if (const auto pit = design_.package_typedefs.find(std::string(pkg_scope));
+          pit != design_.package_typedefs.end()) {
+        if (const auto tit = pit->second.find(std::string(name)); tit != pit->second.end()) {
+          return &tit->second;
+        }
+      }
+      return nullptr;
+    }
+    if (const auto tit = inst.typedefs.find(std::string(name)); tit != inst.typedefs.end()) {
+      return &tit->second;
+    }
+    return nullptr;
+  }
+
+  std::optional<int64_t> LookupParamI64(const sema::ElaboratedInstance& inst,
+                                        std::string_view pkg_scope, std::string_view name) const {
+    if (!pkg_scope.empty()) {
+      if (const auto pit = design_.package_params.find(std::string(pkg_scope));
+          pit != design_.package_params.end()) {
+        if (const auto vit = pit->second.find(std::string(name)); vit != pit->second.end()) {
+          if (const auto* lv = std::get_if<Logic4>(&vit->second); lv != nullptr) {
+            if (const auto u = lv->ToU64(); u.has_value()) {
+              return static_cast<int64_t>(*u);
+            }
+          }
+        }
+      }
+      return std::nullopt;
+    }
+    if (const auto pit = inst.params.find(std::string(name)); pit != inst.params.end()) {
+      if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+        if (const auto u = lv->ToU64(); u.has_value()) {
+          return static_cast<int64_t>(*u);
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  std::pair<uint32_t, bool> ResolveDataTypeWidthAndSign(const sema::ElaboratedInstance& inst,
+                                                        const DataType& dt) const {
+    uint32_t base_w = 1u;
+    bool sg = dt.is_signed;
+    switch (dt.kind) {
+      case BaseTypeKind::kLogic:
+      case BaseTypeKind::kBit:
+        base_w = 1u;
+        break;
+      case BaseTypeKind::kByte:
+        base_w = 8u;
+        break;
+      case BaseTypeKind::kShortint:
+        base_w = 16u;
+        break;
+      case BaseTypeKind::kInt:
+      case BaseTypeKind::kInteger:
+        base_w = 32u;
+        break;
+      case BaseTypeKind::kLongint:
+      case BaseTypeKind::kTime:
+      case BaseTypeKind::kReal:
+        base_w = 64u;
+        break;
+      case BaseTypeKind::kNamed:
+        if (const auto* rt = LookupTypedef(inst, dt.package_name, dt.type_name); rt != nullptr) {
+          base_w = std::max<uint32_t>(1u, rt->width);
+          sg = rt->is_signed;
+        }
+        break;
+      default:
+        base_w = 32u;
+        break;
+    }
+    uint32_t total = base_w;
+    if (!dt.packed_dims.empty()) {
+      if (dt.kind == BaseTypeKind::kLogic || dt.kind == BaseTypeKind::kBit) {
+        total = 1u;
+      }
+      for (const RangeDim& d : dt.packed_dims) {
+        if (d.kind == RangeDim::Kind::kRange && d.msb != nullptr && d.lsb != nullptr) {
+          const auto hi = TryEvalConstI64(inst, d.msb.get());
+          const auto lo = TryEvalConstI64(inst, d.lsb.get());
+          if (hi.has_value() && lo.has_value()) {
+            total *= static_cast<uint32_t>(std::abs(*hi - *lo) + 1);
+          }
+        } else if (d.kind == RangeDim::Kind::kSize && d.msb != nullptr) {
+          if (const auto sz = TryEvalConstI64(inst, d.msb.get()); sz.has_value() && *sz > 0) {
+            total *= static_cast<uint32_t>(*sz);
+          }
+        }
+      }
+    }
+    return {std::max<uint32_t>(1u, total), sg};
+  }
+
+  Result<ValueId> LowerAssignPatternFields(const sema::ElaboratedInstance& inst,
+                                           const AssignPatternExpr& pat,
+                                           const std::unordered_map<std::string, ValueId>& env,
+                                           const std::vector<sema::ResolvedStructField>& fields,
+                                           SourceLoc loc) {
+    std::vector<ValueId> vals(fields.size(), ValueId::Invalid());
+    // Apply `default:` first if present.
+    for (const PatternItem& item : pat.items) {
+      if (item.key.has_value() && *item.key == "default" && item.value != nullptr) {
+        SV_ASSIGN_OR_RETURN(ValueId dv, LowerExpr(inst, item.value.get(), env));
+        for (size_t i = 0; i < fields.size(); ++i) {
+          const uint32_t fw = std::max<uint32_t>(1u, fields[i].width);
+          vals[i] = nl_.Resize(dv, fw, fields[i].is_signed, loc);
+        }
+        break;
+      }
+    }
+    size_t pos_idx = 0;
+    for (const PatternItem& item : pat.items) {
+      if (item.value == nullptr || (item.key.has_value() && *item.key == "default")) {
+        continue;
+      }
+      std::optional<size_t> fidx;
+      if (item.key.has_value()) {
+        const std::string& key_name = item.key.value();
+        for (size_t i = 0; i < fields.size(); ++i) {
+          if (fields[i].name == key_name) {
+            fidx = i;
+            break;
+          }
+        }
+      } else if (pos_idx < fields.size()) {
+        fidx = pos_idx++;
+      }
+      if (!fidx.has_value()) {
+        continue;
+      }
+      const sema::ResolvedStructField& f = fields[*fidx];
+      const uint32_t fw = std::max<uint32_t>(1u, f.width);
+      ValueId fv = ValueId::Invalid();
+      if (const auto* nested = std::get_if<AssignPatternExpr>(&item.value->node);
+          nested != nullptr && !f.sub_fields.empty()) {
+        SV_ASSIGN_OR_RETURN(fv, LowerAssignPatternFields(inst, *nested, env, f.sub_fields, loc));
+      } else {
+        SV_ASSIGN_OR_RETURN(fv, LowerExpr(inst, item.value.get(), env));
+      }
+      vals[*fidx] = nl_.Resize(fv, fw, f.is_signed, loc);
+    }
+    for (size_t i = 0; i < fields.size(); ++i) {
+      if (!vals[i].IsValid()) {
+        vals[i] =
+            nl_.AddConstU64(std::max<uint32_t>(1u, fields[i].width), 0u, fields[i].is_signed, loc);
+      }
+    }
+    return vals.size() == 1u ? vals[0] : nl_.AddConcat(std::move(vals), loc);
+  }
+
+  Result<ValueId> LowerAssignPattern(const sema::ElaboratedInstance& inst,
+                                     const AssignPatternExpr& pat,
+                                     const std::unordered_map<std::string, ValueId>& env,
+                                     const SignalInfo* hint_sig, SourceLoc loc) {
+    const std::vector<sema::ResolvedStructField>* fields = nullptr;
+    uint32_t target_w = 0u;
+    uint32_t elem_w = 0u;
+    bool target_sg = false;
+
+    if (!pat.target_type.empty()) {
+      if (const auto* rt = LookupTypedef(inst, pat.package_scope, pat.target_type); rt != nullptr) {
+        target_w = rt->width;
+        elem_w = rt->packed_elem_width;
+        target_sg = rt->is_signed;
+        if (!rt->struct_fields.empty()) {
+          fields = &rt->struct_fields;
+        }
+      }
+    } else if (pat.target_data_type != nullptr) {
+      const auto resolved = ResolveDataTypeWidthAndSign(inst, *pat.target_data_type);
+      target_w = resolved.first;
+      target_sg = resolved.second;
+    } else if (hint_sig != nullptr) {
+      target_w = hint_sig->width;
+      elem_w = hint_sig->packed_elem_width;
+      target_sg = hint_sig->is_signed;
+      if (!hint_sig->struct_fields.empty()) {
+        fields = &hint_sig->struct_fields;
+      }
+    }
+
+    if (fields != nullptr && !fields->empty()) {
+      return LowerAssignPatternFields(inst, pat, env, *fields, loc);
+    }
+
+    if (elem_w > 0u && target_w >= elem_w) {
+      const uint32_t count = target_w / elem_w;
+      std::vector<ValueId> elems(count, ValueId::Invalid());
+      for (const PatternItem& item : pat.items) {
+        if (item.key.has_value() && *item.key == "default" && item.value != nullptr) {
+          SV_ASSIGN_OR_RETURN(ValueId dv, LowerExpr(inst, item.value.get(), env));
+          const ValueId sized = nl_.Resize(dv, elem_w, target_sg, loc);
+          for (uint32_t i = 0; i < count; ++i) {
+            elems[i] = sized;
+          }
+          break;
+        }
+      }
+      size_t pos_idx = 0;
+      for (const PatternItem& item : pat.items) {
+        if (item.value == nullptr || (item.key.has_value() && *item.key == "default")) {
+          continue;
+        }
+        if (pos_idx >= count) {
+          break;
+        }
+        SV_ASSIGN_OR_RETURN(ValueId ev, LowerExpr(inst, item.value.get(), env));
+        elems[pos_idx++] = nl_.Resize(ev, elem_w, target_sg, loc);
+      }
+      for (uint32_t i = 0; i < count; ++i) {
+        if (!elems[i].IsValid()) {
+          elems[i] = nl_.AddConstU64(elem_w, 0u, target_sg, loc);
+        }
+      }
+      return elems.size() == 1u ? elems[0] : nl_.AddConcat(std::move(elems), loc);
+    }
+
+    // Check for `default:` on a scalar/vector pattern (`'{default: '0}`, `logic [7:0]'{default:
+    // 1'b1}`).
+    const uint32_t fill_w =
+        target_w > 0u ? target_w
+                      : static_cast<uint32_t>(std::max<int64_t>(
+                            1, pat.size_expr != nullptr
+                                   ? TryEvalConstI64(inst, pat.size_expr.get()).value_or(1)
+                                   : 1));
+    for (const PatternItem& item : pat.items) {
+      if (item.key.has_value() && *item.key == "default" && item.value != nullptr) {
+        SV_ASSIGN_OR_RETURN(ValueId dv, LowerExpr(inst, item.value.get(), env));
+        if (nl_.values[dv.Index()].width == 1u && fill_w > 1u) {
+          if (nl_.values[dv.Index()].kind == ValueKind::kConst) {
+            const Bit4 fill_b = nl_.values[dv.Index()].const_val.Bit(0);
+            Logic4 out(fill_w, target_sg);
+            for (uint32_t b = 0; b < fill_w; ++b) {
+              out.SetBit(b, fill_b);
+            }
+            return nl_.AddConst(std::move(out), loc);
+          }
+          std::vector<ValueId> rep(fill_w, dv);
+          return nl_.AddConcat(std::move(rep), loc);
+        }
+        return nl_.Resize(dv, fill_w, target_sg, loc);
+      }
+    }
+
+    std::vector<ValueId> parts;
+    parts.reserve(pat.items.size());
+    for (const PatternItem& item : pat.items) {
+      if (item.value == nullptr) {
+        continue;
+      }
+      SV_ASSIGN_OR_RETURN(ValueId ev, LowerExpr(inst, item.value.get(), env));
+      parts.push_back(ev);
+    }
+    if (parts.empty()) {
+      return nl_.AddConstU64(fill_w, 0u, target_sg, loc);
+    }
+    ValueId cat = parts.size() == 1u ? parts[0] : nl_.AddConcat(std::move(parts), loc);
+    if (target_w > 0u) {
+      cat = nl_.Resize(cat, target_w, target_sg, loc);
+    }
+    return cat;
   }
 
   ValueId LowerBinaryOp(BinaryOp op, ValueId lv, ValueId rv, SourceLoc loc) {
@@ -1977,8 +2545,14 @@ class RtlLowerer {
       return std::nullopt;
     }
     if (const auto* id = std::get_if<IdentExpr>(&e->node); id != nullptr) {
+      if (!id->package_scope.empty()) {
+        return LookupParamI64(inst, id->package_scope, id->name);
+      }
       if (auto vit = vars.find(id->name); vit != vars.end()) {
         return vit->second;
+      }
+      if (auto ait = active_loop_consts_.find(id->name); ait != active_loop_consts_.end()) {
+        return ait->second;
       }
       if (cur_gen_ctx_ != nullptr) {
         if (auto git = cur_gen_ctx_->params.find(id->name); git != cur_gen_ctx_->params.end()) {
@@ -2040,6 +2614,20 @@ class RtlLowerer {
           return std::nullopt;
       }
     }
+    if (const auto* c = std::get_if<CastExpr>(&e->node); c != nullptr) {
+      auto v = TryEvalConstI64WithVars(inst, c->operand.get(), vars);
+      if (!v.has_value()) {
+        return std::nullopt;
+      }
+      if (c->width_expr != nullptr) {
+        if (auto w = TryEvalConstI64WithVars(inst, c->width_expr.get(), vars);
+            w.has_value() && *w > 0 && *w < 64) {
+          const uint64_t mask = (uint64_t{1} << static_cast<uint32_t>(*w)) - 1u;
+          return static_cast<int64_t>(static_cast<uint64_t>(*v) & mask);
+        }
+      }
+      return v;
+    }
     return std::nullopt;
   }
 
@@ -2065,6 +2653,8 @@ class RtlLowerer {
   std::map<std::pair<std::string, uint32_t>, ValueId> resolved_bits_;
   std::set<std::pair<std::string, uint32_t>> resolving_bits_;
   const sema::GenerateContext* cur_gen_ctx_ = nullptr;
+  const SignalInfo* cur_target_sig_ = nullptr;
+  std::unordered_map<std::string, int64_t> active_loop_consts_;
 };
 
 }  // namespace

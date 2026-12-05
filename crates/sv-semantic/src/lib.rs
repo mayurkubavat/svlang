@@ -45,8 +45,8 @@ use sv_source::{Dialect, FileList, ProcessEnv};
 
 pub use crate::bigint::Int;
 pub use crate::elab_ir::{
-    ElabItem, ElabItemKind, ElaboratedDesign, Instance, InstanceId, PackageScope, PackedField, PortConn, PortDir,
-    RtlType, ScopeNode, ScopeSignal, Symbol, SymbolId, SymbolKind,
+    ElabItem, ElabItemKind, ElaboratedDesign, FieldDefault, Instance, InstanceId, PackageScope, PackedField, PortConn,
+    PortDir, RtlType, ScopeNode, ScopeSignal, Symbol, SymbolId, SymbolKind,
 };
 pub use crate::expr::{
     BinaryOp, BoundExpr, ExprArena, ExprBinder, ExprDiag, ExprId, ExprKind, InsideItem, LocalBinding, LocalId,
@@ -2229,10 +2229,15 @@ impl<'t> Builder<'t> {
         let Some(pl) = self.child(node, ParamList) else {
             return Env::default();
         };
+        self.bind_args_from_pl(c, pl, scope, env)
+    }
+
+    pub(crate) fn bind_args_from_pl(&self, c: usize, pl: NodeRef, scope: usize, env: &Env) -> Env {
         let Some(al) = self.child(pl, ArgList) else {
             return Env::default();
         };
         let params = &self.classes[c].params;
+        let captured_vals = Some(self.inst.borrow().clone());
         let mut map = HashMap::default();
         let mut pos = 0;
         for a in self.children(al) {
@@ -2251,7 +2256,7 @@ impl<'t> Builder<'t> {
                 continue;
             };
             if params.iter().any(|p| p.0 == name) {
-                map.insert(name, Bound { node: value, scope, env: env.clone(), vals: None });
+                map.insert(name, Bound { node: value, scope, env: env.clone(), vals: captured_vals.clone() });
             }
         }
         std::rc::Rc::new(map)

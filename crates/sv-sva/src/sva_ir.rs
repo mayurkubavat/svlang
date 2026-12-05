@@ -314,6 +314,8 @@ struct ActualSubst {
     expr_id: Option<ExprId>,
     /// Pre-bound SVA sequence/property value for direct sequence/property parameter references.
     sva_val: SvaValue,
+    /// `true` when the actual argument was the unbounded cycle-range token `$` (IEEE §16.8.1).
+    unbounded_dollar: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1743,19 +1745,33 @@ impl<'a> SvaBinder<'a> {
         if t.kind(act_node) == SyntaxKind::SequenceExpr {
             let sva_val =
                 self.bind_seq_or_prop(tree_idx, act_node, inst_id, scope_prefix, gen_consts, substs, depth)?;
-            return Some(ActualSubst { expr_id: None, sva_val });
+            return Some(ActualSubst { expr_id: None, sva_val, unbounded_dollar: false });
         }
-        // Check if `act_node` is a bare or scoped identifier referencing a formal parameter or named sequence/property.
+        // Check if `act_node` is `$`, a bare/scoped identifier referencing a formal parameter, or named sequence/property.
         if t.kind(act_node) == SyntaxKind::NameExpr {
             let raw = t.bare_text(act_node);
             let ident = raw.trim().strip_prefix('\\').unwrap_or(raw.trim());
+            if ident == "$" {
+                let loc = self.loc_of(tree_idx, act_node, inst_id, scope_prefix, gen_consts);
+                let dummy = self.arena.alloc(
+                    ExprKind::Const(CVal::new(1, false, 0)),
+                    RtlType::Integral { width: 1, signed: false, four_state: false },
+                    Some(CVal::new(1, false, 0)),
+                    loc,
+                );
+                return Some(ActualSubst {
+                    expr_id: None,
+                    sva_val: SvaValue::Seq(SeqExpr::Bool(dummy)),
+                    unbounded_dollar: true,
+                });
+            }
             if let Some(existing) = substs.get(ident) {
                 return Some(existing.clone());
             }
             if self.find_sva_decl(inst_id, scope_prefix, None, ident).is_some() {
                 let sva_val =
                     self.bind_leaf_operand(tree_idx, act_node, inst_id, scope_prefix, gen_consts, substs, depth)?;
-                return Some(ActualSubst { expr_id: None, sva_val });
+                return Some(ActualSubst { expr_id: None, sva_val, unbounded_dollar: false });
             }
         } else if t.kind(act_node) == SyntaxKind::ScopedExpr {
             let toks: Vec<&str> = t.token_range(act_node).into_iter().map(|ti| &*t.tokens[ti as usize].text).collect();
@@ -1764,7 +1780,7 @@ impl<'a> SvaBinder<'a> {
                 if self.find_sva_decl(inst_id, scope_prefix, Some(pkg), ident).is_some() {
                     let sva_val =
                         self.bind_leaf_operand(tree_idx, act_node, inst_id, scope_prefix, gen_consts, substs, depth)?;
-                    return Some(ActualSubst { expr_id: None, sva_val });
+                    return Some(ActualSubst { expr_id: None, sva_val, unbounded_dollar: false });
                 }
             }
         }
@@ -1779,7 +1795,11 @@ impl<'a> SvaBinder<'a> {
         self.diags.extend(b_diags);
         let expr_id = raw_expr?;
         let bool_id = cond_expr?;
-        Some(ActualSubst { expr_id: Some(expr_id), sva_val: SvaValue::Seq(SeqExpr::Bool(bool_id)) })
+        Some(ActualSubst {
+            expr_id: Some(expr_id),
+            sva_val: SvaValue::Seq(SeqExpr::Bool(bool_id)),
+            unbounded_dollar: false,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1982,21 +2002,30 @@ impl<'a> SvaBinder<'a> {
             };
             return Some(SvaClock { edge, signal, iff });
         }
-        // Bare `@cb` or `@clk`: `TimingControl` has a `NameExpr` child.
-        if let Some(ne) = t.child(tc, SyntaxKind::NameExpr) {
-            let name = t.bare_text(ne).trim().to_string();
-            let saved_diags = self.diags.len();
-            if let Some(ev_clk) = self.resolve_checker_event(inst_id, &name, clk_depth + 1) {
-                return Some(ev_clk);
-            }
-            if self.diags.len() > saved_diags {
-                return None;
-            }
-            if let Some(cb_clk) = self.resolve_named_clocking(inst_id, scope_prefix, gen_consts, &name, clk_depth + 1) {
-                return Some(cb_clk);
-            }
-            if self.diags.len() > saved_diags {
-                return None;
+        // Bare `@cb`, `@clk`, or `@u.clk`: `TimingControl` has a name/member/scoped/select child.
+        if let Some(ne) = t.children(tc).find(|&c| {
+            matches!(
+                t.kind(c),
+                SyntaxKind::NameExpr | SyntaxKind::MemberExpr | SyntaxKind::ScopedExpr | SyntaxKind::SelectExpr
+            )
+        }) {
+            if t.kind(ne) == SyntaxKind::NameExpr {
+                let name = t.bare_text(ne).trim().to_string();
+                let saved_diags = self.diags.len();
+                if let Some(ev_clk) = self.resolve_checker_event(inst_id, &name, clk_depth + 1) {
+                    return Some(ev_clk);
+                }
+                if self.diags.len() > saved_diags {
+                    return None;
+                }
+                if let Some(cb_clk) =
+                    self.resolve_named_clocking(inst_id, scope_prefix, gen_consts, &name, clk_depth + 1)
+                {
+                    return Some(cb_clk);
+                }
+                if self.diags.len() > saved_diags {
+                    return None;
+                }
             }
             let signal = self.bind_self_expr(tree_idx, ne, inst_id, scope_prefix, gen_consts, substs)?;
             return Some(SvaClock { edge: SvaEdge::AnyEdge, signal, iff: None });
@@ -2117,6 +2146,9 @@ impl<'a> SvaBinder<'a> {
                 self.err(loc, "missing upper cycle bound in '##[min:max]'");
                 return None;
             };
+            if self.is_unbounded_bound_node(tree_idx, k1, substs) {
+                return Some(CycleRange::unbounded(min));
+            }
             let max = self.eval_delay_bound_node(tree_idx, k1, inst_id, scope_prefix, gen_consts, substs)?;
             if max < min {
                 self.err(loc, format!("SVA cycle delay range [{min}:{max}] has max < min"));
@@ -2125,6 +2157,22 @@ impl<'a> SvaBinder<'a> {
             return Some(CycleRange { min, max: CycleBound::Const(max) });
         }
         Some(CycleRange::exact(min))
+    }
+
+    fn is_unbounded_bound_node(&self, tree_idx: usize, mut node: NodeId, substs: &FxMap<String, ActualSubst>) -> bool {
+        let t = self.tree(tree_idx);
+        while t.kind(node) == SyntaxKind::ParenExpr {
+            let Some(inner) = Self::expr_kids(t, node).into_iter().next() else {
+                return false;
+            };
+            node = inner;
+        }
+        if t.kind(node) == SyntaxKind::NameExpr {
+            let raw = t.bare_text(node);
+            let ident = raw.trim().strip_prefix('\\').unwrap_or(raw.trim());
+            return ident == "$" || substs.get(ident).is_some_and(|s| s.unbounded_dollar);
+        }
+        false
     }
 
     fn eval_delay_bound_node(
@@ -2137,13 +2185,25 @@ impl<'a> SvaBinder<'a> {
         substs: &FxMap<String, ActualSubst>,
     ) -> Option<u32> {
         let t = self.tree(tree_idx);
-        // `delay_value` in `sv-syntax` wraps `##PARAM` as `Literal` containing a `NameExpr` child.
+        // `delay_value` in `sv-syntax` wraps `##PARAM` / `##pkg::D` / `##u.D` as `Literal`
+        // containing a `NameExpr`, `ScopedExpr`, `MemberExpr`, or `SelectExpr` child.
         let target = if t.kind(node) == SyntaxKind::Literal {
-            t.child(node, SyntaxKind::NameExpr).unwrap_or(node)
+            t.children(node)
+                .find(|&c| {
+                    matches!(
+                        t.kind(c),
+                        SyntaxKind::NameExpr | SyntaxKind::ScopedExpr | SyntaxKind::MemberExpr | SyntaxKind::SelectExpr
+                    )
+                })
+                .unwrap_or(node)
         } else {
             node
         };
         let loc = self.loc_of(tree_idx, target, inst_id, scope_prefix, gen_consts);
+        if self.is_unbounded_bound_node(tree_idx, target, substs) {
+            self.err(loc, "'$' (unbounded) is only legal as the upper bound of a cycle range");
+            return None;
+        }
         let e = self.bind_self_expr(tree_idx, target, inst_id, scope_prefix, gen_consts, substs)?;
         let Some(cv) = self.arena.get(e).cval.clone() else {
             self.err(loc, "SVA cycle count must be an elaboration-time constant");
@@ -2203,7 +2263,11 @@ impl<'a> SvaBinder<'a> {
             return Some(CycleRange::unbounded(min));
         }
         if own.contains(&":") {
-            let max = self.eval_delay_bound_node(tree_idx, *kids.get(1)?, inst_id, scope_prefix, gen_consts, substs)?;
+            let k1 = *kids.get(1)?;
+            if self.is_unbounded_bound_node(tree_idx, k1, substs) {
+                return Some(CycleRange::unbounded(min));
+            }
+            let max = self.eval_delay_bound_node(tree_idx, k1, inst_id, scope_prefix, gen_consts, substs)?;
             if max < min {
                 self.err(loc, format!("SVA repetition range [{min}:{max}] has max < min"));
                 return None;

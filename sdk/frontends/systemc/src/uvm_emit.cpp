@@ -310,7 +310,18 @@ void EmitConstraintItems(const std::vector<AstConstraintItem>& items, std::strin
           } else if constexpr (std::is_same_v<T, AstSolveOrder>) {
             out += sv::Format("{}// solve-before ordering preserved as metadata\n", indent);
           } else if constexpr (std::is_same_v<T, AstForeachConstraint>) {
-            out += sv::Format("{}// foreach ({}[{}])\n", indent, node.array_name, node.iter_var);
+            std::string vars;
+            if (!node.iter_vars.empty()) {
+              for (size_t i = 0; i < node.iter_vars.size(); ++i) {
+                if (i > 0u) {
+                  vars += ", ";
+                }
+                vars += node.iter_vars[i];
+              }
+            } else {
+              vars = node.iter_var;
+            }
+            out += sv::Format("{}// foreach ({}[{}])\n", indent, node.array_name, vars);
           }
         },
         item.node);

@@ -294,19 +294,36 @@ fn delay_value(p: &mut Parser) {
 fn hier_name(p: &mut Parser) {
     let m = p.start();
     p.bump();
+    let mut lhs = m.complete(p, NameExpr);
     loop {
-        if p.at_any(&[".", "::"]) {
+        if p.at(".") {
+            let m = lhs.precede(p);
             p.bump();
+            if p.at_ident() || p.nth_kind(0) == Some(sv_lexer::Kind::Keyword) {
+                p.bump();
+            } else {
+                p.error("expected a member name".into());
+            }
+            lhs = m.complete(p, MemberExpr);
+        } else if p.at("::") {
+            let m = lhs.precede(p);
             p.bump();
+            if p.at_ident() || p.nth_kind(0) == Some(sv_lexer::Kind::Keyword) {
+                p.bump();
+            } else {
+                p.error("expected a name after `::`".into());
+            }
+            lhs = m.complete(p, ScopedExpr);
         } else if p.at("[") {
+            let m = lhs.precede(p);
             p.bump();
             expr(p);
             p.expect("]");
+            lhs = m.complete(p, SelectExpr);
         } else {
             break;
         }
     }
-    m.complete(p, NameExpr);
 }
 
 /// `[edge] expr [iff expr] {(or | ,) ...}`, with parenthesized groups.
@@ -779,6 +796,16 @@ fn bins_select(p: &mut Parser, min_bp: u8) {
     bins_select_primary(p);
     let mut done = m.complete(p, BinsSelect);
     loop {
+        if p.at("?") && min_bp == 0 {
+            let m = done.precede(p);
+            p.bump();
+            crate::grammar::attributes(p);
+            expr(p);
+            p.expect(":");
+            bins_select(p, 0);
+            done = m.complete(p, CondExpr);
+            continue;
+        }
         let bp = match p.cur() {
             "||" => 1,
             "&&" => 2,

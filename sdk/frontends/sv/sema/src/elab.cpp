@@ -44,6 +44,7 @@ class Elaborator {
       } else if (const auto pit = pkg_envs_.find(pkg.name); pit != pkg_envs_.end()) {
         design.package_params.insert_or_assign(pkg.name, pit->second.params);
         design.package_enums.insert_or_assign(pkg.name, pit->second.enums);
+        design.package_typedefs.insert_or_assign(pkg.name, pit->second.typedefs);
       }
     }
 
@@ -326,12 +327,24 @@ class Elaborator {
   Status RegisterEnumConstants(const DataType& dt, uint32_t width, ScopeEnv& env) {
     int64_t next_val = 0;
     for (const EnumMemberDecl& em : dt.enum_members) {
+      Logic4 member_val;
       if (em.value != nullptr) {
-        SV_ASSIGN_OR_RETURN(const int64_t explicit_v, EvalConstI64(*em.value, env));
-        next_val = explicit_v;
+        SV_ASSIGN_OR_RETURN(const ConstValue cv, EvalConst(*em.value, env));
+        const auto* lv = std::get_if<Logic4>(&cv);
+        if (lv == nullptr) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kElaboration, "enum value must be an integral constant", em.value->loc));
+        }
+        member_val = lv->Resize(width, dt.is_signed);
+        if (const auto wide = member_val.Resize(64, member_val.IsSigned()).ToU64();
+            wide.has_value()) {
+          next_val = static_cast<int64_t>(*wide) + 1;
+        }
+      } else {
+        member_val = Logic4::FromI64(width, next_val, dt.is_signed);
+        ++next_val;
       }
-      env.enums.insert_or_assign(em.name, Logic4::FromI64(width, next_val, dt.is_signed));
-      ++next_val;
+      env.enums.insert_or_assign(em.name, std::move(member_val));
     }
     return OkStatus();
   }
@@ -935,12 +948,25 @@ class Elaborator {
         }
         int64_t next_val = 0;
         for (const EnumMemberDecl& em : dt.enum_members) {
+          Logic4 member_val;
           if (em.value != nullptr) {
-            SV_ASSIGN_OR_RETURN(const int64_t ev, EvalConstI64(*em.value, env));
-            next_val = ev;
+            SV_ASSIGN_OR_RETURN(const ConstValue cv, EvalConst(*em.value, env));
+            const auto* lv = std::get_if<Logic4>(&cv);
+            if (lv == nullptr) {
+              return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                                 "enum value must be an integral constant",
+                                                 em.value->loc));
+            }
+            member_val = lv->Resize(rt.width, rt.is_signed);
+            if (const auto wide = member_val.Resize(64, member_val.IsSigned()).ToU64();
+                wide.has_value()) {
+              next_val = static_cast<int64_t>(*wide) + 1;
+            }
+          } else {
+            member_val = Logic4::FromI64(rt.width, next_val, rt.is_signed);
+            ++next_val;
           }
-          rt.enum_members.emplace_back(em.name, Logic4::FromI64(rt.width, next_val, rt.is_signed));
-          ++next_val;
+          rt.enum_members.emplace_back(em.name, std::move(member_val));
         }
         break;
       }
@@ -1087,9 +1113,10 @@ class Elaborator {
               if (br != nullptr)
                 ScanStmtClassSpecs(*br, env);
             }
-          } else if constexpr (std::is_same_v<T, ForStmt> || std::is_same_v<T, WhileStmt> ||
-                               std::is_same_v<T, RepeatStmt> || std::is_same_v<T, ForeverStmt> ||
-                               std::is_same_v<T, DelayStmt> || std::is_same_v<T, EventCtrlStmt>) {
+          } else if constexpr (std::is_same_v<T, ForStmt> || std::is_same_v<T, ForeachStmt> ||
+                               std::is_same_v<T, WhileStmt> || std::is_same_v<T, RepeatStmt> ||
+                               std::is_same_v<T, ForeverStmt> || std::is_same_v<T, DelayStmt> ||
+                               std::is_same_v<T, EventCtrlStmt>) {
             if (node.body != nullptr)
               ScanStmtClassSpecs(*node.body, env);
           }

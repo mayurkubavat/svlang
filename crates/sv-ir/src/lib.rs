@@ -19,8 +19,8 @@ pub mod type_info;
 
 pub use cval::{BitState, CVal};
 pub use elab_ir::{
-    ElabItem, ElabItemKind, ElaboratedDesign, Instance, InstanceId, PackageScope, PackedField, PortConn, PortDir,
-    RtlType, ScopeNode, ScopeSignal, Symbol, SymbolId, SymbolKind,
+    ElabItem, ElabItemKind, ElaboratedDesign, FieldDefault, Instance, InstanceId, PackageScope, PackedField, PortConn,
+    PortDir, RtlType, ScopeNode, ScopeSignal, Symbol, SymbolId, SymbolKind,
 };
 pub use loc::{Loc, Locator};
 pub use type_info::TypeInfo;

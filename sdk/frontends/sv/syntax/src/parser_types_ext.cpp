@@ -38,11 +38,12 @@ Result<DataType> Parser::ParseUnionType() {
   DataType dt;
   dt.loc = tokens_[pos_ - 1].loc;
   bool is_tagged = false;
+  bool is_packed = false;
   while (true) {
     if (Match(TokenKind::kKwTagged)) {
       is_tagged = true;
     } else if (Match(TokenKind::kKwPacked)) {
-      // Optional `packed` qualifier.
+      is_packed = true;
     } else if (Check(TokenKind::kIdent) && Peek().text == "soft") {
       Advance();  // IEEE 1800-2023 §7.3.1 `union soft packed`
     } else if (Check(TokenKind::kKwSigned) || Check(TokenKind::kKwUnsigned)) {
@@ -52,15 +53,25 @@ Result<DataType> Parser::ParseUnionType() {
     }
   }
   dt.kind = is_tagged ? BaseTypeKind::kUnionTagged : BaseTypeKind::kUnionPacked;
+  dt.is_packed = is_packed;
   SV_RETURN_IF_ERROR(Expect(TokenKind::kLBrace, "'{'"));
   while (!AtEof() && !Check(TokenKind::kRBrace)) {
     SV_ASSIGN_OR_RETURN(DataType ftype, ParseDataType());
     do {
       const SourceLoc floc = Peek().loc;
       SV_ASSIGN_OR_RETURN(std::string fname, ExpectIdent("union field name"));
+      std::vector<RangeDim> field_unpacked;
+      SV_RETURN_IF_ERROR(ParseUnpackedDims(field_unpacked));
+      if (Check(TokenKind::kAssign)) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kCompile,
+            sv::Format("default member initializer not allowed on union field '{}'", fname),
+            Peek().loc));
+      }
       dt.struct_fields.push_back(StructFieldDecl{
           .type = std::make_unique<DataType>(CloneDataType(ftype)),
           .name = std::move(fname),
+          .unpacked_dims = std::move(field_unpacked),
           .loc = floc,
       });
     } while (Match(TokenKind::kComma));

@@ -77,8 +77,21 @@ fn names_declared_by_enum_ranges_patterns_and_crosses() {
          module m;\n typedef enum { A[2], C[3:4] } e1;\n int j = A1 + C4;\n\
          class K extends B #(enum {KA, KB}); endclass\n localparam int x = KB;\n\
          struct {int a; real b;} s;\n initial begin static int b = s matches '{a:.i, b:.r} ? i : 0; end\n\
-         covergroup cg; coverpoint j; X: cross j, j { function CrossQueueType f(); endfunction } endgroup\n\
+         covergroup cg; coverpoint j; X: cross j, j { function CrossQueueType f(); CrossValType v = '{1, 1}; f.push_back(v); endfunction bins b = (j > 0) ? f() : f(); } endgroup\n\
          int bad = A2;\nendmodule\n",
     );
     assert_eq!(e, ["use of undeclared identifier 'A2'"]);
+}
+
+#[test]
+fn unpacked_union_member_default_rejected_and_cross_ternary_parses() {
+    let e = errors(
+        "module m;\n\
+         typedef union { int a = 1; int b; } u_t;\n\
+         typedef struct { int a = 1; int b = 2; } s_t;\n\
+         u_t u;\n\
+         s_t s;\n\
+         endmodule\n",
+    );
+    assert_eq!(e, ["union member 'a' cannot have a default"]);
 }

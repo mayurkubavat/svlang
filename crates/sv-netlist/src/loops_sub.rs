@@ -424,6 +424,10 @@ impl<'a> DesignLowerer<'a> {
         let Some(dims) = self.resolve_foreach_dims(&arr_name, vars.len(), ctx, loc) else {
             return;
         };
+        // IEEE 1800-2023 §12.7.3: if all loop variables are omitted, no iteration is performed.
+        if vars.iter().all(|v| v.is_none()) {
+            return;
+        }
 
         let saved_decls = ctx.local_decls.clone();
         let saved_tdefs = ctx.local_typedefs.clone();
@@ -473,6 +477,13 @@ impl<'a> DesignLowerer<'a> {
             return;
         }
 
+        // IEEE 1800-2023 §12.7.3: when a loop variable is omitted (`foreach (arr[, j])`),
+        // no iteration is performed for that dimension.
+        let Some((nm, lid)) = &var_lids[depth] else {
+            self.run_foreach_dim(tree_idx, body, dims, var_lids, depth + 1, total_iters, ctx, loc);
+            return;
+        };
+
         let (left, right) = dims[depth];
         let step: i128 = if left <= right { 1 } else { -1 };
         let count = ((left - right).unsigned_abs() as usize) + 1;
@@ -483,15 +494,11 @@ impl<'a> DesignLowerer<'a> {
                 break;
             }
             let cur_i = left + (k as i128) * step;
-            if let Some((nm, lid)) = &var_lids[depth] {
-                let cv = CVal::new(32, true, cur_i);
-                let v = self.builder.alloc_const(cv.clone(), false, loc);
-                ctx.cur_locals.insert(*lid, ObjVal::Packed(v));
-                ctx.local_decls.insert(
-                    nm.clone(),
-                    LocalBinding { id: *lid, ty: idx_ty.clone(), packed_bounds: None, cval: Some(cv) },
-                );
-            }
+            let cv = CVal::new(32, true, cur_i);
+            let v = self.builder.alloc_const(cv.clone(), false, loc);
+            ctx.cur_locals.insert(*lid, ObjVal::Packed(v));
+            ctx.local_decls
+                .insert(nm.clone(), LocalBinding { id: *lid, ty: idx_ty.clone(), packed_bounds: None, cval: Some(cv) });
             self.run_foreach_dim(tree_idx, body, dims, var_lids, depth + 1, total_iters, ctx, loc);
         }
     }
@@ -518,18 +525,67 @@ impl<'a> DesignLowerer<'a> {
         };
 
         let resolved = lookup_direct(self, arr_name).or_else(|| {
-            let mut segs = arr_name.split('.');
-            let first = segs.next()?;
+            // Walk a path with `.field` and `[index]` steps (e.g. `arr[0].sub` or `s.arr[0]`).
+            let bytes = arr_name.as_bytes();
+            let mut pos = 0usize;
+            while pos < bytes.len() && bytes[pos] != b'.' && bytes[pos] != b'[' {
+                pos += 1;
+            }
+            let first = &arr_name[..pos];
             let (mut cur_ty, mut cur_pb) = lookup_direct(self, first)?;
-            for field in segs {
-                cur_pb = None;
-                cur_ty = match cur_ty {
-                    RtlType::UnpackedStruct { fields, .. } => fields.into_iter().find(|(n, _)| n == field)?.1,
-                    RtlType::PackedStruct { fields, .. } | RtlType::PackedUnion { fields, .. } => {
-                        fields.into_iter().find(|f| f.name == field)?.ty
+            while pos < bytes.len() {
+                if bytes[pos] == b'.' {
+                    pos += 1;
+                    let start = pos;
+                    while pos < bytes.len() && bytes[pos] != b'.' && bytes[pos] != b'[' {
+                        pos += 1;
                     }
-                    _ => return None,
-                };
+                    let field = &arr_name[start..pos];
+                    cur_pb = None;
+                    cur_ty = match cur_ty {
+                        RtlType::UnpackedStruct { fields, .. } => fields.into_iter().find(|(n, _)| n == field)?.1,
+                        RtlType::PackedStruct { fields, .. } | RtlType::PackedUnion { fields, .. } => {
+                            let pf = fields.into_iter().find(|f| f.name == field)?;
+                            cur_pb = pf.bounds;
+                            pf.ty
+                        }
+                        _ => return None,
+                    };
+                } else if bytes[pos] == b'[' {
+                    let mut depth = 0usize;
+                    while pos < bytes.len() {
+                        match bytes[pos] {
+                            b'[' => depth += 1,
+                            b']' => {
+                                depth -= 1;
+                                pos += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        pos += 1;
+                    }
+                    cur_ty = match cur_ty {
+                        RtlType::UnpackedArray { elem, dims } if dims.len() > 1 => {
+                            RtlType::UnpackedArray { elem, dims: dims[1..].to_vec() }
+                        }
+                        RtlType::UnpackedArray { elem, .. } => *elem,
+                        RtlType::PackedArray { elem, .. } => {
+                            cur_pb = None;
+                            *elem
+                        }
+                        RtlType::Integral { four_state, .. } => {
+                            cur_pb = None;
+                            RtlType::Integral { width: 1, signed: false, four_state }
+                        }
+                        _ => return None,
+                    };
+                } else {
+                    return None;
+                }
             }
             Some((cur_ty, cur_pb))
         });
@@ -1107,12 +1163,10 @@ fn split_for_header(t: &Tree, stmt: NodeId) -> (Vec<NodeId>, Option<NodeId>, Vec
 
 fn parse_foreach_header(t: &Tree, stmt: NodeId) -> Option<(String, Vec<Option<String>>)> {
     // `foreach` tokens directly on `stmt`: `foreach`, `(`, `<arr_path>`, `[`, `i`, `,`, `j`, `]`, `)`
-    let mut in_paren = false;
-    let mut in_bracket = false;
-    let mut arr_parts: Vec<&str> = Vec::new();
-    let mut vars: Vec<Option<String>> = Vec::new();
-    let mut cur_var: Option<String> = None;
-
+    // Note `<arr_path>` may itself contain indexed prefixes such as `arr[0].sub`.
+    let mut inner: Vec<&str> = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut started = false;
     for ch in &t.node(stmt).children {
         let Child::Token(ti) = *ch else { continue };
         let tok = &t.tokens[ti as usize];
@@ -1120,36 +1174,61 @@ fn parse_foreach_header(t: &Tree, stmt: NodeId) -> Option<(String, Vec<Option<St
             continue;
         }
         let txt = &*tok.text;
-        if !in_paren {
+        if !started {
             if txt == "(" {
-                in_paren = true;
+                started = true;
+                paren_depth = 1;
             }
             continue;
         }
-        if !in_bracket {
-            if txt == "[" {
-                in_bracket = true;
-            } else if txt == ")" {
+        match txt {
+            "(" => {
+                paren_depth += 1;
+                inner.push(txt);
+            }
+            ")" => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    break;
+                }
+                inner.push(txt);
+            }
+            _ => inner.push(txt),
+        }
+    }
+    let close = inner.iter().rposition(|&x| x == "]")?;
+    let mut bdepth = 0usize;
+    let mut open = None;
+    for i in (0..close).rev() {
+        match inner[i] {
+            "]" => bdepth += 1,
+            "[" if bdepth == 0 => {
+                open = Some(i);
                 break;
-            } else {
-                arr_parts.push(txt);
             }
-        } else if txt == "]" {
-            if !vars.is_empty() || cur_var.is_some() {
-                vars.push(cur_var.take());
-            }
-            break;
-        } else if txt == "," {
+            "[" => bdepth -= 1,
+            _ => {}
+        }
+    }
+    let open = open?;
+    if open == 0 {
+        return None;
+    }
+    let arr_path = inner[..open].concat();
+    let mut vars: Vec<Option<String>> = Vec::new();
+    let mut cur_var: Option<String> = None;
+    for &txt in &inner[open + 1..close] {
+        if txt == "," {
             vars.push(cur_var.take());
         } else {
             let clean = txt.strip_prefix('\\').unwrap_or(txt).to_string();
             cur_var = Some(clean);
         }
     }
-    if arr_parts.is_empty() {
-        return None;
+    if !vars.is_empty() || cur_var.is_some() {
+        vars.push(cur_var.take());
     }
-    Some((arr_parts.concat(), vars))
+    Some((arr_path, vars))
 }
 
 fn collect_all_array_dims(ty: &RtlType, packed_1d: Option<(i128, i128)>, out: &mut Vec<(i128, i128)>) {
@@ -1162,9 +1241,11 @@ fn collect_all_array_dims(ty: &RtlType, packed_1d: Option<(i128, i128)>, out: &m
             out.push((*left, *right));
             collect_all_array_dims(elem, None, out);
         }
-        _ if ty.is_packed() => {
-            if let Some(w) = ty.bit_width() {
-                out.push(packed_1d.unwrap_or(((w as i128) - 1, 0)));
+        RtlType::Integral { width, .. } => {
+            if let Some(bounds) = packed_1d {
+                out.push(bounds);
+            } else if *width > 1 {
+                out.push(((*width as i128) - 1, 0));
             }
         }
         _ => {}

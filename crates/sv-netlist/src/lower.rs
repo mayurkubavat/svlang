@@ -856,7 +856,20 @@ impl<'a> DesignLowerer<'a> {
                     self.slots[sidx].add_driver(0, w - 1, v, DriverKind::ContinuousAssign, sym.loc);
                 }
             }
-            let Some((init_tree, init_node)) = sym.init_node else { continue };
+            let Some((init_tree, init_node)) = sym.init_node else {
+                // Propagate unpacked struct member defaults to uninitialized variable declarations (IEEE §7.2.2).
+                if matches!(
+                    sym.kind,
+                    SymbolKind::Var | SymbolKind::Port { dir: PortDir::Output | PortDir::Inout, is_net: false }
+                ) {
+                    if let Some(slot) = self.sym_slots.get(&sid).cloned() {
+                        let ty = sym.ty.clone();
+                        let scope_prefix = sym.init_scope_prefix.clone();
+                        self.apply_type_defaults_to_slot(inst_id, &slot, &ty, &scope_prefix);
+                    }
+                }
+                continue;
+            };
             if matches!(sym.kind, SymbolKind::Port { dir: PortDir::Input, .. }) {
                 // Input port default value is stitched by `stitch_child_ports` when unconnected.
                 continue;
@@ -899,6 +912,38 @@ impl<'a> DesignLowerer<'a> {
         }
     }
 
+    fn apply_type_defaults_to_slot(&mut self, inst_id: InstanceId, slot: &ObjSlot, ty: &RtlType, scope_prefix: &str) {
+        match (slot, ty) {
+            (ObjSlot::Struct(sfields), RtlType::UnpackedStruct { is_union: false, fields, defaults, .. }) => {
+                for (idx, (fname, fslot)) in sfields.iter().enumerate() {
+                    let Some((_, fty)) = fields.iter().find(|(n, _)| n == fname) else { continue };
+                    if let Some(Some(def)) = defaults.get(idx) {
+                        if let Some(cv) = &def.cval {
+                            if fty.is_packed() {
+                                self.apply_const_init_to_slot(fslot, cv);
+                                continue;
+                            }
+                        }
+                        self.eval_decl_init_expr(inst_id, fslot, fty, def.expr.0, def.expr.1, scope_prefix);
+                    } else {
+                        self.apply_type_defaults_to_slot(inst_id, fslot, fty, scope_prefix);
+                    }
+                }
+            }
+            (ObjSlot::Elems { elems, .. }, RtlType::UnpackedArray { elem, dims }) if !dims.is_empty() => {
+                let sub_ty = if dims.len() > 1 {
+                    RtlType::UnpackedArray { elem: elem.clone(), dims: dims[1..].to_vec() }
+                } else {
+                    (**elem).clone()
+                };
+                for eslot in elems {
+                    self.apply_type_defaults_to_slot(inst_id, eslot, &sub_ty, scope_prefix);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn eval_decl_init_expr(
         &mut self,
         inst_id: InstanceId,
@@ -933,9 +978,9 @@ impl<'a> DesignLowerer<'a> {
         if let ExprKind::AssignPattern(entries) = &be.kind {
             match slot {
                 ObjSlot::Struct(fields) => {
-                    let ty_fields = match ty {
-                        RtlType::UnpackedStruct { fields: tf, .. } => tf.as_slice(),
-                        _ => &[],
+                    let (ty_fields, ty_defaults) = match ty {
+                        RtlType::UnpackedStruct { fields: tf, defaults: td, .. } => (tf.as_slice(), td.as_slice()),
+                        _ => (&[][..], &[][..]),
                     };
                     for (idx, (fname, fslot)) in fields.iter().enumerate() {
                         let fty = ty_fields.iter().find(|(n, _)| n == fname).map(|(_, t)| t).unwrap_or(&RtlType::Void);
@@ -945,6 +990,10 @@ impl<'a> DesignLowerer<'a> {
                             .or_else(|| entries.get(idx))
                         {
                             self.apply_bound_init_to_slot(arena, *sub_e, fslot, fty);
+                        } else if let Some(Some(def)) = ty_defaults.get(idx) {
+                            if let Some(cv) = &def.cval {
+                                self.apply_const_init_to_slot(fslot, cv);
+                            }
                         } else {
                             self.builder.unsup(be.loc, format!("missing field '{fname}' in declaration initializer"));
                         }
@@ -4641,20 +4690,9 @@ fn prescan_proc_node(
         SyntaxKind::LoopStmt => {
             let saved = locals.clone();
             if own_first_tok(t, node) == Some("foreach") {
-                for ch in &t.node(node).children {
-                    if let Child::Token(ti) = *ch {
-                        let tk = &t.tokens[ti as usize];
-                        if !tk.kind.is_trivia() {
-                            let s = tk.text.trim();
-                            if s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '\\')
-                                && s != "foreach"
-                            {
-                                // Add loop variable tokens after `[`
-                            }
-                        }
-                    }
-                }
-                let mut in_bracket = false;
+                let mut inner: Vec<&str> = Vec::new();
+                let mut paren_depth = 0usize;
+                let mut started = false;
                 for ch in &t.node(node).children {
                     if let Child::Token(ti) = *ch {
                         let tk = &t.tokens[ti as usize];
@@ -4662,12 +4700,35 @@ fn prescan_proc_node(
                             continue;
                         }
                         let txt = &*tk.text;
-                        if txt == "[" {
-                            in_bracket = true;
-                        } else if txt == "]" {
-                            break;
-                        } else if in_bracket && txt != "," {
-                            locals.insert(txt.strip_prefix('\\').unwrap_or(txt).to_string());
+                        if !started {
+                            if txt == "(" {
+                                started = true;
+                                paren_depth = 1;
+                            }
+                            continue;
+                        }
+                        match txt {
+                            "(" => {
+                                paren_depth += 1;
+                                inner.push(txt);
+                            }
+                            ")" => {
+                                paren_depth -= 1;
+                                if paren_depth == 0 {
+                                    break;
+                                }
+                                inner.push(txt);
+                            }
+                            _ => inner.push(txt),
+                        }
+                    }
+                }
+                if let Some(close) = inner.iter().rposition(|&x| x == "]") {
+                    if let Some(open) = inner[..close].iter().rposition(|&x| x == "[") {
+                        for &txt in &inner[open + 1..close] {
+                            if txt != "," {
+                                locals.insert(txt.strip_prefix('\\').unwrap_or(txt).to_string());
+                            }
                         }
                     }
                 }

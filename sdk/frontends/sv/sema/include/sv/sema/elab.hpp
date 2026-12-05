@@ -83,6 +83,7 @@ struct ResolvedStructField {
   uint32_t lsb_offset = 0;  ///< Bit offset from LSB of enclosing packed struct/union.
   uint32_t width = 1;
   bool is_signed = false;
+  bool is_packed = true;
   bool four_state = true;
   bool is_void = false;
   uint32_t tag_index = 0;          ///< Member tag index for `union tagged`.
@@ -98,6 +99,7 @@ struct ResolvedType {
   int32_t msb = 0;
   int32_t lsb = 0;
   bool is_signed = false;
+  bool is_packed = true;
   bool four_state = true;
   bool is_union = false;
   bool is_tagged_union = false;
@@ -232,6 +234,7 @@ struct ElaboratedDesign {
   std::unordered_map<std::string, const PackageDecl*> packages;
   std::unordered_map<std::string, std::unordered_map<std::string, ConstValue>> package_params;
   std::unordered_map<std::string, std::unordered_map<std::string, Logic4>> package_enums;
+  std::unordered_map<std::string, std::unordered_map<std::string, ResolvedType>> package_typedefs;
   std::unordered_map<std::string, const ModuleDecl*> module_decls;
   std::unordered_map<std::string, const ClassDecl*> unit_classes;
   std::vector<const ConstraintDecl*> unit_constraints;

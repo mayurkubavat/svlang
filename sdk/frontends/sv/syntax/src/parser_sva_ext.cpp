@@ -20,9 +20,11 @@
 // =============================================================================
 
 #include <cstdlib>
+#include <optional>
 
 #include "parser_internal.hpp"
 #include "sv/base/format.hpp"
+#include "sv/base/logic4.hpp"
 
 namespace sv::syntax::detail {
 
@@ -61,61 +63,116 @@ bool IsExprContinuationAfterParen(const Token& t, const Token& next) noexcept {
   return false;
 }
 
+std::optional<uint32_t> TryExtractSvaLiteralU32(const Expr* e) noexcept {
+  if (e == nullptr) {
+    return std::nullopt;
+  }
+  if (const auto* il = std::get_if<IntLiteralExpr>(&e->node); il != nullptr) {
+    if (auto lv = Logic4::ParseSvLiteral(il->raw); lv.has_value()) {
+      if (auto u = lv->ToU64(); u.has_value()) {
+        return static_cast<uint32_t>(*u);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace
 
 bool Parser::CheckIdentKw(std::string_view kw) const noexcept {
   return Check(TokenKind::kIdent) && Peek().text == kw;
 }
 
-Status Parser::ParseSvaRangeBounds(uint32_t& r_min, uint32_t& r_max) {
-  auto parse_bound_val = [&](uint32_t& out) -> Status {
-    if (Check(TokenKind::kIntLiteral)) {
-      const Token tok = Advance();
-      out = static_cast<uint32_t>(std::strtoul(tok.text.c_str(), nullptr, 10));
-      return OkStatus();
-    }
-    return std::unexpected(Error::Make(
-        ErrorCode::kCompile,
-        sv::Format("expected non-negative integer bound in SVA range, got '{}'", Peek().text),
-        Peek().loc));
-  };
-
-  SV_RETURN_IF_ERROR(parse_bound_val(r_min));
+Status Parser::ParseSvaRangeBounds(uint32_t& r_min, uint32_t& r_max, ExprPtr& min_expr,
+                                   ExprPtr& max_expr) {
+  SV_ASSIGN_OR_RETURN(min_expr, ParseExpr());
+  r_min = TryExtractSvaLiteralU32(min_expr.get()).value_or(0u);
   if (Match(TokenKind::kColon)) {
     if (Match(TokenKind::kDollar)) {
       r_max = kSvaUnbounded;
+      max_expr = nullptr;
     } else {
-      SV_RETURN_IF_ERROR(parse_bound_val(r_max));
+      SV_ASSIGN_OR_RETURN(max_expr, ParseExpr());
+      r_max = TryExtractSvaLiteralU32(max_expr.get()).value_or(0u);
     }
   } else {
     r_max = r_min;
+    max_expr = CloneExprSimple(min_expr.get());
   }
   return OkStatus();
 }
 
-Status Parser::ParseSvaDelayRange(uint32_t& d_min, uint32_t& d_max) {
+Status Parser::ParseSvaDelayRange(uint32_t& d_min, uint32_t& d_max, ExprPtr& min_expr,
+                                  ExprPtr& max_expr) {
   if (Match(TokenKind::kLBracket)) {
     if (Match(TokenKind::kStar)) {
       d_min = 0;
       d_max = kSvaUnbounded;
+      min_expr = nullptr;
+      max_expr = nullptr;
     } else if (Match(TokenKind::kPlus)) {
       d_min = 1;
       d_max = kSvaUnbounded;
+      min_expr = nullptr;
+      max_expr = nullptr;
     } else {
-      SV_RETURN_IF_ERROR(ParseSvaRangeBounds(d_min, d_max));
+      SV_RETURN_IF_ERROR(ParseSvaRangeBounds(d_min, d_max, min_expr, max_expr));
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
     return OkStatus();
   }
   if (Match(TokenKind::kLParen)) {
-    SV_RETURN_IF_ERROR(ParseSvaRangeBounds(d_min, d_max));
+    SV_RETURN_IF_ERROR(ParseSvaRangeBounds(d_min, d_max, min_expr, max_expr));
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     return OkStatus();
   }
   if (Check(TokenKind::kIntLiteral)) {
     const Token t0 = Advance();
-    d_min = static_cast<uint32_t>(std::strtoul(t0.text.c_str(), nullptr, 10));
+    min_expr = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = t0.text}, .loc = t0.loc});
+    max_expr = CloneExprSimple(min_expr.get());
+    d_min = TryExtractSvaLiteralU32(min_expr.get()).value_or(0u);
     d_max = d_min;
+    return OkStatus();
+  }
+  // Parameterized bare cycle delay: `##D`, `##pkg::D`, `##pkg::C#(8)::D` (IEEE §16.7).
+  if (Check(TokenKind::kIdent)) {
+    const SourceLoc id_loc = Peek().loc;
+    std::string cur_name = Advance().text;
+    std::vector<ScopeSegment> chain;
+    while (true) {
+      std::vector<ClassParamArg> seg_args;
+      if (Check(TokenKind::kHash) && Peek(1).Is(TokenKind::kLParen)) {
+        size_t look = 2;
+        int depth = 1;
+        while (pos_ + look < tokens_.size() && depth > 0) {
+          if (Peek(look).Is(TokenKind::kLParen)) {
+            ++depth;
+          } else if (Peek(look).Is(TokenKind::kRParen)) {
+            --depth;
+          }
+          ++look;
+        }
+        if (depth == 0 && Peek(look).Is(TokenKind::kDoubleColon)) {
+          Advance();  // '#'
+          SV_RETURN_IF_ERROR(ParseClassParamArgs(seg_args));
+        }
+      }
+      if (!Match(TokenKind::kDoubleColon)) {
+        break;
+      }
+      chain.push_back(ScopeSegment{.name = std::move(cur_name), .param_args = std::move(seg_args)});
+      SV_ASSIGN_OR_RETURN(cur_name, ExpectIdent("scoped delay parameter"));
+    }
+    IdentExpr id;
+    id.name = std::move(cur_name);
+    if (chain.size() == 1u && chain[0].param_args.empty()) {
+      id.package_scope = chain[0].name;
+    }
+    id.scope_chain = std::move(chain);
+    min_expr = std::make_unique<Expr>(Expr{.node = std::move(id), .loc = id_loc});
+    max_expr = CloneExprSimple(min_expr.get());
+    d_min = 0;
+    d_max = 0;
     return OkStatus();
   }
   return std::unexpected(Error::Make(
@@ -212,7 +269,9 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqConcat() {
     const SourceLoc loc = tokens_[pos_ - 1].loc;
     uint32_t d_min = 0;
     uint32_t d_max = 0;
-    SV_RETURN_IF_ERROR(ParseSvaDelayRange(d_min, d_max));
+    ExprPtr min_e;
+    ExprPtr max_e;
+    SV_RETURN_IF_ERROR(ParseSvaDelayRange(d_min, d_max, min_e, max_e));
     SV_ASSIGN_OR_RETURN(SvaSeqExprPtr rhs, ParseSvaSeqRepeat());
     auto node = std::make_unique<SvaSeqExpr>();
     node->kind = SvaSeqExpr::Kind::kConcat;
@@ -220,6 +279,8 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqConcat() {
     node->rhs = std::move(rhs);
     node->min_val = d_min;
     node->max_val = d_max;
+    node->min_expr = std::move(min_e);
+    node->max_expr = std::move(max_e);
     node->loc = loc;
     lhs = std::move(node);
   } else {
@@ -230,7 +291,9 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqConcat() {
     const SourceLoc loc = tokens_[pos_ - 1].loc;
     uint32_t d_min = 0;
     uint32_t d_max = 0;
-    SV_RETURN_IF_ERROR(ParseSvaDelayRange(d_min, d_max));
+    ExprPtr min_e;
+    ExprPtr max_e;
+    SV_RETURN_IF_ERROR(ParseSvaDelayRange(d_min, d_max, min_e, max_e));
     SV_ASSIGN_OR_RETURN(SvaSeqExprPtr rhs, ParseSvaSeqRepeat());
     auto node = std::make_unique<SvaSeqExpr>();
     node->kind = SvaSeqExpr::Kind::kConcat;
@@ -238,6 +301,8 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqConcat() {
     node->rhs = std::move(rhs);
     node->min_val = d_min;
     node->max_val = d_max;
+    node->min_expr = std::move(min_e);
+    node->max_expr = std::move(max_e);
     node->loc = loc;
     lhs = std::move(node);
   }
@@ -257,13 +322,15 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqRepeat() {
     SvaRepeatKind rk = SvaRepeatKind::kConsecutive;
     uint32_t r_min = 0;
     uint32_t r_max = 0;
+    ExprPtr min_e;
+    ExprPtr max_e;
     if (Match(TokenKind::kStar)) {
       rk = SvaRepeatKind::kConsecutive;
       if (Check(TokenKind::kRBracket)) {
         r_min = 0;
         r_max = kSvaUnbounded;
       } else {
-        SV_RETURN_IF_ERROR(ParseSvaRangeBounds(r_min, r_max));
+        SV_RETURN_IF_ERROR(ParseSvaRangeBounds(r_min, r_max, min_e, max_e));
       }
     } else if (Match(TokenKind::kPlus)) {
       rk = SvaRepeatKind::kConsecutive;
@@ -271,10 +338,10 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqRepeat() {
       r_max = kSvaUnbounded;
     } else if (Match(TokenKind::kArrow)) {
       rk = SvaRepeatKind::kGoto;
-      SV_RETURN_IF_ERROR(ParseSvaRangeBounds(r_min, r_max));
+      SV_RETURN_IF_ERROR(ParseSvaRangeBounds(r_min, r_max, min_e, max_e));
     } else if (Match(TokenKind::kAssign)) {
       rk = SvaRepeatKind::kNonConsecutive;
-      SV_RETURN_IF_ERROR(ParseSvaRangeBounds(r_min, r_max));
+      SV_RETURN_IF_ERROR(ParseSvaRangeBounds(r_min, r_max, min_e, max_e));
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
     auto rep = std::make_unique<SvaSeqExpr>();
@@ -283,6 +350,8 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqRepeat() {
     rep->repeat_kind = rk;
     rep->min_val = r_min;
     rep->max_val = r_max;
+    rep->min_expr = std::move(min_e);
+    rep->max_expr = std::move(max_e);
     rep->loc = loc;
     atom = std::move(rep);
   }
@@ -395,7 +464,8 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropExpr() {
     p->loc = loc;
     if (Match(TokenKind::kLBracket)) {
       p->has_range = true;
-      SV_RETURN_IF_ERROR(ParseSvaRangeBounds(p->range_min, p->range_max));
+      SV_RETURN_IF_ERROR(
+          ParseSvaRangeBounds(p->range_min, p->range_max, p->range_min_expr, p->range_max_expr));
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
     }
     SV_ASSIGN_OR_RETURN(p->lhs, ParseSvaPropExpr());
@@ -410,7 +480,8 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropExpr() {
     p->loc = loc;
     if (Match(TokenKind::kLBracket)) {
       p->has_range = true;
-      SV_RETURN_IF_ERROR(ParseSvaRangeBounds(p->range_min, p->range_max));
+      SV_RETURN_IF_ERROR(
+          ParseSvaRangeBounds(p->range_min, p->range_max, p->range_min_expr, p->range_max_expr));
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
     }
     SV_ASSIGN_OR_RETURN(p->lhs, ParseSvaPropExpr());

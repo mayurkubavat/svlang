@@ -713,7 +713,7 @@ fn ieee1800_2023_conformance_suite_positive_and_negative() {
         .filter(|p| p.extension().is_some_and(|ext| ext == "sv"))
         .collect();
     pos_files.sort();
-    assert_eq!(pos_files.len(), 3);
+    assert_eq!(pos_files.len(), 9);
     for path in &pos_files {
         let name = path.file_name().unwrap().to_str().unwrap();
         let comp = Driver::new().add_file(path).compile().expect("positive 2023 file must compile");
@@ -722,6 +722,20 @@ fn ieee1800_2023_conformance_suite_positive_and_negative() {
         if name == "types_pp_and_sva_2023.sv" {
             match comp.lower_netlist(&LowerConfig::default()) {
                 LowerOutcome::Lowered(nl) => assert_eq!(nl.properties.len(), 5),
+                other => panic!("expected Lowered on {name}, got {other:?}"),
+            }
+        } else if name == "packed_range_casts_and_pkg_nets.sv" {
+            match comp.lower_netlist(&LowerConfig::default()) {
+                LowerOutcome::Lowered(nl) => {
+                    assert_eq!(nl.outputs.len(), 8, "expected 8 outputs on {name}");
+                }
+                other => panic!("expected Lowered on {name}, got {other:?}"),
+            }
+        } else if name == "sva_param_delays_and_reps.sv" {
+            match comp.lower_netlist(&LowerConfig::default()) {
+                LowerOutcome::Lowered(nl) => {
+                    assert_eq!(nl.properties.len(), 11, "expected 11 SVA properties on {name}");
+                }
                 other => panic!("expected Lowered on {name}, got {other:?}"),
             }
         }
@@ -810,6 +824,25 @@ fn ieee1800_2023_conformance_suite_positive_and_negative() {
     ] {
         assert!(cls_msgs.iter().any(|m| m.contains(needle)), "missing {needle:?} in {cls_msgs:?}");
     }
+
+    // IEEE §7.2.2 / §7.3 negative suite: packed struct & unpacked union member defaults.
+    let su_neg = Driver::new()
+        .add_file(base.join("negative/struct_union_default_init_errors.sv"))
+        .compile()
+        .expect("struct_union_default_init_errors.sv must parse");
+    let (su_diags, _) = su_neg.check();
+    let su_msgs: Vec<String> = su_diags.iter().map(|d| d.message.clone()).collect();
+    for needle in ["packed struct member 'a' cannot have a default", "union member 'a' cannot have a default"] {
+        assert!(su_msgs.iter().any(|m| m.contains(needle)), "missing {needle:?} in {su_msgs:?}");
+    }
+
+    // Verify known_gaps.json ratchet manifest and Tier-2 negative probe exist and parse cleanly.
+    let gaps_raw = std::fs::read_to_string(base.join("known_gaps.json")).expect("known_gaps.json must exist");
+    assert!(gaps_raw.contains("\"rust_positive_known_gaps\": []"));
+    let _sem_gaps = Driver::new()
+        .add_file(base.join("negative/semantic_gaps_2023.sv"))
+        .compile()
+        .expect("semantic_gaps_2023.sv must parse");
 }
 
 #[test]

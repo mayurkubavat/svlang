@@ -118,6 +118,9 @@ void CollectExprIdents(const syntax::Expr* expr, std::set<std::string>& out) {
           CollectExprIdents(node.base.get(), out);
         } else if constexpr (std::is_same_v<T, syntax::CastExpr>) {
           CollectExprIdents(node.operand.get(), out);
+        } else if constexpr (std::is_same_v<T, syntax::AssignExpr>) {
+          CollectExprIdents(node.lhs.get(), out);
+          CollectExprIdents(node.rhs.get(), out);
         } else if constexpr (std::is_same_v<T, syntax::CallExpr>) {
           for (const syntax::ExprPtr& a : node.args) {
             CollectExprIdents(a.get(), out);

@@ -148,6 +148,11 @@ impl Builder<'_> {
                 }
                 cur = self.scopes[c].parent;
             }
+            if let Some(t) = self.block_typedef(n, dt) {
+                if self.child(t, Dim).is_none() {
+                    return Some(Ty::of(self.child(t, DataType)?, scope));
+                }
+            }
         }
         if name.len() == 1 || name.contains(&"::") {
             if let Some(Found::Typedef(t, s)) = self.lookup_type_pub(dt, scope) {
@@ -339,6 +344,80 @@ impl Builder<'_> {
     }
 
     // ---- building values of a type -------------------------------------------
+
+    /// Evaluates a type-casted or size-casted assignment pattern (`s_t'{...}`, `p::s_t'{...}`,
+    /// `logic [7:0]'{...}`, `4'{1'b1, 1'b0, 1'b1, 1'b0}`) in constant evaluation (IEEE §10.9).
+    pub(crate) fn eval_cast_assign_pattern(
+        &self,
+        target: NodeRef,
+        pattern: NodeRef,
+        scope: usize,
+        env: &Env,
+        depth: usize,
+    ) -> Option<CVal> {
+        if depth > types::MAX_EVAL_DEPTH {
+            return None;
+        }
+        if self.kind(target) == TypeExpr {
+            let dt = self.child(target, DataType)?;
+            return self.eval_typed(pattern, Ty::of(dt, scope), scope, env, depth + 1);
+        }
+        if matches!(self.kind(target), NameExpr | ScopedExpr) {
+            let toks = self.toks_of(target);
+            if toks.first() == Some(&"type") && toks.get(1) == Some(&"(") {
+                let arg = self.children(target).into_iter().next()?;
+                if self.kind(arg) == DataType || self.lookup_type_pub(arg, scope).is_some() {
+                    return self.eval_typed(pattern, Ty::of(arg, scope), scope, env, depth + 1);
+                }
+            }
+            if self.named_type(target, scope, env).is_some() {
+                return self.eval_typed(pattern, Ty::of(target, scope), scope, env, depth + 1);
+            }
+        }
+        // Size-casted assignment pattern: `4'{1'b1, 1'b0, 1'b1, 1'b0}` / `W'{default: 1'b0}`.
+        let n = self.eval(target, scope, env, depth + 1)?.i();
+        if !(1..=types::MAX_BIT_WIDTH as i128).contains(&n) {
+            self.invalid.set(n <= 0);
+            return None;
+        }
+        self.eval_sized_pattern(pattern, n as u32, scope, env, depth + 1)
+    }
+
+    fn eval_sized_pattern(&self, e: NodeRef, w: u32, scope: usize, env: &Env, depth: usize) -> Option<CVal> {
+        if depth > types::MAX_EVAL_DEPTH || w == 0 || w > types::MAX_BIT_WIDTH {
+            return None;
+        }
+        let items = self.pattern_items(e);
+        if items.is_empty() {
+            return None;
+        }
+        let default = items.iter().find(|(k, _)| matches!(k, Key::Default)).map(|x| x.1);
+        let positional = items.iter().all(|(k, _)| matches!(k, Key::None));
+        if positional && items.len() != w as usize {
+            return None;
+        }
+        let mut acc = CVal::new(w, false, 0i128);
+        for k in 0..(w as usize) {
+            let index = (w as i128) - 1 - (k as i128);
+            let x = if positional {
+                Some(items[k].1)
+            } else {
+                let mut hit = None;
+                for (key, val) in &items {
+                    if let Key::Index(ix) = key {
+                        if self.eval(*ix, scope, env, depth + 1).is_some_and(|c| c.i() == index) {
+                            hit = Some(*val);
+                        }
+                    }
+                }
+                hit.or(default)
+            };
+            let bv = self.eval(x?, scope, env, depth + 1)?;
+            let at = (w as usize - 1 - k) as u32;
+            acc = acc.with_bits(at, &bv.cast(1, false));
+        }
+        Some(acc)
+    }
 
     /// The value of `e` assigned to a variable of type `ty`: assignment
     /// patterns are laid out by the type, anything else converted to it.

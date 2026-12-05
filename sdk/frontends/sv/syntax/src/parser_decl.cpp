@@ -480,30 +480,38 @@ Result<DataType> Parser::ParseDataType() {
     return ParseTypeOpDataType();
   }
 
-  // Optional net kind (`wire`, `tri`, `tri0`, `tri1`, ...).
+  // Optional net kind (`wire`, `uwire`, `tri`, `tri0`, `tri1`, `triand`, `trior`, `trireg`, ...).
   if (IsNetKindToken(Peek().kind)) {
-    dt.net_kind = TokenToNetKind(Advance().kind);
+    const SourceLoc net_loc = Peek().loc;
+    const NetKind nk = TokenToNetKind(Advance().kind);
     // Optional `scalared` / `vectored` qualifier (IEEE 1800 §6.9.2).
     if (CheckIdentKw("scalared") || CheckIdentKw("vectored")) {
       Advance();
     }
-    // Net may optionally be followed by `logic`/`reg`/`bit`/named type/signing/dims.
-    if (Check(TokenKind::kKwLogic) || Check(TokenKind::kKwReg)) {
-      Advance();
-      dt.kind = BaseTypeKind::kLogic;
-    } else if (Check(TokenKind::kKwBit)) {
-      Advance();
-      dt.kind = BaseTypeKind::kBit;
-    } else if (IsNamedTypeBeforeIdent()) {
-      dt.kind = BaseTypeKind::kNamed;
-      dt.type_name = Advance().text;
+    // Optional net declaration delay before dims/type: `wire #(1,2) [7:0] w;` (IEEE 1800 §10.3.3).
+    if (Match(TokenKind::kHash)) {
+      SV_ASSIGN_OR_RETURN(ExprPtr ignored_delay, ParseDelayExpr());
+      (void)ignored_delay;
     }
-    ParseOptionalSigning(dt);
-    if (CheckIdentKw("scalared") || CheckIdentKw("vectored")) {
-      Advance();
+    const bool has_explicit_dtype =
+        (Check(TokenKind::kKwType) && Peek(1).Is(TokenKind::kLParen)) ||
+        (IsBuiltinTypeStart(Peek().kind) && !IsNetKindToken(Peek().kind) &&
+         !Check(TokenKind::kKwSigned) && !Check(TokenKind::kKwUnsigned)) ||
+        IsNamedTypeBeforeIdent();
+    if (has_explicit_dtype) {
+      SV_ASSIGN_OR_RETURN(dt, ParseDataType());
+      dt.net_kind = nk;
+      dt.loc = net_loc;
+    } else {
+      dt.net_kind = nk;
+      dt.loc = net_loc;
+      ParseOptionalSigning(dt);
+      if (CheckIdentKw("scalared") || CheckIdentKw("vectored")) {
+        Advance();
+      }
+      SV_RETURN_IF_ERROR(ParsePackedDims(dt.packed_dims));
     }
-    SV_RETURN_IF_ERROR(ParsePackedDims(dt.packed_dims));
-    // Optional net declaration delay: `wire #10 w;` or `wire #(1,2) [7:0] w;` (IEEE 1800 §10.3.3).
+    // Optional net declaration delay after type/dims: `wire [7:0] #10 w;` or `wire #10 w;`.
     if (Match(TokenKind::kHash)) {
       SV_ASSIGN_OR_RETURN(ExprPtr ignored_delay, ParseDelayExpr());
       (void)ignored_delay;
@@ -530,22 +538,43 @@ Result<DataType> Parser::ParseDataType() {
     return ParseUnionType();
   }
 
-  // `struct [packed] [signed|unsigned] { ... }`
+  // `struct [packed] [signed|unsigned] { ... }` (IEEE 1800-2023 §7.2)
   if (Match(TokenKind::kKwStruct)) {
-    (void)Match(TokenKind::kKwPacked);
+    const bool is_packed = Match(TokenKind::kKwPacked);
     dt.kind = BaseTypeKind::kStructPacked;
+    dt.is_packed = is_packed;
     ParseOptionalSigning(dt);
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLBrace, "'{'"));
     while (!AtEof() && !Check(TokenKind::kRBrace)) {
+      AstRandQual rq = AstRandQual::kNone;
+      if (Check(TokenKind::kKwRand) || Check(TokenKind::kKwRandc)) {
+        SV_RETURN_IF_ERROR(CheckUnsupportedGuard());
+        rq = Advance().Is(TokenKind::kKwRandc) ? AstRandQual::kRandc : AstRandQual::kRand;
+      }
       SV_ASSIGN_OR_RETURN(DataType ftype, ParseDataType());
       do {
         const SourceLoc floc = Peek().loc;
         SV_ASSIGN_OR_RETURN(std::string fname, ExpectIdent("struct field name"));
         std::vector<RangeDim> field_unpacked;
         SV_RETURN_IF_ERROR(ParseUnpackedDims(field_unpacked));
+        ExprPtr def_init;
+        if (Match(TokenKind::kAssign)) {
+          const SourceLoc eq_loc = tokens_[pos_ - 1].loc;
+          if (is_packed) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kCompile,
+                sv::Format("default member initializer not allowed on packed struct field '{}'",
+                           fname),
+                eq_loc));
+          }
+          SV_ASSIGN_OR_RETURN(def_init, ParseExpr());
+        }
         dt.struct_fields.push_back(StructFieldDecl{
             .type = std::make_unique<DataType>(CloneDataType(ftype)),
             .name = std::move(fname),
+            .unpacked_dims = std::move(field_unpacked),
+            .default_init = std::move(def_init),
+            .rand_qual = rq,
             .loc = floc,
         });
       } while (Match(TokenKind::kComma));
@@ -685,17 +714,33 @@ Result<DataType> Parser::ParseDataType() {
       break;
     case TokenKind::kIdent: {
       dt.kind = BaseTypeKind::kNamed;
-      std::string first = Advance().text;
-      if (Match(TokenKind::kDoubleColon)) {
-        dt.package_name = std::move(first);
-        SV_ASSIGN_OR_RETURN(dt.type_name, ExpectIdent("scoped type name"));
-      } else {
-        dt.type_name = std::move(first);
+      std::string cur = Advance().text;
+      // Support `pkg::type_t`, `C#(8)::vec_t`, and `pkg::C#(8)::vec_t`.
+      while (true) {
+        if (Check(TokenKind::kHash) && Peek(1).Is(TokenKind::kLParen)) {
+          std::vector<ClassParamArg> seg_args;
+          Advance();  // '#'
+          SV_RETURN_IF_ERROR(ParseClassParamArgs(seg_args));
+          if (Match(TokenKind::kDoubleColon)) {
+            if (dt.package_name.empty()) {
+              dt.package_name = std::move(cur);
+            }
+            SV_ASSIGN_OR_RETURN(cur, ExpectIdent("scoped type name"));
+            continue;
+          }
+          dt.class_param_args = std::move(seg_args);
+          break;
+        }
+        if (Match(TokenKind::kDoubleColon)) {
+          if (dt.package_name.empty()) {
+            dt.package_name = std::move(cur);
+          }
+          SV_ASSIGN_OR_RETURN(cur, ExpectIdent("scoped type name"));
+          continue;
+        }
+        break;
       }
-      // Optional parameterized class/mailbox type args `#(T, N)`.
-      if (Match(TokenKind::kHash)) {
-        SV_RETURN_IF_ERROR(ParseClassParamArgs(dt.class_param_args));
-      }
+      dt.type_name = std::move(cur);
       // Optional interface modport `bus_if.master`.
       if (Match(TokenKind::kDot)) {
         SV_ASSIGN_OR_RETURN(dt.modport_name, ExpectIdent("modport name"));
@@ -724,7 +769,7 @@ void Parser::ParseOptionalSigning(DataType& dt) noexcept {
 
 Status Parser::ParsePackedDims(std::vector<RangeDim>& dims) {
   while (Check(TokenKind::kLBracket)) {
-    SV_ASSIGN_OR_RETURN(RangeDim d, ParseSingleDim());
+    SV_ASSIGN_OR_RETURN(RangeDim d, ParseSingleDim(/*allow_assoc=*/false));
     dims.push_back(std::move(d));
   }
   return OkStatus();
@@ -732,13 +777,13 @@ Status Parser::ParsePackedDims(std::vector<RangeDim>& dims) {
 
 Status Parser::ParseUnpackedDims(std::vector<RangeDim>& dims) {
   while (Check(TokenKind::kLBracket)) {
-    SV_ASSIGN_OR_RETURN(RangeDim d, ParseSingleDim());
+    SV_ASSIGN_OR_RETURN(RangeDim d, ParseSingleDim(/*allow_assoc=*/true));
     dims.push_back(std::move(d));
   }
   return OkStatus();
 }
 
-Result<RangeDim> Parser::ParseSingleDim() {
+Result<RangeDim> Parser::ParseSingleDim(bool allow_assoc) {
   SV_RETURN_IF_ERROR(Expect(TokenKind::kLBracket, "'['"));
   RangeDim d;
   if (Match(TokenKind::kRBracket)) {
@@ -753,19 +798,23 @@ Result<RangeDim> Parser::ParseSingleDim() {
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
     return d;
   }
-  if (Match(TokenKind::kStar)) {
+  if (allow_assoc && Match(TokenKind::kStar)) {
     d.kind = RangeDim::Kind::kAssociative;
     d.assoc_key_type = "*";
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
     return d;
   }
   // Associative array keyed by built-in type (`[int]`, `[string]`, `[logic [7:0]]`).
-  if (IsBuiltinTypeStart(Peek().kind)) {
-    SV_ASSIGN_OR_RETURN(DataType kt, ParseDataType());
-    d.kind = RangeDim::Kind::kAssociative;
-    d.assoc_key_type = (kt.kind == BaseTypeKind::kString) ? "string" : "int";
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
-    return d;
+  // Must NOT trigger for type casts inside ranges like `[int'(W)-1:0]` or `[int unsigned'(W)]`.
+  if (allow_assoc && IsBuiltinTypeStart(Peek().kind)) {
+    const size_t saved = pos_;
+    if (auto kt = ParseDataType(); kt.has_value() && Check(TokenKind::kRBracket)) {
+      Advance();  // ']'
+      d.kind = RangeDim::Kind::kAssociative;
+      d.assoc_key_type = (kt->kind == BaseTypeKind::kString) ? "string" : "int";
+      return d;
+    }
+    pos_ = saved;
   }
 
   SV_ASSIGN_OR_RETURN(ExprPtr first, ParseExpr());

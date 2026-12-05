@@ -461,9 +461,68 @@ fn paren_expr_body(p: &mut Parser) {
     p.expect(")");
 }
 
+/// Returns `true` when a builtin data type at `p.pos()` is immediately followed
+/// by a cast tick (`'` or `'{`), e.g. `int unsigned'(W)`, `logic [7:0]'(W)`,
+/// `logic [7:0]'{default: 1'b0}`, rather than a standalone type argument.
+fn builtin_starts_cast(p: &Parser) -> bool {
+    let mut i = p.pos();
+    match p.text_at(i) {
+        "struct" | "union" | "enum" => {
+            i += 1;
+            while !p.text_at(i).is_empty() && !matches!(p.text_at(i), "{" | ";" | ")" | "]") {
+                i += 1;
+            }
+            if p.text_at(i) != "{" {
+                return false;
+            }
+            let mut depth = 0usize;
+            while !p.text_at(i).is_empty() {
+                match p.text_at(i) {
+                    "{" | "'{" => depth += 1,
+                    "}" => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        _ => {
+            i += 1;
+        }
+    }
+    if matches!(p.text_at(i), "signed" | "unsigned") {
+        i += 1;
+    }
+    while p.text_at(i) == "[" {
+        let mut depth = 0usize;
+        while !p.text_at(i).is_empty() {
+            match p.text_at(i) {
+                "[" => depth += 1,
+                "]" => {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    matches!(p.text_at(i), "'" | "'{")
+}
+
 /// A type or an expression: arguments of `$bits`, parameter values.
 pub(crate) fn type_or_expr(p: &mut Parser) {
-    if (BUILTIN_TYPES.contains(&p.cur()) && p.nth(1) != "'") || p.at("virtual") {
+    if (BUILTIN_TYPES.contains(&p.cur()) && !builtin_starts_cast(p)) || p.at("virtual") {
         data_type(p);
     } else {
         expr(p);

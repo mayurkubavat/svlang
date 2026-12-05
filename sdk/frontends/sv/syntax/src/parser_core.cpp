@@ -31,9 +31,13 @@ PortDir TokenToPortDir(TokenKind k) noexcept {
 bool IsNetKindToken(TokenKind k) noexcept {
   switch (k) {
     case TokenKind::kKwWire:
+    case TokenKind::kKwUwire:
     case TokenKind::kKwTri:
     case TokenKind::kKwTri0:
     case TokenKind::kKwTri1:
+    case TokenKind::kKwTriand:
+    case TokenKind::kKwTrior:
+    case TokenKind::kKwTrireg:
     case TokenKind::kKwWand:
     case TokenKind::kKwWor:
     case TokenKind::kKwSupply0:
@@ -48,12 +52,20 @@ NetKind TokenToNetKind(TokenKind k) noexcept {
   switch (k) {
     case TokenKind::kKwWire:
       return NetKind::kWire;
+    case TokenKind::kKwUwire:
+      return NetKind::kUwire;
     case TokenKind::kKwTri:
       return NetKind::kTri;
     case TokenKind::kKwTri0:
       return NetKind::kTri0;
     case TokenKind::kKwTri1:
       return NetKind::kTri1;
+    case TokenKind::kKwTriand:
+      return NetKind::kTriand;
+    case TokenKind::kKwTrior:
+      return NetKind::kTrior;
+    case TokenKind::kKwTrireg:
+      return NetKind::kTrireg;
     case TokenKind::kKwWand:
       return NetKind::kWand;
     case TokenKind::kKwWor:

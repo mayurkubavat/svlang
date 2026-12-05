@@ -10,7 +10,9 @@
 
 use sv_syntax::{NodeId, SyntaxKind, Tree};
 
-use crate::elab_ir::{ElabItemKind, ElaboratedDesign, InstanceId, PackedField, PortDir, RtlType, SymbolId, SymbolKind};
+use crate::elab_ir::{
+    ElabItemKind, ElaboratedDesign, FieldDefault, InstanceId, PackedField, PortDir, RtlType, SymbolId, SymbolKind,
+};
 use crate::expr_types::{
     assigned_shape, binary_shape, is_unbased_unsized_tok, literal_type, ARITH, ASSIGN, COMPARE, LOGICAL, SHIFT,
 };
@@ -2850,7 +2852,8 @@ impl<'a> ExprBinder<'a> {
             return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
         }
 
-        // Width cast `W'(x)` where `target_node` is a constant expression (Literal, NameExpr param, ParenExpr).
+        // Type cast `T'(x)` / `T'{...}` (including `TypeExpr`, `type(...)'()`, and parameterized class typedefs).
+        let d0_ty = self.diags.len();
         if let Some(target_ty) = self.resolve_cast_data_type(tree_idx, target_node) {
             if let RtlType::NonSynthesizable(reason) = &target_ty {
                 self.err(loc, format!("cast to non-synthesizable type '{reason}'"));
@@ -2874,13 +2877,16 @@ impl<'a> ExprBinder<'a> {
             };
             return Some(self.apply_ctx(out, ctx, ctx.is_some(), loc));
         }
+        if self.diags.len() > d0_ty {
+            return None;
+        }
 
         if is_streaming_concat_node(self.tree(tree_idx), inner_node) {
             self.err(loc, "streaming concatenation cast target must be a bit-stream type name");
             return None;
         }
 
-        // Otherwise evaluate `target_node` as a constant width expression `N'(x)`.
+        // Otherwise evaluate `target_node` as a constant width expression `N'(x)` or `N'{...}`.
         let w_expr = self.bind_self(tree_idx, target_node)?;
         let Some(wc) = self.arena.get(w_expr).cval.clone() else {
             self.err(loc, format!("cast width '{trimmed}' must be a constant expression or known type"));
@@ -2890,6 +2896,11 @@ impl<'a> ExprBinder<'a> {
             self.err(loc, "cast width must be a positive constant within maximum bit width");
             return None;
         };
+        if self.tree(tree_idx).kind(inner_node) == SyntaxKind::AssignPattern {
+            let target_ty = RtlType::Integral { width: target_w, signed: false, four_state: true };
+            let bound = self.bind_assigned(tree_idx, inner_node, &target_ty)?;
+            return Some(self.apply_ctx(bound, ctx, ctx.is_some(), loc));
+        }
         let d0 = self.diags.len();
         let Some(inner_sh) = self.peek_self_shape(tree_idx, inner_node) else {
             if self.diags.len() == d0 {
@@ -2906,24 +2917,57 @@ impl<'a> ExprBinder<'a> {
         Some(self.apply_ctx(bound, ctx, ctx.is_some(), loc))
     }
 
-    fn resolve_cast_data_type(&self, tree_idx: usize, node: NodeId) -> Option<RtlType> {
+    fn resolve_cast_data_type(&mut self, tree_idx: usize, node: NodeId) -> Option<RtlType> {
         let t = self.tree(tree_idx);
-        let toks: Vec<&str> = t.token_range(node).into_iter().map(|ti| &*t.tokens[ti as usize].text).collect();
-        match toks.as_slice() {
-            ["logic"] | ["reg"] => Some(RtlType::Integral { width: 1, signed: false, four_state: true }),
-            ["bit"] => Some(RtlType::Integral { width: 1, signed: false, four_state: false }),
-            ["byte"] => Some(RtlType::Integral { width: 8, signed: true, four_state: false }),
+        if t.kind(node) == SyntaxKind::TypeExpr {
+            let dt = t.child(node, SyntaxKind::DataType)?;
+            return self.resolve_subroutine_dtype(tree_idx, Some(dt), None, Some(self.inst_id), self.scope_prefix);
+        }
+        let toks: Vec<String> =
+            t.token_range(node).into_iter().map(|ti| t.tokens[ti as usize].text.to_string()).collect();
+        let tok_refs: Vec<&str> = toks.iter().map(|s| s.as_str()).collect();
+        if tok_refs.first() == Some(&"type") && tok_refs.get(1) == Some(&"(") {
+            let arg = self.tree(tree_idx).children(node).next()?;
+            if self.tree(tree_idx).kind(arg) == SyntaxKind::DataType {
+                return self.resolve_subroutine_dtype(tree_idx, Some(arg), None, Some(self.inst_id), self.scope_prefix);
+            }
+            let saved_diags = self.diags.len();
+            if let Some(ty) = self.resolve_cast_data_type(tree_idx, arg) {
+                return Some(ty);
+            }
+            self.diags.truncate(saved_diags);
+            let eid = self.bind_self(tree_idx, arg)?;
+            return Some(self.arena.get(eid).ty.clone());
+        }
+        match tok_refs.as_slice() {
+            ["logic"] | ["reg"] | ["logic", "unsigned"] | ["reg", "unsigned"] => {
+                Some(RtlType::Integral { width: 1, signed: false, four_state: true })
+            }
+            ["logic", "signed"] | ["reg", "signed"] => {
+                Some(RtlType::Integral { width: 1, signed: true, four_state: true })
+            }
+            ["bit"] | ["bit", "unsigned"] => Some(RtlType::Integral { width: 1, signed: false, four_state: false }),
+            ["bit", "signed"] => Some(RtlType::Integral { width: 1, signed: true, four_state: false }),
+            ["byte"] | ["byte", "signed"] => Some(RtlType::Integral { width: 8, signed: true, four_state: false }),
             ["byte", "unsigned"] => Some(RtlType::Integral { width: 8, signed: false, four_state: false }),
-            ["shortint"] => Some(RtlType::Integral { width: 16, signed: true, four_state: false }),
+            ["shortint"] | ["shortint", "signed"] => {
+                Some(RtlType::Integral { width: 16, signed: true, four_state: false })
+            }
             ["shortint", "unsigned"] => Some(RtlType::Integral { width: 16, signed: false, four_state: false }),
-            ["int"] => Some(RtlType::Integral { width: 32, signed: true, four_state: false }),
+            ["int"] | ["int", "signed"] => Some(RtlType::Integral { width: 32, signed: true, four_state: false }),
             ["int", "unsigned"] => Some(RtlType::Integral { width: 32, signed: false, four_state: false }),
-            ["integer"] => Some(RtlType::Integral { width: 32, signed: true, four_state: true }),
+            ["integer"] | ["integer", "signed"] => {
+                Some(RtlType::Integral { width: 32, signed: true, four_state: true })
+            }
             ["integer", "unsigned"] => Some(RtlType::Integral { width: 32, signed: false, four_state: true }),
-            ["longint"] => Some(RtlType::Integral { width: 64, signed: true, four_state: false }),
+            ["longint"] | ["longint", "signed"] => {
+                Some(RtlType::Integral { width: 64, signed: true, four_state: false })
+            }
             ["longint", "unsigned"] => Some(RtlType::Integral { width: 64, signed: false, four_state: false }),
+            ["time"] | ["time", "unsigned"] => Some(RtlType::Integral { width: 64, signed: false, four_state: true }),
+            ["time", "signed"] => Some(RtlType::Integral { width: 64, signed: true, four_state: true }),
             ["real"] | ["shortreal"] | ["realtime"] | ["string"] => {
-                Some(RtlType::NonSynthesizable(toks[0].to_string()))
+                Some(RtlType::NonSynthesizable(tok_refs[0].to_string()))
             }
             [pkg, "::", tname] => {
                 self.design.resolve_named_type(self.inst_id, self.scope_prefix, Some(pkg), tname).cloned()
@@ -2932,13 +2976,225 @@ impl<'a> ExprBinder<'a> {
                 if let Some(ty) = self.local_typedefs.get(*tname) {
                     return Some(ty.clone());
                 }
-                if let Some(pkg) = enclosing_package(t, node) {
+                if let Some(pkg) = enclosing_package(self.tree(tree_idx), node) {
                     return self.design.resolve_type_in_package(&pkg, tname).cloned();
                 }
                 self.design.resolve_named_type(self.inst_id, self.scope_prefix, None, tname).cloned()
             }
+            _ if self.tree(tree_idx).kind(node) == SyntaxKind::ScopedExpr => {
+                self.resolve_scoped_class_typedef(tree_idx, node)
+            }
             _ => None,
         }
+    }
+
+    fn collect_scoped_segments(t: &Tree, node: NodeId) -> Vec<(String, Option<NodeId>)> {
+        match t.kind(node) {
+            SyntaxKind::NameExpr => {
+                let own = Self::own_toks(t, node);
+                let Some(&name) = own.first() else { return Vec::new() };
+                let clean = name.strip_prefix('\\').unwrap_or(name).to_string();
+                vec![(clean, t.child(node, SyntaxKind::ParamList))]
+            }
+            SyntaxKind::ScopedExpr => {
+                let Some(lhs) =
+                    t.children(node).find(|&c| matches!(t.kind(c), SyntaxKind::NameExpr | SyntaxKind::ScopedExpr))
+                else {
+                    return Vec::new();
+                };
+                let mut segs = Self::collect_scoped_segments(t, lhs);
+                if segs.is_empty() {
+                    return Vec::new();
+                }
+                let own = Self::own_toks(t, node);
+                let Some(&name) = own.iter().rev().find(|&&tok| tok != "::") else { return Vec::new() };
+                let clean = name.strip_prefix('\\').unwrap_or(name).to_string();
+                segs.push((clean, t.child(node, SyntaxKind::ParamList)));
+                segs
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn resolve_scoped_class_typedef(&mut self, tree_idx: usize, node: NodeId) -> Option<RtlType> {
+        let segs = Self::collect_scoped_segments(self.tree(tree_idx), node);
+        let (pkg_opt, cls_name, pl_opt, td_name) = match segs.as_slice() {
+            [(pkg, None), (cls, pl), (td, None)] => (Some(pkg.as_str()), cls.as_str(), *pl, td.as_str()),
+            [(cls, pl), (td, None)] => (None, cls.as_str(), *pl, td.as_str()),
+            _ => return None,
+        };
+        let (cls_tree, cls_node) = self.find_class_decl(pkg_opt, cls_name)?;
+        // Collect class parameter declarations from `Header` -> `ParamList`.
+        let mut class_consts: Vec<(String, CVal)> = Vec::new();
+        let mut class_typedefs: FxMap<String, RtlType> = FxMap::default();
+        let mut param_names: Vec<(String, bool, Option<NodeId>)> = Vec::new();
+        if let Some(h) = self.trees[cls_tree].child(cls_node, SyntaxKind::Header) {
+            if let Some(pl) = self.trees[cls_tree].child(h, SyntaxKind::ParamList) {
+                let mut sticky_type = false;
+                for pd in
+                    self.trees[cls_tree].children(pl).filter(|&c| self.trees[cls_tree].kind(c) == SyntaxKind::ParamDecl)
+                {
+                    let own_toks = Self::own_toks(&self.trees[cls_tree], pd);
+                    if own_toks.contains(&"type") {
+                        sticky_type = true;
+                    } else if own_toks.iter().any(|t| matches!(*t, "parameter" | "localparam"))
+                        || self.trees[cls_tree].child(pd, SyntaxKind::DataType).is_some()
+                    {
+                        sticky_type = false;
+                    }
+                    if let Some(nm_n) = self.trees[cls_tree].child(pd, SyntaxKind::Name) {
+                        let raw = self.trees[cls_tree].bare_text(nm_n);
+                        let pname = raw.trim().strip_prefix('\\').unwrap_or(raw.trim()).to_string();
+                        let def_node = self.trees[cls_tree].child(pd, SyntaxKind::DataType);
+                        param_names.push((pname, sticky_type, def_node));
+                    } else {
+                        for d in self.trees[cls_tree]
+                            .children(pd)
+                            .filter(|&c| self.trees[cls_tree].kind(c) == SyntaxKind::Declarator)
+                        {
+                            let Some(nm_n) = self.trees[cls_tree].child(d, SyntaxKind::Name) else { continue };
+                            let raw = self.trees[cls_tree].bare_text(nm_n);
+                            let pname = raw.trim().strip_prefix('\\').unwrap_or(raw.trim()).to_string();
+                            let def_node = self.trees[cls_tree]
+                                .children(d)
+                                .find(|&c| !matches!(self.trees[cls_tree].kind(c), SyntaxKind::Name | SyntaxKind::Dim));
+                            param_names.push((pname, sticky_type, def_node));
+                        }
+                    }
+                }
+            }
+        }
+        // Match explicit `#(...)` actual arguments.
+        let mut actual_map: FxMap<String, NodeId> = FxMap::default();
+        if let Some(pl) = pl_opt {
+            if let Some(al) = self.tree(tree_idx).child(pl, SyntaxKind::ArgList) {
+                let slots = parse_arg_list_slots(self.tree(tree_idx), Some(al));
+                for (pos, slot) in slots.into_iter().enumerate() {
+                    match slot {
+                        CallArgSlot::Positional(an) => {
+                            if let Some((pname, _, _)) = param_names.get(pos) {
+                                actual_map.insert(pname.clone(), an);
+                            }
+                        }
+                        CallArgSlot::Named { name, expr: Some(an) } => {
+                            actual_map.insert(name, an);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let loc = self.loc_of(tree_idx, node);
+        for (pname, is_type, def_opt) in param_names {
+            if is_type {
+                if let Some(&an) = actual_map.get(&pname) {
+                    let rty = if self.tree(tree_idx).kind(an) == SyntaxKind::DataType {
+                        self.resolve_subroutine_dtype(tree_idx, Some(an), None, Some(self.inst_id), self.scope_prefix)
+                    } else {
+                        self.resolve_cast_data_type(tree_idx, an)
+                    };
+                    if let Some(ty) = rty {
+                        class_typedefs.insert(pname, ty);
+                    }
+                } else if let Some(dn) = def_opt {
+                    let rty = if self.trees[cls_tree].kind(dn) == SyntaxKind::DataType {
+                        self.resolve_subroutine_dtype(cls_tree, Some(dn), None, Some(self.inst_id), self.scope_prefix)
+                    } else {
+                        self.resolve_cast_data_type(cls_tree, dn)
+                    };
+                    if let Some(ty) = rty {
+                        class_typedefs.insert(pname, ty);
+                    }
+                }
+            } else if let Some(&an) = actual_map.get(&pname) {
+                if let Some(eid) = self.bind_self(tree_idx, an) {
+                    if let Some(cv) = self.arena.get(eid).cval.clone() {
+                        class_consts.push((pname, cv));
+                    }
+                }
+            } else if let Some(dn) = def_opt {
+                let mut sub_arena = ExprArena::new();
+                let mut substs = FxMap::default();
+                for (cn, cv) in &class_consts {
+                    let ty = RtlType::Integral { width: cv.w.max(1), signed: cv.s, four_state: !cv.known() };
+                    let cid = sub_arena.alloc(ExprKind::Const(cv.clone()), ty, Some(cv.clone()), loc);
+                    substs.insert(cn.clone(), cid);
+                }
+                let mut sub = ExprBinder::new(
+                    self.trees,
+                    self.design,
+                    self.inst_id,
+                    self.scope_prefix,
+                    &class_consts,
+                    &mut sub_arena,
+                );
+                sub.expr_substs = substs;
+                if let Some(eid) = sub.bind_self(cls_tree, dn) {
+                    if let Some(cv) = sub_arena.get(eid).cval.clone() {
+                        class_consts.push((pname, cv));
+                    }
+                }
+            }
+        }
+        // Locate `TypedefDecl` matching `td_name` inside `cls_node`.
+        let td_node = self.trees[cls_tree]
+            .children(cls_node)
+            .filter(|&c| self.trees[cls_tree].kind(c) == SyntaxKind::TypedefDecl)
+            .find(|&td| {
+                self.trees[cls_tree].child(td, SyntaxKind::Name).is_some_and(|nm| {
+                    let raw = self.trees[cls_tree].bare_text(nm);
+                    raw.trim().strip_prefix('\\').unwrap_or(raw.trim()) == td_name
+                })
+            })?;
+        let td_dt = self.trees[cls_tree].child(td_node, SyntaxKind::DataType)?;
+        let mut sub_arena = ExprArena::new();
+        let mut substs = FxMap::default();
+        for (cn, cv) in &class_consts {
+            let ty = RtlType::Integral { width: cv.w.max(1), signed: cv.s, four_state: !cv.known() };
+            let cid = sub_arena.alloc(ExprKind::Const(cv.clone()), ty, Some(cv.clone()), loc);
+            substs.insert(cn.clone(), cid);
+        }
+        let mut sub =
+            ExprBinder::new(self.trees, self.design, self.inst_id, self.scope_prefix, &class_consts, &mut sub_arena);
+        sub.expr_substs = substs;
+        sub.local_typedefs = class_typedefs;
+        sub.resolve_subroutine_dtype(cls_tree, Some(td_dt), Some(td_node), Some(self.inst_id), self.scope_prefix)
+    }
+
+    fn find_class_decl(&self, pkg_opt: Option<&str>, cls_name: &str) -> Option<(usize, NodeId)> {
+        let matches_name = |t: &Tree, n: NodeId, want: &str| -> bool {
+            let nm_node = t
+                .child(n, SyntaxKind::Header)
+                .and_then(|h| t.child(h, SyntaxKind::Name))
+                .or_else(|| t.child(n, SyntaxKind::Name));
+            nm_node.is_some_and(|nm| {
+                let raw = t.bare_text(nm);
+                raw.trim().strip_prefix('\\').unwrap_or(raw.trim()) == want
+            })
+        };
+        if let Some(pkg) = pkg_opt {
+            for (ti, t) in self.trees.iter().enumerate() {
+                for n in t.preorder() {
+                    if t.kind(n) == SyntaxKind::PackageDecl && matches_name(t, n, pkg) {
+                        for ch in t.children(n) {
+                            if t.kind(ch) == SyntaxKind::ClassDecl && matches_name(t, ch, cls_name) {
+                                return Some((ti, ch));
+                            }
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        // Unqualified class: search compilation unit / imported packages / current design unit.
+        for (ti, t) in self.trees.iter().enumerate() {
+            for n in t.preorder() {
+                if t.kind(n) == SyntaxKind::ClassDecl && matches_name(t, n, cls_name) {
+                    return Some((ti, n));
+                }
+            }
+        }
+        None
     }
 
     fn bind_call(
@@ -3446,6 +3702,7 @@ impl<'a> ExprBinder<'a> {
                 return None;
             }
             let mut fields = Vec::new();
+            let mut defaults = Vec::new();
             for m in members {
                 let mdt = self.tree(tree_idx).child(m, SyntaxKind::DataType);
                 let decls: Vec<NodeId> = self
@@ -3459,10 +3716,22 @@ impl<'a> ExprBinder<'a> {
                     let raw = &*self.tree(tree_idx).tokens[last as usize].text;
                     let fname = raw.strip_prefix('\\').unwrap_or(raw).to_string();
                     let fty = self.resolve_subroutine_dtype(tree_idx, mdt, Some(d), owner_inst, owner_prefix)?;
+                    let def = if !is_union {
+                        self.tree(tree_idx)
+                            .children(d)
+                            .find(|&c| !matches!(self.tree(tree_idx).kind(c), SyntaxKind::Name | SyntaxKind::Dim))
+                            .map(|init_n| FieldDefault { expr: (tree_idx, init_n), cval: None })
+                    } else {
+                        None
+                    };
                     fields.push((fname, fty));
+                    defaults.push(def);
                 }
             }
-            return Some(RtlType::UnpackedStruct { name: None, is_union, fields });
+            if defaults.iter().all(|d| d.is_none()) {
+                defaults.clear();
+            }
+            return Some(RtlType::UnpackedStruct { name: None, is_union, fields, defaults });
         }
 
         if let Some(&bad) =
@@ -3976,7 +4245,7 @@ impl<'a> ExprBinder<'a> {
                 let cval = self.arena.get(coerced).cval.clone();
                 Some(self.arena.alloc(ExprKind::Concat(vec![coerced]), target_ty.clone(), cval, loc))
             }
-            RtlType::UnpackedStruct { fields, .. } => {
+            RtlType::UnpackedStruct { fields, defaults, .. } => {
                 self.validate_struct_pattern_keys(
                     &raw_entries,
                     fields.len(),
@@ -3988,11 +4257,19 @@ impl<'a> ExprBinder<'a> {
                 )?;
                 let mut out = Vec::with_capacity(fields.len());
                 for (idx, (fname, fty)) in fields.iter().enumerate() {
-                    let Some(vn) = find_struct_pattern_entry(&raw_entries, idx, fname, fty) else {
+                    let be = if let Some(vn) = find_struct_pattern_entry(&raw_entries, idx, fname, fty) {
+                        self.bind_assigned(tree_idx, vn, fty)?
+                    } else if let Some(Some(def)) = defaults.get(idx) {
+                        if let (Some(cv), Some((w, s, _))) = (&def.cval, fty.integral_shape()) {
+                            let c = cv.cast(w, s);
+                            self.arena.alloc(ExprKind::Const(c.clone()), fty.clone(), Some(c), loc)
+                        } else {
+                            self.bind_assigned(def.expr.0, def.expr.1, fty)?
+                        }
+                    } else {
                         self.err(loc, format!("missing member '{fname}' in unpacked struct assignment pattern"));
                         return None;
                     };
-                    let be = self.bind_assigned(tree_idx, vn, fty)?;
                     out.push((Some(fname.clone()), be));
                 }
                 Some(self.arena.alloc(ExprKind::AssignPattern(out), target_ty.clone(), None, loc))
@@ -4512,8 +4789,8 @@ fn types_assignment_compatible(lhs: &RtlType, rhs: &RtlType) -> bool {
                 && types_assignment_compatible(le, re)
         }
         (
-            RtlType::UnpackedStruct { name: ln, is_union: lu, fields: lf },
-            RtlType::UnpackedStruct { name: rn, is_union: ru, fields: rf },
+            RtlType::UnpackedStruct { name: ln, is_union: lu, fields: lf, .. },
+            RtlType::UnpackedStruct { name: rn, is_union: ru, fields: rf, .. },
         ) => {
             lu == ru
                 && lf.len() == rf.len()

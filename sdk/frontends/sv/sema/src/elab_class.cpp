@@ -416,7 +416,22 @@ class SpecDiscoverer {
               ScanExpr(a.get(), senv);
             }
           } else if constexpr (std::is_same_v<T, CastExpr>) {
+            if (node.target_data_type != nullptr) {
+              ScanDataType(*node.target_data_type, senv);
+            }
+            ScanExpr(node.width_expr.get(), senv);
             ScanExpr(node.operand.get(), senv);
+          } else if constexpr (std::is_same_v<T, AssignPatternExpr>) {
+            if (node.target_data_type != nullptr) {
+              ScanDataType(*node.target_data_type, senv);
+            }
+            ScanExpr(node.size_expr.get(), senv);
+            for (const PatternItem& it : node.items) {
+              ScanExpr(it.value.get(), senv);
+            }
+          } else if constexpr (std::is_same_v<T, AssignExpr>) {
+            ScanExpr(node.lhs.get(), senv);
+            ScanExpr(node.rhs.get(), senv);
           } else if constexpr (std::is_same_v<T, NewExpr>) {
             for (const ScopeSegment& seg : node.scope_chain) {
               if (!seg.param_args.empty()) {

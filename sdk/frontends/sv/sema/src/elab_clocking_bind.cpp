@@ -393,6 +393,9 @@ class VifSpecScanner {
           } else if constexpr (std::is_same_v<T, IndexExpr>) {
             ScanExpr(node.base.get(), env);
             ScanExpr(node.index.get(), env);
+          } else if constexpr (std::is_same_v<T, AssignExpr>) {
+            ScanExpr(node.lhs.get(), env);
+            ScanExpr(node.rhs.get(), env);
           }
         },
         e->node);
@@ -437,6 +440,9 @@ class VifSpecScanner {
             for (const StmtPtr& st : node.step_stmts) {
               ScanStmt(st.get(), env);
             }
+            ScanStmt(node.body.get(), env);
+          } else if constexpr (std::is_same_v<T, ForeachStmt>) {
+            ScanExpr(node.array_expr.get(), env);
             ScanStmt(node.body.get(), env);
           } else if constexpr (std::is_same_v<T, WhileStmt> || std::is_same_v<T, RepeatStmt> ||
                                std::is_same_v<T, ForeverStmt> || std::is_same_v<T, DelayStmt> ||

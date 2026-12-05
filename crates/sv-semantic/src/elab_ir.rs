@@ -227,6 +227,7 @@ impl Builder<'_> {
             }
             // Unpacked struct / union.
             let mut fields = Vec::new();
+            let mut defaults = Vec::new();
             for m in self.children(dt) {
                 if self.kind(m) != SyntaxKind::DataDecl {
                     continue;
@@ -236,12 +237,69 @@ impl Builder<'_> {
                     if self.kind(d) == SyntaxKind::Declarator {
                         if let Some((fname, _)) = self.name_of(d) {
                             let fty = self.rtl_type(mdt, Some(d), scope, env, depth + 1);
+                            let def = if !is_union {
+                                self.children(d)
+                                    .into_iter()
+                                    .find(|c| !matches!(self.kind(*c), SyntaxKind::Name | SyntaxKind::Dim))
+                                    .map(|init_ref| {
+                                        let cval = if fty.is_packed() {
+                                            if self.kind(init_ref) == SyntaxKind::AssignPattern {
+                                                mdt.and_then(|t| {
+                                                    self.eval_typed(
+                                                        init_ref,
+                                                        crate::packed::Ty::of(t, scope),
+                                                        scope,
+                                                        env,
+                                                        depth + 1,
+                                                    )
+                                                })
+                                            } else {
+                                                let two = !fty.is_four_state();
+                                                self.eval_xz(init_ref, scope, env, two).map(|c| {
+                                                    match fty.integral_shape() {
+                                                        Some((w, s, _)) if c.w < w => {
+                                                            let x = self
+                                                                .eval_ctx(init_ref, w, s, scope, env, depth + 1)
+                                                                .unwrap_or_else(|| c.cast(w, s));
+                                                            if two {
+                                                                x.two_state()
+                                                            } else {
+                                                                x
+                                                            }
+                                                        }
+                                                        Some((w, s, _)) => c.cast(w, s),
+                                                        None => c,
+                                                    }
+                                                })
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        FieldDefault { expr: (init_ref.tree, init_ref.node), cval }
+                                    })
+                            } else {
+                                None
+                            };
                             fields.push((fname, fty));
+                            defaults.push(def);
                         }
                     }
                 }
             }
-            return RtlType::UnpackedStruct { name: alias, is_union, fields };
+            if defaults.iter().all(|d| d.is_none()) {
+                defaults.clear();
+            }
+            return RtlType::UnpackedStruct { name: alias, is_union, fields, defaults };
+        }
+
+        // `type(T)` / `type(expr)` data type operator (IEEE 1800-2023 §6.23).
+        if own.first() == Some(&"type") {
+            if let Some(arg) = self.children(dt).into_iter().find(|c| self.kind(*c) != SyntaxKind::Dim) {
+                let base = self.rtl_type_of_type_op(arg, scope, env, alias, depth + 1);
+                let mut wrapped = self.wrap_packed_dims(base, &pdims, scope, env);
+                Self::apply_sign_override(&mut wrapped, &own);
+                return wrapped;
+            }
         }
 
         // Built-in integer / vector keywords (`logic`, `bit`, `reg`, `int`, `byte`, ...)
@@ -315,7 +373,8 @@ impl Builder<'_> {
         if toks.is_empty() {
             return RtlType::Integral { width: 1, signed: false, four_state: true };
         }
-        let head: Vec<&str> = toks.iter().take_while(|t| **t != "[").copied().collect();
+        let head: Vec<&str> =
+            toks.iter().take_while(|t| **t != "[").copied().filter(|t| !matches!(*t, "signed" | "unsigned")).collect();
         if let [tname] = head.as_slice() {
             if let Some(bd) = env.get(*tname) {
                 // Evaluate the argument with the parameter values of the instance it came from.
@@ -324,13 +383,17 @@ impl Builder<'_> {
                 if let Some(sv) = saved {
                     *self.inst.borrow_mut() = sv;
                 }
-                return self.wrap_packed_dims(base, &pdims, scope, env);
+                let mut wrapped = self.wrap_packed_dims(base, &pdims, scope, env);
+                Self::apply_sign_override(&mut wrapped, &own);
+                return wrapped;
             }
             let mut cur = Some(scope);
             while let Some(c) = cur {
                 if let Some(Some(def_dt)) = self.scopes[c].type_params.get(*tname) {
                     let base = self.rtl_data_type(*def_dt, c, env, Some((*tname).to_string()), depth + 1);
-                    return self.wrap_packed_dims(base, &pdims, scope, env);
+                    let mut wrapped = self.wrap_packed_dims(base, &pdims, scope, env);
+                    Self::apply_sign_override(&mut wrapped, &own);
+                    return wrapped;
                 }
                 cur = self.scopes[c].parent;
             }
@@ -346,7 +409,9 @@ impl Builder<'_> {
                 };
                 let with_udims =
                     if udims.is_empty() { base } else { self.wrap_unpacked_dims(base, &udims, scope, env) };
-                return self.wrap_packed_dims(with_udims, &pdims, scope, env);
+                let mut wrapped = self.wrap_packed_dims(with_udims, &pdims, scope, env);
+                Self::apply_sign_override(&mut wrapped, &own);
+                return wrapped;
             }
         }
         if let [iface, ".", mp] = head.as_slice() {
@@ -355,40 +420,37 @@ impl Builder<'_> {
             }
         }
         if head.len() == 1 || head.contains(&"::") {
-            match self.lookup_type_pub(dt, scope) {
-                Some(Found::Typedef(td, td_scope)) => {
+            match self.lookup_type_with_env(dt, scope, env) {
+                Some((Found::Typedef(td, td_scope), tenv)) => {
                     let tname = self.name_of(td).map(|x| x.0);
                     let udims: Vec<NodeRef> =
                         self.children(td).into_iter().filter(|c| self.kind(*c) == SyntaxKind::Dim).collect();
+                    let saved_inst = matches!(self.scopes[td_scope].kind, crate::ScopeKind::Class(_))
+                        .then(|| self.inst.replace(crate::elab::Vals::default()));
                     let base = match self.child(td, SyntaxKind::DataType) {
-                        Some(inner_dt) => self.rtl_data_type(inner_dt, td_scope, env, tname, depth + 1),
+                        Some(inner_dt) => self.rtl_data_type(inner_dt, td_scope, &tenv, tname, depth + 1),
                         None => RtlType::NonSynthesizable(format!(
                             "unresolved forward typedef '{}'",
                             tname.unwrap_or_default()
                         )),
                     };
                     let with_udims =
-                        if udims.is_empty() { base } else { self.wrap_unpacked_dims(base, &udims, td_scope, env) };
-                    let mut wrapped = self.wrap_packed_dims(with_udims, &pdims, scope, env);
-                    if own.contains(&"signed") || own.contains(&"unsigned") {
-                        let sg = own.contains(&"signed");
-                        match &mut wrapped {
-                            RtlType::Integral { signed, .. }
-                            | RtlType::PackedStruct { signed, .. }
-                            | RtlType::PackedUnion { signed, .. }
-                            | RtlType::PackedArray { signed, .. }
-                            | RtlType::Enum { signed, .. } => *signed = sg,
-                            _ => {}
-                        }
+                        if udims.is_empty() { base } else { self.wrap_unpacked_dims(base, &udims, td_scope, &tenv) };
+                    if let Some(sv) = saved_inst {
+                        *self.inst.borrow_mut() = sv;
                     }
+                    let mut wrapped = self.wrap_packed_dims(with_udims, &pdims, scope, env);
+                    Self::apply_sign_override(&mut wrapped, &own);
                     return wrapped;
                 }
-                Some(Found::Class(cid)) => {
+                Some((Found::Class(cid), _)) => {
                     return RtlType::NonSynthesizable(format!("class {}", self.classes[cid].name));
                 }
-                Some(Found::Param(Some(pdt), psc)) => {
-                    let base = self.rtl_data_type(pdt, psc, env, None, depth + 1);
-                    return self.wrap_packed_dims(base, &pdims, scope, env);
+                Some((Found::Param(Some(pdt), psc), tenv)) => {
+                    let base = self.rtl_data_type(pdt, psc, &tenv, None, depth + 1);
+                    let mut wrapped = self.wrap_packed_dims(base, &pdims, scope, env);
+                    Self::apply_sign_override(&mut wrapped, &own);
+                    return wrapped;
                 }
                 _ => {}
             }
@@ -398,6 +460,234 @@ impl Builder<'_> {
         }
         let raw_name = self.tree(dt).bare_text(dt.node).trim().to_string();
         RtlType::NonSynthesizable(format!("unknown or unsupported type '{raw_name}'"))
+    }
+
+    fn apply_sign_override(ty: &mut RtlType, own: &[&str]) {
+        if own.contains(&"signed") || own.contains(&"unsigned") {
+            let sg = own.contains(&"signed");
+            match ty {
+                RtlType::Integral { signed, .. }
+                | RtlType::PackedStruct { signed, .. }
+                | RtlType::PackedUnion { signed, .. }
+                | RtlType::PackedArray { signed, .. }
+                | RtlType::Enum { signed, .. } => *signed = sg,
+                _ => {}
+            }
+        }
+    }
+
+    /// Resolves the argument of `type(T)` / `type(expr)` to its [`RtlType`] (IEEE 1800-2023 §6.23).
+    pub(crate) fn rtl_type_of_type_op(
+        &self,
+        arg: NodeRef,
+        scope: usize,
+        env: &Env,
+        alias: Option<String>,
+        depth: usize,
+    ) -> RtlType {
+        if depth > 24 {
+            return RtlType::NonSynthesizable("recursive type()".into());
+        }
+        match self.kind(arg) {
+            SyntaxKind::DataType => self.rtl_data_type(arg, scope, env, alias, depth + 1),
+            SyntaxKind::ParenExpr => {
+                if let Some(inner) = self.children(arg).into_iter().next() {
+                    self.rtl_type_of_type_op(inner, scope, env, alias, depth + 1)
+                } else {
+                    RtlType::NonSynthesizable("empty type()".into())
+                }
+            }
+            SyntaxKind::NameExpr => {
+                if let Some(sty) = self.signal_type(arg, scope, env, depth + 1) {
+                    return sty;
+                }
+                let toks = self.toks_of(arg);
+                if let [ident] = toks.as_slice() {
+                    // 1. Type parameter in active env.
+                    if let Some(bd) = env.get(*ident) {
+                        let saved = bd.vals.clone().map(|v| self.inst.replace(v));
+                        let r = self.rtl_data_type(bd.node, bd.scope, &bd.env, alias, depth + 1);
+                        if let Some(sv) = saved {
+                            *self.inst.borrow_mut() = sv;
+                        }
+                        return r;
+                    }
+                    // 2. Walk lexical scopes for variables, constants, typedefs, type params.
+                    let mut cur = Some(scope);
+                    while let Some(s) = cur {
+                        let sc = &self.scopes[s];
+                        if let Some(crate::Member::Var { decl, item }) = sc.values.get(*ident) {
+                            return self.rtl_type(
+                                self.child(*decl, SyntaxKind::DataType),
+                                Some(*item),
+                                s,
+                                env,
+                                depth + 1,
+                            );
+                        }
+                        if let Some(&(cdt, val)) = sc.consts.get(*ident) {
+                            if let Some(d) = cdt {
+                                let item = val.and_then(|vn| {
+                                    self.parent_node(vn)
+                                        .filter(|&p| self.tree(vn).kind(p) == SyntaxKind::Declarator)
+                                        .map(|p| NodeRef { tree: vn.tree, node: p })
+                                });
+                                return self.rtl_type(Some(d), item, s, env, depth + 1);
+                            }
+                            if let Some(vn) = val {
+                                if let Some(cv) = self.eval(vn, s, env, depth + 1) {
+                                    return RtlType::Integral {
+                                        width: cv.w.max(1),
+                                        signed: cv.s,
+                                        four_state: !cv.known(),
+                                    };
+                                }
+                            }
+                        }
+                        if let Some(Some(def_dt)) = sc.type_params.get(*ident) {
+                            return self.rtl_data_type(*def_dt, s, env, alias, depth + 1);
+                        }
+                        cur = sc.parent;
+                    }
+                    if let Some(rty) = self.lookup_enclosing_header_port_type(arg, scope, ident, env, depth + 1) {
+                        return rty;
+                    }
+                    if let Some(td) = self.block_typedef(ident, arg) {
+                        if let Some(inner_dt) = self.child(td, SyntaxKind::DataType) {
+                            let udims: Vec<NodeRef> =
+                                self.children(td).into_iter().filter(|c| self.kind(*c) == SyntaxKind::Dim).collect();
+                            let base = self.rtl_data_type(inner_dt, scope, env, alias, depth + 1);
+                            return if udims.is_empty() {
+                                base
+                            } else {
+                                self.wrap_unpacked_dims(base, &udims, scope, env)
+                            };
+                        }
+                    }
+                    if let Some((Found::Typedef(td, td_scope), tenv)) = self.lookup_type_with_env(arg, scope, env) {
+                        if let Some(inner_dt) = self.child(td, SyntaxKind::DataType) {
+                            let udims: Vec<NodeRef> =
+                                self.children(td).into_iter().filter(|c| self.kind(*c) == SyntaxKind::Dim).collect();
+                            let base = self.rtl_data_type(inner_dt, td_scope, &tenv, alias, depth + 1);
+                            return if udims.is_empty() {
+                                base
+                            } else {
+                                self.wrap_unpacked_dims(base, &udims, td_scope, &tenv)
+                            };
+                        }
+                    }
+                }
+                if let Some(cv) = self.eval(arg, scope, env, depth + 1) {
+                    return RtlType::Integral { width: cv.w.max(1), signed: cv.s, four_state: !cv.known() };
+                }
+                RtlType::NonSynthesizable(format!(
+                    "unknown or unsupported type 'type({})'",
+                    self.tree(arg).bare_text(arg.node).trim()
+                ))
+            }
+            SyntaxKind::ScopedExpr => {
+                if let Some((Found::Typedef(td, td_scope), tenv)) = self.lookup_type_with_env(arg, scope, env) {
+                    if let Some(inner_dt) = self.child(td, SyntaxKind::DataType) {
+                        let udims: Vec<NodeRef> =
+                            self.children(td).into_iter().filter(|c| self.kind(*c) == SyntaxKind::Dim).collect();
+                        let saved_inst = matches!(self.scopes[td_scope].kind, crate::ScopeKind::Class(_))
+                            .then(|| self.inst.replace(crate::elab::Vals::default()));
+                        let base = self.rtl_data_type(inner_dt, td_scope, &tenv, alias, depth + 1);
+                        let out = if udims.is_empty() {
+                            base
+                        } else {
+                            self.wrap_unpacked_dims(base, &udims, td_scope, &tenv)
+                        };
+                        if let Some(sv) = saved_inst {
+                            *self.inst.borrow_mut() = sv;
+                        }
+                        return out;
+                    }
+                }
+                let toks = self.toks_of(arg);
+                if let [pkg, "::", nm] = toks.as_slice() {
+                    if let Some(&p) = self.packages.get(*pkg) {
+                        if let Some(crate::Member::Var { decl, item }) = self.scopes[p].values.get(*nm) {
+                            return self.rtl_type(
+                                self.child(*decl, SyntaxKind::DataType),
+                                Some(*item),
+                                p,
+                                &Env::default(),
+                                depth + 1,
+                            );
+                        }
+                        if let Some(&(Some(d), val)) = self.scopes[p].consts.get(*nm) {
+                            let item = val.and_then(|vn| {
+                                self.parent_node(vn)
+                                    .filter(|&p| self.tree(vn).kind(p) == SyntaxKind::Declarator)
+                                    .map(|p| NodeRef { tree: vn.tree, node: p })
+                            });
+                            return self.rtl_type(Some(d), item, p, &Env::default(), depth + 1);
+                        }
+                    }
+                }
+                if let Some(cv) = self.eval(arg, scope, env, depth + 1) {
+                    return RtlType::Integral { width: cv.w.max(1), signed: cv.s, four_state: !cv.known() };
+                }
+                RtlType::NonSynthesizable(format!(
+                    "unknown or unsupported type 'type({})'",
+                    self.tree(arg).bare_text(arg.node).trim()
+                ))
+            }
+            _ => {
+                if let Some(sty) = self.signal_type(arg, scope, env, depth + 1) {
+                    return sty;
+                }
+                if let Some(cv) = self.eval(arg, scope, env, depth + 1) {
+                    RtlType::Integral { width: cv.w.max(1), signed: cv.s, four_state: !cv.known() }
+                } else {
+                    RtlType::NonSynthesizable(format!(
+                        "unknown or unsupported type 'type({})'",
+                        self.tree(arg).bare_text(arg.node).trim()
+                    ))
+                }
+            }
+        }
+    }
+
+    fn lookup_enclosing_header_port_type(
+        &self,
+        at: NodeRef,
+        scope: usize,
+        ident: &str,
+        env: &Env,
+        depth: usize,
+    ) -> Option<RtlType> {
+        let mut cur = at;
+        let decl = loop {
+            let p = self.parent_node(cur)?;
+            cur = NodeRef { tree: at.tree, node: p };
+            if matches!(self.kind(cur), SyntaxKind::ModuleDecl | SyntaxKind::InterfaceDecl | SyntaxKind::ProgramDecl) {
+                break cur;
+            }
+        };
+        let pl = self.child(decl, SyntaxKind::Header).and_then(|h| self.child(h, SyntaxKind::PortList))?;
+        let mut cur_dt: Option<NodeRef> = None;
+        for p in self.children(pl) {
+            if self.kind(p) != SyntaxKind::Port {
+                continue;
+            }
+            let own = self.own_tokens(p);
+            let has_dir_or_net = own.iter().any(|t| {
+                matches!(*t, "input" | "output" | "inout" | "ref" | "var" | "wire" | "tri" | "uwire" | "wand" | "wor")
+            });
+            if let Some(pdt) = self.child(p, SyntaxKind::DataType) {
+                cur_dt = Some(pdt);
+            } else if has_dir_or_net {
+                cur_dt = None;
+            }
+            if let Some(d) = self.child(p, SyntaxKind::Declarator) {
+                if self.name_of(d).is_some_and(|(n, _)| n == ident) {
+                    return Some(self.rtl_type(cur_dt, Some(d), scope, env, depth + 1));
+                }
+            }
+        }
+        None
     }
 
     fn wrap_packed_dims(&self, mut elem: RtlType, pdims: &[NodeRef], scope: usize, env: &Env) -> RtlType {

@@ -193,6 +193,24 @@ Status ExecConstStmt(const Stmt& stmt, ConstExecState& st) {
           if (node.expr == nullptr) {
             return OkStatus();
           }
+          if (const auto* ae = std::get_if<AssignExpr>(&node.expr->node);
+              ae != nullptr && ae->lhs != nullptr && ae->rhs != nullptr) {
+            if (const auto* id = std::get_if<IdentExpr>(&ae->lhs->node); id != nullptr) {
+              if (ae->compound_op.has_value()) {
+                SV_ASSIGN_OR_RETURN(const int64_t cur,
+                                    EvalElabConstI64(*ae->lhs, st.env, st.pkg_envs));
+                SV_ASSIGN_OR_RETURN(const int64_t rhs_i,
+                                    EvalElabConstI64(*ae->rhs, st.env, st.pkg_envs));
+                SV_ASSIGN_OR_RETURN(const int64_t nv,
+                                    ApplyCompoundI64(*ae->compound_op, cur, rhs_i));
+                st.env.params.insert_or_assign(id->name, Logic4::FromI64(64, nv, true));
+              } else {
+                SV_ASSIGN_OR_RETURN(ConstValue rv, EvalElabConst(*ae->rhs, st.env, st.pkg_envs));
+                st.env.params.insert_or_assign(id->name, std::move(rv));
+              }
+              return OkStatus();
+            }
+          }
           if (const auto* u = std::get_if<UnaryExpr>(&node.expr->node); u != nullptr) {
             if (u->operand != nullptr) {
               if (const auto* id = std::get_if<IdentExpr>(&u->operand->node); id != nullptr) {
@@ -335,6 +353,78 @@ Status ExecConstStmt(const Stmt& stmt, ConstExecState& st) {
             }
           }
           return OkStatus();
+        } else if constexpr (std::is_same_v<T, ForeachStmt>) {
+          std::vector<std::pair<int64_t, int64_t>> dims;
+          if (node.array_expr != nullptr) {
+            if (const auto* id = std::get_if<IdentExpr>(&node.array_expr->node); id != nullptr) {
+              const ElabScopeEnv* lookup = &st.env;
+              if (!id->package_scope.empty()) {
+                if (const auto pit = st.pkg_envs.find(id->package_scope);
+                    pit != st.pkg_envs.end()) {
+                  lookup = &pit->second;
+                }
+              }
+              if (const auto ait = lookup->array_params.find(id->name);
+                  ait != lookup->array_params.end() && !ait->second.empty()) {
+                dims.emplace_back(0, static_cast<int64_t>(ait->second.size()) - 1);
+              }
+              if (const auto ptit = lookup->param_types.find(id->name);
+                  ptit != lookup->param_types.end()) {
+                for (const auto& [hi, lo] : ptit->second.packed_dims) {
+                  dims.emplace_back(hi, lo);
+                }
+                if (ptit->second.packed_dims.empty() && dims.empty() && ptit->second.width > 1u) {
+                  dims.emplace_back(ptit->second.msb, ptit->second.lsb);
+                }
+              } else if (dims.empty()) {
+                if (const auto pit = lookup->params.find(id->name); pit != lookup->params.end()) {
+                  if (const auto* lv = std::get_if<Logic4>(&pit->second);
+                      lv != nullptr && lv->Width() > 0u) {
+                    dims.emplace_back(static_cast<int64_t>(lv->Width()) - 1, 0);
+                  }
+                }
+              }
+            }
+          }
+          auto run_dim = [&](const auto& self, size_t d) -> Status {
+            if (d >= node.loop_vars.size()) {
+              if (node.body != nullptr) {
+                return ExecConstStmt(*node.body, st);
+              }
+              return OkStatus();
+            }
+            const std::string& lvar = node.loop_vars[d];
+            if (lvar.empty()) {
+              // IEEE §12.7.3: omitted loop variable performs no iteration for this dimension,
+              // passing straight through to inner dimensions.
+              return self(self, d + 1u);
+            }
+            if (d >= dims.size()) {
+              return OkStatus();
+            }
+            const int64_t left = dims[d].first;
+            const int64_t right = dims[d].second;
+            const int64_t step = (left <= right) ? 1 : -1;
+            for (int64_t v = left;; v += step) {
+              st.env.params.insert_or_assign(lvar, Logic4::FromI64(32, v, true));
+              SV_RETURN_IF_ERROR(self(self, d + 1u));
+              if (st.flow == FlowKind::kReturn) {
+                break;
+              }
+              if (st.flow == FlowKind::kBreak) {
+                st.flow = FlowKind::kNormal;
+                break;
+              }
+              if (st.flow == FlowKind::kContinue) {
+                st.flow = FlowKind::kNormal;
+              }
+              if (v == right) {
+                break;
+              }
+            }
+            return OkStatus();
+          };
+          return run_dim(run_dim, 0u);
         } else if constexpr (std::is_same_v<T, RepeatStmt>) {
           SV_ASSIGN_OR_RETURN(const int64_t cnt,
                               EvalElabConstI64(*node.count, st.env, st.pkg_envs));
@@ -460,6 +550,27 @@ Result<ConstValue> EvalElabConstFuncCall(
 Result<ConstValue> EvalElabAssignPattern(
     const AssignPatternExpr& pat, const ResolvedType* target_type, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc) {
+  ResolvedType local_rt;
+  if (target_type == nullptr) {
+    if (!pat.target_type.empty()) {
+      const ElabScopeEnv* lookup = &env;
+      if (!pat.package_scope.empty()) {
+        if (const auto pit = pkg_envs.find(pat.package_scope); pit != pkg_envs.end()) {
+          lookup = &pit->second;
+        }
+      }
+      if (const auto tit = lookup->typedefs.find(pat.target_type); tit != lookup->typedefs.end()) {
+        target_type = &tit->second;
+      }
+    } else if (pat.target_data_type != nullptr) {
+      if (auto tw = EvalTypeBitWidthElab(*pat.target_data_type, env, pkg_envs); tw.has_value()) {
+        local_rt.kind = pat.target_data_type->kind;
+        local_rt.width = std::max<uint32_t>(1u, *tw);
+        local_rt.is_signed = pat.target_data_type->is_signed;
+        target_type = &local_rt;
+      }
+    }
+  }
   if (target_type != nullptr && target_type->packed_elem_width > 0u) {
     const uint32_t ew = target_type->packed_elem_width;
     const uint32_t count = std::max<uint32_t>(1u, target_type->width / ew);
@@ -468,27 +579,59 @@ Result<ConstValue> EvalElabAssignPattern(
     elem_rt.width = ew;
     elem_rt.is_signed = target_type->is_signed;
     elem_rt.struct_fields = target_type->struct_fields;
-    for (size_t i = 0; i < pat.items.size() && i < count; ++i) {
-      const PatternItem& item = pat.items[i];
-      if (item.value == nullptr) {
+    for (const PatternItem& item : pat.items) {
+      if (item.key.has_value() && *item.key == "default" && item.value != nullptr) {
+        SV_ASSIGN_OR_RETURN(ConstValue dv, EvalElabConst(*item.value, env, pkg_envs, ew));
+        if (const auto* lv = std::get_if<Logic4>(&dv); lv != nullptr) {
+          for (uint32_t idx = 0; idx < count; ++idx) {
+            PackBitsAt(out, *lv, idx * ew, ew);
+          }
+        }
+        break;
+      }
+    }
+    size_t pos_idx = 0;
+    for (const PatternItem& item : pat.items) {
+      if (item.value == nullptr || (item.key.has_value() && *item.key == "default")) {
         continue;
+      }
+      if (pos_idx >= count) {
+        break;
       }
       ConstValue ev;
       if (const auto* nested = std::get_if<AssignPatternExpr>(&item.value->node);
           nested != nullptr) {
         SV_ASSIGN_OR_RETURN(ev, EvalElabAssignPattern(*nested, &elem_rt, env, pkg_envs, loc));
       } else {
-        SV_ASSIGN_OR_RETURN(ev, EvalElabConst(*item.value, env, pkg_envs));
+        SV_ASSIGN_OR_RETURN(ev, EvalElabConst(*item.value, env, pkg_envs, ew));
       }
       if (const auto* lv = std::get_if<Logic4>(&ev); lv != nullptr) {
-        const uint32_t elem_slot = count - 1u - static_cast<uint32_t>(i);
+        const uint32_t elem_slot = count - 1u - static_cast<uint32_t>(pos_idx);
         PackBitsAt(out, *lv, elem_slot * ew, ew);
       }
+      ++pos_idx;
     }
     return ConstValue{std::move(out)};
   }
   if (target_type != nullptr && !target_type->struct_fields.empty()) {
     return EvalPatternForStruct(pat, *target_type, env, pkg_envs, loc);
+  }
+  // Vector/scalar typed assignment pattern with `default:` (e.g. `logic [7:0]'{default: 1'b1}`).
+  const uint32_t target_w = target_type != nullptr ? target_type->width : 0u;
+  if (target_w > 0u) {
+    for (const PatternItem& item : pat.items) {
+      if (item.key.has_value() && *item.key == "default" && item.value != nullptr) {
+        SV_ASSIGN_OR_RETURN(ConstValue dv, EvalElabConst(*item.value, env, pkg_envs, 1u));
+        if (const auto* lv = std::get_if<Logic4>(&dv); lv != nullptr) {
+          Logic4 out = Logic4::Zero(target_w, target_type->is_signed);
+          const Bit4 fill_b = lv->Width() > 0u ? lv->Bit(0) : Bit4::kZero;
+          for (uint32_t b = 0; b < target_w; ++b) {
+            out.SetBit(b, fill_b);
+          }
+          return ConstValue{std::move(out)};
+        }
+      }
+    }
   }
   // Positional concatenation fallback when no struct/packed-array type context is given.
   std::vector<Logic4> parts;
@@ -511,6 +654,9 @@ Result<ConstValue> EvalElabAssignPattern(
   for (const Logic4& p : parts) {
     cursor -= p.Width();
     PackBitsAt(out, p, cursor, p.Width());
+  }
+  if (target_w > 0u) {
+    out = out.Resize(target_w, target_type->is_signed);
   }
   return ConstValue{std::move(out)};
 }

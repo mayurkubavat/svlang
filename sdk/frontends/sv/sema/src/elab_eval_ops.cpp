@@ -192,6 +192,27 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
           return {.width = 1u, .is_signed = false};
         } else if constexpr (std::is_same_v<T, CastExpr>) {
           const ConstTypeInfo inner = InferConstType(*node.operand, env, pkg_envs);
+          if (node.target_data_type != nullptr) {
+            const DataType& tdt = *node.target_data_type;
+            uint32_t w = inner.width;
+            if (auto tw = EvalTypeBitWidthElab(tdt, env, pkg_envs); tw.has_value()) {
+              w = std::max<uint32_t>(1u, *tw);
+            }
+            bool sg = tdt.is_signed;
+            if (tdt.kind == BaseTypeKind::kNamed) {
+              const ElabScopeEnv* lookup = &env;
+              if (!tdt.package_name.empty()) {
+                if (const auto pit = pkg_envs.find(tdt.package_name); pit != pkg_envs.end()) {
+                  lookup = &pit->second;
+                }
+              }
+              if (const auto tit = lookup->typedefs.find(tdt.type_name);
+                  tit != lookup->typedefs.end()) {
+                sg = tit->second.is_signed;
+              }
+            }
+            return {.width = w, .is_signed = sg};
+          }
           if (node.target_type == "signed") {
             return {.width = inner.width, .is_signed = true};
           }
@@ -213,6 +234,26 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
           if (node.target_type == "bit" || node.target_type == "logic") {
             return {.width = 1u, .is_signed = false};
           }
+          if (!node.target_type.empty()) {
+            const ElabScopeEnv* lookup = &env;
+            if (!node.package_scope.empty()) {
+              if (const auto pit = pkg_envs.find(node.package_scope); pit != pkg_envs.end()) {
+                lookup = &pit->second;
+              }
+            }
+            if (const auto tit = lookup->typedefs.find(node.target_type);
+                tit != lookup->typedefs.end()) {
+              return {.width = tit->second.width, .is_signed = tit->second.is_signed};
+            }
+            if (const auto pit = lookup->params.find(node.target_type);
+                pit != lookup->params.end()) {
+              if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+                if (const auto u = lv->ToU64(); u.has_value() && *u > 0u) {
+                  return {.width = static_cast<uint32_t>(*u), .is_signed = inner.is_signed};
+                }
+              }
+            }
+          }
           if (node.width_expr != nullptr) {
             if (auto w = EvalElabConstI64(*node.width_expr, env, pkg_envs); w.has_value()) {
               return {.width = static_cast<uint32_t>(std::max<int64_t>(1, *w)),
@@ -220,6 +261,29 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
             }
           }
           return inner;
+        } else if constexpr (std::is_same_v<T, AssignPatternExpr>) {
+          if (node.target_data_type != nullptr) {
+            if (auto tw = EvalTypeBitWidthElab(*node.target_data_type, env, pkg_envs);
+                tw.has_value()) {
+              return {.width = std::max<uint32_t>(1u, *tw),
+                      .is_signed = node.target_data_type->is_signed};
+            }
+          }
+          if (!node.target_type.empty()) {
+            const ElabScopeEnv* lookup = &env;
+            if (!node.package_scope.empty()) {
+              if (const auto pit = pkg_envs.find(node.package_scope); pit != pkg_envs.end()) {
+                lookup = &pit->second;
+              }
+            }
+            if (const auto tit = lookup->typedefs.find(node.target_type);
+                tit != lookup->typedefs.end()) {
+              return {.width = tit->second.width, .is_signed = tit->second.is_signed};
+            }
+          }
+          return {.width = 32u, .is_signed = false};
+        } else if constexpr (std::is_same_v<T, AssignExpr>) {
+          return InferConstType(*node.lhs, env, pkg_envs);
         } else if constexpr (std::is_same_v<T, CallExpr>) {
           if (const auto* id = std::get_if<IdentExpr>(&node.callee->node);
               id != nullptr && !node.args.empty()) {

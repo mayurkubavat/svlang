@@ -493,8 +493,25 @@ Result<ClassDecl> Parser::ParseClassDecl() {
   }
   if (k == TokenKind::kKwStatic || k == TokenKind::kKwAutomatic || k == TokenKind::kKwConst ||
       IsBuiltinTypeStart(k)) {
-    // Distinguish `int'(x)` cast expression from `int x;` declaration.
-    return !Peek(1).Is(TokenKind::kTick);
+    // Distinguish `int'(x)`, `int unsigned'(x)`, `logic [7:0]'(x)`, `int'{...}` from decls.
+    size_t i = 1;
+    while (pos_ + i < tokens_.size() &&
+           (Peek(i).Is(TokenKind::kKwSigned) || Peek(i).Is(TokenKind::kKwUnsigned))) {
+      ++i;
+    }
+    while (pos_ + i < tokens_.size() && Peek(i).Is(TokenKind::kLBracket)) {
+      ++i;
+      int depth = 1;
+      while (pos_ + i < tokens_.size() && depth > 0) {
+        if (Peek(i).Is(TokenKind::kLBracket)) {
+          ++depth;
+        } else if (Peek(i).Is(TokenKind::kRBracket)) {
+          --depth;
+        }
+        ++i;
+      }
+    }
+    return !Peek(i).Is(TokenKind::kTick) && !Peek(i).Is(TokenKind::kTickLBrace);
   }
   return IsNamedTypeBeforeIdent();
 }
@@ -590,6 +607,26 @@ ExprPtr Parser::CloneExprSimple(const Expr* e) {
   if (e == nullptr) {
     return nullptr;
   }
+  auto clone_scope_chain = [](const std::vector<ScopeSegment>& chain) {
+    std::vector<ScopeSegment> out;
+    out.reserve(chain.size());
+    for (const ScopeSegment& seg : chain) {
+      ScopeSegment cseg;
+      cseg.name = seg.name;
+      for (const ClassParamArg& a : seg.param_args) {
+        ClassParamArg ca;
+        ca.param_name = a.param_name;
+        ca.is_type = a.is_type;
+        if (a.type_val != nullptr) {
+          ca.type_val = std::make_unique<DataType>(CloneDataType(*a.type_val));
+        }
+        ca.expr_val = CloneExprSimple(a.expr_val.get());
+        cseg.param_args.push_back(std::move(ca));
+      }
+      out.push_back(std::move(cseg));
+    }
+    return out;
+  };
   return std::visit(
       [&](const auto& node) -> ExprPtr {
         using T = std::decay_t<decltype(node)>;
@@ -601,23 +638,58 @@ ExprPtr Parser::CloneExprSimple(const Expr* e) {
         } else if constexpr (std::is_same_v<T, IdentExpr>) {
           IdentExpr cid;
           cid.package_scope = node.package_scope;
+          cid.scope_chain = clone_scope_chain(node.scope_chain);
           cid.name = node.name;
-          for (const ScopeSegment& seg : node.scope_chain) {
-            ScopeSegment cseg;
-            cseg.name = seg.name;
-            for (const ClassParamArg& a : seg.param_args) {
-              ClassParamArg ca;
-              ca.param_name = a.param_name;
-              ca.is_type = a.is_type;
-              if (a.type_val != nullptr) {
-                ca.type_val = std::make_unique<DataType>(CloneDataType(*a.type_val));
-              }
-              ca.expr_val = CloneExprSimple(a.expr_val.get());
-              cseg.param_args.push_back(std::move(ca));
-            }
-            cid.scope_chain.push_back(std::move(cseg));
-          }
           return std::make_unique<Expr>(Expr{.node = std::move(cid), .loc = e->loc});
+        } else if constexpr (std::is_same_v<T, MemberExpr>) {
+          return std::make_unique<Expr>(Expr{
+              .node = MemberExpr{.base = CloneExprSimple(node.base.get()), .member = node.member},
+              .loc = e->loc,
+          });
+        } else if constexpr (std::is_same_v<T, IndexExpr>) {
+          return std::make_unique<Expr>(Expr{
+              .node = IndexExpr{.base = CloneExprSimple(node.base.get()),
+                                .index = CloneExprSimple(node.index.get())},
+              .loc = e->loc,
+          });
+        } else if constexpr (std::is_same_v<T, SliceExpr>) {
+          return std::make_unique<Expr>(Expr{
+              .node = SliceExpr{.base = CloneExprSimple(node.base.get()),
+                                .kind = node.kind,
+                                .lhs = CloneExprSimple(node.lhs.get()),
+                                .rhs = CloneExprSimple(node.rhs.get())},
+              .loc = e->loc,
+          });
+        } else if constexpr (std::is_same_v<T, ConcatExpr>) {
+          ConcatExpr cc;
+          cc.elements.reserve(node.elements.size());
+          for (const ExprPtr& el : node.elements) {
+            cc.elements.push_back(CloneExprSimple(el.get()));
+          }
+          return std::make_unique<Expr>(Expr{.node = std::move(cc), .loc = e->loc});
+        } else if constexpr (std::is_same_v<T, ReplicateExpr>) {
+          ReplicateExpr rr;
+          rr.count = CloneExprSimple(node.count.get());
+          rr.elements.reserve(node.elements.size());
+          for (const ExprPtr& el : node.elements) {
+            rr.elements.push_back(CloneExprSimple(el.get()));
+          }
+          return std::make_unique<Expr>(Expr{.node = std::move(rr), .loc = e->loc});
+        } else if constexpr (std::is_same_v<T, AssignPatternExpr>) {
+          AssignPatternExpr ap;
+          ap.target_type = node.target_type;
+          ap.package_scope = node.package_scope;
+          ap.scope_chain = clone_scope_chain(node.scope_chain);
+          if (node.target_data_type != nullptr) {
+            ap.target_data_type = std::make_unique<DataType>(CloneDataType(*node.target_data_type));
+          }
+          ap.size_expr = CloneExprSimple(node.size_expr.get());
+          ap.items.reserve(node.items.size());
+          for (const PatternItem& it : node.items) {
+            ap.items.push_back(
+                PatternItem{.key = it.key, .value = CloneExprSimple(it.value.get())});
+          }
+          return std::make_unique<Expr>(Expr{.node = std::move(ap), .loc = e->loc});
         } else if constexpr (std::is_same_v<T, UnaryExpr>) {
           return std::make_unique<Expr>(Expr{
               .node = UnaryExpr{.op = node.op, .operand = CloneExprSimple(node.operand.get())},
@@ -637,15 +709,90 @@ ExprPtr Parser::CloneExprSimple(const Expr* e) {
                                   .else_expr = CloneExprSimple(node.else_expr.get())},
               .loc = e->loc,
           });
+        } else if constexpr (std::is_same_v<T, InsideExpr>) {
+          InsideExpr ie;
+          ie.value = CloneExprSimple(node.value.get());
+          ie.ranges.reserve(node.ranges.size());
+          for (const InsideRange& r : node.ranges) {
+            ie.ranges.push_back(InsideRange{.low = CloneExprSimple(r.low.get()),
+                                            .high = CloneExprSimple(r.high.get()),
+                                            .is_tol_plus_minus = r.is_tol_plus_minus,
+                                            .is_tol_plus_pct = r.is_tol_plus_pct});
+          }
+          return std::make_unique<Expr>(Expr{.node = std::move(ie), .loc = e->loc});
         } else if constexpr (std::is_same_v<T, CallExpr>) {
           CallExpr c;
           c.callee = CloneExprSimple(node.callee.get());
+          c.args.reserve(node.args.size());
           for (const ExprPtr& a : node.args) {
             c.args.push_back(CloneExprSimple(a.get()));
           }
+          c.arg_names = node.arg_names;
+          c.has_array_with = node.has_array_with;
+          c.array_with_iter = node.array_with_iter;
+          c.array_with_expr = CloneExprSimple(node.array_with_expr.get());
           return std::make_unique<Expr>(Expr{.node = std::move(c), .loc = e->loc});
-        } else {
-          return std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "0"}, .loc = e->loc});
+        } else if constexpr (std::is_same_v<T, CastExpr>) {
+          CastExpr ce;
+          ce.target_type = node.target_type;
+          ce.package_scope = node.package_scope;
+          ce.scope_chain = clone_scope_chain(node.scope_chain);
+          if (node.target_data_type != nullptr) {
+            ce.target_data_type = std::make_unique<DataType>(CloneDataType(*node.target_data_type));
+          }
+          ce.width_expr = CloneExprSimple(node.width_expr.get());
+          ce.operand = CloneExprSimple(node.operand.get());
+          return std::make_unique<Expr>(Expr{.node = std::move(ce), .loc = e->loc});
+        } else if constexpr (std::is_same_v<T, NewExpr>) {
+          NewExpr ne;
+          ne.array_size = CloneExprSimple(node.array_size.get());
+          ne.args.reserve(node.args.size());
+          for (const ExprPtr& a : node.args) {
+            ne.args.push_back(CloneExprSimple(a.get()));
+          }
+          ne.arg_names = node.arg_names;
+          ne.class_scope = node.class_scope;
+          ne.scope_chain = clone_scope_chain(node.scope_chain);
+          return std::make_unique<Expr>(Expr{.node = std::move(ne), .loc = e->loc});
+        } else if constexpr (std::is_same_v<T, TypeArgExpr>) {
+          TypeArgExpr ta;
+          if (node.type != nullptr) {
+            ta.type = std::make_unique<DataType>(CloneDataType(*node.type));
+          }
+          return std::make_unique<Expr>(Expr{.node = std::move(ta), .loc = e->loc});
+        } else if constexpr (std::is_same_v<T, TaggedExpr>) {
+          return std::make_unique<Expr>(Expr{
+              .node = TaggedExpr{.member = node.member, .value = CloneExprSimple(node.value.get())},
+              .loc = e->loc,
+          });
+        } else if constexpr (std::is_same_v<T, MatchesExpr>) {
+          MatchesExpr me;
+          me.expr = CloneExprSimple(node.expr.get());
+          me.member = node.member;
+          me.bind_var = node.bind_var;
+          me.extra_bind_vars = node.extra_bind_vars;
+          me.is_wildcard = node.is_wildcard;
+          me.literal_pat = CloneExprSimple(node.literal_pat.get());
+          return std::make_unique<Expr>(Expr{.node = std::move(me), .loc = e->loc});
+        } else if constexpr (std::is_same_v<T, StreamExpr>) {
+          StreamExpr se;
+          se.is_left = node.is_left;
+          if (node.slice_type != nullptr) {
+            se.slice_type = std::make_unique<DataType>(CloneDataType(*node.slice_type));
+          }
+          se.slice_expr = CloneExprSimple(node.slice_expr.get());
+          se.elements.reserve(node.elements.size());
+          for (const ExprPtr& el : node.elements) {
+            se.elements.push_back(CloneExprSimple(el.get()));
+          }
+          return std::make_unique<Expr>(Expr{.node = std::move(se), .loc = e->loc});
+        } else if constexpr (std::is_same_v<T, AssignExpr>) {
+          return std::make_unique<Expr>(Expr{
+              .node = AssignExpr{.compound_op = node.compound_op,
+                                 .lhs = CloneExprSimple(node.lhs.get()),
+                                 .rhs = CloneExprSimple(node.rhs.get())},
+              .loc = e->loc,
+          });
         }
       },
       e->node);
@@ -664,6 +811,7 @@ DataType Parser::CloneDataType(const DataType& dt) {
   DataType out;
   out.kind = dt.kind;
   out.net_kind = dt.net_kind;
+  out.is_packed = dt.is_packed;
   out.is_signed = dt.is_signed;
   out.explicit_unsigned = dt.explicit_unsigned;
   out.type_name = dt.type_name;
@@ -684,9 +832,17 @@ DataType Parser::CloneDataType(const DataType& dt) {
     out.packed_dims.push_back(CloneRangeDim(d));
   }
   for (const StructFieldDecl& f : dt.struct_fields) {
+    std::vector<RangeDim> field_unpacked;
+    field_unpacked.reserve(f.unpacked_dims.size());
+    for (const RangeDim& ud : f.unpacked_dims) {
+      field_unpacked.push_back(CloneRangeDim(ud));
+    }
     out.struct_fields.push_back(StructFieldDecl{
         .type = std::make_unique<DataType>(CloneDataType(*f.type)),
         .name = f.name,
+        .unpacked_dims = std::move(field_unpacked),
+        .default_init = CloneExprSimple(f.default_init.get()),
+        .rand_qual = f.rand_qual,
         .loc = f.loc,
     });
   }

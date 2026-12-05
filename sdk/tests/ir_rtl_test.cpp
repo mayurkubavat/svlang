@@ -174,12 +174,125 @@ endmodule
   EXPECT_TRUE(CompileToNetlist(isunk_src, {.isunknown_is_false = true}).has_value());
 }
 
+void TestForeachCastAndTypedPatternLowering() {
+  // 1. Multi-dim packed `foreach` and sparse `foreach` lowering
+  const auto nl_packed = CompileToNetlist(R"sv(
+module md_packed (
+  input  logic [1:0][3:0][7:0] a,
+  output logic [7:0] sum,
+  output logic [7:0] row0_sum
+);
+  always_comb begin
+    sum = 8'd0;
+    foreach (a[i, j]) begin
+      sum += a[i][j];
+    end
+  end
+  always_comb begin
+    row0_sum = 8'd0;
+    foreach (a[, j]) begin
+      row0_sum += a[0][j];
+    end
+  end
+endmodule
+)sv");
+  EXPECT_TRUE(nl_packed.has_value());
+  if (nl_packed.has_value()) {
+    bool saw_sum_nonconst = false;
+    bool saw_row0_nonconst = false;
+    for (const auto& p : nl_packed->ports) {
+      if (p.name == "sum") {
+        EXPECT_TRUE(p.width == 8u);
+        saw_sum_nonconst =
+            (nl_packed->values[p.value.Index()].kind != sv::ir_rtl::ValueKind::kConst);
+      }
+      if (p.name == "row0_sum") {
+        EXPECT_TRUE(p.width == 8u);
+        saw_row0_nonconst =
+            (nl_packed->values[p.value.Index()].kind != sv::ir_rtl::ValueKind::kConst);
+      }
+    }
+    EXPECT_TRUE(saw_sum_nonconst);
+    EXPECT_TRUE(saw_row0_nonconst);
+  }
+
+  // 2. Multi-dim unpacked `foreach` lowering (`logic [7:0] mem [2][4]`)
+  const auto nl_unpacked = CompileToNetlist(R"sv(
+module md_unpacked (
+  input  logic clk,
+  input  logic we,
+  input  logic [7:0] wdata,
+  output logic [7:0] sum
+);
+  logic [7:0] mem [2][4];
+  always_ff @(posedge clk) begin
+    if (we) begin
+      mem[0][1] <= wdata;
+    end
+  end
+  always_comb begin
+    sum = 8'd0;
+    foreach (mem[i, j]) begin
+      sum += mem[i][j];
+    end
+  end
+endmodule
+)sv");
+  EXPECT_TRUE(nl_unpacked.has_value());
+  if (nl_unpacked.has_value()) {
+    bool saw_sum_nonconst = false;
+    for (const auto& p : nl_unpacked->ports) {
+      if (p.name == "sum") {
+        EXPECT_TRUE(p.width == 8u);
+        saw_sum_nonconst =
+            (nl_unpacked->values[p.value.Index()].kind != sv::ir_rtl::ValueKind::kConst);
+      }
+    }
+    EXPECT_TRUE(saw_sum_nonconst);
+  }
+
+  // 3. Typed assignment pattern + cast + wire pkg::type
+  const auto nl_pat = CompileToNetlist(R"sv(
+package rtl_pkg;
+  typedef struct packed {
+    logic [7:0] hi;
+    logic [7:0] lo;
+  } pair_t;
+endpackage
+
+module pat_cast #(parameter int W = 8) (
+  input  logic [int'(W)-1:0] x,
+  input  logic [unsigned'(W)-1:0] y,
+  output wire rtl_pkg::pair_t p_out,
+  output logic [7:0] ones_out
+);
+  assign p_out = rtl_pkg::pair_t'{hi: x, lo: y};
+  assign ones_out = logic [7:0]'{default: 1'b1};
+endmodule
+)sv");
+  EXPECT_TRUE(nl_pat.has_value());
+  if (nl_pat.has_value()) {
+    for (const auto& p : nl_pat->ports) {
+      if (p.name == "p_out") {
+        EXPECT_TRUE(p.width == 16u);
+        EXPECT_TRUE(nl_pat->values[p.value.Index()].kind != sv::ir_rtl::ValueKind::kConst);
+      }
+      if (p.name == "ones_out") {
+        EXPECT_TRUE(p.width == 8u);
+        const auto& v = nl_pat->values[p.value.Index()];
+        EXPECT_TRUE(v.kind == sv::ir_rtl::ValueKind::kConst && v.const_val.ToU64() == 0xFFu);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   TestCounterWithAsyncResetAndEmitters();
   TestMemoryBlastAndPassManager();
   TestFailClosedChecks();
+  TestForeachCastAndTypedPatternLowering();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_ir_rtl_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;
