@@ -852,6 +852,12 @@ fn analyze_port_widths(c: &Cst, out: &mut Vec<PortWidthMismatch>) {
         if inst.is_checker || inst.port_conns.is_empty() {
             continue;
         }
+        let parent_inst = &design.instances[parent_id.0 as usize];
+        // When an uninstantiated library module is linted standalone as a root with a default
+        // `parameter type T = logic` placeholder (1-bit), connecting a signal of that placeholder
+        // type to a typed/parameterized child port is not a real width mismatch.
+        let parent_has_placeholder_type =
+            parent_inst.parent.is_none() && parent_inst.type_params.iter().any(|(_, ty)| ty.bit_width() == Some(1));
         for conn in &inst.port_conns {
             let Some((expr_tree, expr_node)) = conn.expr else { continue };
             if expr_tree != c.index() || !user_code(c, expr_node) {
@@ -886,6 +892,9 @@ fn analyze_port_widths(c: &Cst, out: &mut Vec<PortWidthMismatch>) {
             }
             let Some(actual_w) = actual_ty.bit_width() else { continue };
             if formal_w == actual_w {
+                continue;
+            }
+            if parent_has_placeholder_type && (formal_w == 1 || actual_w == 1) {
                 continue;
             }
             let pname = formal_sym.name.clone();

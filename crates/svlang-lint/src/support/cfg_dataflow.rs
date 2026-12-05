@@ -471,6 +471,9 @@ fn walk_expr_uninit(
         }
         CallExpr => {
             // Check receiver (if `v.method()`): calling `.randomize()` initializes `v`, other methods read `v`.
+            // Also unwrap nested `CallExpr` (e.g. `std::randomize(x) with { x < 10; }` parses as
+            // `CallExpr(CallExpr(ScopedExpr(std::randomize), ArgList(x)), WithClause(...))`) so the
+            // inner call's output arguments are marked initialized before checking any `WithClause`!
             if let Some(&callee) = ks.first() {
                 if c.kind(callee) == MemberExpr {
                     let mname = c.last_text(callee);
@@ -485,10 +488,13 @@ fn walk_expr_uninit(
                             walk_expr_uninit(c, recv, tracked, may_init, reported, rname, out);
                         }
                     }
+                } else if c.kind(callee) == CallExpr {
+                    walk_expr_uninit(c, callee, tracked, may_init, reported, rname, out);
                 }
             }
-            // Any bare or root-ident call argument could be `output`/`inout`/`ref` (e.g. `get(v)`, `$cast(v, x)`):
-            // mark root_ident arguments as potentially initialized, while checking compound sub-expressions like `foo(v + 1)`!
+            // Any bare or root-ident call argument could be `output`/`inout`/`ref` (e.g. `get(v)`, `$cast(v, x)`,
+            // `std::randomize(v)`): mark root_ident arguments as potentially initialized, while checking
+            // compound sub-expressions like `foo(v + 1)`!
             for a in crate::expr_types::call_args(c, e) {
                 if matches!(c.kind(a), NameExpr | MemberExpr | SelectExpr) {
                     if let Some(id) = root_ident(c, a) {

@@ -12,6 +12,7 @@
 mod check;
 mod filelist;
 mod map;
+mod tia;
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -40,6 +41,7 @@ commands:
   yosys      write the design as a Yosys JSON netlist (read_json)
   stages     run parse, elaborate, lower and Btor2 in turn; print as JSON how far
              the design got, the time each stage took and what stopped it
+  tia        Two-Level Test Impact Analysis (Btor2 early cutoff + elaborated COI)
   help       print this text
   version    print the version
 
@@ -576,6 +578,9 @@ fn main() -> ExitCode {
         }
         "map" => {
             return map::run(&args[1..]);
+        }
+        "tia" => {
+            return tia::run(&args[1..]);
         }
         "check" if check::is_oracle_mode(&args[1..]) => {
             return check::run_oracle(&args[1..]);

@@ -960,7 +960,59 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
               }
               const size_t eq = nt.find('=');
               bool read_before_write = false;
-              if (eq != std::string_view::npos && (eq + 1 >= nt.size() || nt[eq + 1] != '=')) {
+              const auto is_out_arg_init = [&]() -> bool {
+                // Recognize `v.randomize(...)`, `std::randomize(v)`, `$cast(v, ...)`,
+                // `$value$plusargs(..., v)`, and bare identifier call arguments that may bind
+                // `output`/`inout`/`ref` formals (matching Rust `cfg_dataflow.rs`).
+                const size_t vpos = FindWord(nt, v);
+                if (vpos == std::string_view::npos) {
+                  return false;
+                }
+                const std::string_view after = Trim5(nt.substr(vpos + v.size()));
+                if (after.starts_with(".randomize")) {
+                  return true;
+                }
+                // Walk back past whitespace/commas to see if `v` sits directly as a bare call arg.
+                size_t p = vpos;
+                while (p > 0 && (nt[p - 1] == ' ' || nt[p - 1] == '\t')) {
+                  --p;
+                }
+                const bool preceded_by_arg_sep = (p > 0 && (nt[p - 1] == '(' || nt[p - 1] == ','));
+                const bool followed_by_arg_end =
+                    (!after.empty() && (after[0] == ')' || after[0] == ','));
+                if (preceded_by_arg_sep && followed_by_arg_end) {
+                  // Ensure the enclosing '(' belongs to a call (`ident(...)` /
+                  // `std::randomize(...)` / `$cast(...)`).
+                  int depth = 0;
+                  size_t open = p;
+                  while (open > 0) {
+                    --open;
+                    if (nt[open] == ')') {
+                      ++depth;
+                    } else if (nt[open] == '(') {
+                      if (depth == 0) {
+                        break;
+                      }
+                      --depth;
+                    }
+                  }
+                  if (open > 0 && nt[open] == '(') {
+                    size_t cend = open;
+                    while (cend > 0 && (nt[cend - 1] == ' ' || nt[cend - 1] == '\t')) {
+                      --cend;
+                    }
+                    if (cend > 0 && (std::isalnum(static_cast<unsigned char>(nt[cend - 1])) != 0 ||
+                                     nt[cend - 1] == '_')) {
+                      return true;
+                    }
+                  }
+                }
+                return false;
+              };
+              if (is_out_arg_init()) {
+                read_before_write = false;
+              } else if (eq != std::string_view::npos &&
+                         (eq + 1 >= nt.size() || nt[eq + 1] != '=')) {
                 const std::string_view rhs = nt.substr(eq + 1);
                 if (FindWord(rhs, v) != std::string_view::npos ||
                     (eq > 0 && (nt[eq - 1] == '+' || nt[eq - 1] == '-' || nt[eq - 1] == '*'))) {
