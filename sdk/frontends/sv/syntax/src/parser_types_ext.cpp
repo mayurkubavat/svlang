@@ -235,6 +235,10 @@ Status Parser::ParseCallArgList(std::vector<ExprPtr>& args, std::vector<std::str
       // Omitted positional default argument: `foo(a, , c)` (IEEE 1800 §13.5.3).
       args.push_back(nullptr);
       arg_names.emplace_back();
+    } else if (Match(TokenKind::kKwDefault)) {
+      // IEEE 1800-2023 §8.17 `super.new(default)` constructor argument forwarding.
+      args.push_back(nullptr);
+      arg_names.emplace_back();
     } else if (Match(TokenKind::kDot)) {
       // Named argument: `.formal_name(expr)` or `.formal_name()` (IEEE 1800 §13.5.4).
       SV_ASSIGN_OR_RETURN(std::string aname, ExpectIdent("named argument"));

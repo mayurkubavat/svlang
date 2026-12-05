@@ -97,8 +97,9 @@ Status Parser::ParseModportDecl(std::vector<ModuleItem>& items) {
           continue;
         }
       }
+      // Optional modport expression port `.port_id(expr)` (IEEE 1800-2023 §25.5.4).
+      (void)Match(TokenKind::kDot);
       SV_ASSIGN_OR_RETURN(std::string pname, ExpectIdent("modport signal"));
-      // Optional modport expression port `.port_id(expr)`.
       if (Match(TokenKind::kLParen)) {
         int depth = 1;
         while (!AtEof() && depth > 0) {

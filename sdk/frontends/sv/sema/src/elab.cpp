@@ -142,7 +142,8 @@ class Elaborator {
         CollectInstantiatedNames(mod.items, instantiated);
       }
       for (const ModuleDecl& mod : unit_.modules) {
-        if (!mod.is_interface && !mod.is_checker && !instantiated.contains(mod.name)) {
+        if (!mod.is_interface && !mod.is_checker && !mod.is_nested &&
+            !instantiated.contains(mod.name)) {
           tops.push_back(&mod);
         }
       }
@@ -190,6 +191,9 @@ class Elaborator {
         return std::unexpected(std::move(vst).error());
       }
       RecordElabError(DiagnosticCode::kElabGeneral, vst.error());
+    }
+    for (const ElaboratedInstance& root : design.roots) {
+      SV_RETURN_IF_ERROR(ValidateTier2Semantics(root));
     }
     detail::DiscoverParameterizedVifClassSpecs(unit_, modules_, unit_scope_, pkg_envs_,
                                                class_specializations_);
@@ -443,6 +447,49 @@ class Elaborator {
       }
     }
 
+    // 2b. Pre-bind non-ANSI module-body `parameter`/`localparam` declarations before port
+    // resolution so non-ANSI port widths (e.g. `module m (a); parameter W = 8; input [W-1:0] a;`)
+    // observe both default values and `#(...)` / `-G` parameter overrides.
+    if (mod.params.empty()) {
+      for (const ModuleItem& item : mod.items) {
+        const auto* bp = std::get_if<ParamDecl>(&item.node);
+        if (bp == nullptr) {
+          continue;
+        }
+        if (bp->is_type_param) {
+          if (!bp->is_localparam && type_overrides != nullptr) {
+            if (const auto tit = type_overrides->find(bp->name); tit != type_overrides->end()) {
+              env.typedefs.insert_or_assign(bp->name, tit->second);
+              continue;
+            }
+          }
+          if (auto rt = ResolveType(bp->type, env); rt.has_value()) {
+            env.typedefs.insert_or_assign(bp->name, std::move(*rt));
+          }
+          continue;
+        }
+        if (!bp->is_localparam && array_overrides != nullptr) {
+          if (const auto aoit = array_overrides->find(bp->name); aoit != array_overrides->end()) {
+            if (auto ert = ResolveType(bp->type, env); ert.has_value()) {
+              env.param_types.insert_or_assign(bp->name, std::move(*ert));
+            }
+            env.array_params.insert_or_assign(bp->name, aoit->second);
+            continue;
+          }
+        }
+        if (!bp->is_localparam) {
+          if (const auto oit = overrides.find(bp->name); oit != overrides.end()) {
+            env.params.insert_or_assign(bp->name, oit->second);
+            continue;
+          }
+        }
+        const auto st = detail::BindParamDeclElab(
+            *bp, env, nullptr, pkg_envs_,
+            [this, &env](const DataType& dt) { return ResolveType(dt, env); });
+        (void)st;
+      }
+    }
+
     // 3. Resolve ports.
     for (const PortDecl& port : mod.ports) {
       auto rt = ResolveType(port.type, env);
@@ -475,6 +522,7 @@ class Elaborator {
           pdir = PortDir::kNone;
         }
       }
+      env.var_types.insert_or_assign(port.name, *rt);
       out.ports.push_back(ElaboratedSignal{
           .name = port.name,
           .port_dir = pdir,
@@ -488,8 +536,9 @@ class Elaborator {
     }
 
     // 4. Process module body items (including generate expansion).
-    SV_RETURN_IF_ERROR(
-        ElaborateItems(mod.items, env, out, "", nullptr, depth, /*skip_imports=*/true));
+    SV_RETURN_IF_ERROR(ElaborateItems(mod.items, env, out, "", nullptr, depth,
+                                      /*skip_imports=*/true, &overrides, array_overrides,
+                                      type_overrides));
     SV_RETURN_IF_ERROR(detail::NormalizeProgramAndCheckerInstance(mod, out));
 
     out.params = std::move(env.params);
@@ -500,10 +549,14 @@ class Elaborator {
     return out;
   }
 
-  Status ElaborateItems(const std::vector<ModuleItem>& items, ScopeEnv& env,
-                        ElaboratedInstance& out, const std::string& gen_prefix,
-                        const std::shared_ptr<GenerateContext>& gen_ctx, uint32_t depth,
-                        bool skip_imports = false) {
+  Status ElaborateItems(
+      const std::vector<ModuleItem>& items, ScopeEnv& env, ElaboratedInstance& out,
+      const std::string& gen_prefix, const std::shared_ptr<GenerateContext>& gen_ctx,
+      uint32_t depth, bool skip_imports = false,
+      const std::unordered_map<std::string, ConstValue>* body_overrides = nullptr,
+      const std::unordered_map<std::string, std::vector<ConstValue>>* body_array_overrides =
+          nullptr,
+      const std::unordered_map<std::string, ResolvedType>* body_type_overrides = nullptr) {
     for (const ModuleItem& item : items) {
       auto item_st = std::visit(
           [&](const auto& node) -> Status {
@@ -514,6 +567,32 @@ class Elaborator {
               }
               return ApplyImport(node, env);
             } else if constexpr (std::is_same_v<T, ParamDecl>) {
+              if (!node.is_localparam && gen_ctx == nullptr) {
+                if (node.is_type_param && body_type_overrides != nullptr) {
+                  if (const auto tit = body_type_overrides->find(node.name);
+                      tit != body_type_overrides->end()) {
+                    env.typedefs.insert_or_assign(node.name, tit->second);
+                    return OkStatus();
+                  }
+                }
+                if (!node.is_type_param && body_array_overrides != nullptr) {
+                  if (const auto aoit = body_array_overrides->find(node.name);
+                      aoit != body_array_overrides->end()) {
+                    if (auto ert = ResolveType(node.type, env); ert.has_value()) {
+                      env.param_types.insert_or_assign(node.name, std::move(*ert));
+                    }
+                    env.array_params.insert_or_assign(node.name, aoit->second);
+                    return OkStatus();
+                  }
+                }
+                if (!node.is_type_param && body_overrides != nullptr) {
+                  if (const auto oit = body_overrides->find(node.name);
+                      oit != body_overrides->end()) {
+                    env.params.insert_or_assign(node.name, oit->second);
+                    return OkStatus();
+                  }
+                }
+              }
               return detail::BindParamDeclElab(
                   node, env, gen_ctx.get(), pkg_envs_,
                   [this, &env](const DataType& dt) { return ResolveType(dt, env); });
@@ -533,6 +612,7 @@ class Elaborator {
               SV_RETURN_IF_ERROR(ResolveUnpackedDims(node.unpacked_dims, env, udims));
               const std::string sname =
                   gen_prefix.empty() ? node.name : (gen_prefix + "." + node.name);
+              env.var_types.insert_or_assign(node.name, rt);
               out.signals.push_back(ElaboratedSignal{
                   .name = sname,
                   .port_dir = PortDir::kNone,
@@ -791,7 +871,7 @@ class Elaborator {
                 const std::string target_name =
                     !ov.port_name.empty()
                         ? ov.port_name
-                        : (i < child_mod.params.size() ? child_mod.params[i].name : std::string{});
+                        : (i < param_names.size() ? std::string(param_names[i]) : std::string{});
                 if (const auto* ta = std::get_if<TypeArgExpr>(&ov.expr->node);
                     ta != nullptr && ta->type != nullptr) {
                   SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(*ta->type, env));
@@ -991,6 +1071,14 @@ class Elaborator {
           if (dt.net_kind != NetKind::kNone) {
             rt.net_kind = dt.net_kind;
           }
+        } else if (dt.is_type_op && dt.package_name.empty()) {
+          if (const auto vit = env.var_types.find(dt.type_name); vit != env.var_types.end()) {
+            rt = vit->second;
+            rt.net_kind = dt.net_kind;
+          } else {
+            rt.width = 64;
+            rt.four_state = false;
+          }
         } else {
           // Class handle, parameterized class specialization, semaphore, mailbox, process, or
           // interface port.
@@ -1153,6 +1241,312 @@ class Elaborator {
         rd.count = static_cast<uint32_t>(std::max<int64_t>(1, sz));
       }
       out.push_back(std::move(rd));
+    }
+    return OkStatus();
+  }
+
+  // ===========================================================================
+  // Tier-2 Semantic Validation (IEEE 1800-2023 §6.7.1, §6.20.6, §12.7.3, §16.12)
+  // ===========================================================================
+
+  Status EmitTier2Error(std::string msg, SourceLoc loc) const {
+    const Error err = Error::Make(ErrorCode::kElaboration, std::move(msg), loc);
+    if (Recovering()) {
+      RecordElabError(DiagnosticCode::kElabGeneral, err);
+      return OkStatus();
+    }
+    return std::unexpected(err);
+  }
+
+  static std::optional<std::string_view> RootAssignIdent(const Expr* e) noexcept {
+    while (e != nullptr) {
+      if (const auto* id = std::get_if<IdentExpr>(&e->node); id != nullptr) {
+        if (id->package_scope.empty() && id->scope_chain.empty()) {
+          return id->name;
+        }
+        return std::nullopt;
+      }
+      if (const auto* ix = std::get_if<IndexExpr>(&e->node); ix != nullptr) {
+        e = ix->base.get();
+        continue;
+      }
+      if (const auto* sl = std::get_if<SliceExpr>(&e->node); sl != nullptr) {
+        e = sl->base.get();
+        continue;
+      }
+      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+  Status ValidateExprWrites(const Expr* e, const std::unordered_set<std::string>& const_vars,
+                            const std::unordered_set<std::string>& ro_loop_vars) const {
+    if (e == nullptr) {
+      return OkStatus();
+    }
+    return std::visit(
+        [&](const auto& node) -> Status {
+          using T = std::decay_t<decltype(node)>;
+          if constexpr (std::is_same_v<T, AssignExpr>) {
+            if (const auto target = RootAssignIdent(node.lhs.get()); target.has_value()) {
+              const std::string tstr(*target);
+              if (ro_loop_vars.contains(tstr)) {
+                SV_RETURN_IF_ERROR(EmitTier2Error(
+                    sv::Format("cannot modify read-only foreach loop variable '{}'", tstr),
+                    e->loc));
+              } else if (const_vars.contains(tstr)) {
+                SV_RETURN_IF_ERROR(EmitTier2Error(
+                    sv::Format("cannot assign to const variable '{}'", tstr), e->loc));
+              }
+            }
+            SV_RETURN_IF_ERROR(ValidateExprWrites(node.rhs.get(), const_vars, ro_loop_vars));
+          } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+            if (node.op == UnaryOp::kPreInc || node.op == UnaryOp::kPreDec ||
+                node.op == UnaryOp::kPostInc || node.op == UnaryOp::kPostDec) {
+              if (const auto target = RootAssignIdent(node.operand.get()); target.has_value()) {
+                const std::string tstr(*target);
+                if (ro_loop_vars.contains(tstr)) {
+                  SV_RETURN_IF_ERROR(EmitTier2Error(
+                      sv::Format("cannot modify read-only foreach loop variable '{}'", tstr),
+                      e->loc));
+                } else if (const_vars.contains(tstr)) {
+                  SV_RETURN_IF_ERROR(EmitTier2Error(
+                      sv::Format("cannot assign to const variable '{}'", tstr), e->loc));
+                }
+              }
+            }
+            SV_RETURN_IF_ERROR(ValidateExprWrites(node.operand.get(), const_vars, ro_loop_vars));
+          } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+            SV_RETURN_IF_ERROR(ValidateExprWrites(node.lhs.get(), const_vars, ro_loop_vars));
+            SV_RETURN_IF_ERROR(ValidateExprWrites(node.rhs.get(), const_vars, ro_loop_vars));
+          } else if constexpr (std::is_same_v<T, TernaryExpr>) {
+            SV_RETURN_IF_ERROR(ValidateExprWrites(node.cond.get(), const_vars, ro_loop_vars));
+            SV_RETURN_IF_ERROR(ValidateExprWrites(node.then_expr.get(), const_vars, ro_loop_vars));
+            SV_RETURN_IF_ERROR(ValidateExprWrites(node.else_expr.get(), const_vars, ro_loop_vars));
+          } else if constexpr (std::is_same_v<T, CallExpr>) {
+            for (const ExprPtr& arg : node.args) {
+              SV_RETURN_IF_ERROR(ValidateExprWrites(arg.get(), const_vars, ro_loop_vars));
+            }
+          }
+          return OkStatus();
+        },
+        e->node);
+  }
+
+  Status ValidateStmtSemantics(const Stmt* s, const std::unordered_set<std::string>& const_vars,
+                               const std::unordered_set<std::string>& ro_loop_vars) const {
+    if (s == nullptr) {
+      return OkStatus();
+    }
+    return std::visit(
+        [&](const auto& node) -> Status {
+          using T = std::decay_t<decltype(node)>;
+          if constexpr (std::is_same_v<T, BlockStmt>) {
+            auto local_const = const_vars;
+            auto local_ro = ro_loop_vars;
+            for (const VarDecl& lv : node.local_vars) {
+              local_ro.erase(lv.name);
+              if (lv.is_const) {
+                local_const.insert(lv.name);
+              } else {
+                local_const.erase(lv.name);
+              }
+            }
+            for (const StmtPtr& sub : node.stmts) {
+              SV_RETURN_IF_ERROR(ValidateStmtSemantics(sub.get(), local_const, local_ro));
+            }
+          } else if constexpr (std::is_same_v<T, ForkStmt>) {
+            auto local_const = const_vars;
+            auto local_ro = ro_loop_vars;
+            for (const VarDecl& lv : node.locals) {
+              local_ro.erase(lv.name);
+              if (lv.is_const) {
+                local_const.insert(lv.name);
+              } else {
+                local_const.erase(lv.name);
+              }
+            }
+            for (const StmtPtr& br : node.branches) {
+              SV_RETURN_IF_ERROR(ValidateStmtSemantics(br.get(), local_const, local_ro));
+            }
+          } else if constexpr (std::is_same_v<T, AssignStmt>) {
+            if (const auto target = RootAssignIdent(node.lhs.get()); target.has_value()) {
+              const std::string tstr(*target);
+              if (ro_loop_vars.contains(tstr)) {
+                SV_RETURN_IF_ERROR(EmitTier2Error(
+                    sv::Format("cannot modify read-only foreach loop variable '{}'", tstr),
+                    s->loc));
+              } else if (const_vars.contains(tstr)) {
+                SV_RETURN_IF_ERROR(EmitTier2Error(
+                    sv::Format("cannot assign to const variable '{}'", tstr), s->loc));
+              }
+            }
+            SV_RETURN_IF_ERROR(ValidateExprWrites(node.rhs.get(), const_vars, ro_loop_vars));
+          } else if constexpr (std::is_same_v<T, ExprStmt>) {
+            SV_RETURN_IF_ERROR(ValidateExprWrites(node.expr.get(), const_vars, ro_loop_vars));
+          } else if constexpr (std::is_same_v<T, IfStmt>) {
+            SV_RETURN_IF_ERROR(ValidateExprWrites(node.cond.get(), const_vars, ro_loop_vars));
+            SV_RETURN_IF_ERROR(
+                ValidateStmtSemantics(node.then_branch.get(), const_vars, ro_loop_vars));
+            SV_RETURN_IF_ERROR(
+                ValidateStmtSemantics(node.else_branch.get(), const_vars, ro_loop_vars));
+          } else if constexpr (std::is_same_v<T, CaseStmt>) {
+            for (const CaseItem& ci : node.items) {
+              SV_RETURN_IF_ERROR(ValidateStmtSemantics(ci.body.get(), const_vars, ro_loop_vars));
+            }
+          } else if constexpr (std::is_same_v<T, ForStmt>) {
+            auto local_const = const_vars;
+            auto local_ro = ro_loop_vars;
+            for (const VarDecl& v : node.init_vars) {
+              local_ro.erase(v.name);
+              if (v.is_const) {
+                local_const.insert(v.name);
+              } else {
+                local_const.erase(v.name);
+              }
+            }
+            for (const StmtPtr& st : node.init_stmts) {
+              SV_RETURN_IF_ERROR(ValidateStmtSemantics(st.get(), local_const, local_ro));
+            }
+            for (const StmtPtr& st : node.step_stmts) {
+              SV_RETURN_IF_ERROR(ValidateStmtSemantics(st.get(), local_const, local_ro));
+            }
+            SV_RETURN_IF_ERROR(ValidateStmtSemantics(node.body.get(), local_const, local_ro));
+          } else if constexpr (std::is_same_v<T, ForeachStmt>) {
+            std::unordered_set<std::string_view> seen;
+            auto local_const = const_vars;
+            auto local_ro = ro_loop_vars;
+            for (const std::string& lv : node.loop_vars) {
+              if (lv.empty()) {
+                continue;
+              }
+              if (!seen.insert(lv).second) {
+                SV_RETURN_IF_ERROR(
+                    EmitTier2Error(sv::Format("duplicate foreach loop variable '{}'", lv), s->loc));
+              }
+              local_const.erase(lv);
+              local_ro.insert(lv);
+            }
+            SV_RETURN_IF_ERROR(ValidateStmtSemantics(node.body.get(), local_const, local_ro));
+          } else if constexpr (std::is_same_v<T, WhileStmt> || std::is_same_v<T, RepeatStmt> ||
+                               std::is_same_v<T, ForeverStmt> || std::is_same_v<T, DelayStmt> ||
+                               std::is_same_v<T, EventCtrlStmt> ||
+                               std::is_same_v<T, CycleDelayStmt> || std::is_same_v<T, WaitStmt>) {
+            SV_RETURN_IF_ERROR(ValidateStmtSemantics(node.body.get(), const_vars, ro_loop_vars));
+          } else if constexpr (std::is_same_v<T, ImmediateAssertStmt>) {
+            SV_RETURN_IF_ERROR(
+                ValidateStmtSemantics(node.pass_stmt.get(), const_vars, ro_loop_vars));
+            SV_RETURN_IF_ERROR(
+                ValidateStmtSemantics(node.fail_stmt.get(), const_vars, ro_loop_vars));
+          }
+          return OkStatus();
+        },
+        s->node);
+  }
+
+  Status ValidateSvaPropSemantics(const SvaPropExpr* p) const {
+    if (p == nullptr) {
+      return OkStatus();
+    }
+    if (p->kind == SvaPropExpr::Kind::kSAlways && p->has_range &&
+        p->range_max == syntax::kSvaUnbounded) {
+      SV_RETURN_IF_ERROR(EmitTier2Error(
+          "'s_always' requires a bounded range (unbounded '$' not allowed)", p->loc));
+    }
+    if (p->kind == SvaPropExpr::Kind::kEventually &&
+        (!p->has_range || p->range_max == syntax::kSvaUnbounded)) {
+      SV_RETURN_IF_ERROR(EmitTier2Error(
+          "weak 'eventually' requires a bounded range (unbounded '$' not allowed)", p->loc));
+    }
+    SV_RETURN_IF_ERROR(ValidateSvaPropSemantics(p->lhs.get()));
+    SV_RETURN_IF_ERROR(ValidateSvaPropSemantics(p->rhs.get()));
+    return OkStatus();
+  }
+
+  Status ValidateTier2Semantics(const ElaboratedInstance& inst) const {
+    // 1. IEEE 1800-2023 §6.7.1: built-in nets (`wire`, `tri`, etc.) cannot have a 2-state data
+    // type (`bit`, `byte`, `shortint`, `int`, `longint`).
+    auto is_2state_net = [](const ResolvedType& rt) noexcept {
+      if (rt.net_kind == NetKind::kNone) {
+        return false;
+      }
+      switch (rt.kind) {
+        case BaseTypeKind::kBit:
+        case BaseTypeKind::kByte:
+        case BaseTypeKind::kShortint:
+        case BaseTypeKind::kInt:
+        case BaseTypeKind::kLongint:
+          return true;
+        default:
+          return false;
+      }
+    };
+    for (const ElaboratedSignal& sig : inst.signals) {
+      if (is_2state_net(sig.type)) {
+        SV_RETURN_IF_ERROR(EmitTier2Error(
+            sv::Format("net '{}' cannot have a 2-state data type", sig.name), sig.loc));
+      }
+    }
+    for (const ElaboratedSignal& port : inst.ports) {
+      if (is_2state_net(port.type)) {
+        SV_RETURN_IF_ERROR(EmitTier2Error(
+            sv::Format("net port '{}' cannot have a 2-state data type", port.name), port.loc));
+      }
+    }
+
+    // 2. IEEE 1800-2023 §6.20.6 & §12.7.3: const variable writes and foreach loop checks.
+    std::unordered_set<std::string> mod_const_vars;
+    if (inst.decl != nullptr) {
+      for (const ModuleItem& item : inst.decl->items) {
+        if (const auto* vd = std::get_if<VarDecl>(&item.node); vd != nullptr && vd->is_const) {
+          mod_const_vars.insert(vd->name);
+        }
+      }
+    }
+    const std::unordered_set<std::string> empty_ro;
+    for (const ProcessDecl* proc : inst.processes) {
+      if (proc != nullptr) {
+        SV_RETURN_IF_ERROR(ValidateStmtSemantics(proc->body.get(), mod_const_vars, empty_ro));
+      }
+    }
+    for (const SubprogramDecl* sub : inst.subprograms) {
+      if (sub == nullptr) {
+        continue;
+      }
+      auto sub_const = mod_const_vars;
+      for (const SubprogramArg& a : sub->args) {
+        if (a.is_const) {
+          sub_const.insert(a.name);
+        } else {
+          sub_const.erase(a.name);
+        }
+      }
+      for (const VarDecl& lv : sub->local_vars) {
+        if (lv.is_const) {
+          sub_const.insert(lv.name);
+        } else {
+          sub_const.erase(lv.name);
+        }
+      }
+      for (const StmtPtr& st : sub->body) {
+        SV_RETURN_IF_ERROR(ValidateStmtSemantics(st.get(), sub_const, empty_ro));
+      }
+    }
+
+    // 3. IEEE 1800-2023 §16.12.11 / §16.12.13: unbounded range on `s_always` / weak `eventually`.
+    for (const ConcurrentAssertDecl* ca : inst.concurrent_asserts) {
+      if (ca != nullptr) {
+        SV_RETURN_IF_ERROR(ValidateSvaPropSemantics(ca->prop.root_prop.get()));
+      }
+    }
+    for (const SvaNamedDecl* sd : inst.sva_decls) {
+      if (sd != nullptr && !sd->is_sequence) {
+        SV_RETURN_IF_ERROR(ValidateSvaPropSemantics(sd->body.root_prop.get()));
+      }
+    }
+
+    for (const ElaboratedInstance& child : inst.children) {
+      SV_RETURN_IF_ERROR(ValidateTier2Semantics(child));
     }
     return OkStatus();
   }

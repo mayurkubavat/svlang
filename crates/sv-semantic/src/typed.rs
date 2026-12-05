@@ -857,14 +857,44 @@ impl<'a> Ctx<'a> {
             }
             BinaryExpr => {
                 // IEEE 1800 6.20.6: a `const` variable is set by its
-                // declaration only. `<=` is left alone here: it is also a
-                // comparison. A class's constants are set in `new` (8.19).
+                // declaration only. `<=` is a nonblocking assignment only when
+                // it is the statement expression itself (not a comparison).
+                // A class's constants are set in `new` (8.19).
                 let own = own_toks(t, n);
                 let Some(op) = own.first() else { return };
-                if own.len() != 1 || *op == "<=" || !crate::checks::is_assign_op(op) {
+                if own.len() != 1 || !crate::checks::is_assign_op(op) {
                     return;
                 }
-                let Some(lhs) = t.children(n).next() else { return };
+                if *op == "<=" && !up(parent, n).is_some_and(|p| t.kind(p) == ExprStmt) {
+                    return;
+                }
+                let Some(mut lhs) = t.children(n).next() else { return };
+                while t.kind(lhs) == SelectExpr {
+                    match t.children(lhs).next() {
+                        Some(b) => lhs = b,
+                        None => return,
+                    }
+                }
+                if t.kind(lhs) != NameExpr {
+                    return;
+                }
+                let Some(sym) = self.sym_of_name(ix, t, lhs, parent) else { return };
+                if self.is_const_var(sym) {
+                    err(lhs, format!("cannot assign to const variable '{}'", self.scopes.symbols[sym].name));
+                }
+            }
+            PrefixExpr | PostfixExpr => {
+                let own = own_toks(t, n);
+                if !own.first().is_some_and(|op| matches!(*op, "++" | "--")) {
+                    return;
+                }
+                let Some(mut lhs) = t.children(n).next() else { return };
+                while t.kind(lhs) == SelectExpr {
+                    match t.children(lhs).next() {
+                        Some(b) => lhs = b,
+                        None => return,
+                    }
+                }
                 if t.kind(lhs) != NameExpr {
                     return;
                 }

@@ -66,8 +66,11 @@ using syntax::SubprogramDecl;
 using syntax::SvaNamedDecl;
 using syntax::Timescale;
 
-/// Compile-time parameter value (either arbitrary-width 4-state `Logic4` or `std::string`).
-using ConstValue = std::variant<Logic4, std::string>;
+/// Sentinel compile-time constant representing unbounded `$` (`parameter int P = $;`, §6.20.2.1).
+struct UnboundedConst {};
+
+/// Compile-time parameter value (`Logic4`, `std::string`, IEEE-754 `double`, or unbounded `$`).
+using ConstValue = std::variant<Logic4, std::string, double, UnboundedConst>;
 
 /// Lexical scope bindings captured for items elaborated inside a `generate` block
 /// (enclosing generate block prefix + active `genvar` / generate-local parameter values).

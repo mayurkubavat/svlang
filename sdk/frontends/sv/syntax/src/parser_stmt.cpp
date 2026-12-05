@@ -41,6 +41,30 @@ Result<StmtPtr> Parser::ParseStmt() {
     return ParseRandsequenceStmt(loc);
   }
 
+  // IEEE 1800-2023 §15.5.4 `wait_order (e1, e2, ...) action_stmt [else else_stmt]`.
+  if (CheckIdentKw("wait_order") && Peek(1).Is(TokenKind::kLParen)) {
+    Advance();  // 'wait_order'
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'wait_order'"));
+    if (!Check(TokenKind::kRParen)) {
+      do {
+        SV_ASSIGN_OR_RETURN(ExprPtr ev, ParseExpr());
+        (void)ev;
+      } while (Match(TokenKind::kComma));
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    if (!Check(TokenKind::kSemicolon) && !Check(TokenKind::kKwElse)) {
+      SV_ASSIGN_OR_RETURN(StmtPtr pass_s, ParseStmt());
+      (void)pass_s;
+    } else {
+      (void)Match(TokenKind::kSemicolon);
+    }
+    if (Match(TokenKind::kKwElse)) {
+      SV_ASSIGN_OR_RETURN(StmtPtr fail_s, ParseStmt());
+      (void)fail_s;
+    }
+    return std::make_unique<Stmt>(Stmt{.node = EmptyStmt{}, .loc = loc});
+  }
+
   // IEEE 1800-2023 §16.17 procedural `expect (property_spec) [pass_stmt] [else fail_stmt]`.
   if (CheckIdentKw("expect") && Peek(1).Is(TokenKind::kLParen)) {
     Advance();  // 'expect'
@@ -78,6 +102,47 @@ Result<StmtPtr> Parser::ParseStmt() {
             Check(TokenKind::kKwEndtask) || Check(TokenKind::kKwEndclass) ||
             Check(TokenKind::kKwEndpackage)) {
           break;
+        }
+        continue;
+      }
+      if (Check(TokenKind::kKwParameter) || Check(TokenKind::kKwLocalparam)) {
+        std::vector<ModuleItem> tmp_items;
+        if (auto pst = ParseParamStmt(tmp_items); !pst.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(pst).error());
+          }
+          RecordError(pst.error());
+          Synchronize(SyncScope::kStmtBlock);
+        } else {
+          for (ModuleItem& mi : tmp_items) {
+            if (auto* pd = std::get_if<ParamDecl>(&mi.node); pd != nullptr) {
+              if (pd->is_type_param) {
+                blk.local_typedefs.push_back(std::make_unique<TypedefDecl>(TypedefDecl{
+                    .type = std::move(pd->type), .name = std::move(pd->name), .loc = pd->loc}));
+              } else {
+                blk.local_vars.push_back(VarDecl{
+                    .type = std::move(pd->type),
+                    .name = std::move(pd->name),
+                    .unpacked_dims = std::move(pd->unpacked_dims),
+                    .init = std::move(pd->default_value),
+                    .is_static = true,
+                    .is_const = true,
+                    .loc = pd->loc,
+                });
+              }
+            }
+          }
+        }
+        continue;
+      }
+      if (Check(TokenKind::kKwImport)) {
+        std::vector<ModuleItem> tmp_items;
+        if (auto ist = ParseImportDecl(tmp_items); !ist.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(ist).error());
+          }
+          RecordError(ist.error());
+          Synchronize(SyncScope::kStmtBlock);
         }
         continue;
       }
@@ -138,6 +203,29 @@ Result<StmtPtr> Parser::ParseStmt() {
     std::vector<VarDecl> fork_locals;
     while (!AtEof() && !Check(TokenKind::kKwJoin) && !Check(TokenKind::kKwJoinAny) &&
            !Check(TokenKind::kKwJoinNone)) {
+      if (Check(TokenKind::kKwParameter) || Check(TokenKind::kKwLocalparam)) {
+        std::vector<ModuleItem> tmp_items;
+        SV_RETURN_IF_ERROR(ParseParamStmt(tmp_items));
+        for (ModuleItem& mi : tmp_items) {
+          if (auto* pd = std::get_if<ParamDecl>(&mi.node); pd != nullptr && !pd->is_type_param) {
+            fork_locals.push_back(VarDecl{
+                .type = std::move(pd->type),
+                .name = std::move(pd->name),
+                .unpacked_dims = std::move(pd->unpacked_dims),
+                .init = std::move(pd->default_value),
+                .is_static = true,
+                .is_const = true,
+                .loc = pd->loc,
+            });
+          }
+        }
+        continue;
+      }
+      if (Check(TokenKind::kKwImport)) {
+        std::vector<ModuleItem> tmp_items;
+        SV_RETURN_IF_ERROR(ParseImportDecl(tmp_items));
+        continue;
+      }
       if (Check(TokenKind::kKwTypedef)) {
         SV_ASSIGN_OR_RETURN(TypedefDecl td, ParseSingleTypedef());
         (void)td;
@@ -432,6 +520,51 @@ Result<StmtPtr> Parser::ParseStmt() {
     return std::make_unique<Stmt>(Stmt{.node = std::move(ia), .loc = loc});
   }
 
+  // Procedural concurrent assertion (§16.14.6): `assert/assume/cover/restrict property (...)`
+  // or `cover sequence (...)` inside a procedural block.
+  if (((Check(TokenKind::kKwAssert) || Check(TokenKind::kKwAssume) || Check(TokenKind::kKwCover)) &&
+       (Peek(1).Is(TokenKind::kKwProperty) ||
+        (Check(TokenKind::kKwCover) && Peek(1).Is(TokenKind::kKwSequence)))) ||
+      (CheckIdentKw("restrict") && Peek(1).Is(TokenKind::kKwProperty))) {
+    Advance();  // 'assert' | 'assume' | 'cover' | 'restrict'
+    const bool is_seq = Match(TokenKind::kKwSequence);
+    if (!is_seq) {
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kKwProperty, "'property'"));
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+    if (is_seq) {
+      if (Match(TokenKind::kAt)) {
+        SV_ASSIGN_OR_RETURN(EventControl ev, ParseEventControl());
+        (void)ev;
+      }
+      if (Check(TokenKind::kKwDisable) && Peek(1).Is(TokenKind::kKwIff)) {
+        Advance();
+        Advance();
+        SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+        SV_ASSIGN_OR_RETURN(ExprPtr dis, ParseExpr());
+        (void)dis;
+        SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      }
+      SV_ASSIGN_OR_RETURN(SvaSeqExprPtr s, ParseSvaSeqExpr());
+      (void)s;
+    } else {
+      SV_ASSIGN_OR_RETURN(SvaPropertyExpr ignored_prop, ParseSvaPropertyExpr());
+      (void)ignored_prop;
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    if (!Check(TokenKind::kSemicolon) && !Check(TokenKind::kKwElse)) {
+      SV_ASSIGN_OR_RETURN(StmtPtr pass_s, ParseStmt());
+      (void)pass_s;
+    } else {
+      (void)Match(TokenKind::kSemicolon);
+    }
+    if (Match(TokenKind::kKwElse)) {
+      SV_ASSIGN_OR_RETURN(StmtPtr fail_s, ParseStmt());
+      (void)fail_s;
+    }
+    return std::make_unique<Stmt>(Stmt{.node = EmptyStmt{}, .loc = loc});
+  }
+
   // Immediate or deferred (`#0` / `final`) `assert` / `assume` / `cover`
   if (Check(TokenKind::kKwAssert) || Check(TokenKind::kKwAssume) || Check(TokenKind::kKwCover)) {
     const Token akw = Advance();
@@ -632,17 +765,25 @@ Result<EventControl> Parser::ParseEventControl() {
 
 Result<ExprPtr> Parser::ParseDelayExpr() {
   if (Match(TokenKind::kLParen)) {
-    SV_ASSIGN_OR_RETURN(ExprPtr e, ParseExpr());
-    if (Match(TokenKind::kColon)) {
-      SV_ASSIGN_OR_RETURN(ExprPtr typ, ParseExpr());
-      SV_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':' in min:typ:max delay"));
-      SV_ASSIGN_OR_RETURN(ExprPtr max_e, ParseExpr());
-      (void)max_e;
-      SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
-      return typ;
+    auto parse_one_mtm = [&]() -> Result<ExprPtr> {
+      SV_ASSIGN_OR_RETURN(ExprPtr e, ParseExpr());
+      if (Match(TokenKind::kColon)) {
+        SV_ASSIGN_OR_RETURN(ExprPtr typ, ParseExpr());
+        SV_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':' in min:typ:max delay"));
+        SV_ASSIGN_OR_RETURN(ExprPtr max_e, ParseExpr());
+        (void)max_e;
+        return typ;
+      }
+      return e;
+    };
+    SV_ASSIGN_OR_RETURN(ExprPtr first, parse_one_mtm());
+    // IEEE 1800 §10.3.3 / §28.16 multi-value `#(rise, fall [, turnoff])` delay lists.
+    while (Match(TokenKind::kComma)) {
+      SV_ASSIGN_OR_RETURN(ExprPtr extra, parse_one_mtm());
+      (void)extra;
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
-    return e;
+    return first;
   }
   return ParsePrimaryAndPostfix();
 }

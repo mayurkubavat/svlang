@@ -222,6 +222,24 @@ impl Ctx<'_> {
                 SequenceDecl | PropertyDecl => self.assertion_ports(ix, n),
                 CallExpr | NameExpr if self.in_property(t, n, &up) => self.instance(ix, n, &up),
                 Repetition => self.repetition(ix, n, &up),
+                SequenceExpr if matches!(own_toks(t, n).first().copied(), Some("s_always" | "eventually")) => {
+                    // IEEE 1800-2023 §16.12.11 (`s_always`) and §16.12.13 (weak `eventually`)
+                    // both require a finite `constant_range` `[m:n]`: bare form and `$` are illegal.
+                    let kw = own_toks(t, n)[0].to_string();
+                    match t.child(n, Repetition) {
+                        None => {
+                            self.err(ix, n, format!("'{kw}' requires a bounded constant range '[m:n]'"));
+                        }
+                        Some(rep) => {
+                            let rtoks = own_toks(t, rep);
+                            if rtoks.contains(&"$") {
+                                self.err(ix, rep, format!("'{kw}' cannot have an unbounded range '$'"));
+                            } else if !rtoks.contains(&":") {
+                                self.err(ix, rep, format!("'{kw}' requires a bounded constant range '[m:n]'"));
+                            }
+                        }
+                    }
+                }
                 SequenceExpr if first_tok(t, n) == "(" && own_toks(t, n).contains(&",") => {
                     // An event list in an argument: `s((e1, e2 iff c))`.
                     let mut a = up(n);

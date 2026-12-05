@@ -10,6 +10,7 @@ Result<ConstraintDecl> Parser::ParseConstraintDecl(bool is_static, bool is_exter
   const SourceLoc loc = Peek().loc;
   SV_RETURN_IF_ERROR(CheckUnsupportedGuard());
   SV_RETURN_IF_ERROR(Expect(TokenKind::kKwConstraint, "'constraint'"));
+  SkipOptionalOverrideSpecifiers();
   ConstraintDecl cdecl;
   cdecl.loc = loc;
   cdecl.is_static = is_static;
@@ -53,15 +54,42 @@ Status Parser::ParseConstraintBlockItems(std::vector<AstConstraintItem>& out) {
   return OkStatus();
 }
 
+Result<std::string> Parser::ParseSolveVarRef() {
+  SV_ASSIGN_OR_RETURN(std::string ref, ExpectIdent("variable name in 'solve ... before'"));
+  while (!AtEof()) {
+    if (Match(TokenKind::kDot)) {
+      SV_ASSIGN_OR_RETURN(std::string mem, ExpectMemberName());
+      ref += '.';
+      ref += mem;
+      if (Match(TokenKind::kLParen)) {
+        ref += "()";
+        SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      }
+    } else if (Match(TokenKind::kLBracket)) {
+      ref += '[';
+      SV_ASSIGN_OR_RETURN(ExprPtr idx, ParseExpr());
+      (void)idx;
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+      ref += ']';
+    } else if (Match(TokenKind::kLParen)) {
+      ref += "()";
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    } else {
+      break;
+    }
+  }
+  return ref;
+}
+
 Result<AstConstraintItem> Parser::ParseConstraintItem() {
   const SourceLoc loc = Peek().loc;
 
-  // 1. `solve a, b before c, d;` (IEEE 1800 §18.5.10)
+  // 1. `solve a, q.size() before c, d;` (IEEE 1800-2023 §18.5.9 / §18.5.10)
   if (Check(TokenKind::kIdent) && Peek().text == "solve") {
     Advance();
     AstSolveOrder so;
     do {
-      SV_ASSIGN_OR_RETURN(std::string b, ExpectIdent("variable name in 'solve ... before'"));
+      SV_ASSIGN_OR_RETURN(std::string b, ParseSolveVarRef());
       so.before.push_back(std::move(b));
     } while (Match(TokenKind::kComma));
     if (!Check(TokenKind::kIdent) || Peek().text != "before") {
@@ -70,7 +98,7 @@ Result<AstConstraintItem> Parser::ParseConstraintItem() {
     }
     Advance();  // 'before'
     do {
-      SV_ASSIGN_OR_RETURN(std::string a, ExpectIdent("variable name after 'before'"));
+      SV_ASSIGN_OR_RETURN(std::string a, ParseSolveVarRef());
       so.after.push_back(std::move(a));
     } while (Match(TokenKind::kComma));
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
@@ -220,7 +248,10 @@ Result<AstConstraintItem> Parser::ParseConstraintItem() {
     dc.is_soft = is_soft;
     while (!AtEof() && !Check(TokenKind::kRBrace)) {
       AstDistItem item;
-      if (Match(TokenKind::kLBracket)) {
+      if (Match(TokenKind::kKwDefault)) {
+        // IEEE 1800-2023 §18.5.4 `default := w` / `default :/ w`.
+        item.is_default = true;
+      } else if (Match(TokenKind::kLBracket)) {
         SV_ASSIGN_OR_RETURN(item.low, ParseExpr());
         SV_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':' in dist range"));
         SV_ASSIGN_OR_RETURN(item.high, ParseExpr());
@@ -264,6 +295,7 @@ Result<CovergroupDecl> Parser::ParseCovergroupDecl() {
   SV_RETURN_IF_ERROR(Expect(TokenKind::kKwCovergroup, "'covergroup'"));
   CovergroupDecl cg;
   cg.loc = loc;
+  cg.is_extends = Match(TokenKind::kKwExtends);
   SV_ASSIGN_OR_RETURN(cg.name, ExpectIdent("covergroup name"));
 
   if (Match(TokenKind::kLParen)) {

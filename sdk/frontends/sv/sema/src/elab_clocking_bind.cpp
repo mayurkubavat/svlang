@@ -188,6 +188,12 @@ std::string FormatConstValCompact(const ConstValue& cv) {
   if (const auto* sv = std::get_if<std::string>(&cv); sv != nullptr) {
     return sv::Format("S\"{}\"", *sv);
   }
+  if (const auto* dv = std::get_if<double>(&cv); dv != nullptr) {
+    return std::to_string(*dv);
+  }
+  if (std::holds_alternative<UnboundedConst>(cv)) {
+    return "$";
+  }
   const auto& lv = std::get<Logic4>(cv);
   const auto v = static_cast<int64_t>(lv.Resize(64, true).ToU64().value_or(0));
   return std::to_string(v);

@@ -411,6 +411,53 @@ class Scanner {
 
   Result<std::string> ScanString(SourceLoc loc) {
     const size_t open_pos = pos_;
+    // IEEE 1800-2023 §5.9 triple-quoted multiline string literal `"""..."""`.
+    if (pos_ + 2 < src_.size() && src_[pos_] == '"' && src_[pos_ + 1] == '"' &&
+        src_[pos_ + 2] == '"') {
+      pos_ += 3;  // consume opening '"""'
+      std::string val;
+      while (pos_ < src_.size()) {
+        if (pos_ + 2 < src_.size() && src_[pos_] == '"' && src_[pos_ + 1] == '"' &&
+            src_[pos_ + 2] == '"') {
+          pos_ += 3;  // consume closing '"""'
+          return val;
+        }
+        const char c = src_[pos_++];
+        if (c == '\\' && pos_ < src_.size()) {
+          const char esc = src_[pos_++];
+          switch (esc) {
+            case 'n':
+              val.push_back('\n');
+              break;
+            case 't':
+              val.push_back('\t');
+              break;
+            case 'r':
+              val.push_back('\r');
+              break;
+            case '\\':
+              val.push_back('\\');
+              break;
+            case '"':
+              val.push_back('"');
+              break;
+            case '\n':
+              break;
+            default:
+              val.push_back(esc);
+              break;
+          }
+        } else {
+          val.push_back(c);
+        }
+      }
+      if (pos_ <= open_pos) {
+        pos_ = src_.size();
+      }
+      return std::unexpected(
+          Error::Make(ErrorCode::kCompile, "unterminated triple-quoted string literal", loc));
+    }
+
     ++pos_;  // consume opening '"'
     std::optional<size_t> first_nl;
     std::string val;

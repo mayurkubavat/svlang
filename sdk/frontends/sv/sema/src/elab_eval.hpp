@@ -18,6 +18,7 @@ struct ElabScopeEnv {
   std::unordered_map<std::string, std::vector<ConstValue>> array_params;
   std::unordered_map<std::string, ResolvedType> param_types;
   std::unordered_map<std::string, ResolvedType> typedefs;
+  std::unordered_map<std::string, ResolvedType> var_types;
   std::unordered_map<std::string, Logic4> enums;
   std::unordered_map<std::string, const SubprogramDecl*> functions;
 };

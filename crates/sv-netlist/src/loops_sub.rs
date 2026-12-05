@@ -150,7 +150,7 @@ impl<'a> DesignLowerer<'a> {
                     (make_oob_obj_val(&mut self.builder, &ty, loc), None)
                 }
             } else {
-                (make_oob_obj_val(&mut self.builder, &ty, loc), None)
+                (self.make_default_local_obj_val(&ty, ctx, loc), None)
             };
 
             // Guard write to local if declared inside a conditional branch? For a fresh `lid`, `init_val` IS its value!
@@ -159,6 +159,66 @@ impl<'a> DesignLowerer<'a> {
         }
 
         explicit_dt
+    }
+
+    /// Build the default initial value of an uninitialized procedural local variable,
+    /// propagating unpacked struct `FieldDefault`s (IEEE 1800-2023 §7.2.2) recursively
+    /// through nested unpacked structs and unpacked arrays.
+    fn make_default_local_obj_val(&mut self, ty: &RtlType, ctx: &mut ProcCtx, loc: Loc) -> ObjVal {
+        match ty {
+            RtlType::UnpackedStruct { is_union: false, fields, defaults, .. } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (idx, (fname, fty)) in fields.iter().enumerate() {
+                    let fval = if let Some(Some(def)) = defaults.get(idx) {
+                        if let Some(cv) = &def.cval {
+                            if let Some((w, s, four)) = fty.integral_shape() {
+                                ObjVal::Packed(self.builder.alloc_const(cv.cast(w, s), four, loc))
+                            } else {
+                                self.eval_field_default_in_proc(def.expr.0, def.expr.1, fty, ctx, loc)
+                            }
+                        } else {
+                            self.eval_field_default_in_proc(def.expr.0, def.expr.1, fty, ctx, loc)
+                        }
+                    } else {
+                        self.make_default_local_obj_val(fty, ctx, loc)
+                    };
+                    out.push((fname.clone(), fval));
+                }
+                ObjVal::Struct(out)
+            }
+            RtlType::UnpackedArray { elem, dims } if !dims.is_empty() => {
+                let (left, right) = dims[0];
+                let cnt = ((left - right).unsigned_abs() as usize) + 1;
+                let sub_ty = if dims.len() > 1 {
+                    RtlType::UnpackedArray { elem: elem.clone(), dims: dims[1..].to_vec() }
+                } else {
+                    (**elem).clone()
+                };
+                let elems = (0..cnt).map(|_| self.make_default_local_obj_val(&sub_ty, ctx, loc)).collect();
+                ObjVal::Elems { left, right, elems }
+            }
+            _ => make_oob_obj_val(&mut self.builder, ty, loc),
+        }
+    }
+
+    fn eval_field_default_in_proc(
+        &mut self,
+        def_tree: usize,
+        def_node: NodeId,
+        fty: &RtlType,
+        ctx: &mut ProcCtx,
+        loc: Loc,
+    ) -> ObjVal {
+        let mut arena = ExprArena::new();
+        let mut binder = self.make_proc_binder(ctx, &mut arena);
+        let eid_opt = binder.bind_assigned(def_tree, def_node, fty);
+        self.flush_expr_diags(binder.diags);
+        if let Some(eid) = eid_opt {
+            if let Some(ov) = self.lower_in_proc(&arena, eid, ctx) {
+                return ov;
+            }
+        }
+        make_oob_obj_val(&mut self.builder, fty, loc)
     }
 
     pub(crate) fn exec_local_typedef(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx) {
@@ -663,7 +723,7 @@ impl<'a> DesignLowerer<'a> {
 
         // Allocate return local (also registered under `name` so `fn_name = expr;` works alongside `return expr;`).
         let ret_lid = self.alloc_local_id();
-        let def_ret = make_oob_obj_val(&mut self.builder, ret_ty, loc);
+        let def_ret = self.make_default_local_obj_val(ret_ty, &mut sub_ctx, loc);
         sub_ctx.cur_locals.insert(ret_lid, def_ret.clone());
         sub_ctx.ret_local = Some((ret_lid, ret_ty.clone()));
         if *ret_ty != RtlType::Void {
@@ -888,7 +948,7 @@ impl<'a> DesignLowerer<'a> {
                         make_oob_obj_val(&mut self.builder, &fty, loc)
                     }
                 }
-                PortDir::Output => make_oob_obj_val(&mut self.builder, &fty, loc),
+                PortDir::Output => self.make_default_local_obj_val(&fty, &mut sub_ctx, loc),
                 PortDir::Ref => {
                     self.builder
                         .unsup(loc, format!("'ref' argument '{}' on '{name}' is not supported in RTL", formal.name));
@@ -920,7 +980,7 @@ impl<'a> DesignLowerer<'a> {
             };
             if ret_ty != RtlType::Void {
                 let rlid = self.alloc_local_id();
-                let def_v = make_oob_obj_val(&mut self.builder, &ret_ty, loc);
+                let def_v = self.make_default_local_obj_val(&ret_ty, &mut sub_ctx, loc);
                 sub_ctx.cur_locals.insert(rlid, def_v);
                 sub_ctx.ret_local = Some((rlid, ret_ty.clone()));
                 sub_ctx

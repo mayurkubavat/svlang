@@ -729,9 +729,32 @@ impl<'a> SvaBinder<'a> {
                     let loc = self.loc_of(tree_idx, node, inst_id, scope_prefix, gen_consts);
                     let strong = first_tok.starts_with("s_");
                     let is_always = first_tok.ends_with("always");
+                    // IEEE 1800-2023 §16.12.11 (`s_always`) & §16.12.13 (weak `eventually`)
+                    // require a bounded `constant_range` `[m:n]` (no bare form and no `$`).
+                    let requires_bounded = (is_always && strong) || (!is_always && !strong);
                     let range = match t.child(node, SyntaxKind::Repetition) {
-                        Some(rep) => self.eval_cycle_range(tree_idx, rep, inst_id, scope_prefix, gen_consts, substs)?,
-                        None => CycleRange::unbounded(0),
+                        Some(rep) => {
+                            let rtoks = Self::own_toks(t, rep);
+                            if requires_bounded && !rtoks.contains(&":") {
+                                let rloc = self.loc_of(tree_idx, rep, inst_id, scope_prefix, gen_consts);
+                                self.err(rloc, format!("'{first_tok}' requires a bounded constant range '[m:n]'"));
+                                return None;
+                            }
+                            let r = self.eval_cycle_range(tree_idx, rep, inst_id, scope_prefix, gen_consts, substs)?;
+                            if requires_bounded && r.max == CycleBound::Unbounded {
+                                let rloc = self.loc_of(tree_idx, rep, inst_id, scope_prefix, gen_consts);
+                                self.err(rloc, format!("'{first_tok}' cannot have an unbounded range '$'"));
+                                return None;
+                            }
+                            r
+                        }
+                        None => {
+                            if requires_bounded {
+                                self.err(loc, format!("'{first_tok}' requires a bounded constant range '[m:n]'"));
+                                return None;
+                            }
+                            CycleRange::unbounded(0)
+                        }
                     };
                     let inner = *kids.iter().rfind(|&&c| t.kind(c) == SyntaxKind::SequenceExpr)?;
                     let op = if is_always {

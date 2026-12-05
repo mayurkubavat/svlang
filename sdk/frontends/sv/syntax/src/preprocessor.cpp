@@ -238,6 +238,23 @@ size_t FindDanglingBasedPrefix(std::string_view text, size_t chunk_start, size_t
 
 Preprocessor::Preprocessor(SourceManager& sources, PreprocessOptions options)
     : sources_(sources), options_(std::move(options)) {
+  // IEEE 1800-2023 §20.14 predefined coverage control, scope, type, and return macros.
+  Define("SV_COV_START", "0");
+  Define("SV_COV_STOP", "1");
+  Define("SV_COV_RESET", "2");
+  Define("SV_COV_CHECK", "3");
+  Define("SV_COV_MODULE", "10");
+  Define("SV_COV_HIER", "11");
+  Define("SV_COV_ASSERTION", "20");
+  Define("SV_COV_FSM_STATE", "21");
+  Define("SV_COV_STATEMENT", "22");
+  Define("SV_COV_TOGGLE", "23");
+  Define("SV_COV_OVERFLOW", "-2");
+  Define("SV_COV_ERROR", "-1");
+  Define("SV_COV_NOCOV", "0");
+  Define("SV_COV_OK", "1");
+  Define("SV_COV_PARTIAL", "2");
+
   for (const auto& [name, val] : options_.initial_defines) {
     Define(name, val);
   }
@@ -463,7 +480,36 @@ Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_
         // Advance past token bytes (approximately token text length, handling quotes).
         size_t adv = t.text.size();
         if (t.kind == TokenKind::kStringLiteral) {
-          if (scan < slice.size() && slice[scan] == '"') {
+          if (scan + 2 < slice.size() && slice[scan] == '"' && slice[scan + 1] == '"' &&
+              slice[scan + 2] == '"') {
+            scan += 3;
+            cur_col += 3;
+            while (scan < slice.size()) {
+              if (scan + 2 < slice.size() && slice[scan] == '"' && slice[scan + 1] == '"' &&
+                  slice[scan + 2] == '"') {
+                scan += 3;
+                cur_col += 3;
+                break;
+              }
+              if (slice[scan] == '\\' && scan + 1 < slice.size()) {
+                if (slice[scan + 1] == '\n') {
+                  ++cur_line;
+                  cur_col = 1;
+                } else {
+                  cur_col += 2;
+                }
+                scan += 2;
+              } else {
+                if (slice[scan] == '\n') {
+                  ++cur_line;
+                  cur_col = 1;
+                } else {
+                  ++cur_col;
+                }
+                ++scan;
+              }
+            }
+          } else if (scan < slice.size() && slice[scan] == '"') {
             ++scan;
             ++cur_col;
             while (scan < slice.size() && slice[scan] != '"') {
@@ -535,6 +581,22 @@ Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_
       continue;
     }
     if (c == '"') {
+      if (pos + 2 < text.size() && text[pos + 1] == '"' && text[pos + 2] == '"') {
+        pos += 3;
+        while (pos < text.size()) {
+          if (pos + 2 < text.size() && text[pos] == '"' && text[pos + 1] == '"' &&
+              text[pos + 2] == '"') {
+            pos += 3;
+            break;
+          }
+          if (text[pos] == '\\' && pos + 1 < text.size()) {
+            pos += 2;
+          } else {
+            ++pos;
+          }
+        }
+        continue;
+      }
       ++pos;
       while (pos < text.size() && text[pos] != '"') {
         if (text[pos] == '\\' && pos + 1 < text.size()) {
@@ -635,15 +697,111 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   const std::string_view name = text.substr(name_start, pos - name_start);
 
   // Conditional compilation directives execute even in inactive branches.
-  if (name == "ifdef" || name == "ifndef") {
+  // Supports IEEE 1800-2023 §22.6 boolean expressions: `!`, `&&`, `||`, `->`, `<->`, `(...)`.
+  auto eval_ifdef_cond = [&]() -> bool {
     SkipSpacesNoNewline(text, pos);
-    const size_t id_start = pos;
-    while (pos < text.size() && IsIdentCont(text[pos])) {
-      ++pos;
-    }
-    const std::string_view macro_name = text.substr(id_start, pos - id_start);
+    auto skip_ws = [&]() {
+      while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r')) {
+        ++pos;
+      }
+    };
+    auto peek_op2 = [&](const char* op) -> bool {
+      return pos + 1 < text.size() && text[pos] == op[0] && text[pos + 1] == op[1];
+    };
+    auto peek_op3 = [&](const char* op) -> bool {
+      return pos + 2 < text.size() && text[pos] == op[0] && text[pos + 1] == op[1] &&
+             text[pos + 2] == op[2];
+    };
+    auto eval_equiv = [&](const auto& self_equiv) -> bool {
+      auto eval_impl = [&](const auto& self_impl) -> bool {
+        auto eval_or = [&](const auto& self_or) -> bool {
+          auto eval_and = [&](const auto& self_and) -> bool {
+            auto eval_atom = [&](const auto& self_atom) -> bool {
+              skip_ws();
+              if (pos < text.size() && text[pos] == '!') {
+                ++pos;
+                return !self_atom(self_atom);
+              }
+              if (pos < text.size() && text[pos] == '(') {
+                ++pos;
+                const bool inner = self_equiv(self_equiv);
+                skip_ws();
+                if (pos < text.size() && text[pos] == ')') {
+                  ++pos;
+                }
+                return inner;
+              }
+              const size_t id_start = pos;
+              while (pos < text.size() && IsIdentCont(text[pos])) {
+                ++pos;
+              }
+              return IsDefined(text.substr(id_start, pos - id_start));
+            };
+            bool lhs = eval_atom(eval_atom);
+            while (true) {
+              const size_t saved = pos;
+              skip_ws();
+              if (peek_op2("&&")) {
+                pos += 2;
+                const bool rhs = eval_atom(eval_atom);
+                lhs = lhs && rhs;
+              } else {
+                pos = saved;
+                break;
+              }
+            }
+            (void)self_and;
+            return lhs;
+          };
+          bool lhs = eval_and(eval_and);
+          while (true) {
+            const size_t saved = pos;
+            skip_ws();
+            if (peek_op2("||")) {
+              pos += 2;
+              const bool rhs = eval_and(eval_and);
+              lhs = lhs || rhs;
+            } else {
+              pos = saved;
+              break;
+            }
+          }
+          (void)self_or;
+          return lhs;
+        };
+        bool lhs = eval_or(eval_or);
+        const size_t saved = pos;
+        skip_ws();
+        if (peek_op2("->")) {
+          pos += 2;
+          const bool rhs = self_impl(self_impl);
+          return !lhs || rhs;
+        }
+        pos = saved;
+        return lhs;
+      };
+      bool lhs = eval_impl(eval_impl);
+      while (true) {
+        const size_t saved = pos;
+        skip_ws();
+        if (peek_op3("<->")) {
+          pos += 3;
+          const bool rhs = eval_impl(eval_impl);
+          lhs = (lhs == rhs);
+        } else {
+          pos = saved;
+          break;
+        }
+      }
+      return lhs;
+    };
+    return eval_equiv(eval_equiv);
+  };
+
+  if (name == "ifdef" || name == "ifndef") {
+    const bool raw_cond = eval_ifdef_cond();
     const bool parent_active = IsActive();
-    const bool cond = (name == "ifdef") ? IsDefined(macro_name) : !IsDefined(macro_name);
+    const bool cond = (name == "ifdef") ? raw_cond : !raw_cond;
     cond_stack_.push_back(CondFrame{
         .parent_active = parent_active,
         .any_branch_taken = cond,
@@ -658,14 +816,9 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
       return EmitOrFail(DiagnosticCode::kPpConditionalMismatch,
                         "misplaced `elsif without matching `ifdef", loc, 6);
     }
-    SkipSpacesNoNewline(text, pos);
-    const size_t id_start = pos;
-    while (pos < text.size() && IsIdentCont(text[pos])) {
-      ++pos;
-    }
-    const std::string_view macro_name = text.substr(id_start, pos - id_start);
+    const bool raw_cond = eval_ifdef_cond();
     CondFrame& top = cond_stack_.back();
-    const bool take = top.parent_active && !top.any_branch_taken && IsDefined(macro_name);
+    const bool take = top.parent_active && !top.any_branch_taken && raw_cond;
     top.current_active = take;
     top.any_branch_taken = top.any_branch_taken || take;
     return OkStatus();

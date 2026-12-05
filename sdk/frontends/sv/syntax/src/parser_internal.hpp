@@ -107,10 +107,21 @@ class Parser {
   Result<SvaSeqExprPtr> ParseSvaSeqRepeat();
   Result<SvaSeqExprPtr> ParseSvaSeqAtom();
   Result<SvaPropExprPtr> ParseSvaPropExpr();
+  Result<SvaPropExprPtr> ParseSvaPropImplies();
+  Result<SvaPropExprPtr> ParseSvaPropIff();
   Result<SvaPropExprPtr> ParseSvaPropOr();
   Result<SvaPropExprPtr> ParseSvaPropAnd();
   Result<SvaPropExprPtr> ParseSvaPropImpl();
+  [[nodiscard]] bool IsSvaFollowedBy() const noexcept;
   [[nodiscard]] bool CheckIdentKw(std::string_view kw) const noexcept;
+  [[nodiscard]] bool IsDriveStrengthAhead() const noexcept;
+  Status TrySkipDriveStrength();
+  [[nodiscard]] bool IsSwitchOrPullPrimitiveAhead() const noexcept;
+  Status ParseSwitchOrPullInstDecl();
+  Status ParseGenerateCase(std::vector<ModuleItem>& items);
+  Status ParseConfigDecl();
+  void SkipOptionalOverrideSpecifiers() noexcept;
+  Result<std::string> ParseSolveVarRef();
   Result<SvaPropertyExpr> ParseSvaPropertyExpr();
   Status ParseSvaNamedDecl(std::vector<ModuleItem>& items);
   Status ParseConcurrentAssertDecl(std::vector<ModuleItem>& items, std::string label);
@@ -200,6 +211,7 @@ class Parser {
   const SourceManager* sources_ = nullptr;
   DiagnosticBag* diags_ = nullptr;
   size_t last_error_pos_ = static_cast<size_t>(-1);
+  std::vector<ModuleDecl> nested_modules_;
 };
 
 }  // namespace sv::syntax::detail

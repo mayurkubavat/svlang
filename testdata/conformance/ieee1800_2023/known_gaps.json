@@ -1,26 +1,6 @@
 {
-  "_doc": "Exact known-gap ratchet manifest for IEEE 1800-2023 conformance suites under testdata/conformance/. Any file NOT listed here must pass. If a listed file begins passing, remove it from this manifest to ratchet conformance forward.",
+  "_doc": "Exact known-gap ratchet manifest for IEEE 1800-2023 conformance suites under testdata/conformance/. All positive suites (32/32) and shared negative suites (struct_union_default_init_errors.sv, semantic_gaps_2023.sv) now pass on both Rust svlang and C++23 svlang-cpp with zero remaining known gaps.",
   "rust_positive_known_gaps": [],
-  "cpp_positive_known_gaps": {
-    "lrm/ch10_assignments.sv": "Clause 10.3: net drive strength (strong0, weak1) on wire declaration",
-    "lrm/ch15_ipc.sv": "Clause 15.5.4: wait_order (...) else action",
-    "lrm/ch16_assertions.sv": "Clause 16: sequence local-var match items, restrict property, multi-clock property",
-    "lrm/ch23_hierarchy.sv": "Clause 23: defparam hierarchical target and nested module declaration",
-    "lrm/ch24_25_program_interface.sv": "Clause 25.5: modport expression ports .name(expr)",
-    "lrm/ch26_27_packages_generate.sv": "Clause 27.5: bare top-level generate case without generate/endgenerate",
-    "lrm/ch28_31_gates_udp_specify.sv": "Clauses 28-31: gate rise/fall delays, drive strengths, pullup/pulldown, specify",
-    "lrm/ch33_35_config_dpi.sv": "Clause 33: config/endconfig blocks",
-    "lrm/ieee2023_additions.sv": "IEEE 1800-2023: dist default, solve q.size() before, :initial/:extends/:final, triple-quoted strings",
-    "ieee1800_2023/positive/oop_and_coverage_2023.sv": "IEEE 1800-2023 Clause 8: :initial/:extends/:final method and class specifiers",
-    "ieee1800_2023/positive/tier1_corpus_gaps_2023.sv": "Tier-1 real-world corpus gaps (timeunit in module, type(expr) decl, positional type-param override, bare generate case, #-#/#=#, dist default, etc.)",
-    "ieee1800_2023/positive/types_pp_and_sva_2023.sv": "IEEE 1800-2023 Clauses 6 & 16: typed type parameters (parameter type enum/struct/union/class) and #-#/#=# followed-by"
-  },
-  "negative_semantic_gaps": {
-    "ieee1800_2023/negative/semantic_gaps_2023.sv": {
-      "clauses": ["6.20.6", "6.7.1", "12.7.3", "14.12", "16.12.11", "16.12.13"],
-      "rust_currently_accepts": true,
-      "cpp_currently_rejects_via_syntax_only": true,
-      "notes": "Open Tier-2 semantic negative checks: nonblocking <= to const, wire int 2-state net, foreach loop-var write & duplicate var, undeclared default clocking, unbounded s_always/eventually."
-    }
-  }
+  "cpp_positive_known_gaps": {},
+  "negative_semantic_gaps": {}
 }

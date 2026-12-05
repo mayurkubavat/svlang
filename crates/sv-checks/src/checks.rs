@@ -74,7 +74,142 @@ pub fn is_assign_op(s: &str) -> bool {
 }
 
 const REAL_TYPES: &[&str] = &["real", "shortreal", "realtime"];
+const TWO_STATE_TYPES: &[&str] = &["bit", "byte", "shortint", "int", "longint"];
+const BUILTIN_NET_KWS: &[&str] =
+    &["wire", "tri", "wand", "wor", "triand", "trior", "tri0", "tri1", "trireg", "uwire", "supply0", "supply1"];
 const PROCEDURAL: &[&str] = &["initial", "always", "always_ff", "always_comb", "always_latch", "final"];
+
+fn norm_ident(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix('\\').unwrap_or(t).trim()
+}
+
+/// Extract declared loop variable names from a `foreach (arr[i, j])` header
+/// (handling multidimensional, sparse `[, j]`, and indexed-prefix `a[0].b[i, j]`).
+fn foreach_loop_vars(t: &Tree, n: NodeId) -> Option<Vec<String>> {
+    let mut inner: Vec<&str> = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut started = false;
+    for ch in &t.node(n).children {
+        let Child::Token(ti) = *ch else { continue };
+        let tok = &t.tokens[ti as usize];
+        if tok.kind.is_trivia() {
+            continue;
+        }
+        let txt = &*tok.text;
+        if !started {
+            if txt == "(" {
+                started = true;
+                paren_depth = 1;
+            }
+            continue;
+        }
+        match txt {
+            "(" => {
+                paren_depth += 1;
+                inner.push(txt);
+            }
+            ")" => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    break;
+                }
+                inner.push(txt);
+            }
+            _ => inner.push(txt),
+        }
+    }
+    let close = inner.iter().rposition(|&x| x == "]")?;
+    let mut bdepth = 0usize;
+    let mut open = None;
+    for i in (0..close).rev() {
+        match inner[i] {
+            "]" => bdepth += 1,
+            "[" if bdepth == 0 => {
+                open = Some(i);
+                break;
+            }
+            "[" => bdepth -= 1,
+            _ => {}
+        }
+    }
+    let open = open?;
+    if open == 0 {
+        return None;
+    }
+    let mut vars = Vec::new();
+    let mut cur: Option<String> = None;
+    for &txt in &inner[open + 1..close] {
+        if txt == "," {
+            if let Some(v) = cur.take() {
+                vars.push(v);
+            }
+        } else {
+            let clean = norm_ident(txt);
+            if !clean.is_empty() {
+                cur = Some(clean.to_string());
+            }
+        }
+    }
+    if let Some(v) = cur.take() {
+        vars.push(v);
+    }
+    Some(vars)
+}
+
+/// Whether `dt` is known to be a two-state data type (illegal on built-in nets per IEEE 1800-2023 §6.7.1).
+fn dt_is_two_state(
+    t: &Tree,
+    dt: NodeId,
+    two_state_typedefs: &HashMap<String, bool>,
+    nettypes: &crate::fx::FxSet<String>,
+) -> bool {
+    let own = toks(t, dt);
+    let Some(&first) = own.first() else { return false };
+    if TWO_STATE_TYPES.contains(&first) {
+        return true;
+    }
+    if first == "enum" {
+        if !own.contains(&"{") {
+            return false;
+        }
+        return match t.child(dt, DataType) {
+            // Bare `enum { ... }` defaults to `int` (2-state per §6.19).
+            None => true,
+            Some(base) => dt_is_two_state(t, base, two_state_typedefs, nettypes),
+        };
+    }
+    if matches!(first, "struct" | "union") {
+        if !own.contains(&"{") {
+            return false;
+        }
+        let members: Vec<NodeId> = t.children(dt).filter(|&c| t.kind(c) == DataDecl).collect();
+        if members.is_empty() {
+            return false;
+        }
+        let is_packed = own.contains(&"packed") || (first == "union" && own.contains(&"soft"));
+        if is_packed {
+            // A packed struct/union is 4-state if ANY member is 4-state (§7.2.1), so 2-state iff ALL members are 2-state.
+            return members.iter().all(|&m| {
+                t.child(m, DataType).is_some_and(|mdt| dt_is_two_state(t, mdt, two_state_typedefs, nettypes))
+            });
+        }
+        // Unpacked struct/union net requires every field to be a valid 4-state net data type (§6.7.1).
+        return members
+            .iter()
+            .any(|&m| t.child(m, DataType).is_some_and(|mdt| dt_is_two_state(t, mdt, two_state_typedefs, nettypes)));
+    }
+    // Plain unqualified typedef name (`my_int_t`, `my_int_t [3:0]`).
+    if !own.contains(&"::")
+        && !own.contains(&"#")
+        && first != "type"
+        && !nettypes.contains(first)
+        && t.children(dt).all(|c| matches!(t.kind(c), Dim | Attribute))
+    {
+        return two_state_typedefs.get(norm_ident(first)).copied().unwrap_or(false);
+    }
+    false
+}
 
 /// What a name resolved to: its kind and declared data type.
 #[derive(Clone, Copy)]
@@ -93,9 +228,10 @@ struct Ctx<'a> {
     values: HashMap<(usize, &'a str), Vec<usize>>,
     /// Scope opened by each declaration node.
     opener: HashMap<(usize, NodeId), usize>,
-    /// Typedefs by name, anywhere: whether every one is an enum / a real.
+    /// Typedefs by name, anywhere: whether every one is an enum / a real / two-state.
     enums: HashMap<String, bool>,
     reals: HashMap<String, bool>,
+    two_state_typedefs: HashMap<String, bool>,
     /// Class declarations by name.
     classes: HashMap<String, Vec<(usize, NodeId)>>,
     /// Typeless `interconnect` net/port names by `(tree, module_or_iface_node, name)`.
@@ -352,6 +488,37 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
             *reals.entry(name).or_insert(true) &= REAL_TYPES.contains(&first) && !dims;
         }
     }
+    let mut typedef_nodes: Vec<(usize, String, NodeId)> = Vec::new();
+    for (ix, t) in trees.iter().enumerate() {
+        for n in t.preorder() {
+            if t.kind(n) != TypedefDecl {
+                continue;
+            }
+            let name = norm_ident(&name_of(t, n)).to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let Some(dt) = t.child(n, DataType) else { continue };
+            let dt_own = toks(t, dt);
+            // Skip forward typedef declarations (`typedef struct foo;`, `typedef class C;`).
+            if matches!(dt_own.first().copied(), Some("struct" | "union" | "enum")) && !dt_own.contains(&"{") {
+                continue;
+            }
+            typedef_nodes.push((ix, name, dt));
+        }
+    }
+    let mut two_state_typedefs: HashMap<String, bool> = HashMap::default();
+    for _ in 0..4 {
+        let mut next: HashMap<String, bool> = HashMap::default();
+        for (ix, name, dt) in &typedef_nodes {
+            let is_2s = dt_is_two_state(&trees[*ix], *dt, &two_state_typedefs, &nettypes);
+            *next.entry(name.clone()).or_insert(true) &= is_2s;
+        }
+        if next == two_state_typedefs {
+            break;
+        }
+        two_state_typedefs = next;
+    }
     let cx = Ctx {
         trees,
         scopes,
@@ -359,6 +526,7 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
         opener,
         enums,
         reals,
+        two_state_typedefs,
         classes,
         interconnects,
         checkers,
@@ -839,9 +1007,18 @@ impl Ctx<'_> {
                 self.pure_constraints(t, n, &mut err);
             }
             NetTypeDecl => self.check_nettype_decl(ix, t, n, parent, &mut err),
-            DataDecl | Port if toks(t, n).contains(&"interconnect") => {
-                self.check_interconnect_decl(t, n, &mut err);
+            DataDecl | Port => {
+                let own = toks(t, n);
+                if own.contains(&"interconnect") {
+                    self.check_interconnect_decl(t, n, &mut err);
+                } else if own.iter().any(|k| BUILTIN_NET_KWS.contains(k)) {
+                    self.check_builtin_net_type(t, n, parent, &mut err);
+                }
             }
+            LoopStmt | ConstraintItem if toks(t, n).first() == Some(&"foreach") => {
+                self.check_foreach_decl(t, n, &mut err);
+            }
+            ClockingDecl => self.check_default_clocking_ref(t, n, parent, &mut err),
             NameExpr => {
                 self.check_interconnect_use(ix, t, n, parent, &mut err);
                 if t.bare_text(n) == "$global_clock"
@@ -864,6 +1041,10 @@ impl Ctx<'_> {
             ModuleDecl | InterfaceDecl => {
                 self.check_clocking_scope(t, n, &mut err);
                 self.check_inout_ports(t, n, &mut err);
+                self.check_always_ff_multi_driver(t, n, parent, &mut err);
+            }
+            GenerateBlock => {
+                self.check_always_ff_multi_driver(t, n, parent, &mut err);
             }
             GateInst => self.check_gate_udnt(ix, t, n, parent, &mut err),
             Instantiation => {
@@ -1060,6 +1241,7 @@ impl Ctx<'_> {
             if self.not_assignable(ix, t, e, parent) {
                 err(e, "expression is not assignable".into());
             }
+            self.check_foreach_var_write(t, e, parent, err);
         }
     }
 
@@ -1609,6 +1791,221 @@ impl Ctx<'_> {
         }
     }
 
+    /// IEEE 1800-2023 §6.7.1: built-in net types (`wire`, `tri`, ...) cannot have a two-state data type.
+    fn check_builtin_net_type(&self, t: &Tree, n: NodeId, parent: &[u32], err: &mut impl FnMut(NodeId, String)) {
+        if self.within(t, n, parent, &[FunctionDecl, TaskDecl, MethodPrototype]) {
+            return;
+        }
+        let own = toks(t, n);
+        let Some(&net_kw) = own.iter().find(|k| BUILTIN_NET_KWS.contains(k)) else { return };
+        let Some(dt) = t.child(n, DataType) else { return };
+        // `check_inout_ports` already reports built-in two-state keywords on `inout` ports.
+        if t.kind(n) == Port
+            && own.contains(&"inout")
+            && first_tok(t, dt).is_some_and(|kw| TWO_STATE_TYPES.contains(&kw))
+        {
+            return;
+        }
+        if dt_is_two_state(t, dt, &self.two_state_typedefs, &self.nettypes) {
+            err(dt, format!("built-in net '{net_kw}' cannot have a two-state data type"));
+        }
+    }
+
+    /// IEEE 1800-2023 §12.7.3: duplicate loop variable names in a `foreach` header are illegal.
+    fn check_foreach_decl(&self, t: &Tree, n: NodeId, err: &mut impl FnMut(NodeId, String)) {
+        let Some(vars) = foreach_loop_vars(t, n) else { return };
+        let mut seen: crate::fx::FxSet<&str> = Default::default();
+        for v in &vars {
+            if !seen.insert(v.as_str()) {
+                err(n, format!("duplicate foreach loop variable '{v}'"));
+            }
+        }
+    }
+
+    /// IEEE 1800-2023 §12.7.3: `foreach` loop variables are read-only inside the loop body.
+    fn check_foreach_var_write(&self, t: &Tree, e: NodeId, parent: &[u32], err: &mut impl FnMut(NodeId, String)) {
+        let mut base = e;
+        while matches!(t.kind(base), ParenExpr | SelectExpr) {
+            match t.children(base).next() {
+                Some(b) => base = b,
+                None => return,
+            }
+        }
+        if t.kind(base) != NameExpr || t.token_bounds(base).is_none_or_multi() {
+            return;
+        }
+        let raw = t.bare_text(base);
+        let ident = norm_ident(&raw);
+        let mut cur = up(parent, base);
+        while let Some(anc) = cur {
+            match t.kind(anc) {
+                FunctionDecl | TaskDecl | ClassDecl | ModuleDecl | InterfaceDecl | ProgramDecl | PackageDecl
+                | CheckerDecl => return,
+                LoopStmt if toks(t, anc).first() == Some(&"foreach") => {
+                    if foreach_loop_vars(t, anc).is_some_and(|vars| vars.iter().any(|v| v == ident)) {
+                        err(base, format!("cannot assign to foreach loop variable '{ident}'"));
+                        return;
+                    }
+                }
+                SeqBlock | LoopStmt => {
+                    let shadowed = t.children(anc).filter(|&c| t.kind(c) == DataDecl).any(|dd| {
+                        t.children(dd).filter(|&d| t.kind(d) == Declarator).any(|d| norm_ident(&name_of(t, d)) == ident)
+                    });
+                    if shadowed {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            cur = up(parent, anc);
+        }
+    }
+
+    /// IEEE 1800-2023 §14.12: `default clocking <name>;` must name a clocking block declared in scope.
+    fn check_default_clocking_ref(&self, t: &Tree, n: NodeId, parent: &[u32], err: &mut impl FnMut(NodeId, String)) {
+        let own = toks(t, n);
+        if !own.contains(&"default") || own.contains(&"endclocking") || t.child(n, TimingControl).is_some() {
+            return;
+        }
+        let nm = name_of(t, n);
+        let clean = norm_ident(&nm);
+        if clean.is_empty() {
+            return;
+        }
+        let has_cb_def = |scope_node: NodeId| -> bool {
+            let check_container = |cont: NodeId| -> bool {
+                t.children(cont).filter(|&c| t.kind(c) == ClockingDecl).any(|cd| {
+                    let c_own = toks(t, cd);
+                    (c_own.contains(&"endclocking") || t.child(cd, TimingControl).is_some())
+                        && norm_ident(&name_of(t, cd)) == clean
+                })
+            };
+            check_container(scope_node) || t.child(scope_node, Body).is_some_and(check_container)
+        };
+        let mut cur = up(parent, n);
+        while let Some(anc) = cur {
+            if has_cb_def(anc) {
+                return;
+            }
+            if matches!(t.kind(anc), ModuleDecl | InterfaceDecl | ProgramDecl | CheckerDecl) {
+                break;
+            }
+            cur = up(parent, anc);
+        }
+        err(n, format!("undeclared clocking block '{clean}' in default clocking"));
+    }
+
+    /// IEEE 1800-2023 §9.2.2.4: a variable written as a whole in `always_ff` cannot also be written
+    /// as a whole by another sibling `always`/`always_ff`/`always_comb`/`always_latch` process.
+    fn check_always_ff_multi_driver(
+        &self,
+        t: &Tree,
+        container: NodeId,
+        parent: &[u32],
+        err: &mut impl FnMut(NodeId, String),
+    ) {
+        let body = t.child(container, Body).unwrap_or(container);
+        let procs: Vec<(NodeId, bool)> = t
+            .children(body)
+            .filter(|&c| t.kind(c) == ProceduralBlock)
+            .filter_map(|pb| {
+                let kw = first_tok(t, pb)?;
+                match kw {
+                    "always_ff" => Some((pb, true)),
+                    "always" | "always_comb" | "always_latch" => Some((pb, false)),
+                    _ => None,
+                }
+            })
+            .collect();
+        if procs.len() < 2 || !procs.iter().any(|&(_, is_ff)| is_ff) {
+            return;
+        }
+        let is_local_shadowed = |lhs: NodeId, pb: NodeId, ident: &str| -> bool {
+            let mut cur = up(parent, lhs);
+            while let Some(anc) = cur {
+                if anc == pb {
+                    break;
+                }
+                if matches!(t.kind(anc), SeqBlock | LoopStmt) {
+                    let decl_hit = t.children(anc).filter(|&c| t.kind(c) == DataDecl).any(|dd| {
+                        t.children(dd).filter(|&d| t.kind(d) == Declarator).any(|d| norm_ident(&name_of(t, d)) == ident)
+                    });
+                    if decl_hit {
+                        return true;
+                    }
+                    if t.kind(anc) == LoopStmt
+                        && toks(t, anc).first() == Some(&"foreach")
+                        && foreach_loop_vars(t, anc).is_some_and(|vs| vs.iter().any(|v| v == ident))
+                    {
+                        return true;
+                    }
+                }
+                cur = up(parent, anc);
+            }
+            false
+        };
+        // Map variable name -> list of `(proc_idx, is_ff, first_lhs_node)`.
+        type WriterEntry = (usize, bool, NodeId);
+        let mut writers: HashMap<String, Vec<WriterEntry>> = HashMap::default();
+        for (pidx, &(pb, is_ff)) in procs.iter().enumerate() {
+            let mut seen_in_proc: crate::fx::FxSet<String> = Default::default();
+            let mut stack: Vec<NodeId> = t.children(pb).collect();
+            while let Some(cur) = stack.pop() {
+                match t.kind(cur) {
+                    FunctionDecl | TaskDecl | ClassDecl | ProcAssign | Attribute | AttrSpec | ConcurrentAssert
+                    | AssertStmt => continue,
+                    BinaryExpr => {
+                        let own = toks(t, cur);
+                        if let Some(&op) = own.first() {
+                            if ASSIGN_OPS.contains(&op)
+                                && (op != "<=" || up(parent, cur).is_some_and(|p| t.kind(p) == ExprStmt))
+                            {
+                                if let Some(lhs) = t.children(cur).next() {
+                                    if t.kind(lhs) == NameExpr && !t.token_bounds(lhs).is_none_or_multi() {
+                                        let ident = norm_ident(&t.bare_text(lhs)).to_string();
+                                        if !ident.is_empty()
+                                            && !is_local_shadowed(lhs, pb, &ident)
+                                            && seen_in_proc.insert(ident.clone())
+                                        {
+                                            writers.entry(ident).or_default().push((pidx, is_ff, lhs));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    PrefixExpr | PostfixExpr => {
+                        let own = toks(t, cur);
+                        if own.first().is_some_and(|op| matches!(*op, "++" | "--")) {
+                            if let Some(lhs) = t.children(cur).next() {
+                                if t.kind(lhs) == NameExpr && !t.token_bounds(lhs).is_none_or_multi() {
+                                    let ident = norm_ident(&t.bare_text(lhs)).to_string();
+                                    if !ident.is_empty()
+                                        && !is_local_shadowed(lhs, pb, &ident)
+                                        && seen_in_proc.insert(ident.clone())
+                                    {
+                                        writers.entry(ident).or_default().push((pidx, is_ff, lhs));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                stack.extend(t.children(cur));
+            }
+        }
+        let mut entries: Vec<(String, Vec<WriterEntry>)> = writers.into_iter().collect();
+        entries.sort_by_key(|(_, ws)| ws.first().map_or(0, |w| w.2 .0));
+        for (ident, ws) in entries {
+            if ws.len() >= 2 && ws.iter().any(|w| w.1) {
+                for &(_, _, lhs) in ws.iter().skip(1) {
+                    err(lhs, format!("variable '{ident}' driven by 'always_ff' cannot be written by another process"));
+                }
+            }
+        }
+    }
+
     /// IEEE 1800-2023 §6.6.8: `interconnect` nets may only appear in port connections and `alias` statements.
     fn check_interconnect_use(
         &self,
@@ -1625,21 +2022,60 @@ impl Ctx<'_> {
             if matches!(t.kind(p), MemberExpr | ScopedExpr) && t.children(p).next() != Some(n) {
                 return;
             }
+            if t.kind(p) == CallExpr && t.children(p).next() == Some(n) {
+                return;
+            }
         }
         let raw = t.bare_text(n);
-        let ident = raw.trim().strip_prefix('\\').unwrap_or(raw.trim());
+        let ident = norm_ident(&raw);
         let mut cur = up(parent, n);
         let mut in_expr_stmt_or_assign = false;
         let mut mod_anc = None;
         while let Some(anc) = cur {
             match t.kind(anc) {
-                Instantiation | GateInst | NetAlias | BindDirective | SpecifyBlock | Attribute => return,
+                Instantiation | GateInst | NetAlias | BindDirective | SpecifyBlock | Attribute | ClassDecl => return,
+                SeqBlock | LoopStmt => {
+                    let shadowed = t.children(anc).filter(|&c| matches!(t.kind(c), DataDecl | ParamDecl)).any(|dd| {
+                        t.children(dd).filter(|&d| t.kind(d) == Declarator).any(|d| norm_ident(&name_of(t, d)) == ident)
+                    }) || (t.kind(anc) == LoopStmt
+                        && toks(t, anc).first() == Some(&"foreach")
+                        && foreach_loop_vars(t, anc).is_some_and(|vs| vs.iter().any(|v| v == ident)));
+                    if shadowed {
+                        return;
+                    }
+                }
+                FunctionDecl | TaskDecl => {
+                    if norm_ident(&name_of(t, anc)) == ident {
+                        return;
+                    }
+                    let port_shadow = t
+                        .child(anc, PortList)
+                        .or_else(|| t.child(anc, Header).and_then(|h| t.child(h, PortList)))
+                        .is_some_and(|pl| {
+                            t.children(pl).filter(|&p| t.kind(p) == Port).any(|p| {
+                                norm_ident(&name_of(t, p)) == ident
+                                    || t.children(p)
+                                        .filter(|&d| t.kind(d) == Declarator)
+                                        .any(|d| norm_ident(&name_of(t, d)) == ident)
+                            })
+                        });
+                    let body_node = t.child(anc, Body).unwrap_or(anc);
+                    let body_shadow =
+                        t.children(body_node).filter(|&c| matches!(t.kind(c), DataDecl | ParamDecl)).any(|dd| {
+                            t.children(dd)
+                                .filter(|&d| t.kind(d) == Declarator)
+                                .any(|d| norm_ident(&name_of(t, d)) == ident)
+                        });
+                    if port_shadow || body_shadow {
+                        return;
+                    }
+                    in_expr_stmt_or_assign = true;
+                }
                 ContinuousAssign | ProceduralBlock => in_expr_stmt_or_assign = true,
                 ModuleDecl | InterfaceDecl => {
                     mod_anc = Some(anc);
                     break;
                 }
-                FunctionDecl | TaskDecl => return,
                 _ => {}
             }
             cur = up(parent, anc);

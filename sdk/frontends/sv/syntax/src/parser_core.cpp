@@ -102,6 +102,7 @@ bool IsBuiltinTypeStart(TokenKind k) noexcept {
     case TokenKind::kKwEnum:
     case TokenKind::kKwVirtual:
     case TokenKind::kKwVar:
+    case TokenKind::kKwType:
     case TokenKind::kKwSigned:
     case TokenKind::kKwUnsigned:
       return true;
@@ -445,6 +446,16 @@ Result<CompilationUnit> Parser::ParseCompilationUnit(Timescale timescale) {
         ConsumeOptionalEndLabel();
       }
       cu.modules.push_back(std::move(udp));
+    } else if (CheckIdentKw("config") && Peek(1).Is(TokenKind::kIdent) &&
+               Peek(2).Is(TokenKind::kSemicolon)) {
+      if (auto cst = ParseConfigDecl(); !cst.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(cst).error());
+        }
+        RecordError(cst.error());
+        Synchronize(SyncScope::kTopLevel);
+        continue;
+      }
     } else if (Check(TokenKind::kKwPackage)) {
       auto pkg = ParsePackageDecl();
       if (!pkg.has_value()) {
@@ -470,6 +481,10 @@ Result<CompilationUnit> Parser::ParseCompilationUnit(Timescale timescale) {
       }
     }
   }
+  for (ModuleDecl& nested : nested_modules_) {
+    cu.modules.push_back(std::move(nested));
+  }
+  nested_modules_.clear();
   if (diags_ != nullptr && diags_->ErrorCount() > errs_before) {
     return std::unexpected(diags_->FirstError());
   }
@@ -683,8 +698,18 @@ Status Parser::ParseParamPortList(std::vector<ParamDecl>& out) {
       last_type = DataType{};
     }
 
-    if (Match(TokenKind::kKwType)) {
+    if (Check(TokenKind::kKwType) && !Peek(1).Is(TokenKind::kLParen)) {
+      Advance();  // 'type'
       last_is_type = true;
+      // IEEE 1800-2023 §6.20.3 restricted type parameter (`parameter type
+      // enum|struct|union|class`).
+      if (Check(TokenKind::kKwInterface) && Peek(1).Is(TokenKind::kKwClass)) {
+        Advance();
+        Advance();
+      } else if (Check(TokenKind::kKwEnum) || Check(TokenKind::kKwStruct) ||
+                 Check(TokenKind::kKwUnion) || Check(TokenKind::kKwClass)) {
+        Advance();
+      }
     } else if (last_is_type && (IsBuiltinTypeStart(Peek().kind) || Check(TokenKind::kLBracket))) {
       last_is_type = false;
     }
@@ -903,15 +928,81 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
   }
   if (t.Is(TokenKind::kKwDefault) && Peek(1).Is(TokenKind::kKwDisable) &&
       Peek(2).Is(TokenKind::kKwIff)) {
-    // IEEE 1800-2023 §16.15 `default disable iff (expr);`
+    // IEEE 1800-2023 §16.15 `default disable iff expr;` (parentheses are optional).
     Advance();  // 'default'
     Advance();  // 'disable'
     Advance();  // 'iff'
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
     SV_ASSIGN_OR_RETURN(ExprPtr ignored_dis, ParseExpr());
     (void)ignored_dis;
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+    return OkStatus();
+  }
+  if (CheckIdentKw("timeunit") || CheckIdentKw("timeprecision")) {
+    // IEEE 1800-2023 §3.14.2.2 `timeunit 1ns [/ 1ps];` / `timeprecision 1ps;`.
+    Advance();
+    if (!Check(TokenKind::kTimeLiteral)) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kCompile,
+          sv::Format("expected time literal in timeunit/timeprecision, got '{}'", Peek().text),
+          Peek().loc));
+    }
+    Advance();
+    if (Match(TokenKind::kSlash)) {
+      if (!Check(TokenKind::kTimeLiteral)) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kCompile,
+            sv::Format("expected time precision literal after '/', got '{}'", Peek().text),
+            Peek().loc));
+      }
+      Advance();
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+    return OkStatus();
+  }
+  if (CheckIdentKw("defparam")) {
+    // IEEE 1800-2023 §23.10.1 `defparam hier.path = expr [, ...];`.
+    Advance();
+    do {
+      SV_ASSIGN_OR_RETURN(ExprPtr lhs, ParsePrimaryAndPostfix());
+      (void)lhs;
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kAssign, "'=' in defparam"));
+      SV_ASSIGN_OR_RETURN(ExprPtr rhs, ParseExpr());
+      (void)rhs;
+    } while (Match(TokenKind::kComma));
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+    return OkStatus();
+  }
+  if (CheckIdentKw("specify")) {
+    // IEEE 1800-2023 §30–§31 `specify ... endspecify`.
+    Advance();
+    while (!AtEof() && !CheckIdentKw("endspecify")) {
+      Advance();
+    }
+    if (!CheckIdentKw("endspecify")) {
+      return std::unexpected(Error::Make(ErrorCode::kCompile, "expected 'endspecify'", Peek().loc));
+    }
+    Advance();
+    return OkStatus();
+  }
+  if (CheckIdentKw("specparam")) {
+    Advance();
+    while (!AtEof() && !Match(TokenKind::kSemicolon)) {
+      Advance();
+    }
+    return OkStatus();
+  }
+  if (t.Is(TokenKind::kKwModule) || CheckIdentKw("macromodule") || t.Is(TokenKind::kKwProgram) ||
+      (t.Is(TokenKind::kKwInterface) && !Peek(1).Is(TokenKind::kKwClass))) {
+    // IEEE 1800-2023 §23.4 nested module/program/interface declaration inside a module body.
+    SV_ASSIGN_OR_RETURN(ModuleDecl nested, ParseModuleDecl());
+    nested.is_nested = true;
+    nested_modules_.push_back(std::move(nested));
+    return OkStatus();
+  }
+  if (CheckIdentKw("checker")) {
+    SV_ASSIGN_OR_RETURN(ModuleDecl nested, ParseCheckerDecl());
+    nested.is_nested = true;
+    nested_modules_.push_back(std::move(nested));
     return OkStatus();
   }
   if (t.Is(TokenKind::kSystemIdent) &&
@@ -971,19 +1062,28 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
   if (t.Is(TokenKind::kKwFor)) {
     return ParseGenerateFor(items);
   }
+  if (t.Is(TokenKind::kKwCase) || t.Is(TokenKind::kKwCasex) || t.Is(TokenKind::kKwCasez)) {
+    return ParseGenerateCase(items);
+  }
 
   if (t.Is(TokenKind::kKwProperty) || t.Is(TokenKind::kKwSequence)) {
     return ParseSvaNamedDecl(items);
   }
-  if (t.Is(TokenKind::kKwAssert) || t.Is(TokenKind::kKwAssume) || t.Is(TokenKind::kKwCover)) {
+  if (t.Is(TokenKind::kKwAssert) || t.Is(TokenKind::kKwAssume) || t.Is(TokenKind::kKwCover) ||
+      (CheckIdentKw("restrict") && Peek(1).Is(TokenKind::kKwProperty))) {
     return ParseConcurrentAssertDecl(items, "");
   }
   if (t.Is(TokenKind::kIdent) && Peek(1).Is(TokenKind::kColon) &&
       (Peek(2).Is(TokenKind::kKwAssert) || Peek(2).Is(TokenKind::kKwAssume) ||
-       Peek(2).Is(TokenKind::kKwCover))) {
+       Peek(2).Is(TokenKind::kKwCover) ||
+       (Peek(2).Is(TokenKind::kIdent) && Peek(2).text == "restrict" &&
+        Peek(3).Is(TokenKind::kKwProperty)))) {
     const std::string lbl = Advance().text;
     Advance();  // ':'
     return ParseConcurrentAssertDecl(items, lbl);
+  }
+  if (IsSwitchOrPullPrimitiveAhead()) {
+    return ParseSwitchOrPullInstDecl();
   }
 
   // Variable / net declaration starting with qualifier or built-in type.

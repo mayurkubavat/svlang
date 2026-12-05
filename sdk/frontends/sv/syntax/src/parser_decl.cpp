@@ -10,7 +10,16 @@ Status Parser::ParseParamStmt(std::vector<ModuleItem>& items) {
   const Token kw = Advance();
   const bool is_local = kw.Is(TokenKind::kKwLocalparam);
 
-  if (Match(TokenKind::kKwType)) {
+  if (Check(TokenKind::kKwType) && !Peek(1).Is(TokenKind::kLParen)) {
+    Advance();  // 'type'
+    // IEEE 1800-2023 §6.20.3 restricted type parameter (`parameter type enum|struct|union|class`).
+    if (Check(TokenKind::kKwInterface) && Peek(1).Is(TokenKind::kKwClass)) {
+      Advance();
+      Advance();
+    } else if (Check(TokenKind::kKwEnum) || Check(TokenKind::kKwStruct) ||
+               Check(TokenKind::kKwUnion) || Check(TokenKind::kKwClass)) {
+      Advance();
+    }
     do {
       const SourceLoc loc = Peek().loc;
       SV_ASSIGN_OR_RETURN(std::string name, ExpectIdent("type parameter name"));
@@ -170,6 +179,7 @@ Status Parser::ParseDpiDecl(std::vector<ModuleItem>& items, bool is_export) {
 
 Status Parser::ParseContinuousAssign(std::vector<ModuleItem>& items) {
   const Token kw = Advance();  // 'assign'
+  SV_RETURN_IF_ERROR(TrySkipDriveStrength());
   ExprPtr delay;
   if (Match(TokenKind::kHash)) {
     SV_ASSIGN_OR_RETURN(delay, ParseDelayExpr());
@@ -226,7 +236,8 @@ Status Parser::ParseProcessDecl(std::vector<ModuleItem>& items) {
 Status Parser::ParseGateInstDecl(std::vector<ModuleItem>& items) {
   const Token kw = Advance();
   const GateKind gk = TokenToGateKind(kw.kind);
-  // Optional delay `#(...)`
+  // Optional drive strength `(strong0, weak1)` and/or delay `#(rise, fall, turnoff)`.
+  SV_RETURN_IF_ERROR(TrySkipDriveStrength());
   if (Match(TokenKind::kHash)) {
     SV_ASSIGN_OR_RETURN(ExprPtr ignored_delay, ParseDelayExpr());
     (void)ignored_delay;
@@ -386,6 +397,10 @@ Status Parser::ParseConnList(std::vector<NamedConn>& out) {
   while (!AtEof() && !Check(TokenKind::kRParen)) {
     if (Match(TokenKind::kDotStar)) {
       out.push_back(NamedConn{.is_wildcard = true, .port_name = {}, .expr = nullptr});
+    } else if (Check(TokenKind::kComma)) {
+      // Empty positional port connection (e.g. `dff f1 (, clk, d);`).
+      out.push_back(NamedConn{
+          .is_wildcard = false, .is_unconnected = true, .port_name = {}, .expr = nullptr});
     } else if (Match(TokenKind::kDot)) {
       SV_ASSIGN_OR_RETURN(std::string pname, ExpectIdent("named port/parameter"));
       ExprPtr expr;
@@ -393,12 +408,19 @@ Status Parser::ParseConnList(std::vector<NamedConn>& out) {
       if (Match(TokenKind::kLParen)) {
         if (Check(TokenKind::kRParen)) {
           is_unconnected = true;
-        } else if (IsBuiltinTypeStart(Peek().kind)) {
+        } else if (IsBuiltinTypeStart(Peek().kind) && !IsNetKindToken(Peek().kind)) {
           // IEEE 1800-2023 §23.10 type parameter override: `#(.data_t(logic [7:0]))`.
+          const size_t saved = pos_;
           const SourceLoc tloc = Peek().loc;
-          SV_ASSIGN_OR_RETURN(DataType dt, ParseDataType());
-          expr = std::make_unique<Expr>(Expr{
-              .node = TypeArgExpr{.type = std::make_unique<DataType>(std::move(dt))}, .loc = tloc});
+          auto dt_res = ParseDataType();
+          if (dt_res.has_value() && Check(TokenKind::kRParen)) {
+            expr = std::make_unique<Expr>(
+                Expr{.node = TypeArgExpr{.type = std::make_unique<DataType>(std::move(*dt_res))},
+                     .loc = tloc});
+          } else {
+            pos_ = saved;
+            SV_ASSIGN_OR_RETURN(expr, ParseExpr());
+          }
         } else {
           SV_ASSIGN_OR_RETURN(expr, ParseExpr());
         }
@@ -408,11 +430,32 @@ Status Parser::ParseConnList(std::vector<NamedConn>& out) {
                               .is_unconnected = is_unconnected,
                               .port_name = std::move(pname),
                               .expr = std::move(expr)});
+    } else if (IsBuiltinTypeStart(Peek().kind) && !IsNetKindToken(Peek().kind)) {
+      // IEEE 1800-2023 §23.10 positional type-parameter override: `sub #(logic [15:0]) u1 (...);`.
+      const size_t saved = pos_;
+      const SourceLoc tloc = Peek().loc;
+      auto dt_res = ParseDataType();
+      if (dt_res.has_value() && (Check(TokenKind::kComma) || Check(TokenKind::kRParen))) {
+        ExprPtr expr = std::make_unique<Expr>(
+            Expr{.node = TypeArgExpr{.type = std::make_unique<DataType>(std::move(*dt_res))},
+                 .loc = tloc});
+        out.push_back(NamedConn{.is_wildcard = false, .port_name = {}, .expr = std::move(expr)});
+      } else {
+        pos_ = saved;
+        SV_ASSIGN_OR_RETURN(ExprPtr expr, ParseExpr());
+        out.push_back(NamedConn{.is_wildcard = false, .port_name = {}, .expr = std::move(expr)});
+      }
     } else {
       SV_ASSIGN_OR_RETURN(ExprPtr expr, ParseExpr());
       out.push_back(NamedConn{.is_wildcard = false, .port_name = {}, .expr = std::move(expr)});
     }
     if (!Match(TokenKind::kComma)) {
+      break;
+    }
+    if (Check(TokenKind::kRParen)) {
+      // Trailing empty positional port connection `sub u1 (a, );`.
+      out.push_back(NamedConn{
+          .is_wildcard = false, .is_unconnected = true, .port_name = {}, .expr = nullptr});
       break;
     }
   }
@@ -440,6 +483,8 @@ Status Parser::ParseLocalVarDeclList(std::vector<VarDecl>& out) {
       is_automatic = true;
     } else if (Match(TokenKind::kKwConst)) {
       is_const = true;
+    } else if (Match(TokenKind::kKwVar)) {
+      // Allow `var static ...` / `var automatic ...` (IEEE 1800-2023 §6.8).
     } else {
       break;
     }
@@ -484,6 +529,8 @@ Result<DataType> Parser::ParseDataType() {
   if (IsNetKindToken(Peek().kind)) {
     const SourceLoc net_loc = Peek().loc;
     const NetKind nk = TokenToNetKind(Advance().kind);
+    // Optional net drive/charge strength `(strong0, weak1)` / `(small)` (IEEE 1800 §6.7 / §10.3).
+    SV_RETURN_IF_ERROR(TrySkipDriveStrength());
     // Optional `scalared` / `vectored` qualifier (IEEE 1800 §6.9.2).
     if (CheckIdentKw("scalared") || CheckIdentKw("vectored")) {
       Advance();

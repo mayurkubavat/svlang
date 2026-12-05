@@ -152,19 +152,23 @@ def run_conformance_suite(cpp_bin: Path, rust_bin: Path) -> int:
             trivia_fail += 1
             errors.append(f"  [TRIVIA] {rel}: {r_triv.stderr.strip()}")
 
-    # Negative conformance check required on both frontends.
-    neg_file = conf_dir / "ieee1800_2023/negative/struct_union_default_init_errors.sv"
-    for label, cmd in [
-        ("C++", [str(cpp_bin), "check", "--allow-no-modules", str(neg_file)]),
-        ("RUST", [str(rust_bin), "check", str(neg_file)]),
-    ]:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        if res.returncode == 0:
-            regressions += 1
-            errors.append(f"  [{label}] {neg_file.name}: expected rejection, got exit 0")
+    # Negative conformance checks required on both frontends.
+    neg_files = [
+        conf_dir / "ieee1800_2023/negative/struct_union_default_init_errors.sv",
+        conf_dir / "ieee1800_2023/negative/semantic_gaps_2023.sv",
+    ]
+    for neg_file in neg_files:
+        for label, cmd in [
+            ("C++", [str(cpp_bin), "check", "--allow-no-modules", str(neg_file)]),
+            ("RUST", [str(rust_bin), "check", str(neg_file)]),
+        ]:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if res.returncode == 0:
+                regressions += 1
+                errors.append(f"  [{label}] {neg_file.name}: expected rejection, got exit 0")
 
     print(
-        f"diff_rust_gate (testdata/conformance, {len(pos_files)} positive + 1 shared negative): "
+        f"diff_rust_gate (testdata/conformance, {len(pos_files)} positive + {len(neg_files)} shared negative): "
         f"ok_both={ok_both} known_cpp_gaps={known_cpp_gaps} stale_gaps={stale_gaps} "
         f"regressions={regressions} trivia_fail={trivia_fail}"
     )

@@ -116,12 +116,12 @@ Status Parser::ParseSvaNamedDecl(std::vector<ModuleItem>& items) {
     const std::string_view t0 = Peek(0).text;
     const std::string_view t1 = Peek(1).text;
     if (t0 == "accept_on" || t0 == "reject_on" || t0 == "sync_accept_on" ||
-        t0 == "sync_reject_on" || t0 == "s_eventually" || t0 == "eventually" || t0 == "strong" ||
-        t0 == "weak") {
+        t0 == "sync_reject_on" || t0 == "s_eventually" || t0 == "eventually" || t0 == "s_always" ||
+        t0 == "nexttime" || t0 == "s_nexttime" || t0 == "strong" || t0 == "weak") {
       return false;
     }
     if (t1 == "throughout" || t1 == "within" || t1 == "intersect" || t1 == "until" ||
-        t1 == "s_until" || t1 == "until_with" || t1 == "s_until_with") {
+        t1 == "s_until" || t1 == "until_with" || t1 == "s_until_with" || t1 == "implies") {
       return false;
     }
     return true;
@@ -154,7 +154,7 @@ Status Parser::ParseSvaNamedDecl(std::vector<ModuleItem>& items) {
 }
 
 Status Parser::ParseConcurrentAssertDecl(std::vector<ModuleItem>& items, std::string label) {
-  const Token kw = Advance();  // 'assert' | 'assume' | 'cover'
+  const Token kw = Advance();  // 'assert' | 'assume' | 'cover' | 'restrict'
   ConcurrentAssertDecl ca;
   ca.loc = kw.loc;
   ca.label = std::move(label);
@@ -162,6 +162,8 @@ Status Parser::ParseConcurrentAssertDecl(std::vector<ModuleItem>& items, std::st
     ca.kind = ConcurrentAssertDecl::Kind::kAssume;
   } else if (kw.Is(TokenKind::kKwCover)) {
     ca.kind = ConcurrentAssertDecl::Kind::kCover;
+  } else if (kw.Is(TokenKind::kIdent) && kw.text == "restrict") {
+    ca.kind = ConcurrentAssertDecl::Kind::kRestrict;
   }
   // IEEE 1800-2023 §16.4 module-level deferred immediate assertion:
   // `assert #0 (cond) ...`, `assert final (cond) ...`, `assume final (cond)`, `cover #0 (cond)`.
@@ -201,10 +203,33 @@ Status Parser::ParseConcurrentAssertDecl(std::vector<ModuleItem>& items, std::st
                                .loc = kw.loc});
     return OkStatus();
   }
-  SV_RETURN_IF_ERROR(Expect(TokenKind::kKwProperty, "'property'"));
-  SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
-  SV_ASSIGN_OR_RETURN(ca.prop, ParseSvaPropertyExpr());
-  SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  if (kw.Is(TokenKind::kKwCover) && Match(TokenKind::kKwSequence)) {
+    // IEEE 1800-2023 §16.14.3 `cover sequence ( [clocking_event] [disable iff (...)] seq ) stmt;`
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+    if (Match(TokenKind::kAt)) {
+      SV_ASSIGN_OR_RETURN(EventControl ev, ParseEventControl());
+      ca.prop.clock_event = std::move(ev);
+    }
+    if (Check(TokenKind::kKwDisable) && Peek(1).Is(TokenKind::kKwIff)) {
+      Advance();
+      Advance();
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+      SV_ASSIGN_OR_RETURN(ca.prop.disable_iff, ParseExpr());
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    }
+    SV_ASSIGN_OR_RETURN(SvaSeqExprPtr seq, ParseSvaSeqExpr());
+    auto root_p = std::make_unique<SvaPropExpr>();
+    root_p->kind = SvaPropExpr::Kind::kSequence;
+    root_p->seq = std::move(seq);
+    root_p->loc = kw.loc;
+    ca.prop.root_prop = std::move(root_p);
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  } else {
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kKwProperty, "'property'"));
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+    SV_ASSIGN_OR_RETURN(ca.prop, ParseSvaPropertyExpr());
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  }
   if (!Check(TokenKind::kSemicolon) && !Check(TokenKind::kKwElse)) {
     SV_ASSIGN_OR_RETURN(ca.pass_stmt, ParseStmt());
   } else if (Match(TokenKind::kSemicolon)) {

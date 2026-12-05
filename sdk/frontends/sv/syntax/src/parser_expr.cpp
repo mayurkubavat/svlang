@@ -403,8 +403,8 @@ Result<ExprPtr> Parser::ParsePrimary() {
     return ParseTypeOpExpr(loc);
   }
 
-  // Signing cast: `signed'(x)`, `unsigned'(x)` (IEEE 1800-2023 §6.24.1).
-  if ((t.Is(TokenKind::kKwSigned) || t.Is(TokenKind::kKwUnsigned)) &&
+  // Signing / const cast: `signed'(x)`, `unsigned'(x)`, `const'(x)` (IEEE 1800-2023 §6.24.1).
+  if ((t.Is(TokenKind::kKwSigned) || t.Is(TokenKind::kKwUnsigned) || t.Is(TokenKind::kKwConst)) &&
       Peek(1).Is(TokenKind::kTick)) {
     std::string tname = Advance().text;
     Advance();  // '\''

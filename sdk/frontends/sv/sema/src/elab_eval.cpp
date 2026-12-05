@@ -63,11 +63,32 @@ Result<Logic4> ExpectLogicConst(Result<ConstValue> res, SourceLoc loc) {
   if (auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
     return std::move(*lv);
   }
+  if (const auto* dv = std::get_if<double>(&cv); dv != nullptr) {
+    return Logic4::FromI64(64, static_cast<int64_t>(std::llround(*dv)), true);
+  }
   if (const auto* sv = std::get_if<std::string>(&cv); sv != nullptr) {
     return PackStringLiteralToLogic4(*sv);
   }
   return std::unexpected(
       Error::Make(ErrorCode::kElaboration, "expected integer constant expression", loc));
+}
+
+std::optional<double> ConstToDouble(const ConstValue& cv) noexcept {
+  if (const auto* dv = std::get_if<double>(&cv); dv != nullptr) {
+    return *dv;
+  }
+  if (const auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+    if (!lv->IsKnown()) {
+      return 0.0;
+    }
+    if (lv->IsSigned()) {
+      const auto wide = lv->Resize(64, true).ToU64();
+      return wide.has_value() ? static_cast<double>(static_cast<int64_t>(*wide)) : 0.0;
+    }
+    const auto u = lv->ToU64();
+    return u.has_value() ? static_cast<double>(*u) : 0.0;
+  }
+  return std::nullopt;
 }
 
 }  // namespace
@@ -100,7 +121,19 @@ Result<ConstValue> EvalTypedParamElab(
     }
   }
   SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*param.default_value, env, pkg_envs, ctx_w));
+  if (std::holds_alternative<UnboundedConst>(cv)) {
+    return cv;
+  }
+  if (param.type.kind == BaseTypeKind::kReal) {
+    if (const auto dv = ConstToDouble(cv); dv.has_value()) {
+      return ConstValue{*dv};
+    }
+  }
   if (target_rt.has_value()) {
+    if (const auto* dv = std::get_if<double>(&cv); dv != nullptr) {
+      cv = Logic4::FromI64(target_rt->width, static_cast<int64_t>(std::llround(*dv)),
+                           target_rt->is_signed);
+    }
     if (const auto* sv = std::get_if<std::string>(&cv); sv != nullptr) {
       cv = PackStringLiteralToLogic4(*sv);
     }
@@ -135,6 +168,10 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                 sv::Format("invalid SystemVerilog integer literal '{}'", node.raw), e.loc));
           }
           return ConstValue{std::move(*parsed)};
+        } else if constexpr (std::is_same_v<T, RealLiteralExpr>) {
+          return ConstValue{node.value};
+        } else if constexpr (std::is_same_v<T, DollarExpr>) {
+          return ConstValue{UnboundedConst{}};
         } else if constexpr (std::is_same_v<T, StringLiteralExpr>) {
           return ConstValue{node.value};
         } else if constexpr (std::is_same_v<T, IdentExpr>) {
@@ -162,9 +199,12 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
             const ConstTypeInfo oi = InferConstType(*node.operand, env, pkg_envs);
             const uint32_t w = std::max(ctx_width.value_or(0u), oi.width);
             const bool sg = ctx_signed.value_or(oi.is_signed);
-            SV_ASSIGN_OR_RETURN(
-                Logic4 v,
-                ExpectLogicConst(EvalElabConst(*node.operand, env, pkg_envs, w, sg), e.loc));
+            SV_ASSIGN_OR_RETURN(ConstValue ov, EvalElabConst(*node.operand, env, pkg_envs, w, sg));
+            if (const auto* dv = std::get_if<double>(&ov);
+                dv != nullptr && (node.op == UnaryOp::kPlus || node.op == UnaryOp::kMinus)) {
+              return ConstValue{node.op == UnaryOp::kMinus ? -(*dv) : *dv};
+            }
+            SV_ASSIGN_OR_RETURN(Logic4 v, ExpectLogicConst(std::move(ov), e.loc));
             const uint32_t eff_w = std::max(w, v.Width());
             return ConstValue{EvalConstUnaryLogic(node.op, v.Resize(eff_w, sg))};
           }
@@ -208,6 +248,42 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                                  : ctx_signed.value_or(li.is_signed && ri.is_signed);
           SV_ASSIGN_OR_RETURN(ConstValue lhs_cv, EvalElabConst(*node.lhs, env, pkg_envs, w, sg));
           SV_ASSIGN_OR_RETURN(ConstValue rhs_cv, EvalElabConst(*node.rhs, env, pkg_envs, w, sg));
+          if (std::holds_alternative<double>(lhs_cv) || std::holds_alternative<double>(rhs_cv)) {
+            const auto la = ConstToDouble(lhs_cv);
+            const auto rb = ConstToDouble(rhs_cv);
+            if (la.has_value() && rb.has_value()) {
+              switch (node.op) {
+                case BinaryOp::kAdd:
+                  return ConstValue{*la + *rb};
+                case BinaryOp::kSub:
+                  return ConstValue{*la - *rb};
+                case BinaryOp::kMul:
+                  return ConstValue{*la * *rb};
+                case BinaryOp::kDiv:
+                  return ConstValue{*rb != 0.0 ? (*la / *rb) : 0.0};
+                case BinaryOp::kPow:
+                  return ConstValue{std::pow(*la, *rb)};
+                case BinaryOp::kEq:
+                case BinaryOp::kCaseEq:
+                case BinaryOp::kWildEq:
+                  return ConstValue{Logic4::FromU64(1u, (*la == *rb) ? 1u : 0u, false)};
+                case BinaryOp::kNeq:
+                case BinaryOp::kCaseNeq:
+                case BinaryOp::kWildNeq:
+                  return ConstValue{Logic4::FromU64(1u, (*la != *rb) ? 1u : 0u, false)};
+                case BinaryOp::kLt:
+                  return ConstValue{Logic4::FromU64(1u, (*la < *rb) ? 1u : 0u, false)};
+                case BinaryOp::kLe:
+                  return ConstValue{Logic4::FromU64(1u, (*la <= *rb) ? 1u : 0u, false)};
+                case BinaryOp::kGt:
+                  return ConstValue{Logic4::FromU64(1u, (*la > *rb) ? 1u : 0u, false)};
+                case BinaryOp::kGe:
+                  return ConstValue{Logic4::FromU64(1u, (*la >= *rb) ? 1u : 0u, false)};
+                default:
+                  break;
+              }
+            }
+          }
           if (is_cmp) {
             const auto* ls = std::get_if<std::string>(&lhs_cv);
             const auto* rs = std::get_if<std::string>(&rhs_cv);
@@ -387,6 +463,20 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                   Logic4 v, ExpectLogicConst(EvalElabConst(*node.args[0], env, pkg_envs), e.loc));
               return ConstValue{v.Resize(v.Width(), false)};
             }
+            if (id->name == "$isunbounded" && node.args.size() == 1 && node.args[0] != nullptr) {
+              SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*node.args[0], env, pkg_envs));
+              return ConstValue{
+                  Logic4::FromU64(1, std::holds_alternative<UnboundedConst>(cv) ? 1u : 0u, false)};
+            }
+            if (id->name == "$rtoi" && node.args.size() == 1 && node.args[0] != nullptr) {
+              SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*node.args[0], env, pkg_envs));
+              const double dv = ConstToDouble(cv).value_or(0.0);
+              return ConstValue{Logic4::FromI64(32, static_cast<int64_t>(dv), true)};
+            }
+            if (id->name == "$itor" && node.args.size() == 1 && node.args[0] != nullptr) {
+              SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*node.args[0], env, pkg_envs));
+              return ConstValue{ConstToDouble(cv).value_or(0.0)};
+            }
             if (id->name == "$clog2" && node.args.size() == 1) {
               SV_ASSIGN_OR_RETURN(const int64_t v, EvalElabConstI64(*node.args[0], env, pkg_envs));
               const uint32_t res = (v <= 1) ? 0u : Clog2U64(static_cast<uint64_t>(v));
@@ -448,6 +538,14 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           return std::unexpected(Error::Make(
               ErrorCode::kElaboration, "unsupported function call in constant expression", e.loc));
         } else if constexpr (std::is_same_v<T, CastExpr>) {
+          if (node.target_type == "const") {
+            return EvalElabConst(*node.operand, env, pkg_envs, ctx_width, ctx_signed);
+          }
+          if (node.target_type == "real" || (node.target_data_type != nullptr &&
+                                             node.target_data_type->kind == BaseTypeKind::kReal)) {
+            SV_ASSIGN_OR_RETURN(ConstValue inner, EvalElabConst(*node.operand, env, pkg_envs));
+            return ConstValue{ConstToDouble(inner).value_or(0.0)};
+          }
           std::optional<uint32_t> target_w;
           std::optional<bool> target_sg;
           bool to_two_state = false;

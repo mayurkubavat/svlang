@@ -301,15 +301,20 @@ Result<DataType> Parser::ParseTypeOpDataType() {
   SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'type'"));
   DataType dt;
   dt.loc = loc;
+  dt.is_type_op = true;
   if (IsBuiltinTypeStart(Peek().kind) && !Peek(1).Is(TokenKind::kTick)) {
     SV_ASSIGN_OR_RETURN(dt, ParseDataType());
+    dt.is_type_op = true;
+  } else if (Match(TokenKind::kKwThis)) {
+    dt.kind = BaseTypeKind::kNamed;
+    dt.type_name = "this";
   } else if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kRParen)) {
     dt.kind = BaseTypeKind::kNamed;
     dt.type_name = Advance().text;
   } else {
     SV_ASSIGN_OR_RETURN(ExprPtr ignored_expr, ParseExpr());
     (void)ignored_expr;
-    dt.kind = BaseTypeKind::kReal;
+    dt.kind = BaseTypeKind::kLogic;
   }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')' after type(...)"));
   return dt;
@@ -682,6 +687,197 @@ Result<StmtPtr> Parser::ParseRandsequenceStmt(SourceLoc loc) {
   SV_ASSIGN_OR_RETURN(StmtPtr root_stmt, expand_prod(start_prod, empty_args, 0u, expand_prod));
   outer.stmts.push_back(std::move(root_stmt));
   return std::make_unique<Stmt>(Stmt{.node = std::move(outer), .loc = loc});
+}
+
+namespace {
+
+bool IsStrengthToken(const Token& tok) noexcept {
+  if (tok.Is(TokenKind::kKwSupply0) || tok.Is(TokenKind::kKwSupply1)) {
+    return true;
+  }
+  if (!tok.Is(TokenKind::kIdent)) {
+    return false;
+  }
+  const std::string_view s = tok.text;
+  return s == "strong0" || s == "strong1" || s == "pull0" || s == "pull1" || s == "weak0" ||
+         s == "weak1" || s == "highz0" || s == "highz1" || s == "small" || s == "medium" ||
+         s == "large";
+}
+
+bool IsSwitchOrPullKw(std::string_view s) noexcept {
+  return s == "pullup" || s == "pulldown" || s == "tran" || s == "rtran" || s == "tranif0" ||
+         s == "tranif1" || s == "rtranif0" || s == "rtranif1" || s == "nmos" || s == "pmos" ||
+         s == "rnmos" || s == "rpmos" || s == "cmos" || s == "rcmos";
+}
+
+}  // namespace
+
+bool Parser::IsDriveStrengthAhead() const noexcept {
+  if (!Check(TokenKind::kLParen) || !IsStrengthToken(Peek(1))) {
+    return false;
+  }
+  if (Peek(2).Is(TokenKind::kRParen)) {
+    return true;
+  }
+  return Peek(2).Is(TokenKind::kComma) && IsStrengthToken(Peek(3)) &&
+         Peek(4).Is(TokenKind::kRParen);
+}
+
+Status Parser::TrySkipDriveStrength() {
+  if (!IsDriveStrengthAhead()) {
+    return OkStatus();
+  }
+  Advance();  // '('
+  Advance();  // first strength
+  if (Match(TokenKind::kComma)) {
+    Advance();  // second strength
+  }
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')' after drive strength"));
+  return OkStatus();
+}
+
+bool Parser::IsSwitchOrPullPrimitiveAhead() const noexcept {
+  if (!Check(TokenKind::kIdent) || !IsSwitchOrPullKw(Peek().text)) {
+    return false;
+  }
+  const TokenKind k1 = Peek(1).kind;
+  return k1 == TokenKind::kLParen || k1 == TokenKind::kHash || k1 == TokenKind::kIdent;
+}
+
+Status Parser::ParseSwitchOrPullInstDecl() {
+  Advance();  // primitive keyword
+  SV_RETURN_IF_ERROR(TrySkipDriveStrength());
+  if (Match(TokenKind::kHash)) {
+    SV_ASSIGN_OR_RETURN(ExprPtr ignored_delay, ParseDelayExpr());
+    (void)ignored_delay;
+  }
+  do {
+    if (Check(TokenKind::kIdent)) {
+      Advance();  // optional instance name
+    }
+    if (Check(TokenKind::kLBracket)) {
+      SV_ASSIGN_OR_RETURN(RangeDim r, ParseSingleDim());
+      (void)r;
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+    if (!Check(TokenKind::kRParen)) {
+      do {
+        if (!Check(TokenKind::kComma) && !Check(TokenKind::kRParen)) {
+          SV_ASSIGN_OR_RETURN(ExprPtr term, ParseExpr());
+          (void)term;
+        }
+      } while (Match(TokenKind::kComma));
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  } while (Match(TokenKind::kComma));
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+  return OkStatus();
+}
+
+Status Parser::ParseGenerateCase(std::vector<ModuleItem>& items) {
+  const SourceLoc loc = Advance().loc;  // 'case' | 'casex' | 'casez'
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+  SV_ASSIGN_OR_RETURN(ExprPtr selector, ParseExpr());
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+
+  struct GenCaseArm {
+    std::vector<ExprPtr> patterns;
+    std::string label;
+    std::vector<ModuleItem> body;
+    SourceLoc arm_loc = SourceLoc::Unknown();
+  };
+  std::vector<GenCaseArm> arms;
+  std::string default_label;
+  std::vector<ModuleItem> default_items;
+  bool has_default = false;
+
+  while (!AtEof() && !Check(TokenKind::kKwEndcase)) {
+    if (Match(TokenKind::kKwDefault)) {
+      (void)Match(TokenKind::kColon);
+      has_default = true;
+      SV_RETURN_IF_ERROR(ParseGenerateBlockItems(default_items, default_label));
+    } else {
+      GenCaseArm arm;
+      arm.arm_loc = Peek().loc;
+      do {
+        SV_ASSIGN_OR_RETURN(ExprPtr pat, ParseExpr());
+        arm.patterns.push_back(std::move(pat));
+      } while (Match(TokenKind::kComma));
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':'"));
+      SV_RETURN_IF_ERROR(ParseGenerateBlockItems(arm.body, arm.label));
+      arms.push_back(std::move(arm));
+    }
+  }
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kKwEndcase, "'endcase'"));
+
+  if (arms.empty()) {
+    if (has_default) {
+      GenerateIfDecl gif;
+      gif.cond = MakeIntLit(1u, loc);
+      gif.then_label = std::move(default_label);
+      gif.then_items = std::move(default_items);
+      gif.loc = loc;
+      items.push_back(ModuleItem{.node = std::move(gif), .loc = loc});
+    }
+    return OkStatus();
+  }
+
+  // Lower generate `case` into a nested `GenerateIfDecl` chain using `===` comparisons so
+  // elaboration, RTL lowering, and lint handle generate scoping and labels uniformly.
+  std::vector<ModuleItem> tail_else = std::move(default_items);
+  std::string tail_else_label = std::move(default_label);
+  for (size_t i = arms.size(); i-- > 0;) {
+    GenCaseArm& arm = arms[i];
+    ExprPtr cond;
+    for (ExprPtr& pat : arm.patterns) {
+      ExprPtr eq = std::make_unique<Expr>(Expr{
+          .node = BinaryExpr{.op = BinaryOp::kCaseEq,
+                             .lhs = CloneExprSimple(selector.get()),
+                             .rhs = std::move(pat)},
+          .loc = arm.arm_loc,
+      });
+      if (cond == nullptr) {
+        cond = std::move(eq);
+      } else {
+        cond = std::make_unique<Expr>(Expr{
+            .node =
+                BinaryExpr{.op = BinaryOp::kLogOr, .lhs = std::move(cond), .rhs = std::move(eq)},
+            .loc = arm.arm_loc,
+        });
+      }
+    }
+    GenerateIfDecl gif;
+    gif.cond = std::move(cond);
+    gif.then_label = std::move(arm.label);
+    gif.then_items = std::move(arm.body);
+    gif.else_label = std::move(tail_else_label);
+    gif.else_items = std::move(tail_else);
+    gif.loc = arm.arm_loc;
+    tail_else.clear();
+    tail_else_label.clear();
+    if (i == 0) {
+      items.push_back(ModuleItem{.node = std::move(gif), .loc = loc});
+    } else {
+      tail_else.push_back(ModuleItem{.node = std::move(gif), .loc = arm.arm_loc});
+    }
+  }
+  return OkStatus();
+}
+
+Status Parser::ParseConfigDecl() {
+  Advance();  // 'config'
+  SV_ASSIGN_OR_RETURN(std::string cname, ExpectIdent("config name"));
+  (void)cname;
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+  while (!AtEof() && !CheckIdentKw("endconfig")) {
+    Advance();
+  }
+  if (!CheckIdentKw("endconfig")) {
+    return std::unexpected(Error::Make(ErrorCode::kCompile, "expected 'endconfig'", Peek().loc));
+  }
+  Advance();  // 'endconfig'
+  ConsumeOptionalEndLabel();
+  return OkStatus();
 }
 
 }  // namespace sv::syntax::detail

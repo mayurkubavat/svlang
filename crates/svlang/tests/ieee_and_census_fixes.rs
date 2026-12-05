@@ -836,13 +836,26 @@ fn ieee1800_2023_conformance_suite_positive_and_negative() {
         assert!(su_msgs.iter().any(|m| m.contains(needle)), "missing {needle:?} in {su_msgs:?}");
     }
 
-    // Verify known_gaps.json ratchet manifest and Tier-2 negative probe exist and parse cleanly.
+    // Verify known_gaps.json ratchet manifest and Tier-2 negative probe fire all 7 expected checks.
     let gaps_raw = std::fs::read_to_string(base.join("known_gaps.json")).expect("known_gaps.json must exist");
     assert!(gaps_raw.contains("\"rust_positive_known_gaps\": []"));
-    let _sem_gaps = Driver::new()
+    let sem_gaps = Driver::new()
         .add_file(base.join("negative/semantic_gaps_2023.sv"))
         .compile()
         .expect("semantic_gaps_2023.sv must parse");
+    let (sg_diags, _) = sem_gaps.check();
+    let sg_msgs: Vec<String> = sg_diags.iter().map(|d| d.message.clone()).collect();
+    for needle in [
+        "cannot assign to const variable 'C'",
+        "built-in net 'wire' cannot have a two-state data type",
+        "duplicate foreach loop variable 'i'",
+        "cannot assign to foreach loop variable 'i'",
+        "undeclared clocking block 'nonexistent_cb' in default clocking",
+        "'s_always' cannot have an unbounded range '$'",
+        "'eventually' cannot have an unbounded range '$'",
+    ] {
+        assert!(sg_msgs.iter().any(|m| m.contains(needle)), "missing {needle:?} in {sg_msgs:?}");
+    }
 }
 
 #[test]
@@ -1201,4 +1214,308 @@ endmodule
     assert!(matches!(nl.value(q.value).kind, svlang::netlist::ValueKind::Input(_)), "q: {:?}", nl.value(q.value).kind);
     // $bits(T) = 22 in leaf, plus leaf's own W = 3.
     assert_eq!(output_const(&nl, "wt"), Some(25));
+}
+
+#[test]
+fn tier2_ieee_1800_2023_semantic_negative_checks_and_positive_guards() {
+    // 1. §6.20.6: nonblocking `<=`, `++`/`--`, and element write to `const`, while allowing `<=` comparison.
+    let const_bad = r#"
+module m(input logic clk);
+  const int C = 5;
+  const int ARR[2] = '{1, 2};
+  always_ff @(posedge clk) begin
+    C <= 1;
+    ARR[0] <= 3;
+  end
+  initial begin
+    C++;
+  end
+endmodule
+"#;
+    let diags = Compilation::from_source("const_bad.sv", const_bad).diagnostics();
+    let msgs: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        msgs.iter().filter(|m| m.contains("cannot assign to const variable 'C'")).count(),
+        2,
+        "expected NBA + ++ errors on C, got {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("cannot assign to const variable 'ARR'")),
+        "expected NBA error on ARR[0], got {msgs:?}"
+    );
+
+    let const_ok = r#"
+module m(input logic clk, output logic q);
+  const int C = 5;
+  always_ff @(posedge clk) begin
+    if (C <= 10) q <= 1'b1;
+  end
+endmodule
+"#;
+    assert!(Compilation::from_source("const_ok.sv", const_ok).diagnostics().is_empty());
+
+    // 2. §6.7.1: 2-state built-in nets rejected; nettype, interconnect, and 4-state nets allowed.
+    let net_bad = r#"
+module m(input wire int p_bad);
+  typedef bit [3:0] u4_t;
+  typedef struct packed { bit a; int b; } s2_t;
+  typedef enum { E0, E1 } e2_t;
+  wire int w1;
+  tri bit [3:0] w2;
+  uwire u4_t w3;
+  wire s2_t w4;
+  wire e2_t w5;
+  wire struct { logic a; int b; } w6;
+endmodule
+"#;
+    let net_diags = Compilation::from_source("net_bad.sv", net_bad).diagnostics();
+    assert_eq!(
+        net_diags.iter().filter(|d| d.message.contains("cannot have a two-state data type")).count(),
+        7,
+        "expected 7 two-state built-in net diagnostics, got {net_diags:?}"
+    );
+
+    let net_ok = r#"
+module m(input wire logic [3:0] p_ok, interconnect ic_port);
+  nettype int my_nt;
+  my_nt u_net;
+  interconnect ic_local;
+  typedef struct packed { logic a; bit b; } s4_t;
+  typedef enum logic [1:0] { S0, S1 } e4_t;
+  wire logic [7:0] w1;
+  wire s4_t w2;
+  wire e4_t w3;
+  wire [3:0] w4;
+  wire signed [3:0] w5;
+endmodule
+"#;
+    let net_ok_diags = Compilation::from_source("net_ok.sv", net_ok).diagnostics();
+    assert!(net_ok_diags.is_empty(), "valid nets must pass: {net_ok_diags:?}");
+
+    // 3. §12.7.3: duplicate foreach vars & writes to foreach loop vars, with shadowing/member/index guards.
+    let fe_bad = r#"
+class C;
+  rand int a[2][2];
+  constraint bad_c { foreach (a[k, k]) a[k][0] > 0; }
+endclass
+module m(input logic clk);
+  int arr[2][2];
+  initial begin
+    foreach (arr[i, i]) arr[i][0] = 0;
+    foreach (arr[i, j]) begin
+      i = i + 1;
+      j++;
+      j += 2;
+      i[0] = 1'b1;
+    end
+  end
+  always_ff @(posedge clk) begin
+    foreach (arr[m_idx, ]) begin
+      m_idx <= 0;
+    end
+  end
+endmodule
+"#;
+    let fe_diags = Compilation::from_source("fe_bad.sv", fe_bad).diagnostics();
+    let fe_msgs: Vec<&str> = fe_diags.iter().map(|d| d.message.as_str()).collect();
+    assert!(fe_msgs.iter().any(|m| m.contains("duplicate foreach loop variable 'k'")), "{fe_msgs:?}");
+    assert!(fe_msgs.iter().any(|m| m.contains("duplicate foreach loop variable 'i'")), "{fe_msgs:?}");
+    assert_eq!(
+        fe_msgs.iter().filter(|m| m.contains("cannot assign to foreach loop variable")).count(),
+        5,
+        "expected 5 foreach var write diagnostics, got {fe_msgs:?}"
+    );
+
+    let fe_ok = r#"
+module m;
+  typedef struct { int i; } st_t;
+  st_t s;
+  int arr[2][2];
+  initial begin
+    foreach (arr[i, j]) begin
+      arr[i][j] = i + j;
+      s.i = j;
+      begin
+        int i;
+        i = 42;
+      end
+      for (int j = 0; j < 2; j++) begin
+        arr[0][0] = j;
+      end
+    end
+  end
+endmodule
+"#;
+    let fe_ok_diags = Compilation::from_source("fe_ok.sv", fe_ok).diagnostics();
+    assert!(fe_ok_diags.is_empty(), "valid foreach shadowing/index/member must pass: {fe_ok_diags:?}");
+
+    // 4. §14.12: default clocking reference validation.
+    let cb_bad = r#"
+module m(input logic clk);
+  int not_a_cb;
+  default clocking missing_cb;
+  default clocking not_a_cb;
+endmodule
+"#;
+    let cb_diags = Compilation::from_source("cb_bad.sv", cb_bad).diagnostics();
+    let cb_msgs: Vec<&str> = cb_diags.iter().map(|d| d.message.as_str()).collect();
+    assert!(cb_msgs.iter().any(|m| m.contains("undeclared clocking block 'missing_cb'")), "{cb_msgs:?}");
+    assert!(cb_msgs.iter().any(|m| m.contains("undeclared clocking block 'not_a_cb'")), "{cb_msgs:?}");
+
+    let cb_ok = r#"
+module m1(input logic clk);
+  clocking cb @(posedge clk); endclocking
+  default clocking cb;
+endmodule
+module m2(input logic clk);
+  default clocking cb @(posedge clk); endclocking
+endmodule
+"#;
+    let cb_ok_diags = Compilation::from_source("cb_ok.sv", cb_ok).diagnostics();
+    assert!(cb_ok_diags.is_empty(), "valid default clocking must pass: {cb_ok_diags:?}");
+
+    // 5. §16.12.11 / §16.12.13: s_always & weak eventually bounded range checks in sv-checks & sv-sva.
+    let sva_bad = r#"
+module m(input logic clk, a);
+  assert property (@(posedge clk) s_always a);
+  assert property (@(posedge clk) s_always [0:$] a);
+  assert property (@(posedge clk) s_always [2] a);
+  assert property (@(posedge clk) eventually a);
+  assert property (@(posedge clk) eventually [0:$] a);
+  assert property (@(posedge clk) eventually [2] a);
+endmodule
+"#;
+    let sva_comp = Compilation::from_source("sva_bad.sv", sva_bad);
+    let sva_diags = sva_comp.diagnostics();
+    assert_eq!(sva_diags.len(), 6, "expected 6 SVA range diagnostics, got {sva_diags:?}");
+    // Also verify sv-sva binder rejects unbounded `s_always`/`eventually` (even via formal substitution).
+    let sva_formal_bad = r#"
+module m(input logic clk, a);
+  property p_bad(int hi);
+    s_always [0:hi] a;
+  endproperty
+  assert property (@(posedge clk) p_bad($));
+endmodule
+"#;
+    let sva_formal_comp = Compilation::from_source("sva_formal_bad.sv", sva_formal_bad);
+    assert!(
+        matches!(sva_formal_comp.lower_netlist(&LowerConfig::default()), LowerOutcome::Error(_)),
+        "sv-sva must reject unbounded s_always [0:$] after formal substitution"
+    );
+
+    let sva_ok = r#"
+module m(input logic clk, a);
+  assert property (@(posedge clk) always a);
+  assert property (@(posedge clk) always [0:$] a);
+  assert property (@(posedge clk) s_always [0:2] a);
+  assert property (@(posedge clk) eventually [0:2] a);
+  assert property (@(posedge clk) s_eventually a);
+  assert property (@(posedge clk) s_eventually [1:$] a);
+endmodule
+"#;
+    let sva_ok_diags = Compilation::from_source("sva_ok.sv", sva_ok).diagnostics();
+    assert!(sva_ok_diags.is_empty(), "valid temporal ranges must pass: {sva_ok_diags:?}");
+
+    // 6. §6.6.8: interconnect usage in function/task rejected, while shadowed locals allowed.
+    let ic_bad = r#"
+module m;
+  interconnect ic;
+  function logic read_ic();
+    return ic;
+  endfunction
+  task touch_ic();
+    logic x;
+    x = ic;
+  endtask
+endmodule
+"#;
+    let ic_diags = Compilation::from_source("ic_bad.sv", ic_bad).diagnostics();
+    assert_eq!(
+        ic_diags.iter().filter(|d| d.message.contains("interconnect net 'ic'")).count(),
+        2,
+        "expected interconnect errors in function & task, got {ic_diags:?}"
+    );
+
+    let ic_ok = r#"
+module m;
+  interconnect ic;
+  function logic shadow_arg(input logic ic);
+    return ic;
+  endfunction
+  function logic shadow_local();
+    logic ic;
+    ic = 1'b1;
+    return ic;
+  endfunction
+endmodule
+"#;
+    let ic_ok_diags = Compilation::from_source("ic_ok.sv", ic_ok).diagnostics();
+    assert!(ic_ok_diags.is_empty(), "shadowed local named same as interconnect must pass: {ic_ok_diags:?}");
+
+    // 7. §9.2.2.4: whole-variable written in always_ff and another always* process rejected;
+    // disjoint slices, disjoint struct fields, and initial+always_ff allowed.
+    let ff_bad = r#"
+module m(input logic clk, a, b, output logic q);
+  always_ff @(posedge clk) q <= a;
+  always_comb q = b;
+endmodule
+"#;
+    let ff_diags = Compilation::from_source("ff_bad.sv", ff_bad).diagnostics();
+    assert!(
+        ff_diags.iter().any(|d| d.message.contains("driven by 'always_ff' cannot be written by another process")),
+        "expected §9.2.2.4 diagnostic, got {ff_diags:?}"
+    );
+
+    let ff_ok = r#"
+module m(input logic clk, input logic [3:0] a, b, output logic [7:0] q, output logic [3:0] r);
+  initial r = 4'd1;
+  always_ff @(posedge clk) begin
+    q[3:0] <= a;
+    r <= r + 4'd1;
+  end
+  always_ff @(posedge clk) begin
+    q[7:4] <= b;
+  end
+endmodule
+"#;
+    let ff_ok_diags = Compilation::from_source("ff_ok.sv", ff_ok).diagnostics();
+    assert!(ff_ok_diags.is_empty(), "disjoint slices and initial+always_ff must pass: {ff_ok_diags:?}");
+}
+
+#[test]
+fn procedural_local_unpacked_struct_propagates_field_defaults_in_netlist() {
+    let src = r#"
+module top (
+  input  logic [7:0] in_a,
+  output logic [7:0] out_a,
+  output logic [7:0] out_b,
+  output logic [7:0] out_nested,
+  output logic [7:0] out_arr_def
+);
+  typedef struct {
+    logic [7:0] inner_v = 8'h3C;
+  } inner_t;
+  typedef struct {
+    logic [7:0] a = 8'hAA;
+    logic [7:0] b = 8'h55;
+    inner_t     sub;
+  } outer_t;
+
+  always_comb begin
+    outer_t local_s;
+    outer_t local_arr [2];
+    local_s.a   = in_a;
+    out_a       = local_s.a;
+    out_b       = local_s.b;
+    out_nested  = local_s.sub.inner_v;
+    out_arr_def = local_arr[1].b;
+  end
+endmodule
+"#;
+    let comp = Compilation::from_source("local_struct_defaults.sv", src);
+    assert!(comp.diagnostics().is_empty(), "diags: {:?}", comp.diagnostics());
+    let nl = lowered("local_struct_defaults.sv", src);
+    assert_eq!(output_const(&nl, "out_b"), Some(0x55));
+    assert_eq!(output_const(&nl, "out_nested"), Some(0x3C));
+    assert_eq!(output_const(&nl, "out_arr_def"), Some(0x55));
 }

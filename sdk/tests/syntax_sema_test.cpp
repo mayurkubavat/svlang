@@ -871,6 +871,349 @@ endmodule
   EXPECT_TRUE(!diags.HasErrors());
 }
 
+void TestTier1ConformanceConstructs() {
+  const std::string src = R"sv(
+`define FEAT_A 1
+`ifdef (FEAT_A && !FEAT_MISSING)
+package t1_pkg;
+  typedef enum logic [1:0] { S0 = 2'd0, S1 = 2'd1 } state_e;
+  class base;
+    rand int x;
+    rand int q[];
+    constraint c_d { x dist { 0 := 1, [1:7] :/ 2, default :/ 1 }; }
+    constraint c_s { q.size() < 4; solve q.size() before x; }
+    covergroup cg;
+      coverpoint x;
+    endgroup
+    virtual function :initial void step();
+    endfunction
+  endclass
+  class :final derived extends base;
+    constraint :extends c_d { x < 10; }
+    covergroup extends cg;
+      coverpoint x;
+    endgroup
+    virtual function :extends :final void step();
+    endfunction
+  endclass
+endpackage
+`endif
+
+interface t1_if;
+  logic [7:0] data;
+  modport mon (input data, input .lsb(data[0]));
+endinterface
+
+module t1_sub #(
+  parameter type T = logic [7:0],
+  parameter type enum E_T = t1_pkg::state_e,
+  parameter real SCALE = 1.5,
+  parameter int UNB = $
+) (
+  input T a,
+  output T b
+);
+  localparam int IS_U = $isunbounded(UNB);
+  localparam int NOT_U = $isunbounded(1);
+  assign b = a;
+endmodule
+
+module t1_top #(parameter int MODE = 0) (
+  input logic clk,
+  input logic rst,
+  input logic req,
+  input logic gnt,
+  input logic [7:0] din,
+  output logic [7:0] dout
+);
+  timeunit 1ns;
+  timeprecision 1ps;
+  default disable iff rst;
+
+  wire (strong0, weak1) #2 w_str = 1'b1;
+  wire n1, n2;
+  and #(1, 2) g1 (n1, req, gnt);
+  nor (strong0, weak1) g2 (n2, req, gnt);
+  pullup (n2);
+
+  type(din) same_w;
+  logic [15:0] wide_in, wide_out;
+  t1_sub #(logic [15:0]) u_sub (.a(wide_in), .b(wide_out));
+  defparam u_sub.SCALE = 2.0;
+
+  module nested_m;
+    logic inner;
+  endmodule
+  nested_m u_nested();
+
+  case (MODE)
+    0: begin : g_m0
+      localparam int K = 1;
+      assign same_w = din ^ K[0];
+    end
+    default: assign same_w = din;
+  endcase
+  assign dout = same_w;
+
+  specify
+    specparam tRise = 1.0;
+    (req => dout) = (tRise, tRise);
+  endspecify
+
+  property p_data;
+    logic [7:0] v;
+    (req, v = din, $display("%0d", v)) |=> (din == v);
+  endproperty
+  assert property (@(posedge clk) (req && !rst) -> gnt);
+  assert property (@(posedge clk) req |=> @(negedge clk) gnt);
+  assert property (@(posedge clk) req |-> ((req ##1 gnt) #-# gnt));
+  assert property (@(posedge clk) req |-> (req #=# gnt));
+  assert property (@(posedge clk) (req implies gnt) iff (gnt or !req));
+  assert property (@(posedge clk) nexttime [1] req);
+  assert property (@(posedge clk) s_always [0:2] req);
+  assert property (@(posedge clk) p_data);
+  cover sequence (@(posedge clk) req ##1 gnt);
+  restrict property (@(posedge clk) !(req && rst));
+
+  event e1, e2;
+  initial begin
+    localparam int LP = `SV_COV_TOGGLE;
+    int c_val;
+    string multi = """line1
+line2""";
+    c_val = const'(din) + LP;
+    wait_order (e1, e2) $display("%s %0d", multi, c_val); else $display("ooo");
+    assert property (@(posedge clk) req |-> gnt);
+  end
+endmodule
+
+config t1_cfg;
+  design work.t1_top;
+  default liblist work;
+endconfig
+)sv";
+
+  // Verify lossless trivia round-trip including triple-quoted multiline string.
+  {
+    sv::syntax::SourceManager lex_sm;
+    const uint32_t fid = lex_sm.AddBuffer("t1_trivia.sv", src);
+    auto toks = sv::syntax::LexBuffer(lex_sm, fid, 0, 0, nullptr, {.capture_trivia = true});
+    EXPECT_TRUE(toks.has_value());
+    if (toks.has_value()) {
+      EXPECT_TRUE(sv::syntax::ReconstructSource(*toks) == src);
+    }
+  }
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  const sv::syntax::FeatureFlags feats{.enable_crv = true, .enable_coverage = true};
+  auto unit = sv::syntax::ParseSourceString(sm, "t1.sv", src, {}, feats, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "t1_top";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+  const auto& root = elab->roots[0];
+  // Verify `type(din) same_w;` resolved to 8-bit width matching `din`.
+  bool found_same_w = false;
+  for (const auto& s : root.signals) {
+    if (s.name == "same_w") {
+      found_same_w = true;
+      EXPECT_TRUE(s.type.width == 8u);
+    }
+  }
+  EXPECT_TRUE(found_same_w);
+
+  // Verify child `u_sub` received positional type override `logic [15:0]` and `$isunbounded`.
+  bool found_sub = false;
+  for (const auto& ch : root.children) {
+    if (ch.inst_name == "u_sub") {
+      found_sub = true;
+      EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 16u);
+      const auto iu = ch.params.find("IS_U");
+      const auto nu = ch.params.find("NOT_U");
+      const auto sc = ch.params.find("SCALE");
+      const auto unb = ch.params.find("UNB");
+      EXPECT_TRUE(iu != ch.params.end() && std::get_if<sv::Logic4>(&iu->second) != nullptr &&
+                  std::get<sv::Logic4>(iu->second).ToU64() == 1u);
+      EXPECT_TRUE(nu != ch.params.end() && std::get_if<sv::Logic4>(&nu->second) != nullptr &&
+                  std::get<sv::Logic4>(nu->second).ToU64() == 0u);
+      EXPECT_TRUE(sc != ch.params.end() && std::get_if<double>(&sc->second) != nullptr &&
+                  std::get<double>(sc->second) == 1.5);
+      EXPECT_TRUE(unb != ch.params.end() &&
+                  std::holds_alternative<sv::sema::UnboundedConst>(unb->second));
+    }
+  }
+  EXPECT_TRUE(found_sub);
+}
+
+void TestNonAnsiBodyParamOverrides() {
+  const std::string src = R"sv(
+module leaf(a, y);
+  parameter int W = 8;
+  input  [W-1:0] a;
+  output [W-1:0] y;
+  assign y = a;
+endmodule
+
+module top;
+  logic [15:0] a16, y16;
+  logic [23:0] a24, y24;
+  leaf #(.W(16)) u_named (.a(a16), .y(y16));
+  leaf #(24)     u_pos   (.a(a24), .y(y24));
+endmodule
+)sv";
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "non_ansi_param.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  if (!unit.has_value()) {
+    return;
+  }
+
+  // 1. Instance overrides (`#(.W(16))` and positional `#(24)`).
+  {
+    sv::sema::ElaborateOptions opts;
+    opts.top_module = "top";
+    opts.sources = &sm;
+    opts.diagnostics = &diags;
+    auto elab = sv::sema::Elaborate(*unit, opts);
+    EXPECT_TRUE(elab.has_value());
+    if (elab.has_value()) {
+      for (const auto& ch : elab->roots[0].children) {
+        const auto wit = ch.params.find("W");
+        EXPECT_TRUE(wit != ch.params.end());
+        if (wit != ch.params.end()) {
+          const auto* lv = std::get_if<sv::Logic4>(&wit->second);
+          if (ch.inst_name == "u_named") {
+            EXPECT_TRUE(lv != nullptr && lv->ToU64() == 16u);
+            EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 16u);
+          } else if (ch.inst_name == "u_pos") {
+            EXPECT_TRUE(lv != nullptr && lv->ToU64() == 24u);
+            EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 24u);
+          }
+        }
+      }
+    }
+  }
+
+  // 2. CLI `-G W=32` override on top-level non-ANSI module.
+  {
+    sv::sema::ElaborateOptions opts;
+    opts.top_module = "leaf";
+    opts.param_overrides.emplace("W", "32");
+    opts.sources = &sm;
+    opts.diagnostics = &diags;
+    auto elab = sv::sema::Elaborate(*unit, opts);
+    EXPECT_TRUE(elab.has_value());
+    if (elab.has_value()) {
+      const auto wit = elab->roots[0].params.find("W");
+      EXPECT_TRUE(wit != elab->roots[0].params.end());
+      if (wit != elab->roots[0].params.end()) {
+        const auto* lv = std::get_if<sv::Logic4>(&wit->second);
+        EXPECT_TRUE(lv != nullptr && lv->ToU64() == 32u);
+      }
+      EXPECT_TRUE(!elab->roots[0].ports.empty() && elab->roots[0].ports[0].type.width == 32u);
+    }
+  }
+}
+
+void TestTier2NegativeSemanticChecks() {
+  const std::string bad_src = R"sv(
+module bad_t2(input logic clk, input logic a);
+  const int C = 5;
+  wire int bad_wire_2state;
+  int arr[2][2];
+  default clocking nonexistent_cb;
+  always_ff @(posedge clk) begin
+    C <= 1;
+  end
+  initial begin
+    foreach (arr[i, i]) arr[i][0] = 0;
+    foreach (arr[i, j]) begin
+      i = i + 1;
+    end
+  end
+  assert property (@(posedge clk) s_always [0:$] a);
+  assert property (@(posedge clk) eventually [0:$] a);
+endmodule
+)sv";
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "bad_t2.sv", bad_src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "bad_t2";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  EXPECT_TRUE(!elab.has_value());
+  EXPECT_TRUE(diags.ErrorCount() >= 7u);
+
+  auto has_msg = [&](std::string_view needle) {
+    for (const auto& d : diags.Diagnostics()) {
+      if (d.message.find(needle) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+  EXPECT_TRUE(has_msg("default clocking target 'nonexistent_cb' not found"));
+  EXPECT_TRUE(has_msg("cannot have a 2-state data type"));
+  EXPECT_TRUE(has_msg("cannot assign to const variable 'C'"));
+  EXPECT_TRUE(has_msg("duplicate foreach loop variable 'i'"));
+  EXPECT_TRUE(has_msg("cannot modify read-only foreach loop variable 'i'"));
+  EXPECT_TRUE(has_msg("'s_always' requires a bounded range"));
+  EXPECT_TRUE(has_msg("weak 'eventually' requires a bounded range"));
+
+  // Legal counterparts must elaborate with zero errors.
+  const std::string good_src = R"sv(
+module good_t2(input logic clk, input logic a);
+  const int C = 5;
+  wire logic [3:0] ok_wire;
+  int arr[2][2];
+  clocking cb @(posedge clk); endclocking
+  default clocking cb;
+  initial begin
+    foreach (arr[i, j]) arr[i][j] = C + i + j;
+  end
+  assert property (@(posedge clk) always [0:$] a);
+  assert property (@(posedge clk) s_eventually [0:$] a);
+  assert property (@(posedge clk) s_always [0:3] a);
+  assert property (@(posedge clk) eventually [0:3] a);
+endmodule
+)sv";
+  sv::syntax::SourceManager sm2;
+  sv::DiagnosticBag diags2;
+  auto unit2 = sv::syntax::ParseSourceString(sm2, "good_t2.sv", good_src, {}, {}, &diags2);
+  EXPECT_TRUE(unit2.has_value());
+  if (unit2.has_value()) {
+    sv::sema::ElaborateOptions opts2;
+    opts2.top_module = "good_t2";
+    opts2.sources = &sm2;
+    opts2.diagnostics = &diags2;
+    auto elab2 = sv::sema::Elaborate(*unit2, opts2);
+    EXPECT_TRUE(elab2.has_value());
+    EXPECT_TRUE(!diags2.HasErrors());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -885,6 +1228,9 @@ int main() {
   TestCastInPackedRangeAndWirePkgType();
   TestTypedAssignPatternAssignExprAndParamSva();
   TestFourStateEnumMemberValue();
+  TestTier1ConformanceConstructs();
+  TestNonAnsiBodyParamOverrides();
+  TestTier2NegativeSemanticChecks();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

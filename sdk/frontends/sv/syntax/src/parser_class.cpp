@@ -6,6 +6,16 @@
 
 namespace sv::syntax::detail {
 
+void Parser::SkipOptionalOverrideSpecifiers() noexcept {
+  // IEEE 1800-2023 §8.20/§8.21/§18.5 `:initial`, `:extends`, `:final` specifiers.
+  while (Check(TokenKind::kColon) &&
+         (Peek(1).Is(TokenKind::kKwInitial) || Peek(1).Is(TokenKind::kKwExtends) ||
+          Peek(1).Is(TokenKind::kKwFinal))) {
+    Advance();  // ':'
+    Advance();  // 'initial' | 'extends' | 'final'
+  }
+}
+
 Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_static,
                                                    bool is_extern) {
   const Token kw = Advance();  // 'function' | 'task'
@@ -16,6 +26,12 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
   sub.is_extern = is_extern;
   sub.loc = kw.loc;
 
+  if (Match(TokenKind::kKwAutomatic)) {
+    sub.is_automatic = true;
+  } else if (Match(TokenKind::kKwStatic)) {
+    sub.is_automatic = false;
+  }
+  SkipOptionalOverrideSpecifiers();
   if (Match(TokenKind::kKwAutomatic)) {
     sub.is_automatic = true;
   } else if (Match(TokenKind::kKwStatic)) {
@@ -51,7 +67,10 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
   }
 
   if (Match(TokenKind::kLParen)) {
-    if (!Check(TokenKind::kRParen)) {
+    if (Check(TokenKind::kKwDefault) && Peek(1).Is(TokenKind::kRParen)) {
+      // IEEE 1800-2023 §8.17 `function new(default);`
+      Advance();
+    } else if (!Check(TokenKind::kRParen)) {
       SV_RETURN_IF_ERROR(ParseSubprogramArgs(sub.args));
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
@@ -111,6 +130,47 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
           return std::unexpected(std::move(ast).error());
         }
         RecordError(ast.error());
+        Synchronize(SyncScope::kSubprogram);
+      }
+      continue;
+    }
+    if (Check(TokenKind::kKwParameter) || Check(TokenKind::kKwLocalparam)) {
+      std::vector<ModuleItem> tmp_items;
+      if (auto pst = ParseParamStmt(tmp_items); !pst.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(pst).error());
+        }
+        RecordError(pst.error());
+        Synchronize(SyncScope::kSubprogram);
+      } else {
+        for (ModuleItem& mi : tmp_items) {
+          if (auto* pd = std::get_if<ParamDecl>(&mi.node); pd != nullptr) {
+            if (pd->is_type_param) {
+              sub.local_typedefs.push_back(TypedefDecl{
+                  .type = std::move(pd->type), .name = std::move(pd->name), .loc = pd->loc});
+            } else {
+              sub.local_vars.push_back(VarDecl{
+                  .type = std::move(pd->type),
+                  .name = std::move(pd->name),
+                  .unpacked_dims = std::move(pd->unpacked_dims),
+                  .init = std::move(pd->default_value),
+                  .is_static = true,
+                  .is_const = true,
+                  .loc = pd->loc,
+              });
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if (Check(TokenKind::kKwImport)) {
+      std::vector<ModuleItem> tmp_items;
+      if (auto ist = ParseImportDecl(tmp_items); !ist.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(ist).error());
+        }
+        RecordError(ist.error());
         Synchronize(SyncScope::kSubprogram);
       }
       continue;
@@ -217,9 +277,11 @@ Result<ClassDecl> Parser::ParseClassDecl() {
     cls.is_virtual = true;
   }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kKwClass, "'class'"));
+  SkipOptionalOverrideSpecifiers();
   if (Check(TokenKind::kKwAutomatic) || Check(TokenKind::kKwStatic)) {
     Advance();
   }
+  SkipOptionalOverrideSpecifiers();
   SV_ASSIGN_OR_RETURN(cls.name, ExpectIdent("class name"));
   if (Match(TokenKind::kHash)) {
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
@@ -488,8 +550,22 @@ Result<ClassDecl> Parser::ParseClassDecl() {
 [[nodiscard]] bool Parser::LooksLikeLocalVarDecl() const noexcept {
   const TokenKind k = Peek(0).kind;
   if (k == TokenKind::kIdent &&
-      (Peek(0).text == "randcase" || Peek(0).text == "randsequence" || Peek(0).text == "expect")) {
+      (Peek(0).text == "randcase" || Peek(0).text == "randsequence" || Peek(0).text == "expect" ||
+       Peek(0).text == "wait_order" || Peek(0).text == "restrict")) {
     return false;
+  }
+  if (k == TokenKind::kKwType && Peek(1).Is(TokenKind::kLParen)) {
+    size_t i = 2;
+    int depth = 1;
+    while (pos_ + i < tokens_.size() && depth > 0) {
+      if (Peek(i).Is(TokenKind::kLParen)) {
+        ++depth;
+      } else if (Peek(i).Is(TokenKind::kRParen)) {
+        --depth;
+      }
+      ++i;
+    }
+    return Peek(i).Is(TokenKind::kIdent);
   }
   if (k == TokenKind::kKwStatic || k == TokenKind::kKwAutomatic || k == TokenKind::kKwConst ||
       IsBuiltinTypeStart(k)) {
@@ -814,6 +890,7 @@ DataType Parser::CloneDataType(const DataType& dt) {
   out.is_packed = dt.is_packed;
   out.is_signed = dt.is_signed;
   out.explicit_unsigned = dt.explicit_unsigned;
+  out.is_type_op = dt.is_type_op;
   out.type_name = dt.type_name;
   out.modport_name = dt.modport_name;
   out.package_name = dt.package_name;

@@ -140,6 +140,7 @@ struct DataType {
   bool is_packed = false;
   bool is_signed = false;
   bool explicit_unsigned = false;
+  bool is_type_op = false;   ///< True when parsed from `type(expr_or_type)` (§6.23).
   std::string type_name;     ///< For `kNamed` or `kVirtualInterface` (interface name).
   std::string modport_name;  ///< Optional `.modport` on `virtual interface` or interface port.
   std::string package_name;  ///< Optional `pkg::type_name`.
@@ -794,6 +795,7 @@ struct AstDistItem {
   ExprPtr high;  ///< Null for single value.
   ExprPtr weight;
   bool is_per_range = false;  ///< `false` for `:=`, `true` for `:/`.
+  bool is_default = false;    ///< True for IEEE 1800-2023 §18.5.4 `default := w` / `default :/ w`.
 };
 
 struct AstConstraintExpr {
@@ -949,6 +951,7 @@ struct AstCrossDecl {
 
 struct CovergroupDecl {
   std::string name;
+  bool is_extends = false;  ///< True for IEEE 1800-2023 §19.3 `covergroup extends cg;`.
   std::vector<SubprogramArg> args;
   std::vector<SubprogramArg> sample_args;
   std::optional<EventControl> event;
@@ -1033,12 +1036,17 @@ struct SvaPropExpr {
     kNot,             ///< `not lhs`
     kAnd,             ///< `lhs and rhs`
     kOr,              ///< `lhs or rhs`
+    kIff,             ///< `lhs iff rhs` (§16.12.8)
+    kImplies,         ///< `lhs implies rhs` (§16.12.7)
+    kNexttime,        ///< `nexttime [n] lhs` (§16.12.10)
+    kSNexttime,       ///< `s_nexttime [n] lhs` (§16.12.10)
     kIfElse,          ///< `if (cond) lhs [else rhs]`
     kAcceptOn,        ///< `accept_on (cond) lhs` (async)
     kRejectOn,        ///< `reject_on (cond) lhs` (async)
     kSyncAcceptOn,    ///< `sync_accept_on (cond) lhs` (sync)
     kSyncRejectOn,    ///< `sync_reject_on (cond) lhs` (sync)
     kAlways,          ///< `always [[m:n]] lhs`
+    kSAlways,         ///< `s_always [m:n] lhs` (strong bounded, §16.12.11)
     kSEventually,     ///< `s_eventually [[m:n]] lhs` (strong)
     kEventually,      ///< `eventually [m:n] lhs` (weak bounded)
     kUntil,           ///< `lhs until rhs` (weak non-overlapping)
@@ -1099,7 +1107,7 @@ struct SvaNamedDecl {
 };
 
 struct ConcurrentAssertDecl {
-  enum class Kind : uint8_t { kAssert, kAssume, kCover };
+  enum class Kind : uint8_t { kAssert, kAssume, kCover, kRestrict };
   Kind kind = Kind::kAssert;
   std::string label;
   SvaPropertyExpr prop;
@@ -1123,6 +1131,7 @@ struct ModuleDecl {
   bool is_interface = false;
   bool is_program = false;
   bool is_checker = false;
+  bool is_nested = false;
   std::string name;
   std::vector<ParamDecl> params;
   std::vector<PortDecl> ports;

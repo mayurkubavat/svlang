@@ -40,6 +40,7 @@ bool IsSvaPropStartKw(const Token& t) noexcept {
   }
   return t.text == "accept_on" || t.text == "reject_on" || t.text == "sync_accept_on" ||
          t.text == "sync_reject_on" || t.text == "s_eventually" || t.text == "eventually" ||
+         t.text == "s_always" || t.text == "nexttime" || t.text == "s_nexttime" ||
          t.text == "strong" || t.text == "weak";
 }
 
@@ -53,7 +54,8 @@ bool IsSvaUntilKw(const Token& t) noexcept {
 
 bool IsExprContinuationAfterParen(const Token& t, const Token& next) noexcept {
   if (LookupInfix(t.kind).has_value() || t.Is(TokenKind::kQuestion) || t.Is(TokenKind::kDot) ||
-      t.Is(TokenKind::kTick) || t.Is(TokenKind::kKwInside)) {
+      t.Is(TokenKind::kTick) || t.Is(TokenKind::kKwInside) || t.Is(TokenKind::kArrow) ||
+      t.Is(TokenKind::kEquiv)) {
     return true;
   }
   if (t.Is(TokenKind::kLBracket) && !next.Is(TokenKind::kStar) && !next.Is(TokenKind::kArrow) &&
@@ -81,6 +83,12 @@ std::optional<uint32_t> TryExtractSvaLiteralU32(const Expr* e) noexcept {
 
 bool Parser::CheckIdentKw(std::string_view kw) const noexcept {
   return Check(TokenKind::kIdent) && Peek().text == kw;
+}
+
+bool Parser::IsSvaFollowedBy() const noexcept {
+  return Check(TokenKind::kHash) &&
+         (Peek(1).Is(TokenKind::kMinus) || Peek(1).Is(TokenKind::kAssign)) &&
+         Peek(2).Is(TokenKind::kHash);
 }
 
 Status Parser::ParseSvaRangeBounds(uint32_t& r_min, uint32_t& r_max, ExprPtr& min_expr,
@@ -360,6 +368,12 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqRepeat() {
 
 Result<SvaSeqExprPtr> Parser::ParseSvaSeqAtom() {
   const SourceLoc loc = Peek().loc;
+  if (Match(TokenKind::kAt)) {
+    // IEEE 1800-2023 §16.13 multi-clock sequence expression `@(event) seq`.
+    SV_ASSIGN_OR_RETURN(EventControl ev, ParseEventControl());
+    (void)ev;
+    return ParseSvaSeqAtom();
+  }
   if (Check(TokenKind::kLParen)) {
     const size_t saved_pos = pos_;
     Advance();  // '('
@@ -367,12 +381,41 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqAtom() {
     if (inner_res.has_value()) {
       std::vector<SvaLocalAssignAst> match_items;
       bool match_err = false;
+      bool saw_match_item = false;
       while (Match(TokenKind::kComma)) {
+        saw_match_item = true;
+        const SourceLoc mloc = Peek().loc;
+        // Subroutine call match item: `$display(...)` or `fn(...)` (§16.11).
+        if (Check(TokenKind::kSystemIdent) ||
+            (Check(TokenKind::kIdent) &&
+             (Peek(1).Is(TokenKind::kLParen) || Peek(1).Is(TokenKind::kDot) ||
+              Peek(1).Is(TokenKind::kDoubleColon)))) {
+          auto call_r = ParseExpr();
+          if (!call_r.has_value()) {
+            match_err = true;
+            break;
+          }
+          continue;
+        }
+        // Prefix `++v` / `--v` match item.
+        if (Check(TokenKind::kPlusPlus) || Check(TokenKind::kMinusMinus)) {
+          const bool is_inc = Advance().Is(TokenKind::kPlusPlus);
+          if (!Check(TokenKind::kIdent)) {
+            match_err = true;
+            break;
+          }
+          SvaLocalAssignAst ma;
+          ma.var_name = Advance().text;
+          ma.loc = mloc;
+          ma.compound_op = is_inc ? BinaryOp::kAdd : BinaryOp::kSub;
+          ma.rhs = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"}, .loc = mloc});
+          match_items.push_back(std::move(ma));
+          continue;
+        }
         if (!Check(TokenKind::kIdent)) {
           match_err = true;
           break;
         }
-        const SourceLoc mloc = Peek().loc;
         std::string vname = Advance().text;
         SvaLocalAssignAst ma;
         ma.var_name = std::move(vname);
@@ -406,8 +449,7 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqAtom() {
         match_items.push_back(std::move(ma));
       }
       if (!match_err && Match(TokenKind::kRParen)) {
-        const bool is_complex_seq =
-            !match_items.empty() || (*inner_res)->kind != SvaSeqExpr::Kind::kBool;
+        const bool is_complex_seq = saw_match_item || (*inner_res)->kind != SvaSeqExpr::Kind::kBool;
         if (is_complex_seq || !IsExprContinuationAfterParen(Peek(), Peek(1))) {
           if (!match_items.empty()) {
             auto mi = std::make_unique<SvaSeqExpr>();
@@ -435,6 +477,21 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqAtom() {
 Result<SvaPropExprPtr> Parser::ParseSvaPropExpr() {
   const SourceLoc loc = Peek().loc;
 
+  if (Match(TokenKind::kAt)) {
+    // IEEE 1800-2023 §16.13 multi-clock property (`@(posedge c1) a |=> @(negedge c2) b`).
+    SV_ASSIGN_OR_RETURN(EventControl ev, ParseEventControl());
+    (void)ev;
+    if (Check(TokenKind::kKwDisable) && Peek(1).Is(TokenKind::kKwIff)) {
+      Advance();
+      Advance();
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+      SV_ASSIGN_OR_RETURN(ExprPtr dis, ParseExpr());
+      (void)dis;
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    }
+    return ParseSvaPropExpr();
+  }
+
   if (CheckIdentKw("accept_on") || CheckIdentKw("reject_on") || CheckIdentKw("sync_accept_on") ||
       CheckIdentKw("sync_reject_on")) {
     const std::string kw = Advance().text;
@@ -458,9 +515,28 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropExpr() {
     return p;
   }
 
-  if (Match(TokenKind::kKwAlways)) {
+  if (Check(TokenKind::kKwAlways) || CheckIdentKw("s_always")) {
+    const bool is_strong = CheckIdentKw("s_always");
+    Advance();
     auto p = std::make_unique<SvaPropExpr>();
-    p->kind = SvaPropExpr::Kind::kAlways;
+    p->kind = is_strong ? SvaPropExpr::Kind::kSAlways : SvaPropExpr::Kind::kAlways;
+    p->is_strong = is_strong;
+    p->loc = loc;
+    if (Match(TokenKind::kLBracket)) {
+      p->has_range = true;
+      SV_RETURN_IF_ERROR(
+          ParseSvaRangeBounds(p->range_min, p->range_max, p->range_min_expr, p->range_max_expr));
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+    }
+    SV_ASSIGN_OR_RETURN(p->lhs, ParseSvaPropExpr());
+    return p;
+  }
+
+  if (CheckIdentKw("nexttime") || CheckIdentKw("s_nexttime")) {
+    const bool is_strong = (Advance().text == "s_nexttime");
+    auto p = std::make_unique<SvaPropExpr>();
+    p->kind = is_strong ? SvaPropExpr::Kind::kSNexttime : SvaPropExpr::Kind::kNexttime;
+    p->is_strong = is_strong;
     p->loc = loc;
     if (Match(TokenKind::kLBracket)) {
       p->has_range = true;
@@ -506,19 +582,49 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropExpr() {
     return p;
   }
 
-  return ParseSvaPropOr();
+  return ParseSvaPropImplies();
+}
+
+Result<SvaPropExprPtr> Parser::ParseSvaPropImplies() {
+  SV_ASSIGN_OR_RETURN(SvaPropExprPtr lhs, ParseSvaPropIff());
+  if (CheckIdentKw("implies")) {
+    const SourceLoc loc = Advance().loc;
+    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropExpr());
+    auto p = std::make_unique<SvaPropExpr>();
+    p->kind = SvaPropExpr::Kind::kImplies;
+    p->lhs = std::move(lhs);
+    p->rhs = std::move(rhs);
+    p->loc = loc;
+    return p;
+  }
+  return lhs;
+}
+
+Result<SvaPropExprPtr> Parser::ParseSvaPropIff() {
+  SV_ASSIGN_OR_RETURN(SvaPropExprPtr lhs, ParseSvaPropOr());
+  while (Match(TokenKind::kKwIff)) {
+    const SourceLoc loc = tokens_[pos_ - 1].loc;
+    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropOr());
+    auto p = std::make_unique<SvaPropExpr>();
+    p->kind = SvaPropExpr::Kind::kIff;
+    p->lhs = std::move(lhs);
+    p->rhs = std::move(rhs);
+    p->loc = loc;
+    lhs = std::move(p);
+  }
+  return lhs;
 }
 
 Result<SvaPropExprPtr> Parser::ParseSvaPropOr() {
   SV_ASSIGN_OR_RETURN(SvaPropExprPtr lhs, ParseSvaPropAnd());
-  while (Match(TokenKind::kKwOr) || Match(TokenKind::kKwIff)) {
-    const Token op_tok = tokens_[pos_ - 1];
+  while (Match(TokenKind::kKwOr)) {
+    const SourceLoc loc = tokens_[pos_ - 1].loc;
     SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropAnd());
     auto p = std::make_unique<SvaPropExpr>();
-    p->kind = op_tok.Is(TokenKind::kKwIff) ? SvaPropExpr::Kind::kAnd : SvaPropExpr::Kind::kOr;
+    p->kind = SvaPropExpr::Kind::kOr;
     p->lhs = std::move(lhs);
     p->rhs = std::move(rhs);
-    p->loc = op_tok.loc;
+    p->loc = loc;
     lhs = std::move(p);
   }
   return lhs;
@@ -548,6 +654,22 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropImpl() {
     p->kind = SvaPropExpr::Kind::kNot;
     p->lhs = std::move(sub);
     p->loc = loc;
+    return p;
+  }
+
+  if (CheckIdentKw("nexttime") || CheckIdentKw("s_nexttime")) {
+    const bool is_strong = (Advance().text == "s_nexttime");
+    auto p = std::make_unique<SvaPropExpr>();
+    p->kind = is_strong ? SvaPropExpr::Kind::kSNexttime : SvaPropExpr::Kind::kNexttime;
+    p->is_strong = is_strong;
+    p->loc = loc;
+    if (Match(TokenKind::kLBracket)) {
+      p->has_range = true;
+      SV_RETURN_IF_ERROR(
+          ParseSvaRangeBounds(p->range_min, p->range_max, p->range_min_expr, p->range_max_expr));
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+    }
+    SV_ASSIGN_OR_RETURN(p->lhs, ParseSvaPropImpl());
     return p;
   }
 
@@ -592,12 +714,14 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropImpl() {
       return inner;
     }
 
-    // Speculatively check if `(` wraps a property-level implication or until (`(a |-> b)`).
+    // Speculatively check if `(` wraps a property-level implication, followed-by, implies, iff, or
+    // until (`(a |-> b)`, `(a #-# b)`, `(a #=# b)`, `((req ##1 ack) #-# ack)`).
     const size_t saved_pos = pos_;
     Advance();  // '('
     auto try_seq = ParseSvaSeqExpr();
     if (try_seq.has_value() &&
-        (Check(TokenKind::kPipeArrow) || Check(TokenKind::kPipeEqArrow) || IsSvaUntilKw(Peek()))) {
+        (Check(TokenKind::kPipeArrow) || Check(TokenKind::kPipeEqArrow) || IsSvaFollowedBy() ||
+         IsSvaUntilKw(Peek()) || CheckIdentKw("implies") || Check(TokenKind::kKwIff))) {
       pos_ = saved_pos + 1u;
       SV_ASSIGN_OR_RETURN(SvaPropExprPtr inner, ParseSvaPropExpr());
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
@@ -641,9 +765,7 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropImpl() {
   // IEEE 1800-2023 §16.12.9 followed-by operators `#-#` and `#=#`:
   //   `seq #-# prop` === `not (seq |-> not prop)`
   //   `seq #=# prop` === `not (seq |=> not prop)`
-  if (Check(TokenKind::kHash) &&
-      (Peek(1).Is(TokenKind::kMinus) || Peek(1).Is(TokenKind::kAssign)) &&
-      Peek(2).Is(TokenKind::kHash)) {
+  if (IsSvaFollowedBy()) {
     const bool non_overlap = Peek(1).Is(TokenKind::kAssign);
     Advance();  // '#'
     Advance();  // '-' or '='
