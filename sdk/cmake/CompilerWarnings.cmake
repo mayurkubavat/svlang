@@ -5,6 +5,32 @@ check_cxx_compiler_flag("-Wno-missing-designated-field-initializers" SVLANG_HAS_
 
 function(svlang_apply_strict_cxx target_name)
   target_compile_features(${target_name} PUBLIC cxx_std_23)
+  if(MSVC)
+    target_compile_definitions(${target_name} PRIVATE
+      NOMINMAX
+      WIN32_LEAN_AND_MEAN
+      _CRT_SECURE_NO_WARNINGS
+    )
+    target_compile_options(${target_name} PRIVATE
+      /EHs-c-
+      /GR-
+      /W4
+      /permissive-
+      /Zc:__cplusplus
+      /utf-8
+      /wd4324
+      /wd4530
+      /wd4577
+      /wd4702
+    )
+    if(NOT SVLANG_BUILD_TESTS)
+      target_compile_definitions(${target_name} PRIVATE _HAS_EXCEPTIONS=0)
+    endif()
+    if(SVLANG_ENABLE_WARNINGS_AS_ERRORS)
+      target_compile_options(${target_name} PRIVATE /WX)
+    endif()
+    return()
+  endif()
   target_compile_options(${target_name} PRIVATE
     -fno-exceptions
     -fno-rtti
