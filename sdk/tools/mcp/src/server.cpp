@@ -47,7 +47,7 @@ namespace {
 
 constexpr std::string_view kProtocolVersion = "2026-07-28";
 constexpr std::string_view kServerName = "svlang-sdk";
-constexpr std::string_view kServerVersion = "0.7.0";
+constexpr std::string_view kServerVersion = "0.7.1";
 constexpr int32_t kJsonRpcParseError = -32700;
 constexpr int32_t kJsonRpcInvalidRequest = -32600;
 constexpr int32_t kJsonRpcMethodNotFound = -32601;

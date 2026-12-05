@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.1
+
+- **Bundles `svlang 0.7.1` (IEEE 1800-2023 Conformance & Semantic Hardening):**
+  - Expanded IEEE 1800-2023 parser, constant evaluator, netlist lowering, and SVA coverage across unpacked struct defaults, multidimensional `foreach`, `cross` functions (`CrossValType` + ternary bin selects), multi-token packed-range typecasts, `wire pkg::C#(W)::t` / `wire type(x)`, `localparam` typed & size-casted assignment patterns, and `##pkg::D` / `s($)` parameterized SVA cycle delays.
+  - Added Tier-2 IEEE 1800-2023 semantic checks (`const <=`, 2-state built-in nets, duplicate/written `foreach` loop vars, undeclared `default clocking`, unbounded `s_always`/`eventually`, `interconnect` in subroutines, and `always_ff` sibling-process multi-driver).
+
 ## 0.7.0
 
 - **Bundles `svlang 0.7.0` (Lint & IEEE 1800-2023 Precision Fixes)**:

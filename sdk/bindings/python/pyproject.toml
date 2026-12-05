@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "svlang-sdk"
-version = "0.7.0"
+version = "0.7.1"
 description = "Zero-build-dependency Python bindings for the svlang EDA Compiler SDK (ctypes + Apache Arrow PyCapsule Interface)"
 readme = "README.md"
 authors = [{ name = "Mayur Kubavat", email = "mkubavat01@gmail.com" }]

@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 export const MCP_PROTOCOL_VERSION = "2026-07-28";
-export const SDK_VERSION = "0.7.0";
+export const SDK_VERSION = "0.7.1";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MAX_STDERR_BYTES = 16 * 1024;

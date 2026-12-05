@@ -1682,7 +1682,7 @@ Status RegisterRdlPlugin(plugin::PluginRegistry& registry) {
   desc.manifest = plugin::PluginManifest{
       .id = "svlang.frontend.rdl",
       .name = "SystemRDL 2.0 & IP-XACT Register Map Frontend",
-      .version = "0.7.0",
+      .version = "0.7.1",
       .abi_version = plugin::kPluginAbiVersion,
       .capabilities =
           plugin::PluginCapability::kFrontend | plugin::PluginCapability::kOverlaySchema,

@@ -4,7 +4,12 @@ All notable changes to `svlang-sdk` (`sdk/`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `svlang-sdk` adheres to semantic versioning for CMake packages (`svlang-sdk`, `svlang`) and the frozen C11 ABI (`SVSDK_ABI_VERSION_MAJOR.MINOR`).
 
-## [0.7.0] — Unreleased
+## [0.7.1] — 2026-12-04
+
+- **IEEE 1800-2023 Full Conformance (`32/32` conformance + `668/668` `sv-tests`):** Added unpacked `typedef struct` member default initializers (rejecting packed struct/union defaults), multidim/sparse `foreach` in constraints and `ir_rtl` unrolling, `function` inside `cross` blocks, packed-range typecasts + full `CloneExprSimple`, `wire pkg::type` / `uwire`/`triand`/`trior`/`trireg` + `pkg::C#(W)::t`, typed/sized assignment patterns + `(a = b)` `AssignExpr`, parameterized SVA cycle delays/repetitions, 4-state `enum` member evaluation, Tier-1 LRM/corpus constructs (`"""..."""`, `SV_COV_*`, `timeunit`, `type(expr)`, `:initial`/`:extends`/`:final`, `parameter type enum|struct|union|class`, bare generate `case`, `specify`/`config`/`defparam`, `#-#`/`#=#`/`implies`/`iff`/`nexttime`/`s_always`/`restrict`/`cover sequence`, `double`/`$` `ConstValue`), non-ANSI body `parameter` override forwarding, and Tier-2 semantic negative checks.
+- **`sv::Logic4` 128-Bit Inline SBO:** Upgraded `sv::Logic4` to 128-bit inline SBO (`kInlineWords = 4`) with word-level `Resize`/`Shl`/`Shr` and zero-copy same-width operators.
+
+## [0.7.0] — 2026-12-01
 
 ### Added
 - **SDK 5-layer reorganization (`sdk/`):** Reorganized the pure-C++23 compiler spine into `core/`, `frontends/`, `ir/`, `tools/`, `abi/`, `bindings/`, `apps/`, `examples/`, and `skills/`.
