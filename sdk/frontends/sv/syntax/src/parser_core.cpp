@@ -908,9 +908,9 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
   if (t.Is(TokenKind::kKwConstraint) ||
       (t.Is(TokenKind::kKwStatic) && Peek(1).Is(TokenKind::kKwConstraint))) {
     const bool is_static = Match(TokenKind::kKwStatic);
-    SV_ASSIGN_OR_RETURN(ConstraintDecl cdecl, ParseConstraintDecl(is_static, false));
-    const SourceLoc loc = cdecl.loc;
-    items.push_back(ModuleItem{.node = std::move(cdecl), .loc = loc});
+    SV_ASSIGN_OR_RETURN(ConstraintDecl constr_decl, ParseConstraintDecl(is_static, false));
+    const SourceLoc loc = constr_decl.loc;
+    items.push_back(ModuleItem{.node = std::move(constr_decl), .loc = loc});
     return OkStatus();
   }
   if (t.Is(TokenKind::kKwCovergroup)) {

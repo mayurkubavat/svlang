@@ -434,16 +434,16 @@ Result<ClassDecl> Parser::ParseClassDecl() {
         }
       }
     } else if (Check(TokenKind::kKwConstraint)) {
-      auto cdecl = ParseConstraintDecl(is_static, is_extern);
-      if (!cdecl.has_value()) {
+      auto constr_decl = ParseConstraintDecl(is_static, is_extern);
+      if (!constr_decl.has_value()) {
         if (!Recovering()) {
-          return std::unexpected(std::move(cdecl).error());
+          return std::unexpected(std::move(constr_decl).error());
         }
-        RecordError(cdecl.error());
+        RecordError(constr_decl.error());
         Synchronize(SyncScope::kClass);
         continue;
       }
-      cls.constraints.push_back(std::move(*cdecl));
+      cls.constraints.push_back(std::move(*constr_decl));
     } else if (Check(TokenKind::kKwCovergroup)) {
       auto cg = ParseCovergroupDecl();
       if (!cg.has_value()) {

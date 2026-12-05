@@ -11,23 +11,23 @@ Result<ConstraintDecl> Parser::ParseConstraintDecl(bool is_static, bool is_exter
   SV_RETURN_IF_ERROR(CheckUnsupportedGuard());
   SV_RETURN_IF_ERROR(Expect(TokenKind::kKwConstraint, "'constraint'"));
   SkipOptionalOverrideSpecifiers();
-  ConstraintDecl cdecl;
-  cdecl.loc = loc;
-  cdecl.is_static = is_static;
-  cdecl.is_extern = is_extern;
+  ConstraintDecl constr_decl;
+  constr_decl.loc = loc;
+  constr_decl.is_static = is_static;
+  constr_decl.is_extern = is_extern;
   SV_ASSIGN_OR_RETURN(std::string first_name, ExpectIdent("constraint name"));
   if (Match(TokenKind::kDoubleColon)) {
-    cdecl.class_scope = std::move(first_name);
-    SV_ASSIGN_OR_RETURN(cdecl.name, ExpectIdent("constraint name after '::'"));
+    constr_decl.class_scope = std::move(first_name);
+    SV_ASSIGN_OR_RETURN(constr_decl.name, ExpectIdent("constraint name after '::'"));
   } else {
-    cdecl.name = std::move(first_name);
+    constr_decl.name = std::move(first_name);
   }
   if (Match(TokenKind::kSemicolon)) {
-    cdecl.is_extern = true;
-    return cdecl;
+    constr_decl.is_extern = true;
+    return constr_decl;
   }
-  SV_RETURN_IF_ERROR(ParseConstraintBlockItems(cdecl.items));
-  return cdecl;
+  SV_RETURN_IF_ERROR(ParseConstraintBlockItems(constr_decl.items));
+  return constr_decl;
 }
 
 Status Parser::ParseConstraintBlockItems(std::vector<AstConstraintItem>& out) {

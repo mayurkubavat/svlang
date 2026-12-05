@@ -86,8 +86,9 @@ class Elaborator {
         }
       } else if (const auto* cls = std::get_if<ClassDecl>(&item.node); cls != nullptr) {
         design.unit_classes.emplace(cls->name, cls);
-      } else if (const auto* cdecl = std::get_if<ConstraintDecl>(&item.node); cdecl != nullptr) {
-        design.unit_constraints.push_back(cdecl);
+      } else if (const auto* constr_decl = std::get_if<ConstraintDecl>(&item.node);
+                 constr_decl != nullptr) {
+        design.unit_constraints.push_back(constr_decl);
       } else if (const auto* cg = std::get_if<CovergroupDecl>(&item.node); cg != nullptr) {
         design.unit_covergroups.emplace(cg->name, cg);
       } else if (const auto* sub = std::get_if<SubprogramDecl>(&item.node); sub != nullptr) {
