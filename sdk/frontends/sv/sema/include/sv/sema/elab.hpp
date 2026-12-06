@@ -88,6 +88,8 @@ struct ResolvedStructField {
   bool is_signed = false;
   bool is_packed = true;
   bool four_state = true;
+  bool is_real = false;
+  bool is_shortreal = false;
   bool is_void = false;
   uint32_t tag_index = 0;          ///< Member tag index for `union tagged`.
   uint32_t packed_elem_width = 0;  ///< Non-zero for multi-dim packed arrays (`[3:0][7:0]`).
@@ -104,6 +106,10 @@ struct ResolvedType {
   bool is_signed = false;
   bool is_packed = true;
   bool four_state = true;
+  bool is_shortreal = false;        ///< True for 32-bit IEEE-754 `shortreal`.
+  bool is_user_nettype = false;     ///< True for IEEE 1800-2023 §6.6.7 user-defined `nettype`.
+  std::string nettype_resolve_fn;   ///< Optional `with [pkg::]resolve_fn` resolution function.
+  std::string nettype_resolve_pkg;  ///< Optional package qualifier for `nettype_resolve_fn`.
   bool is_union = false;
   bool is_tagged_union = false;
   uint32_t tag_width = 0;

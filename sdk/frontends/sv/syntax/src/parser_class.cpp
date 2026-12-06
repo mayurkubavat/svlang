@@ -890,6 +890,7 @@ DataType Parser::CloneDataType(const DataType& dt) {
   out.is_packed = dt.is_packed;
   out.is_signed = dt.is_signed;
   out.explicit_unsigned = dt.explicit_unsigned;
+  out.is_shortreal = dt.is_shortreal;
   out.is_type_op = dt.is_type_op;
   out.type_name = dt.type_name;
   out.modport_name = dt.modport_name;

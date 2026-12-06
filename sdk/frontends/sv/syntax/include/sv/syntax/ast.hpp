@@ -57,6 +57,8 @@ enum class NetKind : uint8_t {
   kWor,
   kSupply0,
   kSupply1,
+  kInterconnect,  ///< IEEE 1800-2023 §6.6.8 typeless `interconnect` net.
+  kUserDefined,   ///< IEEE 1800-2023 §6.6.7 user-defined `nettype` net.
 };
 
 enum class PortDir : uint8_t {
@@ -140,10 +142,11 @@ struct DataType {
   bool is_packed = false;
   bool is_signed = false;
   bool explicit_unsigned = false;
-  bool is_type_op = false;   ///< True when parsed from `type(expr_or_type)` (§6.23).
-  std::string type_name;     ///< For `kNamed` or `kVirtualInterface` (interface name).
-  std::string modport_name;  ///< Optional `.modport` on `virtual interface` or interface port.
-  std::string package_name;  ///< Optional `pkg::type_name`.
+  bool is_shortreal = false;  ///< True for 32-bit IEEE-754 `shortreal`.
+  bool is_type_op = false;    ///< True when parsed from `type(expr_or_type)` (§6.23).
+  std::string type_name;      ///< For `kNamed` or `kVirtualInterface` (interface name).
+  std::string modport_name;   ///< Optional `.modport` on `virtual interface` or interface port.
+  std::string package_name;   ///< Optional `pkg::type_name`.
   std::vector<ClassParamArg> class_param_args;  ///< Parameterized class args `#(T, N)`.
   std::vector<RangeDim> packed_dims;
   std::vector<StructFieldDecl> struct_fields;
@@ -615,6 +618,9 @@ struct TypedefDecl {
   DataType type;
   std::string name;
   std::vector<RangeDim> unpacked_dims;
+  bool is_nettype = false;          ///< True for IEEE 1800-2023 §6.6.7 `nettype` declarations.
+  std::string nettype_resolve_fn;   ///< Optional `with [pkg::]resolve_fn` function name.
+  std::string nettype_resolve_pkg;  ///< Optional package qualifier on `resolve_fn`.
   SourceLoc loc = SourceLoc::Unknown();
 };
 

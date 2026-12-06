@@ -1214,6 +1214,122 @@ endmodule
   }
 }
 
+void TestRnmNettypeInterconnectWrealAndRealMath() {
+  const std::string src = R"sv(
+package ee_pkg;
+  typedef struct {
+    real V;
+    real I;
+    real R;
+  } EEstruct;
+
+  function automatic EEstruct EEsum(input EEstruct drivers[]);
+    EEstruct out;
+    out.V = 0.0;
+    out.I = 0.0;
+    out.R = 0.0;
+    return out;
+  endfunction
+
+  nettype EEstruct EEnet with EEsum;
+  nettype real wreal_sum with ee_pkg::EEsum;
+endpackage
+
+module rnm_top (
+  input wreal vin,
+  output wreal vout,
+  inout interconnect [3:0] bus
+);
+  import ee_pkg::*;
+  EEnet vdd;
+  shortreal sr;
+  localparam real PI_HALF = $asin(1.0);
+  localparam real SQ2 = $sqrt(2.0);
+  localparam real POW_R = 2.0 ** 3.5;
+  localparam bit [63:0] RBITS = $realtobits(1.5);
+  localparam real RBACK = $bitstoreal(RBITS);
+  localparam bit [31:0] SRBITS = $shortrealtobits(2.25);
+  localparam real SRBACK = $bitstoshortreal(SRBITS);
+  assign vout = vin;
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "rnm_top.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  if (!unit.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "rnm_top";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  EXPECT_TRUE(elab.has_value());
+  if (!elab.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(!diags.HasErrors());
+  EXPECT_TRUE(elab->roots.size() == 1u);
+  const auto& top = elab->roots[0];
+
+  // Verify wreal & interconnect ports.
+  bool saw_vin = false;
+  bool saw_bus = false;
+  for (const auto& p : top.ports) {
+    if (p.name == "vin") {
+      saw_vin = true;
+      EXPECT_TRUE(p.type.kind == sv::syntax::BaseTypeKind::kReal);
+      EXPECT_TRUE(p.type.net_kind == sv::syntax::NetKind::kWire);
+    } else if (p.name == "bus") {
+      saw_bus = true;
+      EXPECT_TRUE(p.type.net_kind == sv::syntax::NetKind::kInterconnect);
+      EXPECT_TRUE(p.type.width == 4u);
+    }
+  }
+  EXPECT_TRUE(saw_vin);
+  EXPECT_TRUE(saw_bus);
+
+  // Verify EEnet UDN metadata, struct real fields, and shortreal.
+  bool saw_vdd = false;
+  bool saw_sr = false;
+  for (const auto& s : top.signals) {
+    if (s.name == "vdd") {
+      saw_vdd = true;
+      EXPECT_TRUE(s.type.is_user_nettype);
+      EXPECT_TRUE(s.type.net_kind == sv::syntax::NetKind::kUserDefined);
+      EXPECT_TRUE(s.type.nettype_resolve_fn == "EEsum");
+      EXPECT_TRUE(s.type.nettype_resolve_pkg == "ee_pkg");
+      EXPECT_TRUE(s.type.struct_fields.size() == 3u);
+      EXPECT_TRUE(s.type.struct_fields[0].is_real);
+      EXPECT_TRUE(s.type.width == 192u);
+    } else if (s.name == "sr") {
+      saw_sr = true;
+      EXPECT_TRUE(s.type.kind == sv::syntax::BaseTypeKind::kReal);
+      EXPECT_TRUE(s.type.is_shortreal);
+    }
+  }
+  EXPECT_TRUE(saw_vdd);
+  EXPECT_TRUE(saw_sr);
+
+  // Verify compile-time IEEE §20.5 / §20.8 math evaluation.
+  const auto get_real = [&](const char* nm) -> double {
+    const auto it = top.params.find(nm);
+    EXPECT_TRUE(it != top.params.end());
+    if (it == top.params.end())
+      return -999.0;
+    const auto* dv = std::get_if<double>(&it->second);
+    EXPECT_TRUE(dv != nullptr);
+    return dv != nullptr ? *dv : -999.0;
+  };
+  EXPECT_TRUE(std::abs(get_real("PI_HALF") - 1.5707963267948966) < 1e-9);
+  EXPECT_TRUE(std::abs(get_real("SQ2") - 1.4142135623730951) < 1e-9);
+  EXPECT_TRUE(std::abs(get_real("POW_R") - 11.313708498984761) < 1e-9);
+  EXPECT_TRUE(std::abs(get_real("RBACK") - 1.5) < 1e-12);
+  EXPECT_TRUE(std::abs(get_real("SRBACK") - 2.25) < 1e-6);
+}
+
 }  // namespace
 
 int main() {
@@ -1231,6 +1347,7 @@ int main() {
   TestTier1ConformanceConstructs();
   TestNonAnsiBodyParamOverrides();
   TestTier2NegativeSemanticChecks();
+  TestRnmNettypeInterconnectWrealAndRealMath();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

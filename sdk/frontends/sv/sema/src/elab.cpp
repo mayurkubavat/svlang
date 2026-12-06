@@ -57,6 +57,12 @@ class Elaborator {
           }
           RecordElabError(DiagnosticCode::kElabGeneral, rt.error());
         } else {
+          if (td->is_nettype) {
+            rt->is_user_nettype = true;
+            rt->net_kind = NetKind::kUserDefined;
+            rt->nettype_resolve_fn = td->nettype_resolve_fn;
+            rt->nettype_resolve_pkg = td->nettype_resolve_pkg;
+          }
           for (const auto& [ename, eval] : rt->enum_members) {
             unit_scope_.enums.insert_or_assign(ename, eval);
             design.unit_enums.insert_or_assign(ename, eval);
@@ -275,6 +281,13 @@ class Elaborator {
             [this, &env](const DataType& dt) { return ResolveType(dt, env); }));
       } else if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {
         SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(td->type, env));
+        if (td->is_nettype) {
+          rt.is_user_nettype = true;
+          rt.net_kind = NetKind::kUserDefined;
+          rt.nettype_resolve_fn = td->nettype_resolve_fn;
+          rt.nettype_resolve_pkg =
+              td->nettype_resolve_pkg.empty() ? pkg.name : td->nettype_resolve_pkg;
+        }
         if (td->type.kind == BaseTypeKind::kEnum) {
           SV_RETURN_IF_ERROR(RegisterEnumConstants(td->type, rt.width, env));
         }
@@ -599,6 +612,12 @@ class Elaborator {
                   [this, &env](const DataType& dt) { return ResolveType(dt, env); });
             } else if constexpr (std::is_same_v<T, TypedefDecl>) {
               SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(node.type, env));
+              if (node.is_nettype) {
+                rt.is_user_nettype = true;
+                rt.net_kind = NetKind::kUserDefined;
+                rt.nettype_resolve_fn = node.nettype_resolve_fn;
+                rt.nettype_resolve_pkg = node.nettype_resolve_pkg;
+              }
               if (node.type.kind == BaseTypeKind::kEnum) {
                 SV_RETURN_IF_ERROR(RegisterEnumConstants(node.type, rt.width, env));
               }
@@ -1004,6 +1023,7 @@ class Elaborator {
       case BaseTypeKind::kReal:
         rt.width = 64;
         rt.four_state = false;
+        rt.is_shortreal = dt.is_shortreal;
         break;
       case BaseTypeKind::kString:
       case BaseTypeKind::kEvent:

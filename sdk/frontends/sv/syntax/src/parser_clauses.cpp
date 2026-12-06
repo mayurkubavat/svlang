@@ -226,14 +226,25 @@ Status Parser::ParseNettypeDecl(std::vector<ModuleItem>& items) {
   const SourceLoc loc = Advance().loc;  // 'nettype'
   SV_ASSIGN_OR_RETURN(DataType dt, ParseDataType());
   SV_ASSIGN_OR_RETURN(std::string name, ExpectIdent("nettype name"));
+  std::string res_pkg;
+  std::string res_fn;
   if (Match(TokenKind::kKwWith)) {
-    SV_ASSIGN_OR_RETURN(std::string res_fn, ExpectIdent("nettype resolution function"));
-    (void)res_fn;
+    SV_ASSIGN_OR_RETURN(std::string first, ExpectIdent("nettype resolution function"));
+    if (Match(TokenKind::kDoubleColon)) {
+      res_pkg = std::move(first);
+      SV_ASSIGN_OR_RETURN(res_fn, ExpectIdent("nettype resolution function"));
+    } else {
+      res_fn = std::move(first);
+    }
   }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+  dt.net_kind = NetKind::kUserDefined;
   TypedefDecl td;
   td.type = std::move(dt);
   td.name = std::move(name);
+  td.is_nettype = true;
+  td.nettype_resolve_fn = std::move(res_fn);
+  td.nettype_resolve_pkg = std::move(res_pkg);
   td.loc = loc;
   items.push_back(ModuleItem{.node = std::move(td), .loc = loc});
   return OkStatus();

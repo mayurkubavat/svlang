@@ -566,6 +566,32 @@ Result<DataType> Parser::ParseDataType() {
     return dt;
   }
 
+  // Contextual Verilog-AMS `wreal` (`nettype real`-equivalent) and IEEE §6.6.8 `interconnect`.
+  if (CheckIdentKw("wreal")) {
+    const SourceLoc wloc = Advance().loc;
+    dt.kind = BaseTypeKind::kReal;
+    dt.net_kind = NetKind::kWire;
+    dt.loc = wloc;
+    if (Match(TokenKind::kHash)) {
+      SV_ASSIGN_OR_RETURN(ExprPtr ignored_delay, ParseDelayExpr());
+      (void)ignored_delay;
+    }
+    return dt;
+  }
+  if (CheckIdentKw("interconnect")) {
+    const SourceLoc iloc = Advance().loc;
+    dt.kind = BaseTypeKind::kLogic;
+    dt.net_kind = NetKind::kInterconnect;
+    dt.loc = iloc;
+    ParseOptionalSigning(dt);
+    SV_RETURN_IF_ERROR(ParsePackedDims(dt.packed_dims));
+    if (Match(TokenKind::kHash)) {
+      SV_ASSIGN_OR_RETURN(ExprPtr ignored_delay, ParseDelayExpr());
+      (void)ignored_delay;
+    }
+    return dt;
+  }
+
   // `virtual [interface] if_name [#(params)] [.modport]`
   if (Match(TokenKind::kKwVirtual)) {
     (void)Match(TokenKind::kKwInterface);
@@ -734,10 +760,14 @@ Result<DataType> Parser::ParseDataType() {
       dt.kind = BaseTypeKind::kTime;
       break;
     case TokenKind::kKwReal:
-    case TokenKind::kKwShortreal:
     case TokenKind::kKwRealtime:
       Advance();
       dt.kind = BaseTypeKind::kReal;
+      break;
+    case TokenKind::kKwShortreal:
+      Advance();
+      dt.kind = BaseTypeKind::kReal;
+      dt.is_shortreal = true;
       break;
     case TokenKind::kKwString:
       Advance();
