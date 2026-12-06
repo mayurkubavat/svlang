@@ -55,14 +55,27 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
     sub.name = "new";
   } else {
     SV_ASSIGN_OR_RETURN(sub.name, ExpectIdent("function/task name"));
-    // Handle out-of-body method `ClassName::method_name` and `ClassName::new` cleanly.
-    if (Match(TokenKind::kDoubleColon)) {
+    // Handle out-of-body parameterized/scoped methods (`Box#(T, N)::at`, `A#(T)::B::new`)
+    // and hierarchical interface method definitions (`bus.write_data`, IEEE 1800-2023 §25.7.1).
+    if (Match(TokenKind::kHash)) {
+      std::vector<ClassParamArg> ignored_args;
+      SV_RETURN_IF_ERROR(ParseClassParamArgs(ignored_args));
+    }
+    while (Match(TokenKind::kDoubleColon)) {
       if (Match(TokenKind::kKwNew)) {
         sub.name = sub.name + "::new";
-      } else {
-        SV_ASSIGN_OR_RETURN(std::string mname, ExpectIdent("method name"));
-        sub.name = sub.name + "::" + mname;
+        break;
       }
+      SV_ASSIGN_OR_RETURN(std::string mname, ExpectIdent("method name"));
+      sub.name = sub.name + "::" + mname;
+      if (Match(TokenKind::kHash)) {
+        std::vector<ClassParamArg> ignored_args;
+        SV_RETURN_IF_ERROR(ParseClassParamArgs(ignored_args));
+      }
+    }
+    while (Match(TokenKind::kDot)) {
+      SV_ASSIGN_OR_RETURN(std::string mname, ExpectIdent("interface method name"));
+      sub.name = sub.name + "." + mname;
     }
   }
 
@@ -290,12 +303,17 @@ Result<ClassDecl> Parser::ParseClassDecl() {
   }
   if (Match(TokenKind::kKwExtends)) {
     SV_ASSIGN_OR_RETURN(cls.base_name, ExpectIdent("base class name"));
-    if (Match(TokenKind::kDoubleColon)) {
-      SV_ASSIGN_OR_RETURN(std::string scoped_base, ExpectIdent("scoped base class name"));
-      cls.base_name = scoped_base;
-    }
-    if (Match(TokenKind::kHash)) {
-      SV_RETURN_IF_ERROR(ParseClassParamArgs(cls.base_param_args));
+    while (true) {
+      if (Match(TokenKind::kHash)) {
+        cls.base_param_args.clear();
+        SV_RETURN_IF_ERROR(ParseClassParamArgs(cls.base_param_args));
+      }
+      if (Match(TokenKind::kDoubleColon)) {
+        SV_ASSIGN_OR_RETURN(std::string scoped_base, ExpectIdent("scoped base class name"));
+        cls.base_name = std::move(scoped_base);
+      } else {
+        break;
+      }
     }
     if (Check(TokenKind::kLParen)) {
       SV_RETURN_IF_ERROR(SkipBalancedParens());
@@ -304,13 +322,17 @@ Result<ClassDecl> Parser::ParseClassDecl() {
     while (Match(TokenKind::kComma)) {
       SV_ASSIGN_OR_RETURN(std::string extra_base, ExpectIdent("base interface class name"));
       (void)extra_base;
-      if (Match(TokenKind::kDoubleColon)) {
-        SV_ASSIGN_OR_RETURN(std::string scoped_extra, ExpectIdent("scoped base class name"));
-        (void)scoped_extra;
-      }
-      if (Match(TokenKind::kHash)) {
-        std::vector<ClassParamArg> ignored_args;
-        SV_RETURN_IF_ERROR(ParseClassParamArgs(ignored_args));
+      while (true) {
+        if (Match(TokenKind::kHash)) {
+          std::vector<ClassParamArg> ignored_args;
+          SV_RETURN_IF_ERROR(ParseClassParamArgs(ignored_args));
+        }
+        if (Match(TokenKind::kDoubleColon)) {
+          SV_ASSIGN_OR_RETURN(std::string scoped_extra, ExpectIdent("scoped base class name"));
+          (void)scoped_extra;
+        } else {
+          break;
+        }
       }
     }
   }
@@ -320,13 +342,17 @@ Result<ClassDecl> Parser::ParseClassDecl() {
     do {
       SV_ASSIGN_OR_RETURN(std::string iface_name, ExpectIdent("implemented interface class"));
       (void)iface_name;
-      if (Match(TokenKind::kDoubleColon)) {
-        SV_ASSIGN_OR_RETURN(std::string scoped_if, ExpectIdent("scoped interface class"));
-        (void)scoped_if;
-      }
-      if (Match(TokenKind::kHash)) {
-        std::vector<ClassParamArg> ignored_args;
-        SV_RETURN_IF_ERROR(ParseClassParamArgs(ignored_args));
+      while (true) {
+        if (Match(TokenKind::kHash)) {
+          std::vector<ClassParamArg> ignored_args;
+          SV_RETURN_IF_ERROR(ParseClassParamArgs(ignored_args));
+        }
+        if (Match(TokenKind::kDoubleColon)) {
+          SV_ASSIGN_OR_RETURN(std::string scoped_if, ExpectIdent("scoped interface class"));
+          (void)scoped_if;
+        } else {
+          break;
+        }
       }
     } while (Match(TokenKind::kComma));
   }
@@ -455,6 +481,20 @@ Result<ClassDecl> Parser::ParseClassDecl() {
         continue;
       }
       cls.covergroups.push_back(std::move(*cg));
+    } else if (Check(TokenKind::kKwClass) ||
+               ((Check(TokenKind::kKwVirtual) || Check(TokenKind::kKwInterface)) &&
+                Peek(1).Is(TokenKind::kKwClass))) {
+      // IEEE 1800-2023 §8.23 nested class declaration inside a class body.
+      auto nested = ParseClassDecl();
+      if (!nested.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(nested).error());
+        }
+        RecordError(nested.error());
+        Synchronize(SyncScope::kClass);
+        continue;
+      }
+      cls.nested_classes.push_back(std::move(*nested));
     } else if (Check(TokenKind::kKwFunction) || Check(TokenKind::kKwTask)) {
       auto method = ParseSubprogramDecl(is_virtual, is_static, is_extern);
       if (!method.has_value()) {
@@ -927,6 +967,8 @@ DataType Parser::CloneDataType(const DataType& dt) {
     out.enum_members.push_back(EnumMemberDecl{
         .name = em.name,
         .value = CloneExprSimple(em.value.get()),
+        .range_start = CloneExprSimple(em.range_start.get()),
+        .range_end = CloneExprSimple(em.range_end.get()),
         .loc = em.loc,
     });
   }

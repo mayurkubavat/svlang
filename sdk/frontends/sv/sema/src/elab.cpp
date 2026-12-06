@@ -329,27 +329,76 @@ class Elaborator {
     return OkStatus();
   }
 
-  Status RegisterEnumConstants(const DataType& dt, uint32_t width, ScopeEnv& env) {
+  Result<std::vector<std::pair<std::string, Logic4>>> ExpandEnumMembers(const DataType& dt,
+                                                                        uint32_t width,
+                                                                        bool is_signed,
+                                                                        const ScopeEnv& env) const {
+    std::vector<std::pair<std::string, Logic4>> out;
     int64_t next_val = 0;
     for (const EnumMemberDecl& em : dt.enum_members) {
-      Logic4 member_val;
-      if (em.value != nullptr) {
-        SV_ASSIGN_OR_RETURN(const ConstValue cv, EvalConst(*em.value, env));
-        const auto* lv = std::get_if<Logic4>(&cv);
-        if (lv == nullptr) {
-          return std::unexpected(Error::Make(
-              ErrorCode::kElaboration, "enum value must be an integral constant", em.value->loc));
+      std::vector<std::string> names;
+      if (em.range_start != nullptr) {
+        SV_ASSIGN_OR_RETURN(const int64_t first_n, EvalConstI64(*em.range_start, env));
+        int64_t lo = 0;
+        int64_t hi = 0;
+        if (em.range_end != nullptr) {
+          SV_ASSIGN_OR_RETURN(hi, EvalConstI64(*em.range_end, env));
+          lo = first_n;
+        } else {
+          if (first_n <= 0) {
+            return std::unexpected(
+                Error::Make(ErrorCode::kElaboration, "enum range count must be positive", em.loc));
+          }
+          lo = 0;
+          hi = first_n - 1;
         }
-        member_val = lv->Resize(width, dt.is_signed);
-        if (const auto wide = member_val.Resize(64, member_val.IsSigned()).ToU64();
-            wide.has_value()) {
-          next_val = static_cast<int64_t>(*wide) + 1;
+        const int64_t span = (lo <= hi) ? (hi - lo) : (lo - hi);
+        if (span > 65536) {
+          return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                             "enum range exceeds maximum expansion size", em.loc));
+        }
+        const int64_t step = (lo <= hi) ? 1 : -1;
+        names.reserve(static_cast<size_t>(span + 1));
+        for (int64_t k = lo;; k += step) {
+          names.push_back(em.name + std::to_string(k));
+          if (k == hi) {
+            break;
+          }
         }
       } else {
-        member_val = Logic4::FromI64(width, next_val, dt.is_signed);
-        ++next_val;
+        names.push_back(em.name);
       }
-      env.enums.insert_or_assign(em.name, std::move(member_val));
+
+      bool first_elem = true;
+      for (std::string& mname : names) {
+        Logic4 member_val;
+        if (first_elem && em.value != nullptr) {
+          SV_ASSIGN_OR_RETURN(const ConstValue cv, EvalConst(*em.value, env));
+          const auto* lv = std::get_if<Logic4>(&cv);
+          if (lv == nullptr) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration, "enum value must be an integral constant", em.value->loc));
+          }
+          member_val = lv->Resize(width, is_signed);
+          if (const auto wide = member_val.Resize(64, member_val.IsSigned()).ToU64();
+              wide.has_value()) {
+            next_val = static_cast<int64_t>(*wide) + 1;
+          }
+        } else {
+          member_val = Logic4::FromI64(width, next_val, is_signed);
+          ++next_val;
+        }
+        first_elem = false;
+        out.emplace_back(std::move(mname), std::move(member_val));
+      }
+    }
+    return out;
+  }
+
+  Status RegisterEnumConstants(const DataType& dt, uint32_t width, ScopeEnv& env) {
+    SV_ASSIGN_OR_RETURN(auto members, ExpandEnumMembers(dt, width, dt.is_signed, env));
+    for (auto& [mname, mval] : members) {
+      env.enums.insert_or_assign(std::move(mname), std::move(mval));
     }
     return OkStatus();
   }
@@ -1027,28 +1076,7 @@ class Elaborator {
           rt.is_signed = true;
           rt.four_state = false;
         }
-        int64_t next_val = 0;
-        for (const EnumMemberDecl& em : dt.enum_members) {
-          Logic4 member_val;
-          if (em.value != nullptr) {
-            SV_ASSIGN_OR_RETURN(const ConstValue cv, EvalConst(*em.value, env));
-            const auto* lv = std::get_if<Logic4>(&cv);
-            if (lv == nullptr) {
-              return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                                 "enum value must be an integral constant",
-                                                 em.value->loc));
-            }
-            member_val = lv->Resize(rt.width, rt.is_signed);
-            if (const auto wide = member_val.Resize(64, member_val.IsSigned()).ToU64();
-                wide.has_value()) {
-              next_val = static_cast<int64_t>(*wide) + 1;
-            }
-          } else {
-            member_val = Logic4::FromI64(rt.width, next_val, rt.is_signed);
-            ++next_val;
-          }
-          rt.enum_members.emplace_back(em.name, std::move(member_val));
-        }
+        SV_ASSIGN_OR_RETURN(rt.enum_members, ExpandEnumMembers(dt, rt.width, rt.is_signed, env));
         break;
       }
       case BaseTypeKind::kStructPacked:
@@ -1073,9 +1101,57 @@ class Elaborator {
             rt.net_kind = dt.net_kind;
           }
         } else if (dt.is_type_op && dt.package_name.empty()) {
-          if (const auto vit = env.var_types.find(dt.type_name); vit != env.var_types.end()) {
-            rt = vit->second;
-            rt.net_kind = dt.net_kind;
+          const size_t dot = dt.type_name.find('.');
+          const std::string root_name =
+              (dot == std::string::npos) ? dt.type_name : dt.type_name.substr(0, dot);
+          if (const auto vit = env.var_types.find(root_name); vit != env.var_types.end()) {
+            if (dot == std::string::npos) {
+              rt = vit->second;
+              rt.net_kind = dt.net_kind;
+            } else {
+              const std::vector<ResolvedStructField>* fields = &vit->second.struct_fields;
+              const ResolvedStructField* matched = nullptr;
+              size_t pos = dot + 1;
+              while (pos <= dt.type_name.size()) {
+                const size_t next_dot = dt.type_name.find('.', pos);
+                const std::string_view seg =
+                    (next_dot == std::string::npos)
+                        ? std::string_view(dt.type_name).substr(pos)
+                        : std::string_view(dt.type_name).substr(pos, next_dot - pos);
+                matched = nullptr;
+                for (const ResolvedStructField& sf : *fields) {
+                  if (sf.name == seg) {
+                    matched = &sf;
+                    break;
+                  }
+                }
+                if (matched == nullptr) {
+                  break;
+                }
+                fields = &matched->sub_fields;
+                if (next_dot == std::string::npos) {
+                  break;
+                }
+                pos = next_dot + 1;
+              }
+              if (matched != nullptr) {
+                rt = ResolvedType{};
+                rt.kind = matched->sub_fields.empty() ? BaseTypeKind::kLogic
+                                                      : BaseTypeKind::kStructPacked;
+                rt.net_kind = dt.net_kind;
+                rt.width = matched->width;
+                rt.msb = (matched->width > 0) ? static_cast<int32_t>(matched->width - 1) : 0;
+                rt.lsb = 0;
+                rt.is_signed = matched->is_signed;
+                rt.is_packed = matched->is_packed;
+                rt.four_state = matched->four_state;
+                rt.packed_elem_width = matched->packed_elem_width;
+                rt.struct_fields = matched->sub_fields;
+              } else {
+                rt.width = 64;
+                rt.four_state = false;
+              }
+            }
           } else {
             rt.width = 64;
             rt.four_state = false;

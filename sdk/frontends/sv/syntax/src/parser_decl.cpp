@@ -643,21 +643,33 @@ Result<DataType> Parser::ParseDataType() {
     while (!AtEof() && !Check(TokenKind::kRBrace)) {
       const SourceLoc eloc = Peek().loc;
       SV_ASSIGN_OR_RETURN(std::string ename, ExpectIdent("enum member name"));
-      // IEEE 1800-2023 §6.19.2 enum name sequence / range: `step[10]`, `stop[11:13]`.
+      // IEEE 1800-2023 §6.19.2 enum name sequence / range: `step[10]`, `stop[11:13]`, `E[N]`,
+      // `E[1:N]`. Literal bounds expand immediately; parameterized expressions expand in sema.
       std::optional<std::pair<int64_t, int64_t>> seq_range;
+      ExprPtr range_start_expr;
+      ExprPtr range_end_expr;
       if (Match(TokenKind::kLBracket)) {
-        const Token t0 = Expect(TokenKind::kIntLiteral, "enum sequence bound").value_or(Token{});
-        if (!t0.Is(TokenKind::kIntLiteral)) {
-          return std::unexpected(
-              Error::Make(ErrorCode::kCompile, "expected integer in enum range", eloc));
-        }
-        const int64_t first_n = std::strtoll(t0.text.c_str(), nullptr, 10);
-        if (Match(TokenKind::kColon)) {
-          SV_ASSIGN_OR_RETURN(Token t1, Expect(TokenKind::kIntLiteral, "enum upper bound"));
+        const bool is_lit_single =
+            Check(TokenKind::kIntLiteral) && Peek(1).Is(TokenKind::kRBracket);
+        const bool is_lit_pair = Check(TokenKind::kIntLiteral) && Peek(1).Is(TokenKind::kColon) &&
+                                 Peek(2).Is(TokenKind::kIntLiteral) &&
+                                 Peek(3).Is(TokenKind::kRBracket);
+        if (is_lit_single) {
+          const Token t0 = Advance();
+          const int64_t first_n = std::strtoll(t0.text.c_str(), nullptr, 10);
+          seq_range = std::make_pair(int64_t{0}, first_n - 1);
+        } else if (is_lit_pair) {
+          const Token t0 = Advance();
+          Advance();  // ':'
+          const Token t1 = Advance();
+          const int64_t first_n = std::strtoll(t0.text.c_str(), nullptr, 10);
           const int64_t second_n = std::strtoll(t1.text.c_str(), nullptr, 10);
           seq_range = std::make_pair(first_n, second_n);
         } else {
-          seq_range = std::make_pair(int64_t{0}, first_n - 1);
+          SV_ASSIGN_OR_RETURN(range_start_expr, ParseExpr());
+          if (Match(TokenKind::kColon)) {
+            SV_ASSIGN_OR_RETURN(range_end_expr, ParseExpr());
+          }
         }
         SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
       }
@@ -674,6 +686,8 @@ Result<DataType> Parser::ParseDataType() {
           dt.enum_members.push_back(EnumMemberDecl{
               .name = ename + std::to_string(k),
               .value = first_elem ? std::move(val) : nullptr,
+              .range_start = nullptr,
+              .range_end = nullptr,
               .loc = eloc,
           });
           first_elem = false;
@@ -682,8 +696,13 @@ Result<DataType> Parser::ParseDataType() {
           }
         }
       } else {
-        dt.enum_members.push_back(
-            EnumMemberDecl{.name = std::move(ename), .value = std::move(val), .loc = eloc});
+        dt.enum_members.push_back(EnumMemberDecl{
+            .name = std::move(ename),
+            .value = std::move(val),
+            .range_start = std::move(range_start_expr),
+            .range_end = std::move(range_end_expr),
+            .loc = eloc,
+        });
       }
       if (!Match(TokenKind::kComma)) {
         break;

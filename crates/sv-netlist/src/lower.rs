@@ -74,9 +74,80 @@ pub(crate) struct DesignLowerer<'a> {
     pub cur_proc_root: Option<ProcRootInfo>,
     /// Enclosing `(instance, scope_prefix)` for each entry pushed to `builder.checks`.
     pub check_scopes: Vec<(InstanceId, String)>,
+    /// 1-based `(start_line, end_line)` spans per `design.files` index guarded by
+    /// `// synopsys translate_off`, `/* synthesis translate_off */`, or `` `pragma translate_off ``.
+    pub translate_off_lines: FxMap<u32, Vec<(u32, u32)>>,
+}
+
+/// Scans a SystemVerilog source buffer for synthesis `translate_off` / `synthesis_off`
+/// directive spans (comments or `` `pragma `` lines), returning 1-based inclusive line ranges.
+fn scan_translate_off_lines(src: &str) -> Vec<(u32, u32)> {
+    let mut ranges = Vec::new();
+    let mut off_start: Option<u32> = None;
+    for (idx, line) in src.lines().enumerate() {
+        let ln = (idx as u32) + 1;
+        let trimmed = line.trim();
+        let body = if let Some(rest) = trimmed.strip_prefix("//") {
+            rest.trim()
+        } else if let Some(rest) = trimmed.strip_prefix("/*") {
+            rest.split("*/").next().unwrap_or(rest).trim()
+        } else if let Some(rest) = trimmed.strip_prefix("`pragma") {
+            if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let kw = rest.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            match kw.as_str() {
+                "translate_off" | "synthesis_off" => {
+                    if off_start.is_none() {
+                        off_start = Some(ln);
+                    }
+                }
+                "translate_on" | "synthesis_on" => {
+                    if let Some(start) = off_start.take() {
+                        ranges.push((start, ln));
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        } else {
+            continue;
+        };
+        let mut words = body.split_whitespace();
+        let tool = words.next().unwrap_or("").to_ascii_lowercase();
+        let dir = words.next().unwrap_or("").to_ascii_lowercase();
+        if !matches!(tool.as_str(), "synopsys" | "synthesis" | "pragma" | "rtl_synthesis") {
+            continue;
+        }
+        match dir.as_str() {
+            "translate_off" | "synthesis_off" => {
+                if off_start.is_none() {
+                    off_start = Some(ln);
+                }
+            }
+            "translate_on" | "synthesis_on" => {
+                if let Some(start) = off_start.take() {
+                    ranges.push((start, ln));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = off_start {
+        ranges.push((start, u32::MAX));
+    }
+    ranges
 }
 
 impl<'a> DesignLowerer<'a> {
+    pub(crate) fn in_translate_off(&self, loc: Loc) -> bool {
+        if loc.file == 0 || loc.line == 0 {
+            return false;
+        }
+        self.translate_off_lines
+            .get(&loc.file)
+            .is_some_and(|spans| spans.iter().any(|&(s, e)| loc.line >= s && loc.line <= e))
+    }
     pub(crate) fn push_check(&mut self, inst_id: InstanceId, scope_prefix: &str, check: Check) {
         self.builder.checks.push(check);
         self.check_scopes.push((inst_id, scope_prefix.to_string()));
@@ -120,6 +191,28 @@ pub fn lower_design(trees: &[Tree], design: &ElaboratedDesign, config: &LowerCon
         proc_unrolled_asserts: Vec::new(),
         cur_proc_root: None,
         check_scopes: Vec::new(),
+        translate_off_lines: {
+            let mut map = FxMap::default();
+            for (fid, fname) in design.files.iter().enumerate() {
+                if fid == 0 || fname.is_empty() {
+                    continue;
+                }
+                'find_src: for t in trees {
+                    for (tfi, path) in t.files.iter().enumerate() {
+                        if path.to_string_lossy() == fname.as_str() {
+                            if let Some(src) = t.sources.get(tfi) {
+                                let spans = scan_translate_off_lines(src);
+                                if !spans.is_empty() {
+                                    map.insert(fid as u32, spans);
+                                }
+                            }
+                            break 'find_src;
+                        }
+                    }
+                }
+            }
+            map
+        },
     };
     if let Err(diag) = lowerer.mark_black_boxes(top_id) {
         return LowerOutcome::Error(vec![diag]);
@@ -570,6 +663,9 @@ impl<'a> DesignLowerer<'a> {
     fn alloc_symbol(&mut self, sid: SymbolId, is_top: bool) {
         {
             let sym = self.design.symbol(sid);
+            if !matches!(sym.kind, SymbolKind::Port { .. }) && self.in_translate_off(sym.loc) {
+                return;
+            }
             if let RtlType::NonSynthesizable(reason) = &sym.ty {
                 self.builder.err(sym.loc, format!("signal '{}' has non-synthesizable type '{reason}'", sym.full_path));
                 return;
@@ -840,6 +936,9 @@ impl<'a> DesignLowerer<'a> {
         // 1. Declaration initializers (`logic [3:0] q = 4'd1;`).
         for sid in syms {
             let sym = self.design.symbol(sid);
+            if !matches!(sym.kind, SymbolKind::Port { .. }) && self.in_translate_off(sym.loc) {
+                continue;
+            }
             if matches!(sym.kind, SymbolKind::Param { .. } | SymbolKind::Genvar) {
                 continue;
             }
@@ -890,6 +989,9 @@ impl<'a> DesignLowerer<'a> {
 
         // 2. `initial` blocks (`initial q = 4'd5;`, `initial begin ... end`).
         for item in items {
+            if self.in_translate_off(item.loc) {
+                continue;
+            }
             if item.kind == ElabItemKind::ProceduralBlock {
                 let t = &self.trees[item.tree];
                 let kw = own_first_tok(t, item.node).unwrap_or("");
@@ -1094,6 +1196,9 @@ impl<'a> DesignLowerer<'a> {
 
         // 2. Lower active items in this instance.
         for item in &items {
+            if self.in_translate_off(item.loc) {
+                continue;
+            }
             match item.kind {
                 ElabItemKind::ContinuousAssign => self.lower_continuous_assign(inst_id, item),
                 ElabItemKind::ProceduralBlock => self.lower_procedural_block(inst_id, item),
@@ -3785,6 +3890,7 @@ pub(crate) fn lower_external_property_on_netlist(
             proc_unrolled_asserts: Vec::new(),
             cur_proc_root: None,
             check_scopes: Vec::new(),
+            translate_off_lines: FxMap::default(),
         };
         lower_bound_property_exprs(
             arena_ref,

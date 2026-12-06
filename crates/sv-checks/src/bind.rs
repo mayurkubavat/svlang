@@ -269,18 +269,41 @@ impl Binder<'_> {
                 // `enum { A[2], B[3:4] }`: A0, A1, B3, B4.
                 Declarator if t.child(n, Dim).is_some() && t.child(n, Name).is_some() => {
                     if let (Some(x), Some(d)) = (t.child(n, Name).and_then(|x| last_ident(t, x)), t.child(n, Dim)) {
-                        let nums: Vec<i64> = t
-                            .token_range(d)
+                        let d_toks = t.token_range(d);
+                        let has_ident = d_toks
+                            .iter()
+                            .any(|&i| matches!(t.tokens[i as usize].kind, Kind::Identifier | Kind::EscapedIdentifier));
+                        let has_colon = d_toks.iter().any(|&i| &*t.tokens[i as usize].text == ":");
+                        let nums: Vec<i64> = d_toks
                             .iter()
                             .filter_map(|&i| t.tokens[i as usize].text.replace('_', "").parse().ok())
                             .collect();
-                        let range = match nums[..] {
-                            [n] => Some((0, n - 1)),
-                            [a, b] => Some((a.min(b), a.max(b))),
-                            _ => None,
+                        let range = if has_ident {
+                            None
+                        } else {
+                            match (has_colon, &nums[..]) {
+                                (false, &[n]) => Some((0, n - 1)),
+                                (true, &[a, b]) => Some((a.min(b), a.max(b))),
+                                _ => None,
+                            }
                         };
+                        let parent = self.parents[s.tree][n.0 as usize];
+                        let in_enum = parent != u32::MAX
+                            && t.kind(NodeId(parent)) == DataType
+                            && t.token_bounds(NodeId(parent))
+                                .is_some_and(|(f, _)| &*t.tokens[f as usize].text == "enum");
                         if let Some((lo, hi)) = range.filter(|(lo, hi)| hi - lo < 4096) {
                             names.extend((lo..=hi).map(|i| format!("{x}{i}")));
+                        } else if in_enum {
+                            // Parameterized enum range (e.g., `E_BASE[N]` or `E_HI[1:N]`, IEEE §6.19.2):
+                            // accept `<x><digits>` uses and leave exact range evaluation to elaboration.
+                            for u in self.uses.keys() {
+                                if let Some(suf) = u.strip_prefix(x.as_str()) {
+                                    if !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_digit()) {
+                                        names.insert(u.clone());
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -123,7 +123,9 @@ struct StructFieldDecl {
 
 struct EnumMemberDecl {
   std::string name;
-  ExprPtr value;  ///< Optional explicit initializer.
+  ExprPtr value;        ///< Optional explicit initializer.
+  ExprPtr range_start;  ///< Optional parameterized enum range `[N]` or `[lo:hi]` start (§6.19.2).
+  ExprPtr range_end;    ///< Optional parameterized enum range `[lo:hi]` end (null for `[N]`).
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -975,6 +977,7 @@ struct ClassDecl {
   std::vector<SubprogramDecl> methods;
   std::vector<ConstraintDecl> constraints;
   std::vector<CovergroupDecl> covergroups;
+  std::vector<ClassDecl> nested_classes;
   SourceLoc loc = SourceLoc::Unknown();
 };
 

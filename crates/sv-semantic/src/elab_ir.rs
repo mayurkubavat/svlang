@@ -634,6 +634,51 @@ impl Builder<'_> {
                     self.tree(arg).bare_text(arg.node).trim()
                 ))
             }
+            SyntaxKind::MemberExpr => {
+                let kids = self.children(arg);
+                if let Some(&base) = kids.first() {
+                    let toks = self.toks_of(arg);
+                    if let Some(&field_name) = toks.last() {
+                        let base_ty = self.rtl_type_of_type_op(base, scope, env, None, depth + 1);
+                        match base_ty {
+                            RtlType::PackedStruct { fields, .. } | RtlType::PackedUnion { fields, .. } => {
+                                if let Some(f) = fields.into_iter().find(|f| f.name == field_name) {
+                                    return f.ty;
+                                }
+                            }
+                            RtlType::UnpackedStruct { fields, .. } => {
+                                if let Some((_, fty)) = fields.into_iter().find(|(n, _)| n == field_name) {
+                                    return fty;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(sty) = self.signal_type(arg, scope, env, depth + 1) {
+                    return sty;
+                }
+                RtlType::NonSynthesizable(format!(
+                    "unknown or unsupported type 'type({})'",
+                    self.tree(arg).bare_text(arg.node).trim()
+                ))
+            }
+            SyntaxKind::SelectExpr => {
+                let kids = self.children(arg);
+                if let Some(&base) = kids.first() {
+                    let base_ty = self.rtl_type_of_type_op(base, scope, env, None, depth + 1);
+                    if let RtlType::UnpackedArray { elem, .. } = base_ty {
+                        return *elem;
+                    }
+                }
+                if let Some(sty) = self.signal_type(arg, scope, env, depth + 1) {
+                    return sty;
+                }
+                RtlType::NonSynthesizable(format!(
+                    "unknown or unsupported type 'type({})'",
+                    self.tree(arg).bare_text(arg.node).trim()
+                ))
+            }
             _ => {
                 if let Some(sty) = self.signal_type(arg, scope, env, depth + 1) {
                     return sty;

@@ -885,6 +885,24 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
     }
     return OkStatus();
   }
+  if (t.Is(TokenKind::kKwExtern)) {
+    // IEEE 1800-2023 §25.7.1 / §25.7.2: `extern [forkjoin] task/function prototype;` in interface.
+    Advance();  // 'extern'
+    if (CheckIdentKw("forkjoin")) {
+      Advance();
+    }
+    if (Check(TokenKind::kKwFunction) || Check(TokenKind::kKwTask)) {
+      SV_ASSIGN_OR_RETURN(SubprogramDecl sub,
+                          ParseSubprogramDecl(false, false, /*is_extern=*/true));
+      const SourceLoc loc = sub.loc;
+      items.push_back(ModuleItem{.node = std::move(sub), .loc = loc});
+      return OkStatus();
+    }
+    return std::unexpected(Error::Make(
+        ErrorCode::kCompile,
+        sv::Format("expected 'function' or 'task' after 'extern', got '{}'", Peek().text),
+        Peek().loc));
+  }
   if (t.Is(TokenKind::kKwFunction) || t.Is(TokenKind::kKwTask)) {
     SV_ASSIGN_OR_RETURN(SubprogramDecl sub, ParseSubprogramDecl(false, false, false));
     const SourceLoc loc = sub.loc;

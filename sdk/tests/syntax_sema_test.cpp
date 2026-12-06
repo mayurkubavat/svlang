@@ -1214,6 +1214,193 @@ endmodule
   }
 }
 
+void TestProtectDirectivesInterfacesTemplatesAndParamEnums() {
+  // 1. Protect envelopes (`pragma protect key_block/data_block, legacy `protect/`protected) +
+  //    vendor EDA directives + byte-exact lossless trivia round-trip.
+  const std::string protect_src = R"sv(
+`celldefine
+`suppress_faults
+`delay_mode_path
+`default_decay_time 10
+`uselib dir=./cells libext=.v
+module prot_m(input logic a, output logic y);
+`pragma protect begin_protected
+`pragma protect key_block
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A+/==
+`pragma protect data_block
+@@@not_valid_sv_syntax!!!$$$
+`pragma protect end_protected
+`protect
+  %%%legacy_blob###
+`endprotect
+`protected
+  ^^^legacy_blob2&&&
+`endprotected
+  assign y = a;
+endmodule
+`nosuppress_faults
+`endcelldefine
+)sv";
+  {
+    sv::syntax::SourceManager sm;
+    const uint32_t fid = sm.AddBuffer("prot_m.sv", protect_src);
+    auto lex_res = sv::syntax::LexBuffer(sm, fid, 0, 0, nullptr, {.capture_trivia = true});
+    EXPECT_TRUE(lex_res.has_value());
+    if (lex_res.has_value()) {
+      EXPECT_TRUE(sv::syntax::ReconstructSource(*lex_res) == protect_src);
+    }
+    sv::DiagnosticBag diags;
+    auto unit = sv::syntax::ParseSourceString(sm, "prot_m.sv", protect_src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+  }
+
+  // 2. Advanced interfaces: extern forkjoin task, modport import/export prototypes,
+  //    hierarchical task bus.write_data, nested interface.
+  const std::string if_src = R"sv(
+interface bus_if #(parameter int W = 8) (input logic clk);
+  typedef logic [W-1:0] word_t;
+  word_t data;
+  extern forkjoin task broadcast(input int id);
+  function word_t read_data(input int idx);
+    return data + idx[W-1:0];
+  endfunction
+  interface inner_if;
+    logic ready;
+  endinterface
+  inner_if u_inner();
+  modport master (
+    output data,
+    import function word_t read_data(input int idx),
+    export task write_data(input int idx, input word_t val),
+    import broadcast
+  );
+endinterface
+module m_impl (bus_if.master bus);
+  task bus.write_data(input int idx, input logic [7:0] val);
+    $display("%0d %h", idx, val);
+  endtask
+endmodule
+module top_if(input logic clk);
+  bus_if #(8) b(.clk(clk));
+  m_impl u(.bus(b.master));
+endmodule
+)sv";
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto unit = sv::syntax::ParseSourceString(sm, "if_adv.sv", if_src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_if";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*unit, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+    }
+  }
+
+  // 3. Parameterized class templates (nested parameterized class, out-of-body Box#(T,N)::at,
+  //    chained scoped extends) + parameterized enum name ranges + member type(in_h.pay.bytes.hi).
+  const std::string tpl_enum_src = R"sv(
+package p_tpl;
+  class Base #(type T = int);
+    T v;
+  endclass
+  class Box #(type T = int, parameter int N = 4);
+    typedef T elem_t;
+    T items[N];
+    extern function elem_t at(int idx);
+    class Inner #(type U = logic [N-1:0]);
+      U data;
+    endclass
+  endclass
+  function Box::elem_t Box#(T, N)::at(int idx);
+    return items[idx];
+  endfunction
+  class Sub #(type T = int) extends p_tpl::Base#(T);
+  endclass
+  typedef union packed {
+    logic [15:0] raw;
+    struct packed {
+      logic [7:0] hi;
+      logic [7:0] lo;
+    } bytes;
+  } pay_u;
+  typedef struct packed {
+    logic [2:0] st;
+    pay_u       pay;
+  } hdr_s;
+endpackage
+
+module top_tpl #(parameter int N = 3) (
+  input  p_tpl::hdr_s in_h,
+  output logic [7:0]  hi_o
+);
+  typedef enum logic [3:0] {
+    E_BASE[N] = 4'd0,
+    E_HI[1:N] = 4'd8
+  } param_e;
+
+  localparam int V_B0 = E_BASE0;
+  localparam int V_B2 = E_BASE2;
+  localparam int V_H1 = E_HI1;
+  localparam int V_H3 = E_HI3;
+
+  type(in_h.pay.bytes.hi) hi_pipe;
+  assign hi_o = hi_pipe;
+endmodule
+)sv";
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto unit = sv::syntax::ParseSourceString(sm, "tpl_enum.sv", tpl_enum_src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_tpl";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*unit, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value()) {
+        const auto& root = elab->roots.at(0);
+        auto param_i64 = [&](std::string_view pname) -> int64_t {
+          const auto it = root.params.find(std::string(pname));
+          EXPECT_TRUE(it != root.params.end());
+          if (it == root.params.end()) {
+            return -1;
+          }
+          const auto* lv = std::get_if<sv::Logic4>(&it->second);
+          EXPECT_TRUE(lv != nullptr);
+          return (lv != nullptr) ? static_cast<int64_t>(lv->ToU64().value_or(0)) : -1;
+        };
+        EXPECT_TRUE(param_i64("V_B0") == int64_t{0});
+        EXPECT_TRUE(param_i64("V_B2") == int64_t{2});
+        EXPECT_TRUE(param_i64("V_H1") == int64_t{8});
+        EXPECT_TRUE(param_i64("V_H3") == int64_t{10});
+
+        const sv::sema::ElaboratedSignal* hi_pipe = nullptr;
+        for (const auto& s : root.signals) {
+          if (s.name == "hi_pipe") {
+            hi_pipe = &s;
+            break;
+          }
+        }
+        EXPECT_TRUE(hi_pipe != nullptr);
+        if (hi_pipe != nullptr) {
+          EXPECT_TRUE(hi_pipe->type.width == 8u);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1231,6 +1418,7 @@ int main() {
   TestTier1ConformanceConstructs();
   TestNonAnsiBodyParamOverrides();
   TestTier2NegativeSemanticChecks();
+  TestProtectDirectivesInterfacesTemplatesAndParamEnums();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

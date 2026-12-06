@@ -308,9 +308,23 @@ Result<DataType> Parser::ParseTypeOpDataType() {
   } else if (Match(TokenKind::kKwThis)) {
     dt.kind = BaseTypeKind::kNamed;
     dt.type_name = "this";
-  } else if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kRParen)) {
-    dt.kind = BaseTypeKind::kNamed;
-    dt.type_name = Advance().text;
+  } else if (Check(TokenKind::kIdent)) {
+    size_t la = 1;
+    while (Peek(la).Is(TokenKind::kDot) && Peek(la + 1).Is(TokenKind::kIdent)) {
+      la += 2;
+    }
+    if (Peek(la).Is(TokenKind::kRParen)) {
+      dt.kind = BaseTypeKind::kNamed;
+      dt.type_name = Advance().text;
+      while (Match(TokenKind::kDot)) {
+        dt.type_name.push_back('.');
+        dt.type_name += Advance().text;
+      }
+    } else {
+      SV_ASSIGN_OR_RETURN(ExprPtr ignored_expr, ParseExpr());
+      (void)ignored_expr;
+      dt.kind = BaseTypeKind::kLogic;
+    }
   } else {
     SV_ASSIGN_OR_RETURN(ExprPtr ignored_expr, ParseExpr());
     (void)ignored_expr;

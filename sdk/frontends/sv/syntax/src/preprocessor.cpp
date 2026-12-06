@@ -234,6 +234,71 @@ size_t FindDanglingBasedPrefix(std::string_view text, size_t chunk_start, size_t
   return p;
 }
 
+bool HasProtectBlockKeyword(std::string_view rest) noexcept {
+  // Check first identifier is `protect`, then check if any subsequent identifier token
+  // on the line is `key_block`, `data_block`, or `digest_block` (IEEE 1800-2023 §34).
+  size_t i = 0;
+  auto next_ident = [&]() -> std::string_view {
+    while (i < rest.size() && !IsIdentStart(rest[i])) {
+      ++i;
+    }
+    const size_t start = i;
+    while (i < rest.size() && IsIdentCont(rest[i])) {
+      ++i;
+    }
+    return rest.substr(start, i - start);
+  };
+  if (next_ident() != "protect") {
+    return false;
+  }
+  while (i < rest.size()) {
+    const std::string_view tok = next_ident();
+    if (tok == "key_block" || tok == "data_block" || tok == "digest_block") {
+      return true;
+    }
+  }
+  return false;
+}
+
+void SkipProtectedPayload(std::string_view text, size_t& pos, std::string_view stop_directive,
+                          bool consume_stop) noexcept {
+  while (pos < text.size()) {
+    const size_t line_start = pos;
+    size_t p = line_start;
+    while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r')) {
+      ++p;
+    }
+    if (p < text.size() && text[p] == '`') {
+      const size_t tick = p;
+      ++p;
+      const size_t id_start = p;
+      while (p < text.size() && IsIdentCont(text[p])) {
+        ++p;
+      }
+      if (text.substr(id_start, p - id_start) == stop_directive) {
+        if (consume_stop) {
+          while (p < text.size() && text[p] != '\n') {
+            ++p;
+          }
+          if (p < text.size() && text[p] == '\n') {
+            ++p;
+          }
+          pos = p;
+        } else {
+          pos = tick;
+        }
+        return;
+      }
+    }
+    while (pos < text.size() && text[pos] != '\n') {
+      ++pos;
+    }
+    if (pos < text.size() && text[pos] == '\n') {
+      ++pos;
+    }
+  }
+}
+
 }  // namespace
 
 Preprocessor::Preprocessor(SourceManager& sources, PreprocessOptions options)
@@ -846,7 +911,8 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   // Inactive branch: ignore all remaining directives.
   if (!IsActive()) {
     if (name == "define" || name == "include" || name == "timescale" || name == "undef" ||
-        name == "default_nettype" || name == "line" || name == "pragma") {
+        name == "default_nettype" || name == "line" || name == "pragma" || name == "uselib" ||
+        name == "default_decay_time" || name == "default_trireg_strength") {
       (void)ReadLogicalLine(text, pos);
     }
     return OkStatus();
@@ -880,7 +946,30 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
     default_nettype_ = "wire";
     return OkStatus();
   }
-  if (name == "celldefine" || name == "endcelldefine") {
+  if (name == "celldefine" || name == "endcelldefine" || name == "delay_mode_distributed" ||
+      name == "delay_mode_path" || name == "delay_mode_unit" || name == "delay_mode_zero" ||
+      name == "suppress_faults" || name == "nosuppress_faults" || name == "enable_portfaults" ||
+      name == "disable_portfaults" || name == "accelerate" || name == "noaccelerate" ||
+      name == "expand_vectornets" || name == "noexpand_vectornets" ||
+      name == "autoexpand_vectornets") {
+    return OkStatus();
+  }
+  if (name == "uselib" || name == "default_decay_time" || name == "default_trireg_strength") {
+    (void)ReadLogicalLine(text, pos);
+    return OkStatus();
+  }
+  if (name == "protect") {
+    (void)ReadLogicalLine(text, pos);
+    SkipProtectedPayload(text, pos, "endprotect", /*consume_stop=*/true);
+    return OkStatus();
+  }
+  if (name == "protected") {
+    (void)ReadLogicalLine(text, pos);
+    SkipProtectedPayload(text, pos, "endprotected", /*consume_stop=*/true);
+    return OkStatus();
+  }
+  if (name == "endprotect" || name == "endprotected") {
+    (void)ReadLogicalLine(text, pos);
     return OkStatus();
   }
   if (name == "line") {
@@ -898,6 +987,9 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
     if (trimmed.empty() || !IsIdentStart(trimmed[0])) {
       return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
                         "expected pragma_name identifier after `pragma", loc, 7);
+    }
+    if (HasProtectBlockKeyword(trimmed)) {
+      SkipProtectedPayload(text, pos, "pragma", /*consume_stop=*/false);
     }
     return OkStatus();
   }

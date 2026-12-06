@@ -280,6 +280,16 @@ const LINE_DIRECTIVES: &[&str] = &[
     "endprotect",
     "protected",
     "endprotected",
+    "suppress_faults",
+    "nosuppress_faults",
+    "enable_portfaults",
+    "disable_portfaults",
+    "accelerate",
+    "noaccelerate",
+    "expand_vectornets",
+    "noexpand_vectornets",
+    "autoexpand_vectornets",
+    "uselib",
 ];
 
 fn empty() -> Arc<str> {
@@ -671,6 +681,20 @@ impl Preprocessor {
         }
     }
 
+    fn skip_protected_payload(&mut self, stop_directive: &str, consume_stop: bool) {
+        let needle = format!("`{stop_directive}");
+        while let Some(tok) = self.raw_peek() {
+            if tok.kind == Kind::Directive && *tok.text == *needle {
+                if consume_stop {
+                    self.raw_next();
+                    self.rest_of_line();
+                }
+                return;
+            }
+            self.raw_next();
+        }
+    }
+
     /// Arguments of the directives that are checked and dropped. Those
     /// without arguments leave the rest of the line to the parser, as
     /// Slang does.
@@ -683,7 +707,27 @@ impl Preprocessor {
             | "delay_mode_distributed"
             | "delay_mode_path"
             | "delay_mode_unit"
-            | "delay_mode_zero" => {}
+            | "delay_mode_zero"
+            | "suppress_faults"
+            | "nosuppress_faults"
+            | "enable_portfaults"
+            | "disable_portfaults"
+            | "accelerate"
+            | "noaccelerate"
+            | "expand_vectornets"
+            | "noexpand_vectornets"
+            | "autoexpand_vectornets" => {}
+            "protect" => {
+                self.rest_of_line();
+                self.skip_protected_payload("endprotect", true);
+            }
+            "protected" => {
+                self.rest_of_line();
+                self.skip_protected_payload("endprotected", true);
+            }
+            "endprotect" | "endprotected" => {
+                self.rest_of_line();
+            }
             "default_nettype" | "default_decay_time" | "default_trireg_strength" => {
                 if self.line_next().is_none() {
                     self.diag(d.origin, format!("`{name} needs a value"));
@@ -698,6 +742,11 @@ impl Preprocessor {
                 let rest = self.rest_of_line();
                 if !rest.first().is_some_and(|t| matches!(t.kind, Kind::Identifier | Kind::Keyword)) {
                     self.diag(d.origin, "`pragma needs a name".into());
+                } else if rest.first().is_some_and(|t| &*t.text == "protect")
+                    && rest[1..].iter().any(|t| matches!(&*t.text, "key_block" | "data_block" | "digest_block"))
+                {
+                    // IEEE 1800-2023 Clause 34: skip raw encoded payload lines until the next `pragma.
+                    self.skip_protected_payload("pragma", false);
                 }
             }
             "line" => {

@@ -713,7 +713,7 @@ fn ieee1800_2023_conformance_suite_positive_and_negative() {
         .filter(|p| p.extension().is_some_and(|ext| ext == "sv"))
         .collect();
     pos_files.sort();
-    assert_eq!(pos_files.len(), 9);
+    assert_eq!(pos_files.len(), 14);
     for path in &pos_files {
         let name = path.file_name().unwrap().to_str().unwrap();
         let comp = Driver::new().add_file(path).compile().expect("positive 2023 file must compile");
@@ -735,6 +735,22 @@ fn ieee1800_2023_conformance_suite_positive_and_negative() {
             match comp.lower_netlist(&LowerConfig::default()) {
                 LowerOutcome::Lowered(nl) => {
                     assert_eq!(nl.properties.len(), 11, "expected 11 SVA properties on {name}");
+                }
+                other => panic!("expected Lowered on {name}, got {other:?}"),
+            }
+        } else if name == "protect_envelopes_and_pragmas.sv" {
+            match comp.lower_netlist(&LowerConfig::default()) {
+                LowerOutcome::Lowered(nl) => {
+                    assert_eq!(nl.outputs.len(), 1, "expected 1 output on {name}");
+                    let dump = nl.dump();
+                    assert!(!dump.contains("undriven"), "translate_off must not swallow always_comb:\n{dump}");
+                }
+                other => panic!("expected Lowered on {name}, got {other:?}"),
+            }
+        } else if name == "vendor_eda_directives.sv" {
+            match comp.lower_netlist(&LowerConfig::default()) {
+                LowerOutcome::Lowered(nl) => {
+                    assert_eq!(nl.outputs.len(), 1, "expected 1 output on {name}");
                 }
                 other => panic!("expected Lowered on {name}, got {other:?}"),
             }
@@ -1518,4 +1534,59 @@ endmodule
     assert_eq!(output_const(&nl, "out_b"), Some(0x55));
     assert_eq!(output_const(&nl, "out_nested"), Some(0x3C));
     assert_eq!(output_const(&nl, "out_arr_def"), Some(0x55));
+}
+
+#[test]
+fn param_enum_ranges_and_member_type_op_lower_exact_values_and_widths() {
+    let src = r#"
+package p_mix;
+  typedef union packed {
+    logic [15:0] raw;
+    struct packed {
+      logic [7:0] hi;
+      logic [7:0] lo;
+    } bytes;
+  } pay_u;
+  typedef struct packed {
+    logic [2:0] st;
+    pay_u       pay;
+  } hdr_s;
+endpackage
+
+module leaf #(parameter type T = logic) (input T a, output T b);
+  assign b = a;
+endmodule
+
+module top #(parameter int N = 3) (
+  input  p_mix::hdr_s in_h,
+  output logic [7:0]  hi_o,
+  output logic [3:0]  e0_o,
+  output logic [3:0]  e2_o,
+  output logic [3:0]  h1_o,
+  output logic [3:0]  h3_o
+);
+  typedef enum logic [3:0] {
+    E_BASE[N] = 4'd0,
+    E_HI[1:N] = 4'd8
+  } param_e;
+
+  type(in_h.pay.bytes.hi) hi_pipe;
+  leaf #(type(in_h.pay.bytes.hi)) u_leaf (.a(in_h.pay.bytes.hi), .b(hi_pipe));
+
+  assign hi_o = hi_pipe;
+  assign e0_o = E_BASE0;
+  assign e2_o = E_BASE2;
+  assign h1_o = E_HI1;
+  assign h3_o = E_HI3;
+endmodule
+"#;
+    let comp = Compilation::from_source("param_enum_member_type.sv", src);
+    assert!(comp.diagnostics().is_empty(), "diags: {:?}", comp.diagnostics());
+    let nl = lowered("param_enum_member_type.sv", src);
+    assert_eq!(output_const(&nl, "e0_o"), Some(0));
+    assert_eq!(output_const(&nl, "e2_o"), Some(2));
+    assert_eq!(output_const(&nl, "h1_o"), Some(8));
+    assert_eq!(output_const(&nl, "h3_o"), Some(10));
+    let hi_port = nl.outputs.iter().find(|p| p.name == "hi_o").expect("hi_o port");
+    assert_eq!(hi_port.width, 8);
 }
