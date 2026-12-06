@@ -21,15 +21,16 @@ preferred-citation:
   doi: 10.21203/rs.3.rs-11813840/v1
   url: "https://www.researchsquare.com/article/rs-11813840/v1"
 references:
-  - type: report
-    title: "InFormal: An Open-Source Formal Property Verifier for SystemVerilog with Checked Verdicts"
+  - type: article
+    title: "InFormal: An Open-Source Formal Verifier for SystemVerilog"
     authors:
       - family-names: Kubavat
         given-names: Mayur
         affiliation: Independent Researcher
     year: 2026
-    month: 11
-    institution:
-      name: Zenodo
-    doi: 10.5281/zenodo.24261270
-    url: "https://doi.org/10.5281/zenodo.24261270"
+    month: 12
+    identifiers:
+      - type: other
+        value: "arXiv:2612.05161"
+    doi: 10.48550/arXiv.2612.05161
+    url: "https://arxiv.org/abs/2612.05161"

@@ -183,17 +183,17 @@ If you use the Rust `svlang` / `svlang-lint` compiler and linter, please cite:
 
 svlang is also the front end of InFormal, described in:
 
-> M. Kubavat, "InFormal: An Open-Source Formal Property Verifier for SystemVerilog with Checked Verdicts," technical report, Zenodo, Nov. 2026. doi: [10.5281/zenodo.24261270](https://doi.org/10.5281/zenodo.24261270)
+> M. Kubavat, "InFormal: An Open-Source Formal Verifier for SystemVerilog," arXiv preprint [arXiv:2612.05161](https://arxiv.org/abs/2612.05161), Dec. 2026.
 
 ```bibtex
-@techreport{kubavat2026informal,
-  author      = {Kubavat, Mayur},
-  title       = {{InFormal}: An Open-Source Formal Property Verifier for {SystemVerilog} with Checked Verdicts},
-  institution = {Zenodo},
-  year        = {2026},
-  month       = nov,
-  doi         = {10.5281/zenodo.24261270},
-  url         = {https://doi.org/10.5281/zenodo.24261270}
+@misc{kubavat2026informal,
+  author       = {Kubavat, Mayur},
+  title        = {{InFormal}: An Open-Source Formal Verifier for {SystemVerilog}},
+  howpublished = {arXiv:2612.05161},
+  year         = {2026},
+  month        = dec,
+  doi          = {10.48550/arXiv.2612.05161},
+  url          = {https://arxiv.org/abs/2612.05161}
 }
 ```
 
