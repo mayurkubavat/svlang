@@ -286,6 +286,131 @@ endmodule
   }
 }
 
+void TestAsyncResetCondPolaritySoundness() {
+  auto make_negedge_src = [](std::string_view cond) {
+    std::string src = R"sv(
+module dff_arst (
+  input  logic       clk,
+  input  logic       rst_n,
+  input  logic       other,
+  input  logic [7:0] d,
+  output logic [7:0] q
+);
+  always_ff @(posedge clk or negedge rst_n) begin
+    if ()sv";
+    src.append(cond);
+    src.append(R"sv() q <= 8'd0;
+    else q <= d;
+  end
+endmodule
+)sv");
+    return src;
+  };
+
+  // Golden active-low async reset: must match fast path with active_high = false.
+  const auto nl_golden = CompileToNetlist(make_negedge_src("!rst_n"));
+  EXPECT_TRUE(nl_golden.has_value());
+  if (!nl_golden.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(nl_golden->states.size() == 1u);
+  EXPECT_TRUE(nl_golden->states[0].async_reset.has_value());
+  EXPECT_TRUE(!nl_golden->states[0].async_reset->active_high);
+  const auto btor_golden = sv::ir_rtl::EmitBtor2(*nl_golden);
+  EXPECT_TRUE(btor_golden.has_value());
+  if (!btor_golden.has_value()) {
+    return;
+  }
+
+  // Equivalent active-low idioms must match the same AsyncReset fast path.
+  for (const std::string_view eq_cond : {"~rst_n", "rst_n == 1'b0", "1'b0 == rst_n",
+                                         "rst_n === 1'b0", "rst_n != 1'b1", "1'b1 !== rst_n"}) {
+    const auto nl_eq = CompileToNetlist(make_negedge_src(eq_cond));
+    EXPECT_TRUE(nl_eq.has_value());
+    if (nl_eq.has_value()) {
+      EXPECT_TRUE(nl_eq->states.size() == 1u);
+      EXPECT_TRUE(nl_eq->states[0].async_reset.has_value());
+      EXPECT_TRUE(!nl_eq->states[0].async_reset->active_high);
+      const auto btor_eq = sv::ir_rtl::EmitBtor2(*nl_eq);
+      EXPECT_TRUE(btor_eq.has_value() && *btor_eq == *btor_golden);
+    }
+  }
+
+  // Polarity-flipped `if (rst_n)` under `negedge rst_n`: must NOT take AsyncReset fast path
+  // and must produce a different BTOR2 output than golden.
+  const auto nl_flipped = CompileToNetlist(make_negedge_src("rst_n"));
+  EXPECT_TRUE(nl_flipped.has_value());
+  if (nl_flipped.has_value()) {
+    EXPECT_TRUE(nl_flipped->states.size() == 1u);
+    EXPECT_TRUE(!nl_flipped->states[0].async_reset.has_value());
+    const auto btor_flipped = sv::ir_rtl::EmitBtor2(*nl_flipped);
+    EXPECT_TRUE(btor_flipped.has_value());
+    EXPECT_TRUE(btor_flipped.has_value() && *btor_flipped != *btor_golden);
+  }
+
+  // Constant-forced `if (1'b1)` and `if (1'b0)` must produce distinct BTOR2 outputs from golden.
+  const auto nl_const1 = CompileToNetlist(make_negedge_src("1'b1"));
+  const auto nl_const0 = CompileToNetlist(make_negedge_src("1'b0"));
+  EXPECT_TRUE(nl_const1.has_value());
+  EXPECT_TRUE(nl_const0.has_value());
+  if (nl_const1.has_value() && nl_const0.has_value()) {
+    EXPECT_TRUE(!nl_const1->states[0].async_reset.has_value());
+    EXPECT_TRUE(!nl_const0->states[0].async_reset.has_value());
+    const auto btor_const1 = sv::ir_rtl::EmitBtor2(*nl_const1);
+    const auto btor_const0 = sv::ir_rtl::EmitBtor2(*nl_const0);
+    EXPECT_TRUE(btor_const1.has_value() && *btor_const1 != *btor_golden);
+    EXPECT_TRUE(btor_const0.has_value() && *btor_const0 != *btor_golden);
+    EXPECT_TRUE(btor_const1.has_value() && btor_const0.has_value() && *btor_const1 != *btor_const0);
+  }
+
+  // Unrelated signal `if (other)` must NOT hijack async reset.
+  const auto nl_other = CompileToNetlist(make_negedge_src("other"));
+  EXPECT_TRUE(nl_other.has_value());
+  if (nl_other.has_value()) {
+    EXPECT_TRUE(!nl_other->states[0].async_reset.has_value());
+    const auto btor_other = sv::ir_rtl::EmitBtor2(*nl_other);
+    EXPECT_TRUE(btor_other.has_value() && *btor_other != *btor_golden);
+  }
+
+  // Active-high `posedge rst` golden vs polarity-flipped `!rst`.
+  const auto nl_pos_golden = CompileToNetlist(R"sv(
+module dff_arst_hi (
+  input  logic       clk,
+  input  logic       rst,
+  input  logic [7:0] d,
+  output logic [7:0] q
+);
+  always_ff @(posedge clk or posedge rst) begin
+    if (rst) q <= 8'd0;
+    else q <= d;
+  end
+endmodule
+)sv");
+  const auto nl_pos_flipped = CompileToNetlist(R"sv(
+module dff_arst_hi (
+  input  logic       clk,
+  input  logic       rst,
+  input  logic [7:0] d,
+  output logic [7:0] q
+);
+  always_ff @(posedge clk or posedge rst) begin
+    if (!rst) q <= 8'd0;
+    else q <= d;
+  end
+endmodule
+)sv");
+  EXPECT_TRUE(nl_pos_golden.has_value() && nl_pos_flipped.has_value());
+  if (nl_pos_golden.has_value() && nl_pos_flipped.has_value()) {
+    EXPECT_TRUE(nl_pos_golden->states[0].async_reset.has_value());
+    EXPECT_TRUE(nl_pos_golden->states[0].async_reset->active_high);
+    EXPECT_TRUE(!nl_pos_flipped->states[0].async_reset.has_value());
+    const auto btor_pos_golden = sv::ir_rtl::EmitBtor2(*nl_pos_golden);
+    const auto btor_pos_flipped = sv::ir_rtl::EmitBtor2(*nl_pos_flipped);
+    EXPECT_TRUE(btor_pos_golden.has_value() && btor_pos_flipped.has_value() &&
+                *btor_pos_golden != *btor_pos_flipped);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -293,6 +418,7 @@ int main() {
   TestMemoryBlastAndPassManager();
   TestFailClosedChecks();
   TestForeachCastAndTypedPatternLowering();
+  TestAsyncResetCondPolaritySoundness();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_ir_rtl_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

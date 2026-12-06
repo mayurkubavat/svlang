@@ -1112,10 +1112,118 @@ class RtlLowerer {
     return OkStatus();
   }
 
+  bool SameResetTargetExpr(const sema::ElaboratedInstance& inst, const Expr* a,
+                           const Expr* b) const {
+    if (a == nullptr || b == nullptr) {
+      return false;
+    }
+    if (const auto* ia = std::get_if<IdentExpr>(&a->node); ia != nullptr) {
+      const auto* ib = std::get_if<IdentExpr>(&b->node);
+      return ib != nullptr && ia->package_scope == ib->package_scope && ia->name == ib->name &&
+             ia->scope_chain.empty() && ib->scope_chain.empty();
+    }
+    if (const auto* ma = std::get_if<MemberExpr>(&a->node); ma != nullptr) {
+      const auto* mb = std::get_if<MemberExpr>(&b->node);
+      return mb != nullptr && ma->member == mb->member &&
+             SameResetTargetExpr(inst, ma->base.get(), mb->base.get());
+    }
+    if (const auto* xa = std::get_if<IndexExpr>(&a->node); xa != nullptr) {
+      const auto* xb = std::get_if<IndexExpr>(&b->node);
+      if (xb == nullptr || !SameResetTargetExpr(inst, xa->base.get(), xb->base.get())) {
+        return false;
+      }
+      const auto ca = TryEvalConstI64(inst, xa->index.get());
+      const auto cb = TryEvalConstI64(inst, xb->index.get());
+      return ca.has_value() && cb.has_value() && *ca == *cb;
+    }
+    return false;
+  }
+
+  static std::optional<bool> TryMatchBoolLiteral(const Expr* e) {
+    if (e == nullptr) {
+      return std::nullopt;
+    }
+    if (const auto* lit = std::get_if<IntLiteralExpr>(&e->node); lit != nullptr) {
+      const auto lv = Logic4::ParseSvLiteral(lit->raw);
+      if (!lv.has_value() || !lv->IsKnown()) {
+        return std::nullopt;
+      }
+      const auto u64 = lv->ToU64();
+      if (!u64.has_value()) {
+        return std::nullopt;
+      }
+      if (*u64 == 0u) {
+        return false;
+      }
+      if (*u64 == 1u) {
+        return true;
+      }
+    }
+    return std::nullopt;
+  }
+
+  bool MatchesAsyncResetCond(const sema::ElaboratedInstance& inst, const Expr* cond,
+                             const Expr* rst_expr, bool expected_active_high) const {
+    if (cond == nullptr || rst_expr == nullptr) {
+      return false;
+    }
+    bool active_high = true;
+    const Expr* cur = cond;
+    while (cur != nullptr) {
+      if (SameResetTargetExpr(inst, cur, rst_expr)) {
+        return active_high == expected_active_high;
+      }
+      if (const auto* u = std::get_if<UnaryExpr>(&cur->node); u != nullptr) {
+        if (u->op == UnaryOp::kLogNot || u->op == UnaryOp::kBitNot) {
+          active_high = !active_high;
+          cur = u->operand.get();
+          continue;
+        }
+        if (u->op == UnaryOp::kRedOr) {
+          cur = u->operand.get();
+          continue;
+        }
+        return false;
+      }
+      if (const auto* b = std::get_if<BinaryExpr>(&cur->node); b != nullptr) {
+        const bool is_eq = (b->op == BinaryOp::kEq || b->op == BinaryOp::kCaseEq);
+        const bool is_neq = (b->op == BinaryOp::kNeq || b->op == BinaryOp::kCaseNeq);
+        if (!is_eq && !is_neq) {
+          return false;
+        }
+        if (const auto rbit = TryMatchBoolLiteral(b->rhs.get()); rbit.has_value()) {
+          const bool branch_high = is_eq ? *rbit : !*rbit;
+          if (!branch_high) {
+            active_high = !active_high;
+          }
+          cur = b->lhs.get();
+          continue;
+        }
+        if (const auto lbit = TryMatchBoolLiteral(b->lhs.get()); lbit.has_value()) {
+          const bool branch_high = is_eq ? *lbit : !*lbit;
+          if (!branch_high) {
+            active_high = !active_high;
+          }
+          cur = b->rhs.get();
+          continue;
+        }
+        return false;
+      }
+      return false;
+    }
+    return false;
+  }
+
   Status LowerClockedProcess(const sema::ElaboratedInstance& inst, const ProcessDecl& proc) {
+    struct AsyncResetEvent {
+      ValueId signal = ValueId::Invalid();
+      bool active_high = false;
+      const Expr* expr = nullptr;
+    };
+
     const Stmt* body = proc.body.get();
     std::optional<ClockSpec> clk;
-    std::optional<std::pair<ValueId, bool>> async_rst_sig;  // (signal, active_high)
+    std::optional<AsyncResetEvent> async_rst_sig;
 
     if (body != nullptr) {
       if (const auto* ec = std::get_if<EventCtrlStmt>(&body->node); ec != nullptr) {
@@ -1129,7 +1237,11 @@ class RtlLowerer {
           if (!clk.has_value()) {
             clk = ClockSpec{.signal = sig1, .edge = edge};
           } else {
-            async_rst_sig = std::make_pair(sig1, edge == Edge::kPosedge);
+            async_rst_sig = AsyncResetEvent{
+                .signal = sig1,
+                .active_high = (edge == Edge::kPosedge),
+                .expr = term.expr.get(),
+            };
           }
         }
         body = ec->body.get();
@@ -1149,40 +1261,44 @@ class RtlLowerer {
     }
 
     // Detect standard async-reset `if (rst) ... else ...` wrapper when sensitivity list has 2
-    // edges.
+    // edges AND `if` condition matches the async-reset signal with matching polarity.
     if (async_rst_sig.has_value() && body != nullptr) {
       const Stmt* inner = body;
       if (const auto* blk = std::get_if<BlockStmt>(&inner->node);
           blk != nullptr && blk->stmts.size() == 1) {
         inner = blk->stmts[0].get();
       }
-      if (const auto* ifs = std::get_if<IfStmt>(&inner->node);
-          ifs != nullptr && ifs->then_branch != nullptr && ifs->else_branch != nullptr) {
-        std::unordered_map<std::string, ValueId> rst_env = env;
-        std::unordered_map<std::string, ValueId> sync_env = env;
-        const ValueId one = nl_.AddConstU64(1, 1, false, proc.loc);
-        SV_RETURN_IF_ERROR(ExecStmt(inst, ifs->then_branch.get(), one, rst_env, true, clk));
-        SV_RETURN_IF_ERROR(ExecStmt(inst, ifs->else_branch.get(), one, sync_env, true, clk));
-        for (const std::string& t : targets) {
-          const std::string key = ResolveScopedKey(inst, t);
-          auto it = signals_.find(key);
-          if (it == signals_.end()) {
-            continue;
+      if (inner != nullptr) {
+        if (const auto* ifs = std::get_if<IfStmt>(&inner->node);
+            ifs != nullptr && ifs->then_branch != nullptr && ifs->else_branch != nullptr &&
+            MatchesAsyncResetCond(inst, ifs->cond.get(), async_rst_sig->expr,
+                                  async_rst_sig->active_high)) {
+          std::unordered_map<std::string, ValueId> rst_env = env;
+          std::unordered_map<std::string, ValueId> sync_env = env;
+          const ValueId one = nl_.AddConstU64(1, 1, false, proc.loc);
+          SV_RETURN_IF_ERROR(ExecStmt(inst, ifs->then_branch.get(), one, rst_env, true, clk));
+          SV_RETURN_IF_ERROR(ExecStmt(inst, ifs->else_branch.get(), one, sync_env, true, clk));
+          for (const std::string& t : targets) {
+            const std::string key = ResolveScopedKey(inst, t);
+            auto it = signals_.find(key);
+            if (it == signals_.end()) {
+              continue;
+            }
+            const auto sid = it->second.state_id;
+            if (!sid.has_value()) {
+              continue;
+            }
+            State& st = nl_.states[sid->Index()];
+            st.clock = clk;
+            st.next = nl_.Resize(sync_env[key], st.width, st.is_signed, proc.loc);
+            st.async_reset = AsyncReset{
+                .signal = async_rst_sig->signal,
+                .active_high = async_rst_sig->active_high,
+                .value = nl_.Resize(rst_env[key], st.width, st.is_signed, proc.loc),
+            };
           }
-          const auto sid = it->second.state_id;
-          if (!sid.has_value()) {
-            continue;
-          }
-          State& st = nl_.states[sid->Index()];
-          st.clock = clk;
-          st.next = nl_.Resize(sync_env[key], st.width, st.is_signed, proc.loc);
-          st.async_reset = AsyncReset{
-              .signal = async_rst_sig->first,
-              .active_high = async_rst_sig->second,
-              .value = nl_.Resize(rst_env[key], st.width, st.is_signed, proc.loc),
-          };
+          return OkStatus();
         }
-        return OkStatus();
       }
     }
 
