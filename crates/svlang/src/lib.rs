@@ -116,6 +116,8 @@ pub struct Driver {
     dialect: Dialect,
     single_unit: bool,
     separate_units: bool,
+    vcs_compat: bool,
+    record_unknown_macro_uses: bool,
     include_dirs: Vec<PathBuf>,
     defines: Vec<(String, Option<String>)>,
     tops: Vec<String>,
@@ -138,6 +140,8 @@ impl Driver {
             dialect: Dialect::Any,
             single_unit: false,
             separate_units: false,
+            vcs_compat: false,
+            record_unknown_macro_uses: false,
             include_dirs: Vec::new(),
             defines: Vec::new(),
             tops: Vec::new(),
@@ -165,6 +169,18 @@ impl Driver {
     /// IEEE 1800-2023 §3.12.1 separate compilation units).
     pub fn separate_units(mut self, enabled: bool) -> Self {
         self.separate_units = enabled;
+        self
+    }
+
+    /// Enables VCS/Vera wildcard equality operators (`=?=` and `!?=`).
+    pub fn vcs_compat(mut self, enabled: bool) -> Self {
+        self.vcs_compat = enabled;
+        self
+    }
+
+    /// Records top-level invocations of undefined macros in [`Tree::macro_uses`].
+    pub fn record_unknown_macro_uses(mut self, enabled: bool) -> Self {
+        self.record_unknown_macro_uses = enabled;
         self
     }
 
@@ -289,6 +305,8 @@ impl Driver {
                     None => n.clone(),
                 })
                 .collect(),
+            vcs_compat: self.vcs_compat,
+            record_unknown_macro_uses: self.record_unknown_macro_uses,
             ..syntax::Options::default()
         }
     }

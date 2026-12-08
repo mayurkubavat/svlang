@@ -28,6 +28,8 @@ create_exception!(
 mod kinds {
     include!(concat!(env!("OUT_DIR"), "/kinds.rs"));
 }
+mod model;
+mod prep;
 
 /// Rejects a syntax kind name that does not exist, so a typo raises instead of
 /// matching nothing.
@@ -117,7 +119,7 @@ impl Diagnostic {
 /// outermost place the macro was used.
 #[pyclass(frozen, get_all, module = "pysvlang")]
 #[derive(Clone)]
-struct Location {
+pub struct Location {
     file: String,
     line: u32,
     column: u32,
@@ -183,7 +185,7 @@ fn str_pairs(d: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<(String, Option<Stri
 #[pymethods]
 impl Compilation {
     #[new]
-    #[pyo3(signature = (files = Vec::new(), *, include_dirs = Vec::new(), defines = None, top = Vec::new(), params = None, sources = None, single_unit = false, separate_units = false))]
+    #[pyo3(signature = (files = Vec::new(), *, include_dirs = Vec::new(), defines = None, top = Vec::new(), params = None, sources = None, single_unit = false, separate_units = false, vcs_compat = false, record_unknown_macro_uses = false, black_box_modules = Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -195,8 +197,16 @@ impl Compilation {
         sources: Option<&Bound<'_, PyDict>>,
         single_unit: bool,
         separate_units: bool,
+        vcs_compat: bool,
+        record_unknown_macro_uses: bool,
+        black_box_modules: Vec<String>,
     ) -> PyResult<Self> {
-        let mut d = Driver::new().single_unit(single_unit).separate_units(separate_units);
+        let mut d = Driver::new()
+            .single_unit(single_unit)
+            .separate_units(separate_units)
+            .vcs_compat(vcs_compat)
+            .record_unknown_macro_uses(record_unknown_macro_uses)
+            .black_box_modules(black_box_modules);
         for f in files {
             d = d.add_file(f);
         }
@@ -272,6 +282,13 @@ impl Compilation {
     fn hierarchy(&self, py: Python<'_>) -> Vec<String> {
         let comp = self.inner.clone();
         py.detach(move || comp.elaborate().hierarchy)
+    }
+
+    /// Owned IEEE 1800 OOP class and package semantic model across all trees.
+    fn design(&self, py: Python<'_>) -> model::Design {
+        let comp = self.inner.clone();
+        let d = py.detach(move || comp.design());
+        model::Design::from_inner(d)
     }
 
     /// Elaborates and lowers the design to a word-level RTL netlist.
@@ -419,6 +436,30 @@ impl SyntaxTree {
         self.tree().library
     }
 
+    /// `` `define `` macro definitions encountered while preprocessing this unit.
+    #[getter]
+    fn macro_defs(&self) -> Vec<prep::MacroDef> {
+        prep::macro_defs_of(self.tree())
+    }
+
+    /// Macro invocations (and `` `undef ``) encountered in source text.
+    #[getter]
+    fn macro_uses(&self) -> Vec<prep::MacroUse> {
+        prep::macro_uses_of(self.tree())
+    }
+
+    /// Inactive conditional compilation branches (`` `ifdef `` / `` `else ``) skipped.
+    #[getter]
+    fn skipped_ranges(&self) -> Vec<prep::SkippedRange> {
+        prep::skipped_ranges_of(self.tree())
+    }
+
+    /// Resolved `` `include `` edges encountered while preprocessing this unit.
+    #[getter]
+    fn includes(&self) -> Vec<prep::IncludeEdge> {
+        prep::includes_of(self.tree())
+    }
+
     /// Every node in preorder.
     fn preorder(&self) -> Vec<SyntaxNode> {
         self.tree().preorder().into_iter().map(|id| SyntaxNode { comp: self.comp.clone(), ix: self.ix, id }).collect()
@@ -543,6 +584,12 @@ impl SyntaxNode {
     fn location(&self) -> Option<Location> {
         let (first, _) = self.tree().token_bounds(self.id)?;
         locate(self.ix, self.tree(), first)
+    }
+
+    /// Inclusive start and exclusive end span (lines, columns, byte offsets) covering this node.
+    #[getter]
+    fn span(&self) -> Option<prep::SourceSpan> {
+        prep::node_span(self.ix, self.tree(), self.id)
     }
 
     /// The first direct sub-node of the given kind, or None.
@@ -1584,6 +1631,19 @@ fn _pysvlang(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SyntaxError>()?;
     m.add_class::<Diagnostic>()?;
     m.add_class::<Location>()?;
+    m.add_class::<prep::SourceSpan>()?;
+    m.add_class::<prep::MacroDef>()?;
+    m.add_class::<prep::MacroUse>()?;
+    m.add_class::<prep::SkippedRange>()?;
+    m.add_class::<prep::IncludeEdge>()?;
+    m.add_class::<model::Design>()?;
+    m.add_class::<model::Package>()?;
+    m.add_class::<model::Class>()?;
+    m.add_class::<model::Property>()?;
+    m.add_class::<model::Method>()?;
+    m.add_class::<model::MethodArgument>()?;
+    m.add_function(wrap_pyfunction!(model::format_type, m)?)?;
+    m.add_function(wrap_pyfunction!(model::format_scoped_call, m)?)?;
     m.add_class::<Netlist>()?;
     m.add_class::<NetlistDiagnostic>()?;
     m.add_class::<Signal>()?;

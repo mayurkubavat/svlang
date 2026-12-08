@@ -22,6 +22,57 @@ class Location:
     expansion_file: Optional[str]
     expansion_line: Optional[int]
 
+class SourceSpan:
+    file: str
+    start_line: int
+    start_column: int
+    end_line: int
+    end_column: int
+    start_offset: int
+    end_offset: int
+    expansion_file: Optional[str]
+    expansion_line: Optional[int]
+    @property
+    def byte_len(self) -> int: ...
+
+class MacroDef:
+    name: str
+    file: str
+    line: int
+    column: int
+    params: Optional[list[str]]
+    body: str
+
+class MacroUse:
+    name: str
+    file: str
+    line: int
+    column: int
+    end_line: Optional[int]
+    end_column: Optional[int]
+    function_like: bool
+    defined: bool
+    args: list[str]
+
+class SkippedRange:
+    file: str
+    start_line: int
+    start_column: int
+    end_line: int
+    end_column: int
+    start_offset: int
+    end_offset: int
+
+class IncludeEdge:
+    file: str
+    line: int
+    column: int
+    raw_name: str
+    target_file: str
+
+def format_type(ty: str) -> str: ...
+def format_scoped_call(call: str) -> str: ...
+
 class Diagnostic:
     file: str
     line: int
@@ -67,6 +118,8 @@ class SyntaxNode:
     def bare_text(self) -> str: ...
     @property
     def location(self) -> Optional[Location]: ...
+    @property
+    def span(self) -> Optional[SourceSpan]: ...
     def child(self, kind: str) -> Optional[SyntaxNode]: ...
     def walk(self) -> list[SyntaxNode]: ...
     def find_all(self, kind: str) -> list[SyntaxNode]: ...
@@ -80,6 +133,14 @@ class SyntaxTree:
     def errors(self) -> list[SyntaxError]: ...
     @property
     def is_library(self) -> bool: ...
+    @property
+    def macro_defs(self) -> list[MacroDef]: ...
+    @property
+    def macro_uses(self) -> list[MacroUse]: ...
+    @property
+    def skipped_ranges(self) -> list[SkippedRange]: ...
+    @property
+    def includes(self) -> list[IncludeEdge]: ...
     def preorder(self) -> list[SyntaxNode]: ...
     def tokens(self) -> list[Token]: ...
     def file_text(self, index: int = 0) -> str: ...
@@ -260,6 +321,83 @@ class Netlist:
     @property
     def properties(self) -> list[tuple[str, str, bool]]: ...
 
+class Package:
+    name: str
+    imports: list[str]
+    typedefs: list[str]
+    location: Location
+    span: SourceSpan
+
+class Property:
+    name: str
+    ty: str
+    type_class: Optional[str]
+    visibility: str
+    is_static: bool
+    is_const: bool
+    is_rand: bool
+    is_virtual_interface: bool
+    location: Location
+
+class MethodArgument:
+    name: str
+    ty: str
+    canonical_type: str
+    type_class: Optional[str]
+    direction: str
+    shape: str
+    location: Location
+
+class Method:
+    name: str
+    visibility: str
+    is_task: bool
+    is_virtual: bool
+    is_pure: bool
+    is_static: bool
+    is_extern: bool
+    is_builtin: bool
+    return_type: str
+    returns_void: bool
+    calls_super_new: bool
+    arguments: list[MethodArgument]
+    location: Location
+    span: SourceSpan
+
+class Class:
+    name: str
+    scope: str
+    base_name: str
+    base: Optional[str]
+    extra_base_names: list[str]
+    implements: list[str]
+    imports: list[str]
+    lineage: list[str]
+    is_virtual: bool
+    is_parameterized: bool
+    is_library: bool
+    is_interface: bool
+    location: Location
+    span: SourceSpan
+    properties: list[Property]
+    methods: list[Method]
+    constraints: list[str]
+    typedefs: list[str]
+
+class Design:
+    @property
+    def files(self) -> list[str]: ...
+    @property
+    def classes(self) -> list[Class]: ...
+    @property
+    def packages(self) -> list[Package]: ...
+    def find_class(self, name: str) -> Optional[Class]: ...
+    def find_package(self, name: str) -> Optional[Package]: ...
+    def all_ancestors(self, name: str) -> list[str]: ...
+    def implemented_interfaces(self, name: str) -> list[str]: ...
+    def derives_from(self, class_name: str, base_name: str) -> bool: ...
+    def conforms_to_interface(self, class_name: str, interface_name: str) -> bool: ...
+
 class Compilation:
     def __init__(
         self,
@@ -272,6 +410,9 @@ class Compilation:
         sources: Optional[Mapping[str, str]] = None,
         single_unit: bool = False,
         separate_units: bool = False,
+        vcs_compat: bool = False,
+        record_unknown_macro_uses: bool = False,
+        black_box_modules: Sequence[str] = ...,
     ) -> None: ...
     @staticmethod
     def from_source(text: str, name: str = "source.sv") -> Compilation: ...
@@ -286,6 +427,7 @@ class Compilation:
     def diagnostics(self) -> list[Diagnostic]: ...
     def scope_tree(self) -> list[Scope]: ...
     def hierarchy(self) -> list[str]: ...
+    def design(self) -> Design: ...
     def lower_netlist(
         self,
         *,

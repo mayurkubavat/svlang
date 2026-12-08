@@ -14,8 +14,7 @@ every Python from 3.9 on.
 pip install pysvlang
 ```
 
-> Status: alpha. The API below is the first slice (parse, diagnostics,
-> tree walking, hierarchy, netlist summary) and may change before 1.0.
+> Status: active Python bindings tracking `svlang` 0.8.x (CST/spans, preprocessor provenance, SemanticModel OOP hierarchy, elaboration, and word-level formal netlists). For C++23 SDK C-ABI bindings see [`svlang-sdk`](https://pypi.org/project/svlang-sdk/); for the linter CLI see [`svlang-lint`](https://pypi.org/project/svlang-lint/).
 
 ## Use
 
@@ -37,7 +36,11 @@ for d in comp.diagnostics():
 
 for tree in comp.trees:
     for mod in tree.root.find_all("ModuleDecl"):
-        print(mod.child("Name").bare_text, mod.location)
+        print(mod.child("Name").bare_text, mod.span)
+
+design = comp.design()
+for cls in design.classes:
+    print(cls.name, cls.base, cls.implements, [m.name for m in cls.methods])
 
 print("\n".join(comp.hierarchy()))
 

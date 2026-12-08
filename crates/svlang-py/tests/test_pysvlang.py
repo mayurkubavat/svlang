@@ -402,8 +402,8 @@ def test_stubs_match_module():
                 elif isinstance(item, ast.AnnAssign):
                     members.add(item.target.id)
             stub_members[node.name] = members
-        elif isinstance(node, ast.AnnAssign):
-            stub_names.add(node.target.id)
+        elif isinstance(node, (ast.AnnAssign, ast.FunctionDef)):
+            stub_names.add(node.target.id if isinstance(node, ast.AnnAssign) else node.name)
     real_names = {n for n in dir(native) if not n.startswith("_")} | {"__version__"}
     assert stub_names == real_names
     assert set(pysvlang.__all__) == real_names
@@ -443,3 +443,88 @@ def test_separate_units_and_formal_lowering_options(tmp_path):
     assert labels["top.ap"] == "assert"
     assert labels["top.ap:precondition"] == "cover"
     assert labels["top.ap:witness"] == "cover"
+
+
+def test_source_span_and_preprocessor_metadata(tmp_path):
+    inc = tmp_path / "defs.svh"
+    inc.write_text("`define ADD(a, b) ((a) + (b))\n")
+    src = (
+        '`include "defs.svh"\n'
+        "`ifdef UNDEFINED_FLAG\n"
+        "logic skipped_sig;\n"
+        "`endif\n"
+        "module top(input logic a, b, output logic y);\n"
+        "  assign y = `ADD(a, b);\n"
+        "  logic u = `UNKNOWN_TAG(a);\n"
+        "endmodule\n"
+    )
+    comp = pysvlang.Compilation(
+        include_dirs=[str(tmp_path)],
+        sources={"top.sv": src},
+        record_unknown_macro_uses=True,
+    )
+    tree = comp.trees[0]
+    mod = tree.root.find_all("ModuleDecl")[0]
+    span = mod.span
+    assert span is not None
+    assert (span.file, span.start_line, span.end_line) == ("top.sv", 5, 8)
+    assert span.byte_len > 0
+
+    defs = {d.name: d for d in tree.macro_defs}
+    assert defs["ADD"].params == ["a", "b"]
+    uses = {u.name: u for u in tree.macro_uses}
+    assert uses["ADD"].defined and uses["ADD"].args == ["a", "b"]
+    assert not uses["UNKNOWN_TAG"].defined and uses["UNKNOWN_TAG"].args == ["a"]
+    assert len(tree.skipped_ranges) == 1
+    assert tree.skipped_ranges[0].start_line == 2
+    assert len(tree.includes) == 1 and tree.includes[0].raw_name == "defs.svh"
+
+
+def test_vcs_compat_and_oop_design_model():
+    src = """
+package my_pkg;
+  typedef logic [7:0] byte_t;
+endpackage
+
+interface class ifc_a;
+  pure virtual function void run();
+endclass
+
+interface class ifc_b extends ifc_a;
+  pure virtual function int get_id();
+endclass
+
+class base_item;
+  rand bit [7:0] addr;
+  virtual function void check(); endfunction
+endclass
+
+class child_item extends base_item implements ifc_b;
+  import my_pkg::*;
+  byte_t payload;
+  function void run(); endfunction
+  function int get_id(); return 1; endfunction
+endclass
+"""
+    wild = pysvlang.Compilation(
+        sources={"vcs.sv": "module m; wire x = (4'b10xz =?= 4'b10xx); endmodule\n"},
+        vcs_compat=True,
+    )
+    assert wild.diagnostics() == []
+
+    comp = pysvlang.Compilation.from_source(src, "oop.sv")
+    d = comp.design()
+    pkg = d.find_package("my_pkg")
+    assert pkg is not None and "byte_t" in pkg.typedefs
+    cls = d.find_class("child_item")
+    assert cls is not None
+    assert cls.base == "base_item"
+    assert "my_pkg::*" in cls.imports
+    assert "ifc_b" in cls.implements
+    assert d.derives_from("child_item", "base_item")
+    assert d.conforms_to_interface("child_item", "ifc_a")
+    assert set(d.implemented_interfaces("child_item")) >= {"ifc_a", "ifc_b"}
+    assert cls.span.start_line < cls.span.end_line
+    assert pysvlang.format_type("bit [0:0]") == "bit"
+    assert pysvlang.format_scoped_call("uvm_config_db #( bit [0:0] ) :: get(null)") == "uvm_config_db#(bit)::get"
+

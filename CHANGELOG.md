@@ -4,6 +4,14 @@ What changed in each release of the svlang crates (`svlang`, `sv-*`,
 `svlang-model`, `svlang-lint`, `svlang-lsp`, `svlang-cli`), `pysvlang`, and the
 `svlang.svlang` VS Code / Open VSX extension. They share one version number.
 
+## 0.8.1 (2026-12-08)
+
+### `pysvlang` Python Bindings Parity (`crates/svlang`, `crates/svlang-py`)
+
+- **Driver & Preprocessor Parity:** Added `Driver::vcs_compat` (`=?=`/`!?=`) and `Driver::record_unknown_macro_uses` in `svlang`, and exposed `vcs_compat`, `record_unknown_macro_uses`, and `black_box_modules` keyword arguments on `pysvlang.Compilation(...)`.
+- **`SourceSpan` & Preprocessor Metadata:** Added `SourceSpan` (`SyntaxNode.span`), `MacroDef` (`SyntaxTree.macro_defs`), `MacroUse` (`SyntaxTree.macro_uses`), `SkippedRange` (`SyntaxTree.skipped_ranges`), and `IncludeEdge` (`SyntaxTree.includes`).
+- **OOP Semantic `Design` Model:** Added `Compilation.design()` returning `Design`, `Package`, `Class` (including `interface class`, `extra_base_names`, `implements`, `imports`, `lineage`, `span`), `Property`, `Method`, and `MethodArgument`, plus `format_type()` and `format_scoped_call()` helpers and full `.pyi` type stubs.
+
 ## 0.8.0 (2026-12-07)
 
 ### SDK Limitations Closure, `SourceSpan`, Multi-Unit Workspace & `sv::sema` OOP Layer
