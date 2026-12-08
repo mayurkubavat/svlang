@@ -781,7 +781,8 @@ Status Parser::ParsePortList(std::vector<PortDecl>& out) {
         SV_ASSIGN_OR_RETURN(sticky_type.modport_name, ExpectIdent("modport name"));
       }
       saw_header = true;
-    } else if (IsBuiltinTypeStart(Peek().kind)) {
+    } else if (IsBuiltinTypeStart(Peek().kind) || CheckIdentKw("wreal") ||
+               CheckIdentKw("interconnect")) {
       SV_ASSIGN_OR_RETURN(sticky_type, ParseDataType());
       saw_header = true;
     } else if (Check(TokenKind::kLBracket)) {
@@ -820,7 +821,8 @@ Status Parser::ParsePortList(std::vector<PortDecl>& out) {
 Status Parser::ParseNonAnsiPortDecl(ModuleDecl& mod) {
   const PortDir dir = TokenToPortDir(Advance().kind);
   DataType base_type;
-  if (IsBuiltinTypeStart(Peek().kind) || IsNamedTypeBeforeIdent()) {
+  if (IsBuiltinTypeStart(Peek().kind) || CheckIdentKw("wreal") || CheckIdentKw("interconnect") ||
+      IsNamedTypeBeforeIdent()) {
     SV_ASSIGN_OR_RETURN(base_type, ParseDataType());
   } else if (Check(TokenKind::kLBracket)) {
     SV_RETURN_IF_ERROR(ParsePackedDims(base_type.packed_dims));
@@ -1106,7 +1108,7 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
 
   // Variable / net declaration starting with qualifier or built-in type.
   if (t.Is(TokenKind::kKwConst) || t.Is(TokenKind::kKwStatic) || t.Is(TokenKind::kKwAutomatic) ||
-      IsBuiltinTypeStart(t.kind)) {
+      IsBuiltinTypeStart(t.kind) || CheckIdentKw("wreal") || CheckIdentKw("interconnect")) {
     return ParseVarDeclListInto(items);
   }
 

@@ -219,9 +219,8 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                                node.op == BinaryOp::kWildEq || node.op == BinaryOp::kWildNeq ||
                                node.op == BinaryOp::kLt || node.op == BinaryOp::kLe ||
                                node.op == BinaryOp::kGt || node.op == BinaryOp::kGe);
-          const bool is_shift_or_pow = (node.op == BinaryOp::kShl || node.op == BinaryOp::kShr ||
-                                        node.op == BinaryOp::kAShl || node.op == BinaryOp::kAShr ||
-                                        node.op == BinaryOp::kPow);
+          const bool is_shift = (node.op == BinaryOp::kShl || node.op == BinaryOp::kShr ||
+                                 node.op == BinaryOp::kAShl || node.op == BinaryOp::kAShr);
           if (is_logical) {
             SV_ASSIGN_OR_RETURN(Logic4 a,
                                 ExpectLogicConst(EvalElabConst(*node.lhs, env, pkg_envs), e.loc));
@@ -229,7 +228,7 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                                 ExpectLogicConst(EvalElabConst(*node.rhs, env, pkg_envs), e.loc));
             return ConstValue{EvalConstBinaryLogic(node.op, a, b)};
           }
-          if (is_shift_or_pow) {
+          if (is_shift) {
             const ConstTypeInfo li = InferConstType(*node.lhs, env, pkg_envs);
             const uint32_t w = std::max(ctx_width.value_or(0u), li.width);
             const bool sg = ctx_signed.value_or(li.is_signed);
@@ -237,6 +236,24 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                 Logic4 a, ExpectLogicConst(EvalElabConst(*node.lhs, env, pkg_envs, w, sg), e.loc));
             SV_ASSIGN_OR_RETURN(Logic4 b,
                                 ExpectLogicConst(EvalElabConst(*node.rhs, env, pkg_envs), e.loc));
+            const uint32_t eff_w = std::max(w, a.Width());
+            return ConstValue{EvalConstBinaryLogic(node.op, a.Resize(eff_w, sg), b)};
+          }
+          if (node.op == BinaryOp::kPow) {
+            const ConstTypeInfo li = InferConstType(*node.lhs, env, pkg_envs);
+            const uint32_t w = std::max(ctx_width.value_or(0u), li.width);
+            const bool sg = ctx_signed.value_or(li.is_signed);
+            SV_ASSIGN_OR_RETURN(ConstValue lhs_cv, EvalElabConst(*node.lhs, env, pkg_envs, w, sg));
+            SV_ASSIGN_OR_RETURN(ConstValue rhs_cv, EvalElabConst(*node.rhs, env, pkg_envs));
+            if (std::holds_alternative<double>(lhs_cv) || std::holds_alternative<double>(rhs_cv)) {
+              const auto la = ConstToDouble(lhs_cv);
+              const auto rb = ConstToDouble(rhs_cv);
+              if (la.has_value() && rb.has_value()) {
+                return ConstValue{std::pow(*la, *rb)};
+              }
+            }
+            SV_ASSIGN_OR_RETURN(Logic4 a, ExpectLogicConst(std::move(lhs_cv), e.loc));
+            SV_ASSIGN_OR_RETURN(Logic4 b, ExpectLogicConst(std::move(rhs_cv), e.loc));
             const uint32_t eff_w = std::max(w, a.Width());
             return ConstValue{EvalConstBinaryLogic(node.op, a.Resize(eff_w, sg), b)};
           }
@@ -477,6 +494,90 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*node.args[0], env, pkg_envs));
               return ConstValue{ConstToDouble(cv).value_or(0.0)};
             }
+            if (id->name == "$realtobits" && node.args.size() == 1 && node.args[0] != nullptr) {
+              SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*node.args[0], env, pkg_envs));
+              const double dv = ConstToDouble(cv).value_or(0.0);
+              return ConstValue{Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false)};
+            }
+            if (id->name == "$bitstoreal" && node.args.size() == 1 && node.args[0] != nullptr) {
+              SV_ASSIGN_OR_RETURN(
+                  Logic4 v, ExpectLogicConst(EvalElabConst(*node.args[0], env, pkg_envs), e.loc));
+              return ConstValue{std::bit_cast<double>(v.Resize(64, false).ToU64().value_or(0))};
+            }
+            if (id->name == "$shortrealtobits" && node.args.size() == 1 &&
+                node.args[0] != nullptr) {
+              SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*node.args[0], env, pkg_envs));
+              const auto fv = static_cast<float>(ConstToDouble(cv).value_or(0.0));
+              return ConstValue{Logic4::FromU64(32, std::bit_cast<uint32_t>(fv), false)};
+            }
+            if (id->name == "$bitstoshortreal" && node.args.size() == 1 &&
+                node.args[0] != nullptr) {
+              SV_ASSIGN_OR_RETURN(
+                  Logic4 v, ExpectLogicConst(EvalElabConst(*node.args[0], env, pkg_envs), e.loc));
+              const auto bits = static_cast<uint32_t>(v.Resize(32, false).ToU64().value_or(0));
+              return ConstValue{static_cast<double>(std::bit_cast<float>(bits))};
+            }
+            // IEEE 1800-2023 §20.8.2 Real math system functions in constant expressions.
+            if (node.args.size() == 1 && node.args[0] != nullptr &&
+                (id->name == "$sin" || id->name == "$cos" || id->name == "$tan" ||
+                 id->name == "$asin" || id->name == "$acos" || id->name == "$atan" ||
+                 id->name == "$sinh" || id->name == "$cosh" || id->name == "$tanh" ||
+                 id->name == "$asinh" || id->name == "$acosh" || id->name == "$atanh" ||
+                 id->name == "$exp" || id->name == "$ln" || id->name == "$log10" ||
+                 id->name == "$sqrt" || id->name == "$floor" || id->name == "$ceil")) {
+              SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*node.args[0], env, pkg_envs));
+              const double x = ConstToDouble(cv).value_or(0.0);
+              double out = 0.0;
+              if (id->name == "$sin")
+                out = std::sin(x);
+              else if (id->name == "$cos")
+                out = std::cos(x);
+              else if (id->name == "$tan")
+                out = std::tan(x);
+              else if (id->name == "$asin")
+                out = std::asin(x);
+              else if (id->name == "$acos")
+                out = std::acos(x);
+              else if (id->name == "$atan")
+                out = std::atan(x);
+              else if (id->name == "$sinh")
+                out = std::sinh(x);
+              else if (id->name == "$cosh")
+                out = std::cosh(x);
+              else if (id->name == "$tanh")
+                out = std::tanh(x);
+              else if (id->name == "$asinh")
+                out = std::asinh(x);
+              else if (id->name == "$acosh")
+                out = std::acosh(x);
+              else if (id->name == "$atanh")
+                out = std::atanh(x);
+              else if (id->name == "$exp")
+                out = std::exp(x);
+              else if (id->name == "$ln")
+                out = std::log(x);
+              else if (id->name == "$log10")
+                out = std::log10(x);
+              else if (id->name == "$sqrt")
+                out = std::sqrt(x);
+              else if (id->name == "$floor")
+                out = std::floor(x);
+              else if (id->name == "$ceil")
+                out = std::ceil(x);
+              return ConstValue{out};
+            }
+            if (node.args.size() == 2 && node.args[0] != nullptr && node.args[1] != nullptr &&
+                (id->name == "$pow" || id->name == "$atan2" || id->name == "$hypot")) {
+              SV_ASSIGN_OR_RETURN(ConstValue cv0, EvalElabConst(*node.args[0], env, pkg_envs));
+              SV_ASSIGN_OR_RETURN(ConstValue cv1, EvalElabConst(*node.args[1], env, pkg_envs));
+              const double a = ConstToDouble(cv0).value_or(0.0);
+              const double b = ConstToDouble(cv1).value_or(0.0);
+              if (id->name == "$pow")
+                return ConstValue{std::pow(a, b)};
+              if (id->name == "$atan2")
+                return ConstValue{std::atan2(a, b)};
+              return ConstValue{std::hypot(a, b)};
+            }
             if (id->name == "$clog2" && node.args.size() == 1) {
               SV_ASSIGN_OR_RETURN(const int64_t v, EvalElabConstI64(*node.args[0], env, pkg_envs));
               const uint32_t res = (v <= 1) ? 0u : Clog2U64(static_cast<uint64_t>(v));
@@ -699,6 +800,8 @@ Result<ResolvedType> ResolveStructOrUnionElab(
           .width = ft.width,
           .is_signed = ft.is_signed,
           .four_state = ft.four_state,
+          .is_real = (ft.kind == BaseTypeKind::kReal),
+          .is_shortreal = ft.is_shortreal,
           .is_void = false,
           .tag_index = 0,
           .packed_elem_width = ft.packed_elem_width,
@@ -734,6 +837,8 @@ Result<ResolvedType> ResolveStructOrUnionElab(
           .width = is_void_m ? 0u : ft.width,
           .is_signed = ft.is_signed,
           .four_state = ft.four_state,
+          .is_real = (ft.kind == BaseTypeKind::kReal),
+          .is_shortreal = ft.is_shortreal,
           .is_void = is_void_m,
           .tag_index = static_cast<uint32_t>(i),
           .packed_elem_width = ft.packed_elem_width,
@@ -756,6 +861,8 @@ Result<ResolvedType> ResolveStructOrUnionElab(
         .width = ft.width,
         .is_signed = ft.is_signed,
         .four_state = ft.four_state,
+        .is_real = (ft.kind == BaseTypeKind::kReal),
+        .is_shortreal = ft.is_shortreal,
         .is_void = false,
         .tag_index = 0,
         .packed_elem_width = ft.packed_elem_width,
