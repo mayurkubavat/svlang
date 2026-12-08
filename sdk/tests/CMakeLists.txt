@@ -8,6 +8,21 @@ target_link_libraries(sv_syntax_sema_test PRIVATE sv::sema sv::syntax sv::base)
 svlang_apply_strict_cxx(sv_syntax_sema_test)
 add_test(NAME sv_syntax_sema_test COMMAND sv_syntax_sema_test)
 
+add_executable(sv_syntax_wave1a_test syntax_wave1a_test.cpp)
+target_link_libraries(sv_syntax_wave1a_test PRIVATE sv::sema sv::syntax sv::base)
+svlang_apply_strict_cxx(sv_syntax_wave1a_test)
+add_test(NAME sv_syntax_wave1a_test COMMAND sv_syntax_wave1a_test)
+
+add_executable(sv_sema_oop_type_test sema_oop_type_test.cpp)
+target_link_libraries(sv_sema_oop_type_test PRIVATE sv::sema sv::syntax sv::base)
+svlang_apply_strict_cxx(sv_sema_oop_type_test)
+add_test(NAME sv_sema_oop_type_test COMMAND sv_sema_oop_type_test)
+
+add_executable(sv_syntax_span_workspace_test syntax_span_workspace_test.cpp)
+target_link_libraries(sv_syntax_span_workspace_test PRIVATE sv::syntax sv::query sv::base)
+svlang_apply_strict_cxx(sv_syntax_span_workspace_test)
+add_test(NAME sv_syntax_span_workspace_test COMMAND sv_syntax_span_workspace_test)
+
 add_executable(sv_ir_rtl_test ir_rtl_test.cpp)
 target_link_libraries(sv_ir_rtl_test PRIVATE sv::ir_rtl sv::sema sv::syntax sv::base)
 svlang_apply_strict_cxx(sv_ir_rtl_test)

@@ -28,6 +28,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,6 +37,7 @@
 
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
+#include "sv/base/vfs.hpp"
 #include "sv/syntax/source.hpp"
 #include "sv/syntax/token.hpp"
 
@@ -60,14 +62,36 @@ struct MacroDef {
   SourceLoc def_loc = SourceLoc::Unknown();
 };
 
+/// Recorded preprocessor macro invocation site (populated when `record_metadata` is true).
+struct MacroRef {
+  std::string name;
+  SourceLoc call_loc = SourceLoc::Unknown();
+  SourceLoc call_end_loc = SourceLoc::Unknown();
+  SourceLoc def_loc = SourceLoc::Unknown();
+  std::vector<std::string> args;
+};
+
+/// Source range skipped by an inactive `` `ifdef `` / `` `ifndef `` / `` `elsif `` / `` `else ``
+/// conditional branch (populated when `record_metadata` is true).
+struct InactiveRange {
+  uint32_t file_id = 0;
+  uint32_t start_line = 0;
+  uint32_t end_line = 0;
+  uint32_t start_offset = 0;
+  uint32_t end_offset = 0;
+};
+
 /// Configuration passed into `Preprocessor` (CLI `-D` / `+define+` macros).
 struct PreprocessOptions {
   std::unordered_map<std::string, std::string> initial_defines;
   uint32_t max_include_depth = 64;
   uint32_t max_macro_depth = 64;
-  uint64_t max_macro_expansions = 100'000;
-  size_t max_expanded_bytes = size_t{1024} * size_t{1024};
-  DiagnosticBag* diagnostics = nullptr;  ///< Optional multi-diagnostic collector.
+  uint64_t max_macro_expansions = 2'000'000;                              ///< `0` = unlimited.
+  size_t max_expanded_bytes = size_t{256} * size_t{1024} * size_t{1024};  ///< `0` = unlimited.
+  bool vcs_compat_ops = false;   ///< Accept legacy VCS/Vera `=?=` / `!?=` operators.
+  bool record_metadata = false;  ///< Capture `macro_defs`, `macro_refs`, and `inactive_ranges`.
+  std::shared_ptr<const sv::VfsSnapshot> vfs;  ///< Optional immutable VFS overlay for includes.
+  DiagnosticBag* diagnostics = nullptr;        ///< Optional multi-diagnostic collector.
 };
 
 /// Output of preprocessing one or more source files.
@@ -75,6 +99,9 @@ struct PreprocessOutput {
   std::vector<Token> tokens;
   Timescale timescale{};
   std::string default_nettype = "wire";
+  std::vector<MacroDef> macro_defs;
+  std::vector<MacroRef> macro_refs;
+  std::vector<InactiveRange> inactive_ranges;
 };
 
 /// IEEE 1800-2023 §22 preprocessor transforming source buffers into a flat token stream.
@@ -117,6 +144,22 @@ class Preprocessor {
   Status ParseTimescale(std::string_view text, size_t& pos, SourceLoc loc);
   Result<std::string> SubstituteMacro(const MacroDef& def, const std::vector<std::string>& args,
                                       SourceLoc call_loc) const;
+  void ResetMetadata() noexcept;
+  void RecordMacroDef(const MacroDef& def);
+  void RecordMacroRef(std::string_view name, SourceLoc call_loc, SourceLoc call_end_loc,
+                      SourceLoc def_loc, const std::vector<std::string>& args);
+  void OnCondStateTransition(bool was_active, bool now_active, uint32_t file_id,
+                             uint32_t base_offset, std::string_view text, size_t directive_pos,
+                             size_t after_pos);
+  void ClosePendingInactiveRange(uint32_t file_id, size_t file_end_offset);
+  void FinalizeMetadata(PreprocessOutput& out);
+
+  struct PendingInactiveSpan {
+    bool active = false;
+    uint32_t file_id = 0;
+    uint32_t start_line = 0;
+    uint32_t start_offset = 0;
+  };
 
   SourceManager& sources_;
   PreprocessOptions options_;
@@ -130,6 +173,10 @@ class Preprocessor {
   uint64_t macro_expansion_count_ = 0;
   size_t invocation_expanded_bytes_ = 0;
   bool macro_limit_reported_ = false;
+  PendingInactiveSpan pending_inactive_{};
+  std::vector<MacroDef> recorded_macro_defs_;
+  std::vector<MacroRef> recorded_macro_refs_;
+  std::vector<InactiveRange> recorded_inactive_ranges_;
 };
 
 }  // namespace sv::syntax

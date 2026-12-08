@@ -187,8 +187,7 @@ Status Parser::ParseConcurrentAssertDecl(std::vector<ModuleItem>& items, std::st
       SV_ASSIGN_OR_RETURN(ia.pass_stmt, ParseStmt());
     } else if (Match(TokenKind::kSemicolon)) {
       items.push_back(ModuleItem{.node = ProcessDecl{.kind = ProcessKind::kAlwaysComb,
-                                                     .body = std::make_unique<Stmt>(Stmt{
-                                                         .node = std::move(ia), .loc = kw.loc}),
+                                                     .body = MakeStmt(std::move(ia), kw),
                                                      .loc = kw.loc},
                                  .loc = kw.loc});
       return OkStatus();
@@ -197,8 +196,7 @@ Status Parser::ParseConcurrentAssertDecl(std::vector<ModuleItem>& items, std::st
       SV_ASSIGN_OR_RETURN(ia.fail_stmt, ParseStmt());
     }
     items.push_back(ModuleItem{.node = ProcessDecl{.kind = ProcessKind::kAlwaysComb,
-                                                   .body = std::make_unique<Stmt>(
-                                                       Stmt{.node = std::move(ia), .loc = kw.loc}),
+                                                   .body = MakeStmt(std::move(ia), kw),
                                                    .loc = kw.loc},
                                .loc = kw.loc});
     return OkStatus();

@@ -341,7 +341,12 @@ fn item_body(p: &mut Parser, ctx: Ctx) -> Option<SyntaxKind> {
         "for" if ctx != Ctx::Class => {
             p.bump();
             p.expect("(");
-            p.eat("genvar");
+            if !p.eat("genvar") && p.at_any(&["int", "integer"]) {
+                p.bump();
+                if p.at_any(&["signed", "unsigned"]) {
+                    p.bump();
+                }
+            }
             name_token(p);
             p.expect("=");
             expr(p);
@@ -396,6 +401,15 @@ fn item_body(p: &mut Parser, ctx: Ctx) -> Option<SyntaxKind> {
         }
         s if END_KEYWORDS.contains(&s) => return None,
         _ => {
+            // Standalone labeled generate block: `label : begin ... end`.
+            if ctx != Ctx::Class && p.at_ident() && p.nth(1) == ":" && p.nth(2) == "begin" {
+                let l = p.start();
+                p.bump();
+                p.bump();
+                l.complete(p, StmtLabel);
+                generate_block_inner(p);
+                return Some(GenerateBlock);
+            }
             // `label: assert property (...)`
             if p.at_ident() && p.nth(1) == ":" && matches!(p.nth(2), "assert" | "assume" | "cover" | "restrict") {
                 let l = p.start();

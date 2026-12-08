@@ -4,6 +4,18 @@ What changed in each release of the svlang crates (`svlang`, `sv-*`,
 `svlang-model`, `svlang-lint`, `svlang-lsp`, `svlang-cli`), `pysvlang`, and the
 `svlang.svlang` VS Code / Open VSX extension. They share one version number.
 
+## 0.8.0 (2026-12-07)
+
+### SDK Limitations Closure, `SourceSpan`, Multi-Unit Workspace & `sv::sema` OOP Layer
+
+- **`svlang-sdk` (`sv::syntax`, `sv::query`, `sv::sema`) Wave 1–3 upgrades:**
+  - $O(1)$ incremental `Scanner::MakeLoc` + lossless leading UTF-8 BOM trivia, `SourceManager` `+incdir+` directory-listing cache + normalized path dedup + `VfsSnapshot` + `ResolveCallSiteLoc`, gated `LexOptions::vcs_compat_ops` (`=?=`/`!?=`), `ParseTokensRecovering()`, standalone `begin [: label] ... end` & labeled generate blocks + `int`/`integer` genvars, 6 IEEE 1800 UVM/CRV grammar additions, preserved `ClassDecl::{is_interface_class, extra_bases, implements_list, imports}`, raised `PreprocessOptions` budgets (`2'000'000` expansions / `256 MiB`) + opt-in `record_metadata` (`MacroDef`, `MacroRef`, `InactiveRange`), and fixed `Preprocessor::ProcessFile` vector-reallocation UAF.
+  - Added AST `SourceSpan` (`start`, `end`, `start_offset`, `end_offset`) on declarations, statements, and expressions; Layer-0 `sv::query::FilelistParser` (`-f`, `-F`, `-C`, `+incdir+`, `+define+`, `-v`, `-y`, `+libext+`, `-timescale`, `-uvm`, `-top`, `-G`, `$VAR`/`${VAR}`, `VfsSnapshot`) & `CompilationGraph`; Layer-1 `sv::syntax::WorkspaceDriver` memoized on `AnalysisHost`.
+  - Added `sv::sema` OOP/package/type/call layer (`type_format`, `design_index`, `type_resolver`) supporting `FormatDataType`, `FormatScopedCall`, multi-unit package/class-body imports, `interface class`/`implements`/override resolution, `extern` method linking, `TypeOf`, and `BindCall`.
+- **Pure-Rust `svlang` (`sv-ir`, `sv-lexer`, `sv-preprocessor`, `sv-source`, `sv-syntax`, `sv-semantic`, `svlang-model`, `svlang-lint`, `svlang-lsp`):**
+  - Added leading UTF-8 BOM trivia & optional `vcs_compat` `=?=`/`!?=`, per-`+incdir+` `read_dir` cache, structured `MacroUse::{call_end_origin, args, defined}` (+ `record_unknown_macro_uses`), `-C`/`-timescale`/`+libext+` in `FileList`, workspace include/`skipped` wiring in `svlang-lsp`, `SourceSpan` + `SemanticModel`/`format_type` parity across `sv-semantic`/`svlang-model`/`svlang-lint`, and class-body `import` + `interface class` lookup/hierarchy fixes.
+- **SV-RNM & `nettype` Frontend Parity:** Added `nettype ... with <resolve_fn>`, `interconnect`, `wreal`, `shortreal`, and real math constant folding in `svlang-sdk`.
+
 ## 0.7.1 (2026-12-04)
 
 ### IEEE 1800-2023 Conformance Closure (Rust `svlang` + C++23 `svlang-sdk`)

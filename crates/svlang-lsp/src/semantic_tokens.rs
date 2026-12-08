@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use svlang::syntax::{CondKind, Options, TokenKind};
+use svlang::syntax::TokenKind;
 
 use crate::index::{SymKind, Symbol};
 use crate::json::{obj, Json};
@@ -170,8 +170,9 @@ pub fn semantic_tokens_full(ws: &Workspace, uri: &str) -> Json {
     let mut chain_cache: HashMap<Vec<u32>, HashMap<String, (u32, u32)>> = HashMap::new();
     let mut global_cache: HashMap<String, Option<(u32, u32)>> = HashMap::new();
 
-    // Parse single file without expanding external includes so byte offsets stay in this file.
-    let tree = svlang::syntax::parse_source(text, &path_str, Options { max_include_depth: 1, ..Default::default() });
+    // Preprocess with workspace includes/defines when configured (tokens from
+    // included files carry `origin.file != 0` and are skipped below).
+    let tree = svlang::syntax::parse_source(text, &path_str, ws.preprocessor_options());
 
     // Macro invocations (`uvm_info, `MY_MACRO, etc.) in this file.
     for m in &tree.macro_uses {
@@ -312,9 +313,9 @@ pub fn semantic_tokens_full(ws: &Workspace, uri: &str) -> Json {
     obj(vec![("data", Json::Arr(data))])
 }
 
-/// Computes untaken preprocessor conditional regions (`#ifdef` / `` `ifdef ``,
-/// `` `ifndef ``, `` `elsif ``, `` `else ``) in `uri` for editor dimming,
-/// honoring active preprocessor `defines`.
+/// Computes untaken preprocessor conditional regions (`` `ifdef ``, `` `ifndef ``,
+/// `` `elsif ``, `` `else ``) in `uri` for editor dimming directly from
+/// `sv_preprocessor::Output::skipped`, honoring workspace includes and active `defines`.
 pub fn inactive_ranges(ws: &Workspace, uri: &str, defines: &[String]) -> Json {
     let path = uri_to_path(uri);
     let Some(f) = ws.file_id(&path) else {
@@ -324,62 +325,31 @@ pub fn inactive_ranges(ws: &Workspace, uri: &str, defines: &[String]) -> Json {
     let path_str = file.path.to_string_lossy().into_owned();
     let text = &file.text;
     let lines = &file.lines;
-    let tree = svlang::syntax::parse_source(
-        text,
-        &path_str,
-        Options { max_include_depth: 1, defines: defines.to_vec(), ..Default::default() },
-    );
-
-    // Stack of `(branch_taken, inactive_start_byte_offset)` per conditional nesting level.
-    let mut stack: Vec<(bool, Option<u32>)> = Vec::new();
-    let mut spans: Vec<(u32, u32)> = Vec::new();
+    let opts = ws.preprocessor_options_with_defines(defines);
+    let out = svlang::preprocessor::Preprocessor::new(opts).run_source(text, &path_str);
 
     let next_line_start = |off: u32| -> u32 {
-        let s = (off as usize).min(text.len());
+        let mut s = (off as usize).min(text.len());
+        while s < text.len() && !text.is_char_boundary(s) {
+            s += 1;
+        }
         match text[s..].find('\n') {
             Some(nl) => (s + nl + 1) as u32,
             None => text.len() as u32,
         }
     };
 
-    for ev in tree.conditionals.iter().filter(|e| e.origin.file == 0) {
-        let outer_active = stack.iter().all(|(taken, _)| *taken);
-        match ev.kind {
-            CondKind::Ifdef | CondKind::Ifndef => {
-                let effective = outer_active && ev.taken;
-                let inactive_from =
-                    if outer_active && !ev.taken { Some(next_line_start(ev.origin.offset)) } else { None };
-                stack.push((effective, inactive_from));
+    let ranges: Vec<Json> = out
+        .skipped
+        .iter()
+        .filter(|&&(file_id, _, _)| file_id == 0)
+        .filter_map(|&(_, start_byte, end_byte)| {
+            let body_start = next_line_start(start_byte);
+            if end_byte <= body_start {
+                return None;
             }
-            CondKind::Elsif | CondKind::Else => {
-                if let Some((_prev_taken, prev_inactive_start)) = stack.pop() {
-                    let parent_active = stack.iter().all(|(taken, _)| *taken);
-                    if let Some(start) = prev_inactive_start {
-                        if ev.origin.offset > start {
-                            spans.push((start, ev.origin.offset));
-                        }
-                    }
-                    let effective = parent_active && ev.taken;
-                    let inactive_from =
-                        if parent_active && !ev.taken { Some(next_line_start(ev.origin.offset)) } else { None };
-                    stack.push((effective, inactive_from));
-                }
-            }
-            CondKind::Endif => {
-                if let Some((_, Some(start))) = stack.pop() {
-                    if ev.origin.offset > start {
-                        spans.push((start, ev.origin.offset));
-                    }
-                }
-            }
-        }
-    }
-
-    let ranges: Vec<Json> = spans
-        .into_iter()
-        .filter_map(|(a, b)| {
-            let (l0, c0) = lines.position(text, a);
-            let (l1, c1) = lines.position(text, b);
+            let (l0, c0) = lines.position(text, body_start);
+            let (l1, c1) = lines.position(text, end_byte);
             if (l1, c1) <= (l0, c0) {
                 return None;
             }
@@ -390,4 +360,139 @@ pub fn inactive_ranges(ws: &Workspace, uri: &str, defines: &[String]) -> Json {
         })
         .collect();
     Json::Arr(ranges)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::index::FileIndex;
+    use crate::text::path_to_uri;
+
+    fn ranges_of(ws: &Workspace, uri: &str, defines: &[&str]) -> Vec<((u32, u32), (u32, u32))> {
+        let defs: Vec<String> = defines.iter().map(|s| s.to_string()).collect();
+        let json = inactive_ranges(ws, uri, &defs);
+        json.as_arr()
+            .iter()
+            .map(|r| {
+                let s = (r.at(&["start", "line"]).as_u32().unwrap(), r.at(&["start", "character"]).as_u32().unwrap());
+                let e = (r.at(&["end", "line"]).as_u32().unwrap(), r.at(&["end", "character"]).as_u32().unwrap());
+                (s, e)
+            })
+            .collect()
+    }
+
+    fn ws_with_file(path: &Path, src: &str) -> (Workspace, String) {
+        let mut ws = Workspace::default();
+        ws.insert(FileIndex::build(path, src.to_string()));
+        (ws, path_to_uri(path))
+    }
+
+    #[test]
+    fn inactive_ranges_elsif_chain_all_branches() {
+        let src = "\
+module m;
+`ifdef A
+  logic a;
+`elsif B
+  logic b;
+`else
+  logic c;
+`endif
+endmodule
+";
+        let (ws, uri) = ws_with_file(Path::new("/tmp/svlang_inact_elsif.sv"), src);
+
+        // Neither A nor B defined: lines 2..3 (a) and 4..5 (b) are inactive; `else` is active.
+        assert_eq!(ranges_of(&ws, &uri, &[]), vec![((2, 0), (3, 0)), ((4, 0), (5, 0))]);
+        // A defined: `elsif` (4..5) and `else` (6..7) are inactive.
+        assert_eq!(ranges_of(&ws, &uri, &["A"]), vec![((4, 0), (5, 0)), ((6, 0), (7, 0))]);
+        // B defined: `ifdef A` (2..3) and `else` (6..7) are inactive.
+        assert_eq!(ranges_of(&ws, &uri, &["B"]), vec![((2, 0), (3, 0)), ((6, 0), (7, 0))]);
+    }
+
+    #[test]
+    fn inactive_ranges_nested_ifdef_in_taken_and_untaken_branches() {
+        let src = "\
+module m;
+`ifdef OUTER
+  `ifdef INNER
+    logic inner_live;
+  `else
+    logic inner_else;
+  `endif
+`else
+  `ifdef NESTED_IN_SKIPPED
+    logic deep_dead;
+  `endif
+  logic outer_else;
+`endif
+endmodule
+";
+        let (ws, uri) = ws_with_file(Path::new("/tmp/svlang_inact_nested.sv"), src);
+
+        // OUTER not defined: entire `ifdef OUTER` body (2..7, including its nested `ifdef/`else)
+        // is one skipped region, and inside the taken `else` branch `ifdef NESTED_IN_SKIPPED (9..10) is skipped.
+        assert_eq!(ranges_of(&ws, &uri, &[]), vec![((2, 0), (7, 0)), ((9, 0), (10, 2))]);
+        // OUTER not defined, NESTED_IN_SKIPPED defined: only `ifdef OUTER` body (2..7) is skipped.
+        assert_eq!(ranges_of(&ws, &uri, &["NESTED_IN_SKIPPED"]), vec![((2, 0), (7, 0))]);
+        // OUTER defined, INNER not defined: inner `ifdef` body (3..4) and outer `else` (8..12).
+        assert_eq!(ranges_of(&ws, &uri, &["OUTER"]), vec![((3, 0), (4, 2)), ((8, 0), (12, 0))]);
+        // Both OUTER and INNER defined: inner `else` (5..6) and outer `else` (8..12).
+        assert_eq!(ranges_of(&ws, &uri, &["OUTER", "INNER"]), vec![((5, 0), (6, 2)), ((8, 0), (12, 0))]);
+    }
+
+    #[test]
+    fn inactive_ranges_trailing_eof_without_endif_and_utf16_columns() {
+        // Unterminated `ifdef + `elsif reaching EOF (no trailing newline on last line).
+        let eof_src = "`ifdef UNDEF\n  logic dead1;\n`elsif ALSO_UNDEF\n  logic dead2;";
+        let (ws, uri) = ws_with_file(Path::new("/tmp/svlang_inact_eof.sv"), eof_src);
+        assert_eq!(ranges_of(&ws, &uri, &[]), vec![((1, 0), (2, 0)), ((3, 0), (3, 14))]);
+
+        // Empty unterminated `ifdef right at EOF produces no empty range.
+        let empty_eof = "module m; endmodule\n`ifdef UNDEF";
+        let (ws2, uri2) = ws_with_file(Path::new("/tmp/svlang_inact_empty_eof.sv"), empty_eof);
+        assert!(ranges_of(&ws2, &uri2, &[]).is_empty());
+
+        // Indented directive + non-ASCII (UTF-16 surrogate pair) prefix on closing line + CRLF.
+        let utf16_src = "module m;\r\n  `ifdef NOPE\r\n    logic dead;\r\n  /* \u{1F600} */ `endif\r\nendmodule\r\n";
+        let (ws3, uri3) = ws_with_file(Path::new("/tmp/svlang_inact_utf16.sv"), utf16_src);
+        // Line 3 prefix `  /* 😀 */ ` has 2 + 3 + 2(UTF-16 surrogate) + 4 = 11 UTF-16 code units.
+        assert_eq!(ranges_of(&ws3, &uri3, &[]), vec![((2, 0), (3, 11))]);
+    }
+
+    #[test]
+    fn inactive_ranges_honor_included_header_overlay_without_leaking_header_skips() {
+        let root = std::env::temp_dir().join(format!("svlang-lsp-inact-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inc = root.join("inc");
+        std::fs::create_dir_all(&inc).unwrap();
+        let hdr = inc.join("defs.svh");
+        std::fs::write(&hdr, "// empty on disk\n").unwrap();
+        let top = root.join("top.sv");
+        let src = "\
+`include \"defs.svh\"
+module top;
+`ifdef FROM_OVERLAY
+  logic live_sig;
+`else
+  logic dead_sig;
+`endif
+endmodule
+";
+        let mut ws = Workspace::default();
+        ws.configure_preprocessor(vec![inc.clone()], Vec::new());
+        ws.insert(FileIndex::build_with_options(&top, src.to_string(), ws.preprocessor_options()));
+        let uri = path_to_uri(&top);
+
+        // Unsaved overlay header defines FROM_OVERLAY and also has its own skipped `ifdef.
+        svlang::syntax::overlay::set(&hdr, "`define FROM_OVERLAY 1\n`ifdef HEADER_DEAD\n  logic unused;\n`endif\n");
+        let got = ranges_of(&ws, &uri, &[]);
+        svlang::syntax::overlay::clear(&hdr);
+
+        // Only top.sv's `else` branch (line 5..6) is reported; header's skipped branch is not leaked.
+        assert_eq!(got, vec![((5, 0), (6, 0))]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

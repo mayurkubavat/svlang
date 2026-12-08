@@ -355,6 +355,23 @@ Status Preprocessor::EmitOrFail(DiagnosticCode code, std::string message, Source
 }
 
 Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_t>& file_ids) {
+  struct ScopedVfsGuard {
+    SourceManager& sm;
+    std::shared_ptr<const sv::VfsSnapshot> prev;
+    bool active = false;
+    ~ScopedVfsGuard() {
+      if (active) {
+        sm.SetVfsSnapshot(std::move(prev));
+      }
+    }
+  };
+  ScopedVfsGuard vfs_guard{.sm = sources_, .prev = nullptr, .active = false};
+  if (options_.vfs != nullptr && options_.vfs != sources_.GetVfsSnapshot()) {
+    vfs_guard.prev = sources_.GetVfsSnapshot();
+    vfs_guard.active = true;
+    sources_.SetVfsSnapshot(options_.vfs);
+  }
+
   PreprocessOutput out;
   cond_stack_.clear();
   current_expansion_id_ = 0;
@@ -362,6 +379,7 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
   legacy_verilog_kw_stack_.clear();
   macro_expansion_count_ = 0;
   macro_limit_reported_ = false;
+  ResetMetadata();
 
   for (uint32_t fid : file_ids) {
     SV_RETURN_IF_ERROR(ProcessFile(fid, 0, out.tokens));
@@ -381,6 +399,7 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
   });
   out.timescale = timescale_;
   out.default_nettype = default_nettype_;
+  FinalizeMetadata(out);
   return out;
 }
 
@@ -396,7 +415,10 @@ Status Preprocessor::ProcessFile(uint32_t file_id, uint32_t include_depth,
     return std::unexpected(
         Error::Make(ErrorCode::kInternal, sv::Format("unknown file_id {}", file_id)));
   }
-  return ExpandText(f->content, file_id, 0, include_depth, 0, 0, 0, SourceLoc::Unknown(), out);
+  const std::string content = f->content;
+  Status st = ExpandText(content, file_id, 0, include_depth, 0, 0, 0, SourceLoc::Unknown(), out);
+  ClosePendingInactiveRange(file_id, content.size());
+  return st;
 }
 
 Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_t base_offset,
@@ -405,6 +427,13 @@ Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_
                                 std::vector<Token>& out) {
   size_t pos = 0;
   size_t chunk_start = 0;
+  if (base_offset == 0 && macro_depth == 0 && text.size() >= 3 &&
+      static_cast<unsigned char>(text[0]) == 0xEFu &&
+      static_cast<unsigned char>(text[1]) == 0xBBu &&
+      static_cast<unsigned char>(text[2]) == 0xBFu) {
+    pos = 3;
+    chunk_start = 3;
+  }
 
   auto flush_chunk = [&](size_t end) -> Status {
     if (!IsActive() || end <= chunk_start) {
@@ -425,8 +454,11 @@ Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_
     // When lexing directly from a registered source file with base_offset == 0 and no macro
     // expansion, preserve exact per-token line/col via LexSnippet only for sub-slices or
     // compute exact offsets per token.
-    SV_ASSIGN_OR_RETURN(std::vector<Token> toks, LexSnippet(slice, loc, options_.diagnostics,
-                                                            &sources_, current_expansion_id_));
+    LexOptions lex_opts{};
+    lex_opts.vcs_compat_ops = options_.vcs_compat_ops;
+    SV_ASSIGN_OR_RETURN(
+        std::vector<Token> toks,
+        LexSnippet(slice, loc, options_.diagnostics, &sources_, current_expansion_id_, lex_opts));
     if (!legacy_verilog_kw_stack_.empty() && legacy_verilog_kw_stack_.back()) {
       for (Token& t : toks) {
         if (IsSvOnlyKeyword(t.kind)) {
@@ -754,6 +786,7 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
                       .expansion_file = exp_file,
                       .expansion_line = exp_line};
 
+  const size_t directive_pos = pos;
   ++pos;  // consume '`'
   const size_t name_start = pos;
   while (pos < text.size() && IsIdentCont(text[pos])) {
@@ -874,6 +907,10 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
         .seen_else = false,
         .loc = loc,
     });
+    if (!in_macro) {
+      OnCondStateTransition(parent_active, IsActive(), file_id, base_offset, text, directive_pos,
+                            pos);
+    }
     return OkStatus();
   }
   if (name == "elsif") {
@@ -881,11 +918,15 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
       return EmitOrFail(DiagnosticCode::kPpConditionalMismatch,
                         "misplaced `elsif without matching `ifdef", loc, 6);
     }
+    const bool was_active = IsActive();
     const bool raw_cond = eval_ifdef_cond();
     CondFrame& top = cond_stack_.back();
     const bool take = top.parent_active && !top.any_branch_taken && raw_cond;
     top.current_active = take;
     top.any_branch_taken = top.any_branch_taken || take;
+    if (!in_macro) {
+      OnCondStateTransition(was_active, IsActive(), file_id, base_offset, text, directive_pos, pos);
+    }
     return OkStatus();
   }
   if (name == "else") {
@@ -893,10 +934,14 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
       return EmitOrFail(DiagnosticCode::kPpConditionalMismatch,
                         "misplaced `else without matching `ifdef", loc, 5);
     }
+    const bool was_active = IsActive();
     CondFrame& top = cond_stack_.back();
     top.seen_else = true;
     top.current_active = top.parent_active && !top.any_branch_taken;
     top.any_branch_taken = true;
+    if (!in_macro) {
+      OnCondStateTransition(was_active, IsActive(), file_id, base_offset, text, directive_pos, pos);
+    }
     return OkStatus();
   }
   if (name == "endif") {
@@ -904,7 +949,11 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
       return EmitOrFail(DiagnosticCode::kPpConditionalMismatch,
                         "misplaced `endif without matching `ifdef", loc, 6);
     }
+    const bool was_active = IsActive();
     cond_stack_.pop_back();
+    if (!in_macro) {
+      OnCondStateTransition(was_active, IsActive(), file_id, base_offset, text, directive_pos, pos);
+    }
     return OkStatus();
   }
 
@@ -1243,6 +1292,15 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
                         sv::Format("unterminated argument list for macro '`{}'", name), loc,
                         static_cast<uint32_t>(1 + name.size()));
     }
+  }
+
+  if (options_.record_metadata) {
+    const SourceLoc call_end_loc =
+        (!in_macro && file_id != 0)
+            ? sources_.LookupLoc(file_id, base_offset + static_cast<uint32_t>(pos), exp_file,
+                                 exp_line)
+            : loc;
+    RecordMacroRef(def.name, loc, call_end_loc, def.def_loc, args);
   }
 
   auto expanded = SubstituteMacro(def, args, loc);

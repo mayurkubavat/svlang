@@ -1972,7 +1972,7 @@ Status RegisterSystemCPlugin(plugin::PluginRegistry& registry) {
   desc.manifest = plugin::PluginManifest{
       .id = "svlang.frontend.systemc",
       .name = "IEEE 1666-2023 SystemC 3.0 & TLM-2.0 Frontend",
-      .version = "0.7.1",
+      .version = "0.8.0",
       .abi_version = plugin::kPluginAbiVersion,
       .capabilities =
           plugin::PluginCapability::kFrontend | plugin::PluginCapability::kOverlaySchema,

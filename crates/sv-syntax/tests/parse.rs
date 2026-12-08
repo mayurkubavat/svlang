@@ -520,3 +520,190 @@ fn single_unit_reads_files_into_one_tree() {
     assert!(t.tokens.iter().any(|k| k.origin.file == 1 && &*k.text == "byte_t"));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn wave1b_grammar_audit_constructs() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "1a_standalone_generate_begin",
+            r#"module m;
+  begin
+    wire a;
+  end
+  begin : g_blk
+    wire b;
+  end : g_blk
+  g_lbl : begin
+    wire c;
+  end
+  generate
+    begin : g_in
+      wire d;
+    end
+  endgenerate
+endmodule
+"#,
+        ),
+        (
+            "1b_generate_for_int_integer",
+            r#"module m;
+  for (genvar i = 0; i < 4; i++) begin : g0
+    wire w;
+  end
+  for (int i = 0; i < 4; i++) begin : g1
+    wire w;
+  end
+  for (int unsigned i = 0; i < 4; i++) begin : g1u
+    wire w;
+  end
+  for (integer i = 0; i < 4; i = i + 1) begin : g2
+    wire w;
+  end
+endmodule
+"#,
+        ),
+        (
+            "2_class_body_import",
+            r#"class C;
+  import pkg::*;
+  import pkg2::foo, pkg3::bar;
+  my_t x;
+  int y;
+endclass
+"#,
+        ),
+        (
+            "3_pkg_param_class_args",
+            r#"class D #(type P = pkg::T#(8), type Q = pkg::T#(.W(16)), parameter int K = pkg::T#(8)::VAL)
+    extends Base#(pkg::T#(8), pkg::U#(P))
+    implements pkg::I#(pkg::T#(4));
+  pkg::T#(8) m1;
+  Base#(pkg::T#(8)) m2;
+  Base#(.P(pkg::T#(8))) m3;
+  Base#(pkg::T#(pkg2::V#(4))::sub_t) m4;
+endclass
+"#,
+        ),
+        (
+            "4_parameterized_assoc_array_keys",
+            r#"class C;
+  typedef int map_t[T#(cfg)];
+  int map1[T#(cfg)];
+  int map2[pkg::T#(cfg)];
+  int map3[pkg::T#(8, 16)];
+  T#(cfg) map4[U#(cfg2)];
+  int map5[T#(cfg)::key_t];
+  int map6[pkg::T#(.A(1), .B(int))];
+  logic [7:0] map7[T#(cfg)][U#(cfg2)];
+endclass
+"#,
+        ),
+        (
+            "5_parenthesized_dist_constraints",
+            r#"class C;
+  rand int x;
+  rand bit en;
+  constraint c1 { (x dist { 0 := 1, [1:3] :/ 2 }); }
+  constraint c2 { ((x dist { 0 := 1, 1 := 1 })); }
+  constraint c3 { soft (x dist { 0 := 1 }); }
+  constraint c4 { en -> (x dist { [0:7] :/ 1, [8:15] :/ 3 }); }
+  constraint c5 { if (en) (x dist { 1 := 5, default :/ 1 }); }
+endclass
+"#,
+        ),
+        (
+            "6_set_expr_coverpoint_bins",
+            r#"class C;
+  int x, my_val;
+  bit en, cond;
+  int my_q[$], q1[$], q2[$], bad_q[$], err_q[$];
+  covergroup cg;
+    cp: coverpoint x {
+      bins b1[] = my_q;
+      bins b2[] = get_vals();
+      bins b3[] = pkg::get_vals(4);
+      bins b4[] = my_q with (item > 0);
+      bins b5[] = my_q with (item inside {[0:7]}) iff (en);
+      bins b6[] = '{1, 2, 3};
+      bins b7[] = cond ? q1 : q2;
+      bins b8 = my_val;
+      bins b9[] = (cond ? q1 : q2);
+      bins b10[] = foo(x) | bar(y);
+      ignore_bins ig[] = bad_q;
+      illegal_bins il[] = err_q;
+    }
+  endgroup
+endclass
+"#,
+        ),
+        (
+            "7_comma_transition_bin_steps",
+            r#"class C;
+  int x;
+  covergroup cg;
+    cp: coverpoint x {
+      bins t1 = (A, B => C);
+      bins t2 = (A, B => C, D);
+      bins t3 = (0, 1 => 2 => 3, 4);
+      bins t4 = ([0:1], [2:3] => [4:5], 6);
+      bins t5[] = (A, B => C), (D => E, F);
+      bins t6 = (A, B [*2] => C [->1] => D [=1:2]);
+      bins t7 = (A, B, C => D, E);
+      bins t8 = (1, 2 => 3, 4 [*2] => 5);
+    }
+  endgroup
+endclass
+"#,
+        ),
+        (
+            "8_interface_class_extends_implements",
+            r#"package p;
+  typedef interface class I3;
+  interface class I1;
+    pure virtual function void f1();
+  endclass
+  interface class I2 #(type T = int);
+    pure virtual function T f2();
+  endclass
+  interface class I3 extends I1, I2#(bit [7:0]), pkg::I0#(1, int);
+    pure virtual task t3();
+  endclass
+  class Impl extends Base#(int) (1) implements I1, I2#(int), I3;
+  endclass
+  class ImplOnly implements I1, pkg::I2#(8);
+  endclass
+endpackage
+"#,
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (name, src) in cases {
+        let t = parse(src);
+        if !t.errors.is_empty() || !t.pp_diagnostics.is_empty() || t.file_text(0) != *src {
+            failures.push(format!("{name}: errors={:?} pp={:?}", t.errors, t.pp_diagnostics));
+        }
+    }
+    assert!(failures.is_empty(), "Grammar audit failures:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn bom_and_vcs_compat_parse_losslessly() {
+    let bom_src = "\u{FEFF}module m; wire a = 1'b1; endmodule\n";
+    let t = parse(bom_src);
+    assert!(t.errors.is_empty(), "{:?}", t.errors);
+    assert!(t.pp_diagnostics.is_empty(), "{:?}", t.pp_diagnostics);
+    assert_eq!(t.file_text(0), bom_src);
+
+    let vcs_src = "module m; initial if (a =?= 4'b1x0z && b !?= 4'b0?11) y = 1; endmodule\n";
+    // Strict IEEE 1800 rejects `=?=` / `!?=`.
+    let strict = parse(vcs_src);
+    assert!(!strict.errors.is_empty());
+
+    // VCS compat parses both as equality operators and keeps source bytes lossless.
+    let vcs = parse_source(vcs_src, "v.sv", Options { vcs_compat: true, ..Default::default() });
+    assert!(vcs.errors.is_empty(), "{:?}", vcs.errors);
+    assert!(vcs.pp_diagnostics.is_empty(), "{:?}", vcs.pp_diagnostics);
+    assert_eq!(vcs.file_text(0), vcs_src);
+    assert_eq!(sv_syntax::canonical_exprs(&vcs), ["(&& (=?= a 4'b1x0z) (!?= b 4'b0?11))", "(= y 1)"]);
+}

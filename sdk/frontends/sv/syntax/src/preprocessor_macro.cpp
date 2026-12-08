@@ -353,6 +353,7 @@ Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc l
       options_.diagnostics->Emit(std::move(w));
     }
   }
+  RecordMacroDef(def);
   macros_.insert_or_assign(def.name, std::move(def));
   return OkStatus();
 }

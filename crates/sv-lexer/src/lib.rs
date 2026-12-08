@@ -100,9 +100,29 @@ impl Token {
     }
 }
 
+/// Options controlling optional non-standard lexer compatibility modes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LexOptions {
+    /// Accept VCS/Vera wildcard equality operators `=?=` (same as `==?`) and
+    /// `!?=` (same as `!=?`). Disabled by default for strict IEEE 1800.
+    pub vcs_compat: bool,
+}
+
 /// Lexes `src` completely; never fails. Inputs over 4 GiB are not supported.
 pub fn lex(src: &str) -> Vec<Token> {
-    let mut lx = Lexer { b: src.as_bytes(), pos: 0, out: Vec::with_capacity(src.len() / 4), pending_digits: false };
+    lex_with_options(src, LexOptions::default())
+}
+
+/// Lexes `src` with explicit [`LexOptions`]; never fails. Inputs over 4 GiB are
+/// not supported.
+pub fn lex_with_options(src: &str, opts: LexOptions) -> Vec<Token> {
+    let mut lx = Lexer {
+        b: src.as_bytes(),
+        pos: 0,
+        out: Vec::with_capacity(src.len() / 4),
+        pending_digits: false,
+        vcs_compat: opts.vcs_compat,
+    };
     while lx.pos < lx.b.len() {
         let start = lx.pos;
         let kind = lx.next_kind();
@@ -131,6 +151,8 @@ struct Lexer<'a> {
     out: Vec<Token>,
     /// An `IntegerBase` was just lexed: its digits come next.
     pending_digits: bool,
+    /// VCS/Vera `=?=` and `!?=` compatibility.
+    vcs_compat: bool,
 }
 
 fn is_ident_start(c: u8) -> bool {
@@ -164,6 +186,12 @@ impl<'a> Lexer<'a> {
     }
 
     fn next_kind(&mut self) -> Kind {
+        // Leading UTF-8 BOM (EF BB BF) is treated as leading whitespace trivia
+        // so byte offsets stay exact and lossless round-tripping holds.
+        if self.pos == 0 && self.starts_with(b"\xEF\xBB\xBF") {
+            self.pos += 3;
+            return Kind::Whitespace;
+        }
         let c = self.peek(0);
         if self.pending_digits && is_based_digit(c) {
             self.pending_digits = false;
@@ -365,6 +393,10 @@ impl<'a> Lexer<'a> {
                 return Kind::Punct;
             }
         }
+        if self.vcs_compat && (self.starts_with(b"=?=") || self.starts_with(b"!?=")) {
+            self.pos += 3;
+            return Kind::Punct;
+        }
         for p in PUNCT2 {
             if p[0] != c {
                 continue;
@@ -484,9 +516,62 @@ mod tests {
 
     #[test]
     fn lossless_even_on_garbage() {
-        for src in ["", "/* open", "\"open\n", "`", "\\", "é ü 漢", "a\r\nb\\\n", "'", "8'h", "$"] {
+        for src in ["", "\u{FEFF}", "/* open", "\"open\n", "`", "\\", "é ü 漢", "a\r\nb\\\n", "'", "8'h", "$"] {
             let toks = lex(src);
             assert_eq!(toks.iter().map(|t| t.text(src)).collect::<String>(), src, "{src:?}");
         }
+    }
+
+    #[test]
+    fn utf8_bom_is_leading_trivia_preserving_offsets() {
+        let src = "\u{FEFF}module m; endmodule\n";
+        let toks = lex(src);
+        assert_eq!(toks.iter().map(|t| t.text(src)).collect::<String>(), src);
+        assert_eq!(toks[0], Token { kind: Kind::Whitespace, start: 0, len: 3 });
+        assert_eq!(toks[1], Token { kind: Kind::Keyword, start: 3, len: 6 });
+        assert_eq!(toks[1].text(src), "module");
+        assert!(toks.iter().all(|t| t.kind != Kind::Unknown));
+
+        // Mid-file U+FEFF is not a leading BOM and remains Unknown.
+        let mid = "a \u{FEFF} b";
+        let mid_toks = lex(mid);
+        assert_eq!(mid_toks.iter().map(|t| t.text(mid)).collect::<String>(), mid);
+        assert!(mid_toks.iter().any(|t| t.kind == Kind::Unknown && t.text(mid) == "\u{FEFF}"));
+    }
+
+    #[test]
+    fn vcs_compat_wildcard_equality_ops() {
+        let src = "a =?= b && c !?= d && e ==? f && g !=? h";
+        // Strict IEEE 1800 default: `=?=` splits into `=`, `?`, `=`; `!?=` splits into `!`, `?`, `=`.
+        let strict: Vec<_> = lex(src).into_iter().filter(|t| !t.kind.is_trivia()).map(|t| t.text(src)).collect();
+        assert_eq!(
+            strict,
+            ["a", "=", "?", "=", "b", "&&", "c", "!", "?", "=", "d", "&&", "e", "==?", "f", "&&", "g", "!=?", "h"]
+        );
+
+        // Opt-in VCS/Vera compatibility: `=?=` and `!?=` are 3-byte Punct tokens.
+        let vcs_toks = lex_with_options(src, LexOptions { vcs_compat: true });
+        assert_eq!(vcs_toks.iter().map(|t| t.text(src)).collect::<String>(), src);
+        let vcs: Vec<_> = vcs_toks.into_iter().filter(|t| !t.kind.is_trivia()).map(|t| (t.kind, t.text(src))).collect();
+        assert_eq!(
+            vcs,
+            [
+                (Kind::Identifier, "a"),
+                (Kind::Punct, "=?="),
+                (Kind::Identifier, "b"),
+                (Kind::Punct, "&&"),
+                (Kind::Identifier, "c"),
+                (Kind::Punct, "!?="),
+                (Kind::Identifier, "d"),
+                (Kind::Punct, "&&"),
+                (Kind::Identifier, "e"),
+                (Kind::Punct, "==?"),
+                (Kind::Identifier, "f"),
+                (Kind::Punct, "&&"),
+                (Kind::Identifier, "g"),
+                (Kind::Punct, "!=?"),
+                (Kind::Identifier, "h"),
+            ]
+        );
     }
 }

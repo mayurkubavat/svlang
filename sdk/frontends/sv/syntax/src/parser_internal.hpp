@@ -39,6 +39,11 @@ enum class SyncScope : uint8_t {
   kBraceBlock,
 };
 
+struct SpanAnchor {
+  SourceLoc loc = SourceLoc::Unknown();
+  uint32_t byte_offset = 0;
+};
+
 class Parser {
  public:
   explicit Parser(std::span<const Token> tokens, FeatureFlags features = {},
@@ -46,8 +51,10 @@ class Parser {
       : tokens_(tokens), features_(features), sources_(sources), diags_(diags) {}
 
   Result<CompilationUnit> ParseCompilationUnit(Timescale timescale);
+  RecoveringParseResult ParseCompilationUnitRecovering(Timescale timescale);
 
  private:
+  Result<CompilationUnit> ParseCompilationUnitImpl(Timescale timescale);
   [[nodiscard]] bool Recovering() const noexcept { return diags_ != nullptr; }
   void RecordError(const Error& err);
   void Synchronize(SyncScope scope) noexcept;
@@ -62,6 +69,92 @@ class Parser {
 
   [[nodiscard]] bool AtEof() const noexcept { return Peek().IsEof(); }
   [[nodiscard]] bool Check(TokenKind k) const noexcept { return Peek().Is(k); }
+
+  [[nodiscard]] const Token& PreviousToken() const noexcept {
+    if (pos_ == 0) {
+      return Peek();
+    }
+    const size_t idx = pos_ - 1;
+    if (idx >= tokens_.size()) {
+      return tokens_.back();
+    }
+    return tokens_[idx];
+  }
+
+  [[nodiscard]] SpanAnchor MarkSpan() const noexcept {
+    const Token& t = Peek();
+    return SpanAnchor{.loc = t.loc, .byte_offset = t.byte_offset};
+  }
+
+  [[nodiscard]] static SourceSpan CloseSpan(const Token& start_tok, const Token& end_tok) noexcept {
+    const uint32_t end_len =
+        end_tok.byte_length > 0 ? end_tok.byte_length : static_cast<uint32_t>(end_tok.text.size());
+    return SourceSpan{
+        .start = start_tok.loc,
+        .end = end_tok.loc,
+        .start_offset = start_tok.byte_offset,
+        .end_offset = end_tok.byte_offset + end_len,
+    };
+  }
+
+  [[nodiscard]] static SourceSpan CloseSpan(SpanAnchor start, const Token& end_tok) noexcept {
+    const uint32_t end_len =
+        end_tok.byte_length > 0 ? end_tok.byte_length : static_cast<uint32_t>(end_tok.text.size());
+    return SourceSpan{
+        .start = start.loc,
+        .end = end_tok.loc,
+        .start_offset = start.byte_offset,
+        .end_offset = end_tok.byte_offset + end_len,
+    };
+  }
+
+  [[nodiscard]] SourceSpan SpanFrom(SpanAnchor start) const noexcept {
+    return CloseSpan(start, PreviousToken());
+  }
+
+  [[nodiscard]] SourceSpan SpanFrom(const Token& start_tok) const noexcept {
+    return CloseSpan(start_tok, PreviousToken());
+  }
+
+  class SpanGuard {
+   public:
+    SpanGuard(const Parser& parser, SourceSpan& out_span) noexcept
+        : parser_(parser), start_(parser.MarkSpan()), out_(out_span) {}
+    ~SpanGuard() noexcept {
+      if (!dismissed_) {
+        out_ = parser_.SpanFrom(start_);
+      }
+    }
+    SpanGuard(const SpanGuard&) = delete;
+    SpanGuard& operator=(const SpanGuard&) = delete;
+    void Dismiss() noexcept { dismissed_ = true; }
+
+   private:
+    const Parser& parser_;
+    SpanAnchor start_;
+    SourceSpan& out_;
+    bool dismissed_ = false;
+  };
+
+  [[nodiscard]] ExprPtr MakeExpr(ExprVariant node, SpanAnchor start) const {
+    const SourceSpan sp = SpanFrom(start);
+    return std::make_unique<Expr>(Expr{.node = std::move(node), .loc = sp.start, .span = sp});
+  }
+
+  [[nodiscard]] ExprPtr MakeExpr(ExprVariant node, const Token& start_tok) const {
+    const SourceSpan sp = SpanFrom(start_tok);
+    return std::make_unique<Expr>(Expr{.node = std::move(node), .loc = sp.start, .span = sp});
+  }
+
+  [[nodiscard]] StmtPtr MakeStmt(StmtVariant node, SpanAnchor start) const {
+    const SourceSpan sp = SpanFrom(start);
+    return std::make_unique<Stmt>(Stmt{.node = std::move(node), .loc = sp.start, .span = sp});
+  }
+
+  [[nodiscard]] StmtPtr MakeStmt(StmtVariant node, const Token& start_tok) const {
+    const SourceSpan sp = SpanFrom(start_tok);
+    return std::make_unique<Stmt>(Stmt{.node = std::move(node), .loc = sp.start, .span = sp});
+  }
 
   const Token& Advance() noexcept {
     const Token& t = Peek();
@@ -134,6 +227,8 @@ class Parser {
   Result<ClassDecl> ParseClassDecl();
   Result<ConstraintDecl> ParseConstraintDecl(bool is_static, bool is_extern);
   Status ParseConstraintBlockItems(std::vector<AstConstraintItem>& out);
+  Result<AstDistConstraint> ParseDistConstraintBody(ExprPtr target, bool is_soft);
+  Result<std::optional<AstDistConstraint>> TryParseParenDist(bool is_soft);
   Result<AstConstraintItem> ParseConstraintItem();
   Result<CovergroupDecl> ParseCovergroupDecl();
   Result<AstCovOptionAssign> ParseCovOptionAssign();
@@ -154,6 +249,7 @@ class Parser {
   Status ParseGateInstDecl(std::vector<ModuleItem>& items);
   Status ParseGenvarDecl(std::vector<ModuleItem>& items);
   Status ParseGenerateBlockItems(std::vector<ModuleItem>& out, std::string& label);
+  Status ParseGenerateBlock(std::vector<ModuleItem>& items, std::string prefix_label = {});
   Status ParseGenerateIf(std::vector<ModuleItem>& items);
   Status ParseGenerateFor(std::vector<ModuleItem>& items);
   Status ParseModuleInstDecl(std::vector<ModuleItem>& items);
@@ -165,12 +261,11 @@ class Parser {
   Status ParsePackedDims(std::vector<RangeDim>& dims);
   Status ParseUnpackedDims(std::vector<RangeDim>& dims);
   Result<RangeDim> ParseSingleDim(bool allow_assoc = true);
-  Status ParseForeachHeader(SourceLoc loc, ExprPtr& array_expr,
-                            std::vector<std::string>& loop_vars);
-  Result<AssignPatternExpr> ParseAssignPatternBody(SourceLoc loc);
+  Status ParseForeachHeader(ExprPtr& array_expr, std::vector<std::string>& loop_vars);
+  Result<AssignPatternExpr> ParseAssignPatternBody();
   Result<StmtPtr> ParseStmt();
-  Result<StmtPtr> ParseForStmt(SourceLoc loc);
-  Result<StmtPtr> ParseAssignOrExprStmt(SourceLoc loc, bool expect_semi);
+  Result<StmtPtr> ParseForStmt(SpanAnchor start);
+  Result<StmtPtr> ParseAssignOrExprStmt(SpanAnchor start, bool expect_semi);
   Result<EventControl> ParseEventControl();
   Result<ExprPtr> ParseDelayExpr();
   Result<ExprPtr> ParseExprPrec(int min_prec);
@@ -179,9 +274,9 @@ class Parser {
   Result<ExprPtr> ParsePrimary();
   // IEEE 1800 §7.3/§7.12/§11.4.14/§11.9 & UVM 1.2 extensions (`parser_types_ext.cpp`).
   Result<DataType> ParseUnionType();
-  Result<ExprPtr> ParseTaggedExpr(SourceLoc loc);
-  Result<ExprPtr> ParseMatchesExpr(ExprPtr lhs, SourceLoc loc);
-  Result<ExprPtr> ParseStreamExpr(SourceLoc loc);
+  Result<ExprPtr> ParseTaggedExpr(SpanAnchor start);
+  Result<ExprPtr> ParseMatchesExpr(ExprPtr lhs, SpanAnchor start);
+  Result<ExprPtr> ParseStreamExpr(SpanAnchor start);
   Status ParseCallArgList(std::vector<ExprPtr>& args, std::vector<std::string>& arg_names,
                           bool allow_type_arg);
   Status ParseArrayWithClause(CallExpr& call);
@@ -189,9 +284,9 @@ class Parser {
   Status ParseNettypeDecl(std::vector<ModuleItem>& items);
   Status ParseLetDecl(std::vector<ModuleItem>& items);
   Result<DataType> ParseTypeOpDataType();
-  Result<ExprPtr> ParseTypeOpExpr(SourceLoc loc);
-  Result<StmtPtr> ParseRandcaseStmt(SourceLoc loc);
-  Result<StmtPtr> ParseRandsequenceStmt(SourceLoc loc);
+  Result<ExprPtr> ParseTypeOpExpr(SpanAnchor start);
+  Result<StmtPtr> ParseRandcaseStmt(SpanAnchor start);
+  Result<StmtPtr> ParseRandsequenceStmt(SpanAnchor start);
   Result<std::string> ExpectMemberName();
   Result<TypedefDecl> ParseSingleTypedef();
   [[nodiscard]] bool CanStartTaggedOperand() const noexcept;

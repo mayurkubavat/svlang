@@ -136,7 +136,7 @@ Status Parser::ParseSvaDelayRange(uint32_t& d_min, uint32_t& d_max, ExprPtr& min
   }
   if (Check(TokenKind::kIntLiteral)) {
     const Token t0 = Advance();
-    min_expr = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = t0.text}, .loc = t0.loc});
+    min_expr = MakeExpr(IntLiteralExpr{.raw = t0.text}, t0);
     max_expr = CloneExprSimple(min_expr.get());
     d_min = TryExtractSvaLiteralU32(min_expr.get()).value_or(0u);
     d_max = d_min;
@@ -144,7 +144,7 @@ Status Parser::ParseSvaDelayRange(uint32_t& d_min, uint32_t& d_max, ExprPtr& min
   }
   // Parameterized bare cycle delay: `##D`, `##pkg::D`, `##pkg::C#(8)::D` (IEEE §16.7).
   if (Check(TokenKind::kIdent)) {
-    const SourceLoc id_loc = Peek().loc;
+    const SpanAnchor id_start = MarkSpan();
     std::string cur_name = Advance().text;
     std::vector<ScopeSegment> chain;
     while (true) {
@@ -177,7 +177,7 @@ Status Parser::ParseSvaDelayRange(uint32_t& d_min, uint32_t& d_max, ExprPtr& min
       id.package_scope = chain[0].name;
     }
     id.scope_chain = std::move(chain);
-    min_expr = std::make_unique<Expr>(Expr{.node = std::move(id), .loc = id_loc});
+    min_expr = MakeExpr(std::move(id), id_start);
     max_expr = CloneExprSimple(min_expr.get());
     d_min = 0;
     d_max = 0;
@@ -408,7 +408,9 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqAtom() {
           ma.var_name = Advance().text;
           ma.loc = mloc;
           ma.compound_op = is_inc ? BinaryOp::kAdd : BinaryOp::kSub;
-          ma.rhs = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"}, .loc = mloc});
+          ma.rhs = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"},
+                                               .loc = mloc,
+                                               .span = SourceSpan{.start = mloc, .end = mloc}});
           match_items.push_back(std::move(ma));
           continue;
         }
@@ -438,10 +440,14 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqAtom() {
           ma.rhs = std::move(*rhs_r);
         } else if (Match(TokenKind::kPlusPlus)) {
           ma.compound_op = BinaryOp::kAdd;
-          ma.rhs = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"}, .loc = mloc});
+          ma.rhs = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"},
+                                               .loc = mloc,
+                                               .span = SourceSpan{.start = mloc, .end = mloc}});
         } else if (Match(TokenKind::kMinusMinus)) {
           ma.compound_op = BinaryOp::kSub;
-          ma.rhs = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"}, .loc = mloc});
+          ma.rhs = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"},
+                                               .loc = mloc,
+                                               .span = SourceSpan{.start = mloc, .end = mloc}});
         } else {
           match_err = true;
           break;
@@ -863,6 +869,7 @@ Status Parser::ParseCheckerPortList(std::vector<PortDecl>& out) {
 }
 
 Result<ModuleDecl> Parser::ParseCheckerDecl() {
+  const SpanAnchor start = MarkSpan();
   const Token kw = Advance();  // contextual keyword 'checker'
   ModuleDecl chk;
   chk.is_checker = true;
@@ -902,6 +909,7 @@ Result<ModuleDecl> Parser::ParseCheckerDecl() {
   }
   Advance();  // 'endchecker'
   ConsumeOptionalEndLabel();
+  chk.span = SpanFrom(start);
   return chk;
 }
 

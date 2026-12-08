@@ -23,13 +23,17 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
+#include "sv/base/vfs.hpp"
 
 namespace sv::syntax {
 
@@ -58,6 +62,14 @@ class SourceManager {
 
   /// Adds an include search directory (`+incdir+` / `-I`).
   void AddIncludeDir(std::filesystem::path dir);
+
+  /// Attaches an immutable in-memory VFS snapshot checked before OS filesystem I/O.
+  void SetVfsSnapshot(std::shared_ptr<const sv::VfsSnapshot> vfs);
+
+  /// Returns the currently attached VFS snapshot (may be null).
+  [[nodiscard]] const std::shared_ptr<const sv::VfsSnapshot>& GetVfsSnapshot() const noexcept {
+    return vfs_;
+  }
 
   /// Registers an in-memory source buffer and returns its 1-based file ID.
   [[nodiscard]] uint32_t AddBuffer(std::string virtual_path, std::string content);
@@ -90,6 +102,10 @@ class SourceManager {
   [[nodiscard]] uint32_t AddMacroExpansion(std::string macro_name, SourceLoc call_loc,
                                            SourceLoc def_loc, uint32_t parent_id = 0);
 
+  /// Maps macro-expanded locations back to their outermost user call-site `SourceLoc`.
+  /// Returns `loc` unchanged when `loc.expansion_file == 0`.
+  [[nodiscard]] SourceLoc ResolveCallSiteLoc(SourceLoc loc) const noexcept;
+
   /// Returns the ordered macro expansion stack (innermost -> outermost) for `expansion_id`.
   [[nodiscard]] std::vector<MacroExpansionFrame> GetMacroStack(uint32_t expansion_id) const;
 
@@ -108,10 +124,15 @@ class SourceManager {
 
  private:
   static std::vector<uint32_t> BuildLineOffsets(std::string_view text);
+  [[nodiscard]] static std::string NormalizePathKey(const std::filesystem::path& path);
+  [[nodiscard]] bool CandidateExists(const std::filesystem::path& candidate);
 
   std::vector<SourceFile> files_;
   std::vector<std::filesystem::path> include_dirs_;
   std::vector<MacroExpansionRecord> expansions_;
+  std::shared_ptr<const sv::VfsSnapshot> vfs_;
+  std::unordered_map<std::string, uint32_t> path_to_file_id_;
+  std::unordered_map<std::string, std::unordered_set<std::string>> dir_cache_;
 };
 
 }  // namespace sv::syntax

@@ -81,6 +81,79 @@ Result<std::string> Parser::ParseSolveVarRef() {
   return ref;
 }
 
+Result<AstDistConstraint> Parser::ParseDistConstraintBody(ExprPtr target, bool is_soft) {
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kLBrace, "'{' after 'dist'"));
+  AstDistConstraint dc;
+  dc.target = std::move(target);
+  dc.is_soft = is_soft;
+  while (!AtEof() && !Check(TokenKind::kRBrace)) {
+    AstDistItem item;
+    if (Match(TokenKind::kKwDefault)) {
+      // IEEE 1800-2023 §18.5.4 `default := w` / `default :/ w`.
+      item.is_default = true;
+    } else if (Match(TokenKind::kLBracket)) {
+      SV_ASSIGN_OR_RETURN(item.low, ParseExpr());
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':' in dist range"));
+      SV_ASSIGN_OR_RETURN(item.high, ParseExpr());
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']' in dist range"));
+    } else {
+      SV_ASSIGN_OR_RETURN(item.low, ParseExpr());
+    }
+    if (Match(TokenKind::kColonEq)) {
+      item.is_per_range = false;
+      SV_ASSIGN_OR_RETURN(item.weight, ParseExpr());
+    } else if (Match(TokenKind::kColonSlash)) {
+      item.is_per_range = true;
+      SV_ASSIGN_OR_RETURN(item.weight, ParseExpr());
+    } else {
+      // Default weight `:= 1` per IEEE 1800 §18.5.4.
+      item.is_per_range = false;
+      item.weight =
+          std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"},
+                                      .loc = Peek().loc,
+                                      .span = SourceSpan{.start = Peek().loc,
+                                                         .end = Peek().loc,
+                                                         .start_offset = Peek().byte_offset,
+                                                         .end_offset = Peek().byte_offset}});
+    }
+    dc.items.push_back(std::move(item));
+    if (!Match(TokenKind::kComma)) {
+      break;
+    }
+  }
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}' after 'dist' items"));
+  return dc;
+}
+
+Result<std::optional<AstDistConstraint>> Parser::TryParseParenDist(bool is_soft) {
+  if (!Check(TokenKind::kLParen)) {
+    return std::optional<AstDistConstraint>{};
+  }
+  const size_t saved = pos_;
+  Advance();  // '('
+  // Handle nested `((x dist { ... }))` first; roll back inner try if it is `((a + b) dist { ...
+  // })`.
+  if (Check(TokenKind::kLParen)) {
+    auto nested = TryParseParenDist(is_soft);
+    if (!nested.has_value()) {
+      return std::unexpected(std::move(nested).error());
+    }
+    if (nested->has_value() && Match(TokenKind::kRParen)) {
+      return nested;
+    }
+    pos_ = saved + 1;
+  }
+  auto target = ParseExprPrec(1);
+  if (target.has_value() && Check(TokenKind::kIdent) && Peek().text == "dist") {
+    Advance();  // 'dist'
+    SV_ASSIGN_OR_RETURN(AstDistConstraint dc, ParseDistConstraintBody(std::move(*target), is_soft));
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')' after parenthesized 'dist'"));
+    return std::optional<AstDistConstraint>{std::move(dc)};
+  }
+  pos_ = saved;
+  return std::optional<AstDistConstraint>{};
+}
+
 Result<AstConstraintItem> Parser::ParseConstraintItem() {
   const SourceLoc loc = Peek().loc;
 
@@ -123,7 +196,7 @@ Result<AstConstraintItem> Parser::ParseConstraintItem() {
   // 3. `foreach (arr[i, j]) { ... }` or `foreach (a.b[, j]) item;` (IEEE 1800 §18.5.8.1)
   if (Match(TokenKind::kKwForeach)) {
     AstForeachConstraint fe;
-    SV_RETURN_IF_ERROR(ParseForeachHeader(loc, fe.array_expr, fe.iter_vars));
+    SV_RETURN_IF_ERROR(ParseForeachHeader(fe.array_expr, fe.iter_vars));
     // Populate legacy `array_name` & `iter_var` for downstream consumers.
     auto format_arr_name = [](const auto& self, const Expr* e) -> std::string {
       if (e == nullptr) {
@@ -198,7 +271,9 @@ Result<AstConstraintItem> Parser::ParseConstraintItem() {
     (void)target;
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
     AstConstraintExpr nop;
-    nop.expr = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"}, .loc = loc});
+    nop.expr = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"},
+                                           .loc = loc,
+                                           .span = SourceSpan{.start = loc, .end = loc}});
     return AstConstraintItem{.node = std::move(nop), .loc = loc};
   }
   // 5b. Optional `soft` prefix (IEEE 1800 §18.5.14)
@@ -209,7 +284,17 @@ Result<AstConstraintItem> Parser::ParseConstraintItem() {
     is_soft = true;
   }
 
+  // 5c. Parenthesized weighted distribution `(x dist { ... });` (IEEE 1800 §18.5.4)
+  if (Check(TokenKind::kLParen)) {
+    SV_ASSIGN_OR_RETURN(std::optional<AstDistConstraint> paren_dist, TryParseParenDist(is_soft));
+    if (paren_dist.has_value()) {
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+      return AstConstraintItem{.node = std::move(*paren_dist), .loc = loc};
+    }
+  }
+
   // Parse left-hand expression without consuming `->` so `cond -> { ... }` works cleanly.
+  const SpanAnchor lhs_start = MarkSpan();
   SV_ASSIGN_OR_RETURN(ExprPtr lhs, ParseExprPrec(1));
 
   // 6. Implication `cond -> { ... }` or `cond -> item;`
@@ -228,10 +313,8 @@ Result<AstConstraintItem> Parser::ParseConstraintItem() {
   // 7. Biconditional `a <-> b;`
   if (Match(TokenKind::kEquiv)) {
     SV_ASSIGN_OR_RETURN(ExprPtr rhs, ParseExpr());
-    lhs = std::make_unique<Expr>(Expr{
-        .node = BinaryExpr{.op = BinaryOp::kIff, .lhs = std::move(lhs), .rhs = std::move(rhs)},
-        .loc = loc,
-    });
+    lhs = MakeExpr(BinaryExpr{.op = BinaryOp::kIff, .lhs = std::move(lhs), .rhs = std::move(rhs)},
+                   lhs_start);
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
     return AstConstraintItem{
         .node = AstConstraintExpr{.expr = std::move(lhs), .is_soft = is_soft},
@@ -242,41 +325,7 @@ Result<AstConstraintItem> Parser::ParseConstraintItem() {
   // 8. Weighted distribution `x dist { v := w, [lo:hi] :/ w };` (IEEE 1800 §18.5.4)
   if (Check(TokenKind::kIdent) && Peek().text == "dist") {
     Advance();  // 'dist'
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kLBrace, "'{' after 'dist'"));
-    AstDistConstraint dc;
-    dc.target = std::move(lhs);
-    dc.is_soft = is_soft;
-    while (!AtEof() && !Check(TokenKind::kRBrace)) {
-      AstDistItem item;
-      if (Match(TokenKind::kKwDefault)) {
-        // IEEE 1800-2023 §18.5.4 `default := w` / `default :/ w`.
-        item.is_default = true;
-      } else if (Match(TokenKind::kLBracket)) {
-        SV_ASSIGN_OR_RETURN(item.low, ParseExpr());
-        SV_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':' in dist range"));
-        SV_ASSIGN_OR_RETURN(item.high, ParseExpr());
-        SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']' in dist range"));
-      } else {
-        SV_ASSIGN_OR_RETURN(item.low, ParseExpr());
-      }
-      if (Match(TokenKind::kColonEq)) {
-        item.is_per_range = false;
-        SV_ASSIGN_OR_RETURN(item.weight, ParseExpr());
-      } else if (Match(TokenKind::kColonSlash)) {
-        item.is_per_range = true;
-        SV_ASSIGN_OR_RETURN(item.weight, ParseExpr());
-      } else {
-        // Default weight `:= 1` per IEEE 1800 §18.5.4.
-        item.is_per_range = false;
-        item.weight =
-            std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"}, .loc = Peek().loc});
-      }
-      dc.items.push_back(std::move(item));
-      if (!Match(TokenKind::kComma)) {
-        break;
-      }
-    }
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}' after 'dist' items"));
+    SV_ASSIGN_OR_RETURN(AstDistConstraint dc, ParseDistConstraintBody(std::move(lhs), is_soft));
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
     return AstConstraintItem{.node = std::move(dc), .loc = loc};
   }
@@ -417,22 +466,32 @@ Status Parser::ParseBinRangeList(std::vector<AstBinRange>& out) {
 
 Result<AstTransStep> Parser::ParseTransStep() {
   AstTransStep step;
-  if (Check(TokenKind::kLBrace)) {
-    SV_RETURN_IF_ERROR(ParseBinRangeList(step.values));
-  } else if (Match(TokenKind::kLBracket)) {
-    AstBinRange r;
-    r.is_range = true;
-    SV_ASSIGN_OR_RETURN(r.low, ParseExpr());
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':'"));
-    SV_ASSIGN_OR_RETURN(r.high, ParseExpr());
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
-    step.values.push_back(std::move(r));
-  } else {
-    AstBinRange r;
-    r.is_range = false;
-    SV_ASSIGN_OR_RETURN(r.low, ParseExpr());
-    step.values.push_back(std::move(r));
-  }
+  do {
+    if (Check(TokenKind::kLBrace)) {
+      SV_RETURN_IF_ERROR(ParseBinRangeList(step.values));
+    } else if (Match(TokenKind::kLBracket)) {
+      AstBinRange r;
+      r.is_range = true;
+      if (Match(TokenKind::kDollar)) {
+        r.is_open_low = true;
+      } else {
+        SV_ASSIGN_OR_RETURN(r.low, ParseExpr());
+      }
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':'"));
+      if (Match(TokenKind::kDollar)) {
+        r.is_open_high = true;
+      } else {
+        SV_ASSIGN_OR_RETURN(r.high, ParseExpr());
+      }
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+      step.values.push_back(std::move(r));
+    } else {
+      AstBinRange r;
+      r.is_range = false;
+      SV_ASSIGN_OR_RETURN(r.low, ParseExpr());
+      step.values.push_back(std::move(r));
+    }
+  } while (Match(TokenKind::kComma));
   // Optional repetition `[* m[:n]]`, `[-> m[:n]]`, `[= m[:n]]`
   if (Match(TokenKind::kLBracket)) {
     if (Match(TokenKind::kStar)) {
@@ -525,7 +584,12 @@ Result<AstBinDecl> Parser::ParseBinDecl() {
     return bd;
   }
 
-  SV_RETURN_IF_ERROR(ParseBinRangeList(bd.ranges));
+  if (Check(TokenKind::kLBrace)) {
+    SV_RETURN_IF_ERROR(ParseBinRangeList(bd.ranges));
+  } else {
+    // IEEE 1800-2023 §19.5.1.2 `set_covergroup_expression`: `bins b[] = my_queue;`.
+    SV_ASSIGN_OR_RETURN(bd.set_expr, ParseExpr());
+  }
   // Optional `with (item ...)` bin filter (IEEE 1800-2023 §19.5.1.1) and/or `iff (expr)`.
   while (Check(TokenKind::kKwWith) || Check(TokenKind::kKwIff)) {
     if (Match(TokenKind::kKwWith)) {
@@ -741,8 +805,7 @@ Result<AstCrossDecl> Parser::ParseCrossDecl(std::string label, uint32_t& anon_co
           SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
         } else if (Match(TokenKind::kKwMatches)) {
           if (Match(TokenKind::kDollar)) {
-            cbd.matches_expr =
-                std::make_unique<Expr>(Expr{.node = DollarExpr{}, .loc = tokens_[pos_ - 1].loc});
+            cbd.matches_expr = MakeExpr(DollarExpr{}, PreviousToken());
           } else {
             SV_ASSIGN_OR_RETURN(cbd.matches_expr, ParseExpr());
           }

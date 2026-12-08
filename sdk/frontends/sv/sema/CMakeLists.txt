@@ -6,7 +6,13 @@ add_library(
   src/elab_const_func.cpp
   src/elab_class.cpp
   src/elab_clocking_bind.cpp
-  src/elab_program_checker.cpp)
+  src/elab_program_checker.cpp
+  src/type_format.cpp
+  src/design_index.cpp
+  src/design_lookup.cpp
+  src/type_resolver.cpp
+  src/expr_type.cpp
+  src/call_resolver.cpp)
 
 add_library(sv::sema ALIAS sv_sema)
 set_target_properties(sv_sema PROPERTIES EXPORT_NAME sema)
@@ -16,7 +22,10 @@ target_sources(
   PUBLIC FILE_SET HEADERS
          BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/include"
          FILES
-           include/sv/sema/elab.hpp)
+           include/sv/sema/elab.hpp
+           include/sv/sema/type_format.hpp
+           include/sv/sema/design_index.hpp
+           include/sv/sema/type_resolver.hpp)
 
 target_link_libraries(sv_sema PUBLIC sv::syntax sv::base)
 svlang_apply_strict_cxx(sv_sema)

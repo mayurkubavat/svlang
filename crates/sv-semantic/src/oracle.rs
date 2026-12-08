@@ -315,6 +315,13 @@ impl<'t> TypeOracle<'t> {
         self.decl_type(tree, Some(dt), None)
     }
 
+    /// Formats a `DataType` or specialization node canonically, matching `sv::sema`
+    /// canonical formatting semantics.
+    pub fn format_type(&self, tree: usize, dt: sv_syntax::NodeId) -> String {
+        let info = self.decl_type(tree, Some(dt), None);
+        crate::model::format_type(&info.text)
+    }
+
     /// The type of an untyped parameter's value.
     pub fn value_type(&self, tree: usize, v: sv_syntax::NodeId) -> TypeInfo {
         if let Some(t) = self.values.borrow().get(&(tree, v)) {
@@ -470,7 +477,17 @@ impl<'t> TypeOracle<'t> {
         let env = self.env_of(scope);
         let ti = b.resolve_env(NodeRef { tree, node: n }, scope, &env, 0);
         let crate::Resolved::Class(c) = ti.resolved else { return None };
-        let arg = ti.args.get(param).map(|bd| self.decl_type(bd.node.tree, Some(bd.node.node), None));
+        let arg = ti.args.get(param).map(|bd| {
+            if bd.env.is_empty() && bd.scope == self.scope_of(bd.node.tree, bd.node.node) {
+                self.decl_type(bd.node.tree, Some(bd.node.node), None)
+            } else {
+                let text = b.type_string(Some(bd.node), None, bd.scope, &bd.env, false);
+                let integral = self.shape(bd.node, bd.scope, &bd.env);
+                let four_state = integral.map_or_else(|| self.four_state(bd.node, bd.scope, &bd.env, 0), |x| x.2);
+                let aggregate = self.aggregate(bd.node, 0);
+                TypeInfo { text, integral, four_state, src: Some((bd.node.tree, bd.node.node)), aggregate }
+            }
+        });
         Some((b.classes[c].name.clone(), arg))
     }
 

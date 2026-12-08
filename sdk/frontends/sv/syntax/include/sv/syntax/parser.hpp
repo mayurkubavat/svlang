@@ -49,6 +49,12 @@ struct FeatureFlags {
   bool enable_coverage = false;
 };
 
+/// Best-effort partial parse result produced by `ParseTokensRecovering`.
+struct RecoveringParseResult {
+  CompilationUnit unit;
+  bool had_errors = false;
+};
+
 /// Parses a preprocessed token stream into a `CompilationUnit` AST.
 ///
 /// When `diags != nullptr`, enables panic-mode error recovery synchronizing at
@@ -58,6 +64,14 @@ struct FeatureFlags {
                                                   FeatureFlags features = {},
                                                   const SourceManager* sources = nullptr,
                                                   DiagnosticBag* diags = nullptr);
+
+/// Parses a preprocessed token stream with panic-mode recovery and always returns
+/// the best-effort partial `CompilationUnit` containing all successfully parsed items,
+/// recording any syntax errors into `diags`.
+[[nodiscard]] RecoveringParseResult ParseTokensRecovering(const PreprocessOutput& preprocessed,
+                                                          FeatureFlags features,
+                                                          const SourceManager* sources,
+                                                          DiagnosticBag& diags);
 
 /// Convenience helper: lexes, preprocesses, and parses a single in-memory buffer.
 [[nodiscard]] Result<CompilationUnit> ParseSourceString(

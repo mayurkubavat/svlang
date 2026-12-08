@@ -16,12 +16,13 @@
 
 pub mod overlay;
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use sv_lexer::Kind;
+use sv_lexer::{Kind, LexOptions};
 
 /// How to preprocess: what `+incdir+` and `+define+` would give.
 #[derive(Clone, Debug, Default)]
@@ -32,6 +33,14 @@ pub struct Options {
     pub defines: Vec<String>,
     /// Deepest `include nesting before an error.
     pub max_include_depth: usize,
+    /// Enable VCS/Vera wildcard equality operators `=?=` and `!?=`.
+    /// Disabled by default for strict IEEE 1800 compliance.
+    pub vcs_compat: bool,
+    /// Also record top-level invocations of undefined macros in
+    /// [`Output::macro_uses`] (with `defined = false`, `call_end_origin`, and
+    /// raw call-site `args`), e.g. for scanning `` `uvm_field_* `` without
+    /// expanding UVM headers. Disabled by default.
+    pub record_unknown_macro_uses: bool,
 }
 
 /// Where a token came from: a file (index into `Output::files`) and a byte offset.
@@ -152,8 +161,19 @@ pub struct CondEvent {
     pub taken: bool,
 }
 
-/// A macro used in the source text: its name without the backtick and the
-/// backtick's position.
+/// One actual argument passed to a function-like macro invocation in [`MacroUse::args`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroArg {
+    /// Raw argument text as written at the call site (trimmed of outer delimiter whitespace).
+    pub text: Arc<str>,
+    /// Start position of the first token in this argument (or the delimiter for an empty argument).
+    pub origin: Origin,
+    /// Exclusive byte offset of the end of this argument in `origin.file`.
+    pub end: u32,
+}
+
+/// A macro used in the source text: its name without the backtick, its source
+/// span, and (for function-like invocations) its raw call-site arguments.
 #[derive(Clone, Debug)]
 pub struct MacroUse {
     /// Macro name without the backtick.
@@ -163,6 +183,17 @@ pub struct MacroUse {
     /// The macro takes arguments, so a parenthesized list follows the name,
     /// possibly after whitespace. False for `undef.
     pub function_like: bool,
+    /// Exclusive end position of the macro invocation in the source text
+    /// (past the closing `)` for function-like invocations, or past the macro
+    /// name for object-like invocations and `` `undef ``). `None` if a
+    /// function-like invocation was missing `(` or unterminated.
+    pub call_end_origin: Option<Origin>,
+    /// Raw call-site arguments for function-like macro invocations (empty for
+    /// object-like macros, 0-argument `M()`, or `` `undef ``).
+    pub args: Vec<MacroArg>,
+    /// True when the macro was defined at the point of use; false for unknown
+    /// macro uses recorded under [`Options::record_unknown_macro_uses`].
+    pub defined: bool,
 }
 
 /// A token inside the preprocessor: no trivia, but whether trivia came
@@ -212,6 +243,22 @@ struct Cond {
     taken: bool,
 }
 
+/// Cached directory listing entry for `resolve_include`.
+enum DirEntries {
+    /// Immediate entry filenames present in the directory.
+    Entries(HashSet<OsString>),
+    /// Directory does not exist or is not a directory.
+    Missing,
+    /// Directory could not be listed (e.g. execute-only permissions); fall back to `includable`.
+    Fallback,
+}
+
+struct ParsedArgs {
+    tokens: Vec<Vec<T>>,
+    end_origin: Origin,
+    arg_delims: Vec<Origin>,
+}
+
 /// The preprocessor. One instance is one compilation unit: macros defined by
 /// a run stay defined for the next one, which is how
 /// `sv_syntax::parse_files` shares macros across files.
@@ -239,6 +286,9 @@ pub struct Preprocessor {
     expanding: u32,
     /// The `timescale unit in force (see `Output::timescales`).
     time_unit: i32,
+    /// Per-directory filename cache for `resolve_include` to avoid repeated
+    /// `stat` syscalls across many include directories.
+    dir_cache: HashMap<PathBuf, DirEntries>,
 }
 
 const STANDARD_MACROS: &[(&str, &str)] = &[
@@ -297,16 +347,22 @@ fn empty() -> Arc<str> {
     EMPTY.with(|e| e.clone())
 }
 
-fn lex_to_t(src: &str, file: u32, from_macro: bool, origin_override: Option<Origin>) -> Vec<T> {
+fn lex_to_t(src: &str, file: u32, from_macro: bool, origin_override: Option<Origin>, lex_opts: LexOptions) -> Vec<T> {
     let mut out = Vec::new();
     let (mut space, mut newline) = (false, true);
     let mut continuation = false;
     let mut ws = String::new();
     let mut lc_len = 0usize;
-    for tok in sv_lexer::lex(src) {
+    for tok in sv_lexer::lex_with_options(src, lex_opts) {
         match tok.kind {
             Kind::Whitespace => {
-                ws.push_str(tok.text(src));
+                let text = tok.text(src);
+                // Leading UTF-8 BOM is transparent trivia; don't inject it into
+                // token whitespace or mark token 0 as preceded by a space.
+                if tok.start == 0 && text == "\u{FEFF}" {
+                    continue;
+                }
+                ws.push_str(text);
                 space = true;
             }
             Kind::BlockComment => space = true,
@@ -369,12 +425,17 @@ impl Preprocessor {
             line_starts: HashMap::new(),
             expanding: 0,
             time_unit: DEFAULT_TIME_UNIT,
+            dir_cache: HashMap::new(),
         };
         if pp.opts.max_include_depth == 0 {
             pp.opts.max_include_depth = 1024;
         }
         pp.reset_macros();
         pp
+    }
+
+    fn lex_opts(&self) -> LexOptions {
+        LexOptions { vcs_compat: self.opts.vcs_compat }
     }
 
     fn reset_macros(&mut self) {
@@ -389,7 +450,7 @@ impl Preprocessor {
     }
 
     fn define_text(&mut self, name: &str, value: &str) {
-        let body = lex_to_t(value, 0, true, None);
+        let body = lex_to_t(value, 0, true, None, self.lex_opts());
         self.macros.insert(name.to_string(), Rc::new(Macro { params: None, body }));
     }
 
@@ -476,7 +537,7 @@ impl Preprocessor {
 
     fn push_file(&mut self, id: u32) {
         let src = self.sources[id as usize].clone();
-        let toks = lex_to_t(&src, id, false, None);
+        let toks = lex_to_t(&src, id, false, None, self.lex_opts());
         self.frames.push(Frame { toks, idx: 0, macro_name: None, file: Some(id) });
     }
 
@@ -555,10 +616,14 @@ impl Preprocessor {
                     if let Some(n) = self.line_next() {
                         let builtin = STANDARD_MACROS.iter().any(|(k, _)| *k == &*n.text);
                         if self.macros.remove(&*n.text).is_some() && !builtin && self.top_level(&t) {
+                            let end = Origin { file: n.origin.file, offset: n.origin.offset + n.text.len() as u32 };
                             self.out.macro_uses.push(MacroUse {
                                 name: n.text.clone(),
                                 origin: t.origin,
                                 function_like: false,
+                                call_end_origin: Some(end),
+                                args: Vec::new(),
+                                defined: true,
                             });
                         }
                     }
@@ -639,20 +704,49 @@ impl Preprocessor {
                 _ if LINE_DIRECTIVES.contains(&name) => self.directive_args(&t, name),
                 _ => {
                     if let Some(m) = self.macros.get(name).cloned() {
-                        if self.top_level(&t) {
+                        let is_top = self.top_level(&t);
+                        let (call_end_origin, args) = self.expand(&t, name, &m, is_top);
+                        if is_top {
                             self.out.macro_uses.push(MacroUse {
                                 name: Arc::from(name),
                                 origin: t.origin,
                                 function_like: m.params.is_some(),
+                                call_end_origin,
+                                args,
+                                defined: true,
                             });
                         }
-                        self.expand(&t, name, &m);
                     } else {
                         self.diag(t.origin, format!("unknown macro or directive `{name}"));
+                        let record = self.opts.record_unknown_macro_uses && self.top_level(&t);
                         // Like Slang: a parenthesis next means a function-like
                         // use, so its argument list is skipped too.
                         if self.raw_peek().is_some_and(|n| &*n.text == "(") {
-                            self.actual_args(&t, name);
+                            let parsed = self.actual_args(&t, name);
+                            if record {
+                                let (call_end_origin, args) = match parsed {
+                                    Some(ref p) => (Some(p.end_origin), self.build_macro_args(p)),
+                                    None => (None, Vec::new()),
+                                };
+                                self.out.macro_uses.push(MacroUse {
+                                    name: Arc::from(name),
+                                    origin: t.origin,
+                                    function_like: true,
+                                    call_end_origin,
+                                    args,
+                                    defined: false,
+                                });
+                            }
+                        } else if record {
+                            let end = Origin { file: t.origin.file, offset: t.origin.offset + t.text.len() as u32 };
+                            self.out.macro_uses.push(MacroUse {
+                                name: Arc::from(name),
+                                origin: t.origin,
+                                function_like: false,
+                                call_end_origin: Some(end),
+                                args: Vec::new(),
+                                defined: false,
+                            });
                         }
                     }
                 }
@@ -975,7 +1069,7 @@ impl Preprocessor {
 
     /// Skips the rest of a branch not taken; stops after the `elsif/`else
     /// that takes over, or after the `endif.
-    fn skip_branch(&mut self, from: Origin) {
+    fn skip_branch(&mut self, mut from: Origin) {
         let mut depth = 0;
         while let Some(t) = self.frame_next() {
             if t.kind != Kind::Directive {
@@ -1004,6 +1098,7 @@ impl Preprocessor {
                         }
                         return;
                     }
+                    from = t.origin;
                 }
                 "else" if depth == 0 => {
                     let taken = self.conds.last().is_none_or(|c| c.taken);
@@ -1015,8 +1110,16 @@ impl Preprocessor {
                         }
                         return;
                     }
+                    from = t.origin;
                 }
                 _ => {}
+            }
+        }
+        // Reached EOF without a closing `endif: record the trailing skipped region.
+        if let Some(src) = self.sources.get(from.file as usize) {
+            let eof = src.len() as u32;
+            if eof > from.offset {
+                self.out.skipped.push((from.file, from.offset, eof));
             }
         }
     }
@@ -1066,7 +1169,7 @@ impl Preprocessor {
                     return;
                 };
                 let depth = self.frames.len();
-                self.expand(&first, &name, &m);
+                self.expand(&first, &name, &m, false);
                 let mut text = None;
                 // Take the expansion's tokens only: `raw_next` would go on to the token after
                 // the directive once the expansion is used up (and past the end of the file,
@@ -1117,22 +1220,26 @@ impl Preprocessor {
         }
     }
 
-    fn resolve_include(&self, name: &str, angle: bool) -> Option<PathBuf> {
+    fn resolve_include(&mut self, name: &str, angle: bool) -> Option<PathBuf> {
         let p = Path::new(name);
         if p.is_absolute() {
-            return includable(p).then(|| p.to_path_buf());
+            return (overlay::get(p).is_some() || includable(p)).then(|| p.to_path_buf());
         }
         if !angle {
             if let Some(f) = self.current_file() {
                 if let Some(dir) = self.paths[f as usize].parent() {
-                    let c = dir.join(p);
-                    if includable(&c) {
+                    if let Some(c) = resolve_in_dir(&mut self.dir_cache, dir, p) {
                         return Some(c);
                     }
                 }
             }
         }
-        self.opts.include_dirs.iter().map(|d| d.join(p)).find(|c| includable(c))
+        for dir in &self.opts.include_dirs {
+            if let Some(c) = resolve_in_dir(&mut self.dir_cache, dir, p) {
+                return Some(c);
+            }
+        }
+        None
     }
 
     // ---- macro expansion --------------------------------------------------
@@ -1143,21 +1250,37 @@ impl Preprocessor {
         !t.from_macro && self.expanding == 0 && self.frames.last().is_some_and(|f| f.file.is_some())
     }
 
-    fn expand(&mut self, use_tok: &T, name: &str, m: &Macro) {
+    fn expand(&mut self, use_tok: &T, name: &str, m: &Macro, capture_use: bool) -> (Option<Origin>, Vec<MacroArg>) {
         self.expanding += 1;
-        self.expand_inner(use_tok, name, m);
+        let res = self.expand_inner(use_tok, name, m, capture_use);
         self.expanding -= 1;
+        res
     }
 
-    fn expand_inner(&mut self, use_tok: &T, name: &str, m: &Macro) {
+    fn expand_inner(
+        &mut self,
+        use_tok: &T,
+        name: &str,
+        m: &Macro,
+        capture_use: bool,
+    ) -> (Option<Origin>, Vec<MacroArg>) {
         if self.frames.iter().any(|f| f.macro_name.as_deref() == Some(name)) {
             self.diag(use_tok.origin, format!("recursive use of macro `{name}"));
-            return;
+            return (None, Vec::new());
         }
-        let args = match &m.params {
-            None => Vec::new(),
+        let (call_end_origin, recorded_args, args) = match &m.params {
+            None => {
+                let end = capture_use.then_some(Origin {
+                    file: use_tok.origin.file,
+                    offset: use_tok.origin.offset + use_tok.text.len() as u32,
+                });
+                (end, Vec::new(), Vec::new())
+            }
             Some(params) => {
-                let Some(actuals) = self.actual_args(use_tok, name) else { return };
+                let Some(parsed) = self.actual_args(use_tok, name) else { return (None, Vec::new()) };
+                let recorded = if capture_use { self.build_macro_args(&parsed) } else { Vec::new() };
+                let end = Some(parsed.end_origin);
+                let actuals = parsed.tokens;
                 let mut out = Vec::with_capacity(params.len());
                 for (k, (_, default)) in params.iter().enumerate() {
                     match actuals.get(k) {
@@ -1175,7 +1298,7 @@ impl Preprocessor {
                 if actuals.len() > params.len() && !(params.is_empty() && actuals.len() == 1 && actuals[0].is_empty()) {
                     self.diag(use_tok.origin, format!("too many arguments to macro `{name}"));
                 }
-                out
+                (end, recorded, out)
             }
         };
         // Macros used inside an argument are expanded before substitution.
@@ -1194,6 +1317,40 @@ impl Preprocessor {
             first.space_before = nested && use_tok.space_before;
         }
         self.frames.push(Frame { toks, idx: 0, macro_name: Some(Arc::from(name)), file: None });
+        (call_end_origin, recorded_args)
+    }
+
+    fn build_macro_args(&self, parsed: &ParsedArgs) -> Vec<MacroArg> {
+        if parsed.tokens.len() == 1 && parsed.tokens[0].is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(parsed.tokens.len());
+        for (toks, &delim) in parsed.tokens.iter().zip(&parsed.arg_delims) {
+            let Some(first) = toks.first() else {
+                out.push(MacroArg { text: empty(), origin: delim, end: delim.offset });
+                continue;
+            };
+            let last = toks.last().expect("non-empty");
+            let end = last.origin.offset + last.text.len() as u32;
+            let text: Arc<str> = if !first.from_macro
+                && !last.from_macro
+                && first.origin.file == last.origin.file
+                && (first.origin.file as usize) < self.sources.len()
+            {
+                let src = &self.sources[first.origin.file as usize];
+                let start = first.origin.offset as usize;
+                let stop = end as usize;
+                if start <= stop && stop <= src.len() && src.is_char_boundary(start) && src.is_char_boundary(stop) {
+                    Arc::from(&src[start..stop])
+                } else {
+                    Arc::from(join_arg_tokens(toks))
+                }
+            } else {
+                Arc::from(join_arg_tokens(toks))
+            };
+            out.push(MacroArg { text, origin: first.origin, end });
+        }
+        out
     }
 
     /// Fully expands a token list on its own (a macro argument), keeping
@@ -1216,22 +1373,29 @@ impl Preprocessor {
     }
 
     /// Reads `( a, b, ... )` after a macro use: arguments split at top-level commas.
-    fn actual_args(&mut self, use_tok: &T, name: &str) -> Option<Vec<Vec<T>>> {
+    fn actual_args(&mut self, use_tok: &T, name: &str) -> Option<ParsedArgs> {
         if !self.raw_peek().is_some_and(|t| &*t.text == "(") {
             self.diag(use_tok.origin, format!("macro `{name} needs arguments"));
             return None;
         }
         self.raw_next();
         let mut args = vec![Vec::new()];
+        let mut arg_delims = Vec::new();
         let mut depth = 0i32;
+        let rparen_origin;
         loop {
             let Some(t) = self.raw_next() else {
                 self.diag(use_tok.origin, format!("unterminated arguments to macro `{name}"));
                 return None;
             };
             match &*t.text {
-                ")" if depth == 0 => break,
+                ")" if depth == 0 => {
+                    arg_delims.push(t.origin);
+                    rparen_origin = t.origin;
+                    break;
+                }
                 "," if depth == 0 => {
+                    arg_delims.push(t.origin);
                     args.push(Vec::new());
                     continue;
                 }
@@ -1241,7 +1405,8 @@ impl Preprocessor {
             }
             args.last_mut().unwrap().push(t);
         }
-        Some(args)
+        let end_origin = Origin { file: rparen_origin.file, offset: rparen_origin.offset + 1 };
+        Some(ParsedArgs { tokens: args, end_origin, arg_delims })
     }
 
     /// The text an object-like macro expands to, with the macros it uses
@@ -1380,7 +1545,7 @@ impl Preprocessor {
                             continue;
                         }
                     }
-                    let mut re = lex_to_t(&glued, origin.file, true, Some(origin));
+                    let mut re = lex_to_t(&glued, origin.file, true, Some(origin), self.lex_opts());
                     // Placed where the left half was written, as slang does.
                     let written =
                         left.as_ref().and_then(|l| l.written).or_else(|| next.first().and_then(|n| n.written));
@@ -1430,6 +1595,62 @@ impl Preprocessor {
         }
         out
     }
+}
+
+fn join_arg_tokens(toks: &[T]) -> String {
+    let mut s = String::new();
+    for (i, t) in toks.iter().enumerate() {
+        if i > 0 {
+            if !t.ws.is_empty() {
+                s.push_str(&t.ws);
+            } else if t.space_before {
+                s.push(' ');
+            }
+        }
+        s.push_str(&t.text);
+    }
+    s
+}
+
+fn dir_entries<'a>(cache: &'a mut HashMap<PathBuf, DirEntries>, dir: &Path) -> &'a DirEntries {
+    if !cache.contains_key(dir) {
+        let entry = match std::fs::read_dir(dir) {
+            Ok(rd) => {
+                let mut names = HashSet::new();
+                for item in rd.flatten() {
+                    names.insert(item.file_name());
+                }
+                DirEntries::Entries(names)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || !dir.is_dir() => DirEntries::Missing,
+            Err(_) => DirEntries::Fallback,
+        };
+        cache.insert(dir.to_path_buf(), entry);
+    }
+    cache.get(dir).expect("just inserted")
+}
+
+/// Resolves relative include `rel` inside `dir`, checking in-memory overlays
+/// first, then filtering via the cached `read_dir` filename set before calling
+/// `includable`.
+fn resolve_in_dir(cache: &mut HashMap<PathBuf, DirEntries>, dir: &Path, rel: &Path) -> Option<PathBuf> {
+    let candidate = dir.join(rel);
+    if overlay::get(&candidate).is_some() {
+        return Some(candidate);
+    }
+    let first_normal = rel.components().find(|c| !matches!(c, Component::CurDir)).and_then(|c| match c {
+        Component::Normal(name) => Some(name),
+        _ => None,
+    });
+    if let Some(first) = first_normal {
+        let lookup_dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        match dir_entries(cache, lookup_dir) {
+            DirEntries::Missing => return None,
+            DirEntries::Entries(names) if !names.contains(first) => return None,
+            DirEntries::Entries(_) | DirEntries::Fallback => {}
+        }
+    }
+    includable(&candidate).then_some(candidate)
 }
 
 /// A file `include can read: anything but a directory, so device files
@@ -1576,5 +1797,178 @@ mod tests {
             pp("`define M(a) \\\n  begin \\\n    a; \\\n  end\n`M(x)\n`undef M\n`ifdef M y `endif"),
             ["begin", "x", ";", "end"]
         );
+    }
+
+    #[test]
+    fn utf8_bom_at_start_of_source_is_clean() {
+        let src = "\u{FEFF}`define W 8\nlogic [`W-1:0] x;\n";
+        let mut p = Preprocessor::new(Options::default());
+        let out = p.run_source(src, "bom.sv");
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let texts: Vec<_> = out.tokens.iter().map(|t| &*t.text).collect();
+        assert_eq!(texts, ["logic", "[", "8", "-", "1", ":", "0", "]", "x", ";"]);
+        // Byte offset of `logic` accounts for the 3-byte BOM.
+        assert_eq!(out.tokens[0].origin.offset as usize, src.find("logic").unwrap());
+
+        // Token immediately after BOM keeps exact offset 3 and no synthetic space_before.
+        let direct = Preprocessor::new(Options::default()).run_source("\u{FEFF}logic x;\n", "bom2.sv");
+        assert!(direct.diagnostics.is_empty(), "{:?}", direct.diagnostics);
+        assert_eq!(direct.tokens[0].origin.offset, 3);
+        assert!(!direct.tokens[0].space_before);
+    }
+
+    #[test]
+    fn include_dir_cache_handles_subdirs_missing_dirs_and_overlays() {
+        let root = std::env::temp_dir().join(format!("sv-pp-dircache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inc1 = root.join("inc1");
+        let inc2 = root.join("inc2");
+        let sub = inc2.join("sub");
+        let missing = root.join("does_not_exist");
+        std::fs::create_dir_all(&inc1).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(inc1.join("a.svh"), "int a;\n").unwrap();
+        std::fs::write(sub.join("b.svh"), "int b;\n").unwrap();
+        let top = root.join("top.sv");
+        let overlay_path = inc1.join("virtual_only.svh");
+
+        let src =
+            "`include \"a.svh\"\n`include \"sub/b.svh\"\n`include \"./sub/b.svh\"\n`include \"virtual_only.svh\"\n";
+        std::fs::write(&top, src).unwrap();
+
+        let opts = Options { include_dirs: vec![missing.clone(), inc1.clone(), inc2.clone()], ..Default::default() };
+        let mut p = Preprocessor::new(opts);
+        // Prime dir_cache with an initial lookup before adding the overlay.
+        let pre = p.run_source("`include \"a.svh\"\n", "prime.sv");
+        assert!(pre.diagnostics.is_empty(), "{:?}", pre.diagnostics);
+        assert!(p.dir_cache.contains_key(&inc1));
+        assert!(matches!(p.dir_cache.get(&missing), Some(DirEntries::Missing)));
+
+        // Overlay must win even when `inc1` is already cached without `virtual_only.svh`.
+        overlay::set(&overlay_path, "int v;\n");
+        let out = p.run_file(&top);
+        overlay::clear(&overlay_path);
+
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let texts: Vec<_> = out.tokens.iter().map(|t| &*t.text).collect();
+        assert_eq!(texts, ["int", "a", ";", "int", "b", ";", "int", "b", ";", "int", "v", ";"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vcs_compat_option_controls_wildcard_ops() {
+        let src = "a =?= b && c !?= d";
+        let strict = Preprocessor::new(Options::default()).run_source(src, "s.sv");
+        let strict_t: Vec<_> = strict.tokens.iter().map(|t| &*t.text).collect();
+        assert_eq!(strict_t, ["a", "=", "?", "=", "b", "&&", "c", "!", "?", "=", "d"]);
+
+        let vcs = Preprocessor::new(Options { vcs_compat: true, ..Default::default() }).run_source(src, "v.sv");
+        let vcs_t: Vec<_> = vcs.tokens.iter().map(|t| &*t.text).collect();
+        assert_eq!(vcs_t, ["a", "=?=", "b", "&&", "c", "!?=", "d"]);
+    }
+
+    #[test]
+    fn macro_use_captures_call_end_and_structured_args() {
+        let src = concat!(
+            "`define OBJ 42\n",
+            "`define ZERO() 0\n",
+            "`define uvm_field_int(ARG, FLAG) /* stub */\n",
+            "`define NEST(a, b, c) a + b + c\n",
+            "int x = `OBJ + `ZERO();\n",
+            "`uvm_field_int(my_addr, UVM_ALL_ON | UVM_HEX)\n",
+            "`NEST(foo(1, 2), , {a, b})\n",
+        );
+        let out = Preprocessor::new(Options::default()).run_source(src, "m.sv");
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert_eq!(out.macro_uses.len(), 4);
+
+        let obj = &out.macro_uses[0];
+        assert_eq!(&*obj.name, "OBJ");
+        assert!(!obj.function_like);
+        assert!(obj.defined);
+        assert!(obj.args.is_empty());
+        assert_eq!(&src[obj.origin.offset as usize..obj.call_end_origin.unwrap().offset as usize], "`OBJ");
+
+        let zero = &out.macro_uses[1];
+        assert_eq!(&*zero.name, "ZERO");
+        assert!(zero.function_like);
+        assert!(zero.args.is_empty());
+        assert_eq!(&src[zero.origin.offset as usize..zero.call_end_origin.unwrap().offset as usize], "`ZERO()");
+
+        let field = &out.macro_uses[2];
+        assert_eq!(&*field.name, "uvm_field_int");
+        assert!(field.function_like);
+        assert!(field.defined);
+        assert_eq!(
+            &src[field.origin.offset as usize..field.call_end_origin.unwrap().offset as usize],
+            "`uvm_field_int(my_addr, UVM_ALL_ON | UVM_HEX)"
+        );
+        assert_eq!(field.args.len(), 2);
+        assert_eq!(&*field.args[0].text, "my_addr");
+        assert_eq!(&src[field.args[0].origin.offset as usize..field.args[0].end as usize], "my_addr");
+        assert_eq!(&*field.args[1].text, "UVM_ALL_ON | UVM_HEX");
+        assert_eq!(&src[field.args[1].origin.offset as usize..field.args[1].end as usize], "UVM_ALL_ON | UVM_HEX");
+
+        let nest = &out.macro_uses[3];
+        assert_eq!(nest.args.len(), 3);
+        assert_eq!(&*nest.args[0].text, "foo(1, 2)");
+        assert_eq!(&*nest.args[1].text, "");
+        assert_eq!(&*nest.args[2].text, "{a, b}");
+    }
+
+    #[test]
+    fn unknown_macro_uses_opt_in_records_uvm_fields() {
+        let src = "class c;\n  `uvm_field_int(addr, UVM_ALL_ON)\n  `UNDEF_OBJ\nendclass\n";
+
+        // Default: unknown macros are not added to macro_uses.
+        let default_out = Preprocessor::new(Options::default()).run_source(src, "u.sv");
+        assert!(default_out.macro_uses.is_empty());
+        assert_eq!(default_out.diagnostics.len(), 2);
+
+        // Opt-in: unknown macros are recorded with args and defined = false.
+        let opts = Options { record_unknown_macro_uses: true, ..Default::default() };
+        let out = Preprocessor::new(opts).run_source(src, "u.sv");
+        assert_eq!(out.macro_uses.len(), 2);
+        let u0 = &out.macro_uses[0];
+        assert_eq!(&*u0.name, "uvm_field_int");
+        assert!(u0.function_like);
+        assert!(!u0.defined);
+        assert_eq!(
+            &src[u0.origin.offset as usize..u0.call_end_origin.unwrap().offset as usize],
+            "`uvm_field_int(addr, UVM_ALL_ON)"
+        );
+        assert_eq!(u0.args.len(), 2);
+        assert_eq!(&*u0.args[0].text, "addr");
+        assert_eq!(&*u0.args[1].text, "UVM_ALL_ON");
+
+        let u1 = &out.macro_uses[1];
+        assert_eq!(&*u1.name, "UNDEF_OBJ");
+        assert!(!u1.function_like);
+        assert!(!u1.defined);
+        assert!(u1.args.is_empty());
+        assert_eq!(&src[u1.origin.offset as usize..u1.call_end_origin.unwrap().offset as usize], "`UNDEF_OBJ");
+    }
+
+    #[test]
+    fn skipped_ranges_handle_elsif_chains_nested_ifdef_and_eof() {
+        let src = "`ifdef A\n  dead1;\n`elsif B\n  dead2;\n`else\n  live;\n`endif\n";
+        let out = Preprocessor::new(Options::default()).run_source(src, "s.sv");
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let slices: Vec<&str> = out
+            .skipped
+            .iter()
+            .map(|&(f, a, b)| {
+                assert_eq!(f, 0);
+                &src[a as usize..b as usize]
+            })
+            .collect();
+        assert_eq!(slices, ["`ifdef A\n  dead1;\n", "`elsif B\n  dead2;\n"]);
+
+        // Trailing EOF without `endif still records the skipped branch up to EOF.
+        let eof_src = "`ifdef MISSING\n  int dead;\n`elsif ALSO_MISSING\n  int dead2;\n";
+        let eof_out = Preprocessor::new(Options::default()).run_source(eof_src, "eof.sv");
+        assert!(eof_out.diagnostics.iter().any(|d| d.message.contains("missing `endif")));
+        let eof_slices: Vec<&str> = eof_out.skipped.iter().map(|&(_, a, b)| &eof_src[a as usize..b as usize]).collect();
+        assert_eq!(eof_slices, ["`ifdef MISSING\n  int dead;\n", "`elsif ALSO_MISSING\n  int dead2;\n"]);
     }
 }

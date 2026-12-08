@@ -251,6 +251,7 @@ Status Parser::ParseNettypeDecl(std::vector<ModuleItem>& items) {
 }
 
 Status Parser::ParseLetDecl(std::vector<ModuleItem>& items) {
+  const SpanAnchor start = MarkSpan();
   const SourceLoc loc = Advance().loc;  // 'let'
   SV_ASSIGN_OR_RETURN(std::string name, ExpectIdent("let identifier"));
   SubprogramDecl sub;
@@ -301,8 +302,8 @@ Status Parser::ParseLetDecl(std::vector<ModuleItem>& items) {
   SV_ASSIGN_OR_RETURN(ExprPtr body_expr, ParseExpr());
   SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
 
-  sub.body.push_back(
-      std::make_unique<Stmt>(Stmt{.node = ReturnStmt{.value = std::move(body_expr)}, .loc = loc}));
+  sub.body.push_back(MakeStmt(ReturnStmt{.value = std::move(body_expr)}, start));
+  sub.span = SpanFrom(start);
   items.push_back(ModuleItem{.node = std::move(sub), .loc = loc});
   return OkStatus();
 }
@@ -345,7 +346,7 @@ Result<DataType> Parser::ParseTypeOpDataType() {
   return dt;
 }
 
-Result<ExprPtr> Parser::ParseTypeOpExpr(SourceLoc loc) {
+Result<ExprPtr> Parser::ParseTypeOpExpr(SpanAnchor start) {
   Advance();  // 'type'
   SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'type'"));
   // Collect canonical signature inside `type(...)` for type-equality checks (§6.23).
@@ -365,13 +366,13 @@ Result<ExprPtr> Parser::ParseTypeOpExpr(SourceLoc loc) {
   }
   if (depth != 0) {
     return std::unexpected(
-        Error::Make(ErrorCode::kCompile, "unterminated 'type(...)' expression", loc));
+        Error::Make(ErrorCode::kCompile, "unterminated 'type(...)' expression", start.loc));
   }
-  return std::make_unique<Expr>(
-      Expr{.node = StringLiteralExpr{.value = "__svpp_type__:" + std::move(sig)}, .loc = loc});
+  return MakeExpr(StringLiteralExpr{.value = "__svpp_type__:" + std::move(sig)}, start);
 }
 
-Result<StmtPtr> Parser::ParseRandcaseStmt(SourceLoc loc) {
+Result<StmtPtr> Parser::ParseRandcaseStmt(SpanAnchor start) {
+  const SourceLoc loc = start.loc;
   Advance();  // 'randcase'
   struct Arm {
     ExprPtr weight;
@@ -397,15 +398,20 @@ Result<StmtPtr> Parser::ParseRandcaseStmt(SourceLoc loc) {
                                                        .lhs = std::move(arms[i].weight),
                                                        .rhs = MakeIntLit(0u, arms[i].arm_loc)},
                                     .loc = arms[i].arm_loc});
-    chain = std::make_unique<Stmt>(Stmt{.node = IfStmt{.cond = std::move(cond),
-                                                       .then_branch = std::move(arms[i].body),
-                                                       .else_branch = std::move(chain)},
-                                        .loc = arms[i].arm_loc});
+    chain = std::make_unique<Stmt>(
+        Stmt{.node = IfStmt{.cond = std::move(cond),
+                            .then_branch = std::move(arms[i].body),
+                            .else_branch = std::move(chain)},
+             .loc = arms[i].arm_loc,
+             .span = SourceSpan{.start = arms[i].arm_loc, .end = arms[i].arm_loc}});
   }
+  chain->span = SpanFrom(start);
+  chain->loc = chain->span.start;
   return chain;
 }
 
-Result<StmtPtr> Parser::ParseRandsequenceStmt(SourceLoc loc) {
+Result<StmtPtr> Parser::ParseRandsequenceStmt(SpanAnchor start) {
+  const SourceLoc loc = start.loc;
   Advance();  // 'randsequence'
   SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'randsequence'"));
   std::string start_prod;
@@ -415,7 +421,7 @@ Result<StmtPtr> Parser::ParseRandsequenceStmt(SourceLoc loc) {
   SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
 
   auto parse_code_block = [&]() -> Result<StmtPtr> {
-    const SourceLoc bloc = Peek().loc;
+    const SpanAnchor bstart = MarkSpan();
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLBrace, "'{' in randsequence code block"));
     BlockStmt blk;
     while (!AtEof() && !Check(TokenKind::kRBrace)) {
@@ -427,7 +433,7 @@ Result<StmtPtr> Parser::ParseRandsequenceStmt(SourceLoc loc) {
       blk.stmts.push_back(std::move(s));
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}'"));
-    return std::make_unique<Stmt>(Stmt{.node = std::move(blk), .loc = bloc});
+    return MakeStmt(std::move(blk), bstart);
   };
 
   auto parse_prod_item = [&](auto& self_ref) -> Result<RsProdItem> {
@@ -711,7 +717,7 @@ Result<StmtPtr> Parser::ParseRandsequenceStmt(SourceLoc loc) {
   std::vector<ExprPtr> empty_args;
   SV_ASSIGN_OR_RETURN(StmtPtr root_stmt, expand_prod(start_prod, empty_args, 0u, expand_prod));
   outer.stmts.push_back(std::move(root_stmt));
-  return std::make_unique<Stmt>(Stmt{.node = std::move(outer), .loc = loc});
+  return MakeStmt(std::move(outer), start);
 }
 
 namespace {

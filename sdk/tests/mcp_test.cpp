@@ -108,7 +108,7 @@ void TestInitializePingAndDeterministicToolsList() {
   if (init_resp.has_value()) {
     TEST_CHECK(init_resp->find(R"("protocolVersion":"2026-07-28")") != std::string::npos);
     TEST_CHECK(init_resp->find(R"("name":"svlang-sdk")") != std::string::npos);
-    TEST_CHECK(init_resp->find(R"("version":"0.7.1")") != std::string::npos);
+    TEST_CHECK(init_resp->find(R"("version":"0.8.0")") != std::string::npos);
     TEST_CHECK(init_resp->find(R"("io.modelcontextprotocol/tasks":{})") != std::string::npos);
   }
 

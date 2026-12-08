@@ -125,3 +125,179 @@ fn type_strings_as_slang_prints_them() {
     let bx = d.find_class("box").unwrap();
     assert_eq!(bx.properties[0].ty, "box::T");
 }
+
+#[test]
+fn class_body_import_and_inheritance_visibility() {
+    let d = design(
+        "package my_pkg;\n\
+           typedef int word_t;\n\
+           localparam int DEPTH = 16;\n\
+           class item;\n\
+             static function void ping(); endfunction\n\
+           endclass\n\
+         endpackage\n\
+         class base_with_import;\n\
+           import my_pkg::*;\n\
+           word_t w;\n\
+           logic [DEPTH-1:0] mask;\n\
+           function word_t get_w(); item::ping(); return w; endfunction\n\
+         endclass\n\
+         class child_inherits_import extends base_with_import;\n\
+           import my_pkg::item;\n\
+           function void run(); get_w(); endfunction\n\
+         endclass\n\
+         class sibling_no_import;\n\
+           word_t nope;\n\
+         endclass\n",
+    );
+    let base = d.find_class("base_with_import").unwrap();
+    let child = d.find_class("child_inherits_import").unwrap();
+    let sibling = d.find_class("sibling_no_import").unwrap();
+
+    assert_eq!(base.imports, vec!["my_pkg::*"]);
+    assert_eq!(base.properties.iter().find(|p| p.name == "w").unwrap().ty, "my_pkg::word_t");
+    assert_eq!(base.properties.iter().find(|p| p.name == "mask").unwrap().ty, "logic[15:0]");
+    let get_w = base.methods.iter().find(|m| m.name == "get_w").unwrap();
+    assert_eq!(get_w.return_type, "my_pkg::word_t");
+    assert!(get_w.calls.iter().any(|c| c.callee_scope == "item" && c.name == "ping"), "{:?}", get_w.calls);
+
+    assert!(d.has_class_import(child.id, "my_pkg"));
+    assert!(d.has_class_import(child.id, "my_pkg::*"));
+    assert!(d.has_class_import(child.id, "my_pkg::item"));
+    assert_eq!(d.class_imports(child.id), vec!["my_pkg::item", "my_pkg::*"]);
+
+    assert!(sibling.imports.is_empty());
+    assert!(!d.has_class_import(sibling.id, "my_pkg"));
+    assert_eq!(sibling.properties.iter().find(|p| p.name == "nope").unwrap().ty, "word_t");
+}
+
+#[test]
+fn interface_class_multi_extends_implements_override_and_spans() {
+    let m: sv_semantic::SemanticModel = design(
+        "package p;\n\
+           interface class i_a;\n\
+             pure virtual function void do_a();\n\
+             pure virtual function void shared();\n\
+           endclass\n\
+           interface class i_b;\n\
+             pure virtual function void do_b();\n\
+           endclass\n\
+           interface class i_ab extends i_a, i_b;\n\
+             pure virtual function void do_ab();\n\
+           endclass\n\
+           virtual class base_impl implements i_a;\n\
+             virtual function void do_a(); endfunction\n\
+             virtual function void shared(); endfunction\n\
+           endclass\n\
+           class leaf extends base_impl implements i_ab, i_b;\n\
+             function void do_b(); endfunction\n\
+             function void do_ab(); endfunction\n\
+             function void shared(); endfunction\n\
+           endclass\n\
+         endpackage\n",
+    );
+
+    let pkg = m.find_package("p").expect("package p recorded");
+    assert!(pkg.span.is_known());
+    assert!(pkg.span.byte_len() > 10);
+
+    let i_a = m.find_class("i_a").unwrap();
+    let i_b = m.find_class("i_b").unwrap();
+    let i_ab = m.find_class("i_ab").unwrap();
+    let base = m.find_class("base_impl").unwrap();
+    let leaf = m.find_class("leaf").unwrap();
+
+    assert!(i_ab.is_interface);
+    assert_eq!(i_ab.base_name, "i_a");
+    assert_eq!(i_ab.extra_base_names, vec!["i_b"]);
+    assert_eq!(m.direct_bases(i_ab.id), vec![i_a.id, i_b.id]);
+    assert!(m.derives_from(i_ab.id, "i_b"));
+    assert!(m.conforms_to_interface(i_ab.id, i_a.id));
+
+    assert_eq!(leaf.base_name, "base_impl");
+    assert_eq!(leaf.implements_names, vec!["i_ab", "i_b"]);
+    assert!(m.implements_name(leaf.id, "i_ab"));
+    assert!(m.implements_name(leaf.id, "i_a"));
+    assert!(m.implements_name(leaf.id, "i_b"));
+    assert!(m.conforms_to_interface(leaf.id, i_a.id));
+    assert!(m.conforms_to_interface(leaf.id, i_b.id));
+    assert!(m.conforms_to_interface(leaf.id, i_ab.id));
+    assert!(m.all_ancestors(leaf.id).contains(&base.id));
+
+    let (ovr_cls, ovr_m) = m.resolve_method_override(leaf.id, "shared").unwrap();
+    assert_eq!(ovr_cls, base.id);
+    assert_eq!(ovr_m.name, "shared");
+    let chain = m.method_override_chain(leaf.id, "shared");
+    let chain_names: Vec<&str> = chain.iter().map(|(cid, _)| m.class(*cid).name.as_str()).collect();
+    assert_eq!(chain_names, vec!["leaf", "base_impl", "i_a"]);
+
+    let leaf_shared = leaf.methods.iter().find(|mm| mm.name == "shared").unwrap();
+    assert!(leaf_shared.is_virtual, "implements interface virtual method counts as override");
+    assert!(leaf.span.is_known() && leaf.span.byte_len() > 20);
+    assert!(leaf_shared.span.is_known() && leaf_shared.span.start_offset >= leaf.span.start_offset);
+}
+
+#[test]
+fn canonical_type_formatting_and_scoped_calls() {
+    assert_eq!(sv_semantic::format_type("int"), "int");
+    assert_eq!(sv_semantic::format_type("string"), "string");
+    assert_eq!(sv_semantic::format_type("real"), "real");
+    assert_eq!(sv_semantic::format_type("logic"), "logic");
+    assert_eq!(sv_semantic::format_type("bit"), "bit");
+    assert_eq!(sv_semantic::format_type("uvm_config_db#( int )"), "uvm_config_db#(int)");
+    assert_eq!(sv_semantic::format_type("uvm_config_db #( string )"), "uvm_config_db#(string)");
+    assert_eq!(sv_semantic::format_type("pkg :: uvm_config_db #( logic [3:0] )"), "pkg::uvm_config_db#(logic[3:0])");
+    assert_eq!(sv_semantic::format_scoped_chain(&["seq", "type_id", "get"]), "seq::type_id::get");
+
+    let d = design(
+        "package uvm_pkg;\n\
+           class uvm_object_wrapper; endclass\n\
+           class uvm_object_registry #(type T = int, string Tname = \"\") extends uvm_object_wrapper;\n\
+             static function T create(); return null; endfunction\n\
+             static function uvm_object_registry#(T, Tname) get(); return null; endfunction\n\
+           endclass\n\
+           class uvm_component; endclass\n\
+           class uvm_config_db #(type T = int);\n\
+             static function bit get(uvm_component cntxt, string inst, string field, inout T val); return 1; endfunction\n\
+             static function void set(uvm_component cntxt, string inst, string field, T val); endfunction\n\
+           endclass\n\
+         endpackage\n\
+         import uvm_pkg::*;\n\
+         class my_seq;\n\
+           typedef uvm_object_registry#(my_seq, \"my_seq\") type_id;\n\
+         endclass\n\
+         class test;\n\
+           uvm_config_db#(int) cfg_i;\n\
+           uvm_config_db#(string) cfg_s;\n\
+           uvm_config_db#(real) cfg_r;\n\
+           uvm_config_db#(logic) cfg_l;\n\
+           uvm_config_db#(bit) cfg_b;\n\
+           function void run();\n\
+             int v;\n\
+             void'(uvm_config_db#(int)::get(null, \"*\", \"v\", v));\n\
+             void'(my_seq::type_id::get());\n\
+           endfunction\n\
+         endclass\n",
+    );
+    let t = d.find_class("test").unwrap();
+    let prop = |n: &str| t.properties.iter().find(|p| p.name == n).unwrap().ty.as_str();
+    assert_eq!(prop("cfg_i"), "uvm_config_db#(int)");
+    assert_eq!(prop("cfg_s"), "uvm_config_db#(string)");
+    assert_eq!(prop("cfg_r"), "uvm_config_db#(real)");
+    assert_eq!(prop("cfg_l"), "uvm_config_db#(logic)");
+    assert_eq!(prop("cfg_b"), "uvm_config_db#(bit)");
+
+    assert_eq!(d.format_type("uvm_config_db #( int )"), "uvm_config_db#(int)");
+    assert_eq!(d.format_scoped_call("uvm_config_db #( int )::get"), "uvm_config_db#(int)::get");
+    assert_eq!(d.format_scoped_call("seq :: type_id :: get"), "seq::type_id::get");
+
+    let run = t.methods.iter().find(|m| m.name == "run").unwrap();
+    assert!(run.calls.iter().any(|c| c.name == "get" && c.callee_scope == "uvm_config_db"), "{:?}", run.calls);
+    assert!(
+        run.calls
+            .iter()
+            .any(|c| c.name == "get" && (c.callee_scope == "uvm_object_registry" || c.receiver == "type_id")),
+        "{:?}",
+        run.calls
+    );
+}

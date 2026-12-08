@@ -60,6 +60,7 @@ impl<'t> Builder<'t> {
         if depth > MAX_EVAL_DEPTH {
             return None;
         }
+        let dt = if self.kind(dt) == TypeExpr { self.child(dt, DataType).unwrap_or(dt) } else { dt };
         let own = self.own_tokens(dt);
         let kw = own.iter().find(|t| INT_TYPES.contains(t)).copied();
         let implicit = kw.is_none()
@@ -499,6 +500,16 @@ impl<'t> Builder<'t> {
                 if let Some((b, be)) = self.base_env(c, env, depth + 1) {
                     if let Some(v) = self.const_named(name, self.classes[b].scope, &be, depth + 1) {
                         return Some(v);
+                    }
+                }
+                for (pkg, item) in &self.scopes[s].imports {
+                    if item.as_deref().is_some_and(|i| i != name) {
+                        continue;
+                    }
+                    if let Some(&p) = self.packages.get(pkg) {
+                        if self.scopes[p].consts.contains_key(name) {
+                            return self.const_named(name, p, env, depth + 1);
+                        }
                     }
                 }
             } else {
@@ -1128,6 +1139,7 @@ impl<'t> Builder<'t> {
         if depth > 24 {
             return String::new();
         }
+        let dt = if self.kind(dt) == TypeExpr { self.child(dt, DataType).unwrap_or(dt) } else { dt };
         let toks = self.toks_of(dt);
         let own = self.own_tokens(dt);
         let Some(&first) = toks.first() else {
@@ -1173,8 +1185,12 @@ impl<'t> Builder<'t> {
             "struct" | "union" => return self.struct_string(dt, scope, env, None),
             _ => {}
         }
-        let path: Vec<&str> =
-            toks.iter().take_while(|t| **t != "#" && **t != "[").filter(|t| **t != "::").copied().collect();
+        let segs = self.type_path_segments(dt);
+        let path: Vec<&str> = if !segs.is_empty() {
+            segs.iter().map(|(s, _)| *s).collect()
+        } else {
+            toks.iter().take_while(|t| **t != "#" && **t != "[").filter(|t| **t != "::").copied().collect()
+        };
         // A type parameter bound by the specialization.
         if path.len() == 1 {
             if let Some(b) = env.get(first) {
@@ -1183,10 +1199,13 @@ impl<'t> Builder<'t> {
                 }
             }
         }
-        let mut found = match path.len() {
-            0 => None,
-            1 => self.lookup(path[0], scope, depth + 1),
-            _ => self.lookup_path(&path, scope, depth + 1),
+        let (mut found, found_env) = match path.len() {
+            0 => (None, env.clone()),
+            1 => (self.lookup(path[0], scope, depth + 1), env.clone()),
+            _ => match self.lookup_type_with_env(dt, scope, env) {
+                Some((f, fe)) => (Some(f), fe),
+                None => (self.lookup_path(&path, scope, depth + 1), env.clone()),
+            },
         };
         // A specialization's identity sees typedefs local to a block.
         if found.is_none() && path.len() == 1 && self.keying.get() {
@@ -1209,7 +1228,7 @@ impl<'t> Builder<'t> {
                     }
                     return format!("{}{name}{outer}", self.scope_path(s));
                 }
-                let tenv = self.scope_env(s, env);
+                let tenv = self.scope_env(s, &found_env);
                 let inner = self.child(t, DataType);
                 let dims: Vec<NodeRef> = self.children(t).into_iter().filter(|c| self.kind(*c) == Dim).collect();
                 let alias = format!("{}{name}", self.scope_path(s));
@@ -1237,7 +1256,7 @@ impl<'t> Builder<'t> {
                     }
                     return format!("{}{name}{outer}", self.scope_path(s));
                 }
-                match env.get(name) {
+                match found_env.get(name) {
                     Some(b) => self.ts(b.node, b.scope, &b.env, true, depth + 1),
                     None => default.map_or(String::new(), |d| {
                         let p = self.scopes[s].parent.unwrap_or(s);
@@ -1266,7 +1285,7 @@ impl<'t> Builder<'t> {
                     }
                     "semaphore" | "process" => name.to_string(),
                     _ if self.undeclared_type(dt) => "<error>".into(),
-                    _ => self.tree(dt).bare_text(dt.node),
+                    _ => crate::model::format_type(&self.tree(dt).bare_text(dt.node)),
                 }
             }
         }

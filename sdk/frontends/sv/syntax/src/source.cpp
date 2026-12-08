@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <fstream>
 #include <sstream>
+#include <system_error>
 #include <utility>
 
 #include "sv/base/format.hpp"
@@ -11,6 +12,50 @@ namespace sv::syntax {
 
 void SourceManager::AddIncludeDir(std::filesystem::path dir) {
   include_dirs_.push_back(std::move(dir));
+}
+
+void SourceManager::SetVfsSnapshot(std::shared_ptr<const sv::VfsSnapshot> vfs) {
+  if (vfs_ != vfs) {
+    vfs_ = std::move(vfs);
+    path_to_file_id_.clear();
+  }
+}
+
+std::string SourceManager::NormalizePathKey(const std::filesystem::path& path) {
+  return sv::NormalizeVfsPath(path.lexically_normal().generic_string());
+}
+
+bool SourceManager::CandidateExists(const std::filesystem::path& candidate) {
+  const std::filesystem::path norm_path = candidate.lexically_normal();
+  const std::string key = sv::NormalizeVfsPath(norm_path.generic_string());
+  if (path_to_file_id_.contains(key)) {
+    return true;
+  }
+  if (vfs_ != nullptr && vfs_->Exists(key)) {
+    return true;
+  }
+  const std::filesystem::path fname = norm_path.filename();
+  if (fname.empty()) {
+    return false;
+  }
+  std::filesystem::path dir = norm_path.parent_path();
+  if (dir.empty()) {
+    dir = ".";
+  }
+  const std::string dir_key = NormalizePathKey(dir);
+  auto it = dir_cache_.find(dir_key);
+  if (it == dir_cache_.end()) {
+    std::unordered_set<std::string> entries;
+    std::error_code ec;
+    std::filesystem::directory_iterator dir_it(dir, ec);
+    const std::filesystem::directory_iterator dir_end;
+    while (!ec && dir_it != dir_end) {
+      entries.insert(dir_it->path().filename().string());
+      dir_it.increment(ec);
+    }
+    it = dir_cache_.emplace(dir_key, std::move(entries)).first;
+  }
+  return it->second.contains(fname.string());
 }
 
 std::vector<uint32_t> SourceManager::BuildLineOffsets(std::string_view text) {
@@ -37,6 +82,17 @@ uint32_t SourceManager::AddBuffer(std::string virtual_path, std::string content)
 }
 
 Result<uint32_t> SourceManager::LoadFile(const std::filesystem::path& path) {
+  const std::string key = NormalizePathKey(path);
+  if (const auto it = path_to_file_id_.find(key); it != path_to_file_id_.end()) {
+    return it->second;
+  }
+  if (vfs_ != nullptr) {
+    if (auto content = vfs_->ReadFile(key); content.has_value()) {
+      const uint32_t fid = AddBuffer(key, std::string(*content));
+      path_to_file_id_.emplace(key, fid);
+      return fid;
+    }
+  }
   std::ifstream in(path, std::ios::binary);
   if (!in.is_open()) {
     return std::unexpected(Error::Make(
@@ -44,13 +100,15 @@ Result<uint32_t> SourceManager::LoadFile(const std::filesystem::path& path) {
   }
   std::ostringstream ss;
   ss << in.rdbuf();
-  return AddBuffer(path.string(), ss.str());
+  const uint32_t fid = AddBuffer(path.string(), ss.str());
+  path_to_file_id_.emplace(key, fid);
+  return fid;
 }
 
 Result<uint32_t> SourceManager::LoadInclude(std::string_view include_name, uint32_t including_file,
                                             SourceLoc directive_loc) {
   const std::filesystem::path req(include_name);
-  if (req.is_absolute() && std::filesystem::exists(req)) {
+  if (req.is_absolute() && CandidateExists(req)) {
     return LoadFile(req);
   }
 
@@ -59,7 +117,7 @@ Result<uint32_t> SourceManager::LoadInclude(std::string_view include_name, uint3
     const std::filesystem::path parent_dir = std::filesystem::path(parent->path).parent_path();
     if (!parent_dir.empty()) {
       const std::filesystem::path candidate = parent_dir / req;
-      if (std::filesystem::exists(candidate)) {
+      if (CandidateExists(candidate)) {
         return LoadFile(candidate);
       }
     }
@@ -68,13 +126,13 @@ Result<uint32_t> SourceManager::LoadInclude(std::string_view include_name, uint3
   // 2. Search configured `+incdir+` / `-I` directories in order.
   for (const std::filesystem::path& dir : include_dirs_) {
     const std::filesystem::path candidate = dir / req;
-    if (std::filesystem::exists(candidate)) {
+    if (CandidateExists(candidate)) {
       return LoadFile(candidate);
     }
   }
 
-  // 3. Fallback: current working directory.
-  if (std::filesystem::exists(req)) {
+  // 3. Fallback: current working directory / bare VFS path.
+  if (CandidateExists(req)) {
     return LoadFile(req);
   }
 
@@ -156,6 +214,51 @@ uint32_t SourceManager::AddMacroExpansion(std::string macro_name, SourceLoc call
       .top_line = top_line,
   });
   return static_cast<uint32_t>(expansions_.size());
+}
+
+SourceLoc SourceManager::ResolveCallSiteLoc(SourceLoc loc) const noexcept {
+  if (loc.expansion_file == 0) {
+    return loc;
+  }
+  auto resolve_root_col = [&](uint32_t idx) noexcept -> uint32_t {
+    uint32_t cur = idx;
+    uint32_t guard = 0;
+    while (cur > 0 && cur <= expansions_.size() && guard++ < 64u) {
+      const MacroExpansionRecord& rec = expansions_[cur - 1];
+      if (rec.parent_id == 0) {
+        return rec.call_loc.column > 0 ? rec.call_loc.column : 1u;
+      }
+      cur = rec.parent_id;
+    }
+    return 1u;
+  };
+  uint32_t col = 1u;
+  bool matched = false;
+  for (size_t i = expansions_.size(); i > 0; --i) {
+    const MacroExpansionRecord& rec = expansions_[i - 1];
+    if (rec.top_file == loc.expansion_file && rec.top_line == loc.expansion_line &&
+        rec.def_loc.file == loc.file && rec.def_loc.line == loc.line) {
+      col = resolve_root_col(static_cast<uint32_t>(i));
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) {
+    for (size_t i = expansions_.size(); i > 0; --i) {
+      const MacroExpansionRecord& rec = expansions_[i - 1];
+      if (rec.top_file == loc.expansion_file && rec.top_line == loc.expansion_line) {
+        col = resolve_root_col(static_cast<uint32_t>(i));
+        break;
+      }
+    }
+  }
+  return SourceLoc{
+      .file = loc.expansion_file,
+      .line = loc.expansion_line,
+      .column = col,
+      .expansion_file = 0,
+      .expansion_line = 0,
+  };
 }
 
 std::vector<MacroExpansionFrame> SourceManager::GetMacroStack(uint32_t expansion_id) const {

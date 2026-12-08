@@ -18,6 +18,7 @@ void Parser::SkipOptionalOverrideSpecifiers() noexcept {
 
 Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_static,
                                                    bool is_extern) {
+  const SpanAnchor start = MarkSpan();
   const Token kw = Advance();  // 'function' | 'task'
   SubprogramDecl sub;
   sub.is_task = kw.Is(TokenKind::kKwTask);
@@ -91,6 +92,7 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
   SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
 
   if (is_extern) {
+    sub.span = SpanFrom(start);
     return sub;
   }
 
@@ -170,6 +172,7 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
                   .is_static = true,
                   .is_const = true,
                   .loc = pd->loc,
+                  .span = SourceSpan{.start = pd->loc, .end = pd->loc},
               });
             }
           }
@@ -234,6 +237,7 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
       Advance();
     }
   }
+  sub.span = SpanFrom(start);
   return sub;
 }
 
@@ -284,10 +288,14 @@ Status Parser::ParseSubprogramArgs(std::vector<SubprogramArg>& args) {
 }
 
 Result<ClassDecl> Parser::ParseClassDecl() {
+  const SpanAnchor start = MarkSpan();
   ClassDecl cls;
-  cls.loc = Peek().loc;
-  if (Match(TokenKind::kKwVirtual) || Match(TokenKind::kKwInterface)) {
+  cls.loc = start.loc;
+  if (Match(TokenKind::kKwVirtual)) {
     cls.is_virtual = true;
+  } else if (Match(TokenKind::kKwInterface)) {
+    cls.is_virtual = true;
+    cls.is_interface_class = true;
   }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kKwClass, "'class'"));
   SkipOptionalOverrideSpecifiers();
@@ -320,40 +328,44 @@ Result<ClassDecl> Parser::ParseClassDecl() {
     }
     // IEEE 1800 §8.26: `interface class C extends A, B;` multiple base interfaces.
     while (Match(TokenKind::kComma)) {
-      SV_ASSIGN_OR_RETURN(std::string extra_base, ExpectIdent("base interface class name"));
-      (void)extra_base;
+      ClassBaseRef extra;
+      extra.loc = Peek().loc;
+      SV_ASSIGN_OR_RETURN(extra.name, ExpectIdent("base interface class name"));
       while (true) {
         if (Match(TokenKind::kHash)) {
-          std::vector<ClassParamArg> ignored_args;
-          SV_RETURN_IF_ERROR(ParseClassParamArgs(ignored_args));
+          extra.param_args.clear();
+          SV_RETURN_IF_ERROR(ParseClassParamArgs(extra.param_args));
         }
         if (Match(TokenKind::kDoubleColon)) {
           SV_ASSIGN_OR_RETURN(std::string scoped_extra, ExpectIdent("scoped base class name"));
-          (void)scoped_extra;
+          extra.name += "::" + scoped_extra;
         } else {
           break;
         }
       }
+      cls.extra_bases.push_back(std::move(extra));
     }
   }
   // IEEE 1800 §8.26.2: `class C [extends Base] implements I1, I2#(T);`
   if (CheckIdentKw("implements")) {
     Advance();
     do {
-      SV_ASSIGN_OR_RETURN(std::string iface_name, ExpectIdent("implemented interface class"));
-      (void)iface_name;
+      ClassBaseRef iface_ref;
+      iface_ref.loc = Peek().loc;
+      SV_ASSIGN_OR_RETURN(iface_ref.name, ExpectIdent("implemented interface class"));
       while (true) {
         if (Match(TokenKind::kHash)) {
-          std::vector<ClassParamArg> ignored_args;
-          SV_RETURN_IF_ERROR(ParseClassParamArgs(ignored_args));
+          iface_ref.param_args.clear();
+          SV_RETURN_IF_ERROR(ParseClassParamArgs(iface_ref.param_args));
         }
         if (Match(TokenKind::kDoubleColon)) {
           SV_ASSIGN_OR_RETURN(std::string scoped_if, ExpectIdent("scoped interface class"));
-          (void)scoped_if;
+          iface_ref.name += "::" + scoped_if;
         } else {
           break;
         }
       }
+      cls.implements_list.push_back(std::move(iface_ref));
     } while (Match(TokenKind::kComma));
   }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
@@ -429,7 +441,22 @@ Result<ClassDecl> Parser::ParseClassDecl() {
     if (hit_unsupported) {
       continue;
     }
-    if (Check(TokenKind::kKwTypedef)) {
+    if (Check(TokenKind::kKwImport)) {
+      std::vector<ModuleItem> tmp_items;
+      if (auto ist = ParseImportDecl(tmp_items); !ist.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(ist).error());
+        }
+        RecordError(ist.error());
+        Synchronize(SyncScope::kClass);
+        continue;
+      }
+      for (ModuleItem& mi : tmp_items) {
+        if (auto* imp = std::get_if<ImportDecl>(&mi.node); imp != nullptr) {
+          cls.imports.push_back(std::move(*imp));
+        }
+      }
+    } else if (Check(TokenKind::kKwTypedef)) {
       std::vector<ModuleItem> tmp_items;
       if (auto tst = ParseTypedefDecl(tmp_items); !tst.has_value()) {
         if (!Recovering()) {
@@ -529,8 +556,16 @@ Result<ClassDecl> Parser::ParseClassDecl() {
       }
     }
   }
-  SV_RETURN_IF_ERROR(Expect(TokenKind::kKwEndclass, "'endclass'"));
+  if (auto est = Expect(TokenKind::kKwEndclass, "'endclass'"); !est.has_value()) {
+    if (!Recovering()) {
+      return std::unexpected(std::move(est).error());
+    }
+    RecordError(est.error());
+    cls.span = SpanFrom(start);
+    return cls;
+  }
   ConsumeOptionalEndLabel();
+  cls.span = SpanFrom(start);
   return cls;
 }
 
@@ -671,31 +706,41 @@ Result<ClassDecl> Parser::ParseClassDecl() {
 
 Status Parser::ParseClassParamArgs(std::vector<ClassParamArg>& out) {
   SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+  auto is_scoped_param_type = [&]() noexcept -> bool {
+    if (!Peek().Is(TokenKind::kIdent)) {
+      return false;
+    }
+    size_t i = 1;
+    while (Peek(i).Is(TokenKind::kDoubleColon) && Peek(i + 1).Is(TokenKind::kIdent)) {
+      i += 2;
+    }
+    return Peek(i).Is(TokenKind::kHash) && Peek(i + 1).Is(TokenKind::kLParen);
+  };
+  auto parse_arg_value = [&](ClassParamArg& arg) -> Status {
+    if (IsBuiltinTypeStart(Peek().kind) || Check(TokenKind::kKwVirtual) || is_scoped_param_type()) {
+      const size_t saved = pos_;
+      if (auto tv = ParseDataType();
+          tv.has_value() && (Check(TokenKind::kComma) || Check(TokenKind::kRParen))) {
+        arg.is_type = true;
+        arg.type_val = std::make_unique<DataType>(std::move(*tv));
+        return OkStatus();
+      }
+      pos_ = saved;
+    }
+    SV_ASSIGN_OR_RETURN(arg.expr_val, ParseExpr());
+    return OkStatus();
+  };
   while (!AtEof() && !Check(TokenKind::kRParen)) {
     ClassParamArg arg;
     if (Match(TokenKind::kDot)) {
       SV_ASSIGN_OR_RETURN(arg.param_name, ExpectIdent("parameter name"));
       SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
       if (!Check(TokenKind::kRParen)) {
-        if (IsBuiltinTypeStart(Peek().kind) || Check(TokenKind::kKwVirtual) ||
-            (Peek().Is(TokenKind::kIdent) && Peek(1).Is(TokenKind::kHash))) {
-          arg.is_type = true;
-          SV_ASSIGN_OR_RETURN(DataType tv, ParseDataType());
-          arg.type_val = std::make_unique<DataType>(std::move(tv));
-        } else {
-          SV_ASSIGN_OR_RETURN(arg.expr_val, ParseExpr());
-        }
+        SV_RETURN_IF_ERROR(parse_arg_value(arg));
       }
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     } else {
-      if (IsBuiltinTypeStart(Peek().kind) || Check(TokenKind::kKwVirtual) ||
-          (Peek().Is(TokenKind::kIdent) && Peek(1).Is(TokenKind::kHash))) {
-        arg.is_type = true;
-        SV_ASSIGN_OR_RETURN(DataType tv, ParseDataType());
-        arg.type_val = std::make_unique<DataType>(std::move(tv));
-      } else {
-        SV_ASSIGN_OR_RETURN(arg.expr_val, ParseExpr());
-      }
+      SV_RETURN_IF_ERROR(parse_arg_value(arg));
     }
     out.push_back(std::move(arg));
     if (!Match(TokenKind::kComma)) {
@@ -743,7 +788,7 @@ ExprPtr Parser::CloneExprSimple(const Expr* e) {
     }
     return out;
   };
-  return std::visit(
+  ExprPtr cloned = std::visit(
       [&](const auto& node) -> ExprPtr {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, IntLiteralExpr> || std::is_same_v<T, RealLiteralExpr> ||
@@ -912,6 +957,11 @@ ExprPtr Parser::CloneExprSimple(const Expr* e) {
         }
       },
       e->node);
+  if (cloned != nullptr) {
+    cloned->span = e->span;
+    cloned->loc = e->loc;
+  }
+  return cloned;
 }
 
 RangeDim Parser::CloneRangeDim(const RangeDim& d) {

@@ -9,8 +9,8 @@
 pub mod ral;
 
 pub use svlang::semantic::model::{
-    Argument, Assignment, Call, ClassId, Constraint, Direction, Error, Loc, Local, MacroUse, Property, RootKind,
-    Timings, TypeShape, Typedef, Visibility,
+    format_scoped_call, format_scoped_chain, format_type, Argument, Assignment, Call, ClassId, Constraint, Direction,
+    Error, Loc, Local, MacroUse, Package, Property, RootKind, SourceSpan, Timings, TypeShape, Typedef, Visibility,
 };
 
 /// Loads and models a UVM-classified [`Design`] from compile options.
@@ -229,6 +229,8 @@ pub struct Method {
     pub returns_void: bool,
     /// Where the method is declared (the out-of-block body for an `extern` one).
     pub loc: Loc,
+    /// Byte and line/column span covering the method declaration (or out-of-block body).
+    pub span: SourceSpan,
     /// Formal arguments, in order.
     pub arguments: Vec<Argument>,
     /// Declared locals only (not `this` or a function's return variable).
@@ -260,6 +262,16 @@ pub struct Class {
     pub base_name: String,
     /// The base class, when it is in this model.
     pub base: Option<ClassId>,
+    /// Additional `extends` base names (for `interface class` multi-inheritance).
+    pub extra_base_names: Vec<String>,
+    /// Additional `extends` bases resolved in this model.
+    pub extra_bases: Vec<ClassId>,
+    /// Interface classes named in `implements` (generic names).
+    pub implements_names: Vec<String>,
+    /// Interface classes in `implements` resolved in this model.
+    pub implements: Vec<ClassId>,
+    /// Class-body `import` clauses (`"pkg::*"` or `"pkg::item"`), in declaration order.
+    pub imports: Vec<String>,
     /// UVM role from the base chain.
     pub uvm: UvmKind,
     /// A `virtual class`.
@@ -273,6 +285,8 @@ pub struct Class {
     pub is_interface: bool,
     /// Where the class name is declared.
     pub loc: Loc,
+    /// Byte and line/column span covering `class ... endclass`.
+    pub span: SourceSpan,
     /// Properties declared in this class (not inherited), in order.
     pub properties: Vec<Property>,
     /// Methods declared in this class (not inherited), in order, compiler-made
@@ -293,6 +307,7 @@ pub struct Class {
 pub struct Design {
     files: Vec<String>,
     classes: Vec<Class>,
+    packages: Vec<Package>,
     compile_errors: u32,
     timings: Timings,
     /// Number of elaborated specializations for each class (by id);
@@ -300,11 +315,14 @@ pub struct Design {
     specializations: Vec<u32>,
 }
 
+/// Alias for [`Design`], matching `svlang::semantic::SemanticModel`.
+pub type SemanticModel = Design;
+
 impl Design {
     /// Lifts a pure IEEE 1800 [`svlang::semantic::model::Design`] into [`Design`],
     /// classifying UVM component/object roles and standard UVM phase methods.
     pub fn from_sv(sv: svlang::semantic::model::Design) -> Design {
-        let (files, sv_classes, compile_errors, timings, specializations) = sv.into_parts();
+        let (files, sv_classes, packages, compile_errors, timings, specializations) = sv.into_parts_with_packages();
         let names: Vec<String> = sv_classes.iter().map(|c| c.name.clone()).collect();
         let classes = sv_classes
             .into_iter()
@@ -334,6 +352,7 @@ impl Design {
                             return_type: m.return_type,
                             returns_void: m.returns_void,
                             loc: m.loc,
+                            span: m.span,
                             arguments: m.arguments,
                             locals: m.locals,
                             calls: m.calls,
@@ -350,12 +369,18 @@ impl Design {
                     scope: c.scope,
                     base_name: c.base_name,
                     base: c.base,
+                    extra_base_names: c.extra_base_names,
+                    extra_bases: c.extra_bases,
+                    implements_names: c.implements_names,
+                    implements: c.implements,
+                    imports: c.imports,
                     uvm,
                     is_virtual: c.is_virtual,
                     is_parameterized: c.is_parameterized,
                     is_library: c.is_library,
                     is_interface: c.is_interface,
                     loc: c.loc,
+                    span: c.span,
                     properties: c.properties,
                     methods,
                     constraints: c.constraints,
@@ -364,12 +389,27 @@ impl Design {
                 }
             })
             .collect();
-        Design { files, classes, compile_errors, timings, specializations }
+        Design { files, classes, packages, compile_errors, timings, specializations }
     }
 
     /// A design built by another front end.
     pub fn from_parts(files: Vec<String>, classes: Vec<Class>, compile_errors: u32, timings: Timings) -> Design {
-        Design { files, classes, compile_errors, timings, specializations: Vec::new() }
+        Design { files, classes, packages: Vec::new(), compile_errors, timings, specializations: Vec::new() }
+    }
+
+    /// Sets [`Self::packages`] on the design.
+    pub fn set_packages(&mut self, packages: Vec<Package>) {
+        self.packages = packages;
+    }
+
+    /// Every package in the compilation, in order.
+    pub fn packages(&self) -> &[Package] {
+        &self.packages
+    }
+
+    /// The first package named `name`.
+    pub fn find_package(&self, name: &str) -> Option<&Package> {
+        self.packages.iter().find(|p| p.name == name)
     }
 
     /// Sets [`Self::specializations`] for every class, by id.
@@ -440,10 +480,195 @@ impl Design {
         })
     }
 
-    /// True when the class is `name` or derives from it.
+    /// Direct `extends` base classes of `id` (primary `base` plus `extra_bases` for
+    /// `interface class` multi-inheritance).
+    pub fn direct_bases(&self, id: ClassId) -> Vec<ClassId> {
+        let c = self.class(id);
+        let mut out = Vec::new();
+        if let Some(b) = c.base {
+            out.push(b);
+        }
+        for &eb in &c.extra_bases {
+            if !out.contains(&eb) {
+                out.push(eb);
+            }
+        }
+        out
+    }
+
+    /// All `extends` ancestors of `id` in breadth-first order (supporting multi-`extends`
+    /// on `interface class` declarations without cycles).
+    pub fn all_ancestors(&self, id: ClassId) -> Vec<ClassId> {
+        let mut visited = vec![false; self.classes.len()];
+        if (id as usize) < visited.len() {
+            visited[id as usize] = true;
+        }
+        let mut queue = std::collections::VecDeque::from(self.direct_bases(id));
+        let mut out = Vec::new();
+        while let Some(cur) = queue.pop_front() {
+            let idx = cur as usize;
+            if idx >= visited.len() || visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            out.push(cur);
+            for next in self.direct_bases(cur) {
+                if (next as usize) < visited.len() && !visited[next as usize] {
+                    queue.push_back(next);
+                }
+            }
+        }
+        out
+    }
+
+    /// Transitive closure of interface classes that `id` conforms to via `implements`
+    /// and inherited `extends` chains.
+    pub fn implemented_interfaces(&self, id: ClassId) -> Vec<ClassId> {
+        let mut visited = vec![false; self.classes.len()];
+        let mut out = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let seed = |cid: ClassId, q: &mut std::collections::VecDeque<ClassId>| {
+            let c = self.class(cid);
+            for &imp in &c.implements {
+                q.push_back(imp);
+            }
+            if c.is_interface {
+                for b in self.direct_bases(cid) {
+                    q.push_back(b);
+                }
+            }
+        };
+        seed(id, &mut queue);
+        for anc in self.all_ancestors(id) {
+            seed(anc, &mut queue);
+        }
+        while let Some(cur) = queue.pop_front() {
+            let idx = cur as usize;
+            if idx >= visited.len() || visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            out.push(cur);
+            for b in self.direct_bases(cur) {
+                if (b as usize) < visited.len() && !visited[b as usize] {
+                    queue.push_back(b);
+                }
+            }
+        }
+        out
+    }
+
+    /// True when `id` conforms to interface class `iface`.
+    pub fn conforms_to_interface(&self, id: ClassId, iface: ClassId) -> bool {
+        let c = self.class(id);
+        (c.is_interface && id == iface) || self.implemented_interfaces(id).contains(&iface)
+    }
+
+    /// True when `id` implements or extends an interface class named `name`.
+    pub fn implements_name(&self, id: ClassId, name: &str) -> bool {
+        let c = self.class(id);
+        if c.implements_names.iter().any(|n| n == name)
+            || (c.is_interface
+                && (c.name == name || c.base_name == name || c.extra_base_names.iter().any(|n| n == name)))
+        {
+            return true;
+        }
+        self.all_ancestors(id).into_iter().any(|a| {
+            let ac = self.class(a);
+            ac.implements_names.iter().any(|n| n == name)
+                || (ac.is_interface
+                    && (ac.name == name || ac.base_name == name || ac.extra_base_names.iter().any(|n| n == name)))
+        }) || self.implemented_interfaces(id).into_iter().any(|i| self.class(i).name == name)
+    }
+
+    /// Nearest overridden method declaration for `method_name` in `id`'s `extends`
+    /// ancestors or `implements` interface conformance chain (excluding synthetic builtins).
+    pub fn resolve_method_override(&self, id: ClassId, method_name: &str) -> Option<(ClassId, &Method)> {
+        for anc in self.all_ancestors(id) {
+            if let Some(m) = self.class(anc).methods.iter().find(|m| !m.is_builtin && m.name == method_name) {
+                return Some((anc, m));
+            }
+        }
+        for iface in self.implemented_interfaces(id) {
+            if let Some(m) = self.class(iface).methods.iter().find(|m| !m.is_builtin && m.name == method_name) {
+                return Some((iface, m));
+            }
+        }
+        None
+    }
+
+    /// Full override chain for `method_name` starting at `id`, followed by
+    /// overridden declarations in `all_ancestors` and `implemented_interfaces`.
+    pub fn method_override_chain(&self, id: ClassId, method_name: &str) -> Vec<(ClassId, &Method)> {
+        let mut out = Vec::new();
+        if let Some(m) = self.class(id).methods.iter().find(|m| !m.is_builtin && m.name == method_name) {
+            out.push((id, m));
+        }
+        for anc in self.all_ancestors(id) {
+            if let Some(m) = self.class(anc).methods.iter().find(|m| !m.is_builtin && m.name == method_name) {
+                out.push((anc, m));
+            }
+        }
+        for iface in self.implemented_interfaces(id) {
+            if let Some(m) = self.class(iface).methods.iter().find(|m| !m.is_builtin && m.name == method_name) {
+                out.push((iface, m));
+            }
+        }
+        out
+    }
+
+    /// Class-body `import` clauses visible in `id` (own plus inherited `extends`, nearest first).
+    pub fn class_imports(&self, id: ClassId) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for imp in &self.class(id).imports {
+            let imp = imp.as_str();
+            if !out.contains(&imp) {
+                out.push(imp);
+            }
+        }
+        for anc in self.all_ancestors(id) {
+            for imp in &self.class(anc).imports {
+                let imp = imp.as_str();
+                if !out.contains(&imp) {
+                    out.push(imp);
+                }
+            }
+        }
+        out
+    }
+
+    /// True when `id` (or an `extends` ancestor) has a class-body `import` matching
+    /// `pkg_or_item` (`"pkg::*"`, `"pkg::sym"`, or `"pkg"`).
+    pub fn has_class_import(&self, id: ClassId, pkg_or_item: &str) -> bool {
+        self.class_imports(id).into_iter().any(|imp| {
+            imp == pkg_or_item
+                || (!pkg_or_item.contains("::") && imp.split("::").next() == Some(pkg_or_item))
+                || (imp.ends_with("::*")
+                    && pkg_or_item.split_once("::").is_some_and(|(p, _)| imp.strip_suffix("::*") == Some(p)))
+        })
+    }
+
+    /// True when the class is `name` or derives from it (including multi-`extends` on
+    /// `interface class` declarations).
     pub fn derives_from(&self, id: ClassId, name: &str) -> bool {
         let c = self.class(id);
-        c.name == name || c.base_name == name || self.ancestors(id).any(|a| a.name == name || a.base_name == name)
+        c.name == name
+            || c.base_name == name
+            || c.extra_base_names.iter().any(|b| b == name)
+            || self.all_ancestors(id).into_iter().any(|aid| {
+                let a = self.class(aid);
+                a.name == name || a.base_name == name || a.extra_base_names.iter().any(|b| b == name)
+            })
+    }
+
+    /// Formats a SystemVerilog type or specialization string canonically.
+    pub fn format_type(&self, ty: &str) -> String {
+        format_type(ty)
+    }
+
+    /// Formats a scoped call chain canonically.
+    pub fn format_scoped_call(&self, call: &str) -> String {
+        format_scoped_call(call)
     }
 
     /// Component-typed properties of a component: its likely children.

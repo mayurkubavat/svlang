@@ -109,7 +109,7 @@ struct CausalTrace {
 /// Complete canonical multi-domain snapshot persisted in a `.svdb` v2 container.
 struct SvdbSnapshot {
   uint32_t format_version = kSvdbFormatVersion;
-  std::string producer = "svlang-sdk 0.7.1";
+  std::string producer = "svlang-sdk 0.8.0";
   uint64_t source_tree_hash = 0;  ///< Content-addressed input source tree key.
   spine::DesignGraph graph;       ///< Entities, edges, and layered overlays with provenance.
   std::optional<ir_rtl::Netlist> netlist;

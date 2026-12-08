@@ -135,14 +135,7 @@ pub(crate) fn field_arg(c: &Cst, a: NodeId) -> String {
 /// comparison (e.g., `bit[0:0]` <-> `bit`, `logic[0:0]` <-> `logic`,
 /// `virtual interface X` <-> `virtual X`).
 fn normalize_cfg_type(ty: &str) -> String {
-    let s = ty.strip_prefix("virtual interface ").map(|rest| format!("virtual {rest}")).unwrap_or_else(|| ty.into());
-    match s.as_str() {
-        "bit[0:0]" | "bit unsigned[0:0]" => "bit".to_string(),
-        "logic[0:0]" | "logic unsigned[0:0]" => "logic".to_string(),
-        "bit signed[0:0]" => "bit signed".to_string(),
-        "logic signed[0:0]" => "logic signed".to_string(),
-        _ => s,
-    }
+    svlang::semantic::model::format_type(ty)
 }
 
 pub(crate) fn config_db_calls(csts: &[Cst]) -> Vec<CfgCall> {
@@ -194,4 +187,80 @@ pub(crate) fn config_db_calls(csts: &[Cst]) -> Vec<CfgCall> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_builtin_and_config_db_type_formatting() {
+        assert_eq!(normalize_cfg_type("int"), "int");
+        assert_eq!(normalize_cfg_type("string"), "string");
+        assert_eq!(normalize_cfg_type("real"), "real");
+        assert_eq!(normalize_cfg_type("logic"), "logic");
+        assert_eq!(normalize_cfg_type("bit"), "bit");
+        assert_eq!(normalize_cfg_type("int signed"), "int");
+        assert_eq!(normalize_cfg_type("bit [0:0]"), "bit");
+        assert_eq!(normalize_cfg_type("logic [0:0]"), "logic");
+        assert_eq!(normalize_cfg_type("reg"), "logic");
+        assert_eq!(normalize_cfg_type("virtual interface vif_if"), "virtual vif_if");
+        assert_eq!(normalize_cfg_type("uvm_config_db #( int )"), "uvm_config_db#(int)");
+    }
+
+    #[test]
+    fn config_db_calls_bind_and_lint_canonical_builtin_types() {
+        let src = "\
+package uvm_pkg;
+  class uvm_component; endclass
+  class uvm_config_db #(type T = int);
+    static function void set(uvm_component c, string i, string f, T v); endfunction
+    static function bit get(uvm_component c, string i, string f, inout T v); return 1; endfunction
+  endclass
+endpackage
+import uvm_pkg::*;
+class producer;
+  function void build();
+    uvm_config_db#(int)::set(null, \"*\", \"k_int\", 42);
+    uvm_config_db#(string)::set(null, \"*\", \"k_str\", \"ok\");
+    uvm_config_db#(real)::set(null, \"*\", \"k_real\", 1.5);
+    uvm_config_db#(logic)::set(null, \"*\", \"k_logic\", 1'b1);
+    uvm_config_db#(bit)::set(null, \"*\", \"k_bit\", 1'b0);
+  endfunction
+endclass
+class consumer;
+  function void build();
+    int vi;
+    string vs;
+    real vr;
+    logic vl;
+    bit vb;
+    string bad_int;
+    void'(uvm_config_db#(int)::get(null, \"*\", \"k_int\", vi));
+    void'(uvm_config_db#(string)::get(null, \"*\", \"k_str\", vs));
+    void'(uvm_config_db#(real)::get(null, \"*\", \"k_real\", vr));
+    void'(uvm_config_db#(logic)::get(null, \"*\", \"k_logic\", vl));
+    void'(uvm_config_db#(bit)::get(null, \"*\", \"k_bit\", vb));
+    void'(uvm_config_db#(string)::get(null, \"*\", \"k_int\", bad_int));
+  endfunction
+endclass
+";
+        let d = std::env::temp_dir().join(format!("svlang-lint-cfgdb-canon-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("cfg.sv");
+        std::fs::write(&p, src).unwrap();
+        let args = [p.display().to_string()];
+        let (design, trees) = svlang_model::load_with_trees(&args).unwrap();
+        let (_, found) = crate::lint_all(&design, &trees, |r| r == "UVM-CFG-001");
+        std::fs::remove_dir_all(&d).ok();
+
+        assert_eq!(found.len(), 1, "expected only k_int mismatch, got: {found:?}");
+        assert!(
+            found[0].message.contains("k_int")
+                && found[0].message.contains("int")
+                && found[0].message.contains("string"),
+            "{}",
+            found[0].message
+        );
+    }
 }

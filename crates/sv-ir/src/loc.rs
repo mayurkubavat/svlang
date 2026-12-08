@@ -1,6 +1,7 @@
 //! Source positions: [`Loc`], and the [`Locator`] that turns token positions
 //! of parsed trees into them.
 
+pub use sv_syntax::NodeId;
 use sv_syntax::Tree;
 
 /// A source position. Lines and columns start at 1; a default `Loc` (file 0,
@@ -16,6 +17,31 @@ pub struct Loc {
     /// For code from a macro: the file and line of the outermost expansion
     /// (with column 0).
     pub expansion: Option<(u32, u32)>,
+}
+
+/// Half-open byte and line/column span anchored to [`Loc`] start and end positions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceSpan {
+    /// Inclusive start location.
+    pub start: Loc,
+    /// Exclusive end location.
+    pub end: Loc,
+    /// Inclusive UTF-8 byte offset within the written file.
+    pub start_offset: u32,
+    /// Exclusive UTF-8 byte offset within the written file.
+    pub end_offset: u32,
+}
+
+impl SourceSpan {
+    /// True when the span has a resolved source position.
+    pub const fn is_known(&self) -> bool {
+        self.start.line > 0
+    }
+
+    /// Byte length of the span (`0` when empty or unknown).
+    pub const fn byte_len(&self) -> u32 {
+        self.end_offset.saturating_sub(self.start_offset)
+    }
 }
 
 /// Turns token positions of parsed trees into [`Loc`]s, numbering files as
@@ -90,5 +116,30 @@ impl Locator {
         // The last line start at or before the offset.
         let line = starts.partition_point(|&s| s <= off);
         (file, line as u32, off - starts[line - 1] + 1)
+    }
+
+    /// Byte and line/column span covering syntax node `node` in `tree`.
+    pub fn node_span(&mut self, tree_ix: usize, tree: &Tree, node: NodeId) -> SourceSpan {
+        let Some((first_tok, last_tok)) = tree.token_bounds(node) else {
+            return SourceSpan::default();
+        };
+        let start = self.loc(tree_ix, tree, first_tok);
+        let t_first = &tree.tokens[first_tok as usize];
+        let t_last = &tree.tokens[last_tok as usize];
+        let end_written =
+            sv_syntax::Origin { file: t_last.written.file, offset: t_last.written.offset + t_last.text.len() as u32 };
+        let (ef, el, ec) = self.position(tree_ix, tree, end_written);
+        let end_exp = t_last.from_macro.then(|| {
+            let (f, l, _) = self.position(tree_ix, tree, t_last.origin);
+            (f, l)
+        });
+        let end = Loc { file: ef, line: el, column: ec, expansion: end_exp };
+        let start_offset = t_first.written.offset;
+        let end_offset = if t_first.written.file == t_last.written.file {
+            end_written.offset.max(start_offset)
+        } else {
+            start_offset
+        };
+        SourceSpan { start, end, start_offset, end_offset }
     }
 }

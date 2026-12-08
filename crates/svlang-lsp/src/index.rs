@@ -107,6 +107,14 @@ pub struct Symbol {
     /// Variables, ports, parameters, instances: the declared type's name;
     /// classes: the base class; functions: the return type.
     pub type_name: Option<String>,
+    /// Optional `pkg::` / `Scope::` qualifier preceding `type_name`.
+    pub type_scope: Option<String>,
+    /// True when `kind == SymKind::Class` and declared as `interface class`.
+    pub is_interface_class: bool,
+    /// Additional `extends` bases for `interface class` multi-inheritance.
+    pub extra_bases: Vec<String>,
+    /// Interface classes listed in a `class ... implements ...` clause.
+    pub implements: Vec<String>,
     /// `function void C::f()` written outside its class: `C`.
     pub scope_class: Option<String>,
     /// Inside a function, task or block body (or a method's port list).
@@ -123,18 +131,34 @@ pub struct FileIndex {
     pub symbols: Vec<Symbol>,
     /// Identifier -> byte offsets of its uses (macros as `` `name``).
     pub idents: HashMap<String, Vec<u32>>,
-    /// Names of packages imported with `import p::*` or `import p::x`.
+    /// Names of packages imported with `import p::*` or `import p::x` outside classes.
     pub imports: Vec<String>,
+    /// Scoped imports `(enclosing_symbol, pkg_name, optional_item_name)`.
+    pub scoped_imports: Vec<(Option<u32>, String, Option<String>)>,
     /// `` `include "file.svh" `` directives with innermost enclosing scope index.
     pub includes: Vec<(Option<u32>, String)>,
 }
 
 impl FileIndex {
+    /// Indexes `text` for `path` in fast standalone mode (`max_include_depth: 1`,
+    /// no external `` `include `` files followed).
+    #[cfg(test)]
     pub fn build(path: &Path, text: String) -> FileIndex {
         // max_include_depth 1: the file alone, no `include followed.
         let opts = svlang::syntax::Options { max_include_depth: 1, ..Default::default() };
+        Self::build_with_options(path, text, opts)
+    }
+
+    /// Indexes `text` for `path` using the supplied preprocessor [`svlang::syntax::Options`].
+    ///
+    /// When `opts` enables include resolution (`max_include_depth != 1`), macros and
+    /// conditional directives from `` `include ``d headers (including unsaved editor
+    /// buffers via `sv_preprocessor::overlay`) take effect while declarations owned by
+    /// included files (`origin.file != 0`) remain excluded from this file's own symbol table.
+    pub fn build_with_options(path: &Path, text: String, opts: svlang::syntax::Options) -> FileIndex {
         let tree = svlang::syntax::parse_source(&text, &path.to_string_lossy(), opts);
-        let mut b = Builder { tree: &tree, text: &text, syms: Vec::new(), imports: Vec::new() };
+        let mut b =
+            Builder { tree: &tree, text: &text, syms: Vec::new(), imports: Vec::new(), scoped_imports: Vec::new() };
         b.walk(tree.root, None, false);
         let mut idents: HashMap<String, Vec<u32>> = HashMap::new();
         for t in &tree.tokens {
@@ -150,7 +174,7 @@ impl FileIndex {
                 idents.entry(format!("`{}", m.name)).or_default().push(m.origin.offset);
             }
         }
-        let Builder { mut syms, imports, .. } = b;
+        let Builder { mut syms, imports, scoped_imports, .. } = b;
         let includes = include_directives(&text, &syms);
         macro_defs(&text, &mut syms, &mut idents);
         FileIndex {
@@ -160,6 +184,7 @@ impl FileIndex {
             symbols: syms,
             idents,
             imports,
+            scoped_imports,
             includes,
         }
     }
@@ -200,6 +225,7 @@ struct Builder<'a> {
     text: &'a str,
     syms: Vec<Symbol>,
     imports: Vec<String>,
+    scoped_imports: Vec<(Option<u32>, String, Option<String>)>,
 }
 
 impl Builder<'_> {
@@ -249,22 +275,23 @@ impl Builder<'_> {
         )
     }
 
-    /// The first identifier of a DataType node (`my_item` in
-    /// `virtual my_if`, `uvm_driver` in `uvm_driver #(pkt)`).
-    fn type_name(&self, dt: NodeId) -> Option<String> {
+    /// `(scope_prefix, bare_type_name)` of a DataType node:
+    /// `pkg::cls#(int)` -> `(Some("pkg"), Some("cls"))`,
+    /// `uvm_driver #(pkt)` -> `(None, Some("uvm_driver"))`,
+    /// `virtual my_if` -> `(None, Some("my_if"))`.
+    fn type_name_with_scope(&self, dt: NodeId) -> (Option<String>, Option<String>) {
         let tree = self.tree;
-        let mut out: Option<String> = None;
+        let mut parts: Vec<String> = Vec::new();
         for c in &tree.node(dt).children {
             match *c {
                 Child::Token(t) => {
                     let tok = &tree.tokens[t as usize];
                     match tok.kind {
                         TokenKind::Identifier | TokenKind::EscapedIdentifier => {
-                            // `pkg::cls` keeps the last part.
-                            out = Some(tok.text.to_string());
+                            parts.push(tok.text.to_string());
                         }
                         TokenKind::Keyword
-                            if out.is_none()
+                            if parts.is_empty()
                                 && !matches!(
                                     tok.text.as_ref(),
                                     "virtual"
@@ -277,11 +304,11 @@ impl Builder<'_> {
                                         | "automatic"
                                 ) =>
                         {
-                            return Some(tok.text.to_string());
+                            return (None, Some(tok.text.to_string()));
                         }
                         _ => {
-                            if out.is_some() && tok.text.as_ref() != "::" {
-                                return out;
+                            if !parts.is_empty() && tok.text.as_ref() != "::" {
+                                break;
                             }
                         }
                     }
@@ -290,17 +317,40 @@ impl Builder<'_> {
                     if tree.kind(k) == K::ParamList {
                         continue;
                     }
-                    if out.is_some() {
-                        return out;
+                    if !parts.is_empty() {
+                        break;
                     }
                     if tree.kind(k) == K::NameExpr || tree.kind(k) == K::ScopedExpr {
                         let txt = tree.bare_text(k);
-                        return Some(txt.rsplit("::").next().unwrap_or(&txt).to_string());
+                        let clean = txt.split('#').next().unwrap_or(&txt).trim();
+                        let segs: Vec<String> =
+                            clean.split("::").map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+                        if segs.is_empty() {
+                            return (None, None);
+                        }
+                        let last = segs.last().cloned();
+                        let scope = if segs.len() > 1 { Some(segs[..segs.len() - 1].join("::")) } else { None };
+                        return (scope, last);
                     }
                 }
             }
         }
-        out
+        if parts.is_empty() {
+            (None, None)
+        } else {
+            let last = parts.pop();
+            let scope = if parts.is_empty() { None } else { Some(parts.join("::")) };
+            (scope, last)
+        }
+    }
+
+    fn qualified_type_ref(&self, dt: NodeId) -> Option<String> {
+        let (scope, name) = self.type_name_with_scope(dt);
+        match (scope, name) {
+            (Some(s), Some(n)) => Some(format!("{s}::{n}")),
+            (None, Some(n)) => Some(n),
+            _ => None,
+        }
     }
 
     /// Comment right above the declaration's first token, or after its
@@ -398,20 +448,78 @@ impl Builder<'_> {
         {
             detail = self.header(n);
         }
-        let type_name = match kind {
-            SymKind::Class => self
-                .tree
-                .child(n, K::Header)
-                .and_then(|h| self.tree.child(h, K::Extends))
-                .or_else(|| self.tree.child(n, K::Extends))
-                .and_then(|e| self.tree.child(e, K::DataType))
-                .and_then(|d| self.type_name(d)),
+        let mut is_interface_class = false;
+        let mut extra_bases = Vec::new();
+        let mut implements = Vec::new();
+        let (type_scope, type_name) = match kind {
+            SymKind::Class => {
+                is_interface_class = self
+                    .tree
+                    .node(n)
+                    .children
+                    .iter()
+                    .filter_map(|c| match *c {
+                        Child::Token(t) => Some(self.tree.tokens[t as usize].text.as_ref()),
+                        Child::Node(_) => None,
+                    })
+                    .take_while(|&t| t != "class")
+                    .any(|t| t == "interface");
+                let mut base_scope = None;
+                let mut base_name = None;
+                let header = self.tree.child(n, K::Header);
+                let clauses: Vec<NodeId> = header
+                    .into_iter()
+                    .flat_map(|h| self.tree.children(h))
+                    .chain(self.tree.children(n))
+                    .filter(|&c| self.tree.kind(c) == K::Extends)
+                    .collect();
+                for cl in clauses {
+                    let kw = self.tree.node(cl).children.iter().find_map(|c| match *c {
+                        Child::Token(t) => Some(self.tree.tokens[t as usize].text.as_ref()),
+                        Child::Node(_) => None,
+                    });
+                    let dts: Vec<NodeId> =
+                        self.tree.children(cl).filter(|&d| self.tree.kind(d) == K::DataType).collect();
+                    match kw {
+                        Some("extends") => {
+                            if let Some((&first, rest)) = dts.split_first() {
+                                if base_name.is_none() {
+                                    let (sc, nm) = self.type_name_with_scope(first);
+                                    base_scope = sc;
+                                    base_name = nm;
+                                    for &d in rest {
+                                        if let Some(q) = self.qualified_type_ref(d) {
+                                            extra_bases.push(q);
+                                        }
+                                    }
+                                } else {
+                                    for &d in &dts {
+                                        if let Some(q) = self.qualified_type_ref(d) {
+                                            extra_bases.push(q);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some("implements") => {
+                            for &d in &dts {
+                                if let Some(q) = self.qualified_type_ref(d) {
+                                    implements.push(q);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                (base_scope, base_name)
+            }
             SymKind::Function | SymKind::Task => self
                 .tree
                 .child(n, K::ReturnType)
                 .and_then(|r| self.tree.child(r, K::DataType))
-                .and_then(|d| self.type_name(d)),
-            _ => None,
+                .map(|d| self.type_name_with_scope(d))
+                .unwrap_or((None, None)),
+            _ => (None, None),
         };
         let doc = self.doc(start, end);
         Some(self.push(Symbol {
@@ -424,6 +532,10 @@ impl Builder<'_> {
             parent,
             detail,
             type_name,
+            type_scope,
+            is_interface_class,
+            extra_bases,
+            implements,
             scope_class,
             local,
             doc,
@@ -462,22 +574,35 @@ impl Builder<'_> {
         )
     }
 
-    fn declarators(&mut self, n: NodeId, kind: SymKind, parent: Option<u32>, local: bool, ty: Option<String>) {
+    fn declarators(
+        &mut self,
+        n: NodeId,
+        kind: SymKind,
+        parent: Option<u32>,
+        local: bool,
+        ty: (Option<String>, Option<String>),
+    ) {
         let decls: Vec<NodeId> = self.tree.children(n).filter(|&c| self.tree.kind(c) == K::Declarator).collect();
         let detail = self.detail(n, true);
         if decls.is_empty() && kind == SymKind::Parameter {
             // `#(type B = base_c)` in a parameter port list has Name & DataType directly under ParamDecl.
             if let Some(i) = self.decl(n, kind, parent, local, None) {
                 let s = &mut self.syms[i as usize];
-                s.type_name = ty;
+                s.type_scope = ty.0;
+                s.type_name = ty.1;
                 s.detail = detail;
             }
             return;
         }
         for d in decls {
             if let Some(i) = self.decl(d, kind, parent, local, None) {
-                let item_ty = ty.clone().or_else(|| self.tree.child(d, K::DataType).and_then(|dt| self.type_name(dt)));
+                let (item_sc, item_ty) = if ty.1.is_some() {
+                    ty.clone()
+                } else {
+                    self.tree.child(d, K::DataType).map(|dt| self.type_name_with_scope(dt)).unwrap_or((None, None))
+                };
                 let s = &mut self.syms[i as usize];
+                s.type_scope = item_sc;
                 s.type_name = item_ty;
                 s.detail = detail.clone();
                 // The doc sits above the whole declaration.
@@ -534,7 +659,8 @@ impl Builder<'_> {
                 let me = self.decl(n, SymKind::Typedef, parent, local, name);
                 if let Some(i) = me {
                     let dt = tree.child(n, K::DataType);
-                    let ty = dt.and_then(|d| self.type_name(d));
+                    let (ts, ty) = dt.map(|d| self.type_name_with_scope(d)).unwrap_or((None, None));
+                    self.syms[i as usize].type_scope = ts;
                     self.syms[i as usize].type_name = ty;
                     if let Some(d) = dt {
                         self.enum_members(d, parent, local, Some(i));
@@ -550,7 +676,7 @@ impl Builder<'_> {
                     _ => SymKind::Variable,
                 };
                 let dt = tree.child(n, K::DataType);
-                let ty = dt.and_then(|d| self.type_name(d));
+                let ty = dt.map(|d| self.type_name_with_scope(d)).unwrap_or((None, None));
                 self.declarators(n, sk, parent, local, ty);
                 if let Some(d) = dt {
                     self.enum_members(d, parent, local, None);
@@ -566,9 +692,10 @@ impl Builder<'_> {
                 }
             }
             K::Instantiation => {
-                let ty = tree.child(n, K::DataType).and_then(|d| self.type_name(d));
+                let (ts, ty) = tree.child(n, K::DataType).map(|d| self.type_name_with_scope(d)).unwrap_or((None, None));
                 for inst in tree.children(n).filter(|&c| tree.kind(c) == K::Instance).collect::<Vec<_>>() {
                     if let Some(i) = self.decl(inst, SymKind::Instance, parent, local, None) {
+                        self.syms[i as usize].type_scope = ts.clone();
                         self.syms[i as usize].type_name = ty.clone();
                         let d = self.detail(n, true);
                         self.syms[i as usize].detail = d;
@@ -584,9 +711,16 @@ impl Builder<'_> {
             }
             K::ImportDecl => {
                 let txt = tree.bare_text(n);
+                let in_class = parent.is_some_and(|p| self.syms[p as usize].kind == SymKind::Class);
                 for part in txt.trim_start_matches("import").trim_end_matches(';').split(',') {
-                    if let Some((pkg, _)) = part.split_once("::") {
-                        self.imports.push(pkg.trim().to_string());
+                    if let Some((pkg, item)) = part.split_once("::") {
+                        let p = pkg.trim().to_string();
+                        let item_str = item.trim();
+                        let opt_item = (item_str != "*" && !item_str.is_empty()).then(|| item_str.to_string());
+                        self.scoped_imports.push((parent, p.clone(), opt_item));
+                        if !in_class && !self.imports.contains(&p) {
+                            self.imports.push(p);
+                        }
                     }
                 }
             }
@@ -791,6 +925,10 @@ fn macro_defs(text: &str, syms: &mut Vec<Symbol>, idents: &mut HashMap<String, V
                     parent: None,
                     detail,
                     type_name: None,
+                    type_scope: None,
+                    is_interface_class: false,
+                    extra_bases: Vec::new(),
+                    implements: Vec::new(),
                     scope_class: None,
                     local: false,
                     doc: doc_lines.join("\n"),
@@ -858,5 +996,30 @@ mod tests {
         let local_t = f.symbols.iter().find(|s| s.name == "LOCAL_T").expect("body parameter type LOCAL_T");
         assert_eq!(local_t.kind, SymKind::Parameter);
         assert_eq!(local_t.type_name.as_deref(), Some("int"));
+    }
+
+    #[test]
+    fn build_with_options_resolves_includes_and_overlays_without_leaking_header_syms() {
+        let root = std::env::temp_dir().join(format!("svlang-lsp-idx-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inc = root.join("inc");
+        std::fs::create_dir_all(&inc).unwrap();
+        let hdr = inc.join("cfg.svh");
+        std::fs::write(&hdr, "logic header_only_sig;\n").unwrap();
+        let top = root.join("top.sv");
+        let src = "`include \"cfg.svh\"\nmodule top;\n`ifdef ENABLE_FAST\n  logic fast_sig;\n`else\n  logic slow_sig;\n`endif\nendmodule\n";
+
+        // Overlay overrides disk header to define ENABLE_FAST without saving.
+        svlang::syntax::overlay::set(&hdr, "`define ENABLE_FAST 1\nlogic header_only_sig;\n");
+        let opts = svlang::syntax::Options { include_dirs: vec![inc.clone()], ..Default::default() };
+        let f = FileIndex::build_with_options(&top, src.to_string(), opts);
+        svlang::syntax::overlay::clear(&hdr);
+
+        let names: Vec<&str> = f.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"top"), "{names:?}");
+        assert!(names.contains(&"fast_sig"), "{names:?}");
+        assert!(!names.contains(&"slow_sig"), "{names:?}");
+        assert!(!names.contains(&"header_only_sig"), "included header symbols must stay out of file 0: {names:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

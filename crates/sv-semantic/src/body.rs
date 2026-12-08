@@ -614,6 +614,16 @@ impl<'t> Builder<'t> {
                     if let Some(v) = self.class_member(c, &env, name) {
                         return Some(v);
                     }
+                    for (pkg, item) in &self.scopes[s].imports {
+                        if item.as_deref().is_some_and(|i| i != name) {
+                            continue;
+                        }
+                        if let Some(&p) = self.packages.get(pkg) {
+                            if let Some(v) = self.scope_val(p, name) {
+                                return Some(v);
+                            }
+                        }
+                    }
                 }
                 _ => {
                     if let Some(v) = self.scope_val(s, name) {

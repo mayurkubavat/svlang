@@ -25,6 +25,7 @@
 #include <variant>
 #include <vector>
 
+#include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
 #include "sv/syntax/preprocessor.hpp"
 
@@ -390,6 +391,9 @@ using ExprVariant =
 struct Expr {
   ExprVariant node;
   SourceLoc loc = SourceLoc::Unknown();
+  SourceSpan span{};
+
+  [[nodiscard]] SourceLoc EndLoc() const noexcept { return span.end; }
 };
 
 // =============================================================================
@@ -425,6 +429,9 @@ struct VarDecl {
   bool is_local = false;
   bool is_protected = false;
   SourceLoc loc = SourceLoc::Unknown();
+  SourceSpan span{};
+
+  [[nodiscard]] SourceLoc EndLoc() const noexcept { return span.end; }
 };
 
 enum class AssignKind : uint8_t {
@@ -589,6 +596,9 @@ using StmtVariant =
 struct Stmt {
   StmtVariant node;
   SourceLoc loc = SourceLoc::Unknown();
+  SourceSpan span{};
+
+  [[nodiscard]] SourceLoc EndLoc() const noexcept { return span.end; }
 };
 
 // =============================================================================
@@ -658,6 +668,9 @@ struct SubprogramDecl {
   std::vector<VarDecl> local_vars;
   std::vector<StmtPtr> body;
   SourceLoc loc = SourceLoc::Unknown();
+  SourceSpan span{};
+
+  [[nodiscard]] SourceLoc EndLoc() const noexcept { return span.end; }
 };
 
 struct DpiImportDecl {
@@ -889,6 +902,7 @@ struct AstBinDecl {
   bool is_wildcard = false;
   ExprPtr fixed_count;
   std::vector<AstBinRange> ranges;
+  ExprPtr set_expr;  ///< Optional `set_covergroup_expression` RHS (`bins b[] = my_q;`, §19.5.1.2).
   std::vector<std::vector<AstTransStep>> transitions;
   ExprPtr with_expr;
   ExprPtr iff_expr;
@@ -971,11 +985,22 @@ struct CovergroupDecl {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+/// Base or implemented interface class reference (`extends A, B#(T)` / `implements I1, I2#(T)`).
+struct ClassBaseRef {
+  std::string name;
+  std::vector<ClassParamArg> param_args;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
 struct ClassDecl {
   std::string name;
   std::string base_name;
   std::vector<ClassParamArg> base_param_args;
   bool is_virtual = false;
+  bool is_interface_class = false;
+  std::vector<ClassBaseRef> extra_bases;
+  std::vector<ClassBaseRef> implements_list;
+  std::vector<ImportDecl> imports;
   std::vector<ParamDecl> params;
   std::vector<ParamDecl> local_params;
   std::vector<TypedefDecl> typedefs;
@@ -985,6 +1010,9 @@ struct ClassDecl {
   std::vector<CovergroupDecl> covergroups;
   std::vector<ClassDecl> nested_classes;
   SourceLoc loc = SourceLoc::Unknown();
+  SourceSpan span{};
+
+  [[nodiscard]] SourceLoc EndLoc() const noexcept { return span.end; }
 };
 
 inline constexpr uint32_t kSvaUnbounded = 0xFFFF'FFFFu;
@@ -1146,12 +1174,18 @@ struct ModuleDecl {
   std::vector<PortDecl> ports;
   std::vector<ModuleItem> items;
   SourceLoc loc = SourceLoc::Unknown();
+  SourceSpan span{};
+
+  [[nodiscard]] SourceLoc EndLoc() const noexcept { return span.end; }
 };
 
 struct PackageDecl {
   std::string name;
   std::vector<ModuleItem> items;
   SourceLoc loc = SourceLoc::Unknown();
+  SourceSpan span{};
+
+  [[nodiscard]] SourceLoc EndLoc() const noexcept { return span.end; }
 };
 
 /// Top-level parsed compilation unit.

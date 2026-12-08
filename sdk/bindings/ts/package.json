@@ -1,6 +1,6 @@
 {
   "name": "@svlang/sdk",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Zero-dependency TypeScript / Node.js SDK for svlang-cpp MCP 2026-07-28 and Waveform Control Protocol (WCP)",
   "type": "module",
   "main": "./src/index.mjs",

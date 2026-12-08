@@ -52,11 +52,12 @@ pub use sv_yosys as yosys;
 pub use sv_netlist::{LowerConfig, LowerOutcome, Netlist, NetlistDiag};
 
 pub use sv_semantic::{
-    BinaryOp, BitState, BoundExpr, BoundProperty, CVal, CycleBound, CycleRange, Design, ElabItem, ElabItemKind,
-    Elaborated, ElaboratedDesign, Error, ExprArena, ExprBinder, ExprDiag, ExprId, ExprKind, FieldDefault, InsideItem,
-    Instance, InstanceId, Int, Loc, LocalBinding, LocalId, Locator, PackageScope, PackedField, PortConn, PortDir,
-    PropExpr, PropKind, RepeatKind, RtlType, SampledKind, ScopeNode, ScopeSignal, SemaChecks, SeqExpr, SvaBinder,
-    SvaClock, SvaEdge, Symbol, SymbolId, SymbolKind, SysFunc, UnaryOp,
+    format_scoped_call, format_scoped_chain, format_type, BinaryOp, BitState, BoundExpr, BoundProperty, CVal,
+    CycleBound, CycleRange, Design, ElabItem, ElabItemKind, Elaborated, ElaboratedDesign, Error, ExprArena, ExprBinder,
+    ExprDiag, ExprId, ExprKind, FieldDefault, InsideItem, Instance, InstanceId, Int, Loc, LocalBinding, LocalId,
+    Locator, Package, PackageScope, PackedField, PortConn, PortDir, PropExpr, PropKind, RepeatKind, RtlType,
+    SampledKind, ScopeNode, ScopeSignal, SemanticModel, SeqExpr, SourceSpan, SvaBinder, SvaClock, SvaEdge, Symbol,
+    SymbolId, SymbolKind, SysFunc, UnaryOp,
 };
 pub use sv_source::{Dialect, FileList, Severity};
 pub use sv_syntax::{NodeId, SyntaxKind, TokenKind, Tree};

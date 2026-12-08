@@ -22,6 +22,10 @@ pub struct Workspace {
     pub globals: HashMap<String, Vec<SymRef>>,
     /// Configured library roots (`libraryPaths`, `$UVM_HOME/src`).
     pub libraries: Vec<PathBuf>,
+    /// Filelist/config-supplied `+incdir+` / `-I` include directories.
+    pub include_dirs: Vec<PathBuf>,
+    /// Filelist/config-supplied `+define+` / `-D` macros (`NAME` or `NAME=VALUE`).
+    pub defines: Vec<String>,
     /// Directories / project roots already quick-warmed on demand.
     warmed_roots: HashSet<PathBuf>,
     /// Memoized directory -> nearest ancestor git / `.svlang-lint` root.
@@ -81,6 +85,66 @@ impl Workspace {
 
     pub fn mark_warmed(&mut self, root: PathBuf) {
         self.warmed_roots.insert(root);
+    }
+
+    /// Sets workspace-level include directories and preprocessor defines.
+    pub fn configure_preprocessor(&mut self, include_dirs: Vec<PathBuf>, defines: Vec<String>) {
+        self.include_dirs = include_dirs;
+        self.defines = defines;
+    }
+
+    /// Configures workspace `include_dirs` and `defines` from a parsed `sv-source` [`svlang::source::FileList`].
+    pub fn configure_from_filelist(&mut self, fl: &svlang::source::FileList) {
+        self.include_dirs = fl.include_dir_paths();
+        self.defines = fl.preprocessor_defines();
+    }
+
+    /// Parses simulator compile arguments (`-f`, `-F`, `-C`, `+incdir+`, `+define+`, ...)
+    /// via `sv-source` and configures workspace `include_dirs` and `defines`.
+    pub fn configure_from_args<I, S>(&mut self, args: I, cwd: &Path)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let fl =
+            svlang::source::FileList::read_args(args, cwd, svlang::source::Dialect::Any, &svlang::source::ProcessEnv);
+        self.configure_from_filelist(&fl);
+    }
+
+    /// Builds [`svlang::syntax::Options`] for preprocessing workspace files.
+    ///
+    /// When `include_dirs` are configured from filelists/config, enables full `` `include ``
+    /// resolution (using `sv-preprocessor`'s cached `dir_cache` and `overlay::read` so unsaved
+    /// buffers are included cleanly). When no workspace includes are configured, falls back to
+    /// `max_include_depth: 1` for fast standalone parsing without filesystem include crawling.
+    pub fn preprocessor_options(&self) -> svlang::syntax::Options {
+        if self.include_dirs.is_empty() {
+            svlang::syntax::Options {
+                include_dirs: Vec::new(),
+                defines: self.defines.clone(),
+                max_include_depth: 1,
+                ..Default::default()
+            }
+        } else {
+            svlang::syntax::Options {
+                include_dirs: self.include_dirs.clone(),
+                defines: self.defines.clone(),
+                max_include_depth: 0,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Like [`Self::preprocessor_options`], appending extra defines (later entries take precedence).
+    pub fn preprocessor_options_with_defines(&self, extra_defines: &[String]) -> svlang::syntax::Options {
+        let mut opts = self.preprocessor_options();
+        for d in extra_defines {
+            let trimmed = d.trim();
+            if !trimmed.is_empty() {
+                opts.defines.push(trimmed.to_string());
+            }
+        }
+        opts
     }
 
     fn resolve_dir_root(&mut self, dir: &Path) -> Option<PathBuf> {
@@ -189,8 +253,9 @@ impl Workspace {
         (paths, truncated)
     }
 
-    /// Reads and parses `paths` into `FileIndex` values in parallel without touching `Workspace`.
-    pub fn build_batch(paths: &[PathBuf]) -> Vec<FileIndex> {
+    /// Reads and parses `paths` into `FileIndex` values in parallel using `opts`,
+    /// preferring unsaved editor buffers in `svlang::syntax::overlay` over disk.
+    pub fn build_batch_with_options(paths: &[PathBuf], opts: &svlang::syntax::Options) -> Vec<FileIndex> {
         if paths.is_empty() {
             return Vec::new();
         }
@@ -203,13 +268,21 @@ impl Workspace {
                     s.spawn(move || {
                         ps.iter()
                             .filter_map(|p| {
-                                let bytes = std::fs::read(p).ok()?;
-                                if bytes.len() > 8 << 20 {
-                                    return None;
-                                }
-                                let text = String::from_utf8_lossy(&bytes).into_owned();
+                                let text = if let Some(ov) = svlang::syntax::overlay::get(p) {
+                                    if ov.len() > 8 << 20 {
+                                        return None;
+                                    }
+                                    ov.to_string()
+                                } else {
+                                    let bytes = std::fs::read(p).ok()?;
+                                    if bytes.len() > 8 << 20 {
+                                        return None;
+                                    }
+                                    String::from_utf8_lossy(&bytes).into_owned()
+                                };
+                                let file_opts = opts.clone();
                                 // A parser bug must not take the server down.
-                                std::panic::catch_unwind(|| FileIndex::build(p, text)).ok()
+                                std::panic::catch_unwind(|| FileIndex::build_with_options(p, text, file_opts)).ok()
                             })
                             .collect::<Vec<_>>()
                     })
@@ -222,7 +295,8 @@ impl Workspace {
     /// Indexes every SV file under the roots, in parallel.
     pub fn scan(&mut self, roots: &[PathBuf], exclude: &[String]) -> usize {
         let (paths, _) = self.collect_unindexed_bounded(roots, exclude, 50_000, None);
-        let built = Self::build_batch(&paths);
+        let opts = self.preprocessor_options();
+        let built = Self::build_batch_with_options(&paths, &opts);
         self.insert_batch(built)
     }
 
@@ -261,6 +335,17 @@ impl Workspace {
         }
         let from_path = &self.file(from_f).path;
         if let Some(dir) = from_path.parent() {
+            let rel = dir.join(&inc_norm);
+            if let Some(id) = self.file_id(&rel) {
+                return Some(id);
+            }
+            if let Ok(canon) = rel.canonicalize() {
+                if let Some(id) = self.file_id(&canon) {
+                    return Some(id);
+                }
+            }
+        }
+        for dir in &self.include_dirs {
             let rel = dir.join(&inc_norm);
             if let Some(id) = self.file_id(&rel) {
                 return Some(id);
@@ -330,6 +415,63 @@ impl Workspace {
         let mut out = self.scopes_named(name, kinds);
         out.sort_by_key(|&r| self.proximity(from_f, r.0));
         out
+    }
+
+    /// Resolves `(scope_prefix, name)` (e.g. `("pkg", "T")` for `pkg::T#(int)`)
+    /// to matching scope/type symbols, falling back to `scopes_named_near` when
+    /// `scope_prefix` is `None`.
+    pub fn resolve_scoped_type(
+        &self,
+        from_f: usize,
+        scope_prefix: Option<&str>,
+        name: &str,
+        kinds: &[SymKind],
+    ) -> Vec<SymRef> {
+        let bare = name.split('#').next().unwrap_or(name).trim();
+        if let Some(prefix) = scope_prefix.map(str::trim).filter(|p| !p.is_empty()) {
+            let mut segs = prefix.split("::").map(str::trim).filter(|s| !s.is_empty());
+            if let Some(first) = segs.next() {
+                let mut cur_scopes =
+                    self.scopes_named_near(from_f, first, &[SymKind::Package, SymKind::Class, SymKind::Interface]);
+                for seg in segs {
+                    let mut next = Vec::new();
+                    for sc in cur_scopes {
+                        for m in self.members(sc) {
+                            if self.sym(m).name == seg && self.sym(m).kind.is_scope() {
+                                next.push(m);
+                            }
+                        }
+                    }
+                    cur_scopes = next;
+                }
+                let mut hits = Vec::new();
+                for sc in cur_scopes {
+                    for m in self.members(sc) {
+                        let ms = self.sym(m);
+                        if ms.name == bare {
+                            if kinds.contains(&ms.kind) {
+                                if !hits.contains(&m) {
+                                    hits.push(m);
+                                }
+                            } else if ms.kind == SymKind::Typedef {
+                                if let Some(t) = self.target_of(m) {
+                                    if kinds.contains(&self.sym(t).kind) && !hits.contains(&t) {
+                                        hits.push(t);
+                                    }
+                                } else if kinds.contains(&SymKind::Typedef) && !hits.contains(&m) {
+                                    hits.push(m);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !hits.is_empty() {
+                    hits.sort_by_key(|&r| self.proximity(from_f, r.0));
+                    return hits;
+                }
+            }
+        }
+        self.scopes_named_near(from_f, bare, kinds)
     }
 
     /// Direct members of a scope, then `` `include ``d header items (for packages/units)
@@ -402,6 +544,7 @@ impl Workspace {
         let s = self.sym(scope);
         if s.kind == SymKind::Class {
             if let Some(mut base) = s.type_name.clone() {
+                let mut base_scope = s.type_scope.clone();
                 if let Some((_, param_sym)) = self
                     .file(scope.0)
                     .children(Some(scope.1))
@@ -409,10 +552,64 @@ impl Workspace {
                 {
                     if let Some(def_ty) = &param_sym.type_name {
                         base = def_ty.clone();
+                        base_scope = param_sym.type_scope.clone();
                     }
                 }
-                for b in self.scopes_named_near(scope.0, &base, &[SymKind::Class]).into_iter().take(1) {
+                for b in self
+                    .resolve_scoped_type(scope.0, base_scope.as_deref(), &base, &[SymKind::Class])
+                    .into_iter()
+                    .take(1)
+                {
                     self.members_into(b, out, seen, depth + 1);
+                }
+            }
+            if s.is_interface_class {
+                for eb in &s.extra_bases {
+                    let no_p = eb.split('#').next().unwrap_or(eb).trim();
+                    let (sc, nm) = match no_p.rsplit_once("::") {
+                        Some((a, b)) => (Some(a.trim()), b.trim()),
+                        None => (None, no_p),
+                    };
+                    for b in self.resolve_scoped_type(scope.0, sc, nm, &[SymKind::Class]).into_iter().take(1) {
+                        self.members_into(b, out, seen, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_scoped_imports(
+        &self,
+        scope: SymRef,
+        out: &mut Vec<SymRef>,
+        seen_scopes: &mut HashSet<SymRef>,
+        depth: usize,
+    ) {
+        if depth > 16 || !seen_scopes.insert(scope) {
+            return;
+        }
+        let file = self.file(scope.0);
+        for (enc, pkg, item) in &file.scoped_imports {
+            if *enc != Some(scope.1) {
+                continue;
+            }
+            for p in self.scopes_named_near(scope.0, pkg, &[SymKind::Package]).into_iter().take(1) {
+                for m in self.members(p) {
+                    if item.as_deref().is_none_or(|i| self.sym(m).name == i) {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+        let s = self.sym(scope);
+        if s.kind == SymKind::Class {
+            if let Some(base) = &s.type_name {
+                for b in self
+                    .resolve_scoped_type(scope.0, s.type_scope.as_deref(), base, &[SymKind::Class])
+                    .into_iter()
+                    .take(1)
+                {
+                    self.push_scoped_imports(b, out, seen_scopes, depth + 1);
                 }
             }
         }
@@ -466,6 +663,7 @@ impl Workspace {
     /// imported packages). Names repeat when shadowed.
     pub fn visible(&self, f: usize, offset: u32) -> Vec<SymRef> {
         let mut out = Vec::new();
+        let mut seen_imp_scopes = HashSet::new();
         let file = self.file(f);
         for scope in self.scope_chain(f, offset) {
             if scope.0 == f
@@ -482,6 +680,7 @@ impl Workspace {
                 }
             } else {
                 out.extend(self.members(scope));
+                self.push_scoped_imports(scope, &mut out, &mut seen_imp_scopes, 0);
             }
         }
         for (i, s) in file.children(None) {
@@ -508,12 +707,45 @@ impl Workspace {
             | SymKind::Interface
             | SymKind::Program
             | SymKind::Checker => Some(r),
-            SymKind::Typedef => self.scopes_named_near(r.0, &s.name, &[SymKind::Class]).first().copied(),
+            SymKind::Typedef => {
+                if let Some(t) = s.type_name.as_ref() {
+                    if let Some(hit) = self
+                        .resolve_scoped_type(
+                            r.0,
+                            s.type_scope.as_deref(),
+                            t,
+                            &[SymKind::Class, SymKind::Module, SymKind::Interface, SymKind::Program],
+                        )
+                        .into_iter()
+                        .next()
+                    {
+                        return Some(hit);
+                    }
+                }
+                self.scopes_named_near(r.0, &s.name, &[SymKind::Class]).first().copied()
+            }
             SymKind::Variable | SymKind::Port | SymKind::Parameter | SymKind::Instance | SymKind::Function => {
                 let t = s.type_name.as_ref()?;
-                self.scopes_named_near(r.0, t, &[SymKind::Class, SymKind::Module, SymKind::Interface, SymKind::Program])
-                    .first()
-                    .copied()
+                let kinds = [SymKind::Class, SymKind::Module, SymKind::Interface, SymKind::Program];
+                if let Some(hit) = self.resolve_scoped_type(r.0, s.type_scope.as_deref(), t, &kinds).into_iter().next()
+                {
+                    return Some(hit);
+                }
+                if let Some(p) = self.parent_of(r).filter(|&p| self.sym(p).kind == SymKind::Class) {
+                    if let Some((_, ps)) = self
+                        .file(p.0)
+                        .children(Some(p.1))
+                        .find(|(_, ps)| ps.kind == SymKind::Parameter && ps.name == *t)
+                    {
+                        if let Some(def_ty) = &ps.type_name {
+                            return self
+                                .resolve_scoped_type(p.0, ps.type_scope.as_deref(), def_ty, &kinds)
+                                .into_iter()
+                                .next();
+                        }
+                    }
+                }
+                None
             }
             _ => None,
         }
@@ -530,8 +762,9 @@ impl Workspace {
                     "this" => self.enclosing_class(f, offset),
                     "super" => {
                         let c = self.enclosing_class(f, offset)?;
-                        let base = self.sym(c).type_name.clone()?;
-                        self.scopes_named_near(f, &base, &[SymKind::Class]).first().copied()
+                        let cs = self.sym(c);
+                        let base = cs.type_name.clone()?;
+                        self.resolve_scoped_type(f, cs.type_scope.as_deref(), &base, &[SymKind::Class]).first().copied()
                     }
                     _ if next_sep == Some(Sep::Scope) && *sep == Sep::None => {
                         let mut s = self.scopes_named_near(f, name, &[SymKind::Package, SymKind::Class]);
@@ -557,7 +790,13 @@ impl Workspace {
                     }
                 },
                 Some(scope) => {
-                    if name == "type_id" || name == "super" {
+                    if name == "type_id" {
+                        self.members(scope)
+                            .into_iter()
+                            .find(|&r| self.sym(r).name == "type_id")
+                            .and_then(|m| self.target_of(m))
+                            .or(Some(scope))
+                    } else if name == "super" {
                         Some(scope)
                     } else {
                         let m = self.members(scope).into_iter().find(|&r| self.sym(r).name == *name)?;
@@ -1031,5 +1270,44 @@ mod tests {
         assert!(is_type_clause_before("class A extends B;", 16));
         assert!(is_type_clause_before("class A implements I1 #(8), pkg::I2;", 28));
         assert!(!is_type_clause_before("class A; B x;", 9));
+    }
+
+    #[test]
+    fn preprocessor_options_fallback_and_filelist_wiring() {
+        let root = std::env::temp_dir().join(format!("svlang-lsp-ws-pp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("sub");
+        let inc = sub.join("inc");
+        std::fs::create_dir_all(&inc).unwrap();
+        let hdr = inc.join("defs.svh");
+        std::fs::write(&hdr, "`define FROM_INC 1\n").unwrap();
+        let top = root.join("top.sv");
+        std::fs::write(
+            &top,
+            "`include \"defs.svh\"\nmodule top;\n`ifdef FROM_INC\n  logic from_inc_sig;\n`endif\n`ifdef FROM_FL\n  logic from_fl_sig;\n`endif\nendmodule\n",
+        )
+        .unwrap();
+        let fl_path = root.join("compile.f");
+        std::fs::write(&fl_path, "-C sub\n+incdir+inc\n+define+FROM_FL=1\n").unwrap();
+
+        // Default workspace without include_dirs uses safe fast fallback (max_include_depth == 1).
+        let mut ws = Workspace::default();
+        let fallback = ws.preprocessor_options();
+        assert_eq!(fallback.max_include_depth, 1);
+        assert!(fallback.include_dirs.is_empty());
+
+        // Configure from filelist using -C +incdir+ +define+: enables full include resolution.
+        ws.configure_from_args(["-f", &fl_path.display().to_string()], &root);
+        let opts = ws.preprocessor_options();
+        assert_eq!(opts.max_include_depth, 0);
+        assert_eq!(opts.include_dirs, vec![inc.clone()]);
+        assert_eq!(opts.defines, vec!["FROM_FL=1".to_string()]);
+
+        ws.scan(std::slice::from_ref(&root), &[]);
+        let f = ws.file_id(&top).expect("top indexed");
+        let names: Vec<&str> = ws.file(f).symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"from_inc_sig"), "{names:?}");
+        assert!(names.contains(&"from_fl_sig"), "{names:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

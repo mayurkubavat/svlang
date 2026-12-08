@@ -106,6 +106,21 @@ enum class DiagnosticCode : uint16_t {
 /// Maps an `sv::ErrorCode` to a default `DiagnosticCode`.
 [[nodiscard]] DiagnosticCode ErrorCodeToDiagnosticCode(ErrorCode code) noexcept;
 
+/// Half-open byte/location span anchored to `SourceLoc` start/end positions.
+struct SourceSpan {
+  SourceLoc start = SourceLoc::Unknown();
+  SourceLoc end = SourceLoc::Unknown();
+  uint32_t start_offset = 0;
+  uint32_t end_offset = 0;
+
+  [[nodiscard]] constexpr bool IsKnown() const noexcept { return start.IsKnown(); }
+  [[nodiscard]] constexpr uint32_t ByteLength() const noexcept {
+    return end_offset >= start_offset ? (end_offset - start_offset) : 0u;
+  }
+
+  constexpr bool operator==(const SourceSpan&) const noexcept = default;
+};
+
 /// Source span anchored to a file, 1-based line/column, and highlight length.
 struct DiagnosticSpan {
   uint32_t file_id = 0;   ///< 1-based `SourceManager` file ID (`0` = unknown).

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use svlang::syntax::{NodeId, Options, SyntaxKind as K, Tree};
+use svlang::syntax::{NodeId, SyntaxKind as K, Tree};
 
 use crate::index::SymKind;
 use crate::json::{obj, Json};
@@ -302,11 +302,7 @@ pub fn trace_signal(ws: &Workspace, p: &Json) -> Json {
             }
         }
 
-        let tree = svlang::syntax::parse_source(
-            &fx.text,
-            &fx.path.to_string_lossy(),
-            Options { max_include_depth: 1, ..Default::default() },
-        );
+        let tree = svlang::syntax::parse_source(&fx.text, &fx.path.to_string_lossy(), ws.preprocessor_options());
         let roles = classify_file_uses(&tree, &target_name, fx, &port_arg_role);
 
         for &o in offs {
@@ -506,7 +502,7 @@ fn classify_file_uses(
                     }
                 }
                 if let Some(pname) = port_name {
-                    if let Some(&first_t) = toks.first() {
+                    if let Some(&first_t) = toks.first().filter(|&&t| tree.tokens[t as usize].origin.file == 0) {
                         let off = tree.tokens[first_t as usize].origin.offset;
                         if let Some(inst_sym) =
                             fx.symbols.iter().find(|s| s.kind == SymKind::Instance && s.start <= off && off <= s.end)
@@ -528,4 +524,55 @@ fn classify_file_uses(
     }
 
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::FileIndex;
+    use crate::json::obj;
+
+    #[test]
+    fn trace_signal_honors_workspace_includes_and_defines() {
+        let root = std::env::temp_dir().join(format!("svlang-lsp-rtl-trace-pp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inc = root.join("inc");
+        std::fs::create_dir_all(&inc).unwrap();
+        let hdr = inc.join("defs.svh");
+        std::fs::write(&hdr, "`define USE_ALT_DRV 1\n").unwrap();
+
+        let src = "\
+`include \"defs.svh\"
+module top(input logic a, input logic b, output logic y);
+  logic sig;
+`ifdef USE_ALT_DRV
+  assign sig = a;
+`else
+  assign sig = b;
+`endif
+  assign y = sig;
+endmodule
+";
+        let top = root.join("top.sv");
+        std::fs::write(&top, src).unwrap();
+
+        let mut ws = Workspace::default();
+        ws.configure_preprocessor(vec![inc], Vec::new());
+        ws.insert(FileIndex::build_with_options(&top, src.to_string(), ws.preprocessor_options()));
+
+        let uri = path_to_uri(&top);
+        let params = obj(vec![
+            ("textDocument", obj(vec![("uri", uri.into())])),
+            ("position", obj(vec![("line", 2u32.into()), ("character", 9u32.into())])),
+        ]);
+        let res = trace_signal(&ws, &params);
+        let drivers = res.get("drivers").as_arr();
+        let loads = res.get("loads").as_arr();
+        assert_eq!(drivers.len(), 1, "{res:?}");
+        assert_eq!(drivers[0].get("line").as_u32(), Some(5));
+        assert_eq!(loads.len(), 1, "{res:?}");
+        assert_eq!(loads[0].get("line").as_u32(), Some(9));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

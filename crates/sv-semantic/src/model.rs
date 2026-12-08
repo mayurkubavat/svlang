@@ -51,7 +51,7 @@ pub enum TypeShape {
     UnpackedStruct,
 }
 
-pub use sv_ir::Loc;
+pub use sv_ir::{Loc, SourceSpan};
 
 /// A class property (data member).
 #[derive(Clone, Debug)]
@@ -103,6 +103,8 @@ pub struct Method {
     pub returns_void: bool,
     /// Where the method is declared (the out-of-block body for an `extern` one).
     pub loc: Loc,
+    /// Byte and line/column span covering the method declaration (or out-of-block body).
+    pub span: SourceSpan,
     /// Formal arguments, in order.
     pub arguments: Vec<Argument>,
     /// Declared locals only (not `this` or a function's return variable).
@@ -236,6 +238,21 @@ pub struct Typedef {
     pub loc: Loc,
 }
 
+/// A SystemVerilog package definition with source span attribution.
+#[derive(Clone, Debug)]
+pub struct Package {
+    /// Package name.
+    pub name: String,
+    /// Where the package name is declared.
+    pub loc: Loc,
+    /// Byte and line/column span covering `package ... endpackage`.
+    pub span: SourceSpan,
+    /// Package-body `import` clauses (`"pkg::*"` or `"pkg::item"`), in declaration order.
+    pub imports: Vec<String>,
+    /// Typedefs declared directly in the package, in declaration order.
+    pub typedefs: Vec<Typedef>,
+}
+
 /// A SystemVerilog class: one entry per definition. A specialization of a
 /// parameterized class maps to the entry of its generic class.
 #[derive(Clone, Debug)]
@@ -250,6 +267,16 @@ pub struct Class {
     pub base_name: String,
     /// The base class, when it is in this model.
     pub base: Option<ClassId>,
+    /// Additional `extends` base names (for `interface class` multi-inheritance).
+    pub extra_base_names: Vec<String>,
+    /// Additional `extends` bases resolved in this model.
+    pub extra_bases: Vec<ClassId>,
+    /// Interface classes named in `implements` (generic names).
+    pub implements_names: Vec<String>,
+    /// Interface classes in `implements` resolved in this model.
+    pub implements: Vec<ClassId>,
+    /// Class-body `import` clauses (`"pkg::*"` or `"pkg::item"`), in declaration order.
+    pub imports: Vec<String>,
     /// Resolved inheritance chain starting with `self.id` (propagating type
     /// parameter bindings along `extends`), or empty for an unspecialized
     /// parameterized class definition.
@@ -265,6 +292,8 @@ pub struct Class {
     pub is_interface: bool,
     /// Where the class name is declared.
     pub loc: Loc,
+    /// Byte and line/column span covering `class ... endclass`.
+    pub span: SourceSpan,
     /// Properties declared in this class (not inherited), in order.
     pub properties: Vec<Property>,
     /// Methods declared in this class (not inherited), in order, built-in ones
@@ -310,15 +339,34 @@ impl std::error::Error for Error {}
 pub struct Design {
     files: Vec<String>,
     classes: Vec<Class>,
+    packages: Vec<Package>,
     compile_errors: u32,
     timings: Timings,
     specializations: Vec<u32>,
 }
 
+/// Alias for [`Design`], exposing the semantic class, package, and OOP query model.
+pub type SemanticModel = Design;
+
 impl Design {
     /// Constructs a [`Design`] from its owned parts.
     pub fn from_parts(files: Vec<String>, classes: Vec<Class>, compile_errors: u32, timings: Timings) -> Design {
-        Design { files, classes, compile_errors, timings, specializations: Vec::new() }
+        Design { files, classes, packages: Vec::new(), compile_errors, timings, specializations: Vec::new() }
+    }
+
+    /// Sets [`Self::packages`] on the design.
+    pub fn set_packages(&mut self, packages: Vec<Package>) {
+        self.packages = packages;
+    }
+
+    /// Every package in the compilation, in order.
+    pub fn packages(&self) -> &[Package] {
+        &self.packages
+    }
+
+    /// The first package named `name`.
+    pub fn find_package(&self, name: &str) -> Option<&Package> {
+        self.packages.iter().find(|p| p.name == name)
     }
 
     /// Sets [`Self::specializations`] for every class, by id.
@@ -340,6 +388,11 @@ impl Design {
     /// Consumes the design and returns `(files, classes, compile_errors, timings, specializations)`.
     pub fn into_parts(self) -> (Vec<String>, Vec<Class>, u32, Timings, Vec<u32>) {
         (self.files, self.classes, self.compile_errors, self.timings, self.specializations)
+    }
+
+    /// Consumes the design and returns `(files, classes, packages, compile_errors, timings, specializations)`.
+    pub fn into_parts_with_packages(self) -> (Vec<String>, Vec<Class>, Vec<Package>, u32, Timings, Vec<u32>) {
+        (self.files, self.classes, self.packages, self.compile_errors, self.timings, self.specializations)
     }
 
     /// Every class, indexed by [`ClassId`].
@@ -391,9 +444,512 @@ impl Design {
         })
     }
 
-    /// True when the class is `name` or derives from it.
+    /// Direct `extends` base classes of `id` (primary `base` plus `extra_bases` for
+    /// `interface class` multi-inheritance).
+    pub fn direct_bases(&self, id: ClassId) -> Vec<ClassId> {
+        let c = self.class(id);
+        let mut out = Vec::new();
+        if let Some(b) = c.base {
+            out.push(b);
+        }
+        for &eb in &c.extra_bases {
+            if !out.contains(&eb) {
+                out.push(eb);
+            }
+        }
+        out
+    }
+
+    /// All `extends` ancestors of `id` in breadth-first order (supporting multi-`extends`
+    /// on `interface class` declarations without cycles).
+    pub fn all_ancestors(&self, id: ClassId) -> Vec<ClassId> {
+        let mut visited = vec![false; self.classes.len()];
+        if (id as usize) < visited.len() {
+            visited[id as usize] = true;
+        }
+        let mut queue = std::collections::VecDeque::from(self.direct_bases(id));
+        let mut out = Vec::new();
+        while let Some(cur) = queue.pop_front() {
+            let idx = cur as usize;
+            if idx >= visited.len() || visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            out.push(cur);
+            for next in self.direct_bases(cur) {
+                if (next as usize) < visited.len() && !visited[next as usize] {
+                    queue.push_back(next);
+                }
+            }
+        }
+        out
+    }
+
+    /// Transitive closure of interface classes that `id` conforms to via `implements`
+    /// and inherited `extends` chains (both regular class bases and multi-`extends`
+    /// interface bases), nearest first.
+    pub fn implemented_interfaces(&self, id: ClassId) -> Vec<ClassId> {
+        let mut visited = vec![false; self.classes.len()];
+        let mut out = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let seed = |cid: ClassId, q: &mut std::collections::VecDeque<ClassId>| {
+            let c = self.class(cid);
+            for &imp in &c.implements {
+                q.push_back(imp);
+            }
+            if c.is_interface {
+                for b in self.direct_bases(cid) {
+                    q.push_back(b);
+                }
+            }
+        };
+        seed(id, &mut queue);
+        for anc in self.all_ancestors(id) {
+            seed(anc, &mut queue);
+        }
+        while let Some(cur) = queue.pop_front() {
+            let idx = cur as usize;
+            if idx >= visited.len() || visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            out.push(cur);
+            for b in self.direct_bases(cur) {
+                if (b as usize) < visited.len() && !visited[b as usize] {
+                    queue.push_back(b);
+                }
+            }
+        }
+        out
+    }
+
+    /// True when `id` conforms to interface class `iface` (either `id == iface` for an
+    /// interface class, or `iface` is reached via `implements` / `interface class extends`).
+    pub fn conforms_to_interface(&self, id: ClassId, iface: ClassId) -> bool {
+        let c = self.class(id);
+        (c.is_interface && id == iface) || self.implemented_interfaces(id).contains(&iface)
+    }
+
+    /// True when `id` implements or extends an interface class named `name`.
+    pub fn implements_name(&self, id: ClassId, name: &str) -> bool {
+        let c = self.class(id);
+        if c.implements_names.iter().any(|n| n == name)
+            || (c.is_interface
+                && (c.name == name || c.base_name == name || c.extra_base_names.iter().any(|n| n == name)))
+        {
+            return true;
+        }
+        self.all_ancestors(id).into_iter().any(|a| {
+            let ac = self.class(a);
+            ac.implements_names.iter().any(|n| n == name)
+                || (ac.is_interface
+                    && (ac.name == name || ac.base_name == name || ac.extra_base_names.iter().any(|n| n == name)))
+        }) || self.implemented_interfaces(id).into_iter().any(|i| self.class(i).name == name)
+    }
+
+    /// Nearest overridden method declaration for `method_name` in `id`'s `extends`
+    /// ancestors or `implements` interface conformance chain (excluding synthetic builtins).
+    pub fn resolve_method_override(&self, id: ClassId, method_name: &str) -> Option<(ClassId, &Method)> {
+        for anc in self.all_ancestors(id) {
+            if let Some(m) = self.class(anc).methods.iter().find(|m| !m.is_builtin && m.name == method_name) {
+                return Some((anc, m));
+            }
+        }
+        for iface in self.implemented_interfaces(id) {
+            if let Some(m) = self.class(iface).methods.iter().find(|m| !m.is_builtin && m.name == method_name) {
+                return Some((iface, m));
+            }
+        }
+        None
+    }
+
+    /// Full override chain for `method_name` starting at `id` (if declared on `id`),
+    /// followed by overridden declarations in `all_ancestors` and `implemented_interfaces`.
+    pub fn method_override_chain(&self, id: ClassId, method_name: &str) -> Vec<(ClassId, &Method)> {
+        let mut out = Vec::new();
+        if let Some(m) = self.class(id).methods.iter().find(|m| !m.is_builtin && m.name == method_name) {
+            out.push((id, m));
+        }
+        for anc in self.all_ancestors(id) {
+            if let Some(m) = self.class(anc).methods.iter().find(|m| !m.is_builtin && m.name == method_name) {
+                out.push((anc, m));
+            }
+        }
+        for iface in self.implemented_interfaces(id) {
+            if let Some(m) = self.class(iface).methods.iter().find(|m| !m.is_builtin && m.name == method_name) {
+                out.push((iface, m));
+            }
+        }
+        out
+    }
+
+    /// Class-body `import` clauses visible in `id` (own imports plus inherited `extends`
+    /// class imports, nearest first, deduplicated).
+    pub fn class_imports(&self, id: ClassId) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for imp in &self.class(id).imports {
+            let imp = imp.as_str();
+            if !out.contains(&imp) {
+                out.push(imp);
+            }
+        }
+        for anc in self.all_ancestors(id) {
+            for imp in &self.class(anc).imports {
+                let imp = imp.as_str();
+                if !out.contains(&imp) {
+                    out.push(imp);
+                }
+            }
+        }
+        out
+    }
+
+    /// True when `id` (or an `extends` ancestor) has a class-body `import` matching
+    /// `pkg_or_item` (either `"pkg::*"`, `"pkg::sym"`, or package name `"pkg"`).
+    pub fn has_class_import(&self, id: ClassId, pkg_or_item: &str) -> bool {
+        self.class_imports(id).into_iter().any(|imp| {
+            imp == pkg_or_item
+                || (!pkg_or_item.contains("::") && imp.split("::").next() == Some(pkg_or_item))
+                || (imp.ends_with("::*")
+                    && pkg_or_item.split_once("::").is_some_and(|(p, _)| imp.strip_suffix("::*") == Some(p)))
+        })
+    }
+
+    /// True when the class is `name` or derives from it (including multi-`extends` on
+    /// `interface class` declarations).
     pub fn derives_from(&self, id: ClassId, name: &str) -> bool {
         let c = self.class(id);
-        c.name == name || c.base_name == name || self.ancestors(id).any(|a| a.name == name || a.base_name == name)
+        c.name == name
+            || c.base_name == name
+            || c.extra_base_names.iter().any(|b| b == name)
+            || self.all_ancestors(id).into_iter().any(|aid| {
+                let a = self.class(aid);
+                a.name == name || a.base_name == name || a.extra_base_names.iter().any(|b| b == name)
+            })
     }
+
+    /// Formats a SystemVerilog type or specialization string canonically, matching
+    /// `sv::sema` canonical formatting semantics.
+    pub fn format_type(&self, ty: &str) -> String {
+        format_type(ty)
+    }
+
+    /// Formats a scoped call chain (e.g. `seq::type_id::get()`, `uvm_config_db#(int)::get(...)`)
+    /// canonically, matching `sv::sema` canonical formatting semantics.
+    pub fn format_scoped_call(&self, call: &str) -> String {
+        format_scoped_call(call)
+    }
+}
+
+/// Formats a SystemVerilog `DataType` or parameterized class specialization string
+/// canonically (matching C++ `sv::sema` / slang canonical formatting semantics).
+///
+/// Examples:
+/// - `"uvm_config_db #( int )"` -> `"uvm_config_db#(int)"`
+/// - `"uvm_config_db #( string )"` -> `"uvm_config_db#(string)"`
+/// - `"uvm_config_db #( bit [0:0] )"` -> `"uvm_config_db#(bit)"`
+/// - `"reg [7:0]"` -> `"logic[7:0]"`
+/// - `"virtual interface bus_if #( 8 )"` -> `"virtual bus_if#(8)"`
+pub fn format_type(ty: &str) -> String {
+    let trimmed = ty.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let compact = compact_type_tokens(trimmed);
+    let normalized = normalize_type_head(&compact);
+    normalize_param_lists(&normalized)
+}
+
+/// Formats a scoped-chain call expression or reference canonically, stripping any
+/// trailing call argument list `( ... )` and normalizing each scope/specialization segment.
+///
+/// Examples:
+/// - `"seq :: type_id :: get()"` -> `"seq::type_id::get"`
+/// - `"uvm_config_db #( int ) :: get(this, \"\", \"k\", v)"` -> `"uvm_config_db#(int)::get"`
+pub fn format_scoped_call(call: &str) -> String {
+    let trimmed = strip_trailing_call_parens(call.trim());
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts = split_top_level_scope(trimmed);
+    let formatted: Vec<String> = parts.into_iter().map(format_type).filter(|s| !s.is_empty()).collect();
+    formatted.join("::")
+}
+
+/// Joins scope/method segments with `"::"`, formatting each segment canonically.
+pub fn format_scoped_chain(segments: &[&str]) -> String {
+    segments.iter().map(|s| format_type(s)).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")
+}
+
+fn compact_type_tokens(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let mut in_string = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            out.push(ch);
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 1;
+                out.push(chars[i]);
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            while i < chars.len() && chars[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= chars.len() || out.is_empty() {
+                continue;
+            }
+            let prev = out.chars().last().unwrap_or(' ');
+            let next = chars[i];
+            if is_word(prev) && is_word(next) {
+                out.push(' ');
+            }
+            continue;
+        }
+        if ch == ':' && i + 1 < chars.len() && chars[i + 1] == ':' {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push_str("::");
+            i += 2;
+            while i < chars.len() && chars[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(ch, '#' | '(' | ')' | '[' | ']' | ',') {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push(ch);
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn normalize_type_head(s: &str) -> String {
+    let s =
+        if let Some(rest) = s.strip_prefix("virtual interface ") { format!("virtual {rest}") } else { s.to_string() };
+    let s = if let Some(rest) = s.strip_prefix("reg") {
+        if rest.is_empty() || rest.starts_with([' ', '[', '$']) {
+            format!("logic{rest}")
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+    let s = match s.as_str() {
+        "realtime" => "real".to_string(),
+        "int signed" => "int".to_string(),
+        "integer signed" => "integer".to_string(),
+        "byte signed" => "byte".to_string(),
+        "shortint signed" => "shortint".to_string(),
+        "longint signed" => "longint".to_string(),
+        "bit unsigned" | "bit[0:0]" | "bit unsigned[0:0]" => "bit".to_string(),
+        "logic unsigned" | "logic[0:0]" | "logic unsigned[0:0]" => "logic".to_string(),
+        "time unsigned" => "time".to_string(),
+        "bit signed[0:0]" => "bit signed".to_string(),
+        "logic signed[0:0]" => "logic signed".to_string(),
+        _ => s,
+    };
+    s
+}
+
+fn normalize_param_lists(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let start = i + 2;
+            let mut end = start;
+            let mut j = i + 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' if in_str && j + 1 < bytes.len() => j += 1,
+                    b'"' => in_str = !in_str,
+                    b'(' if !in_str => depth += 1,
+                    b')' if !in_str => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = j;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 && end >= start {
+                let inner = &s[start..end];
+                let args = split_top_level_commas(inner)
+                    .into_iter()
+                    .map(|a| {
+                        if let Some((name, val)) = split_named_param_arg(a) {
+                            format!(".{}({})", name.trim(), format_type(val))
+                        } else {
+                            format_type(a)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                out.push_str("#(");
+                out.push_str(&args);
+                out.push(')');
+                i = end + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn split_named_param_arg(arg: &str) -> Option<(&str, &str)> {
+    let trimmed = arg.trim();
+    let rest = trimmed.strip_prefix('.')?;
+    let open = rest.find('(')?;
+    let close = rest.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let name = rest[..open].trim();
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    Some((name, &rest[open + 1..close]))
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut depth_paren = 0usize;
+    let mut depth_brack = 0usize;
+    let mut depth_brace = 0usize;
+    let mut in_str = false;
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_str && i + 1 < bytes.len() => i += 1,
+            b'"' => in_str = !in_str,
+            b'(' if !in_str => depth_paren += 1,
+            b')' if !in_str => depth_paren = depth_paren.saturating_sub(1),
+            b'[' if !in_str => depth_brack += 1,
+            b']' if !in_str => depth_brack = depth_brack.saturating_sub(1),
+            b'{' if !in_str => depth_brace += 1,
+            b'}' if !in_str => depth_brace = depth_brace.saturating_sub(1),
+            b',' if !in_str && depth_paren == 0 && depth_brack == 0 && depth_brace == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(s[start..].trim());
+    out
+}
+
+fn split_top_level_scope(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut depth_paren = 0usize;
+    let mut depth_brack = 0usize;
+    let mut depth_brace = 0usize;
+    let mut in_str = false;
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_str && i + 1 < bytes.len() => i += 1,
+            b'"' => in_str = !in_str,
+            b'(' if !in_str => depth_paren += 1,
+            b')' if !in_str => depth_paren = depth_paren.saturating_sub(1),
+            b'[' if !in_str => depth_brack += 1,
+            b']' if !in_str => depth_brack = depth_brack.saturating_sub(1),
+            b'{' if !in_str => depth_brace += 1,
+            b'}' if !in_str => depth_brace = depth_brace.saturating_sub(1),
+            b':' if !in_str
+                && depth_paren == 0
+                && depth_brack == 0
+                && depth_brace == 0
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b':' =>
+            {
+                out.push(s[start..i].trim());
+                start = i + 2;
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(s[start..].trim());
+    out
+}
+
+fn strip_trailing_call_parens(s: &str) -> &str {
+    let s = s.trim();
+    if !s.ends_with(')') {
+        return s;
+    }
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut open_idx = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_str && i + 1 < bytes.len() => i += 1,
+            b'"' => in_str = !in_str,
+            b'(' if !in_str => {
+                if depth == 0 {
+                    open_idx = Some(i);
+                }
+                depth += 1;
+            }
+            b')' if !in_str => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i == bytes.len() - 1 {
+                    if let Some(open) = open_idx {
+                        let before = s[..open].trim_end();
+                        if !before.ends_with('#') {
+                            return before;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    s
 }

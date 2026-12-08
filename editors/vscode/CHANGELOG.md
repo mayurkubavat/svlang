@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0
+
+- **Bundles `svlang 0.8.0` (Multi-Unit LSP, OOP Semantics & Scale Hardening):**
+  - Added UTF-8 BOM support, `+incdir+` directory-listing caching, structured `MacroUse` call-site spans/args, `-C`/`-timescale`/`+libext+` filelist parsing, and unified workspace/`Output::skipped` `svlang/inactiveRanges` in `svlang lsp`.
+  - Added `SourceSpan`, `SemanticModel` (`interface class`, `implements`, multi-`extends`, class-body `import`), canonical `format_type`/`format_scoped_call`, and improved go-to-type-definition / hover / type-hierarchy in `svlang-lsp` and `svlang-lint`.
+
 ## 0.7.1
 
 - **Bundles `svlang 0.7.1` (IEEE 1800-2023 Conformance & Semantic Hardening):**

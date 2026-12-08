@@ -8,12 +8,13 @@ namespace sv::syntax::detail {
 
 Result<StmtPtr> Parser::ParseStmt() {
   SV_RETURN_IF_ERROR(CheckUnsupportedGuard());
+  const SpanAnchor start = MarkSpan();
   const Token& t = Peek();
   const SourceLoc loc = t.loc;
 
   // Empty statement `;`
   if (Match(TokenKind::kSemicolon)) {
-    return std::make_unique<Stmt>(Stmt{.node = EmptyStmt{}, .loc = loc});
+    return MakeStmt(EmptyStmt{}, start);
   }
 
   // IEEE 1800-2023 §9.3.5 statement label prefix `label : stmt` (`name: begin`, `name: fork`, ...).
@@ -30,15 +31,17 @@ Result<StmtPtr> Parser::ParseStmt() {
                ia != nullptr && ia->label.empty()) {
       ia->label = stmt_label;
     }
+    labeled->span = SpanFrom(start);
+    labeled->loc = labeled->span.start;
     return labeled;
   }
 
   // IEEE 1800-2023 §18.16 `randcase` & §18.17 `randsequence` statements.
   if (CheckIdentKw("randcase")) {
-    return ParseRandcaseStmt(loc);
+    return ParseRandcaseStmt(start);
   }
   if (CheckIdentKw("randsequence")) {
-    return ParseRandsequenceStmt(loc);
+    return ParseRandsequenceStmt(start);
   }
 
   // IEEE 1800-2023 §15.5.4 `wait_order (e1, e2, ...) action_stmt [else else_stmt]`.
@@ -62,7 +65,7 @@ Result<StmtPtr> Parser::ParseStmt() {
       SV_ASSIGN_OR_RETURN(StmtPtr fail_s, ParseStmt());
       (void)fail_s;
     }
-    return std::make_unique<Stmt>(Stmt{.node = EmptyStmt{}, .loc = loc});
+    return MakeStmt(EmptyStmt{}, start);
   }
 
   // IEEE 1800-2023 §16.17 procedural `expect (property_spec) [pass_stmt] [else fail_stmt]`.
@@ -82,7 +85,7 @@ Result<StmtPtr> Parser::ParseStmt() {
       SV_ASSIGN_OR_RETURN(StmtPtr fail_s, ParseStmt());
       (void)fail_s;
     }
-    return std::make_unique<Stmt>(Stmt{.node = EmptyStmt{}, .loc = loc});
+    return MakeStmt(EmptyStmt{}, start);
   }
 
   // `begin [: label] ... end`
@@ -128,6 +131,7 @@ Result<StmtPtr> Parser::ParseStmt() {
                     .is_static = true,
                     .is_const = true,
                     .loc = pd->loc,
+                    .span = SourceSpan{.start = pd->loc, .end = pd->loc},
                 });
               }
             }
@@ -191,7 +195,7 @@ Result<StmtPtr> Parser::ParseStmt() {
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kKwEnd, "'end'"));
     ConsumeOptionalEndLabel();
-    return std::make_unique<Stmt>(Stmt{.node = std::move(blk), .loc = loc});
+    return MakeStmt(std::move(blk), start);
   }
 
   // `fork [: label] ... join | join_any | join_none`
@@ -216,6 +220,7 @@ Result<StmtPtr> Parser::ParseStmt() {
                 .is_static = true,
                 .is_const = true,
                 .loc = pd->loc,
+                .span = SourceSpan{.start = pd->loc, .end = pd->loc},
             });
           }
         }
@@ -250,7 +255,7 @@ Result<StmtPtr> Parser::ParseStmt() {
           ErrorCode::kCompile, "expected 'join', 'join_any', or 'join_none'", Peek().loc));
     }
     ConsumeOptionalEndLabel();
-    return std::make_unique<Stmt>(Stmt{.node = std::move(fk), .loc = loc});
+    return MakeStmt(std::move(fk), start);
   }
 
   // Optional `unique` / `unique0` / `priority` prefix on `if` / `case`.
@@ -269,10 +274,10 @@ Result<StmtPtr> Parser::ParseStmt() {
     if (Match(TokenKind::kKwElse)) {
       SV_ASSIGN_OR_RETURN(else_b, ParseStmt());
     }
-    return std::make_unique<Stmt>(Stmt{.node = IfStmt{.cond = std::move(cond),
-                                                      .then_branch = std::move(then_b),
-                                                      .else_branch = std::move(else_b)},
-                                       .loc = loc});
+    return MakeStmt(IfStmt{.cond = std::move(cond),
+                           .then_branch = std::move(then_b),
+                           .else_branch = std::move(else_b)},
+                    start);
   }
 
   // `case` / `casex` / `casez` [inside]
@@ -302,18 +307,18 @@ Result<StmtPtr> Parser::ParseStmt() {
       } else {
         do {
           if (cs.kind == CaseKind::kCaseMatches && Check(TokenKind::kKwTagged)) {
-            SV_ASSIGN_OR_RETURN(ExprPtr pat, ParseMatchesExpr(nullptr, Peek().loc));
+            SV_ASSIGN_OR_RETURN(ExprPtr pat, ParseMatchesExpr(nullptr, MarkSpan()));
             item.patterns.push_back(std::move(pat));
-          } else if (cs.kind == CaseKind::kCaseInside && Match(TokenKind::kLBracket)) {
-            const SourceLoc rloc = tokens_[pos_ - 1].loc;
+          } else if (cs.kind == CaseKind::kCaseInside && Check(TokenKind::kLBracket)) {
+            const SpanAnchor rstart = MarkSpan();
+            Advance();
             SV_ASSIGN_OR_RETURN(ExprPtr lo, ParseExpr());
             SV_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':'"));
             SV_ASSIGN_OR_RETURN(ExprPtr hi, ParseExpr());
             SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
             InsideExpr ie;
             ie.ranges.push_back(InsideRange{.low = std::move(lo), .high = std::move(hi)});
-            item.patterns.push_back(
-                std::make_unique<Expr>(Expr{.node = std::move(ie), .loc = rloc}));
+            item.patterns.push_back(MakeExpr(std::move(ie), rstart));
           } else {
             SV_ASSIGN_OR_RETURN(ExprPtr pat, ParseExpr());
             item.patterns.push_back(std::move(pat));
@@ -325,20 +330,20 @@ Result<StmtPtr> Parser::ParseStmt() {
       cs.items.push_back(std::move(item));
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kKwEndcase, "'endcase'"));
-    return std::make_unique<Stmt>(Stmt{.node = std::move(cs), .loc = loc});
+    return MakeStmt(std::move(cs), start);
   }
 
   // `for (init; cond; step) body`
   if (Match(TokenKind::kKwFor)) {
-    return ParseForStmt(loc);
+    return ParseForStmt(start);
   }
 
   // `foreach (arr[i, j]) body` (supports `this.arr[i]`, `pkg::arr[i]`, `a[i][j].b[k]`)
   if (Match(TokenKind::kKwForeach)) {
     ForeachStmt fe;
-    SV_RETURN_IF_ERROR(ParseForeachHeader(loc, fe.array_expr, fe.loop_vars));
+    SV_RETURN_IF_ERROR(ParseForeachHeader(fe.array_expr, fe.loop_vars));
     SV_ASSIGN_OR_RETURN(fe.body, ParseStmt());
-    return std::make_unique<Stmt>(Stmt{.node = std::move(fe), .loc = loc});
+    return MakeStmt(std::move(fe), start);
   }
 
   // `while (cond) body`
@@ -347,9 +352,8 @@ Result<StmtPtr> Parser::ParseStmt() {
     SV_ASSIGN_OR_RETURN(ExprPtr cond, ParseExpr());
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     SV_ASSIGN_OR_RETURN(StmtPtr body, ParseStmt());
-    return std::make_unique<Stmt>(Stmt{
-        .node = WhileStmt{.is_do_while = false, .cond = std::move(cond), .body = std::move(body)},
-        .loc = loc});
+    return MakeStmt(
+        WhileStmt{.is_do_while = false, .cond = std::move(cond), .body = std::move(body)}, start);
   }
 
   // `do body while (cond);`
@@ -360,9 +364,8 @@ Result<StmtPtr> Parser::ParseStmt() {
     SV_ASSIGN_OR_RETURN(ExprPtr cond, ParseExpr());
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-    return std::make_unique<Stmt>(Stmt{
-        .node = WhileStmt{.is_do_while = true, .cond = std::move(cond), .body = std::move(body)},
-        .loc = loc});
+    return MakeStmt(
+        WhileStmt{.is_do_while = true, .cond = std::move(cond), .body = std::move(body)}, start);
   }
 
   // `repeat (count) body`
@@ -371,68 +374,60 @@ Result<StmtPtr> Parser::ParseStmt() {
     SV_ASSIGN_OR_RETURN(ExprPtr count, ParseExpr());
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     SV_ASSIGN_OR_RETURN(StmtPtr body, ParseStmt());
-    return std::make_unique<Stmt>(
-        Stmt{.node = RepeatStmt{.count = std::move(count), .body = std::move(body)}, .loc = loc});
+    return MakeStmt(RepeatStmt{.count = std::move(count), .body = std::move(body)}, start);
   }
 
   // `forever body`
   if (Match(TokenKind::kKwForever)) {
     SV_ASSIGN_OR_RETURN(StmtPtr body, ParseStmt());
-    return std::make_unique<Stmt>(Stmt{.node = ForeverStmt{.body = std::move(body)}, .loc = loc});
+    return MakeStmt(ForeverStmt{.body = std::move(body)}, start);
   }
 
   // `#delay stmt`
   if (Match(TokenKind::kHash)) {
     SV_ASSIGN_OR_RETURN(ExprPtr delay, ParseDelayExpr());
     SV_ASSIGN_OR_RETURN(StmtPtr body, ParseStmt());
-    return std::make_unique<Stmt>(
-        Stmt{.node = DelayStmt{.delay = std::move(delay), .body = std::move(body)}, .loc = loc});
+    return MakeStmt(DelayStmt{.delay = std::move(delay), .body = std::move(body)}, start);
   }
 
   // `##cycles stmt`
   if (Match(TokenKind::kDoubleHash)) {
     SV_ASSIGN_OR_RETURN(ExprPtr cycles, ParseDelayExpr());
     SV_ASSIGN_OR_RETURN(StmtPtr body, ParseStmt());
-    return std::make_unique<Stmt>(Stmt{
-        .node = CycleDelayStmt{.cycles = std::move(cycles), .body = std::move(body)}, .loc = loc});
+    return MakeStmt(CycleDelayStmt{.cycles = std::move(cycles), .body = std::move(body)}, start);
   }
 
   // `@(event) stmt` or `@* stmt`
   if (Match(TokenKind::kAt)) {
     SV_ASSIGN_OR_RETURN(EventControl ev, ParseEventControl());
     SV_ASSIGN_OR_RETURN(StmtPtr body, ParseStmt());
-    return std::make_unique<Stmt>(
-        Stmt{.node = EventCtrlStmt{.control = std::move(ev), .body = std::move(body)}, .loc = loc});
+    return MakeStmt(EventCtrlStmt{.control = std::move(ev), .body = std::move(body)}, start);
   }
 
   // `wait fork;` or `wait (cond) stmt`
   if (Match(TokenKind::kKwWait)) {
     if (Match(TokenKind::kKwFork)) {
       SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-      return std::make_unique<Stmt>(Stmt{
-          .node = WaitStmt{.is_wait_fork = true, .cond = nullptr, .body = nullptr}, .loc = loc});
+      return MakeStmt(WaitStmt{.is_wait_fork = true, .cond = nullptr, .body = nullptr}, start);
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
     SV_ASSIGN_OR_RETURN(ExprPtr cond, ParseExpr());
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     SV_ASSIGN_OR_RETURN(StmtPtr body, ParseStmt());
-    return std::make_unique<Stmt>(Stmt{
-        .node = WaitStmt{.is_wait_fork = false, .cond = std::move(cond), .body = std::move(body)},
-        .loc = loc});
+    return MakeStmt(
+        WaitStmt{.is_wait_fork = false, .cond = std::move(cond), .body = std::move(body)}, start);
   }
 
   // `disable fork;` or `disable block_name;`
   if (Match(TokenKind::kKwDisable)) {
     if (Match(TokenKind::kKwFork)) {
       SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-      return std::make_unique<Stmt>(
-          Stmt{.node = DisableStmt{.is_disable_fork = true, .target_block = {}}, .loc = loc});
+      return MakeStmt(DisableStmt{.is_disable_fork = true, .target_block = {}}, start);
     }
     SV_ASSIGN_OR_RETURN(std::string target, ExpectIdent("disable target"));
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-    return std::make_unique<Stmt>(
-        Stmt{.node = DisableStmt{.is_disable_fork = false, .target_block = std::move(target)},
-             .loc = loc});
+    return MakeStmt(DisableStmt{.is_disable_fork = false, .target_block = std::move(target)},
+                    start);
   }
 
   // `-> ev;` or `->> ev;`
@@ -440,8 +435,7 @@ Result<StmtPtr> Parser::ParseStmt() {
     const bool nb = Advance().Is(TokenKind::kDoubleArrow);
     SV_ASSIGN_OR_RETURN(ExprPtr ev, ParseExpr());
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-    return std::make_unique<Stmt>(
-        Stmt{.node = TriggerStmt{.non_blocking = nb, .event_expr = std::move(ev)}, .loc = loc});
+    return MakeStmt(TriggerStmt{.non_blocking = nb, .event_expr = std::move(ev)}, start);
   }
 
   // `force` / `release` / procedural `assign` / `deassign`
@@ -464,7 +458,7 @@ Result<StmtPtr> Parser::ParseStmt() {
       SV_ASSIGN_OR_RETURN(fr.rhs, ParseExpr());
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-    return std::make_unique<Stmt>(Stmt{.node = std::move(fr), .loc = loc});
+    return MakeStmt(std::move(fr), start);
   }
 
   // `return [expr];` / `break;` / `continue;`
@@ -474,15 +468,15 @@ Result<StmtPtr> Parser::ParseStmt() {
       SV_ASSIGN_OR_RETURN(val, ParseExpr());
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-    return std::make_unique<Stmt>(Stmt{.node = ReturnStmt{.value = std::move(val)}, .loc = loc});
+    return MakeStmt(ReturnStmt{.value = std::move(val)}, start);
   }
   if (Match(TokenKind::kKwBreak)) {
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-    return std::make_unique<Stmt>(Stmt{.node = BreakStmt{}, .loc = loc});
+    return MakeStmt(BreakStmt{}, start);
   }
   if (Match(TokenKind::kKwContinue)) {
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-    return std::make_unique<Stmt>(Stmt{.node = ContinueStmt{}, .loc = loc});
+    return MakeStmt(ContinueStmt{}, start);
   }
 
   // Optional label before immediate/deferred `assert` / `assume` / `cover`
@@ -512,12 +506,12 @@ Result<StmtPtr> Parser::ParseStmt() {
     if (!Check(TokenKind::kSemicolon) && !Check(TokenKind::kKwElse)) {
       SV_ASSIGN_OR_RETURN(ia.pass_stmt, ParseStmt());
     } else if (Match(TokenKind::kSemicolon)) {
-      return std::make_unique<Stmt>(Stmt{.node = std::move(ia), .loc = loc});
+      return MakeStmt(std::move(ia), start);
     }
     if (Match(TokenKind::kKwElse)) {
       SV_ASSIGN_OR_RETURN(ia.fail_stmt, ParseStmt());
     }
-    return std::make_unique<Stmt>(Stmt{.node = std::move(ia), .loc = loc});
+    return MakeStmt(std::move(ia), start);
   }
 
   // Procedural concurrent assertion (§16.14.6): `assert/assume/cover/restrict property (...)`
@@ -562,7 +556,7 @@ Result<StmtPtr> Parser::ParseStmt() {
       SV_ASSIGN_OR_RETURN(StmtPtr fail_s, ParseStmt());
       (void)fail_s;
     }
-    return std::make_unique<Stmt>(Stmt{.node = EmptyStmt{}, .loc = loc});
+    return MakeStmt(EmptyStmt{}, start);
   }
 
   // Immediate or deferred (`#0` / `final`) `assert` / `assume` / `cover`
@@ -586,12 +580,12 @@ Result<StmtPtr> Parser::ParseStmt() {
     if (!Check(TokenKind::kSemicolon) && !Check(TokenKind::kKwElse)) {
       SV_ASSIGN_OR_RETURN(ia.pass_stmt, ParseStmt());
     } else if (Match(TokenKind::kSemicolon)) {
-      return std::make_unique<Stmt>(Stmt{.node = std::move(ia), .loc = loc});
+      return MakeStmt(std::move(ia), start);
     }
     if (Match(TokenKind::kKwElse)) {
       SV_ASSIGN_OR_RETURN(ia.fail_stmt, ParseStmt());
     }
-    return std::make_unique<Stmt>(Stmt{.node = std::move(ia), .loc = loc});
+    return MakeStmt(std::move(ia), start);
   }
 
   // Assignment or expression statement (blocking `=`, NBA `<=`, compound `+=`, call, `i++`).
@@ -599,11 +593,12 @@ Result<StmtPtr> Parser::ParseStmt() {
   // Wait: in SV, `a <= b;` is non-blocking assignment, NOT less-than-or-equal!
   // Parsing LHS via `ParseLhsOrExpr()` stops before `=`/`<=`/compound-assign so `a <= b`
   // is ALWAYS recognized as NBA!
-  SV_ASSIGN_OR_RETURN(StmtPtr stmt, ParseAssignOrExprStmt(loc, /*expect_semi=*/true));
+  (void)loc;
+  SV_ASSIGN_OR_RETURN(StmtPtr stmt, ParseAssignOrExprStmt(start, /*expect_semi=*/true));
   return stmt;
 }
 
-Result<StmtPtr> Parser::ParseForStmt(SourceLoc loc) {
+Result<StmtPtr> Parser::ParseForStmt(SpanAnchor start) {
   SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
   ForStmt fs;
 
@@ -616,23 +611,25 @@ Result<StmtPtr> Parser::ParseForStmt(SourceLoc loc) {
             (IsBuiltinTypeStart(Peek().kind) || IsNamedTypeBeforeIdent())) {
           SV_ASSIGN_OR_RETURN(dt, ParseDataType());
         }
-        const SourceLoc vloc = Peek().loc;
+        const SpanAnchor vstart = MarkSpan();
         SV_ASSIGN_OR_RETURN(std::string vname, ExpectIdent("for-loop variable"));
         ExprPtr init;
         if (Match(TokenKind::kAssign)) {
           SV_ASSIGN_OR_RETURN(init, ParseExpr());
         }
+        const SourceSpan vspan = SpanFrom(vstart);
         fs.init_vars.push_back(VarDecl{
             .type = CloneDataType(dt),
             .name = std::move(vname),
             .unpacked_dims = {},
             .init = std::move(init),
-            .loc = vloc,
+            .loc = vspan.start,
+            .span = vspan,
         });
       } while (Match(TokenKind::kComma));
     } else {
       do {
-        SV_ASSIGN_OR_RETURN(StmtPtr s, ParseAssignOrExprStmt(Peek().loc, /*expect_semi=*/false));
+        SV_ASSIGN_OR_RETURN(StmtPtr s, ParseAssignOrExprStmt(MarkSpan(), /*expect_semi=*/false));
         fs.init_stmts.push_back(std::move(s));
       } while (Match(TokenKind::kComma));
     }
@@ -648,16 +645,16 @@ Result<StmtPtr> Parser::ParseForStmt(SourceLoc loc) {
   // 3. Step clause.
   if (!Check(TokenKind::kRParen)) {
     do {
-      SV_ASSIGN_OR_RETURN(StmtPtr s, ParseAssignOrExprStmt(Peek().loc, /*expect_semi=*/false));
+      SV_ASSIGN_OR_RETURN(StmtPtr s, ParseAssignOrExprStmt(MarkSpan(), /*expect_semi=*/false));
       fs.step_stmts.push_back(std::move(s));
     } while (Match(TokenKind::kComma));
   }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
   SV_ASSIGN_OR_RETURN(fs.body, ParseStmt());
-  return std::make_unique<Stmt>(Stmt{.node = std::move(fs), .loc = loc});
+  return MakeStmt(std::move(fs), start);
 }
 
-Result<StmtPtr> Parser::ParseAssignOrExprStmt(SourceLoc loc, bool expect_semi) {
+Result<StmtPtr> Parser::ParseAssignOrExprStmt(SpanAnchor start, bool expect_semi) {
   // Parse LHS/prefix expression stopping before `=`, `<=`, or compound assignment ops.
   SV_ASSIGN_OR_RETURN(ExprPtr lhs, ParseExprPrec(9));
 
@@ -687,16 +684,14 @@ Result<StmtPtr> Parser::ParseAssignOrExprStmt(SourceLoc loc, bool expect_semi) {
     if (expect_semi) {
       SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
     }
-    return std::make_unique<Stmt>(Stmt{
-        .node = AssignStmt{.kind = ak,
-                           .compound_op = std::nullopt,
-                           .lhs = std::move(lhs),
-                           .rhs = std::move(rhs),
-                           .intra_delay = std::move(intra_delay),
-                           .intra_cycle_delay = std::move(intra_cycle_delay),
-                           .intra_ev = std::move(intra_ev)},
-        .loc = loc,
-    });
+    return MakeStmt(AssignStmt{.kind = ak,
+                               .compound_op = std::nullopt,
+                               .lhs = std::move(lhs),
+                               .rhs = std::move(rhs),
+                               .intra_delay = std::move(intra_delay),
+                               .intra_cycle_delay = std::move(intra_cycle_delay),
+                               .intra_ev = std::move(intra_ev)},
+                    start);
   }
 
   if (const auto cop = TokenToCompoundOp(Peek().kind); cop.has_value()) {
@@ -705,22 +700,20 @@ Result<StmtPtr> Parser::ParseAssignOrExprStmt(SourceLoc loc, bool expect_semi) {
     if (expect_semi) {
       SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
     }
-    return std::make_unique<Stmt>(Stmt{
-        .node = AssignStmt{.kind = AssignKind::kBlocking,
-                           .compound_op = cop,
-                           .lhs = std::move(lhs),
-                           .rhs = std::move(rhs),
-                           .intra_delay = nullptr,
-                           .intra_ev = std::nullopt},
-        .loc = loc,
-    });
+    return MakeStmt(AssignStmt{.kind = AssignKind::kBlocking,
+                               .compound_op = cop,
+                               .lhs = std::move(lhs),
+                               .rhs = std::move(rhs),
+                               .intra_delay = nullptr,
+                               .intra_ev = std::nullopt},
+                    start);
   }
 
   // Bare void-cast `void'(call());` or task/system call without parens `$finish;`.
   if (expect_semi) {
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
   }
-  return std::make_unique<Stmt>(Stmt{.node = ExprStmt{.expr = std::move(lhs)}, .loc = loc});
+  return MakeStmt(ExprStmt{.expr = std::move(lhs)}, start);
 }
 
 Result<EventControl> Parser::ParseEventControl() {
@@ -788,13 +781,13 @@ Result<ExprPtr> Parser::ParseDelayExpr() {
   return ParsePrimaryAndPostfix();
 }
 
-Status Parser::ParseForeachHeader(SourceLoc loc, ExprPtr& array_expr,
-                                  std::vector<std::string>& loop_vars) {
+Status Parser::ParseForeachHeader(ExprPtr& array_expr, std::vector<std::string>& loop_vars) {
   SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+  const SpanAnchor arr_start = MarkSpan();
   if (Match(TokenKind::kKwThis)) {
-    array_expr = std::make_unique<Expr>(Expr{.node = ThisExpr{}, .loc = loc});
+    array_expr = MakeExpr(ThisExpr{}, arr_start);
   } else if (Match(TokenKind::kKwSuper)) {
-    array_expr = std::make_unique<Expr>(Expr{.node = SuperExpr{}, .loc = loc});
+    array_expr = MakeExpr(SuperExpr{}, arr_start);
   } else {
     SV_ASSIGN_OR_RETURN(std::string arr_name, ExpectIdent("foreach array"));
     std::string pkg_scope;
@@ -802,15 +795,14 @@ Status Parser::ParseForeachHeader(SourceLoc loc, ExprPtr& array_expr,
       pkg_scope = std::move(arr_name);
       SV_ASSIGN_OR_RETURN(arr_name, ExpectIdent("foreach scoped array"));
     }
-    array_expr = std::make_unique<Expr>(
-        Expr{.node = IdentExpr{.package_scope = std::move(pkg_scope), .name = std::move(arr_name)},
-             .loc = loc});
+    array_expr = MakeExpr(
+        IdentExpr{.package_scope = std::move(pkg_scope), .name = std::move(arr_name)}, arr_start);
   }
   while (true) {
     if (Match(TokenKind::kDot)) {
       SV_ASSIGN_OR_RETURN(std::string mem, ExpectMemberName());
-      array_expr = std::make_unique<Expr>(Expr{
-          .node = MemberExpr{.base = std::move(array_expr), .member = std::move(mem)}, .loc = loc});
+      array_expr =
+          MakeExpr(MemberExpr{.base = std::move(array_expr), .member = std::move(mem)}, arr_start);
       continue;
     }
     if (Check(TokenKind::kLBracket)) {
@@ -830,8 +822,8 @@ Status Parser::ParseForeachHeader(SourceLoc loc, ExprPtr& array_expr,
         Advance();  // '['
         SV_ASSIGN_OR_RETURN(ExprPtr idx, ParseExpr());
         SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
-        array_expr = std::make_unique<Expr>(Expr{
-            .node = IndexExpr{.base = std::move(array_expr), .index = std::move(idx)}, .loc = loc});
+        array_expr =
+            MakeExpr(IndexExpr{.base = std::move(array_expr), .index = std::move(idx)}, arr_start);
         continue;
       }
     }

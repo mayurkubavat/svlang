@@ -1,15 +1,20 @@
-//! Simulator file lists, read the way VCS and Xcelium read them.
+//! Simulator file lists, read the way VCS, Xcelium and Slang read them.
 //!
-//! [`FileList::read`] follows `-f`/`-F` nesting, expands `$VAR`, `${VAR}` and
-//! `$(VAR)`, and sorts every token into sources, include directories,
-//! defines, library directories and files, and simulator options. Every item
-//! keeps where it came from, and every problem (a missing file, an undefined
-//! variable, a list that includes itself) is reported with that origin rather
-//! than stopping the read.
+//! [`FileList::read`], [`FileList::read_relative`], and [`FileList::read_args`]
+//! follow `-f`/`-F` nesting and `-C <dir>` directory changes, expand `$VAR`,
+//! `${VAR}` and `$(VAR)`, and sort every token into sources, include
+//! directories, defines, library directories and files, library extensions,
+//! parameter overrides, timescale, and simulator options. Every item keeps
+//! where it came from, and every problem (a missing file or directory, an
+//! undefined variable, a list that includes itself) is reported with that
+//! origin rather than stopping the read.
 //!
-//! Path rules: `-f` resolves paths inside the list against the current
-//! directory; `-F` resolves them against the list's own directory (both
-//! simulators). Absolute paths are kept as written.
+//! Path rules: `-f` resolves paths inside the list against the effective
+//! working directory; `-F` resolves them against the list's own directory.
+//! `-C <dir>` changes the resolution directory for subsequent tokens in the
+//! current scope (and any nested `-f` lists included after it), restoring the
+//! caller's directory when a nested `-f`/`-F` file list ends. Absolute paths
+//! are kept as written.
 
 pub mod owners;
 
@@ -361,6 +366,20 @@ impl Reader<'_> {
         }
     }
 
+    fn check_dir(&mut self, p: &Path, what: &str, origin: &Origin) {
+        if !p.exists() {
+            self.diag(Severity::Error, format!("{what} not found: {}", p.display()), origin);
+        } else if !p.is_dir() {
+            self.diag(Severity::Error, format!("{what} is not a directory: {}", p.display()), origin);
+        }
+    }
+
+    fn push_libext(&mut self, ext: &str) {
+        if !ext.is_empty() && !self.out.library_exts.iter().any(|e| e == ext) {
+            self.out.library_exts.push(ext.to_string());
+        }
+    }
+
     fn push_param(&mut self, raw: &str, origin: &Origin) {
         match raw.split_once('=') {
             Some((name, val)) if !name.trim().is_empty() => {
@@ -400,6 +419,8 @@ impl Reader<'_> {
     }
 
     fn process(&mut self, tokens: Vec<Token>, list: Option<&Path>, base: &Path, cwd: &Path) {
+        let mut base = base.to_path_buf();
+        let mut eff_cwd = cwd.to_path_buf();
         let mut i = 0;
         while i < tokens.len() {
             let origin = Origin { file: list.map(Path::to_path_buf), line: tokens[i].line };
@@ -425,25 +446,32 @@ impl Reader<'_> {
             let xcelium = self.dialect != Dialect::Vcs;
             let vcs = self.dialect != Dialect::Xcelium;
 
-            if tok == "-f" || tok == "-F" {
+            if tok == "-C" {
                 if let Some(v) = value(&mut i, self) {
-                    let p = self.path(&v, base);
-                    self.read_list(&p, tok == "-F", cwd, &origin);
+                    let p = self.path(&v, &base);
+                    self.check_dir(&p, "working directory", &origin);
+                    base = p.clone();
+                    eff_cwd = p;
+                }
+            } else if tok == "-f" || tok == "-F" {
+                if let Some(v) = value(&mut i, self) {
+                    let p = self.path(&v, &base);
+                    self.read_list(&p, tok == "-F", &eff_cwd, &origin);
                 }
             } else if let Some(dirs) = plus_values(&tok, "+incdir+") {
                 for d in dirs {
-                    let p = self.path(d, base);
+                    let p = self.path(d, &base);
                     self.check_exists(&p, "include directory", &origin);
                     self.out.include_dirs.push(item(p));
                 }
             } else if (xcelium && tok == "-incdir") || tok == "-I" || tok == "-i" {
                 if let Some(v) = value(&mut i, self) {
-                    let p = self.path(&v, base);
+                    let p = self.path(&v, &base);
                     self.check_exists(&p, "include directory", &origin);
                     self.out.include_dirs.push(item(p));
                 }
             } else if let Some(rest) = tok.strip_prefix("-I").filter(|r| !r.is_empty()) {
-                let p = self.path(rest, base);
+                let p = self.path(rest, &base);
                 self.check_exists(&p, "include directory", &origin);
                 self.out.include_dirs.push(item(p));
             } else if let Some(defs) = plus_values(&tok, "+define+") {
@@ -466,21 +494,25 @@ impl Reader<'_> {
                 }
             } else if tok == "-y" {
                 if let Some(v) = value(&mut i, self) {
-                    let p = self.path(&v, base);
+                    let p = self.path(&v, &base);
                     self.check_exists(&p, "library directory", &origin);
                     self.out.library_dirs.push(item(p));
                 }
             } else if tok == "-v" {
                 if let Some(v) = value(&mut i, self) {
-                    let p = self.path(&v, base);
+                    let p = self.path(&v, &base);
                     self.check_exists(&p, "library file", &origin);
                     self.out.library_files.push(item(p));
                 }
             } else if let Some(exts) = plus_values(&tok, "+libext+") {
-                self.out.library_exts.extend(exts.into_iter().map(str::to_string));
+                for ext in exts {
+                    self.push_libext(ext);
+                }
             } else if xcelium && tok == "-libext" {
                 if let Some(v) = value(&mut i, self) {
-                    self.out.library_exts.extend(v.split(',').filter(|s| !s.is_empty()).map(str::to_string));
+                    for ext in v.split(',') {
+                        self.push_libext(ext);
+                    }
                 }
             } else if tok == "-top" || tok == "-toplevel" || tok == "--top" {
                 if let Some(v) = value(&mut i, self) {
@@ -496,9 +528,13 @@ impl Reader<'_> {
                 self.push_param(rest, &origin);
             } else if let Some(rest) = tok.strip_prefix("-pvalue+").filter(|r| !r.is_empty()) {
                 self.push_param(rest, &origin);
-            } else if let Some(ts) = tok.strip_prefix("-timescale=") {
-                self.out.timescale = Some(Item { value: ts.to_string(), origin: origin.clone() });
-            } else if tok == "-timescale" {
+            } else if let Some(ts) = tok.strip_prefix("-timescale=").or_else(|| tok.strip_prefix("--timescale=")) {
+                if ts.is_empty() {
+                    self.diag(Severity::Error, format!("{tok} needs a value"), &origin);
+                } else {
+                    self.out.timescale = Some(Item { value: ts.to_string(), origin: origin.clone() });
+                }
+            } else if tok == "-timescale" || tok == "--timescale" {
                 if let Some(v) = value(&mut i, self) {
                     self.out.timescale = Some(Item { value: v, origin: origin.clone() });
                 }
@@ -525,7 +561,7 @@ impl Reader<'_> {
             } else if tok.starts_with('-') || tok.starts_with('+') {
                 self.out.ignored.push(Item { value: tok.clone(), origin: origin.clone() });
             } else {
-                let p = self.path(&tok, base);
+                let p = self.path(&tok, &base);
                 self.check_exists(&p, "source file", &origin);
                 if is_foreign(&p) {
                     self.out.foreign.push(item(p));
@@ -569,15 +605,40 @@ impl FileList {
         r.out
     }
 
-    /// Reads one file list as `-f <list>` would.
+    /// Reads one file list as `-f <list>` would (resolving relative paths
+    /// inside `list` against `cwd`).
     pub fn read(list: &Path, cwd: &Path, dialect: Dialect) -> FileList {
         let l = list.display().to_string();
         FileList::read_args(["-f", l.as_str()], cwd, dialect, &ProcessEnv)
     }
 
+    /// Reads one file list as `-F <list>` would (resolving relative paths
+    /// inside `list` against `list`'s parent directory).
+    pub fn read_relative(list: &Path, cwd: &Path, dialect: Dialect) -> FileList {
+        let l = list.display().to_string();
+        FileList::read_args(["-F", l.as_str()], cwd, dialect, &ProcessEnv)
+    }
+
     /// True when any diagnostic is an error.
     pub fn has_errors(&self) -> bool {
         self.diagnostics.iter().any(|d| d.severity == Severity::Error)
+    }
+
+    /// Resolved SystemVerilog/Verilog source paths in compilation order.
+    pub fn source_paths(&self) -> Vec<PathBuf> {
+        self.sources.iter().map(|s| s.value.clone()).collect()
+    }
+
+    /// Resolved include directory paths in search order, deduplicated while
+    /// preserving first-seen precedence.
+    pub fn include_dir_paths(&self) -> Vec<PathBuf> {
+        let mut out = Vec::with_capacity(self.include_dirs.len());
+        for d in &self.include_dirs {
+            if !out.contains(&d.value) {
+                out.push(d.value.clone());
+            }
+        }
+        out
     }
 
     /// The defines after `+undefine+` and redefinition: last value wins.
@@ -590,6 +651,23 @@ impl FileList {
             m.remove(&u.value);
         }
         m
+    }
+
+    /// Effective defines formatted as `NAME` or `NAME=VALUE` strings, ready
+    /// for `sv_preprocessor::Options::defines`.
+    pub fn preprocessor_defines(&self) -> Vec<String> {
+        self.effective_defines()
+            .into_iter()
+            .map(|(name, val)| match val {
+                Some(v) => format!("{name}={v}"),
+                None => name,
+            })
+            .collect()
+    }
+
+    /// Effective `-timescale` value (`<unit>/<prec>`), if specified.
+    pub fn timescale_value(&self) -> Option<&str> {
+        self.timescale.as_ref().map(|t| t.value.as_str())
     }
 
     /// Serializes the resolved front-end compile arguments in normalized flag form.
@@ -827,5 +905,131 @@ mod tests {
         let bad = FileList::read_args(["-G", "NO_EQUALS", "top.sv"], root, Dialect::Any, &ProcessEnv);
         assert!(bad.has_errors());
         assert!(bad.diagnostics[0].message.contains("parameter override needs"));
+    }
+
+    #[test]
+    fn dash_c_changes_dir_with_scoping_and_var_expansion() {
+        let d = tmp("dash-c");
+        let root = &d.0;
+        fs::create_dir_all(root.join("ip_a/inc")).unwrap();
+        fs::create_dir_all(root.join("ip_a/rtl/nested")).unwrap();
+        fs::create_dir_all(root.join("ip_b/inc")).unwrap();
+        touch(&root.join("top.sv"));
+        touch(&root.join("ip_a/a.sv"));
+        touch(&root.join("ip_a/rtl/b.sv"));
+        touch(&root.join("ip_a/rtl/nested/c.sv"));
+        touch(&root.join("ip_b/d.sv"));
+
+        // Nested -f inherits -C from caller; nested -F resolves relative to its own dir.
+        fs::write(root.join("ip_a/rtl/child_f.f"), "b.sv\n").unwrap();
+        fs::write(root.join("ip_a/rtl/nested/child_cap_f.f"), "c.sv\n").unwrap();
+        // -C inside a nested filelist is scoped to that filelist and does not leak out.
+        fs::write(
+            root.join("ip_a/inner.f"),
+            "-C ${SUB_A}\n+incdir+inc\na.sv\n-C rtl\n-f child_f.f\n-F nested/child_cap_f.f\n",
+        )
+        .unwrap();
+        // Relative -C inside -F starts from the -F filelist's own directory.
+        fs::write(root.join("ip_b/rel_c.f"), "-C .\n+incdir+inc\nd.sv\n").unwrap();
+        fs::write(root.join("top.f"), "-f ip_a/inner.f\n-F ip_b/rel_c.f\ntop.sv\n").unwrap();
+
+        let env: BTreeMap<String, String> = [("SUB_A".into(), "ip_a".into())].into();
+        let fl = FileList::read_args(["-f", &root.join("top.f").display().to_string()], root, Dialect::Any, &env);
+        assert!(!fl.has_errors(), "{:?}", fl.diagnostics);
+        assert_eq!(
+            fl.source_paths(),
+            vec![
+                root.join("ip_a/a.sv"),
+                root.join("ip_a/rtl/b.sv"),
+                root.join("ip_a/rtl/nested/c.sv"),
+                root.join("ip_b/./d.sv"),
+                root.join("top.sv"),
+            ]
+        );
+        assert_eq!(fl.include_dir_paths(), vec![root.join("ip_a/inc"), root.join("ip_b/./inc")]);
+
+        // -C with absolute path from $VAR and error reporting for missing/non-dir targets.
+        let env2: BTreeMap<String, String> = [("ABS_B".into(), root.join("ip_b").display().to_string())].into();
+        let fl_abs = FileList::read_args(["-C", "$ABS_B", "d.sv"], root, Dialect::Any, &env2);
+        assert!(!fl_abs.has_errors(), "{:?}", fl_abs.diagnostics);
+        assert_eq!(fl_abs.source_paths(), vec![root.join("ip_b/d.sv")]);
+
+        let fl_missing = FileList::read_args(["-C", "no_such_dir"], root, Dialect::Any, &ProcessEnv);
+        assert!(fl_missing.has_errors());
+        assert!(fl_missing.diagnostics[0].message.contains("working directory not found"));
+
+        let fl_file = FileList::read_args(["-C", "top.sv"], root, Dialect::Any, &ProcessEnv);
+        assert!(fl_file.has_errors());
+        assert!(fl_file.diagnostics[0].message.contains("is not a directory"));
+
+        let fl_noval = FileList::read_args(["-C"], root, Dialect::Any, &ProcessEnv);
+        assert!(fl_noval.has_errors());
+        assert!(fl_noval.diagnostics[0].message.contains("-C needs a value"));
+
+        // Ensure unrelated VCS/C++ flags starting with -C are not misparsed as -C <dir>.
+        let fl_cflags = FileList::read_args(["-CFLAGS", "top.sv"], root, Dialect::Any, &ProcessEnv);
+        assert!(!fl_cflags.has_errors(), "{:?}", fl_cflags.diagnostics);
+        assert_eq!(fl_cflags.source_paths(), vec![root.join("top.sv")]);
+    }
+
+    #[test]
+    fn parses_libext_and_timescale_variants_and_round_trips() {
+        let d = tmp("libext-ts");
+        let root = &d.0;
+        fs::create_dir_all(root.join("inc")).unwrap();
+        fs::create_dir_all(root.join("lib")).unwrap();
+        touch(&root.join("dut.sv"));
+
+        let fl = FileList::read_args(
+            [
+                "+incdir+inc",
+                "+incdir+inc",
+                "+define+FOO=1+BAR",
+                "+libext+.v+.sv+",
+                "+libext+.sv+.svh",
+                "-libext",
+                ".vh,.v",
+                "-y",
+                "lib",
+                "-timescale",
+                "10ns/1ps",
+                "-timescale=1ns/1ps",
+                "dut.sv",
+            ],
+            root,
+            Dialect::Any,
+            &ProcessEnv,
+        );
+        assert!(!fl.has_errors(), "{:?}", fl.diagnostics);
+        assert_eq!(fl.library_exts, [".v", ".sv", ".svh", ".vh"]);
+        assert_eq!(fl.timescale_value(), Some("1ns/1ps"));
+        assert_eq!(fl.include_dir_paths(), vec![root.join("inc")]);
+        assert_eq!(fl.preprocessor_defines(), vec!["BAR".to_string(), "FOO=1".to_string()]);
+
+        // Round-trip normalized args (which emit `--timescale 1ns/1ps` and `+libext+...`).
+        let args = fl.to_compile_args();
+        let rt = FileList::read_args(&args, root, Dialect::Any, &ProcessEnv);
+        assert!(!rt.has_errors(), "{:?}", rt.diagnostics);
+        assert_eq!(rt.timescale_value(), Some("1ns/1ps"));
+        assert_eq!(rt.library_exts, [".v", ".sv", ".svh", ".vh"]);
+        assert_eq!(rt.source_paths(), vec![root.join("dut.sv")]);
+
+        // --timescale=<val> and empty -timescale= diagnostic.
+        let eq = FileList::read_args(["--timescale=100ps/10ps", "dut.sv"], root, Dialect::Any, &ProcessEnv);
+        assert!(!eq.has_errors(), "{:?}", eq.diagnostics);
+        assert_eq!(eq.timescale_value(), Some("100ps/10ps"));
+
+        let empty_ts = FileList::read_args(["-timescale="], root, Dialect::Any, &ProcessEnv);
+        assert!(empty_ts.has_errors());
+        assert!(empty_ts.diagnostics[0].message.contains("needs a value"));
+
+        // FileList::read_relative resolves against list parent dir.
+        fs::create_dir_all(root.join("sub")).unwrap();
+        touch(&root.join("sub/sub_dut.sv"));
+        fs::write(root.join("sub/sub.f"), "sub_dut.sv\n-timescale 1ns/10ps\n").unwrap();
+        let rel = FileList::read_relative(&root.join("sub/sub.f"), root, Dialect::Any);
+        assert!(!rel.has_errors(), "{:?}", rel.diagnostics);
+        assert_eq!(rel.source_paths(), vec![root.join("sub/sub_dut.sv")]);
+        assert_eq!(rel.timescale_value(), Some("1ns/10ps"));
     }
 }

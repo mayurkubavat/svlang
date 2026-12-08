@@ -1,0 +1,337 @@
+#include <utility>
+#include <variant>
+
+#include "sv/sema/type_format.hpp"
+#include "sv/sema/type_resolver.hpp"
+
+namespace sv::sema {
+
+namespace {
+
+ResolvedType MakeSimpleCallRetType(syntax::BaseTypeKind kind, uint32_t width, bool is_signed,
+                                   bool four_state, bool is_shortreal = false) {
+  ResolvedType rt;
+  rt.kind = kind;
+  rt.width = width;
+  rt.msb = width > 0u ? static_cast<int32_t>(width - 1u) : 0;
+  rt.lsb = 0;
+  rt.is_signed = is_signed;
+  rt.is_packed = (kind != syntax::BaseTypeKind::kReal && kind != syntax::BaseTypeKind::kString &&
+                  kind != syntax::BaseTypeKind::kVoid);
+  rt.four_state = four_state;
+  rt.is_shortreal = is_shortreal;
+  return rt;
+}
+
+}  // namespace
+
+CallBinding TypeResolver::BindBuiltinMethod(const ExprTypeResult& base_res,
+                                            std::string_view method_name) const {
+  CallBinding cb;
+  cb.is_builtin_method = true;
+  cb.formatted_callee = base_res.type_name + "." + std::string(method_name);
+
+  if (!base_res.unpacked_dims.empty()) {
+    auto elem_type = [&]() -> ExprTypeResult {
+      ExprTypeResult elem = base_res;
+      elem.unpacked_dims.erase(elem.unpacked_dims.begin());
+      return elem;
+    };
+    if (method_name == "size" || method_name == "num" || method_name == "exists" ||
+        method_name == "first" || method_name == "last" || method_name == "next" ||
+        method_name == "prev") {
+      cb.is_bound = true;
+      cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kInt, 32, true, false);
+      cb.return_type_name = "int";
+      return cb;
+    }
+    if (method_name == "push_back" || method_name == "push_front" || method_name == "insert" ||
+        method_name == "delete" || method_name == "sort" || method_name == "rsort" ||
+        method_name == "reverse" || method_name == "shuffle") {
+      cb.is_bound = true;
+      cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kVoid, 0, false, false);
+      cb.return_type_name = "void";
+      return cb;
+    }
+    if (method_name == "pop_front" || method_name == "pop_back" || method_name == "sum" ||
+        method_name == "product" || method_name == "and" || method_name == "or" ||
+        method_name == "xor") {
+      const ExprTypeResult elem = elem_type();
+      cb.is_bound = true;
+      cb.return_type = elem.type;
+      cb.return_type_name = elem.type_name;
+      return cb;
+    }
+    if (method_name == "find" || method_name == "find_first" || method_name == "find_last" ||
+        method_name == "find_index" || method_name == "unique" || method_name == "min" ||
+        method_name == "max") {
+      cb.is_bound = true;
+      if (method_name == "find_index") {
+        cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kInt, 32, true, false);
+        cb.return_type_name = "int";
+      } else {
+        const ExprTypeResult elem = elem_type();
+        cb.return_type = elem.type;
+        cb.return_type_name = elem.type_name;
+      }
+      return cb;
+    }
+    return {};
+  }
+
+  if (base_res.type.kind == syntax::BaseTypeKind::kString) {
+    if (method_name == "len" || method_name == "compare" || method_name == "icompare" ||
+        method_name == "atoi" || method_name == "atohex" || method_name == "atooct" ||
+        method_name == "atobin") {
+      cb.is_bound = true;
+      cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kInt, 32, true, false);
+      cb.return_type_name = "int";
+      return cb;
+    }
+    if (method_name == "getc") {
+      cb.is_bound = true;
+      cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kByte, 8, true, false);
+      cb.return_type_name = "byte";
+      return cb;
+    }
+    if (method_name == "atoreal") {
+      cb.is_bound = true;
+      cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kReal, 64, true, false);
+      cb.return_type_name = "real";
+      return cb;
+    }
+    if (method_name == "toupper" || method_name == "tolower" || method_name == "substr") {
+      cb.is_bound = true;
+      cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kString, 64, false, false);
+      cb.return_type_name = "string";
+      return cb;
+    }
+    if (method_name == "putc" || method_name == "itoa" || method_name == "hextoa" ||
+        method_name == "octtoa" || method_name == "bintoa" || method_name == "realtoa") {
+      cb.is_bound = true;
+      cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kVoid, 0, false, false);
+      cb.return_type_name = "void";
+      return cb;
+    }
+  }
+
+  if (base_res.type.kind == syntax::BaseTypeKind::kEnum) {
+    if (method_name == "first" || method_name == "last" || method_name == "next" ||
+        method_name == "prev") {
+      cb.is_bound = true;
+      cb.return_type = base_res.type;
+      cb.return_type_name = base_res.type_name;
+      return cb;
+    }
+    if (method_name == "num") {
+      cb.is_bound = true;
+      cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kInt, 32, true, false);
+      cb.return_type_name = "int";
+      return cb;
+    }
+    if (method_name == "name") {
+      cb.is_bound = true;
+      cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kString, 64, false, false);
+      cb.return_type_name = "string";
+      return cb;
+    }
+  }
+
+  if (base_res.class_sym != nullptr) {
+    if (method_name == "randomize" || method_name == "rand_mode" ||
+        method_name == "constraint_mode") {
+      cb.is_bound = true;
+      cb.receiver_class = base_res.class_sym;
+      cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kInt, 32, true, false);
+      cb.return_type_name = "int";
+      return cb;
+    }
+    if (method_name == "srandom" || method_name == "set_randstate") {
+      cb.is_bound = true;
+      cb.receiver_class = base_res.class_sym;
+      cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kVoid, 0, false, false);
+      cb.return_type_name = "void";
+      return cb;
+    }
+    if (method_name == "get_randstate") {
+      cb.is_bound = true;
+      cb.receiver_class = base_res.class_sym;
+      cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kString, 64, false, false);
+      cb.return_type_name = "string";
+      return cb;
+    }
+  }
+
+  return {};
+}
+
+CallBinding TypeResolver::BindSystemCall(std::string_view sys_name) const {
+  CallBinding cb;
+  cb.is_system_task = true;
+  cb.is_bound = true;
+  cb.formatted_callee = std::string(sys_name);
+
+  if (sys_name == "$clog2" || sys_name == "$bits" || sys_name == "$size" || sys_name == "$left" ||
+      sys_name == "$right" || sys_name == "$low" || sys_name == "$high" ||
+      sys_name == "$dimensions" || sys_name == "$unpacked_dimensions" || sys_name == "$countones" ||
+      sys_name == "$countbits" || sys_name == "$onehot" || sys_name == "$onehot0" ||
+      sys_name == "$isunknown" || sys_name == "$cast" || sys_name == "$urandom" ||
+      sys_name == "$urandom_range" || sys_name == "$random" || sys_name == "$signed" ||
+      sys_name == "$unsigned" || sys_name == "$rtoi" || sys_name == "$realtobits" ||
+      sys_name == "$shortrealtobits") {
+    cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kInt, 32, true, false);
+    cb.return_type_name = "int";
+  } else if (sys_name == "$realtime" || sys_name == "$itor" || sys_name == "$bitstoreal" ||
+             sys_name == "$bitstoshortreal") {
+    const bool is_sr = (sys_name == "$bitstoshortreal");
+    cb.return_type =
+        MakeSimpleCallRetType(syntax::BaseTypeKind::kReal, is_sr ? 32u : 64u, true, false, is_sr);
+    cb.return_type_name = is_sr ? "shortreal" : "real";
+  } else if (sys_name == "$time" || sys_name == "$stime") {
+    cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kTime, 64, false, true);
+    cb.return_type_name = "time";
+  } else if (sys_name == "$sformatf" || sys_name == "$psprintf") {
+    cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kString, 64, false, false);
+    cb.return_type_name = "string";
+  } else {
+    cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kVoid, 0, false, false);
+    cb.return_type_name = "void";
+  }
+  return cb;
+}
+
+CallBinding TypeResolver::BindResolvedSubprogram(const SubprogramSymbol& sub,
+                                                 const ClassSymbol* recv_cls,
+                                                 std::string formatted_callee,
+                                                 const ScopeContext& call_ctx,
+                                                 const ScopeContext& owner_ctx) const {
+  CallBinding cb;
+  cb.callee = &sub;
+  cb.receiver_class = recv_cls;
+  cb.formatted_callee = std::move(formatted_callee);
+  cb.is_bound = true;
+  cb.is_virtual = sub.IsVirtual();
+  cb.is_static = sub.is_static;
+  if (sub.owner_kind == ScopeKind::kClass) {
+    cb.overrides_base = index_.FindMethodOverrideBase(sub.owner_id, sub.name);
+  }
+  if (sub.decl != nullptr) {
+    if (sub.is_task) {
+      cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kVoid, 0, false, false);
+      cb.return_type_name = "void";
+    } else {
+      FullTypeInfo rti = ResolveDataTypeImpl(sub.decl->return_type, owner_ctx, 0u);
+      cb.return_type = std::move(rti.type);
+      cb.return_type_name = std::move(rti.type_name);
+    }
+  }
+  (void)call_ctx;
+  return cb;
+}
+
+CallBinding TypeResolver::BindCall(const syntax::CallExpr& call, const ScopeContext& ctx) const {
+  if (call.callee == nullptr) {
+    return {};
+  }
+
+  if (const auto* id = std::get_if<syntax::IdentExpr>(&call.callee->node); id != nullptr) {
+    if (!id->name.empty() && id->name[0] == '$') {
+      return BindSystemCall(id->name);
+    }
+
+    if (!id->scope_chain.empty() || !id->package_scope.empty()) {
+      const std::string formatted = !id->scope_chain.empty()
+                                        ? FormatScopeChain(id->scope_chain, id->name)
+                                        : (id->package_scope + "::" + id->name);
+      const ExprTypeResult res = ResolveScopedIdent(*id, ctx);
+      if (res.subprogram_sym != nullptr) {
+        ScopeContext oc =
+            MakeOwnerScope(res.subprogram_sym->owner_kind, res.subprogram_sym->owner_id);
+        const ClassSymbol* recv = (res.subprogram_sym->owner_kind == ScopeKind::kClass)
+                                      ? index_.GetClass(res.subprogram_sym->owner_id)
+                                      : nullptr;
+        if (!id->scope_chain.empty() && recv != nullptr) {
+          for (const syntax::ScopeSegment& seg : id->scope_chain) {
+            if (seg.name == recv->name && !seg.param_args.empty()) {
+              oc.type_param_bindings = BindClassTypeArgs(*recv, seg.param_args, ctx);
+            }
+          }
+        }
+        return BindResolvedSubprogram(*res.subprogram_sym, recv, formatted, ctx, oc);
+      }
+
+      if (id->scope_chain.size() >= 2u && id->scope_chain.back().name == "type_id" &&
+          (id->name == "get" || id->name == "create")) {
+        if (const ClassSymbol* target_cls = index_.FindClass(id->scope_chain.front().name, ctx);
+            target_cls != nullptr) {
+          CallBinding uvm_cb;
+          uvm_cb.receiver_class = target_cls;
+          uvm_cb.formatted_callee = formatted;
+          uvm_cb.is_bound = true;
+          uvm_cb.is_static = true;
+          uvm_cb.return_type.kind = syntax::BaseTypeKind::kNamed;
+          uvm_cb.return_type.width = 64;
+          uvm_cb.return_type.is_packed = false;
+          uvm_cb.return_type.four_state = false;
+          uvm_cb.return_type.type_name =
+              (id->name == "create") ? target_cls->name : "uvm_object_wrapper";
+          uvm_cb.return_type_name = uvm_cb.return_type.type_name;
+          return uvm_cb;
+        }
+      }
+
+      CallBinding unres;
+      unres.formatted_callee = formatted;
+      return unres;
+    }
+
+    const ScopedSymbolResult sym = index_.LookupVisibleSymbol(id->name, ctx);
+    if (sym.kind == ScopedSymbolResult::Kind::kSubprogram && sym.subprogram_sym != nullptr) {
+      const ScopeContext oc =
+          MakeOwnerScope(sym.subprogram_sym->owner_kind, sym.subprogram_sym->owner_id);
+      const ClassSymbol* recv = (sym.subprogram_sym->owner_kind == ScopeKind::kClass)
+                                    ? index_.GetClass(sym.subprogram_sym->owner_id)
+                                    : nullptr;
+      return BindResolvedSubprogram(*sym.subprogram_sym, recv, sym.subprogram_sym->qualified_name,
+                                    ctx, oc);
+    }
+    CallBinding unres;
+    unres.formatted_callee = id->name;
+    return unres;
+  }
+
+  if (const auto* me = std::get_if<syntax::MemberExpr>(&call.callee->node);
+      me != nullptr && me->base != nullptr) {
+    const ExprTypeResult base_res = TypeOf(*me->base, ctx);
+    if (base_res.class_sym != nullptr && base_res.unpacked_dims.empty()) {
+      const ClassMemberResult mr =
+          index_.FindMember(base_res.class_sym->id, me->member, /*include_inherited=*/true);
+      if (mr.kind == ClassMemberResult::Kind::kMethod && mr.method != nullptr) {
+        const ScopeContext oc = MakeClassScope(mr.owner_class_id);
+        return BindResolvedSubprogram(*mr.method, base_res.class_sym,
+                                      base_res.class_sym->name + "::" + me->member, ctx, oc);
+      }
+    }
+
+    if (const CallBinding bi = BindBuiltinMethod(base_res, me->member); bi.is_bound) {
+      return bi;
+    }
+
+    const ExprTypeResult mem_res = ResolveMemberAccess(base_res, me->member, ctx);
+    if (mem_res.subprogram_sym != nullptr) {
+      const ScopeContext oc =
+          MakeOwnerScope(mem_res.subprogram_sym->owner_kind, mem_res.subprogram_sym->owner_id);
+      return BindResolvedSubprogram(*mem_res.subprogram_sym, base_res.class_sym,
+                                    mem_res.subprogram_sym->qualified_name, ctx, oc);
+    }
+
+    CallBinding unres;
+    unres.formatted_callee =
+        base_res.type_name.empty() ? me->member : (base_res.type_name + "." + me->member);
+    return unres;
+  }
+
+  return {};
+}
+
+}  // namespace sv::sema

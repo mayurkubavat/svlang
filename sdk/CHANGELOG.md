@@ -4,6 +4,13 @@ All notable changes to `svlang-sdk` (`sdk/`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `svlang-sdk` adheres to semantic versioning for CMake packages (`svlang-sdk`, `svlang`) and the frozen C11 ABI (`SVSDK_ABI_VERSION_MAJOR.MINOR`).
 
+## [0.8.0] — 2026-12-07
+
+- **Wave 1A (`sv::syntax`):** O(1) incremental `Scanner::MakeLoc`, lossless UTF-8 BOM trivia, `SourceManager` `+incdir+` dir-listing cache + path dedup + `VfsSnapshot` + `ResolveCallSiteLoc`, gated `=?=`/`!?=` VCS ops, `ParseTokensRecovering()`, standalone/labeled `begin ... end` generate blocks + `int`/`integer` genvars, 6 IEEE 1800 UVM/CRV grammar forms, `ClassDecl::{is_interface_class, extra_bases, implements_list, imports}`, raised `PreprocessOptions` budgets + `record_metadata` (`MacroDef`, `MacroRef`, `InactiveRange`), and `ProcessFile` buffer stability fix.
+- **Wave 2A (`sv::base`, `sv::query`, `sv::syntax`):** AST `SourceSpan` across decls/stmts/exprs; Layer-0 `FilelistParser` + `CompilationGraph`; Layer-1 `WorkspaceDriver` memoized on `AnalysisHost`.
+- **Wave 3A (`sv::sema`):** Canonical `FormatDataType`/`FormatScopedCall`, multi-unit `DesignIndex` (`import`s, `interface class`/`implements`, overrides, `extern` linking), and `TypeResolver` (`ResolveDataType`, `TypeOf`, `BindCall`).
+- **SV-RNM (`sv::syntax`, `sv::sema`):** `nettype ... with <resolve_fn>`, `interconnect`, `wreal`, `shortreal`, and real math folding.
+
 ## [0.7.1] — 2026-12-04
 
 - **IEEE 1800-2023 Full Conformance (`32/32` conformance + `668/668` `sv-tests`):** Added unpacked `typedef struct` member default initializers (rejecting packed struct/union defaults), multidim/sparse `foreach` in constraints and `ir_rtl` unrolling, `function` inside `cross` blocks, packed-range typecasts + full `CloneExprSimple`, `wire pkg::type` / `uwire`/`triand`/`trior`/`trireg` + `pkg::C#(W)::t`, typed/sized assignment patterns + `(a = b)` `AssignExpr`, parameterized SVA cycle delays/repetitions, 4-state `enum` member evaluation, Tier-1 LRM/corpus constructs (`"""..."""`, `SV_COV_*`, `timeunit`, `type(expr)`, `:initial`/`:extends`/`:final`, `parameter type enum|struct|union|class`, bare generate `case`, `specify`/`config`/`defparam`, `#-#`/`#=#`/`implies`/`iff`/`nexttime`/`s_always`/`restrict`/`cover sequence`, `double`/`$` `ConstValue`), non-ANSI body `parameter` override forwarding, and Tier-2 semantic negative checks.

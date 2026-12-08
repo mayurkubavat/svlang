@@ -4,6 +4,7 @@ add_library(
   src/lexer.cpp
   src/preprocessor.cpp
   src/preprocessor_macro.cpp
+  src/preprocessor_meta.cpp
   src/parser_core.cpp
   src/parser_decl.cpp
   src/parser_clocking_bind.cpp
@@ -14,7 +15,9 @@ add_library(
   src/parser_stmt.cpp
   src/parser_expr.cpp
   src/parser_types_ext.cpp
-  src/parser_clauses.cpp)
+  src/parser_clauses.cpp
+  src/parser_span.cpp
+  src/workspace_driver.cpp)
 
 add_library(sv::syntax ALIAS sv_syntax)
 set_target_properties(sv_syntax PROPERTIES EXPORT_NAME syntax)
@@ -29,7 +32,8 @@ target_sources(
            include/sv/syntax/parser.hpp
            include/sv/syntax/preprocessor.hpp
            include/sv/syntax/source.hpp
-           include/sv/syntax/token.hpp)
+           include/sv/syntax/token.hpp
+           include/sv/syntax/workspace_driver.hpp)
 
-target_link_libraries(sv_syntax PUBLIC sv::base)
+target_link_libraries(sv_syntax PUBLIC sv::query sv::base)
 svlang_apply_strict_cxx(sv_syntax)

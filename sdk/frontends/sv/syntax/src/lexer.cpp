@@ -52,11 +52,22 @@ class Scanner {
         fixed_origin_(fixed_origin),
         diags_(diags),
         expansion_id_(expansion_id),
-        options_(options) {}
+        options_(options),
+        cursor_line_(fixed_origin.line),
+        cursor_col_(fixed_origin.column > 0 ? fixed_origin.column : 1u) {}
 
   Result<std::vector<Token>> Run() {
     std::vector<Token> out;
     out.reserve(src_.size() / 4 + 16);
+
+    // Skip leading UTF-8 BOM (0xEF 0xBB 0xBF) at offset 0; preserve as whitespace trivia
+    // when lossless trivia capture is enabled.
+    if (src_.size() >= 3 && static_cast<unsigned char>(src_[0]) == 0xEFu &&
+        static_cast<unsigned char>(src_[1]) == 0xBBu &&
+        static_cast<unsigned char>(src_[2]) == 0xBFu) {
+      PushTrivia(TriviaKind::kWhitespace, 0, 3);
+      pos_ = 3;
+    }
 
     while (pos_ < src_.size()) {
       SkipWhitespaceAndComments();
@@ -276,7 +287,7 @@ class Scanner {
     out.push_back(std::move(*op_tok));
     return OkStatus();
   }
-  SourceLoc MakeLoc(size_t offset) const noexcept {
+  SourceLoc MakeLoc(size_t offset) noexcept {
     if (sources_ != nullptr && file_id_ != 0) {
       return sources_->LookupLoc(file_id_, static_cast<uint32_t>(offset), expansion_file_,
                                  expansion_line_);
@@ -284,21 +295,25 @@ class Scanner {
     if (!fixed_origin_.IsKnown() || offset == 0) {
       return fixed_origin_;
     }
-    uint32_t line = fixed_origin_.line;
-    uint32_t col = fixed_origin_.column > 0 ? fixed_origin_.column : 1u;
     const size_t limit = std::min(offset, src_.size());
-    for (size_t i = 0; i < limit; ++i) {
-      if (src_[i] == '\n') {
-        ++line;
-        col = 1;
+    if (limit < cursor_offset_) {
+      cursor_offset_ = 0;
+      cursor_line_ = fixed_origin_.line;
+      cursor_col_ = fixed_origin_.column > 0 ? fixed_origin_.column : 1u;
+    }
+    while (cursor_offset_ < limit) {
+      if (src_[cursor_offset_] == '\n') {
+        ++cursor_line_;
+        cursor_col_ = 1;
       } else {
-        ++col;
+        ++cursor_col_;
       }
+      ++cursor_offset_;
     }
     return SourceLoc{
         .file = fixed_origin_.file,
-        .line = line,
-        .column = col,
+        .line = cursor_line_,
+        .column = cursor_col_,
         .expansion_file = fixed_origin_.expansion_file,
         .expansion_line = fixed_origin_.expansion_line,
     };
@@ -681,6 +696,12 @@ class Scanner {
       return emit(3, TokenKind::kEqEqQ);
     if (rem.starts_with("!=?"))
       return emit(3, TokenKind::kBangEqQ);
+    if (options_.vcs_compat_ops) {
+      if (rem.starts_with("=?="))
+        return emit(3, TokenKind::kEqEqQ);
+      if (rem.starts_with("!?="))
+        return emit(3, TokenKind::kBangEqQ);
+    }
     if (rem.starts_with("<<<"))
       return emit(3, TokenKind::kAShl);
     if (rem.starts_with(">>>"))
@@ -857,6 +878,9 @@ class Scanner {
   std::vector<TriviaPiece> pending_trivia_;
   size_t pos_ = 0;
   bool at_line_start_ = true;
+  size_t cursor_offset_ = 0;
+  uint32_t cursor_line_ = 1;
+  uint32_t cursor_col_ = 1;
 };
 
 }  // namespace

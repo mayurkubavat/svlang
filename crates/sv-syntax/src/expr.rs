@@ -20,7 +20,7 @@ fn infix(op: &str) -> Option<(u8, u8)> {
         "+" | "-" => (24, 25),
         "<<" | ">>" | "<<<" | ">>>" => (22, 23),
         "<" | "<=" | ">" | ">=" | "inside" => (20, 21),
-        "==" | "!=" | "===" | "!==" | "==?" | "!=?" => (18, 19),
+        "==" | "!=" | "===" | "!==" | "==?" | "!=?" | "=?=" | "!?=" => (18, 19),
         "&" => (16, 17),
         "^" | "~^" | "^~" => (14, 15),
         "|" => (12, 13),
@@ -275,12 +275,19 @@ fn primary(p: &mut Parser) -> Option<Completed> {
         }
         "(" => {
             p.bump();
+            let inner = p.start();
             expr_with(p, ASSIGNABLE);
-            if p.eat(":") {
-                // min:typ:max
-                expr(p);
-                p.expect(":");
-                expr(p);
+            if p.at("dist") && p.nth(1) == "{" {
+                crate::blocks::dist_list(p);
+                inner.complete(p, ExprOrDist);
+            } else {
+                inner.abandon(p);
+                if p.eat(":") {
+                    // min:typ:max
+                    expr(p);
+                    p.expect(":");
+                    expr(p);
+                }
             }
             p.expect(")");
             Some(m.complete(p, ParenExpr))

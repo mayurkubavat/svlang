@@ -35,6 +35,9 @@ struct LexOptions {
   /// When true, captures leading whitespace/comments/attributes and verbatim raw token text
   /// on every token (including trailing trivia on `kEof`) for lossless CST / `--fix` / LSP.
   bool capture_trivia = false;
+  /// When true, accepts legacy VCS/Vera wildcard equality operators `=?=` (`==?`) and `!?=`
+  /// (`!=?`).
+  bool vcs_compat_ops = false;
 };
 
 /// Scans a source buffer from `SourceManager` into raw tokens (including `` `directives ``).

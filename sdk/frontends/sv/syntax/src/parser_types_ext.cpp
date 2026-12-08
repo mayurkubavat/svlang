@@ -116,19 +116,16 @@ bool Parser::CanStartTaggedOperand() const noexcept {
   }
 }
 
-Result<ExprPtr> Parser::ParseTaggedExpr(SourceLoc loc) {
+Result<ExprPtr> Parser::ParseTaggedExpr(SpanAnchor start) {
   SV_ASSIGN_OR_RETURN(std::string member, ExpectIdent("tagged union member"));
   ExprPtr val;
   if (CanStartTaggedOperand()) {
     SV_ASSIGN_OR_RETURN(val, ParseExprPrec(9));
   }
-  return std::make_unique<Expr>(Expr{
-      .node = TaggedExpr{.member = std::move(member), .value = std::move(val)},
-      .loc = loc,
-  });
+  return MakeExpr(TaggedExpr{.member = std::move(member), .value = std::move(val)}, start);
 }
 
-Result<ExprPtr> Parser::ParseMatchesExpr(ExprPtr lhs, SourceLoc loc) {
+Result<ExprPtr> Parser::ParseMatchesExpr(ExprPtr lhs, SpanAnchor start) {
   SV_RETURN_IF_ERROR(Expect(TokenKind::kKwTagged, "'tagged' in matches pattern"));
   SV_ASSIGN_OR_RETURN(std::string member, ExpectIdent("tagged union member"));
   MatchesExpr me;
@@ -186,10 +183,10 @@ Result<ExprPtr> Parser::ParseMatchesExpr(ExprPtr lhs, SourceLoc loc) {
   } else {
     me.is_wildcard = true;
   }
-  return std::make_unique<Expr>(Expr{.node = std::move(me), .loc = loc});
+  return MakeExpr(std::move(me), start);
 }
 
-Result<ExprPtr> Parser::ParseStreamExpr(SourceLoc loc) {
+Result<ExprPtr> Parser::ParseStreamExpr(SpanAnchor start) {
   StreamExpr se;
   se.is_left = Advance().Is(TokenKind::kShl);  // '<<' or '>>'
   if (!Check(TokenKind::kLBrace)) {
@@ -222,7 +219,7 @@ Result<ExprPtr> Parser::ParseStreamExpr(SourceLoc loc) {
   }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}'"));
   SV_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}'"));
-  return std::make_unique<Expr>(Expr{.node = std::move(se), .loc = loc});
+  return MakeExpr(std::move(se), start);
 }
 
 Status Parser::ParseCallArgList(std::vector<ExprPtr>& args, std::vector<std::string>& arg_names,
@@ -252,12 +249,10 @@ Status Parser::ParseCallArgList(std::vector<ExprPtr>& args, std::vector<std::str
       arg_names.push_back(std::move(aname));
     } else if (allow_type_arg && IsBuiltinTypeStart(Peek().kind) && !Peek(1).Is(TokenKind::kTick)) {
       // Type argument to `$bits(byte)`, `$bits(int)`, `$bits(logic [15:0])`, etc.
-      const SourceLoc tloc = Peek().loc;
+      const SpanAnchor tstart = MarkSpan();
       SV_ASSIGN_OR_RETURN(DataType dt, ParseDataType());
-      args.push_back(std::make_unique<Expr>(Expr{
-          .node = TypeArgExpr{.type = std::make_unique<DataType>(std::move(dt))},
-          .loc = tloc,
-      }));
+      args.push_back(
+          MakeExpr(TypeArgExpr{.type = std::make_unique<DataType>(std::move(dt))}, tstart));
       arg_names.emplace_back();
     } else {
       SV_ASSIGN_OR_RETURN(ExprPtr arg, ParseExpr());

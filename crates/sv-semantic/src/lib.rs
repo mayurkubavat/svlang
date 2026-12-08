@@ -53,8 +53,9 @@ pub use crate::expr::{
     SampledKind, SysFunc, UnaryOp,
 };
 pub use crate::model::{
-    Argument, Assignment, Call, Class, ClassId, Constraint, Design, Direction, Error, Loc, Local, MacroUse, Method,
-    Property, RootKind, Timings, TypeShape, Typedef, Visibility,
+    format_scoped_call, format_scoped_chain, format_type, Argument, Assignment, Call, Class, ClassId, Constraint,
+    Design, Direction, Error, Loc, Local, MacroUse, Method, Package, Property, RootKind, SemanticModel, SourceSpan,
+    Timings, TypeShape, Typedef, Visibility,
 };
 pub use crate::sva_ir::{
     BoundProperty, CycleBound, CycleRange, PropExpr, PropKind, RepeatKind, SeqExpr, SvaBinder, SvaClock, SvaEdge,
@@ -244,13 +245,12 @@ pub fn design_of(trees: &[Tree], parse_ms: f64) -> Design {
     let design = build(trees);
     let model_ms = t1.elapsed().as_secs_f64() * 1e3;
     let counts = design.specialization_counts().to_vec();
-    let mut design = Design::from_parts(
-        design.files().to_vec(),
-        design.classes().to_vec(),
-        errors,
-        Timings { parse_ms, elaborate_ms: 0.0, model_ms, copy_ms: 0.0 },
-    );
+    let pkgs = design.packages().to_vec();
+    let (files, classes, _, _, _) = design.into_parts();
+    let mut design =
+        Design::from_parts(files, classes, errors, Timings { parse_ms, elaborate_ms: 0.0, model_ms, copy_ms: 0.0 });
     design.set_specializations(counts);
+    design.set_packages(pkgs);
     design
 }
 
@@ -867,6 +867,10 @@ struct ClassDef {
     scope: usize,
     generic: bool,
     extends: Option<NodeRef>,
+    /// Additional `extends` clauses (e.g. `interface class I3 extends I1, I2`).
+    extra_extends: Vec<NodeRef>,
+    /// Implemented interface classes (`implements I1, I2`).
+    implements: Vec<NodeRef>,
     /// Parameters in order: name, whether a type, default.
     params: Vec<(String, bool, Option<NodeRef>)>,
     /// Properties and methods by name.
@@ -968,6 +972,7 @@ struct Builder<'t> {
     trees: &'t [Tree],
     scopes: Vec<Scope>,
     packages: crate::fx::FxMap<String, usize>,
+    package_nodes: Vec<(usize, NodeRef)>,
     unit: usize,
     classes: Vec<ClassDef>,
     /// Out-of-block bodies: (class name, method name) -> body.
@@ -1058,6 +1063,7 @@ impl<'t> Builder<'t> {
             trees,
             scopes: vec![unit],
             packages: Default::default(),
+            package_nodes: Vec::new(),
             unit: 0,
             classes: Vec::new(),
             bodies: HashMap::default(),
@@ -1199,6 +1205,10 @@ impl<'t> Builder<'t> {
         self.locator.loc(tree, &self.trees[tree], tok)
     }
 
+    fn node_span(&mut self, r: NodeRef) -> SourceSpan {
+        self.locator.node_span(r.tree, &self.trees[r.tree], r.node)
+    }
+
     fn position(&mut self, tree: usize, o: sv_syntax::Origin) -> (u32, u32, u32) {
         self.locator.position(tree, &self.trees[tree], o)
     }
@@ -1245,6 +1255,9 @@ impl<'t> Builder<'t> {
                             s
                         }
                     };
+                    if !self.package_nodes.iter().any(|&(ps, _)| ps == s) {
+                        self.package_nodes.push((s, c));
+                    }
                     self.node_scope.insert(c, s);
                     self.collect_scope(c, s);
                 }
@@ -1442,6 +1455,8 @@ impl<'t> Builder<'t> {
         let header = self.child(r, Header);
         let mut generic = false;
         let mut extends = None;
+        let mut extra_extends = Vec::new();
+        let mut implements = Vec::new();
         let mut params = Vec::new();
         if let Some(h) = header {
             if let Some(pl) = self.child(h, ParamList) {
@@ -1480,14 +1495,30 @@ impl<'t> Builder<'t> {
                     params.push((pname, sticky_type, default));
                 }
             }
-            // `implements` lists share the Extends node kind; only the
-            // `extends` clause names a base class.
-            let base = self
-                .children(h)
-                .into_iter()
-                .find(|&e| self.tree(e).node(e.node).kind == Extends && self.own_tokens(e).first() == Some(&"extends"));
-            if let Some(e) = base {
-                extends = self.child(e, DataType);
+            // `implements` lists share the Extends node kind; separate `extends`
+            // (including multi-extends for `interface class`) from `implements`.
+            for e in self.children(h) {
+                if self.kind(e) != Extends {
+                    continue;
+                }
+                match self.own_tokens(e).first().copied() {
+                    Some("extends") => {
+                        let dts: Vec<NodeRef> =
+                            self.children(e).into_iter().filter(|c| self.kind(*c) == DataType).collect();
+                        if let Some((&first, rest)) = dts.split_first() {
+                            if extends.is_none() {
+                                extends = Some(first);
+                                extra_extends.extend_from_slice(rest);
+                            } else {
+                                extra_extends.extend(dts);
+                            }
+                        }
+                    }
+                    Some("implements") => {
+                        implements.extend(self.children(e).into_iter().filter(|c| self.kind(*c) == DataType));
+                    }
+                    _ => {}
+                }
             }
         }
         let mut members = crate::fx::FxMap::default();
@@ -1523,6 +1554,8 @@ impl<'t> Builder<'t> {
             scope: own,
             generic,
             extends,
+            extra_extends,
+            implements,
             params,
             members,
         });
@@ -1537,6 +1570,7 @@ impl<'t> Builder<'t> {
                     }
                 }
                 ParamDecl => self.collect_consts(c, own),
+                ImportDecl => self.collect_import(c, own),
                 _ => {}
             }
         }
@@ -2000,9 +2034,17 @@ impl<'t> Builder<'t> {
             return Some(Found::Typedef(t, s));
         }
         if let ScopeKind::Class(c) = sc.kind {
-            // Inherited typedefs, nested classes and parameters.
+            // Inherited typedefs, nested classes and parameters (including multi-extends on interface classes).
             if let Some(b) = self.base_of(c, depth + 1) {
                 let bs = self.classes[b].scope;
+                if bs != s {
+                    if let Some(f) = self.lookup_in(name, bs, depth + 1) {
+                        return Some(f);
+                    }
+                }
+            }
+            for eb in self.extra_bases_of(c, depth + 1) {
+                let bs = self.classes[eb].scope;
                 if bs != s {
                     if let Some(f) = self.lookup_in(name, bs, depth + 1) {
                         return Some(f);
@@ -2061,6 +2103,56 @@ impl<'t> Builder<'t> {
 
     fn base_of(&self, c: usize, depth: usize) -> Option<usize> {
         self.base_env(c, &Env::default(), depth).map(|(b, _)| b)
+    }
+
+    fn extra_bases_of(&self, c: usize, depth: usize) -> Vec<usize> {
+        if depth > 32 {
+            return Vec::new();
+        }
+        let parent = self.classes[c].parent;
+        self.classes[c]
+            .extra_extends
+            .iter()
+            .filter_map(|&dt| match self.resolve_env(dt, parent, &Env::default(), depth + 1).resolved {
+                Resolved::Class(b) if b != c => Some(b),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn resolve_class_ref(&self, dt: NodeRef, c: usize, env: &Env, depth: usize) -> (String, Option<usize>) {
+        if depth > 32 {
+            return (String::new(), None);
+        }
+        let parent = self.classes[c].parent;
+        let first = self.tokens(dt).first().map(|&t| self.text(dt.tree, t)).unwrap_or("");
+        let own = self.classes[c].scope;
+        let mut full = (**env).clone();
+        for (name, is_type, default) in &self.classes[c].params {
+            if *is_type && !full.contains_key(name) {
+                if let Some(d) = default {
+                    let prev = std::rc::Rc::new(full.clone());
+                    full.insert(name.clone(), Bound { node: *d, scope: parent, env: prev, vals: None });
+                }
+            }
+        }
+        let env = &std::rc::Rc::new(full);
+        let info = if let Some(b) = env.get(first) {
+            self.resolve_env(b.node, b.scope, &b.env, depth + 1)
+        } else if self.scopes[own].type_params.contains_key(first) {
+            TypeInfo { resolved: Resolved::Other, shape: TypeShape::Other, args: Env::default() }
+        } else {
+            self.resolve_env(dt, parent, env, depth + 1)
+        };
+        match info.resolved {
+            Resolved::Class(b) if b != c => (self.classes[b].name.clone(), Some(b)),
+            _ => {
+                let dt = if self.kind(dt) == TypeExpr { self.child(dt, DataType).unwrap_or(dt) } else { dt };
+                let toks: Vec<&str> = self.tokens(dt).iter().map(|&t| self.text(dt.tree, t)).collect();
+                let end = toks.iter().position(|t| *t == "#").unwrap_or(toks.len());
+                (toks[..end].last().copied().unwrap_or("").to_string(), None)
+            }
+        }
     }
 
     /// The base class of `c` specialized with `env`, and the base's own
@@ -2134,6 +2226,7 @@ impl<'t> Builder<'t> {
         if depth > 32 {
             return other;
         }
+        let dt = if self.kind(dt) == TypeExpr { self.child(dt, DataType).unwrap_or(dt) } else { dt };
         let toks: Vec<&str> = self.tokens(dt).iter().map(|&t| self.text(dt.tree, t)).collect();
         let Some(&first) = toks.first() else {
             return other;
@@ -2193,10 +2286,12 @@ impl<'t> Builder<'t> {
                 return self.resolve_env(b.node, b.scope, &b.env, depth + 1);
             }
         }
-        let found = if path.len() == 1 {
-            self.lookup(path[0], scope, depth + 1)
+        let (found, found_env) = if path.len() == 1 {
+            (self.lookup(path[0], scope, depth + 1), env.clone())
+        } else if let Some((f, fe)) = self.lookup_type_with_env(dt, scope, env) {
+            (Some(f), fe)
         } else {
-            self.lookup_path(&path, scope, depth + 1)
+            (self.lookup_path(&path, scope, depth + 1), env.clone())
         };
         match found {
             Some(Found::Class(c)) => TypeInfo {
@@ -2204,7 +2299,14 @@ impl<'t> Builder<'t> {
                 shape: TypeShape::Other,
                 args: self.bind_args(c, dt, scope, env),
             },
-            Some(Found::Typedef(t, s)) => self.resolve_typedef(t, s, env, depth + 1),
+            Some(Found::Typedef(t, s)) => {
+                let tenv = if found_env.is_empty() && matches!(self.scopes[s].kind, ScopeKind::Class(_)) {
+                    self.scope_env(s, &found_env)
+                } else {
+                    found_env
+                };
+                self.resolve_typedef(t, s, &tenv, depth + 1)
+            }
             Some(Found::Param(Some(d), s)) => {
                 // A type parameter: its default, which is what the
                 // definition's own specialization uses.
@@ -2345,7 +2447,7 @@ impl<'t> Builder<'t> {
         for (id, &c) in order.iter().enumerate() {
             out.push(self.make_class(c, id as ClassId, &ids));
         }
-        // A definition nothing specialized takes its base by name.
+        // A definition nothing specialized takes its base, extra bases, and implements by name.
         for i in 0..out.len() {
             if out[i].base.is_none() && !out[i].base_name.is_empty() {
                 let name = out[i].base_name.clone();
@@ -2354,6 +2456,30 @@ impl<'t> Builder<'t> {
                         out[i].base = Some(b as ClassId);
                     }
                 }
+            }
+            if out[i].extra_bases.len() < out[i].extra_base_names.len() {
+                let names = out[i].extra_base_names.clone();
+                let mut resolved = out[i].extra_bases.clone();
+                for name in names {
+                    if let Some(b) = out.iter().position(|c| c.name == name) {
+                        if b != i && !resolved.contains(&(b as ClassId)) {
+                            resolved.push(b as ClassId);
+                        }
+                    }
+                }
+                out[i].extra_bases = resolved;
+            }
+            if out[i].implements.len() < out[i].implements_names.len() {
+                let names = out[i].implements_names.clone();
+                let mut resolved = out[i].implements.clone();
+                for name in names {
+                    if let Some(b) = out.iter().position(|c| c.name == name) {
+                        if b != i && !resolved.contains(&(b as ClassId)) {
+                            resolved.push(b as ClassId);
+                        }
+                    }
+                }
+                out[i].implements = resolved;
             }
         }
         // Specialized classes record their resolved inheritance lineage
@@ -2364,10 +2490,33 @@ impl<'t> Builder<'t> {
                 out[id].lineage = self.chain(c).into_iter().map(|x| ids[x]).collect();
             }
         }
+        let pkg_nodes = std::mem::take(&mut self.package_nodes);
+        let mut packages = Vec::with_capacity(pkg_nodes.len());
+        for (ps, pn) in pkg_nodes {
+            let name = self.scopes[ps].name.clone();
+            let (_, tok) = self.name_of(pn).unwrap_or_default();
+            let loc = self.loc(pn.tree, tok);
+            let span = self.node_span(pn);
+            let imports = self.scopes[ps]
+                .imports
+                .iter()
+                .map(|(pkg, item)| format!("{pkg}::{}", item.as_deref().unwrap_or("*")))
+                .collect();
+            let mut typedefs = Vec::new();
+            for ch in self.children(pn) {
+                if self.kind(ch) == TypedefDecl {
+                    if let Some((tname, ttok)) = self.name_of(ch) {
+                        typedefs.push(Typedef { name: tname, loc: self.loc(ch.tree, ttok) });
+                    }
+                }
+            }
+            packages.push(Package { name, loc, span, imports, typedefs });
+        }
         let files = std::mem::take(&mut self.locator).into_files();
         let counts = order.iter().map(|c| self.spec_counts.get(c).map_or(1, |&n| n as u32)).collect();
         let mut d = Design::from_parts(files, out, 0, Timings::default());
         d.set_specializations(counts);
+        d.set_packages(packages);
         d
     }
 
@@ -2377,6 +2526,7 @@ impl<'t> Builder<'t> {
         let name = self.classes[c].name.clone();
         let (_, name_tok) = self.name_of(r).unwrap_or_default();
         let loc = self.loc(r.tree, name_tok);
+        let span = self.node_span(r);
         let scope = match self.scopes[parent].kind {
             ScopeKind::Package | ScopeKind::Class(_) | ScopeKind::Design => self.scopes[parent].name.clone(),
             ScopeKind::Unit => String::new(),
@@ -2385,18 +2535,29 @@ impl<'t> Builder<'t> {
         let is_interface = own.contains(&"interface");
         let is_virtual = own.contains(&"virtual");
         let specialized = !generic || self.used_names.contains(&name);
+        let imports: Vec<String> = self.scopes[scope_idx]
+            .imports
+            .iter()
+            .map(|(pkg, item)| format!("{pkg}::{}", item.as_deref().unwrap_or("*")))
+            .collect();
         let mut class = Class {
             id,
             name,
             scope,
             base_name: String::new(),
             base: None,
+            extra_base_names: Vec::new(),
+            extra_bases: Vec::new(),
+            implements_names: Vec::new(),
+            implements: Vec::new(),
+            imports,
             lineage: Vec::new(),
             is_virtual,
             is_parameterized: generic,
             is_library: false,
             is_interface,
             loc,
+            span,
             properties: Vec::new(),
             methods: Vec::new(),
             constraints: Vec::new(),
@@ -2413,12 +2574,54 @@ impl<'t> Builder<'t> {
                 let end = toks.iter().position(|t| *t == "#").unwrap_or(toks.len());
                 class.base_name = toks[..end].last().copied().unwrap_or("").to_string();
             }
+            for &dt in &self.classes[c].extra_extends {
+                let toks: Vec<&str> = self.tokens(dt).iter().map(|&t| self.text(dt.tree, t)).collect();
+                let end = toks.iter().position(|t| *t == "#").unwrap_or(toks.len());
+                let n = toks[..end].last().copied().unwrap_or("").to_string();
+                if !n.is_empty() {
+                    class.extra_base_names.push(n);
+                }
+            }
+            for &dt in &self.classes[c].implements {
+                let toks: Vec<&str> = self.tokens(dt).iter().map(|&t| self.text(dt.tree, t)).collect();
+                let end = toks.iter().position(|t| *t == "#").unwrap_or(toks.len());
+                let n = toks[..end].last().copied().unwrap_or("").to_string();
+                if !n.is_empty() {
+                    class.implements_names.push(n);
+                }
+            }
             return class;
         }
         let env = self.rep_env.get(&c).cloned().unwrap_or_default();
         if let Some((b, _)) = self.base_env(c, &env, 0) {
             class.base_name = self.classes[b].name.clone();
             class.base = Some(ids[b]);
+        }
+        let extra_dts = self.classes[c].extra_extends.clone();
+        for dt in extra_dts {
+            let (bname, bid) = self.resolve_class_ref(dt, c, &env, 0);
+            if !bname.is_empty() {
+                class.extra_base_names.push(bname);
+            }
+            if let Some(b) = bid {
+                let mapped = ids[b];
+                if !class.extra_bases.contains(&mapped) {
+                    class.extra_bases.push(mapped);
+                }
+            }
+        }
+        let impl_dts = self.classes[c].implements.clone();
+        for dt in impl_dts {
+            let (iname, iid) = self.resolve_class_ref(dt, c, &env, 0);
+            if !iname.is_empty() {
+                class.implements_names.push(iname);
+            }
+            if let Some(i) = iid {
+                let mapped = ids[i];
+                if !class.implements.contains(&mapped) {
+                    class.implements.push(mapped);
+                }
+            }
         }
         for m in self.children(r) {
             match self.kind(m) {
@@ -2559,6 +2762,7 @@ impl<'t> Builder<'t> {
         let is_task = own[kw] == "task";
         let (name, t) = self.name_of(body)?;
         let loc = self.loc(body.tree, t);
+        let span = self.node_span(body);
         let declared_virtual = own.contains(&"virtual");
         let is_pure = own.contains(&"pure");
         let is_static = own[..kw].contains(&"static");
@@ -2595,6 +2799,7 @@ impl<'t> Builder<'t> {
             return_type,
             returns_void,
             loc,
+            span,
             arguments,
             locals,
             calls: facts.calls,
@@ -2605,19 +2810,53 @@ impl<'t> Builder<'t> {
         })
     }
 
-    /// A base class declares (or inherits) a virtual method of this name.
+    /// A base class or implemented interface class declares (or inherits) a
+    /// virtual method of this name.
     fn overrides_virtual(&self, c: usize, name: &str) -> bool {
         // The nearest base that declares the name decides.
         let chain = self.chain_cached(c);
+        let mut found_non_virtual = false;
         for (k, &b) in chain.iter().enumerate().skip(1) {
             if let Some(&(first_virtual, _)) = self.method_decls(b).get(name) {
                 if first_virtual {
                     return true;
                 }
-                // Not declared virtual: virtual if it overrides in turn.
-                return chain[k + 1..].iter().any(|&x| self.method_decls(x).get(name).is_some_and(|d| d.1));
+                // Not declared virtual: virtual if an ancestor or interface declares it virtual.
+                if chain[k + 1..].iter().any(|&x| self.method_decls(x).get(name).is_some_and(|d| d.1)) {
+                    return true;
+                }
+                found_non_virtual = true;
+                break;
             }
         }
+        let mut visited = HashSet::default();
+        let mut iface_queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        for &anc in chain.iter() {
+            for eb in self.extra_bases_of(anc, 0) {
+                iface_queue.push_back(eb);
+            }
+            let parent = self.classes[anc].parent;
+            for &imp in &self.classes[anc].implements {
+                if let Resolved::Class(ic) = self.resolve_env(imp, parent, &Env::default(), 0).resolved {
+                    iface_queue.push_back(ic);
+                }
+            }
+        }
+        while let Some(ic) = iface_queue.pop_front() {
+            if ic == c || !visited.insert(ic) {
+                continue;
+            }
+            if self.method_decls(ic).contains_key(name) {
+                return true;
+            }
+            if let Some(b) = self.base_of(ic, 0) {
+                iface_queue.push_back(b);
+            }
+            for eb in self.extra_bases_of(ic, 0) {
+                iface_queue.push_back(eb);
+            }
+        }
+        let _ = found_non_virtual;
         false
     }
 
@@ -2790,6 +3029,7 @@ fn add_builtins(methods: &mut Vec<Method>, is_interface: bool) {
         .to_string(),
         returns_void: void,
         loc: Loc::default(),
+        span: SourceSpan::default(),
         arguments: arg
             .map(|a| Argument {
                 name: a.to_string(),

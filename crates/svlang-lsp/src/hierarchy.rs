@@ -25,12 +25,41 @@ fn bare_type(raw: &str) -> &str {
     no_params.rsplit("::").next().unwrap_or(no_params).trim()
 }
 
+fn split_qualified(raw: &str) -> (Option<&str>, &str) {
+    let no_params = raw.split('#').next().unwrap_or(raw).trim();
+    match no_params.rsplit_once("::") {
+        Some((sc, nm)) => (Some(sc.trim()), nm.trim()),
+        None => (None, no_params),
+    }
+}
+
 fn hierarchy_item(ws: &Workspace, r: SymRef) -> Json {
     let s = ws.sym(r);
     let file = ws.file(r.0);
     let in_class = s.parent.is_some_and(|p| file.symbols[p as usize].kind == SymKind::Class) || s.scope_class.is_some();
     let detail = if s.kind == SymKind::Class {
-        s.type_name.as_ref().map(|b| format!("extends {b}")).unwrap_or_else(|| "class".into())
+        let mut parts = Vec::new();
+        if s.is_interface_class {
+            parts.push("interface class".to_string());
+        }
+        let mut ext_names = Vec::new();
+        if let Some(b) = &s.type_name {
+            ext_names.push(b.clone());
+        }
+        for eb in &s.extra_bases {
+            ext_names.push(eb.clone());
+        }
+        if !ext_names.is_empty() {
+            parts.push(format!("extends {}", ext_names.join(", ")));
+        }
+        if !s.implements.is_empty() {
+            parts.push(format!("implements {}", s.implements.join(", ")));
+        }
+        if parts.is_empty() {
+            "class".into()
+        } else {
+            parts.join(" ")
+        }
     } else if let Some(p) = s.parent {
         format!("{} {}", file.symbols[p as usize].kind.label(), file.symbols[p as usize].name)
     } else if let Some(c) = &s.scope_class {
@@ -99,7 +128,12 @@ pub fn prepare_type_hierarchy(ws: &Workspace, p: &Json) -> Json {
             SymKind::Typedef | SymKind::Variable | SymKind::Port | SymKind::Instance | SymKind::Parameter => {
                 if let Some(tn) = s.type_name.clone() {
                     let b = bare_type(&tn);
-                    targets.extend(ws.scopes_named_near(f, b, &[SymKind::Class, SymKind::Interface, SymKind::Module]));
+                    targets.extend(ws.resolve_scoped_type(
+                        f,
+                        s.type_scope.as_deref(),
+                        b,
+                        &[SymKind::Class, SymKind::Interface, SymKind::Module],
+                    ));
                 }
             }
             _ => {}
@@ -127,18 +161,39 @@ pub fn supertypes(ws: &Workspace, p: &Json) -> Json {
         return Json::Arr(Vec::new());
     };
     let s = ws.sym(r);
-    let Some(mut base) = s.type_name.as_deref().map(bare_type).filter(|b| !b.is_empty()).map(String::from) else {
-        return Json::Arr(Vec::new());
+    let mut supers: Vec<SymRef> = Vec::new();
+    let mut push_unique = |refs: Vec<SymRef>| {
+        for sr in refs {
+            if sr != r && !supers.contains(&sr) {
+                supers.push(sr);
+            }
+        }
     };
-    if let Some((_, param_sym)) =
-        ws.file(r.0).children(Some(r.1)).find(|(_, ps)| ps.kind == SymKind::Parameter && ps.name == base)
-    {
-        if let Some(def_ty) = param_sym.type_name.as_deref().map(bare_type).filter(|b| !b.is_empty()) {
-            base = def_ty.to_string();
+    if let Some(mut base) = s.type_name.as_deref().map(bare_type).filter(|b| !b.is_empty()).map(String::from) {
+        let mut scope = s.type_scope.as_deref();
+        if let Some((_, param_sym)) =
+            ws.file(r.0).children(Some(r.1)).find(|(_, ps)| ps.kind == SymKind::Parameter && ps.name == base)
+        {
+            if let Some(def_ty) = param_sym.type_name.as_deref().map(bare_type).filter(|b| !b.is_empty()) {
+                base = def_ty.to_string();
+                scope = param_sym.type_scope.as_deref();
+            }
+        }
+        push_unique(ws.resolve_scoped_type(r.0, scope, &base, &[SymKind::Class, SymKind::Interface]));
+    }
+    for eb in &s.extra_bases {
+        let (sc, nm) = split_qualified(eb);
+        if !nm.is_empty() {
+            push_unique(ws.resolve_scoped_type(r.0, sc, nm, &[SymKind::Class, SymKind::Interface]));
         }
     }
-    let supers = ws.scopes_named_near(r.0, &base, &[SymKind::Class, SymKind::Interface]);
-    Json::Arr(supers.into_iter().take(8).map(|sr| hierarchy_item(ws, sr)).collect())
+    for imp in &s.implements {
+        let (sc, nm) = split_qualified(imp);
+        if !nm.is_empty() {
+            push_unique(ws.resolve_scoped_type(r.0, sc, nm, &[SymKind::Class, SymKind::Interface]));
+        }
+    }
+    Json::Arr(supers.into_iter().take(16).map(|sr| hierarchy_item(ws, sr)).collect())
 }
 
 pub fn subtypes(ws: &Workspace, p: &Json) -> Json {
@@ -147,15 +202,34 @@ pub fn subtypes(ws: &Workspace, p: &Json) -> Json {
         return Json::Arr(Vec::new());
     };
     let target_name = ws.sym(r).name.clone();
+    let target_pkg = ws.sym(r).parent.and_then(|pi| {
+        let ps = &ws.file(r.0).symbols[pi as usize];
+        (ps.kind == SymKind::Package).then(|| ps.name.clone())
+    });
+    let matches_ref = |scope: Option<&str>, name: &str| {
+        bare_type(name) == target_name
+            && match (scope, target_pkg.as_deref()) {
+                (Some(sc), Some(tp)) => sc.rsplit("::").next().unwrap_or(sc) == tp,
+                (Some(_), None) => false,
+                _ => true,
+            }
+    };
     let mut subs: Vec<SymRef> = Vec::new();
     for (fi, fx) in ws.files.iter().enumerate() {
         let Some(fx) = fx else { continue };
         for (si, sym) in fx.symbols.iter().enumerate() {
             if matches!(sym.kind, SymKind::Class | SymKind::Interface) {
-                if let Some(base) = sym.type_name.as_deref() {
-                    if bare_type(base) == target_name {
-                        subs.push((fi, si as u32));
-                    }
+                let direct_hit = sym.type_name.as_deref().is_some_and(|b| matches_ref(sym.type_scope.as_deref(), b));
+                let extra_hit = sym.extra_bases.iter().any(|eb| {
+                    let (sc, nm) = split_qualified(eb);
+                    matches_ref(sc, nm)
+                });
+                let impl_hit = sym.implements.iter().any(|imp| {
+                    let (sc, nm) = split_qualified(imp);
+                    matches_ref(sc, nm)
+                });
+                if (direct_hit || extra_hit || impl_hit) && (fi, si as u32) != r {
+                    subs.push((fi, si as u32));
                 }
             }
         }

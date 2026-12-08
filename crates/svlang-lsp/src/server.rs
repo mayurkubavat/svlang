@@ -148,7 +148,8 @@ impl Server {
                 if let Some(l) = &self.linter {
                     l.opened(&path, uri, &text);
                 }
-                let built = FileIndex::build(&path, text);
+                let opts = self.ws.read().unwrap_or_else(|e| e.into_inner()).preprocessor_options();
+                let built = FileIndex::build_with_options(&path, text, opts);
                 self.ws.write().unwrap_or_else(|e| e.into_inner()).insert(built);
                 self.warm_subproject_async(&path);
                 None
@@ -161,7 +162,8 @@ impl Server {
                 if let Some(l) = &self.linter {
                     l.changed(&path, uri, &text);
                 }
-                let built = FileIndex::build(&path, text);
+                let opts = self.ws.read().unwrap_or_else(|e| e.into_inner()).preprocessor_options();
+                let built = FileIndex::build_with_options(&path, text, opts);
                 self.ws.write().unwrap_or_else(|e| e.into_inner()).insert(built);
                 self.warm_subproject_async(&path);
                 None
@@ -175,7 +177,8 @@ impl Server {
                 }
                 match std::fs::read_to_string(&path) {
                     Ok(t) if self.in_scope(&path) => {
-                        let built = FileIndex::build(&path, t);
+                        let opts = self.ws.read().unwrap_or_else(|e| e.into_inner()).preprocessor_options();
+                        let built = FileIndex::build_with_options(&path, t, opts);
                         self.ws.write().unwrap_or_else(|e| e.into_inner()).insert(built);
                     }
                     _ => self.ws.write().unwrap_or_else(|e| e.into_inner()).remove(&path),
@@ -207,6 +210,7 @@ impl Server {
                 }
                 let mut updates: Vec<FileIndex> = Vec::new();
                 let mut removals: Vec<PathBuf> = Vec::new();
+                let opts = self.ws.read().unwrap_or_else(|e| e.into_inner()).preprocessor_options();
                 for ch in p.get("changes").as_arr() {
                     let Some(uri) = ch.get("uri").as_str() else {
                         continue;
@@ -219,7 +223,7 @@ impl Server {
                         Some(3) => removals.push(path),
                         _ => {
                             if let Ok(t) = std::fs::read_to_string(&path) {
-                                updates.push(FileIndex::build(&path, t));
+                                updates.push(FileIndex::build_with_options(&path, t, opts.clone()));
                             }
                         }
                     }
@@ -374,6 +378,7 @@ impl Server {
         let root = self.roots.first().cloned().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
         let mut editor = svlang_lint::EditorOptions::default();
         apply_editor_json(&mut editor, opts);
+        self.configure_workspace_preprocessor(&root, &editor);
         self.linter = Some(crate::lint::Linter::start_with_options(root, initial_trigger, editor, self.out.clone()));
 
         let sync = obj(vec![("openClose", true.into()), ("change", 1u32.into()), ("save", true.into())]);
@@ -417,6 +422,35 @@ impl Server {
             ("capabilities", obj(caps)),
             ("serverInfo", obj(vec![("name", "svlang".into()), ("version", env!("CARGO_PKG_VERSION").into())])),
         ])
+    }
+
+    fn configure_workspace_preprocessor(&self, root: &Path, editor: &svlang_lint::EditorOptions) {
+        let mut args: Vec<String> = Vec::new();
+        for fl in &editor.filelists {
+            let p = Path::new(fl);
+            let resolved = if p.is_relative() { root.join(p) } else { p.to_path_buf() };
+            if resolved.is_file() {
+                args.push("-F".to_string());
+                args.push(resolved.display().to_string());
+            }
+        }
+        for inc in &editor.include_dirs {
+            let p = Path::new(inc);
+            let resolved = if p.is_relative() { root.join(p) } else { p.to_path_buf() };
+            args.push(format!("+incdir+{}", resolved.display()));
+        }
+        for def in &editor.defines {
+            let d = def.trim();
+            if !d.is_empty() {
+                args.push(format!("+define+{d}"));
+            }
+        }
+        let mut ws = self.ws.write().unwrap_or_else(|e| e.into_inner());
+        if args.is_empty() {
+            ws.configure_preprocessor(Vec::new(), Vec::new());
+        } else {
+            ws.configure_from_args(&args, root);
+        }
     }
 
     fn active_defines(&self) -> Vec<String> {
@@ -500,11 +534,11 @@ impl Server {
         );
 
         if !truncated {
-            let to_build: Vec<PathBuf> = {
+            let (to_build, opts): (Vec<PathBuf>, svlang::syntax::Options) = {
                 let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
-                initial_paths.into_iter().filter(|p| !ws.by_path.contains_key(p)).collect()
+                (initial_paths.into_iter().filter(|p| !ws.by_path.contains_key(p)).collect(), ws.preprocessor_options())
             };
-            let built = Workspace::build_batch(&to_build);
+            let built = Workspace::build_batch_with_options(&to_build, &opts);
             let (n, syms) = {
                 let mut ws = self.ws.write().unwrap_or_else(|e| e.into_inner());
                 for r in &eager_roots {
@@ -542,14 +576,17 @@ impl Server {
                 if cancel_flag.load(Ordering::Relaxed) {
                     break;
                 }
-                let missing: Vec<PathBuf> = {
+                let (missing, opts): (Vec<PathBuf>, svlang::syntax::Options) = {
                     let ws = ws_arc.read().unwrap_or_else(|e| e.into_inner());
-                    chunk.iter().filter(|p| !ws.by_path.contains_key(*p)).cloned().collect()
+                    (
+                        chunk.iter().filter(|p| !ws.by_path.contains_key(*p)).cloned().collect(),
+                        ws.preprocessor_options(),
+                    )
                 };
                 if missing.is_empty() {
                     continue;
                 }
-                let built = Workspace::build_batch(&missing);
+                let built = Workspace::build_batch_with_options(&missing, &opts);
                 if cancel_flag.load(Ordering::Relaxed) {
                     break;
                 }
@@ -661,11 +698,11 @@ impl Server {
             Some(Instant::now() + Duration::from_millis(20)),
         );
         if !truncated {
-            let missing: Vec<PathBuf> = {
+            let (missing, opts): (Vec<PathBuf>, svlang::syntax::Options) = {
                 let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
-                quick.into_iter().filter(|p| !ws.by_path.contains_key(p)).collect()
+                (quick.into_iter().filter(|p| !ws.by_path.contains_key(p)).collect(), ws.preprocessor_options())
             };
-            let built = Workspace::build_batch(&missing);
+            let built = Workspace::build_batch_with_options(&missing, &opts);
             {
                 let mut ws = self.ws.write().unwrap_or_else(|e| e.into_inner());
                 ws.mark_warmed(sub_root);
@@ -691,13 +728,13 @@ impl Server {
         }
 
         let mut to_insert: Vec<FileIndex> = Vec::new();
-        let need_main = {
+        let (need_main, opts) = {
             let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
-            ws.file_id(path).is_none()
+            (ws.file_id(path).is_none(), ws.preprocessor_options())
         };
         if need_main {
             let t = std::fs::read_to_string(path).ok()?;
-            to_insert.push(FileIndex::build(path, t));
+            to_insert.push(FileIndex::build_with_options(path, t, opts.clone()));
         }
 
         if let Some(ref wroot) = warm_root {
@@ -711,7 +748,7 @@ impl Server {
                 let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
                 cand.into_iter().filter(|p| p != path && !ws.by_path.contains_key(p)).collect()
             };
-            to_insert.extend(Workspace::build_batch(&missing));
+            to_insert.extend(Workspace::build_batch_with_options(&missing, &opts));
         }
 
         let mut ws = self.ws.write().unwrap_or_else(|e| e.into_inner());
@@ -838,13 +875,21 @@ impl Server {
         let mut out = Vec::new();
         for r in defs {
             let s = ws.sym(r);
-            let t = match s.kind {
-                SymKind::Class | SymKind::Typedef | SymKind::Module | SymKind::Interface => Some(s.name.clone()),
-                _ => s.type_name.clone(),
+            let (scope, ty) = match s.kind {
+                SymKind::Class | SymKind::Module | SymKind::Interface => (None, Some(s.name.clone())),
+                SymKind::Typedef => {
+                    if s.type_name.is_some() {
+                        (s.type_scope.as_deref(), s.type_name.clone())
+                    } else {
+                        (None, Some(s.name.clone()))
+                    }
+                }
+                _ => (s.type_scope.as_deref(), s.type_name.clone()),
             };
-            if let Some(t) = t {
-                for c in ws.scopes_named_near(
+            if let Some(t) = ty {
+                for c in ws.resolve_scoped_type(
                     f,
+                    scope,
                     &t,
                     &[SymKind::Class, SymKind::Module, SymKind::Interface, SymKind::Program, SymKind::Typedef],
                 ) {
@@ -922,15 +967,42 @@ impl Server {
             .map(|p| &file.symbols[p as usize])
             .map(|c| format!("{} `{}`", c.kind.label(), c.name))
             .or_else(|| s.scope_class.as_ref().map(|c| format!("class `{}`", c)));
+        let kind_label =
+            if s.kind == SymKind::Class && s.is_interface_class { "interface class" } else { s.kind.label() };
         let (line, _) = file.position(s.sel_start);
         let fname = file.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         md.push_str(&format!(
             "\n*{}*{} · {}:{}",
-            s.kind.label(),
+            kind_label,
             container.map(|c| format!(" in {}", c)).unwrap_or_default(),
             fname,
             line + 1
         ));
+        if s.kind == SymKind::Class && (!s.extra_bases.is_empty() || !s.implements.is_empty()) {
+            let mut clauses = Vec::new();
+            let mut ext = Vec::new();
+            if let Some(b) = &s.type_name {
+                ext.push(match &s.type_scope {
+                    Some(sc) => format!("{sc}::{b}"),
+                    None => b.clone(),
+                });
+            }
+            ext.extend(s.extra_bases.iter().cloned());
+            if !ext.is_empty() {
+                clauses.push(format!("extends `{}`", ext.join("`, `")));
+            }
+            if !s.implements.is_empty() {
+                clauses.push(format!("implements `{}`", s.implements.join("`, `")));
+            }
+            if !clauses.is_empty() {
+                md.push_str(&format!("\n\n{}", clauses.join(" · ")));
+            }
+        } else if s.detail.contains("#(") || s.detail.contains("virtual interface ") {
+            let formatted = svlang::semantic::model::format_type(&s.detail);
+            if formatted != s.detail {
+                md.push_str(&format!("\n\nCanonical: `{formatted}`"));
+            }
+        }
         if !s.doc.is_empty() {
             md.push_str("\n\n---\n\n");
             md.push_str(&s.doc);
@@ -1482,3 +1554,332 @@ const SYSTEM_TASKS: &[(&str, &str)] = &[
     ("signed", "$signed(expr)"),
     ("unsigned", "$unsigned(expr)"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_wires_filelist_and_editor_preprocessor_options() {
+        let root = std::env::temp_dir().join(format!("svlang-lsp-srv-pp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inc = root.join("inc");
+        std::fs::create_dir_all(&inc).unwrap();
+        let hdr = inc.join("defs.svh");
+        std::fs::write(&hdr, "`define FROM_HDR 1\n").unwrap();
+        let fl = root.join("proj.f");
+        std::fs::write(&fl, "-C inc\n+incdir+.\n+define+FROM_FL=1\n").unwrap();
+        let top = root.join("top.sv");
+        let src = "\
+`include \"defs.svh\"
+module top(input logic a, output logic y);
+  logic sig;
+`ifdef FROM_HDR
+  assign sig = a;
+`else
+  assign sig = 1'b0;
+`endif
+`ifdef FROM_FL
+  logic fl_sig;
+`endif
+`ifdef FROM_ED
+  logic ed_sig;
+`endif
+  assign y = sig;
+endmodule
+";
+        std::fs::write(&top, src).unwrap();
+
+        let mut srv = Server::new(Box::new(std::io::sink()));
+        let init_params = obj(vec![
+            ("rootUri", path_to_uri(&root).into()),
+            (
+                "initializationOptions",
+                obj(vec![
+                    ("lint", false.into()),
+                    ("syntaxDiagnostics", false.into()),
+                    ("useUvmHome", false.into()),
+                    ("filelists", Json::Arr(vec!["proj.f".into()])),
+                    ("defines", Json::Arr(vec!["FROM_ED".into()])),
+                ]),
+            ),
+        ]);
+        srv.handle("initialize", &init_params);
+
+        let uri = path_to_uri(&top);
+        srv.handle(
+            "textDocument/didOpen",
+            &obj(vec![("textDocument", obj(vec![("uri", uri.clone().into()), ("text", src.into())]))]),
+        );
+
+        {
+            let ws = srv.ws.read().unwrap();
+            let f = ws.file_id(&top).expect("top indexed on didOpen");
+            let names: Vec<&str> = ws.file(f).symbols.iter().map(|s| s.name.as_str()).collect();
+            assert!(names.contains(&"fl_sig"), "{names:?}");
+            assert!(names.contains(&"ed_sig"), "{names:?}");
+        }
+
+        let inact = srv
+            .handle("svlang/inactiveRanges", &obj(vec![("textDocument", obj(vec![("uri", uri.clone().into())]))]))
+            .unwrap();
+        assert_eq!(inact.as_arr().len(), 1, "{inact:?}");
+        assert_eq!(inact.as_arr()[0].at(&["start", "line"]).as_u32(), Some(6));
+        assert_eq!(inact.as_arr()[0].at(&["end", "line"]).as_u32(), Some(7));
+
+        let trace = srv
+            .handle(
+                "svlang/traceSignal",
+                &obj(vec![
+                    ("textDocument", obj(vec![("uri", uri.clone().into())])),
+                    ("position", obj(vec![("line", 2u32.into()), ("character", 9u32.into())])),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(trace.get("drivers").as_arr().len(), 1, "{trace:?}");
+        assert_eq!(trace.get("drivers").as_arr()[0].get("line").as_u32(), Some(5));
+
+        srv.handle("textDocument/didClose", &obj(vec![("textDocument", obj(vec![("uri", uri.into())]))]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn class_body_import_and_scoped_specialization_hover_and_definition() {
+        let root = std::env::temp_dir().join(format!("svlang-lsp-srv-w3b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let sv = root.join("design.sv");
+        let src = "\
+package my_pkg;
+  typedef logic [7:0] byte_t;
+  class uvm_object_registry #(type T = int);
+    static function T get(); return null; endfunction
+  endclass
+  class uvm_config_db #(type T = int);
+    static function bit get(string k, inout T v); return 1; endfunction
+  endclass
+  class seq_base;
+    typedef uvm_object_registry#(seq_base) type_id;
+  endclass
+endpackage
+
+class with_pkg_import;
+  import my_pkg::*;
+  byte_t payload;
+  uvm_config_db#(int) cfg;
+  function void run();
+    int v;
+    void'(uvm_config_db#(int)::get(\"v\", v));
+    void'(seq_base::type_id::get());
+  endfunction
+endclass
+
+class without_pkg_import;
+  byte_t missing_here;
+endclass
+";
+        std::fs::write(&sv, src).unwrap();
+        let mut srv = Server::new(Box::new(std::io::sink()));
+        srv.handle(
+            "initialize",
+            &obj(vec![
+                ("rootUri", path_to_uri(&root).into()),
+                ("initializationOptions", obj(vec![("lint", false.into()), ("useUvmHome", false.into())])),
+            ]),
+        );
+        let uri = path_to_uri(&sv);
+        srv.handle(
+            "textDocument/didOpen",
+            &obj(vec![("textDocument", obj(vec![("uri", uri.clone().into()), ("text", src.into())]))]),
+        );
+
+        let pos = |needle: &str| {
+            let off = src.find(needle).unwrap_or_else(|| panic!("missing needle {needle}"));
+            let before = &src[..off];
+            let line = before.bytes().filter(|&b| b == b'\n').count() as u32;
+            let col = match before.rfind('\n') {
+                Some(nl) => (before.len() - nl - 1) as u32,
+                None => before.len() as u32,
+            };
+            obj(vec![("line", line.into()), ("character", col.into())])
+        };
+
+        // 1. Class-body import resolves `byte_t` inside `with_pkg_import` to line 1 (`typedef logic [7:0] byte_t`).
+        let def_in_class = srv
+            .handle(
+                "textDocument/definition",
+                &obj(vec![
+                    ("textDocument", obj(vec![("uri", uri.clone().into())])),
+                    ("position", pos("byte_t payload")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(def_in_class.as_arr()[0].at(&["range", "start", "line"]).as_u32(), Some(1), "{def_in_class:?}");
+
+        // 2. Class-body `import my_pkg::*` makes `byte_t` visible inside `with_pkg_import`
+        //    but does NOT leak into `without_pkg_import`.
+        {
+            let ws = srv.ws.read().unwrap();
+            let f = ws.file_id(&sv).unwrap();
+            let off_in = src.find("byte_t payload").unwrap() as u32;
+            let off_out = src.find("byte_t missing_here").unwrap() as u32;
+            assert!(
+                ws.visible(f, off_in).iter().any(|&r| ws.sym(r).name == "byte_t"),
+                "expected byte_t visible inside with_pkg_import"
+            );
+            assert!(
+                !ws.visible(f, off_out).iter().any(|&r| ws.sym(r).name == "byte_t"),
+                "class-body import must not leak into without_pkg_import"
+            );
+        }
+
+        // 3. `uvm_config_db#(int)::get` definition jumps to `get` in `uvm_config_db` (line 6).
+        let def_cfg_get = srv
+            .handle(
+                "textDocument/definition",
+                &obj(vec![("textDocument", obj(vec![("uri", uri.clone().into())])), ("position", pos("get(\"v\""))]),
+            )
+            .unwrap();
+        assert_eq!(def_cfg_get.as_arr()[0].at(&["range", "start", "line"]).as_u32(), Some(6), "{def_cfg_get:?}");
+
+        // 4. `seq_base::type_id::get()` definition jumps to `get` in `uvm_object_registry` (line 3),
+        //    and clicking `type_id` jumps to `typedef ... type_id;` (line 9).
+        let def_tid = srv
+            .handle(
+                "textDocument/definition",
+                &obj(vec![
+                    ("textDocument", obj(vec![("uri", uri.clone().into())])),
+                    ("position", pos("type_id::get()")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(def_tid.as_arr()[0].at(&["range", "start", "line"]).as_u32(), Some(9), "{def_tid:?}");
+
+        let def_tid_get = srv
+            .handle(
+                "textDocument/definition",
+                &obj(vec![("textDocument", obj(vec![("uri", uri.clone().into())])), ("position", pos("get());"))]),
+            )
+            .unwrap();
+        assert_eq!(def_tid_get.as_arr()[0].at(&["range", "start", "line"]).as_u32(), Some(3), "{def_tid_get:?}");
+
+        // 5. Hover over `uvm_config_db#(int) cfg` renders canonical `uvm_config_db#(int)`.
+        let hov = srv
+            .handle(
+                "textDocument/hover",
+                &obj(vec![("textDocument", obj(vec![("uri", uri.clone().into())])), ("position", pos("cfg;"))]),
+            )
+            .unwrap();
+        let hov_text = hov.at(&["contents", "value"]).as_str().unwrap_or("");
+        assert!(hov_text.contains("uvm_config_db#(int)"), "hover was: {hov_text:?}");
+
+        srv.handle("textDocument/didClose", &obj(vec![("textDocument", obj(vec![("uri", uri.into())]))]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interface_class_multi_extends_and_implements_type_hierarchy() {
+        let root = std::env::temp_dir().join(format!("svlang-lsp-srv-hier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let sv = root.join("iface.sv");
+        let src = "\
+package iface_pkg;
+  interface class ibase1;
+    pure virtual function void f1();
+  endclass
+  interface class ibase2;
+    pure virtual function void f2();
+  endclass
+  interface class imerged extends ibase1, ibase2;
+  endclass
+endpackage
+
+virtual class base_cls;
+endclass
+
+class impl_cls extends base_cls implements iface_pkg::imerged;
+  function void f1(); endfunction
+  function void f2(); endfunction
+endclass
+";
+        std::fs::write(&sv, src).unwrap();
+        let mut srv = Server::new(Box::new(std::io::sink()));
+        srv.handle(
+            "initialize",
+            &obj(vec![
+                ("rootUri", path_to_uri(&root).into()),
+                ("initializationOptions", obj(vec![("lint", false.into()), ("useUvmHome", false.into())])),
+            ]),
+        );
+        let uri = path_to_uri(&sv);
+        srv.handle(
+            "textDocument/didOpen",
+            &obj(vec![("textDocument", obj(vec![("uri", uri.clone().into()), ("text", src.into())]))]),
+        );
+
+        let pos = |needle: &str| {
+            let off = src.find(needle).unwrap();
+            let before = &src[..off];
+            let line = before.bytes().filter(|&b| b == b'\n').count() as u32;
+            let col = match before.rfind('\n') {
+                Some(nl) => (before.len() - nl - 1) as u32,
+                None => before.len() as u32,
+            };
+            obj(vec![("line", line.into()), ("character", col.into())])
+        };
+
+        // 1. `prepareTypeHierarchy` on `imerged` and check both `ibase1` and `ibase2` as supertypes.
+        let prep_imerged = srv
+            .handle(
+                "textDocument/prepareTypeHierarchy",
+                &obj(vec![
+                    ("textDocument", obj(vec![("uri", uri.clone().into())])),
+                    ("position", pos("imerged extends")),
+                ]),
+            )
+            .unwrap();
+        let item_imerged = &prep_imerged.as_arr()[0];
+        assert!(item_imerged.get("detail").as_str().is_some_and(|d| d.contains("interface class")), "{item_imerged:?}");
+        let supers_imerged =
+            srv.handle("typeHierarchy/supertypes", &obj(vec![("item", item_imerged.clone())])).unwrap();
+        let super_names: Vec<&str> = supers_imerged.as_arr().iter().filter_map(|x| x.get("name").as_str()).collect();
+        assert_eq!(super_names, vec!["ibase1", "ibase2"], "{supers_imerged:?}");
+
+        // 2. `subtypes` of `imerged` includes `impl_cls`.
+        let subs_imerged = srv.handle("typeHierarchy/subtypes", &obj(vec![("item", item_imerged.clone())])).unwrap();
+        let sub_names: Vec<&str> = subs_imerged.as_arr().iter().filter_map(|x| x.get("name").as_str()).collect();
+        assert_eq!(sub_names, vec!["impl_cls"], "{subs_imerged:?}");
+
+        // 3. `supertypes` of `impl_cls` includes both `base_cls` and `imerged`.
+        let prep_impl = srv
+            .handle(
+                "textDocument/prepareTypeHierarchy",
+                &obj(vec![
+                    ("textDocument", obj(vec![("uri", uri.clone().into())])),
+                    ("position", pos("impl_cls extends")),
+                ]),
+            )
+            .unwrap();
+        let item_impl = &prep_impl.as_arr()[0];
+        let supers_impl = srv.handle("typeHierarchy/supertypes", &obj(vec![("item", item_impl.clone())])).unwrap();
+        let impl_super_names: Vec<&str> = supers_impl.as_arr().iter().filter_map(|x| x.get("name").as_str()).collect();
+        assert_eq!(impl_super_names, vec!["base_cls", "imerged"], "{supers_impl:?}");
+
+        // 4. Hover on `imerged` shows `interface class` and multi-`extends`.
+        let hov = srv
+            .handle(
+                "textDocument/hover",
+                &obj(vec![
+                    ("textDocument", obj(vec![("uri", uri.clone().into())])),
+                    ("position", pos("imerged extends")),
+                ]),
+            )
+            .unwrap();
+        let hov_text = hov.at(&["contents", "value"]).as_str().unwrap_or("");
+        assert!(hov_text.contains("interface class") && hov_text.contains("ibase1, ibase2"), "hover was: {hov_text:?}");
+
+        srv.handle("textDocument/didClose", &obj(vec![("textDocument", obj(vec![("uri", uri.into())]))]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

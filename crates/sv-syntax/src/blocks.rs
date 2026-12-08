@@ -500,6 +500,8 @@ fn concat_starts_expr(p: &Parser) -> bool {
             | "?"
             | "==?"
             | "!=?"
+            | "=?="
+            | "!?="
     )
 }
 

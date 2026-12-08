@@ -298,6 +298,25 @@ Status Parser::ParseGenerateBlockItems(std::vector<ModuleItem>& out, std::string
   return ParseModuleItem(out);
 }
 
+Status Parser::ParseGenerateBlock(std::vector<ModuleItem>& items, std::string prefix_label) {
+  const Token& tok = Peek();
+  const SourceLoc loc = tok.loc;
+  GenerateIfDecl gblk;
+  gblk.cond = std::make_unique<Expr>(Expr{
+      .node = IntLiteralExpr{.raw = "1"},
+      .loc = loc,
+      .span = SourceSpan{.start = loc,
+                         .end = loc,
+                         .start_offset = tok.byte_offset,
+                         .end_offset = tok.byte_offset},
+  });
+  gblk.then_label = std::move(prefix_label);
+  gblk.loc = loc;
+  SV_RETURN_IF_ERROR(ParseGenerateBlockItems(gblk.then_items, gblk.then_label));
+  items.push_back(ModuleItem{.node = std::move(gblk), .loc = loc});
+  return OkStatus();
+}
+
 Status Parser::ParseGenerateIf(std::vector<ModuleItem>& items) {
   const Token kw = Advance();  // 'if'
   SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
@@ -318,7 +337,11 @@ Status Parser::ParseGenerateIf(std::vector<ModuleItem>& items) {
 Status Parser::ParseGenerateFor(std::vector<ModuleItem>& items) {
   const Token kw = Advance();  // 'for'
   SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
-  (void)Match(TokenKind::kKwGenvar);
+  if (!Match(TokenKind::kKwGenvar)) {
+    if (Match(TokenKind::kKwInt) || Match(TokenKind::kKwInteger)) {
+      (void)(Match(TokenKind::kKwSigned) || Match(TokenKind::kKwUnsigned));
+    }
+  }
 
   GenerateForDecl gfor;
   gfor.loc = kw.loc;
@@ -330,16 +353,15 @@ Status Parser::ParseGenerateFor(std::vector<ModuleItem>& items) {
   SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
 
   // Step expression: `i = i + 1` or `i++` or `i += 1`.
+  const SpanAnchor step_start = MarkSpan();
   SV_ASSIGN_OR_RETURN(ExprPtr step_lhs, ParseExpr());
   if (Match(TokenKind::kAssign)) {
     SV_ASSIGN_OR_RETURN(gfor.step_expr, ParseExpr());
   } else if (const auto cop = TokenToCompoundOp(Peek().kind); cop.has_value()) {
     Advance();
     SV_ASSIGN_OR_RETURN(ExprPtr rhs, ParseExpr());
-    gfor.step_expr = std::make_unique<Expr>(Expr{
-        .node = BinaryExpr{.op = *cop, .lhs = std::move(step_lhs), .rhs = std::move(rhs)},
-        .loc = kw.loc,
-    });
+    gfor.step_expr = MakeExpr(
+        BinaryExpr{.op = *cop, .lhs = std::move(step_lhs), .rhs = std::move(rhs)}, step_start);
   } else {
     gfor.step_expr = std::move(step_lhs);
   }
@@ -411,12 +433,11 @@ Status Parser::ParseConnList(std::vector<NamedConn>& out) {
         } else if (IsBuiltinTypeStart(Peek().kind) && !IsNetKindToken(Peek().kind)) {
           // IEEE 1800-2023 §23.10 type parameter override: `#(.data_t(logic [7:0]))`.
           const size_t saved = pos_;
-          const SourceLoc tloc = Peek().loc;
+          const SpanAnchor tstart = MarkSpan();
           auto dt_res = ParseDataType();
           if (dt_res.has_value() && Check(TokenKind::kRParen)) {
-            expr = std::make_unique<Expr>(
-                Expr{.node = TypeArgExpr{.type = std::make_unique<DataType>(std::move(*dt_res))},
-                     .loc = tloc});
+            expr = MakeExpr(TypeArgExpr{.type = std::make_unique<DataType>(std::move(*dt_res))},
+                            tstart);
           } else {
             pos_ = saved;
             SV_ASSIGN_OR_RETURN(expr, ParseExpr());
@@ -433,12 +454,11 @@ Status Parser::ParseConnList(std::vector<NamedConn>& out) {
     } else if (IsBuiltinTypeStart(Peek().kind) && !IsNetKindToken(Peek().kind)) {
       // IEEE 1800-2023 §23.10 positional type-parameter override: `sub #(logic [15:0]) u1 (...);`.
       const size_t saved = pos_;
-      const SourceLoc tloc = Peek().loc;
+      const SpanAnchor tstart = MarkSpan();
       auto dt_res = ParseDataType();
       if (dt_res.has_value() && (Check(TokenKind::kComma) || Check(TokenKind::kRParen))) {
-        ExprPtr expr = std::make_unique<Expr>(
-            Expr{.node = TypeArgExpr{.type = std::make_unique<DataType>(std::move(*dt_res))},
-                 .loc = tloc});
+        ExprPtr expr =
+            MakeExpr(TypeArgExpr{.type = std::make_unique<DataType>(std::move(*dt_res))}, tstart);
         out.push_back(NamedConn{.is_wildcard = false, .port_name = {}, .expr = std::move(expr)});
       } else {
         pos_ = saved;
@@ -493,7 +513,7 @@ Status Parser::ParseLocalVarDeclList(std::vector<VarDecl>& out) {
   SV_ASSIGN_OR_RETURN(DataType base_type, ParseDataType());
 
   do {
-    const SourceLoc loc = Peek().loc;
+    const SpanAnchor vstart = MarkSpan();
     SV_ASSIGN_OR_RETURN(std::string name, ExpectIdent("variable/net name"));
     VarDecl v;
     v.type = CloneDataType(base_type);
@@ -501,11 +521,12 @@ Status Parser::ParseLocalVarDeclList(std::vector<VarDecl>& out) {
     v.is_static = is_static;
     v.is_automatic = is_automatic;
     v.is_const = is_const;
-    v.loc = loc;
     SV_RETURN_IF_ERROR(ParseUnpackedDims(v.unpacked_dims));
     if (Match(TokenKind::kAssign)) {
       SV_ASSIGN_OR_RETURN(v.init, ParseExpr());
     }
+    v.span = SpanFrom(vstart);
+    v.loc = v.span.start;
     out.push_back(std::move(v));
   } while (Match(TokenKind::kComma));
 
@@ -911,6 +932,37 @@ Result<RangeDim> Parser::ParseSingleDim(bool allow_assoc) {
       return d;
     }
     pos_ = saved;
+  }
+  // Associative array keyed by parameterized class/struct type (`[T#(cfg)]`, `[pkg::T#(cfg)]`).
+  // Must NOT trigger for `[C#(8)::WIDTH]` or `[C#(8)::WIDTH-1:0]` (value expressions).
+  if (allow_assoc && Peek().Is(TokenKind::kIdent)) {
+    size_t i = 1;
+    while (Peek(i).Is(TokenKind::kDoubleColon) && Peek(i + 1).Is(TokenKind::kIdent)) {
+      i += 2;
+    }
+    if (Peek(i).Is(TokenKind::kHash) && Peek(i + 1).Is(TokenKind::kLParen)) {
+      size_t j = i + 2;
+      int depth = 1;
+      while (pos_ + j < tokens_.size() && depth > 0) {
+        if (Peek(j).Is(TokenKind::kLParen)) {
+          ++depth;
+        } else if (Peek(j).Is(TokenKind::kRParen)) {
+          --depth;
+        }
+        ++j;
+      }
+      if (!Peek(j).Is(TokenKind::kDoubleColon)) {
+        const size_t saved = pos_;
+        if (auto kt = ParseDataType(); kt.has_value() && Check(TokenKind::kRBracket)) {
+          Advance();  // ']'
+          d.kind = RangeDim::Kind::kAssociative;
+          d.assoc_key_type =
+              kt->package_name.empty() ? kt->type_name : (kt->package_name + "::" + kt->type_name);
+          return d;
+        }
+        pos_ = saved;
+      }
+    }
   }
 
   SV_ASSIGN_OR_RETURN(ExprPtr first, ParseExpr());
