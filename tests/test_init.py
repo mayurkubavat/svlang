@@ -107,6 +107,23 @@ def main():
         rc, out, err = run(binary, root2)
         check(rc == 0 and out.strip() == "", "plain run with the file list is clean", f"rc={rc}\n{out}{err}")
 
+        print("Pure-Rust --init-json (config.json + svlang.f + baseline.json, zero Python)")
+        root3 = Path(tmp, "proj3")
+        make_project(root3)
+        rc, out, err = run(binary, root3, "--init-json")
+        json_cfg = root3 / ".svlang-lint" / "config.json"
+        auto_fl = root3 / "svlang.f"
+        check(rc == 0 and json_cfg.exists() and auto_fl.exists(), "config.json and svlang.f written", f"rc={rc}\n{out}\n{err}")
+        cfg_txt = json_cfg.read_text() if json_cfg.exists() else ""
+        check('"svlang.f"' in cfg_txt and '"UvmDriver"' in cfg_txt and "_bfm" in cfg_txt,
+              "config.json references svlang.f and learnt house naming", cfg_txt)
+        env_no_py = dict(os.environ)
+        env_no_py.pop("UVM_HOME", None)
+        env_no_py["SVLANG_LINT_PYTHON"] = "/nonexistent/python3"
+        res3 = subprocess.run(lint_cmd(binary), cwd=root3, capture_output=True, text=True, env=env_no_py)
+        check(res3.returncode == 0 and res3.stdout.strip() == "",
+              "plain run with config.json succeeds cleanly without Python", f"rc={res3.returncode}\n{res3.stdout}\n{res3.stderr}")
+
     if failures:
         print(f"\n{len(failures)} failure(s)")
         sys.exit(1)

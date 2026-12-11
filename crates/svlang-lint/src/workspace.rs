@@ -55,6 +55,8 @@ pub struct Workspace {
     suppress: suppress::Suppress,
     session: Session,
     keep: HashSet<&'static str>,
+    auto_discovery: Option<crate::init::Discovery>,
+    include_index: Option<svlang::source::owners::IncludeIndex>,
     /// What loading the configuration and the waivers warned about.
     pub warnings: Vec<String>,
 }
@@ -211,6 +213,25 @@ impl Workspace {
             }
         }
 
+        // Bounded workspace probe (<= 2,500 SV files within 40 ms): eagerly build AutoProject
+        // discovery and reverse `include` ownership for single-IP/UVM repos while avoiding
+        // full-disk crawls when an umbrella parent folder (`~/Silicon`) is opened.
+        let eager_scan_ok = has_repo_config
+            || ws_root.join(".git").exists()
+            || bounded_sv_probe(&ws_root, 2_500, std::time::Duration::from_millis(40));
+
+        let auto_discovery = if eager_scan_ok && !has_repo_config && editor.filelists.is_empty() && ws_root.is_dir() {
+            Some(crate::init::discover(&ws_root, &[]))
+        } else {
+            None
+        };
+        let include_index = if eager_scan_ok && ws_root.is_dir() {
+            let inc_dirs = auto_discovery.as_ref().map(|d| d.include_dir_paths()).unwrap_or_default();
+            Some(svlang::source::owners::IncludeIndex::scan(std::slice::from_ref(&ws_root), &inc_dirs))
+        } else {
+            None
+        };
+
         Ok(Workspace {
             root: ws_root,
             config,
@@ -220,6 +241,8 @@ impl Workspace {
             suppress,
             session,
             keep,
+            auto_discovery,
+            include_index,
             warnings,
         })
     }
@@ -227,6 +250,16 @@ impl Workspace {
     /// True when a repository config file (`.svlang-lint/config.py`, etc.) was discovered in or above `root`.
     pub fn has_repo_config(&self) -> bool {
         self.has_repo_config
+    }
+
+    /// Auto-discovered project layout when running in zero-config `AutoProject` mode.
+    pub fn discovery(&self) -> Option<&crate::init::Discovery> {
+        self.auto_discovery.as_ref()
+    }
+
+    /// Reverse `` `include `` header-to-owner index for this workspace, if available.
+    pub fn include_index(&self) -> Option<&svlang::source::owners::IncludeIndex> {
+        self.include_index.as_ref()
     }
 
     /// The project's folder (the config's, when there is one).
@@ -239,10 +272,173 @@ impl Workspace {
         self.config.as_ref().map(|c| c.file.as_path())
     }
 
+    /// Effective compile arguments for the whole project (explicit config + editor args,
+    /// falling back to `AutoProject` discovery).
+    pub fn compile_args_resolved(&self) -> Vec<String> {
+        let mut combined: Vec<String> = self.config.as_ref().map_or_else(Vec::new, |c| c.compile_args.clone());
+        combined.extend(self.extra_args.iter().cloned());
+        let cwd = std::env::current_dir().unwrap_or_else(|_| self.root.clone());
+        let list = svlang::source::FileList::read_args(
+            &combined,
+            &cwd,
+            svlang::source::Dialect::Any,
+            &svlang::source::ProcessEnv,
+        );
+        if list.sources.is_empty() {
+            let disc = self.auto_discovery.clone().unwrap_or_else(|| crate::init::discover(&self.root, &[]));
+            let mut auto_args = disc.compile_args();
+            auto_args.extend(self.extra_args.iter().cloned());
+            return auto_args;
+        }
+        combined
+    }
+
+    /// Lints the entire configured or auto-discovered project (all project sources,
+    /// not only open editor buffers).
+    pub fn check_all_project(&self) -> Result<Checked, String> {
+        self.run_project_check(true)
+    }
+
+    /// Runs a full project lint check (applying config and waivers, ignoring any old baseline)
+    /// and writes a v2.0 FNV-1a fingerprint baseline to `baseline_path`.
+    /// Returns the number of findings recorded in the baseline.
+    pub fn write_baseline(&self, baseline_path: &Path) -> Result<usize, String> {
+        let checked = self.run_project_check(false)?;
+        // Never baseline compiler syntax/semantic errors (`CMP-ERR-001` / `SVL-WVR-002`).
+        let baselineable: Vec<Finding> = checked
+            .findings
+            .into_iter()
+            .filter(|f| !matches!(f.rule, "CMP-ERR-001" | "CMP-ERR-002" | "SVL-WVR-002"))
+            .collect();
+        self.suppress.save_baseline(baseline_path, &baselineable, &checked.files)?;
+        Ok(baselineable.len())
+    }
+
+    fn run_project_check(&self, apply_baseline: bool) -> Result<Checked, String> {
+        let args = self.compile_args_resolved();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| self.root.clone());
+        let list =
+            svlang::source::FileList::read_args(&args, &cwd, svlang::source::Dialect::Any, &svlang::source::ProcessEnv);
+        if list.sources.is_empty() {
+            return Ok(Checked { files: Vec::new(), findings: Vec::new(), waived: 0 });
+        }
+        let trees = svlang::semantic::parse_args(&args).map_err(|e| e.to_string())?.0;
+        if trees.is_empty() {
+            return Ok(Checked { files: Vec::new(), findings: Vec::new(), waived: 0 });
+        }
+        let design = svlang_model::design_of(&trees, 0.0);
+        self.session.reset_waivers();
+        let (files, mut findings) = self.session.lint_all(&design, &trees, |id| self.keep.contains(id));
+        if !self.ignored.is_empty() {
+            findings.retain(|f| !self.ignored.iter().any(|p| crate::rule_selector_matches(p, f.rule, f.name)));
+        }
+        let inline = self.session.inline_waived();
+        crate::fix::guard_macro_calls(&mut findings);
+        let sources: Vec<PathBuf> = trees.iter().filter_map(|t| t.files.first().cloned()).collect();
+        crate::library::Library::detect(&sources).hide(
+            &mut findings,
+            &files,
+            self.config.as_ref().is_some_and(|c| c.reports_library_macros()),
+        );
+        if let Some(c) = &self.config {
+            c.apply(&mut findings, &files);
+        }
+        let waived = if apply_baseline {
+            inline + self.suppress.apply_in_session(&self.session, &mut findings, &files)
+        } else {
+            // Apply waivers (`config` + `waivers.json`) without filtering out existing `baseline.json`.
+            let waivers_only = suppress::Suppress::load_in(&self.root, self.config.as_ref(), None, Some(""), false)?;
+            inline + waivers_only.apply_in_session(&self.session, &mut findings, &files)
+        };
+        crate::expansions::name_macros(&mut findings, &files);
+        Ok(Checked { files, findings, waived })
+    }
+
+    /// Appends (or deduplicates) an external waiver entry in `<root>/.svlang-lint/waivers.json`,
+    /// returning `(waiver_file_path, total_waiver_entries)`.
+    pub fn append_waiver(
+        root: &Path,
+        rule: &str,
+        file_path: &Path,
+        line: Option<u32>,
+        reason: &str,
+    ) -> Result<(PathBuf, usize), String> {
+        let canon_root = canonical(root);
+        let canon_file = canonical(file_path);
+        let rel_path = canon_file.strip_prefix(&canon_root).unwrap_or(file_path).to_string_lossy().replace('\\', "/");
+        let dot_dir = root.join(".svlang-lint");
+        std::fs::create_dir_all(&dot_dir).map_err(|e| format!("{}: {e}", dot_dir.display()))?;
+        let waiver_file = dot_dir.join("waivers.json");
+        let target_line = line.unwrap_or(0);
+
+        let mut entries: Vec<crate::json::Json> = if waiver_file.is_file() {
+            let txt = std::fs::read_to_string(&waiver_file).map_err(|e| format!("{}: {e}", waiver_file.display()))?;
+            let parsed = crate::json::parse(&txt).map_err(|e| format!("{}: {e}", waiver_file.display()))?;
+            match parsed {
+                crate::json::Json::Arr(a) => a,
+                crate::json::Json::Obj(_) => parsed.get("waivers").as_arr().to_vec(),
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
+        let already_exists = entries.iter().any(|w| {
+            let r = w.get("rule").as_str().or(w.get("id").as_str()).unwrap_or("");
+            let p = w.get("path").as_str().or(w.get("file").as_str()).unwrap_or("");
+            let l = w.get("line").as_u32().unwrap_or(0);
+            r == rule && p == rel_path && l == target_line
+        });
+
+        if !already_exists {
+            let mut kv = vec![
+                ("rule".to_string(), crate::json::Json::Str(rule.to_string())),
+                ("path".to_string(), crate::json::Json::Str(rel_path)),
+            ];
+            if target_line > 0 {
+                kv.push(("line".to_string(), crate::json::Json::Num(f64::from(target_line))));
+            }
+            let rsn = if reason.trim().is_empty() { "Waived in editor" } else { reason.trim() };
+            kv.push(("reason".to_string(), crate::json::Json::Str(rsn.to_string())));
+            entries.push(crate::json::Json::Obj(kv));
+        }
+
+        let esc = |s: &str| crate::json::Json::Str(s.to_string()).to_string();
+        let mut out = String::from("{\n  \"waivers\": [\n");
+        for (idx, w) in entries.iter().enumerate() {
+            let r = w.get("rule").as_str().or(w.get("id").as_str()).unwrap_or("");
+            let p = w.get("path").as_str().or(w.get("file").as_str()).unwrap_or("");
+            let l = w.get("line").as_u32().unwrap_or(0);
+            let rsn = w.get("reason").as_str().unwrap_or("Waived");
+            let own = w.get("owner").as_str().unwrap_or("");
+            let msg = w.get("message").as_str().unwrap_or("");
+            let sev = w.get("severity").as_str().unwrap_or("");
+            let comma = if idx + 1 < entries.len() { "," } else { "" };
+            let mut fields = vec![format!("\"rule\": {}", esc(r)), format!("\"path\": {}", esc(p))];
+            if l > 0 {
+                fields.push(format!("\"line\": {l}"));
+            }
+            if !msg.is_empty() {
+                fields.push(format!("\"message\": {}", esc(msg)));
+            }
+            if !sev.is_empty() {
+                fields.push(format!("\"severity\": {}", esc(sev)));
+            }
+            if !own.is_empty() {
+                fields.push(format!("\"owner\": {}", esc(own)));
+            }
+            fields.push(format!("\"reason\": {}", esc(rsn)));
+            out.push_str(&format!("    {{ {} }}{comma}\n", fields.join(", ")));
+        }
+        out.push_str("  ]\n}\n");
+        std::fs::write(&waiver_file, out).map_err(|e| format!("{}: {e}", waiver_file.display()))?;
+        Ok((waiver_file, entries.len()))
+    }
+
     /// Lints the project's sources, and each of `open` the project does not
     /// compile as a file of its own (every one of them when the config names
-    /// no sources). Headers nothing compiled are left out: alone they do
-    /// not parse.
+    /// no sources). Included headers (`.svh`, `.vh`, ...) are compiled inside
+    /// their owning package/module root via `IncludeIndex`.
     pub fn check(&self, open: &[PathBuf]) -> Result<Checked, String> {
         self.check_inner(open, false)
     }
@@ -256,31 +452,132 @@ impl Workspace {
     fn check_inner(&self, open: &[PathBuf], compiler_only: bool) -> Result<Checked, String> {
         let mut combined_args: Vec<String> = self.config.as_ref().map_or_else(Vec::new, |c| c.compile_args.clone());
         combined_args.extend(self.extra_args.iter().cloned());
-        let args: &[String] = &combined_args;
         let cwd = std::env::current_dir().unwrap_or_default();
-        let list =
-            svlang::source::FileList::read_args(args, &cwd, svlang::source::Dialect::Any, &svlang::source::ProcessEnv);
-        let standalone_mode = !self.has_repo_config && list.sources.is_empty();
-        // Include folders and defines, for files parsed on their own.
-        let mut shared: Vec<String> =
-            list.include_dirs.iter().map(|d| format!("+incdir+{}", d.value.display())).collect();
-        shared.extend(list.effective_defines().into_iter().map(|(n, v)| match v {
-            Some(v) => format!("+define+{n}={v}"),
-            None => format!("+define+{n}"),
-        }));
+        let mut list = svlang::source::FileList::read_args(
+            &combined_args,
+            &cwd,
+            svlang::source::Dialect::Any,
+            &svlang::source::ProcessEnv,
+        );
+
+        // Zero-config AutoProject lookup: use workspace-level discovery or on-demand sub-repo discovery.
+        let on_demand_disc = if self.auto_discovery.is_none() && !self.has_repo_config && list.sources.is_empty() {
+            open.first().map(|p| crate::init::discover(&svlang::source::owners::search_root(p), &[]))
+        } else {
+            None
+        };
+        let active_disc = self.auto_discovery.as_ref().or(on_demand_disc.as_ref());
+
+        let on_demand_inc_idx = if self.include_index.is_none() && open.iter().any(|p| is_header(p)) {
+            open.first().map(|p| {
+                let sroot = svlang::source::owners::search_root(p);
+                let inc_dirs = active_disc.map(|d| d.include_dir_paths()).unwrap_or_default();
+                svlang::source::owners::IncludeIndex::scan(&[sroot], &inc_dirs)
+            })
+        } else {
+            None
+        };
+        let active_inc_idx = self.include_index.as_ref().or(on_demand_inc_idx.as_ref());
+
+        // If AutoProject discovered a single unambiguous, error-free `.f` filelist (<= 500 sources),
+        // promote it automatically as the compilation unit!
+        let mut used_auto_filelist = false;
+        if !self.has_repo_config && list.sources.is_empty() {
+            if let Some(disc) = active_disc {
+                if disc.filelists_rel.len() == 1 {
+                    let mut auto_args = disc.compile_args();
+                    auto_args.extend(self.extra_args.iter().cloned());
+                    let auto_list = svlang::source::FileList::read_args(
+                        &auto_args,
+                        &disc.root,
+                        svlang::source::Dialect::Any,
+                        &svlang::source::ProcessEnv,
+                    );
+                    if !auto_list.has_errors() && !auto_list.sources.is_empty() && auto_list.sources.len() <= 500 {
+                        combined_args = auto_args;
+                        list = auto_list;
+                        used_auto_filelist = true;
+                    }
+                }
+            }
+        }
+
+        let standalone_mode = !self.has_repo_config && !used_auto_filelist && list.sources.is_empty();
+
+        // Include folders and defines, for files parsed on their own (enriched by AutoProject `+incdir+` & defines).
+        let mut shared_inc_set: HashSet<PathBuf> = HashSet::new();
+        let mut shared: Vec<String> = Vec::new();
+        for d in &list.include_dirs {
+            if shared_inc_set.insert(d.value.clone()) {
+                shared.push(format!("+incdir+{}", d.value.display()));
+            }
+        }
+        if let Some(disc) = active_disc {
+            for inc in disc.include_dir_paths() {
+                if shared_inc_set.insert(inc.clone()) {
+                    shared.push(format!("+incdir+{}", inc.display()));
+                }
+            }
+        }
+        let mut seen_defs: HashSet<String> = HashSet::new();
+        for (n, v) in list.effective_defines() {
+            let def = match v {
+                Some(v) => format!("{n}={v}"),
+                None => n,
+            };
+            if seen_defs.insert(def.clone()) {
+                shared.push(format!("+define+{def}"));
+            }
+        }
+        if let Some(disc) = active_disc {
+            for def in disc.effective_defines() {
+                if seen_defs.insert(def.clone()) {
+                    shared.push(format!("+define+{def}"));
+                }
+            }
+        }
+
         let mut trees = Vec::new();
         if !list.sources.is_empty() {
-            trees = svlang::semantic::parse_args(args).map_err(|e| e.to_string())?.0;
+            trees = svlang::semantic::parse_args(&combined_args).map_err(|e| e.to_string())?.0;
         }
         let compiled: HashSet<PathBuf> = trees.iter().flat_map(|t| t.files.iter().map(|f| canonical(f))).collect();
         let mut seen = HashSet::new();
-        let alone: Vec<String> = open
-            .iter()
-            .filter(|p| !is_header(p) && !compiled.contains(&canonical(p)) && seen.insert(canonical(p)))
-            .map(|p| p.display().to_string())
-            .collect();
-        if !alone.is_empty() {
-            shared.extend(alone);
+        let mut target_roots: Vec<PathBuf> = Vec::new();
+
+        for p in open {
+            let cp = canonical(p);
+            if compiled.contains(&cp) {
+                continue;
+            }
+            // Check whether `p` is an `include`d header (or unitless included `.sv` file) owned by a compile root.
+            let owner = active_inc_idx.and_then(|idx| idx.owners(p).into_iter().next());
+            if let Some(o) = owner {
+                for inc_d in &o.include_dirs {
+                    if shared_inc_set.insert(inc_d.clone()) {
+                        shared.push(format!("+incdir+{}", inc_d.display()));
+                    }
+                }
+                let croot = canonical(&o.root);
+                if !compiled.contains(&croot) && seen.insert(croot.clone()) {
+                    target_roots.push(croot);
+                }
+            } else if !is_header(p) && seen.insert(cp.clone()) {
+                target_roots.push(cp);
+            }
+        }
+
+        if !target_roots.is_empty() {
+            let mut alone_files: Vec<String> = Vec::new();
+            if let Some(disc) = active_disc {
+                for pkg_file in disc.package_cone_for_files(&target_roots) {
+                    if !compiled.contains(&pkg_file) && seen.insert(pkg_file.clone()) {
+                        alone_files.push(pkg_file.display().to_string());
+                    }
+                }
+            }
+            alone_files.extend(target_roots.iter().map(|p| p.display().to_string()));
+            shared.extend(alone_files);
             trees.extend(svlang::semantic::parse_args(&shared).map_err(|e| e.to_string())?.0);
         }
         if trees.is_empty() {
@@ -318,6 +615,60 @@ impl Workspace {
         crate::expansions::name_macros(&mut findings, &files);
         Ok(Checked { files, findings, waived })
     }
+}
+
+fn bounded_sv_probe(dir: &Path, cap: usize, timeout: std::time::Duration) -> bool {
+    fn walk_probe(d: &Path, count: &mut usize, cap: usize, deadline: std::time::Instant, depth: usize) -> bool {
+        if *count > cap || std::time::Instant::now() >= deadline {
+            return false;
+        }
+        if depth > 24 {
+            return true;
+        }
+        let Ok(rd) = std::fs::read_dir(d) else { return true };
+        for e in rd.flatten() {
+            if *count > cap || std::time::Instant::now() >= deadline {
+                return false;
+            }
+            let p = e.path();
+            let name = e.file_name();
+            let ns = name.to_string_lossy();
+            if p.is_dir() {
+                if ns.starts_with('.')
+                    || matches!(
+                        ns.as_ref(),
+                        "node_modules"
+                            | "target"
+                            | "build"
+                            | "out"
+                            | "dist"
+                            | "references"
+                            | "corpus"
+                            | "third_party"
+                            | "vendor"
+                            | "work"
+                            | "obj_dir"
+                            | "csrc"
+                            | "xcelium.d"
+                    )
+                {
+                    continue;
+                }
+                if !walk_probe(&p, count, cap, deadline, depth + 1) {
+                    return false;
+                }
+            } else if p
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| matches!(x, "sv" | "svh" | "v" | "vh" | "svi" | "svp"))
+            {
+                *count += 1;
+            }
+        }
+        true
+    }
+    let mut count = 0usize;
+    walk_probe(dir, &mut count, cap, std::time::Instant::now() + timeout, 0)
 }
 
 /// Suppresses missing-external-context `CMP-ERR-001` noise when standalone files are

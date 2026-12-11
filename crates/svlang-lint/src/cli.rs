@@ -25,6 +25,7 @@ pub struct Extra {
     pub clear_cache: bool,
     pub map: Option<String>,
     pub init: bool,
+    pub init_json: bool,
     pub python_rules: Option<String>,
     pub guidelines: Vec<String>,
     pub conformance: bool,
@@ -82,6 +83,10 @@ impl Extra {
             "--no-cache" => self.no_cache = true,
             "--clear-cache" => self.clear_cache = true,
             "--init" => self.init = true,
+            "--init-json" => {
+                self.init = true;
+                self.init_json = true;
+            }
             _ => return Ok(false),
         }
         Ok(true)

@@ -2,7 +2,7 @@
   "name": "svlang",
   "displayName": "svlang — SystemVerilog & UVM",
   "description": "IEEE 1800-2023 SystemVerilog, UVM, UPF, SDC & SystemRDL language support, semantic highlighting, RTL/signal tracing, static linter (475 rules, quick fixes), and MCP integration.",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "publisher": "svlang",
   "license": "Apache-2.0",
   "engines": {
@@ -224,7 +224,13 @@
             "type": "boolean",
             "default": true,
             "scope": "resource",
-            "markdownDescription": "Enable semantic code browsing (`svlang lsp`): outline, workspace symbols, go to definition/type definition, references, call/type hierarchy, hover, and completion."
+            "markdownDescription": "Enable semantic code browsing (`svlang lsp`): outline, workspace symbols, go to definition/type definition, references, call/type hierarchy, hover, document links, and completion."
+          },
+          "svlang.codeLens.enable": {
+            "type": "boolean",
+            "default": true,
+            "scope": "resource",
+            "markdownDescription": "Show clickable CodeLens navigation pills above modules (`N instances` / `Top module`), classes (`N subclasses` / `base: ...`), and included `.svh` headers (`Included in package ...`)."
           },
           "svlang.semanticHighlighting.enable": {
             "type": "boolean",
@@ -307,12 +313,30 @@
     "commands": [
       {
         "command": "svlang.openMenu",
-        "title": "svlang: Control Menu"
+        "title": "svlang: Linter Control Menu"
+      },
+      {
+        "command": "svlang.projectMenu",
+        "title": "svlang: Project & Auto-Discovery Menu"
+      },
+      {
+        "command": "svlang.quickSetupLinter",
+        "title": "svlang: Quick Linter Setup (Choose Ruleset & Baseline Legacy Warnings)"
       },
       {
         "command": "svlang.lintNow",
-        "title": "svlang: Lint Current File / Project Now",
+        "title": "svlang: Lint Current File / Open Files Now",
         "icon": "$(play)"
+      },
+      {
+        "command": "svlang.lintProject",
+        "title": "svlang: Lint Entire Project (Populate Lint Triage)",
+        "icon": "$(play)"
+      },
+      {
+        "command": "svlang.updateBaseline",
+        "title": "svlang: Baseline Existing Project Findings (.svlang-lint/baseline.json)",
+        "icon": "$(shield)"
       },
       {
         "command": "svlang.switchTrigger",
@@ -327,12 +351,45 @@
         "title": "svlang: Set Preprocessor Defines"
       },
       {
+        "command": "svlang.saveAutoProject",
+        "title": "svlang: Save Auto-Discovered Project (.svlang-lint/config.json + svlang.f)",
+        "icon": "$(save)"
+      },
+      {
+        "command": "svlang.generateFilelist",
+        "title": "svlang: Generate Simulator Filelist (svlang.f)"
+      },
+      {
+        "command": "svlang.selectFilelist",
+        "title": "svlang: Select Active .f Filelist"
+      },
+      {
+        "command": "svlang.importSimCommand",
+        "title": "svlang: Import VCS / Xcelium Compile Command -> svlang.f"
+      },
+      {
         "command": "svlang.initConfig",
-        "title": "svlang: Initialize Project Config (.svlang-lint/config.py)"
+        "title": "svlang: Initialize Project Config (.svlang-lint/config.json)"
       },
       {
         "command": "svlang.openConfig",
         "title": "svlang: Open Active Project Config"
+      },
+      {
+        "command": "svlang.openWaivers",
+        "title": "svlang: Open Project Waiver File (.svlang-lint/waivers.json)"
+      },
+      {
+        "command": "svlang.waiveFindingLine",
+        "title": "svlang: Waive Finding on This Line (.svlang-lint/waivers.json)"
+      },
+      {
+        "command": "svlang.waiveRuleFile",
+        "title": "svlang: Waive Rule for This File (.svlang-lint/waivers.json)"
+      },
+      {
+        "command": "svlang.explainRule",
+        "title": "svlang: Explain Lint Rule"
       },
       {
         "command": "svlang.openSettings",
@@ -344,9 +401,27 @@
         "icon": "$(CallIncoming)"
       },
       {
+        "command": "svlang.refreshProjectView",
+        "title": "svlang: Refresh Project & Compile Order",
+        "icon": "$(refresh)"
+      },
+      {
         "command": "svlang.refreshRtlHierarchy",
         "title": "svlang: Refresh RTL Hierarchy",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "svlang.refreshUvmHierarchy",
+        "title": "svlang: Refresh UVM Hierarchy",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "svlang.openLocation",
+        "title": "svlang: Open Location"
+      },
+      {
+        "command": "svlang.peekLocations",
+        "title": "svlang: Peek Locations"
       },
       {
         "command": "svlang.ignoreRuleWorkspace",
@@ -372,18 +447,51 @@
     "views": {
       "explorer": [
         {
+          "id": "svlang.projectFiles",
+          "name": "Project & Compile Order",
+          "when": "svlang.active"
+        },
+        {
           "id": "svlang.rtlHierarchy",
           "name": "RTL Hierarchy",
+          "when": "svlang.active"
+        },
+        {
+          "id": "svlang.uvmHierarchy",
+          "name": "UVM Hierarchy",
           "when": "svlang.active"
         },
         {
           "id": "svlang.signalTrace",
           "name": "Signal Trace",
           "when": "svlang.active"
+        },
+        {
+          "id": "svlang.lintTriage",
+          "name": "Lint Triage",
+          "when": "svlang.active"
         }
       ]
     },
     "menus": {
+      "commandPalette": [
+        {
+          "command": "svlang.openLocation",
+          "when": "false"
+        },
+        {
+          "command": "svlang.peekLocations",
+          "when": "false"
+        },
+        {
+          "command": "svlang.waiveFindingLine",
+          "when": "false"
+        },
+        {
+          "command": "svlang.waiveRuleFile",
+          "when": "false"
+        }
+      ],
       "editor/context": [
         {
           "command": "svlang.traceSignal",
@@ -393,14 +501,39 @@
       ],
       "view/title": [
         {
+          "command": "svlang.saveAutoProject",
+          "when": "view == svlang.projectFiles",
+          "group": "navigation@1"
+        },
+        {
+          "command": "svlang.refreshProjectView",
+          "when": "view == svlang.projectFiles",
+          "group": "navigation@2"
+        },
+        {
           "command": "svlang.refreshRtlHierarchy",
           "when": "view == svlang.rtlHierarchy",
+          "group": "navigation"
+        },
+        {
+          "command": "svlang.refreshUvmHierarchy",
+          "when": "view == svlang.uvmHierarchy",
           "group": "navigation"
         },
         {
           "command": "svlang.traceSignal",
           "when": "view == svlang.signalTrace && (editorLangId == systemverilog || editorLangId == verilog)",
           "group": "navigation"
+        },
+        {
+          "command": "svlang.lintProject",
+          "when": "view == svlang.lintTriage",
+          "group": "navigation@1"
+        },
+        {
+          "command": "svlang.updateBaseline",
+          "when": "view == svlang.lintTriage",
+          "group": "navigation@2"
         }
       ]
     },

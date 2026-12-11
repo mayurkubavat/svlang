@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.1
+
+- **Bundles `svlang 0.9.1` (DVT / Verissimo-Class Zero-Step `AutoProject`, Click-Everything Navigation & Surgical Waivers):**
+  - **Zero-Step `AutoProject` & `.svh` Owner Context:** Automatically infers `+incdir+` roots, topological `package` compile order, `.f` / `.dvt/default.build` / `.slang/server.json` settings, and owning-`package` imports/linting for opened `.svh` headers with zero manual setup.
+  - **Pure-Rust 1-Click Project Materialization:** Dual Status Bar (`Project` pill + `Linter` pill) exports pure-Rust `.svlang-lint/config.json` + portable `svlang.f` (or imports VCS/Xcelium commands) with zero Python runtime dependency.
+  - **Click-Everything Hyperlinks & `.f` Filelist LSP:** Clickable `DocumentLink`s on `` `include "..." `` and `.f`/`.vc` filelists (`FL-PATH-001` missing-file checks & `$ENV_VAR` hover), named `.port(sig)` / `#(.PARAM(val))` jumps, `type_id::create` -> `new()`, `uvm_config_db::set` <-> `get` key jumps, factory/`run_test` strings, and `CodeLens` pills (`N instances`, `M subclasses`, `Included in package ...`).
+  - **5 Explorer Views & 2-Step Verissimo-Class Linter Onboarding:** Added `Project & Compile Order`, `UVM Hierarchy`, and `Lint Triage` (Domain -> Rule -> File) alongside `RTL Hierarchy` and `Signal Trace`, plus 1-click `.svlang-lint/waivers.json` Quick Fixes, 1-click `.svlang-lint/baseline.json` legacy baselining, and `Explain <RULE>`.
+
 ## 0.9.0
 
 - **Bundles `svlang 0.9.0` (100% IEEE 1800-2023 Conformance, Pure-Rust RDL/SDC/Overlay & Formal Fixes):**

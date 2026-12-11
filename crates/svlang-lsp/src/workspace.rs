@@ -10,6 +10,8 @@ use crate::text::{is_ident_byte, word_at};
 
 /// A symbol: file id and index in that file.
 pub type SymRef = (usize, u32);
+/// Cross-file target location `(path, start_line_col, end_line_col)`.
+pub type JumpSpan = (PathBuf, (u32, u32), (u32, u32));
 
 #[derive(Default)]
 pub struct Workspace {
@@ -328,7 +330,7 @@ impl Workspace {
     }
 
     /// Resolves an `` `include "rel/or/base.svh" `` directive inside `from_f` to an indexed file id.
-    fn resolve_include_file(&self, from_f: usize, inc: &str) -> Option<usize> {
+    pub fn resolve_include_file(&self, from_f: usize, inc: &str) -> Option<usize> {
         let inc_norm = inc.trim().replace('\\', "/");
         if inc_norm.is_empty() {
             return None;
@@ -364,6 +366,54 @@ impl Workspace {
             .copied()
             .filter(|&id| self.files[id].is_some() && self.file(id).path.ends_with(inc_path))
             .min_by_key(|&id| self.proximity(from_f, id))
+    }
+
+    /// Files that directly `` `include `` `target_f`: `(includer_file_id, enclosing_scope_sym, line_0based)`.
+    pub fn direct_includers(&self, target_f: usize) -> Vec<(usize, Option<u32>, u32)> {
+        let mut out = Vec::new();
+        for (fi, fx_opt) in self.files.iter().enumerate() {
+            let Some(fx) = fx_opt else { continue };
+            if fx.includes.is_empty() {
+                continue;
+            }
+            for (enc, inc_str) in &fx.includes {
+                if self.resolve_include_file(fi, inc_str) == Some(target_f) {
+                    let line = find_include_line(&fx.text, inc_str);
+                    out.push((fi, *enc, line));
+                }
+            }
+        }
+        out.sort_by_key(|&(fi, _, ln)| (self.proximity(target_f, fi), ln));
+        out
+    }
+
+    /// Enclosing `package` declarations that transitively `` `include `` `target_f`:
+    /// `(pkg_file_id, pkg_sym_idx, include_line_0based_in_pkg_file)`.
+    pub fn owning_packages(&self, target_f: usize) -> Vec<(usize, u32, u32)> {
+        let mut out = Vec::new();
+        let mut seen_files = HashSet::from([target_f]);
+        let mut queue = std::collections::VecDeque::from([(target_f, 0usize)]);
+        while let Some((cur_f, depth)) = queue.pop_front() {
+            if depth > 8 {
+                continue;
+            }
+            for (inc_f, enc, ln) in self.direct_includers(cur_f) {
+                if let Some(sym_idx) = enc {
+                    if self.file(inc_f).symbols.get(sym_idx as usize).is_some_and(|s| s.kind == SymKind::Package) {
+                        let entry = (inc_f, sym_idx, ln);
+                        if !out.contains(&entry) {
+                            out.push(entry);
+                        }
+                        continue;
+                    }
+                }
+                if seen_files.insert(inc_f) {
+                    queue.push_back((inc_f, depth + 1));
+                }
+            }
+        }
+        out.sort_by_key(|&(pf, _, _)| self.proximity(target_f, pf));
+        out
     }
 
     // ---- resolution ----
@@ -694,6 +744,19 @@ impl Workspace {
                 out.extend(self.members(p));
             }
         }
+        // Included headers (e.g. `axi_driver.svh` inside `package axi_pkg`) inherit their owning
+        // package's sibling declarations and `import`ed packages automatically.
+        if file.children(None).all(|(_, s)| s.kind != SymKind::Package) {
+            for (pf, psym, _) in self.owning_packages(f).into_iter().take(1) {
+                out.extend(self.members((pf, psym)));
+                self.push_scoped_imports((pf, psym), &mut out, &mut seen_imp_scopes, 0);
+                for pkg in &self.file(pf).imports {
+                    for p in self.scopes_named_near(pf, pkg, &[SymKind::Package]).into_iter().take(1) {
+                        out.extend(self.members(p));
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -853,13 +916,31 @@ impl Workspace {
         }
 
         let chain = chain_before(&file.text, s);
+        let sep = chain_sep(&file.text, s);
+        if chain.is_empty() && sep == Sep::Dot {
+            let pin_hits = self.resolve_named_pin(f, offset, s, word);
+            if !pin_hits.is_empty() {
+                return pin_hits;
+            }
+        }
         let chain_start = chain_start_offset(&file.text, s);
         let in_type_clause = is_type_clause_before(&file.text, chain_start);
         let self_cls = if in_type_clause { enclosing_header_class(file, f, s) } else { None };
 
         if !chain.is_empty() {
-            let sep = chain_sep(&file.text, s);
             if let Some(scope) = self.resolve_chain(f, offset, &chain, sep) {
+                // `my_drv::type_id::create(...)` -> jump directly to `my_drv::new` (if declared) and `class my_drv`.
+                if word == "create"
+                    && chain.last().is_some_and(|(_, n)| n == "type_id")
+                    && self.sym(scope).kind == SymKind::Class
+                {
+                    let mut out: Vec<SymRef> =
+                        self.members(scope).into_iter().filter(|&r| self.sym(r).name == "new").take(1).collect();
+                    if !out.contains(&scope) {
+                        out.push(scope);
+                    }
+                    return out;
+                }
                 let mut hits: Vec<SymRef> = self
                     .members(scope)
                     .into_iter()
@@ -939,11 +1020,329 @@ impl Workspace {
         });
         all
     }
+
+    /// Resolves named port connections (`.clk(sys_clk)`), parameter overrides (`#(.WIDTH(64))`),
+    /// and named subroutine call arguments (`my_func(.arg(val))`).
+    fn resolve_named_pin(&self, f: usize, offset: u32, word_start: usize, word: &str) -> Vec<SymRef> {
+        let file = self.file(f);
+        let text = &file.text;
+        let b = text.as_bytes();
+
+        // 1. Direct CST Instance containment: `.port_name(expr)` inside `mod_t #(...) u_inst ( ... )`.
+        if let Some(inst_sym) =
+            file.symbols.iter().find(|sy| sy.kind == SymKind::Instance && sy.start <= offset && offset <= sy.end)
+        {
+            if let Some(ty) = &inst_sym.type_name {
+                let mut out = Vec::new();
+                for target in self.resolve_scoped_type(
+                    f,
+                    inst_sym.type_scope.as_deref(),
+                    ty,
+                    &[SymKind::Module, SymKind::Interface, SymKind::Program, SymKind::Checker],
+                ) {
+                    for m in self.members(target) {
+                        let ms = self.sym(m);
+                        if ms.name == word && matches!(ms.kind, SymKind::Port | SymKind::Variable | SymKind::Modport) {
+                            out.push(m);
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+
+        // 2. Walk back to unmatched `(` enclosing `.word` for `#(.PARAM(val))` or `func(.arg(val))`.
+        let mut dot_pos = word_start;
+        while dot_pos > 0 && matches!(b[dot_pos - 1], b' ' | b'\t') {
+            dot_pos -= 1;
+        }
+        if dot_pos == 0 || b[dot_pos - 1] != b'.' {
+            return Vec::new();
+        }
+        let mut i = dot_pos - 1;
+        let mut paren_depth = 0i32;
+        let mut open_paren = None;
+        while i > 0 {
+            i -= 1;
+            match b[i] {
+                b')' | b']' | b'}' => paren_depth += 1,
+                b'(' | b'[' | b'{' => {
+                    if paren_depth == 0 {
+                        if b[i] == b'(' {
+                            open_paren = Some(i);
+                        }
+                        break;
+                    }
+                    paren_depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let Some(open_p) = open_paren else {
+            return Vec::new();
+        };
+        let mut k = open_p;
+        while k > 0 && b[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        if k > 0 && b[k - 1] == b'#' {
+            // `#(.PARAM(val))` -> read `[pkg::]target_type` before `#`.
+            let mut t_end = k - 1;
+            while t_end > 0 && b[t_end - 1].is_ascii_whitespace() {
+                t_end -= 1;
+            }
+            let mut t_start = t_end;
+            while t_start > 0 && (is_ident_byte(b[t_start - 1]) || b[t_start - 1] == b':') {
+                t_start -= 1;
+            }
+            if t_start < t_end {
+                let raw = &text[t_start..t_end];
+                let (sc, nm) = match raw.rsplit_once("::") {
+                    Some((a, c)) => (Some(a.trim()), c.trim()),
+                    None => (None, raw.trim()),
+                };
+                let mut out = Vec::new();
+                for target in self.resolve_scoped_type(
+                    f,
+                    sc,
+                    nm,
+                    &[
+                        SymKind::Module,
+                        SymKind::Interface,
+                        SymKind::Class,
+                        SymKind::Program,
+                        SymKind::Checker,
+                        SymKind::Typedef,
+                    ],
+                ) {
+                    for m in self.members(target) {
+                        if self.sym(m).name == word && self.sym(m).kind == SymKind::Parameter {
+                            out.push(m);
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        } else if k > 0 && is_ident_byte(b[k - 1]) {
+            // `my_func(.arg(val))` -> resolve callee right before `(`.
+            let mut c_start = k;
+            while c_start > 0 && is_ident_byte(b[c_start - 1]) {
+                c_start -= 1;
+            }
+            let mut out = Vec::new();
+            for callee in self.definitions(f, c_start as u32) {
+                if matches!(self.sym(callee).kind, SymKind::Function | SymKind::Task) {
+                    for (ci, cs) in self.file(callee.0).children(Some(callee.1)) {
+                        if cs.kind == SymKind::Port && cs.name == word {
+                            out.push((callee.0, ci));
+                        }
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Resolves non-identifier cross-file hyperlink targets at `offset`:
+    /// 1. `` `include "path/to/file.svh" `` directives -> target header file
+    /// 2. `uvm_config_db#(...)::set/get(..., "key", ...)` string keys -> matching `set`/`get` sites
+    /// 3. UVM factory / `run_test("my_test")` / `+UVM_TESTNAME=my_test` strings -> target `class`/`module`
+    pub fn resolve_special_jumps(&self, f: usize, offset: u32) -> Vec<JumpSpan> {
+        let file = self.file(f);
+        let text = &file.text;
+        let off = (offset as usize).min(text.len());
+        let line_start = text[..off].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = text[off..].find('\n').map(|i| off + i).unwrap_or(text.len());
+        let line_str = &text[line_start..line_end];
+
+        // Ignore positions inside trailing `//` line comments.
+        if let Some(cmt_rel) = find_line_comment_outside_quotes(line_str) {
+            if off >= line_start + cmt_rel {
+                return Vec::new();
+            }
+        }
+
+        // 1. `` `include "hdr.svh" `` or `` `include <hdr.svh> ``
+        let trimmed = line_str.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("`include") {
+            let r = rest.trim_start();
+            let inc_target = if let Some(q) = r.strip_prefix('"') {
+                q.split('"').next()
+            } else if let Some(q) = r.strip_prefix('<') {
+                q.split('>').next()
+            } else {
+                None
+            };
+            if let Some(inc) = inc_target.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(target_f) = self.resolve_include_file(f, inc) {
+                    return vec![(self.file(target_f).path.clone(), (0, 0), (0, 0))];
+                }
+            }
+        }
+
+        // 2. Enclosing double-quoted string literal `"..."` on this line.
+        let Some((q_open, q_close)) = enclosing_quoted_string(line_str, off - line_start) else {
+            return Vec::new();
+        };
+        let lit = &line_str[q_open + 1..q_close];
+        if lit.is_empty() {
+            return Vec::new();
+        }
+
+        // Context window back to the previous `;` (within 3 lines) for multi-line `uvm_config_db` calls.
+        let raw_ctx_start = text[..line_start].rmatch_indices('\n').nth(1).map(|(i, _)| i + 1).unwrap_or(0);
+        let ctx_start =
+            text[raw_ctx_start..line_start].rfind(';').map(|i| raw_ctx_start + i + 1).unwrap_or(raw_ctx_start);
+        let ctx_window = &text[ctx_start..line_end];
+
+        if ctx_window.contains("uvm_config_db") {
+            let cur_is_set = ctx_window.contains("::set");
+            let cur_is_get = ctx_window.contains("::get");
+            let needle = format!("\"{lit}\"");
+            type RankedJump = ((u8, (u8, usize, u8), u32), JumpSpan);
+            let mut hits: Vec<RankedJump> = Vec::new();
+
+            for (fi, fx_opt) in self.files.iter().enumerate() {
+                let Some(fx) = fx_opt else { continue };
+                if !fx.text.contains("uvm_config_db") || !fx.text.contains(&needle) {
+                    continue;
+                }
+                for (m_off, _) in fx.text.match_indices(&needle) {
+                    let ls = fx.text[..m_off].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                    let le = fx.text[m_off..].find('\n').map(|i| m_off + i).unwrap_or(fx.text.len());
+                    if let Some(c_rel) = find_line_comment_outside_quotes(&fx.text[ls..le]) {
+                        if m_off >= ls + c_rel {
+                            continue;
+                        }
+                    }
+                    let raw_cs = fx.text[..ls].rmatch_indices('\n').nth(1).map(|(i, _)| i + 1).unwrap_or(0);
+                    let cs = fx.text[raw_cs..ls].rfind(';').map(|i| raw_cs + i + 1).unwrap_or(raw_cs);
+                    let win = &fx.text[cs..le];
+                    if !win.contains("uvm_config_db") {
+                        continue;
+                    }
+                    let hit_is_set = win.contains("::set");
+                    let hit_is_get = win.contains("::get");
+                    let is_self = fi == f && m_off == line_start + q_open;
+                    let dir_rank = if is_self {
+                        2
+                    } else if (cur_is_get && hit_is_set) || (cur_is_set && hit_is_get) {
+                        0
+                    } else {
+                        1
+                    };
+                    let p0 = fx.position((m_off + 1) as u32);
+                    let p1 = fx.position((m_off + 1 + lit.len()) as u32);
+                    hits.push(((dir_rank, self.proximity(f, fi), p0.0), (fx.path.clone(), p0, p1)));
+                }
+            }
+            hits.sort_by_key(|h| h.0);
+            if !hits.is_empty() {
+                return hits.into_iter().map(|(_, jump)| jump).collect();
+            }
+        }
+
+        // 3. UVM factory type strings / `run_test("axi_test")` / `+UVM_TESTNAME=axi_test`.
+        let cand_ident = lit.strip_prefix("+UVM_TESTNAME=").unwrap_or(lit).trim();
+        let valid_ident = !cand_ident.is_empty()
+            && cand_ident.bytes().all(is_ident_byte)
+            && !cand_ident.bytes().next().unwrap().is_ascii_digit();
+        if valid_ident {
+            let targets = self.scopes_named_near(
+                f,
+                cand_ident,
+                &[SymKind::Class, SymKind::Module, SymKind::Interface, SymKind::Program],
+            );
+            if !targets.is_empty() {
+                return targets
+                    .into_iter()
+                    .take(16)
+                    .map(|r| {
+                        let s = self.sym(r);
+                        let tf = self.file(r.0);
+                        (tf.path.clone(), tf.position(s.sel_start), tf.position(s.sel_end))
+                    })
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+}
+
+fn find_include_line(text: &str, inc_target: &str) -> u32 {
+    for (idx, line) in text.lines().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("`include") && t.contains(inc_target) {
+            return idx as u32;
+        }
+    }
+    0
+}
+
+fn find_line_comment_outside_quotes(line: &str) -> Option<usize> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    let mut in_q = false;
+    while i < b.len() {
+        if in_q {
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' {
+                in_q = false;
+            }
+        } else if b[i] == b'"' {
+            in_q = true;
+        } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn enclosing_quoted_string(line: &str, rel_off: usize) -> Option<(usize, usize)> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' {
+            let open = i;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    let close = i;
+                    if open <= rel_off && rel_off <= close {
+                        return Some((open, close));
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn discover_project_root(start_dir: &Path) -> Option<PathBuf> {
     for anc in start_dir.ancestors() {
-        if anc.join(".git").exists() || anc.join(".svlang-lint").exists() || anc.join("svlang_lint_config.py").exists()
+        if anc.join(".git").exists()
+            || anc.join(".svlang-lint").exists()
+            || anc.join("svlang_lint_config.py").exists()
+            || anc.join(".svlang-lint.json").exists()
+            || anc.join("svlang-lint.json").exists()
         {
             return Some(anc.to_path_buf());
         }

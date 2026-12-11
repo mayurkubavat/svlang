@@ -4,6 +4,20 @@ What changed in each release of the svlang crates (`svlang`, `sv-*`,
 `svlang-model`, `svlang-lint`, `svlang-lsp`, `svlang-cli`), `pysvlang`, and the
 `svlang.svlang` VS Code / Open VSX extension. They share one version number.
 
+## 0.9.1 (2026-12-11)
+
+### DVT / Verissimo-Class Zero-Step `AutoProject`, Cross-File Hyperlinks, Pure-Rust Materializers & Explorer Triage (`svlang-lsp`, `svlang-lint`, `editors/vscode`)
+
+- **Zero-Step `AutoProject` & Header-in-Owner Compilation (`svlang-lint`, `svlang-lsp`):**
+  - Unified automatic workspace discovery (`init::discover` + `svlang::source::owners::IncludeIndex`) across both `svlang-lsp` and `svlang_lint::Workspace`: unconfigured repositories automatically infer `+incdir+` roots, topologically order `package` dependencies (`package_cone_for_files`), read `.f` / `.dvt/default.build` / `.slang/server.json` hints, and compile/lint opened `.svh` headers inside their owning `package` / root compilation unit.
+  - Added pure-Rust zero-Python project materializers (`svlang lint --init-json` and LSP `svlang/initProject`) writing `.svlang-lint/config.json`, simulator-compatible `svlang.f`, and FNV-1a v2.0 `.svlang-lint/baseline.json`.
+- **Click-Everything Cross-File Navigation & First-Class `.f` Filelist LSP (`svlang-lsp`):**
+  - Added `textDocument/documentLink` + `definition` on `` `include "..." `` directives and `.f`/`.F`/`.vc` simulator filelists (`$ENV_VAR` expansion, `-C <dir>` tracking, hover expansion, and live `FL-PATH-001` missing-path diagnostics).
+  - Added Go-to-Definition on named instantiation port connections (`.port(sig)`), parameter overrides (`#(.PARAM(val))`), named subroutine arguments, `cls::type_id::create(...)` -> `cls::new`, `uvm_config_db::set` <-> `get` key pairs, and UVM factory / `run_test("...")` type strings.
+  - Added owning-package scope inheritance for included `.svh` headers (`Workspace::owning_packages`) and declaration `textDocument/codeLens` pills (`Included in package ...`, `N instances`, `Top module`, `M subclasses`, cross-file `base: ...`).
+- **VS Code / Open VSX Extension (`svlang.svlang 0.9.1`):**
+  - Added dual status bar pills (`Project & Auto-Discovery` + `Linter Control`), a 2-step guided Quick Linter Setup wizard, 3 new Explorer sidebar views (`Project & Compile Order`, `UVM Hierarchy`, and `Lint Triage` grouped by Domain -> Rule -> File), and 1-click surgical external waiver Code Actions (`Waive <RULE> on line / file in .svlang-lint/waivers.json`) + inline rule documentation (`Explain <RULE>`).
+
 ## 0.9.0 (2026-12-11)
 
 ### 100% EDA-Lean Multi-Standard Conformance, Pure-Rust RDL/SDC/Overlay & Formal Lowering Fixes

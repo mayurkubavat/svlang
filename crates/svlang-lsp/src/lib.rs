@@ -12,7 +12,9 @@
 mod hierarchy;
 mod index;
 mod json;
+mod links;
 mod lint;
+mod project_rpc;
 mod rtl_trace;
 mod semantic_tokens;
 mod server;

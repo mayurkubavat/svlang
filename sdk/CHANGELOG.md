@@ -4,6 +4,10 @@ All notable changes to `svlang-sdk` (`sdk/`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `svlang-sdk` adheres to semantic versioning for CMake packages (`svlang-sdk`, `svlang`) and the frozen C11 ABI (`SVSDK_ABI_VERSION_MAJOR.MINOR`).
 
+## [0.9.1] — 2026-12-11
+
+- Version sync with `svlang` `0.9.1` ecosystem release (zero C++23 SDK / C11 ABI v1.1 changes).
+
 ## [0.9.0] — 2026-12-11
 
 - **Full IEEE 1800-2023 Negative Conformance & Netlist Parity (`sv::syntax`, `sv::sema`, `sv_lint`):** Implemented `elab_conformance` closing all 27 missing negative SV diagnostics + §6.21 implicitly static procedural variable initializer checks (`6/6` shared negative suites, `38/38` positive suites, `428/428` lint parity, `rust_only_fail = 0`).

@@ -266,7 +266,7 @@ pub fn run_with(raw_args: &[String], serve_lsp: Option<fn() -> !>) {
         return;
     }
     if extra.init {
-        init_project(&args);
+        init_project(&args, extra.init_json, preset.as_deref());
     }
     let cwd_for_cfg = std::env::current_dir().unwrap_or_default();
     let mut loaded_cfg: Option<svlang_lint::project::Config> = None;
@@ -705,10 +705,10 @@ fn user_files(files: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// `--init`: discovers the project, learns its naming, writes
-/// `.svlang-lint/config.py`, then lints with it to write the first baseline
-/// (`.svlang-lint/baseline.json`, or `--update-baseline FILE`).
-fn init_project(args: &[String]) -> ! {
+/// `--init` / `--init-json`: discovers the project, learns its naming, writes
+/// `.svlang-lint/config.py` (or pure-Rust `.svlang-lint/config.json` + `svlang.f`
+/// with `--init-json`), then lints with it to write the first baseline.
+fn init_project(args: &[String], json_mode: bool, preset: Option<&str>) -> ! {
     let fail = |e: String| -> ! {
         eprintln!("error: {e}");
         std::process::exit(2);
@@ -752,18 +752,40 @@ fn init_project(args: &[String]) -> ! {
         p.canonicalize().unwrap_or(p)
     });
     let naming = svlang_lint::init::infer_naming(&design, library.as_deref());
-    if let Err(e) = std::fs::create_dir_all(".svlang-lint")
-        .and_then(|()| std::fs::write(".svlang-lint/config.py", svlang_lint::init::render_config(&d, &naming)))
-    {
-        fail(format!("cannot write .svlang-lint/config.py: {e}"));
-    }
+    let wrote_cfg = if json_mode {
+        let fl_override = if d.filelists_rel.is_empty() && cli_files.is_empty() {
+            if let Err(e) = std::fs::write("svlang.f", d.render_filelist(&[])) {
+                fail(format!("cannot write svlang.f: {e}"));
+            }
+            Some(vec!["svlang.f".to_string()])
+        } else {
+            None
+        };
+        let cfg_json = svlang_lint::init::render_config_json(&d, &naming, preset, fl_override.as_deref());
+        if let Err(e) =
+            std::fs::create_dir_all(".svlang-lint").and_then(|()| std::fs::write(".svlang-lint/config.json", cfg_json))
+        {
+            fail(format!("cannot write .svlang-lint/config.json: {e}"));
+        }
+        ".svlang-lint/config.json"
+    } else {
+        if let Err(e) = std::fs::create_dir_all(".svlang-lint")
+            .and_then(|()| std::fs::write(".svlang-lint/config.py", svlang_lint::init::render_config(&d, &naming)))
+        {
+            fail(format!("cannot write .svlang-lint/config.py: {e}"));
+        }
+        ".svlang-lint/config.py"
+    };
     // Lint with the new config (which names the sources) for the baseline.
     let given: Vec<String> = std::env::args().skip(1).collect();
     let mut rerun: Vec<String> = Vec::new();
     let mut baseline = ".svlang-lint/baseline.json".to_string();
     let mut it = given.iter().enumerate();
     while let Some((idx, a)) = it.next() {
-        if a == "--init" || ((idx > 0 || a != "lint") && cli_files.iter().any(|f| f.as_os_str() == a.as_str())) {
+        if a == "--init"
+            || a == "--init-json"
+            || ((idx > 0 || a != "lint") && cli_files.iter().any(|f| f.as_os_str() == a.as_str()))
+        {
             continue;
         }
         if a == "--update-baseline" {
@@ -789,7 +811,7 @@ fn init_project(args: &[String]) -> ! {
     if out.status.code() == Some(2) {
         std::process::exit(2);
     }
-    print!("\n[svlang-lint] Wrote .svlang-lint/config.py");
+    print!("\n[svlang-lint] Wrote {wrote_cfg}");
     if naming.is_empty() {
         print!(" (the default naming conventions already fit this code)");
     }

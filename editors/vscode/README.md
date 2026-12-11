@@ -6,20 +6,23 @@ Bundles a self-contained native `svlang` binary — **zero C++, Python, Java, or
 
 ---
 
-## Quick Start
+## Quick Start (Zero-Config Auto-Project)
 
-1. **Open any `.sv`, `.svh`, `.v`, `.vh`, or `.f` file**:
-   - **Code browsing & live compiler checks start immediately (Mode 1 default)**: semantic highlighting, inactive `` `ifdef `` dimming, hover docs, completion, go-to-definition (`F12`), find references (`Shift+F12`), and live IEEE 1800-2023 syntax/semantic errors (`CMP-ERR-001`) work out of the box while static lint rules stay quiet until requested.
-2. **Click `svlang` in the Status Bar** (bottom-right) to open the **Control Center**:
-   - **Lint Current File / Project Now** — run static lint rules on demand.
-   - **Set Lint Trigger** — keep `Off` (Mode 1 default), or switch to `On Save` / `On Type`.
-   - **Switch Lint Preset** — `default`, `formal-ready`, `soundness`, `methodology`, `style`, `all`, …
-   - **Set Preprocessor Defines** — live-updates `` `ifdef `` dimming and elaboration.
-   - **Initialize Project Config** — runs `svlang lint --init` to auto-discover `.f` filelists, `$UVM_HOME`, and naming conventions into `.svlang-lint/config.py`.
-3. **Explore RTL & UVM structure**:
-   - **Trace Signal Drivers & Loads**: right-click any signal, port, variable, or class field → **`svlang: Trace Signal Drivers & Loads`** (opens **Explorer → Signal Trace** separating **Drivers / Writes** from **Loads / Reads**).
-   - **RTL Hierarchy**: open **Explorer → RTL Hierarchy** to navigate your elaborated module/interface instantiation tree.
-   - **Type & Call Hierarchy**: right-click any UVM/SV class or routine → **Show Type Hierarchy** / **Show Call Hierarchy**.
+1. **Open any SystemVerilog / UVM folder or `.sv`, `.svh`, `.v`, `.vh`, `.f` file**:
+   - **Zero-step auto-analysis (`AutoProject`) starts immediately**: `svlang lsp` automatically scans `.f` filelists (or `.dvt/default.build` / `.slang/server.json`), reverse-solves `` `include "..." `` paths into `+incdir+` roots, topologically orders `package` dependencies, binds `.svh` headers to their owning `package` scopes, and auto-links `$UVM_HOME`.
+   - **Click-everything cross-file navigation** works out of the box: `` `include "hdr.svh" `` links, `.f` filelist paths (`$ENV_VAR` expanded), named module/interface `.port(sig)` and `#(.PARAM(val))` pins, `my_drv::type_id::create(...)` -> `new()`, `uvm_config_db::set` <-> `get` key pairs, UVM factory/test strings, and clickable **CodeLens** pills (`N instances`, `M subclasses`, `Included in package ...`).
+2. **Click the Status Bar Pills** (bottom-right):
+   - **`$(chip) <Project>` Pill (Project & Auto-Discovery Menu)**:
+     - **Save Auto-Discovered Project** — exports pure-Rust `.svlang-lint/config.json` + portable `svlang.f` (compatible with VCS, Xcelium, Verilator, Slang & InFormal; zero Python required).
+     - **Select Active `.f` Filelist** or **Import VCS / Xcelium Compile Command**.
+   - **`$(svlang-logo) svlang` Pill (Linter Control & 2-Step Onboarding)**:
+     - **Quick Linter Setup** — pick a ruleset (`default`, `formal-ready`, `soundness`, `methodology`, `all`) and baseline existing legacy warnings into `.svlang-lint/baseline.json` in 2 clicks.
+     - **Lint Entire Project** — populates **Explorer → Lint Triage** grouped by Domain (`CMP`, `RTL`, `UVM`, `SVA`, `SVL`) → Rule → File.
+3. **Explore Project, RTL & UVM Structure in the Explorer Sidebar**:
+   - **Project & Compile Order**: inspect active `.f` / topological compile units, `+incdir+` directories, candidate tops, and *Auto-Linked Libraries* (`$UVM_HOME`).
+   - **RTL Hierarchy** & **UVM Hierarchy**: navigate both elaborated module/interface trees and `uvm_test_top -> env -> agent -> driver/monitor/sequencer` topologies.
+   - **Signal Trace**: right-click any signal, port, variable, or class field → **`svlang: Trace Signal Drivers & Loads`**.
+   - **Lint Triage**: audit and baseline project-wide findings by domain and rule.
 
 ---
 
@@ -29,9 +32,9 @@ Bundles a self-contained native `svlang` binary — **zero C++, Python, Java, or
 - **Structured `DOM-GRP-NNN` (`3-3-3`) Linter (475 Rules)**: Organized across 5 EDA domains (`CMP`, `RTL`, `SVL`, `SVA`, `UVM`) and 34 3-letter groups with prefix wildcard selection and ignoring (`"RTL-*"`, `"SVL-CON-*"`, `"UVM-NAM-*"`).
 - **One-Click Quick Fixes (`Cmd+.` / `Ctrl+.`)**:
   - Apply simulation-safe rule rewrites (or fix all safe issues on save via `"editor.codeActionsOnSave": { "source.fixAll.svlang": "explicit" }`).
-  - Insert inline waivers (`// svlang-lint-disable-next-line <RULE>`).
-  - **Ignore `<RULE>` in Workspace or User Settings** in one click.
-- **Simulator `.f` Filelist Support**: Syntax highlighting for `.f` / `.F` / `.vc` command files, `$ENV_VAR` expansion, and zero-boilerplate `svlang.compile.filelists` wiring.
+  - **Waive `<RULE>` on line or file in `.svlang-lint/waivers.json`** (Verissimo-style external project waivers — zero RTL/TB source edits, shared 1:1 with CI).
+  - Insert inline waivers (`// svlang-lint-disable-next-line <RULE>`), **Explain `<RULE>`**, or **Ignore `<RULE>` in Workspace/User Settings**.
+- **First-Class Simulator `.f` Filelist LSP**: Clickable `DocumentLink`s, `$ENV_VAR` hover expansion, `F12` jump-to-file, live missing-path diagnostics (`FL-PATH-001`), and 1-click `svlang.f` auto-generation.
 
 ---
 

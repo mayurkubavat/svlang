@@ -153,6 +153,32 @@ pub fn semantic_tokens_full(ws: &Workspace, uri: &str) -> Json {
             }
         }
     }
+    if file.children(None).all(|(_, s)| s.kind != SymKind::Package) {
+        for (pf, psym, _) in ws.owning_packages(f).into_iter().take(1) {
+            for r in ws.members((pf, psym)) {
+                let s = ws.sym(r);
+                base_scope.entry(s.name.clone()).or_insert_with(|| classify_ref(ws, r, false));
+            }
+            for (_, pkg, item) in &ws.file(pf).scoped_imports {
+                if let Some(p) = ws.scopes_named_near(pf, pkg, &[SymKind::Package]).into_iter().next() {
+                    for r in ws.members(p) {
+                        let s = ws.sym(r);
+                        if item.as_deref().is_none_or(|it| s.name == it) {
+                            base_scope.entry(s.name.clone()).or_insert_with(|| classify_ref(ws, r, false));
+                        }
+                    }
+                }
+            }
+            for pkg in &ws.file(pf).imports {
+                for p in ws.scopes_named_near(pf, pkg, &[SymKind::Package]).into_iter().take(1) {
+                    for r in ws.members(p) {
+                        let s = ws.sym(r);
+                        base_scope.entry(s.name.clone()).or_insert_with(|| classify_ref(ws, r, false));
+                    }
+                }
+            }
+        }
+    }
 
     // Compact list of scope spans in this file (typically < 30 entries).
     let mut scope_spans: Vec<(u32, u32, u32)> = file

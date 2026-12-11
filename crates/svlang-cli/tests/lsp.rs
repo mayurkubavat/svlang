@@ -812,3 +812,281 @@ endmodule
     let _ = c.request("shutdown", "null");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn autoproject_header_owner_links_pins_uvm_jumps_codelens_and_project_rpcs() {
+    let dir = std::env::temp_dir().join(format!("svlang-lsp-dvt-flow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("inc")).unwrap();
+    std::fs::create_dir_all(dir.join("pkg")).unwrap();
+    std::fs::create_dir_all(dir.join("agents")).unwrap();
+    std::fs::create_dir_all(dir.join("rtl")).unwrap();
+    std::fs::create_dir_all(dir.join("tb")).unwrap();
+    std::fs::create_dir_all(dir.join("sim")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+
+    // 1. Header macro + base types package + agent package `include`ing `.svh` headers (zero config!).
+    std::fs::write(dir.join("inc/bus_defs.svh"), "`define BUS_WIDTH 16\n").unwrap();
+    let types_pkg_file = dir.join("pkg/z_types_pkg.sv");
+    std::fs::write(
+        &types_pkg_file,
+        "package z_types_pkg;\n  typedef enum logic [1:0] { MODE_IDLE = 2'd0, MODE_FAST = 2'd1 } bus_mode_e;\nendpackage\n",
+    )
+    .unwrap();
+
+    // Minimal UVM base stubs in a package so zero-$UVM_HOME test machines run deterministically.
+    std::fs::write(
+        dir.join("pkg/uvm_stub_pkg.sv"),
+        "package uvm_stub_pkg;\n\
+         class uvm_component;\n  function new(string name = \"\", uvm_component parent = null); endfunction\nendclass\n\
+         class uvm_driver extends uvm_component;\n  function new(string name = \"\", uvm_component parent = null); super.new(name, parent); endfunction\nendclass\n\
+         class uvm_agent extends uvm_component;\n  function new(string name = \"\", uvm_component parent = null); super.new(name, parent); endfunction\nendclass\n\
+         class uvm_env extends uvm_component;\n  function new(string name = \"\", uvm_component parent = null); super.new(name, parent); endfunction\nendclass\n\
+         class uvm_test extends uvm_component;\n  function new(string name = \"\", uvm_component parent = null); super.new(name, parent); endfunction\nendclass\n\
+         class uvm_config_db #(type T = int);\n\
+           static function void set(uvm_component cntxt, string inst_name, string field_name, T value); endfunction\n\
+           static function bit get(uvm_component cntxt, string inst_name, string field_name, inout T value); return 1'b1; endfunction\n\
+         endclass\n\
+         task automatic run_test(string test_name = \"\"); endtask\n\
+         endpackage\n",
+    )
+    .unwrap();
+
+    let drv_hdr = dir.join("agents/axi_driver.svh");
+    let drv_src = "\
+class axi_driver extends uvm_driver;
+  bus_mode_e mode;
+  int cfg_val;
+  function new(string name = \"axi_driver\", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+  function void connect_cfg();
+    mode = MODE_FAST;
+    void'(uvm_config_db#(int)::get(this, \"\", \"bus_speed_key\", cfg_val));
+    cfg_val = cfg_val;
+  endfunction
+endclass
+";
+    std::fs::write(&drv_hdr, drv_src).unwrap();
+
+    let agt_hdr = dir.join("agents/axi_agent.svh");
+    let agt_clean_src = "\
+class axi_agent extends uvm_agent;
+  axi_driver m_drv;
+  function new(string name = \"axi_agent\", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+endclass
+";
+    std::fs::write(&agt_hdr, agt_clean_src).unwrap();
+
+    let env_pkg_file = dir.join("pkg/a_axi_pkg.sv");
+    let env_pkg_src = "\
+package a_axi_pkg;
+  import uvm_stub_pkg::*;
+  import z_types_pkg::*;
+  `include \"bus_defs.svh\"
+  `include \"axi_driver.svh\"
+  `include \"axi_agent.svh\"
+  class axi_env extends uvm_env;
+    axi_agent m_agt;
+  endclass
+  class axi_smoke_test extends uvm_test;
+    axi_env m_env;
+  endclass
+endpackage
+";
+    std::fs::write(&env_pkg_file, env_pkg_src).unwrap();
+
+    let child_rtl = dir.join("rtl/axi_fifo.sv");
+    let child_src = "\
+module axi_fifo #(
+  parameter int WIDTH = 8
+) (
+  input  logic             clk_i,
+  input  logic [WIDTH-1:0] data_i,
+  output logic [WIDTH-1:0] data_o
+);
+  assign data_o = data_i;
+endmodule
+";
+    std::fs::write(&child_rtl, child_src).unwrap();
+
+    let tb_top = dir.join("tb/tb_top.sv");
+    let tb_src = "\
+module tb_top;
+  import uvm_stub_pkg::*;
+  import a_axi_pkg::*;
+  logic clk;
+  logic [15:0] din, dout;
+
+  axi_fifo #(
+    .WIDTH (16)
+  ) u_fifo (
+    .clk_i  (clk),
+    .data_i (din),
+    .data_o (dout)
+  );
+
+  function automatic axi_driver make_drv();
+    return axi_driver::type_id::create(\"drv\", null);
+  endfunction
+
+  initial begin
+    uvm_config_db#(int)::set(null, \"*\", \"bus_speed_key\", 100);
+    run_test(\"axi_smoke_test\");
+  end
+endmodule
+";
+    std::fs::write(&tb_top, tb_src).unwrap();
+
+    let mut c = Client::start_with_opts(&dir, r#"{"useUvmHome":false,"preset":"default"}"#);
+
+    // A. Header-in-package scope inheritance (`MODE_FAST` in `axi_driver.svh` -> `z_types_pkg.sv`)
+    let (ml, mc) = pos(drv_src, "MODE_FAST", 0, 3);
+    let def_mode = c.at("textDocument/definition", &drv_hdr, ml, mc);
+    assert!(def_mode.contains("pkg/z_types_pkg.sv"), "header should inherit owning package imports: {def_mode}");
+
+    // B. Header-in-owner live linting (`cfg_val = cfg_val;` -> `SVL-COR-004` inside `.svh` header!)
+    let open_hdr = format!(
+        r#"{{"textDocument":{{"uri":"file://{}","languageId":"systemverilog","version":1,"text":{}}}}}"#,
+        drv_hdr.display(),
+        json_str(drv_src)
+    );
+    c.notify("textDocument/didOpen", &open_hdr);
+    let hdr_diags = c.diagnostics(&drv_hdr);
+    assert!(hdr_diags.contains("SVL-COR-010"), "expected live lint finding inside opened .svh header: {hdr_diags}");
+
+    // C. Clickable `` `include "axi_driver.svh" `` (`documentLink` + `definition`)
+    let inc_links = c.request(
+        "textDocument/documentLink",
+        &format!(r#"{{"textDocument":{{"uri":"file://{}"}}}}"#, env_pkg_file.display()),
+    );
+    assert!(inc_links.contains("agents/axi_driver.svh"), "documentLink must resolve include: {inc_links}");
+    assert!(inc_links.contains("inc/bus_defs.svh"), "documentLink must resolve bus_defs.svh: {inc_links}");
+    let (il, ic) = pos(env_pkg_src, "axi_driver.svh", 0, 3);
+    let def_inc = c.at("textDocument/definition", &env_pkg_file, il, ic);
+    assert!(def_inc.contains("agents/axi_driver.svh"), "F12 on `include must jump to header: {def_inc}");
+
+    // D. Named parameter `#(.WIDTH(16))` and named port `.data_i(din)` jump to `axi_fifo.sv`
+    let (wl, wc) = pos(tb_src, ".WIDTH", 0, 2);
+    let def_param = c.at("textDocument/definition", &tb_top, wl, wc);
+    assert!(def_param.contains("rtl/axi_fifo.sv") && line_of(&def_param) == vec![1], "param jump failed: {def_param}");
+
+    let (dl, dc) = pos(tb_src, ".data_i", 0, 3);
+    let def_port = c.at("textDocument/definition", &tb_top, dl, dc);
+    assert!(def_port.contains("rtl/axi_fifo.sv") && line_of(&def_port) == vec![4], "port jump failed: {def_port}");
+
+    // E. `axi_driver::type_id::create(...)` jumps to `axi_driver::new`
+    let (cl, cc) = pos(tb_src, "create(\"drv\"", 0, 2);
+    let def_create = c.at("textDocument/definition", &tb_top, cl, cc);
+    assert!(def_create.contains("agents/axi_driver.svh"), "type_id::create jump failed: {def_create}");
+
+    // F. `uvm_config_db` string key jump (`::get` in `axi_driver.svh` -> `::set` in `tb_top.sv`)
+    let (kl, kc) = pos(drv_src, "bus_speed_key", 0, 4);
+    let def_cfg = c.at("textDocument/definition", &drv_hdr, kl, kc);
+    assert!(
+        def_cfg.find("tb/tb_top.sv").unwrap_or(usize::MAX)
+            < def_cfg.find("agents/axi_driver.svh").unwrap_or(usize::MAX),
+        "uvm_config_db::get key should jump to ::set in tb_top.sv first: {def_cfg}"
+    );
+
+    // G. `run_test("axi_smoke_test")` string jump -> `class axi_smoke_test`
+    let (tl, tc) = pos(tb_src, "axi_smoke_test", 0, 4);
+    let def_test = c.at("textDocument/definition", &tb_top, tl, tc);
+    assert!(def_test.contains("pkg/a_axi_pkg.sv"), "run_test string jump failed: {def_test}");
+
+    // H. CodeLens pills (`Included in package a_axi_pkg` on `.svh`, `1 instance` on `axi_fifo.sv`)
+    let hdr_lens =
+        c.request("textDocument/codeLens", &format!(r#"{{"textDocument":{{"uri":"file://{}"}}}}"#, drv_hdr.display()));
+    assert!(hdr_lens.contains("Included in package a_axi_pkg"), "missing owning package CodeLens: {hdr_lens}");
+    let fifo_lens = c
+        .request("textDocument/codeLens", &format!(r#"{{"textDocument":{{"uri":"file://{}"}}}}"#, child_rtl.display()));
+    assert!(fifo_lens.contains("1 instance"), "missing module instance count CodeLens: {fifo_lens}");
+
+    // I. First-class `.f` filelist LSP: `documentLink`, `definition`, and `FL-PATH-001` diagnostics
+    let fl_file = dir.join("sim/top.f");
+    let fl_text = "+incdir+../inc\n../rtl/axi_fifo.sv\n../rtl/missing_ghost.sv\n";
+    let open_fl = format!(
+        r#"{{"textDocument":{{"uri":"file://{}","languageId":"sv-filelist","version":1,"text":{}}}}}"#,
+        fl_file.display(),
+        json_str(fl_text)
+    );
+    c.notify("textDocument/didOpen", &open_fl);
+    let fl_diags = c.diagnostics(&fl_file);
+    assert!(
+        fl_diags.contains("FL-PATH-001") && fl_diags.contains("missing_ghost.sv"),
+        "filelist diag failed: {fl_diags}"
+    );
+    let fl_links = c.request(
+        "textDocument/documentLink",
+        &format!(r#"{{"textDocument":{{"uri":"file://{}"}}}}"#, fl_file.display()),
+    );
+    assert!(fl_links.contains("rtl/axi_fifo.sv"), "filelist documentLink failed: {fl_links}");
+    let fl_def = c.at("textDocument/definition", &fl_file, 1, 8);
+    assert!(fl_def.contains("rtl/axi_fifo.sv"), "filelist F12 definition failed: {fl_def}");
+
+    // J. Custom DVT/Verissimo RPCs (`projectInfo`, `uvmHierarchy`, `waiveFinding`, `initProject`, `lintProject`, `explainRule`)
+    let pinfo = c.request("svlang/projectInfo", "{}");
+    assert!(
+        pinfo.contains(r#""mode":"inferred""#) && pinfo.contains("tb_top") && pinfo.contains("axi_smoke_test"),
+        "{pinfo}"
+    );
+
+    let uvm_tree = c.request("svlang/uvmHierarchy", "{}");
+    assert!(
+        uvm_tree.contains(r#""className":"axi_smoke_test""#)
+            && uvm_tree.contains(r#""className":"axi_env""#)
+            && uvm_tree.contains(r#""className":"axi_agent""#)
+            && uvm_tree.contains(r#""className":"axi_driver""#),
+        "UVM hierarchy failed: {uvm_tree}"
+    );
+
+    let waive_res = c.request(
+        "svlang/waiveFinding",
+        &format!(
+            r#"{{"rule":"SVL-COR-010","uri":"file://{}","line":10,"reason":"intentional test"}}"#,
+            drv_hdr.display()
+        ),
+    );
+    assert!(waive_res.contains(r#""ok":true"#) && dir.join(".svlang-lint/waivers.json").is_file(), "{waive_res}");
+    let hdr_after_waive = c.diagnostics(&drv_hdr);
+    assert!(
+        !hdr_after_waive.contains("SVL-COR-010"),
+        "waiver in waivers.json must clear diagnostic: {hdr_after_waive}"
+    );
+
+    std::fs::write(
+        &tb_top,
+        tb_src.replace("    return axi_driver::type_id::create(\"drv\", null);\n", "    return null;\n"),
+    )
+    .unwrap();
+    let init_res = c.request("svlang/initProject", r#"{"format":"json","writeBaseline":true}"#);
+    assert!(
+        init_res.contains(r#""ok":true"#)
+            && dir.join(".svlang-lint/config.json").is_file()
+            && dir.join("svlang.f").is_file()
+            && dir.join(".svlang-lint/baseline.json").is_file(),
+        "pure-Rust initProject failed: {init_res}"
+    );
+    let generated_fl = std::fs::read_to_string(dir.join("svlang.f")).unwrap();
+    assert!(
+        generated_fl.find("pkg/z_types_pkg.sv").unwrap() < generated_fl.find("pkg/a_axi_pkg.sv").unwrap(),
+        "svlang.f must preserve topological package order: {generated_fl}"
+    );
+
+    let pinfo_after = c.request("svlang/projectInfo", "{}");
+    assert!(pinfo_after.contains(r#""mode":"config""#), "{pinfo_after}");
+
+    let triage = c.request("svlang/lintProject", "{}");
+    assert!(
+        triage.contains(r#""errors":0"#) && triage.contains(r#""warnings":0"#),
+        "post-baseline triage should be clean: {triage}"
+    );
+
+    let explain = c.request("svlang/explainRule", r#"{"rule":"SVL-CON-024"}"#);
+    assert!(explain.contains("SVL-CON-024"), "{explain}");
+
+    let _ = c.request("shutdown", "null");
+    let _ = std::fs::remove_dir_all(&dir);
+}

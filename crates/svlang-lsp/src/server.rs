@@ -19,6 +19,8 @@ pub struct Server {
     libraries: Vec<PathBuf>,
     exclude: Vec<String>,
     open: HashSet<PathBuf>,
+    open_filelists: HashMap<PathBuf, (String, String)>,
+    code_lens_enabled: bool,
     shutdown: bool,
     indexing: Arc<AtomicBool>,
     cancel_index: Arc<AtomicBool>,
@@ -59,6 +61,8 @@ impl Server {
             libraries: Vec::new(),
             exclude: Vec::new(),
             open: HashSet::new(),
+            open_filelists: HashMap::new(),
+            code_lens_enabled: true,
             shutdown: false,
             indexing: Arc::new(AtomicBool::new(false)),
             cancel_index: Arc::new(AtomicBool::new(false)),
@@ -144,6 +148,11 @@ impl Server {
                 let uri = p.at(&["textDocument", "uri"]).as_str()?;
                 let path = uri_to_path(uri);
                 let text = p.at(&["textDocument", "text"]).as_str()?.to_string();
+                if crate::links::is_filelist_path(&path) {
+                    self.open_filelists.insert(path.clone(), (uri.to_string(), text.clone()));
+                    self.publish_filelist_diagnostics(&path, uri, &text);
+                    return None;
+                }
                 self.open.insert(path.clone());
                 if let Some(l) = &self.linter {
                     l.opened(&path, uri, &text);
@@ -159,6 +168,11 @@ impl Server {
                 let path = uri_to_path(uri);
                 // Full sync: the last change holds the whole text.
                 let text = p.get("contentChanges").as_arr().last()?.get("text").as_str()?.to_string();
+                if crate::links::is_filelist_path(&path) {
+                    self.open_filelists.insert(path.clone(), (uri.to_string(), text.clone()));
+                    self.publish_filelist_diagnostics(&path, uri, &text);
+                    return None;
+                }
                 if let Some(l) = &self.linter {
                     l.changed(&path, uri, &text);
                 }
@@ -171,6 +185,14 @@ impl Server {
             "textDocument/didClose" => {
                 let uri = p.at(&["textDocument", "uri"]).as_str()?;
                 let path = uri_to_path(uri);
+                if crate::links::is_filelist_path(&path) {
+                    self.open_filelists.remove(&path);
+                    self.notify(
+                        "textDocument/publishDiagnostics",
+                        obj(vec![("uri", uri.into()), ("diagnostics", Json::Arr(Vec::new()))]),
+                    );
+                    return None;
+                }
                 self.open.remove(&path);
                 if let Some(l) = &self.linter {
                     l.closed(&path, uri);
@@ -216,6 +238,9 @@ impl Server {
                         continue;
                     };
                     let path = uri_to_path(uri);
+                    if crate::links::is_filelist_path(&path) {
+                        continue;
+                    }
                     if self.open.contains(&path) {
                         continue;
                     }
@@ -245,6 +270,28 @@ impl Server {
             "textDocument/documentHighlight" => Some(self.highlights(p)),
             "textDocument/hover" => Some(self.hover(p)),
             "textDocument/completion" => Some(self.completion(p)),
+            "textDocument/documentLink" => {
+                let uri = p.at(&["textDocument", "uri"]).as_str().unwrap_or("");
+                let path = uri_to_path(uri);
+                if !uri.is_empty() && !crate::links::is_filelist_path(&path) {
+                    let _ = self.ensure_file(&path);
+                }
+                let fl_text = self.open_filelists.get(&path).map(|(_, t)| t.as_str());
+                let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+                Some(crate::links::document_links(&ws, uri, fl_text))
+            }
+            "textDocument/codeLens" => {
+                if !self.code_lens_enabled {
+                    return Some(Json::Arr(Vec::new()));
+                }
+                let uri = p.at(&["textDocument", "uri"]).as_str().unwrap_or("");
+                let path = uri_to_path(uri);
+                if !uri.is_empty() && !crate::links::is_filelist_path(&path) {
+                    let _ = self.ensure_file(&path);
+                }
+                let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+                Some(crate::links::code_lenses(&ws, &self.libraries, uri))
+            }
             "textDocument/semanticTokens/full" => {
                 let uri = p.at(&["textDocument", "uri"]).as_str().unwrap_or("");
                 if !uri.is_empty() {
@@ -313,15 +360,108 @@ impl Server {
                 Some(obj(vec![("ok", true.into())]))
             }
             "svlang/setLintOptions" => {
+                if !p.get("codeLens").is_null() {
+                    self.code_lens_enabled = p.get("codeLens").as_bool() != Some(false);
+                }
+                let reload_ws_pp = !p.get("filelists").is_null() || !p.get("includeDirs").is_null();
+                let mut updated_ed = None;
                 if let Some(l) = &self.linter {
                     let trig = p.get("trigger").as_str().map(crate::lint::LintTrigger::from_str);
                     let mut ed = l.editor_options();
                     apply_editor_json(&mut ed, p);
+                    if reload_ws_pp {
+                        updated_ed = Some(ed.clone());
+                    }
                     l.set_options(trig, Some(ed));
+                }
+                if let Some(ed) = updated_ed {
+                    let root = self.default_root();
+                    self.configure_workspace_preprocessor(&root, &ed);
                 }
                 Some(obj(vec![("ok", true.into())]))
             }
             "svlang/status" => Some(self.current_status()),
+            "svlang/projectInfo" => {
+                let root = self.default_root();
+                let ed = self.linter.as_ref().map(|l| l.editor_options()).unwrap_or_default();
+                let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+                Some(crate::project_rpc::project_info(&ws, &self.libraries, &root, &ed, p))
+            }
+            "svlang/initProject" => {
+                let root = self.default_root();
+                let ed = self.linter.as_ref().map(|l| l.editor_options()).unwrap_or_default();
+                let res = {
+                    let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+                    crate::project_rpc::init_project(&ws, &root, &ed, p)
+                };
+                match res {
+                    Ok(json_res) => {
+                        self.configure_workspace_preprocessor(&root, &ed);
+                        if let Some(l) = &self.linter {
+                            l.set_options(None, Some(ed));
+                            l.lint_now();
+                        }
+                        Some(json_res)
+                    }
+                    Err(e) => Some(obj(vec![("ok", false.into()), ("error", e.into())])),
+                }
+            }
+            "svlang/waiveFinding" => {
+                let root = self.default_root();
+                let res = {
+                    let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+                    crate::project_rpc::waive_finding(&ws, &root, p)
+                };
+                match res {
+                    Ok(json_res) => {
+                        if let Some(l) = &self.linter {
+                            l.saved();
+                        }
+                        Some(json_res)
+                    }
+                    Err(e) => Some(obj(vec![("ok", false.into()), ("error", e.into())])),
+                }
+            }
+            "svlang/updateBaseline" => {
+                let root = self.default_root();
+                let ed = self.linter.as_ref().map(|l| l.editor_options()).unwrap_or_default();
+                let res = {
+                    let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+                    crate::project_rpc::update_baseline(&ws, &root, &ed, p)
+                };
+                match res {
+                    Ok(json_res) => {
+                        if let Some(l) = &self.linter {
+                            l.saved();
+                        }
+                        Some(json_res)
+                    }
+                    Err(e) => Some(obj(vec![("ok", false.into()), ("error", e.into())])),
+                }
+            }
+            "svlang/lintProject" => {
+                let root = self.default_root();
+                let ed = self.linter.as_ref().map(|l| l.editor_options()).unwrap_or_default();
+                let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+                match crate::project_rpc::lint_project(&ws, &root, &ed, p) {
+                    Ok(r) => Some(r),
+                    Err(e) => Some(obj(vec![("ok", false.into()), ("error", e.into())])),
+                }
+            }
+            "svlang/uvmHierarchy" => {
+                if let Some(uri) = p.get("activeUri").as_str().filter(|s| !s.is_empty()) {
+                    let path = uri_to_path(uri);
+                    if !crate::links::is_filelist_path(&path) {
+                        let _ = self.ensure_file(&path);
+                    }
+                }
+                let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+                Some(crate::project_rpc::uvm_hierarchy(&ws, &self.libraries, p))
+            }
+            "svlang/explainRule" => match crate::project_rpc::explain_rule(p) {
+                Ok(r) => Some(r),
+                Err(e) => Some(obj(vec![("ok", false.into()), ("error", e.into())])),
+            },
             _ => None,
         }
     }
@@ -386,6 +526,7 @@ impl Server {
         // (`"navigation": false`).
         let nav = opts.get("navigation").as_bool() != Some(false);
         let sem_hl = opts.get("semanticHighlighting").as_bool() != Some(false);
+        self.code_lens_enabled = opts.get("codeLens").as_bool() != Some(false);
         let completion = obj(vec![
             ("triggerCharacters", Json::Arr(vec![".".into(), ":".into(), "`".into(), "$".into()])),
             ("resolveProvider", false.into()),
@@ -406,6 +547,10 @@ impl Server {
             ] {
                 caps.push((c, true.into()));
             }
+            caps.push(("documentLinkProvider", obj(vec![("resolveProvider", false.into())])));
+            if self.code_lens_enabled {
+                caps.push(("codeLensProvider", obj(vec![("resolveProvider", false.into())])));
+            }
             caps.push(("completionProvider", completion));
             if sem_hl {
                 caps.push(("semanticTokensProvider", crate::semantic_tokens::capabilities()));
@@ -424,8 +569,46 @@ impl Server {
         ])
     }
 
+    fn default_root(&self) -> PathBuf {
+        self.roots.first().cloned().or_else(|| std::env::current_dir().ok()).unwrap_or_default()
+    }
+
+    fn publish_filelist_diagnostics(&mut self, path: &Path, uri: &str, text: &str) {
+        let diags_on =
+            self.linter.as_ref().is_some_and(|l| l.editor_options().syntax_diagnostics || l.status().state != "off");
+        let diags = if diags_on { crate::links::filelist_diagnostics(path, text) } else { Vec::new() };
+        self.notify(
+            "textDocument/publishDiagnostics",
+            obj(vec![("uri", uri.into()), ("diagnostics", Json::Arr(diags))]),
+        );
+    }
+
     fn configure_workspace_preprocessor(&self, root: &Path, editor: &svlang_lint::EditorOptions) {
         let mut args: Vec<String> = Vec::new();
+        let editor_first = editor.config_preference.eq_ignore_ascii_case("editorFirst");
+
+        // 1. Pull compile args from repository `.svlang-lint/config.{json,py}` when present.
+        if !editor_first || editor.filelists.is_empty() {
+            let repo_cfg = [
+                ".svlang-lint/config.py",
+                ".svlang-lint/config.json",
+                "svlang_lint_config.py",
+                ".svlang-lint.py",
+                ".svlang-lint.json",
+                "svlang-lint.json",
+            ]
+            .iter()
+            .map(|rel| root.join(rel))
+            .find(|p| p.is_file())
+            .or_else(|| editor.config_path.clone().filter(|p| p.is_file()));
+            if let Some(cfg_file) = repo_cfg {
+                if let Ok(cfg) = svlang_lint::project::Config::load(&cfg_file) {
+                    args.extend(cfg.compile_args);
+                }
+            }
+        }
+
+        // 2. Layer explicit editor `filelists`, `includeDirs`, and `defines`.
         for fl in &editor.filelists {
             let p = Path::new(fl);
             let resolved = if p.is_relative() { root.join(p) } else { p.to_path_buf() };
@@ -445,6 +628,33 @@ impl Server {
                 args.push(format!("+define+{d}"));
             }
         }
+
+        // 3. Zero-config AutoProject fallback: auto-discover `+incdir+` and `.f` defines for single-project roots!
+        let has_inc_or_fl = args.iter().any(|a| a == "-f" || a == "-F" || a.starts_with("+incdir+"));
+        if !has_inc_or_fl && root.is_dir() {
+            let single_proj = is_explicit_project_root(root) || {
+                let roots_buf = [root.to_path_buf()];
+                let (_, over_cap) = Workspace::collect_paths_lockfree(
+                    &roots_buf,
+                    &self.exclude,
+                    1_500,
+                    Some(Instant::now() + Duration::from_millis(30)),
+                );
+                !over_cap
+            };
+            if single_proj {
+                let disc = svlang_lint::init::discover(root, &[]);
+                for inc in disc.include_dir_paths() {
+                    args.push(format!("+incdir+{}", inc.display()));
+                }
+                for def in disc.effective_defines() {
+                    if !editor.defines.iter().any(|ed| ed.trim() == def) {
+                        args.push(format!("+define+{def}"));
+                    }
+                }
+            }
+        }
+
         let mut ws = self.ws.write().unwrap_or_else(|e| e.into_inner());
         if args.is_empty() {
             ws.configure_preprocessor(Vec::new(), Vec::new());
@@ -858,10 +1068,45 @@ impl Server {
     }
 
     fn definition(&self, p: &Json) -> Json {
+        if let Some(uri) = p.at(&["textDocument", "uri"]).as_str() {
+            let path = uri_to_path(uri);
+            if crate::links::is_filelist_path(&path) {
+                let line = p.at(&["position", "line"]).as_u32().unwrap_or(0);
+                let col = p.at(&["position", "character"]).as_u32().unwrap_or(0);
+                let text = self
+                    .open_filelists
+                    .get(&path)
+                    .map(|(_, t)| t.clone())
+                    .or_else(|| std::fs::read_to_string(&path).ok())
+                    .unwrap_or_default();
+                return crate::links::filelist_definition(&path, &text, line, col);
+            }
+        }
         let Some((f, off)) = self.at(p) else {
             return Json::Null;
         };
         let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+        let special = ws.resolve_special_jumps(f, off);
+        if !special.is_empty() {
+            return Json::Arr(
+                special
+                    .into_iter()
+                    .take(50)
+                    .map(|(path, (l0, c0), (l1, c1))| {
+                        obj(vec![
+                            ("uri", path_to_uri(&path).into()),
+                            (
+                                "range",
+                                obj(vec![
+                                    ("start", obj(vec![("line", l0.into()), ("character", c0.into())])),
+                                    ("end", obj(vec![("line", l1.into()), ("character", c1.into())])),
+                                ]),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            );
+        }
         let defs = ws.definitions(f, off);
         Json::Arr(defs.into_iter().take(50).map(|r| location_in(&ws, r)).collect())
     }
@@ -951,6 +1196,20 @@ impl Server {
     }
 
     fn hover(&self, p: &Json) -> Json {
+        if let Some(uri) = p.at(&["textDocument", "uri"]).as_str() {
+            let path = uri_to_path(uri);
+            if crate::links::is_filelist_path(&path) {
+                let line = p.at(&["position", "line"]).as_u32().unwrap_or(0);
+                let col = p.at(&["position", "character"]).as_u32().unwrap_or(0);
+                let text = self
+                    .open_filelists
+                    .get(&path)
+                    .map(|(_, t)| t.clone())
+                    .or_else(|| std::fs::read_to_string(&path).ok())
+                    .unwrap_or_default();
+                return crate::links::filelist_hover(&path, &text, line, col);
+            }
+        }
         let Some((f, off)) = self.at(p) else {
             return Json::Null;
         };
