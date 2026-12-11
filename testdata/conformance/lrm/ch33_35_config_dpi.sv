@@ -10,7 +10,7 @@ module ch35_dpi;
   endfunction
   initial begin
     int t;
-    int v [] = '{1, 2};
+    automatic int v [] = '{1, 2};
     c_sum(v, t);
     c_wait(c_add(t, 1));
   end

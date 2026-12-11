@@ -2436,6 +2436,21 @@ impl<'a> DesignLowerer<'a> {
     ) {
         match root {
             LhsRoot::Local(lid, root_ty) => {
+                if let Some(slot) = self.static_local_bindings.get(&lid).cloned() {
+                    let reach = ctx.local_reach(&mut self.builder, loc);
+                    self.write_symbol_slot(&slot, steps, rhs_val, is_nba, reach, ctx, loc);
+                    if !is_nba {
+                        let refreshed = self.read_symbol_current_in_proc(&slot, ctx, loc);
+                        let new_cval = refreshed.as_packed().and_then(|v| self.builder.const_cval(v).cloned());
+                        for lb in ctx.local_decls.values_mut() {
+                            if lb.id == lid {
+                                lb.cval = new_cval.clone();
+                            }
+                        }
+                        ctx.cur_locals.insert(lid, refreshed);
+                    }
+                    return;
+                }
                 let loc_reach = if ctx.unconditional_lids.contains(&lid) {
                     self.builder.alloc_const(CVal::new(1, false, 1), false, loc)
                 } else {

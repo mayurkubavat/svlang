@@ -68,6 +68,11 @@ struct SdcConstraints {
 [[nodiscard]] Result<SdcConstraints> ParseSdc(std::string_view source,
                                               std::string_view mode_name = "default");
 
+/// Infers a standard timing mode name (`"func"`, `"scan"`, `"mbist"`) from a
+/// source URI stem (e.g., `"constraints/mbist.sdc"` -> `"mbist"`), falling back
+/// to `"default"` for unrecognised stems.
+[[nodiscard]] std::string InferSdcModeFromPath(std::string_view source_uri);
+
 /// Applies parsed SDC constraints onto matching entities in `graph` as OpenUSD-style
 /// multi-apply named overlays (`"sdc.clock:<mode>"`, `"sdc.io_delay:<mode>"`,
 /// `"sdc.exception:<mode>"`) under `LayerPrecedence::kModeOverlay`.

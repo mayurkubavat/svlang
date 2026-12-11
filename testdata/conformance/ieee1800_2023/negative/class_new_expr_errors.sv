@@ -19,7 +19,7 @@ endclass
 
 module class_new_expr_errors_top;
     initial begin
-        box_log log = new();
+        automatic box_log log = new();
         log.append(new(42));
     end
 endmodule

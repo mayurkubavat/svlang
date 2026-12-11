@@ -38,7 +38,8 @@ impl<'a> DesignLowerer<'a> {
     }
 
     pub(crate) fn exec_local_decl(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx) {
-        let _ = self.exec_local_decl_with_fallback(tree_idx, stmt, None, ctx);
+        let allow_static = !ctx.in_initial && ctx.kind != ProcKind::Subroutine;
+        let _ = self.exec_local_decl_with_fallback(tree_idx, stmt, None, allow_static, ctx);
     }
 
     fn exec_local_decl_with_fallback(
@@ -46,6 +47,7 @@ impl<'a> DesignLowerer<'a> {
         tree_idx: usize,
         stmt: NodeId,
         fallback_dt: Option<NodeId>,
+        allow_static: bool,
         ctx: &mut ProcCtx,
     ) -> Option<NodeId> {
         let t = &self.trees[tree_idx];
@@ -56,6 +58,7 @@ impl<'a> DesignLowerer<'a> {
         {
             return None;
         }
+        let is_explicit_static = allow_static && t.kind(stmt) == SyntaxKind::DataDecl && own.contains(&"static");
 
         let explicit_dt = t.child(stmt, SyntaxKind::DataType).or(fallback_dt);
         let decls: Vec<NodeId> = t.children(stmt).filter(|&c| t.kind(c) == SyntaxKind::Declarator).collect();
@@ -125,6 +128,40 @@ impl<'a> DesignLowerer<'a> {
             };
 
             let lid = self.alloc_local_id();
+            if is_explicit_static {
+                let key = (ctx.inst_id, ctx.scope_prefix.clone(), tree_idx, decl);
+                let slot = if let Some(existing) = self.static_local_slots.get(&key) {
+                    existing.clone()
+                } else {
+                    let inst_path = self.design.instance(ctx.inst_id).path.clone();
+                    let full_path = if ctx.scope_prefix.is_empty() {
+                        format!("{inst_path}.$static_{}_{}_{name}", tree_idx, decl.0)
+                    } else {
+                        format!("{inst_path}.{}.$static_{}_{}_{name}", ctx.scope_prefix, tree_idx, decl.0)
+                    };
+                    let Some(new_slot) = self.alloc_type_slot(None, &full_path, &name, &ty, false, None, loc) else {
+                        continue;
+                    };
+                    if let Some(in_n) = init_node {
+                        let mut arena = ExprArena::new();
+                        let mut binder = self.make_proc_binder(ctx, &mut arena);
+                        let eid_opt = binder.bind_assigned(tree_idx, in_n, &ty);
+                        self.flush_expr_diags(binder.diags);
+                        if let Some(eid) = eid_opt {
+                            self.apply_bound_init_to_slot(&arena, eid, &new_slot, &ty);
+                        }
+                    } else {
+                        self.apply_type_defaults_to_slot(ctx.inst_id, &new_slot, &ty, &ctx.scope_prefix);
+                    }
+                    self.static_local_slots.insert(key, new_slot.clone());
+                    new_slot
+                };
+                self.static_local_bindings.insert(lid, slot.clone());
+                let cur_val = self.read_symbol_current_in_proc(&slot, ctx, loc);
+                ctx.cur_locals.insert(lid, cur_val);
+                ctx.local_decls.insert(name, LocalBinding { id: lid, ty, packed_bounds, cval: None });
+                continue;
+            }
             // A variable is in scope in its own initializer (`e_t t = t.first()` asks only
             // for its type); until the initializer is done it has no value.
             if init_node.is_some() {
@@ -276,7 +313,7 @@ impl<'a> DesignLowerer<'a> {
         let mut last_dt: Option<NodeId> = None;
         for init_n in inits {
             if self.trees[tree_idx].kind(init_n) == SyntaxKind::DataDecl {
-                last_dt = self.exec_local_decl_with_fallback(tree_idx, init_n, last_dt, ctx);
+                last_dt = self.exec_local_decl_with_fallback(tree_idx, init_n, last_dt, false, ctx);
             } else {
                 self.exec_expr_stmt(tree_idx, init_n, ctx);
             }

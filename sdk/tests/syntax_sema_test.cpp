@@ -355,7 +355,7 @@ endclass
 
 module top;
   initial begin
-    C c1 = D::new(7);
+    automatic C c1 = D::new(7);
     C c2;
     int arr[];
     c2 = ctor_pkg::P::new(9);
@@ -979,7 +979,7 @@ module t1_top #(parameter int MODE = 0) (
   initial begin
     localparam int LP = `SV_COV_TOGGLE;
     int c_val;
-    string multi = """line1
+    automatic string multi = """line1
 line2""";
     c_val = const'(din) + LP;
     wait_order (e1, e2) $display("%s %0d", multi, c_val); else $display("ooo");
@@ -1517,6 +1517,531 @@ endmodule
   EXPECT_TRUE(std::abs(get_real("SRBACK") - 2.25) < 1e-6);
 }
 
+void TestNegativeClassNewExprContext() {
+  const std::string bad_src = R"sv(
+class box_item;
+  int v;
+  function new(int x = 0);
+    v = x;
+  endfunction
+  static function box_item make_illegal(int x);
+    return new(x);
+  endfunction
+endclass
+
+class box_log;
+  function void append(box_item b);
+  endfunction
+endclass
+
+module new_err_top;
+  initial begin
+    automatic box_log log = new();
+    log.append(new(42));
+  end
+endmodule
+)sv";
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "neg_new.sv", bad_src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions opts;
+  opts.allow_no_modules = true;
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  EXPECT_TRUE(!elab.has_value());
+  EXPECT_TRUE(diags.ErrorCount() == 2u);
+  size_t matched = 0;
+  for (const auto& d : diags.Diagnostics()) {
+    if (d.message.find("IEEE 1800-2023 §8.7") != std::string::npos) {
+      ++matched;
+    }
+  }
+  EXPECT_TRUE(matched == 2u);
+
+  const std::string good_src = R"sv(
+class box_ok;
+  int v;
+  function new(int x = 0);
+    v = x;
+  endfunction
+  static function box_ok make_legal(int x);
+    box_ok b = new(x);
+    return b;
+  endfunction
+endclass
+module new_ok_top;
+  initial begin
+    automatic box_ok a = new(1);
+    box_ok b;
+    b = new(2);
+  end
+endmodule
+)sv";
+  sv::syntax::SourceManager gsm;
+  sv::DiagnosticBag gdiags;
+  auto gunit = sv::syntax::ParseSourceString(gsm, "ok_new.sv", good_src, {}, {}, &gdiags);
+  EXPECT_TRUE(gunit.has_value());
+  if (gunit.has_value()) {
+    sv::sema::ElaborateOptions gopts;
+    gopts.sources = &gsm;
+    gopts.diagnostics = &gdiags;
+    auto gelab = sv::sema::Elaborate(*gunit, gopts);
+    EXPECT_TRUE(gelab.has_value());
+    EXPECT_TRUE(!gdiags.HasErrors());
+  }
+}
+
+void TestNegativeOopOverrideAndCtorChecks() {
+  const std::string bad_src = R"sv(
+class :final SealedCls;
+endclass
+class BadExtendFinal extends SealedCls;
+endclass
+class CycA extends CycB;
+endclass
+class CycB extends CycA;
+endclass
+virtual class OvBase;
+  function void non_virt(); endfunction
+  virtual function void virt_m(); endfunction
+  function :final void locked_m(); endfunction
+  constraint :final c_locked {}
+  constraint c_existing {}
+endclass
+class OvDerived extends OvBase;
+  function :extends void non_virt(); endfunction
+  function :initial void virt_m(); endfunction
+  function void locked_m(); endfunction
+  constraint :extends c_locked {}
+  constraint :initial c_existing {}
+  constraint :extends c_missing {}
+  extern constraint :initial c_ext_mismatch;
+  covergroup extends no_such_cg;
+  endgroup
+endclass
+constraint OvDerived::c_ext_mismatch {}
+class NoBaseDefaultCtor;
+  function new(default);
+  endfunction
+endclass
+)sv";
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  const sv::syntax::FeatureFlags feats{.enable_crv = true, .enable_coverage = true};
+  auto unit = sv::syntax::ParseSourceString(sm, "neg_oop.sv", bad_src, {}, feats, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions opts;
+  opts.allow_no_modules = true;
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  EXPECT_TRUE(!elab.has_value());
+  EXPECT_TRUE(diags.ErrorCount() == 11u);
+
+  auto has_msg = [&](std::string_view needle) {
+    for (const auto& d : diags.Diagnostics()) {
+      if (d.message.find(needle) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+  EXPECT_TRUE(has_msg("cannot extend ':final' class 'SealedCls'"));
+  EXPECT_TRUE(has_msg("circular class inheritance involving 'CycA'"));
+  EXPECT_TRUE(has_msg("':extends' method 'non_virt' does not override"));
+  EXPECT_TRUE(has_msg("':initial' method 'virt_m' cannot override"));
+  EXPECT_TRUE(has_msg("cannot override ':final' method 'locked_m'"));
+  EXPECT_TRUE(has_msg("cannot override ':final' constraint 'c_locked'"));
+  EXPECT_TRUE(has_msg("':initial' constraint 'c_existing' overrides"));
+  EXPECT_TRUE(has_msg("':extends' constraint 'c_missing' does not override"));
+  EXPECT_TRUE(has_msg("unknown base covergroup 'no_such_cg'"));
+  EXPECT_TRUE(
+      has_msg("override specifiers of out-of-block constraint 'OvDerived::c_ext_mismatch'"));
+  EXPECT_TRUE(has_msg("class 'NoBaseDefaultCtor' does not have a super class for 'new(default)'"));
+
+  const std::string good_src = R"sv(
+virtual class GoodBase;
+  function new(int x = 0); endfunction
+  function void nv(); endfunction
+  virtual function void vm(); endfunction
+  constraint c_b {}
+  covergroup cg_b; endgroup
+endclass
+class :final GoodDerived extends GoodBase;
+  function new(default);
+    super.new(default);
+  endfunction
+  function :initial void nv(); endfunction
+  virtual function :extends :final void vm(); endfunction
+  constraint :extends c_b {}
+  extern constraint :initial c_fresh;
+  covergroup extends cg_b; endgroup
+endclass
+constraint :initial GoodDerived::c_fresh {}
+)sv";
+  sv::syntax::SourceManager gsm;
+  sv::DiagnosticBag gdiags;
+  auto gunit = sv::syntax::ParseSourceString(gsm, "ok_oop.sv", good_src, {}, feats, &gdiags);
+  EXPECT_TRUE(gunit.has_value());
+  if (gunit.has_value()) {
+    sv::sema::ElaborateOptions gopts;
+    gopts.allow_no_modules = true;
+    gopts.sources = &gsm;
+    gopts.diagnostics = &gdiags;
+    auto gelab = sv::sema::Elaborate(*gunit, gopts);
+    EXPECT_TRUE(gelab.has_value());
+    EXPECT_TRUE(!gdiags.HasErrors());
+  }
+}
+
+void TestNegativeClauses14_17_24_28_35Checks() {
+  const std::string bad_src = R"sv(
+nettype real real_nt;
+primitive my_buf(output o, input i);
+  table
+    0 : 0;
+    1 : 1;
+  endtable
+endprimitive
+checker chk_bad(input logic clk);
+  real_nt illegal_udnt;
+  int x;
+endchecker
+program prog_bad(input logic clk);
+  logic q;
+  always_comb q = clk;
+endprogram
+module clauses_neg_top(input logic clk);
+  global clocking gcb1 @(posedge clk); input q_in; endclocking
+  global clocking gcb2 @(posedge clk); endclocking
+  logic q_in;
+  initial gcb1.q_in <= 1'b1;
+  chk_bad u_chk(clk);
+  int leak1 = u_chk.x;
+  logic leak2 = prog_bad.q;
+  real_nt rn;
+  wire wn;
+  and g_bad(rn, wn);
+  my_buf u_udp(rn, wn);
+  tran sw_bad(rn, wn);
+  import "DPI" function void bad_dpi_spec();
+  import "DPI-C" pure function void bad_pure_void(output int o);
+  import "DPI-C" function integer bad_ret_integer();
+  int not_a_func;
+  export "DPI-C" function not_a_func;
+endmodule
+)sv";
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "neg_clauses.sv", bad_src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions opts;
+  opts.allow_no_modules = true;
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  EXPECT_TRUE(!elab.has_value());
+  EXPECT_TRUE(diags.ErrorCount() == 14u);
+
+  auto has_msg = [&](std::string_view needle) {
+    for (const auto& d : diags.Diagnostics()) {
+      if (d.message.find(needle) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+  EXPECT_TRUE(has_msg("user-defined nettype 'real_nt' is not allowed in a checker"));
+  EXPECT_TRUE(has_msg("'always_comb' procedure is not allowed inside a program"));
+  EXPECT_TRUE(has_msg("duplicate 'global clocking' declaration in the same scope"));
+  EXPECT_TRUE(has_msg("cannot drive clocking input signal 'gcb1.q_in'"));
+  EXPECT_TRUE(has_msg("hierarchical lookup into checker 'u_chk' is not allowed"));
+  EXPECT_TRUE(has_msg("design element cannot reference program 'prog_bad'"));
+  EXPECT_TRUE(has_msg("gate 'and' terminal cannot connect to user-defined nettype 'real_nt'"));
+  EXPECT_TRUE(has_msg("UDP 'my_buf' terminal cannot connect to user-defined nettype 'real_nt'"));
+  EXPECT_TRUE(has_msg("bidirectional switch 'tran' terminals must have matching nettypes"));
+  EXPECT_TRUE(has_msg("deprecated '\"DPI\"' spec string is not allowed"));
+  EXPECT_TRUE(has_msg("'pure' DPI function cannot have 'void' return type"));
+  EXPECT_TRUE(has_msg("'pure' DPI function cannot have 'output' argument"));
+  EXPECT_TRUE(has_msg("invalid DPI function return type 'integer'"));
+  EXPECT_TRUE(has_msg("'not_a_func' is not a subroutine"));
+
+  const std::string good_src = R"sv(
+nettype real real_nt;
+module clauses_ok_top(input logic clk);
+  default clocking cb @(posedge clk);
+    input q_in;
+    output q_out;
+  endclocking
+  global clocking gcb @(posedge clk); endclocking
+  logic q_in, q_out;
+  initial cb.q_out <= cb.q_in;
+  real_nt rn1, rn2;
+  tran sw_ok(rn1, rn2);
+  import "DPI-C" pure function int c_add(input int a, input int b);
+  export "DPI-C" function sv_ok;
+  function void sv_ok(); endfunction
+endmodule
+)sv";
+  sv::syntax::SourceManager gsm;
+  sv::DiagnosticBag gdiags;
+  auto gunit = sv::syntax::ParseSourceString(gsm, "ok_clauses.sv", good_src, {}, {}, &gdiags);
+  EXPECT_TRUE(gunit.has_value());
+  if (gunit.has_value()) {
+    sv::sema::ElaborateOptions gopts;
+    gopts.sources = &gsm;
+    gopts.diagnostics = &gdiags;
+    auto gelab = sv::sema::Elaborate(*gunit, gopts);
+    EXPECT_TRUE(gelab.has_value());
+    EXPECT_TRUE(!gdiags.HasErrors());
+  }
+}
+
+void TestNegativeImplicitStaticInitChecks() {
+  const std::string bad_src = R"sv(
+class ok_cls_621;
+  int ok_field = 1;
+  function void ok_method();
+    int ok_m = 2;
+    void'(ok_m);
+  endfunction
+  static function void ok_static_method();
+    int ok_sm = 3;
+    void'(ok_sm);
+  endfunction
+  extern function void ok_oob_method();
+endclass
+function void ok_cls_621::ok_oob_method();
+  int ok_oob = 4;
+  void'(ok_oob);
+endfunction
+interface static_if_621;
+  logic ok_if_var = 1'b0;
+  initial begin
+    int bad_if_init = 7;
+    void'(bad_if_init);
+  end
+endinterface
+module automatic auto_mod_621;
+  initial begin
+    int ok_auto_mod = 10;
+    void'(ok_auto_mod);
+  end
+  function int ok_inherited_auto_fn();
+    int ok_iaf = 11;
+    return ok_iaf;
+  endfunction
+  function static int bad_explicit_static_fn();
+    int bad_esf = 6;
+    return bad_esf;
+  endfunction
+endmodule
+module implicit_static_init_top(input logic a, output logic y);
+  int ok_mod_var = 0;
+  function automatic int ok_auto_fn();
+    int ok_af = 1;
+    return ok_af;
+  endfunction
+  task automatic ok_auto_tk();
+    int ok_at = 2;
+    void'(ok_at);
+  endtask
+  function int bad_static_fn();
+    int bad_fn_var = 4;
+    return bad_fn_var;
+  endfunction
+  task bad_static_tk();
+    int bad_tk_var = 5;
+    void'(bad_tk_var);
+  endtask
+  initial begin
+    static int ok_s = 1;
+    automatic int ok_a = 2;
+    localparam int OK_LP = 3;
+    const int ok_c = 4;
+    int ok_uninit;
+    int bad_init_var = 1;
+    for (int i = 0; i < 4; i++) begin
+      ok_uninit = i + ok_s + ok_a + OK_LP + ok_c + bad_init_var;
+    end
+  end
+  always_comb begin
+    int bad_comb_var = 2;
+    y = a ^ bad_comb_var[0];
+  end
+  final begin
+    int bad_final_var = 3;
+    void'(bad_final_var);
+  end
+endmodule
+)sv";
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "neg_621.sv", bad_src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions opts;
+  opts.allow_no_modules = true;
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  EXPECT_TRUE(!elab.has_value());
+  EXPECT_TRUE(diags.ErrorCount() == 7u);
+  auto has_var = [&](std::string_view vname) -> bool {
+    const std::string needle = "variable '" + std::string(vname) + "' with an initializer";
+    for (const auto& d : diags.Diagnostics()) {
+      if (d.message.find(needle) != std::string::npos &&
+          d.message.find("IEEE 1800-2023 §6.21") != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+  EXPECT_TRUE(has_var("bad_if_init"));
+  EXPECT_TRUE(has_var("bad_esf"));
+  EXPECT_TRUE(has_var("bad_fn_var"));
+  EXPECT_TRUE(has_var("bad_tk_var"));
+  EXPECT_TRUE(has_var("bad_init_var"));
+  EXPECT_TRUE(has_var("bad_comb_var"));
+  EXPECT_TRUE(has_var("bad_final_var"));
+}
+
+void TestM1InterfaceNestedClassCrvCorners() {
+  // 1. Positive M1 corners: nested class inside interface with (a) override_super +
+  // crv_nested_rand,
+  //    (b) override_super + crv_foreach_dist, (c) legal new factory arg/ret + crv_foreach_dist.
+  const std::string pos_src = R"sv(
+package m1_test_pkg;
+  class sub_cfg;
+    rand bit [7:0] base;
+    constraint c_base { base[1:0] == 2'b00; }
+  endclass
+  virtual class base_drv;
+    int id;
+    function new(int i = 0); id = i; endfunction
+    virtual function :initial int score(int s); return id + s; endfunction
+  endclass
+endpackage
+interface m1_test_if(input logic clk);
+  import m1_test_pkg::*;
+  logic [7:0] bus_data;
+  class c_nested_rand extends base_drv;
+    rand sub_cfg cfg;
+    rand bit [7:0] addr;
+    constraint c_bind { addr == cfg.base + 8'd4; }
+    function new(int i = 1); super.new(i); cfg = new(); endfunction
+    virtual function :extends int score(int s); return super.score(s) + int'(addr); endfunction
+  endclass
+  class c_foreach_dist extends base_drv;
+    rand bit [7:0] grid[2][2];
+    constraint c_fd {
+      foreach (grid[i, j]) { grid[i][j] dist { 8'h00 := 1, [8'h01:8'h7F] :/ 3, default :/ 1 }; }
+    }
+    function new(int i = 2); super.new(i); endfunction
+    virtual function :extends int score(int s); return super.score(s) + int'(grid[0][0]); endfunction
+  endclass
+  class c_burst;
+    rand bit [7:0] beats[4];
+    constraint c_b { foreach (beats[k]) beats[k] dist { 8'h00 := 1, [8'h01:8'hFF] :/ 2 }; }
+    function new(int t = 0); endfunction
+    static function c_burst make_ok(int t); c_burst b = new(t); return b; endfunction
+    function void take(c_burst o); endfunction
+  endclass
+  c_nested_rand d1 = new(1);
+  c_foreach_dist d2 = new(2);
+endinterface
+module m1_pos_top;
+  logic clk = 1'b0;
+  m1_test_if u_if(clk);
+  initial begin
+    automatic m1_test_if::c_burst b = m1_test_if::c_burst::make_ok(3);
+    b.take(b);
+  end
+endmodule
+)sv";
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const sv::syntax::FeatureFlags feats{.enable_crv = true, .enable_coverage = true};
+    auto unit = sv::syntax::ParseSourceString(sm, "m1_pos.sv", pos_src, {}, feats, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      sv::sema::ElaborateOptions opts;
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*unit, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+    }
+  }
+
+  // 2. Negative M1 corner: `new(...)` in return & call-arg expression context inside an
+  //    interface-nested class combined with `crv_foreach_dist` must emit 2 IEEE §8.7 errors.
+  const std::string neg_src = R"sv(
+interface m1_neg_if;
+  class bad_burst;
+    rand bit [7:0] beats[4];
+    constraint c_dist {
+      foreach (beats[k]) { beats[k] dist { 8'h00 := 1, [8'h01:8'hFF] :/ 3 }; }
+    }
+    function new(int t = 0); endfunction
+    static function bad_burst make_illegal(int t);
+      return new(t);
+    endfunction
+    function void accept_other(bad_burst o); endfunction
+  endclass
+  initial begin
+    automatic bad_burst b = new(1);
+    b.accept_other(new(2));
+  end
+endinterface
+module m1_neg_top;
+  m1_neg_if u_if();
+endmodule
+)sv";
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const sv::syntax::FeatureFlags feats{.enable_crv = true, .enable_coverage = true};
+    auto unit = sv::syntax::ParseSourceString(sm, "m1_neg.sv", neg_src, {}, feats, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      sv::sema::ElaborateOptions opts;
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*unit, opts);
+      EXPECT_TRUE(!elab.has_value());
+      EXPECT_TRUE(diags.ErrorCount() == 2u);
+      size_t matched = 0;
+      for (const auto& d : diags.Diagnostics()) {
+        if (d.message.find("IEEE 1800-2023 §8.7") != std::string::npos) {
+          ++matched;
+        }
+      }
+      EXPECT_TRUE(matched == 2u);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1536,6 +2061,11 @@ int main() {
   TestTier2NegativeSemanticChecks();
   TestProtectDirectivesInterfacesTemplatesAndParamEnums();
   TestRnmNettypeInterconnectWrealAndRealMath();
+  TestNegativeClassNewExprContext();
+  TestNegativeOopOverrideAndCtorChecks();
+  TestNegativeClauses14_17_24_28_35Checks();
+  TestNegativeImplicitStaticInitChecks();
+  TestM1InterfaceNestedClassCrvCorners();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

@@ -1099,6 +1099,28 @@ std::string DumpSdcJson(const SdcConstraints& sdc) {
   return out;
 }
 
+std::string InferSdcModeFromPath(std::string_view source_uri) {
+  const size_t slash = source_uri.find_last_of("/\\");
+  std::string_view base =
+      (slash == std::string_view::npos) ? source_uri : source_uri.substr(slash + 1u);
+  const size_t dot = base.rfind('.');
+  if (dot != std::string_view::npos) {
+    base = base.substr(0u, dot);
+  }
+  std::string lower;
+  lower.reserve(base.size());
+  for (const char ch : base) {
+    lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+  }
+  for (const std::string_view mode : {"func", "scan", "mbist"}) {
+    if (lower == mode || lower.ends_with(std::string("_") + std::string(mode)) ||
+        lower.ends_with(std::string(".") + std::string(mode))) {
+      return std::string(mode);
+    }
+  }
+  return "default";
+}
+
 Status RegisterSdcPlugin(plugin::PluginRegistry& registry) {
   plugin::PluginDescriptor desc;
   desc.manifest = plugin::PluginManifest{
@@ -1117,7 +1139,8 @@ Status RegisterSdcPlugin(plugin::PluginRegistry& registry) {
   desc.on_frontend = [](spine::DesignGraph& graph, std::string_view source_uri,
                         std::string_view content, const CancellationToken& cancel) -> Status {
     SV_RETURN_IF_ERROR(cancel.Check("svlang.frontend.sdc"));
-    SV_ASSIGN_OR_RETURN(const SdcConstraints sdc, ParseSdc(content));
+    const std::string mode = InferSdcModeFromPath(source_uri);
+    SV_ASSIGN_OR_RETURN(const SdcConstraints sdc, ParseSdc(content, mode));
     return ApplySdcOverlay(graph, sdc, source_uri, cancel);
   };
   return registry.RegisterPlugin(std::move(desc));

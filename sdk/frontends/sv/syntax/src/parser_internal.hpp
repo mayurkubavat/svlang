@@ -210,10 +210,10 @@ class Parser {
   [[nodiscard]] bool IsDriveStrengthAhead() const noexcept;
   Status TrySkipDriveStrength();
   [[nodiscard]] bool IsSwitchOrPullPrimitiveAhead() const noexcept;
-  Status ParseSwitchOrPullInstDecl();
+  Status ParseSwitchOrPullInstDecl(std::vector<ModuleItem>& items);
   Status ParseGenerateCase(std::vector<ModuleItem>& items);
   Status ParseConfigDecl();
-  void SkipOptionalOverrideSpecifiers() noexcept;
+  void ParseOptionalOverrideSpecifiers(OverrideSpecifiers& out) noexcept;
   Result<std::string> ParseSolveVarRef();
   Result<SvaPropertyExpr> ParseSvaPropertyExpr();
   Status ParseSvaNamedDecl(std::vector<ModuleItem>& items);

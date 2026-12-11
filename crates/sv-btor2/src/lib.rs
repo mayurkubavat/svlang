@@ -51,7 +51,8 @@
 //!   it and, where the data leaves it alone, what it held at the end of the step before (a
 //!   state named `<prefix>_latch_<n>`). A latch whose value depends on itself within a
 //!   step, through its own data or through another latch, is rejected;
-//! - an asynchronous reset acts synchronously (`next = reset ? value : next`);
+//! - an asynchronous reset acts on the next model step (`next = reset ? value : ...`),
+//!   even when the register's clock has no active edge in that step;
 //! - `(* anyconst *)` holds one free value for the whole trace, `(* anyseq *)`,
 //!   cut points, black-box outputs and undriven bits are free on every step;
 //! - an X or Z bit of a constant (`'x`, an out-of-range read) is any value:
@@ -1408,34 +1409,37 @@ impl<'n> Writer<'n> {
                 self.line(format!("init {srt} {s} {c}"));
             }
             let mut n = self.value(st.next)?;
+            if let Some(f) = self.fire(st.clock) {
+                n = self.ite(f, n, s);
+            }
             if let Some(r) = st.async_reset {
                 let sig = self.value(r.signal)?;
                 let sig = self.bool(sig);
                 let on = if r.active_high { sig } else { self.un("not", sig) };
                 let val = self.value(r.value)?;
                 n = self.ite(on, val, n);
-            }
-            if let Some(f) = self.fire(st.clock) {
-                n = self.ite(f, n, s);
             }
             let srt = self.sort(st.width);
             self.pending.push((srt, s, n));
         }
         // A register on a computed clock: it keeps its value of this step, and its data of
-        // this step (an asynchronous reset acts as part of the data, as for any register).
+        // this step; an asynchronous reset overrides both so the reset takes effect on the
+        // next step even when the computed clock has no edge.
         for i in 0..self.computed_regs.len() {
             let (sidx, before, data, value) = self.computed_regs[i];
             let st = &nl.states[sidx];
             let mut n = self.value(st.next)?;
+            let mut held = value;
             if let Some(r) = st.async_reset {
                 let sig = self.value(r.signal)?;
                 let sig = self.bool(sig);
                 let on = if r.active_high { sig } else { self.un("not", sig) };
                 let val = self.value(r.value)?;
                 n = self.ite(on, val, n);
+                held = self.ite(on, val, held);
             }
             let srt = self.sort(st.width);
-            self.pending.push((srt, before, value));
+            self.pending.push((srt, before, held));
             self.pending.push((srt, data, n));
         }
         // Memory writes: later ports win.

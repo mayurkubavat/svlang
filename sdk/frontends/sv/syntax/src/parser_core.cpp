@@ -195,6 +195,7 @@ Result<CompilationUnit> Parser::ParseCompilationUnitImpl(Timescale timescale) {
       Advance();
       SV_ASSIGN_OR_RETURN(std::string pname, ExpectIdent("primitive name"));
       ModuleDecl udp;
+      udp.is_primitive = true;
       udp.name = std::move(pname);
       udp.loc = pstart.loc;
       if (Match(TokenKind::kLParen)) {
@@ -329,13 +330,17 @@ Result<PackageDecl> Parser::ParsePackageDecl() {
   const SpanAnchor start = MarkSpan();
   const Token kw = Advance();  // 'package'
   // Optional `automatic` / `static` lifetime qualifier on package.
-  if (Check(TokenKind::kKwAutomatic) || Check(TokenKind::kKwStatic)) {
-    Advance();
+  bool pkg_is_automatic = false;
+  if (Match(TokenKind::kKwAutomatic)) {
+    pkg_is_automatic = true;
+  } else {
+    (void)Match(TokenKind::kKwStatic);
   }
   SV_ASSIGN_OR_RETURN(std::string name, ExpectIdent("package name"));
   SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
 
   PackageDecl pkg;
+  pkg.is_automatic = pkg_is_automatic;
   pkg.name = std::move(name);
   pkg.loc = kw.loc;
 
@@ -381,8 +386,10 @@ Result<ModuleDecl> Parser::ParseModuleDecl() {
   mod.is_program = kw.Is(TokenKind::kKwProgram);
   mod.loc = kw.loc;
 
-  if (Check(TokenKind::kKwStatic) || Check(TokenKind::kKwAutomatic)) {
-    Advance();
+  if (Match(TokenKind::kKwAutomatic)) {
+    mod.is_automatic = true;
+  } else {
+    (void)Match(TokenKind::kKwStatic);
   }
   SV_ASSIGN_OR_RETURN(mod.name, ExpectIdent("module/interface name"));
 
@@ -907,7 +914,7 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
     return ParseConcurrentAssertDecl(items, lbl);
   }
   if (IsSwitchOrPullPrimitiveAhead()) {
-    return ParseSwitchOrPullInstDecl();
+    return ParseSwitchOrPullInstDecl(items);
   }
 
   // Variable / net declaration starting with qualifier or built-in type.

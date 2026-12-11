@@ -554,6 +554,11 @@ class RdlParser {
         continue;
       }
 
+      if (Peek().kind == TokenKind::kIdent && Peek().text == "regfile") {
+        SV_RETURN_IF_ERROR(ParseRegFileDeclInMap(default_regwidth, next_offset, map));
+        continue;
+      }
+
       if (Peek().kind == TokenKind::kIdent && Peek().text == "field") {
         SV_RETURN_IF_ERROR(ParseTopLevelFieldType());
         continue;
@@ -632,6 +637,79 @@ class RdlParser {
     }
 
     return ParseRegInstances(tmpl, next_offset, map);
+  }
+
+  Status ParseRegFileDeclInMap(uint32_t default_regwidth, uint64_t& next_offset, RdlAddrMap& map) {
+    Consume();  // `regfile`
+    if (Peek().kind == TokenKind::kIdent) {
+      Consume();  // Optional regfile type name
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kLBrace, "'{' to start regfile body"));
+    RdlAddrMap sub_map;
+    uint64_t sub_next = 0u;
+    uint32_t rf_regwidth = default_regwidth;
+    while (!AtEnd() && Peek().kind != TokenKind::kRBrace) {
+      if (Match(TokenKind::kSemi)) {
+        continue;
+      }
+      if (Peek().kind == TokenKind::kIdent && Peek().text == "reg") {
+        SV_RETURN_IF_ERROR(ParseRegDeclInMap(rf_regwidth, sub_next, sub_map));
+        continue;
+      }
+      if (Peek().kind == TokenKind::kIdent && Peek().text == "regfile") {
+        SV_RETURN_IF_ERROR(ParseRegFileDeclInMap(rf_regwidth, sub_next, sub_map));
+        continue;
+      }
+      if (Peek().kind == TokenKind::kIdent && reg_types_.contains(Peek().text)) {
+        const std::string type_name = Consume().text;
+        const RdlRegister& tmpl = reg_types_.at(type_name);
+        SV_RETURN_IF_ERROR(ParseRegInstances(tmpl, sub_next, sub_map));
+        continue;
+      }
+      SkipUntilSemi();
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}' to close regfile body"));
+    if (Match(TokenKind::kSemi)) {
+      return OkStatus();
+    }
+    while (true) {
+      if (Peek().kind != TokenKind::kIdent) {
+        return Fail("expected regfile instance name");
+      }
+      const std::string rf_inst = Consume().text;
+      uint64_t rf_base = next_offset;
+      bool has_explicit_offset = false;
+      while (!AtEnd() && Peek().kind != TokenKind::kSemi && Peek().kind != TokenKind::kComma) {
+        if (Match(TokenKind::kAt)) {
+          if (Peek().kind != TokenKind::kInt) {
+            return Fail("expected integer offset after '@' on regfile");
+          }
+          rf_base = Consume().int_val;
+          has_explicit_offset = true;
+        } else {
+          Consume();
+        }
+      }
+      uint64_t max_end = rf_base;
+      for (const RdlRegister& r : sub_map.registers) {
+        RdlRegister copy = r;
+        copy.name = sv::Format("{}_{}", rf_inst, r.name);
+        copy.offset = rf_base + r.offset;
+        const uint64_t rbytes =
+            std::max<uint64_t>(1u, (static_cast<uint64_t>(copy.width_bits) + 7u) / 8u);
+        max_end = std::max(max_end, copy.offset + rbytes);
+        map.registers.push_back(std::move(copy));
+      }
+      if (!has_explicit_offset || max_end > next_offset) {
+        next_offset = max_end;
+      }
+      if (Match(TokenKind::kComma)) {
+        continue;
+      }
+      break;
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kSemi, "';' after regfile instantiation"));
+    return OkStatus();
   }
 
   Status ParseRegInstances(const RdlRegister& tmpl, uint64_t& next_offset, RdlAddrMap& map) {
@@ -1475,10 +1553,74 @@ bool IsXmlSource(std::string_view source_uri, std::string_view content) noexcept
 
 }  // namespace
 
+Status ValidateRdlAddrMap(const RdlAddrMap& map) {
+  for (const RdlRegister& reg : map.registers) {
+    if (reg.width_bits == 0u) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kCompile,
+                      sv::Format("register '{}' in '{}' has zero bit width", reg.name, map.name)));
+    }
+    for (size_t i = 0; i < reg.fields.size(); ++i) {
+      const RdlField& fi = reg.fields[i];
+      if (fi.lsb > fi.msb) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kCompile,
+                        sv::Format("field '{}' in register '{}' has inverted bit slice [{}:{}]",
+                                   fi.name, reg.name, fi.msb, fi.lsb)));
+      }
+      if (fi.msb >= reg.width_bits) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kCompile,
+                        sv::Format("field '{}' [{}:{}] exceeds register '{}' width ({} bits)",
+                                   fi.name, fi.msb, fi.lsb, reg.name, reg.width_bits)));
+      }
+      for (size_t j = i + 1u; j < reg.fields.size(); ++j) {
+        const RdlField& fj = reg.fields[j];
+        if (fi.lsb <= fj.msb && fj.lsb <= fi.msb) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kCompile,
+              sv::Format("register '{}' has overlapping fields '{}' [{}:{}] and '{}' [{}:{}]",
+                         reg.name, fi.name, fi.msb, fi.lsb, fj.name, fj.msb, fj.lsb)));
+        }
+      }
+    }
+  }
+
+  for (size_t i = 0; i < map.registers.size(); ++i) {
+    const RdlRegister& ri = map.registers[i];
+    const uint64_t bytes_i =
+        std::max<uint64_t>(1u, (static_cast<uint64_t>(ri.width_bits) + 7u) / 8u);
+    const uint64_t span_i = bytes_i - 1u;
+    const uint64_t end_i = (ri.offset <= std::numeric_limits<uint64_t>::max() - span_i)
+                               ? (ri.offset + span_i)
+                               : std::numeric_limits<uint64_t>::max();
+    for (size_t j = i + 1u; j < map.registers.size(); ++j) {
+      const RdlRegister& rj = map.registers[j];
+      const uint64_t bytes_j =
+          std::max<uint64_t>(1u, (static_cast<uint64_t>(rj.width_bits) + 7u) / 8u);
+      const uint64_t span_j = bytes_j - 1u;
+      const uint64_t end_j = (rj.offset <= std::numeric_limits<uint64_t>::max() - span_j)
+                                 ? (rj.offset + span_j)
+                                 : std::numeric_limits<uint64_t>::max();
+      if (ri.offset <= end_j && rj.offset <= end_i) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kCompile,
+            sv::Format("address map '{}' has overlapping register offsets: '{}' @ {} ({}B) "
+                       "collides with '{}' @ {} ({}B)",
+                       map.name, ri.name, ri.offset, bytes_i, rj.name, rj.offset, bytes_j)));
+      }
+    }
+  }
+
+  return OkStatus();
+}
+
 Result<RdlAddrMap> ParseSystemRdl(std::string_view source) {
   SV_ASSIGN_OR_RETURN(std::vector<Token> tokens, LexRdl(source));
   RdlParser parser(std::move(tokens));
-  return parser.ParseTop();
+  SV_ASSIGN_OR_RETURN(RdlAddrMap map, parser.ParseTop());
+  SV_RETURN_IF_ERROR(ValidateRdlAddrMap(map));
+  return map;
 }
 
 Result<RdlAddrMap> ParseIpXactXml(std::string_view xml_source) {
@@ -1552,6 +1694,7 @@ Result<RdlAddrMap> ParseIpXactXml(std::string_view xml_source) {
         ParseIpXactRegisterContainer(*block, offset_bias, block_width, next_offset, map));
   }
 
+  SV_RETURN_IF_ERROR(ValidateRdlAddrMap(map));
   return map;
 }
 
@@ -1562,6 +1705,7 @@ Status IngestRdlToGraph(spine::DesignGraph& graph, const RdlAddrMap& map,
     return std::unexpected(
         Error::Make(ErrorCode::kInvalidOption, "cannot ingest RdlAddrMap with empty name"));
   }
+  SV_RETURN_IF_ERROR(ValidateRdlAddrMap(map));
 
   EntityId root = graph.FindByPath("/").value_or(EntityId::Invalid());
   if (!root.IsValid()) {

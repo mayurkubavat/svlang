@@ -131,6 +131,8 @@ pub enum SysFunc {
     Bits,
     /// `$countones(x)`
     CountOnes,
+    /// `$countbits(x, c1 [, c2, ...])`
+    CountBits,
     /// `$onehot(x)`
     OneHot,
     /// `$onehot0(x)`
@@ -4033,6 +4035,44 @@ impl<'a> ExprBinder<'a> {
                 );
                 Some(self.apply_ctx(id, ctx, ctx.is_some(), loc))
             }
+            "$countbits" => {
+                if slots.len() < 2 {
+                    self.err(loc, format!("$countbits expects at least 2 arguments, got {}", slots.len()));
+                    return None;
+                }
+                let a0 = pos_arg(0)?;
+                let inner = self.bind_self(tree_idx, a0)?;
+                if self.arena.get(inner).ty.integral_shape().is_none() {
+                    self.err(loc, "first argument of $countbits must be integral/packed");
+                    return None;
+                }
+                let ctrl_ty = RtlType::Integral { width: 1, signed: false, four_state: true };
+                let mut args = Vec::with_capacity(slots.len());
+                args.push(inner);
+                for i in 1..slots.len() {
+                    let ai = pos_arg(i)?;
+                    let ctrl = self.bind_assigned(tree_idx, ai, &ctrl_ty)?;
+                    args.push(ctrl);
+                }
+                let cval = if let Some(expr_cv) = &self.arena.get(inner).cval {
+                    let mut ctrl_bits = Vec::with_capacity(args.len() - 1);
+                    let mut all_const = true;
+                    for &ca in &args[1..] {
+                        if let Some(ccv) = &self.arena.get(ca).cval {
+                            ctrl_bits.push(ccv.bit_state(0));
+                        } else {
+                            all_const = false;
+                            break;
+                        }
+                    }
+                    all_const.then(|| eval_countbits(expr_cv, &ctrl_bits))
+                } else {
+                    None
+                };
+                let ret_ty = RtlType::Integral { width: 32, signed: true, four_state: false };
+                let id = self.arena.alloc(ExprKind::SysCall { func: SysFunc::CountBits, args }, ret_ty, cval, loc);
+                Some(self.apply_ctx(id, ctx, ctx.is_some(), loc))
+            }
             "$countones" | "$onehot" | "$onehot0" | "$isunknown" => {
                 if slots.len() != 1 {
                     self.err(loc, format!("{name} expects 1 argument, got {}", slots.len()));
@@ -4980,6 +5020,35 @@ fn query_type_bounds(ty: &RtlType, packed_1d: Option<(i128, i128)>, dim_num: usi
         _ if ty.is_packed() && idx == 0 => Some(packed_1d.unwrap_or(((ty.bit_width()? as i128) - 1, 0))),
         _ => None,
     }
+}
+
+fn eval_countbits(cv: &CVal, ctrls: &[BitState]) -> CVal {
+    let mut want_zero = false;
+    let mut want_one = false;
+    let mut want_x = false;
+    let mut want_z = false;
+    for &b in ctrls {
+        match b {
+            BitState::Zero => want_zero = true,
+            BitState::One => want_one = true,
+            BitState::X => want_x = true,
+            BitState::Z => want_z = true,
+        }
+    }
+    let w = cv.w.max(1);
+    let mut count = 0i128;
+    for i in 0..w {
+        let hit = match cv.bit_state(i) {
+            BitState::Zero => want_zero,
+            BitState::One => want_one,
+            BitState::X => want_x,
+            BitState::Z => want_z,
+        };
+        if hit {
+            count += 1;
+        }
+    }
+    CVal::new(32, true, count)
 }
 
 fn eval_bit_sysfunc(func: SysFunc, cv: &CVal) -> CVal {

@@ -108,6 +108,7 @@ struct ResolvedType {
   bool four_state = true;
   bool is_shortreal = false;        ///< True for 32-bit IEEE-754 `shortreal`.
   bool is_user_nettype = false;     ///< True for IEEE 1800-2023 §6.6.7 user-defined `nettype`.
+  std::string user_nettype_name;    ///< Declared `nettype` name (e.g., `"real_nt"`).
   std::string nettype_resolve_fn;   ///< Optional `with [pkg::]resolve_fn` resolution function.
   std::string nettype_resolve_pkg;  ///< Optional package qualifier for `nettype_resolve_fn`.
   bool is_union = false;
@@ -267,5 +268,12 @@ struct ElaboratedDesign {
 /// must outlive the returned `ElaboratedDesign`.
 [[nodiscard]] Result<ElaboratedDesign> Elaborate(const CompilationUnit& unit,
                                                  const ElaborateOptions& options = {});
+
+/// Checks IEEE 1800-2023 §6.21 across `unit`: variable declarations with inline initializers
+/// inside a static procedural block, task, or function must explicitly specify `static` or
+/// `automatic` lifetime. Emits diagnostics into `diags` (filtered to `filter_file_id` when
+/// non-zero).
+void CheckImplicitStaticInit(const CompilationUnit& unit, DiagnosticBag& diags,
+                             uint32_t filter_file_id = 0);
 
 }  // namespace sv::sema

@@ -126,16 +126,17 @@ Status Parser::ParseModportDecl(std::vector<ModuleItem>& items) {
 
 Status Parser::ParseClockingDecl(std::vector<ModuleItem>& items) {
   const SourceLoc loc = Peek().loc;
-  const bool is_default =
-      Match(TokenKind::kKwDefault) || (CheckIdentKw("global") && (Advance(), true));
+  const bool is_default = Match(TokenKind::kKwDefault);
+  const bool is_global = !is_default && CheckIdentKw("global") && (Advance(), true);
   SV_RETURN_IF_ERROR(Expect(TokenKind::kKwClocking, "'clocking'"));
 
   ClockingDecl cb;
   cb.loc = loc;
   cb.is_default = is_default;
+  cb.is_global = is_global;
 
   // Handle `default clocking cb_name;` or `default clocking bus.cb_name;` reference form!
-  if (is_default && Check(TokenKind::kIdent) &&
+  if ((is_default || is_global) && Check(TokenKind::kIdent) &&
       (Peek(1).Is(TokenKind::kSemicolon) || Peek(1).Is(TokenKind::kDot))) {
     cb.is_default_ref = true;
     std::string first = Advance().text;

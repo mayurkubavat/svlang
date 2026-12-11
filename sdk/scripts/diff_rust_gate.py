@@ -7,8 +7,8 @@ Runs both frontends across:
   2. `testdata/conformance/{lrm,ieee1800_2023/positive}/*.sv` — checked against the
      exact known-gap ratchet manifest `testdata/conformance/ieee1800_2023/known_gaps.json`
      so any new regression fails immediately and newly fixed gaps prompt tightening.
-  3. `testdata/conformance/ieee1800_2023/negative/struct_union_default_init_errors.sv` —
-     must be rejected by both frontends.
+  3. `testdata/conformance/ieee1800_2023/negative/*.sv` —
+     every negative conformance suite must be rejected by both frontends.
 """
 
 from __future__ import annotations
@@ -152,11 +152,11 @@ def run_conformance_suite(cpp_bin: Path, rust_bin: Path) -> int:
             trivia_fail += 1
             errors.append(f"  [TRIVIA] {rel}: {r_triv.stderr.strip()}")
 
-    # Negative conformance checks required on both frontends.
-    neg_files = [
-        conf_dir / "ieee1800_2023/negative/struct_union_default_init_errors.sv",
-        conf_dir / "ieee1800_2023/negative/semantic_gaps_2023.sv",
-    ]
+    # Negative conformance checks required on both frontends (all 5/5 suites).
+    neg_files = sorted((conf_dir / "ieee1800_2023/negative").glob("*.sv"))
+    if not neg_files:
+        regressions += 1
+        errors.append("  [NEG] no negative conformance files found")
     for neg_file in neg_files:
         for label, cmd in [
             ("C++", [str(cpp_bin), "check", "--allow-no-modules", str(neg_file)]),

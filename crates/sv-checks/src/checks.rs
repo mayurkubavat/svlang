@@ -1014,6 +1014,9 @@ impl Ctx<'_> {
                 } else if own.iter().any(|k| BUILTIN_NET_KWS.contains(k)) {
                     self.check_builtin_net_type(t, n, parent, &mut err);
                 }
+                if t.kind(n) == DataDecl {
+                    self.check_implicit_static_init(t, n, parent, &mut err);
+                }
             }
             LoopStmt | ConstraintItem if toks(t, n).first() == Some(&"foreach") => {
                 self.check_foreach_decl(t, n, &mut err);
@@ -1184,6 +1187,105 @@ impl Ctx<'_> {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// IEEE 1800-2023 §6.21: a variable declaration with an inline initializer
+    /// inside a static procedural block, task, or function must explicitly
+    /// declare its lifetime (`static` or `automatic`).
+    fn check_implicit_static_init(&self, t: &Tree, n: NodeId, parent: &[u32], err: &mut impl FnMut(NodeId, String)) {
+        let own = toks(t, n);
+        if own.iter().any(|&k| {
+            matches!(
+                k,
+                "static"
+                    | "automatic"
+                    | "const"
+                    | "input"
+                    | "output"
+                    | "inout"
+                    | "ref"
+                    | "typedef"
+                    | "parameter"
+                    | "localparam"
+                    | "interconnect"
+            ) || BUILTIN_NET_KWS.contains(&k)
+        }) {
+            return;
+        }
+        if t.child(n, DataType).is_some_and(|dt| first_tok(t, dt) == Some("const")) {
+            return;
+        }
+        let init_decls: Vec<NodeId> =
+            t.children(n).filter(|&c| t.kind(c) == Declarator && toks(t, c).contains(&"=")).collect();
+        if init_decls.is_empty() {
+            return;
+        }
+        let Some(p0) = up(parent, n) else { return };
+        if matches!(t.kind(p0), LoopStmt | DataType | TypedefDecl) {
+            return;
+        }
+        let mut in_proc_or_sub = false;
+        let mut explicit_sub_static = false;
+        let mut cur = Some(p0);
+        while let Some(a) = cur {
+            match t.kind(a) {
+                DataType | TypedefDecl | GenerateBlock => {
+                    if !in_proc_or_sub {
+                        return;
+                    }
+                }
+                ProceduralBlock => {
+                    in_proc_or_sub = true;
+                }
+                FunctionDecl | TaskDecl => {
+                    in_proc_or_sub = true;
+                    if t.child(a, Name).is_some_and(|nm| t.bare_text(nm).contains("::")) {
+                        return;
+                    }
+                    let sub_toks = toks(t, a);
+                    if sub_toks.contains(&"automatic") {
+                        return;
+                    }
+                    if sub_toks.contains(&"static") {
+                        explicit_sub_static = true;
+                    }
+                }
+                ClassDecl | CovergroupDecl => {
+                    return;
+                }
+                ModuleDecl | InterfaceDecl | ProgramDecl | PackageDecl | CheckerDecl => {
+                    if !in_proc_or_sub {
+                        return;
+                    }
+                    if !explicit_sub_static && toks(t, a).contains(&"automatic") {
+                        return;
+                    }
+                    for d in init_decls {
+                        let nm = name_of(t, d);
+                        err(
+                            d,
+                            format!(
+                                "variable '{nm}' with an initializer in a static procedural context must explicitly specify 'static' or 'automatic' lifetime (IEEE 1800-2023 §6.21)"
+                            ),
+                        );
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            cur = up(parent, a);
+        }
+        if in_proc_or_sub {
+            for d in init_decls {
+                let nm = name_of(t, d);
+                err(
+                    d,
+                    format!(
+                        "variable '{nm}' with an initializer in a static procedural context must explicitly specify 'static' or 'automatic' lifetime (IEEE 1800-2023 §6.21)"
+                    ),
+                );
             }
         }
     }

@@ -605,6 +605,10 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
                     SysFunc::CountOnes => {
                         Some(ObjVal::Packed(builder.alloc_op(NetOp::CountOnes, vec![a0], 32, true, false, loc)))
                     }
+                    SysFunc::CountBits => {
+                        let res = self.lower_countbits(builder, a0, &args[1..], loc)?;
+                        Some(ObjVal::Packed(res))
+                    }
                     SysFunc::OneHot => {
                         Some(ObjVal::Packed(builder.alloc_op(NetOp::OneHot, vec![a0], 1, false, false, loc)))
                     }
@@ -724,6 +728,139 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
                 }
             },
         }
+    }
+
+    fn lower_countbits(
+        &mut self,
+        builder: &mut NetBuilder,
+        a0: ValueId,
+        ctrl_args: &[ExprId],
+        loc: Loc,
+    ) -> Option<ValueId> {
+        let (aw, asgn, afour) = builder.node_shape(a0);
+        let mut want_zero = false;
+        let mut want_one = false;
+        let mut want_x = false;
+        let mut want_z = false;
+        let mut dyn_ctrls: Vec<ValueId> = Vec::new();
+
+        for &ca in ctrl_args {
+            if let Some(ccv) = &self.arena.get(ca).cval {
+                match ccv.bit_state(0) {
+                    sv_semantic::BitState::Zero => want_zero = true,
+                    sv_semantic::BitState::One => want_one = true,
+                    sv_semantic::BitState::X => want_x = true,
+                    sv_semantic::BitState::Z => want_z = true,
+                }
+            } else {
+                let cv = self.lower_packed(builder, ca)?;
+                let bit0 = extract_lsb_bit0(builder, cv, loc);
+                if let Some(ccv) = builder.const_cval(bit0) {
+                    match ccv.bit_state(0) {
+                        sv_semantic::BitState::Zero => want_zero = true,
+                        sv_semantic::BitState::One => want_one = true,
+                        sv_semantic::BitState::X => want_x = true,
+                        sv_semantic::BitState::Z => want_z = true,
+                    }
+                } else {
+                    dyn_ctrls.push(bit0);
+                }
+            }
+        }
+
+        if !self.config.allow_four_state_ops {
+            if (want_x || want_z) && !self.config.isunknown_is_false {
+                builder.unsup(loc, "$countbits with x/z control bit requires allow_four_state_ops");
+                return None;
+            }
+            if dyn_ctrls.is_empty() {
+                return Some(match (want_zero, want_one) {
+                    (false, false) => builder.alloc_const(CVal::new(32, true, 0), false, loc),
+                    (false, true) => builder.alloc_op(NetOp::CountOnes, vec![a0], 32, true, false, loc),
+                    (true, false) => {
+                        let inv = builder.alloc_op(NetOp::Not, vec![a0], aw, asgn, afour, loc);
+                        builder.alloc_op(NetOp::CountOnes, vec![inv], 32, true, false, loc)
+                    }
+                    (true, true) => builder.alloc_const(CVal::new(32, true, i128::from(aw)), false, loc),
+                });
+            }
+            // Dynamic control bits in 2-state mode: each 1-bit control selects either `1` or `0`.
+            let mut has_one = builder.alloc_const(CVal::new(1, false, i128::from(want_one)), false, loc);
+            let mut has_zero = builder.alloc_const(CVal::new(1, false, i128::from(want_zero)), false, loc);
+            for c in dyn_ctrls {
+                if !want_one {
+                    has_one = builder.alloc_or1(has_one, c, loc);
+                }
+                if !want_zero {
+                    let nc = builder.alloc_not1(c, loc);
+                    has_zero = builder.alloc_or1(has_zero, nc, loc);
+                }
+            }
+            let zero_c = builder.alloc_const(CVal::new(32, true, 0), false, loc);
+            let cnt_ones = builder.alloc_op(NetOp::CountOnes, vec![a0], 32, true, false, loc);
+            let inv = builder.alloc_op(NetOp::Not, vec![a0], aw, asgn, afour, loc);
+            let cnt_zeros = builder.alloc_op(NetOp::CountOnes, vec![inv], 32, true, false, loc);
+            let part_one = builder.alloc_op(NetOp::Mux, vec![has_one, cnt_ones, zero_c], 32, true, false, loc);
+            let part_zero = builder.alloc_op(NetOp::Mux, vec![has_zero, cnt_zeros, zero_c], 32, true, false, loc);
+            return Some(builder.alloc_op(NetOp::Add, vec![part_one, part_zero], 32, true, false, loc));
+        }
+
+        // 4-state mode (`allow_four_state_ops = true`).
+        if !want_x && !want_z && dyn_ctrls.is_empty() {
+            return Some(match (want_zero, want_one) {
+                (false, false) => builder.alloc_const(CVal::new(32, true, 0), false, loc),
+                (false, true) => builder.alloc_op(NetOp::CountOnes, vec![a0], 32, true, false, loc),
+                (true, false) => {
+                    let inv = builder.alloc_op(NetOp::Not, vec![a0], aw, asgn, afour, loc);
+                    builder.alloc_op(NetOp::CountOnes, vec![inv], 32, true, false, loc)
+                }
+                (true, true) if !afour => builder.alloc_const(CVal::new(32, true, i128::from(aw)), false, loc),
+                (true, true) => {
+                    let cnt_ones = builder.alloc_op(NetOp::CountOnes, vec![a0], 32, true, false, loc);
+                    let inv = builder.alloc_op(NetOp::Not, vec![a0], aw, asgn, afour, loc);
+                    let cnt_zeros = builder.alloc_op(NetOp::CountOnes, vec![inv], 32, true, false, loc);
+                    builder.alloc_op(NetOp::Add, vec![cnt_ones, cnt_zeros], 32, true, false, loc)
+                }
+            });
+        }
+
+        // Exact 4-state bit-level matching via `NetOp::CaseEq` (`===`) + `NetOp::CountOnes`.
+        let mut const_targets: Vec<ValueId> = Vec::new();
+        if want_zero {
+            const_targets.push(builder.alloc_const(CVal::new(1, false, 0), true, loc));
+        }
+        if want_one {
+            const_targets.push(builder.alloc_const(CVal::new(1, false, 1), true, loc));
+        }
+        if want_x {
+            const_targets.push(builder.alloc_const(CVal::all_x(1, false), true, loc));
+        }
+        if want_z {
+            const_targets.push(builder.alloc_const(CVal::all_z(1, false), true, loc));
+        }
+        let mut match_bits = Vec::with_capacity(aw as usize);
+        for i in (0..aw).rev() {
+            let bit_i = if aw == 1 {
+                a0
+            } else {
+                builder.alloc_op(NetOp::Slice { hi: i, lo: i }, vec![a0], 1, false, afour, loc)
+            };
+            let mut hit: Option<ValueId> = None;
+            for &target in const_targets.iter().chain(dyn_ctrls.iter()) {
+                let eq = builder.alloc_op(NetOp::CaseEq, vec![bit_i, target], 1, false, false, loc);
+                hit = Some(match hit {
+                    None => eq,
+                    Some(prev) => builder.alloc_op(NetOp::Or, vec![prev, eq], 1, false, false, loc),
+                });
+            }
+            match_bits.push(hit.unwrap_or_else(|| builder.alloc_const(CVal::new(1, false, 0), false, loc)));
+        }
+        let match_vec = if match_bits.len() == 1 {
+            match_bits[0]
+        } else {
+            builder.alloc_op(NetOp::Concat, match_bits, aw, false, false, loc)
+        };
+        Some(builder.alloc_op(NetOp::CountOnes, vec![match_vec], 32, true, false, loc))
     }
 
     pub fn read_slot_default(&self, builder: &mut NetBuilder, slot: &ObjSlot, loc: Loc) -> ObjVal {

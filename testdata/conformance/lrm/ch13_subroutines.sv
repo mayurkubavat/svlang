@@ -22,8 +22,8 @@ module ch13_subroutines;
     return ++c;
   endfunction
   initial begin
-    int w, x = 1;
-    int q [$] = {1, 2};
+    automatic int w, x = 1;
+    automatic int q [$] = {1, 2};
     wait_cycles(.n(2), .waited(w));
     bump(x);
     bump(.x(x), .by(3));

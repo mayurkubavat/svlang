@@ -75,9 +75,9 @@ endclass
 
 module oop_and_coverage_2023_top;
     initial begin
-        Leaf2023 leaf = Leaf2023::singleton();
-        weak_reference #(Leaf2023) wr = new(leaf);
-        longint id = wr.get_id();
+        automatic Leaf2023 leaf = Leaf2023::singleton();
+        automatic weak_reference #(Leaf2023) wr = new(leaf);
+        automatic longint id = wr.get_id();
         if (wr.get() != null && id >= 0) wr.clear();
     end
 endmodule

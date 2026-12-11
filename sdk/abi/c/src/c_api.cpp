@@ -583,7 +583,8 @@ svsdk_status_t svsdk_snapshot_build_graph(const svsdk_snapshot_t* snap,
           if (!text.has_value()) {
             continue;
           }
-          auto sdc_res = sv::ir_sdc::ParseSdc(*text);
+          const std::string sdc_mode = sv::ir_sdc::InferSdcModeFromPath(sdc_path);
+          auto sdc_res = sv::ir_sdc::ParseSdc(*text, sdc_mode);
           if (!sdc_res.has_value()) {
             sv::Error err = std::move(sdc_res).error();
             if (err.code != sv::ErrorCode::kCancelled) {

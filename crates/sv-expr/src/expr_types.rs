@@ -193,7 +193,9 @@ pub fn syscall_type(name: &str, arg0_integral: Option<(u32, bool, bool)>) -> Opt
         | "$increment"
         | "$dimensions"
         | "$unpacked_dimensions" => Some(named(32, true, true, "integer")),
-        "$countones" | "$test$plusargs" | "$value$plusargs" | "$random" => Some(named(32, true, false, "int")),
+        "$countones" | "$countbits" | "$test$plusargs" | "$value$plusargs" | "$random" => {
+            Some(named(32, true, false, "int"))
+        }
         "$urandom" | "$urandom_range" => Some(named(32, false, false, "int unsigned")),
         "$isunknown" | "$onehot" | "$onehot0" => Some(vector(1, false, false)),
         "$rose" | "$fell" | "$stable" | "$changed" => Some(vector(1, false, false)),

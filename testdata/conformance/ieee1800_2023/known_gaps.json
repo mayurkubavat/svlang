@@ -1,5 +1,5 @@
 {
-  "_doc": "Exact known-gap ratchet manifest for IEEE 1800-2023 conformance suites under testdata/conformance/. All positive suites (32/32) and shared negative suites (struct_union_default_init_errors.sv, semantic_gaps_2023.sv) now pass on both Rust svlang and C++23 svlang-cpp with zero remaining known gaps.",
+  "_doc": "Exact known-gap ratchet manifest for IEEE 1800-2023 conformance suites under testdata/conformance/. All positive suites (38/38) and all shared negative suites (6/6: class_new_expr_errors.sv, clauses_14_17_24_28_35_errors.sv, implicit_static_init_errors.sv, oop_override_and_ctor_errors.sv, semantic_gaps_2023.sv, struct_union_default_init_errors.sv) now pass on both Rust svlang and C++23 svlang-cpp with zero remaining known gaps.",
   "rust_positive_known_gaps": [],
   "cpp_positive_known_gaps": {},
   "negative_semantic_gaps": {}

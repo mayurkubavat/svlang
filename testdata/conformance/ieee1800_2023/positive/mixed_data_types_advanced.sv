@@ -119,7 +119,7 @@ module mixed_data_types_advanced #(
   bundle_t      b;
 
   initial begin
-    opt_meta_t o = tagged Some '{x: 5, name: "hi"};
+    automatic opt_meta_t o = tagged Some '{x: 5, name: "hi"};
     q.push_back(o);
     aa["k"] = '{x: 9, name: "v"};
     g[0][0] = 8'h33;

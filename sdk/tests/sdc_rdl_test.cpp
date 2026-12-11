@@ -112,6 +112,14 @@ set_input_delay -clock clk_scan 4.0 [get_ports {din_a din_b}]
 set_output_delay -clock clk_scan 3.5 [get_ports dout]
 )";
 
+  const std::string mbist_sdc_src = R"(
+# MBIST memory built-in self-test mode clock and constraints
+create_clock -name clk_mbist -period 10.0 -waveform {0.0 5.0} [get_ports clk]
+set_input_delay -clock clk_mbist -max 2.0 [get_ports {din_a din_b}]
+set_output_delay -clock clk_mbist -max 1.5 [get_ports dout]
+set_false_path -from [get_ports async_rst_n] -to [get_ports dout]
+)";
+
   auto func_sdc = sv::ir_sdc::ParseSdc(func_sdc_src, "func");
   TEST_CHECK(func_sdc.has_value());
   if (!func_sdc.has_value()) {
@@ -177,11 +185,24 @@ set_output_delay -clock clk_scan 3.5 [get_ports dout]
   TEST_CHECK(scan_sdc->clocks.size() == 1u);
   TEST_CHECK(ApproxEq(scan_sdc->clocks[0].period_ns, 25.0));
 
-  // 3. Apply both `func` and `scan` modes onto the same SV DesignGraph.
+  auto mbist_sdc = sv::ir_sdc::ParseSdc(mbist_sdc_src, "mbist");
+  TEST_CHECK(mbist_sdc.has_value());
+  if (!mbist_sdc.has_value()) {
+    return;
+  }
+  TEST_CHECK(mbist_sdc->mode_name == "mbist");
+  TEST_CHECK(mbist_sdc->clocks.size() == 1u);
+  TEST_CHECK(ApproxEq(mbist_sdc->clocks[0].period_ns, 10.0));
+  TEST_CHECK(mbist_sdc->io_delays.size() == 2u);
+  TEST_CHECK(mbist_sdc->exceptions.size() == 1u);
+
+  // 3. Apply `func`, `scan`, and `mbist` modes onto the same SV DesignGraph.
   auto st_func = sv::ir_sdc::ApplySdcOverlay(graph, *func_sdc, "constraints/func.sdc");
   TEST_CHECK(st_func.has_value());
   auto st_scan = sv::ir_sdc::ApplySdcOverlay(graph, *scan_sdc, "constraints/scan.sdc");
   TEST_CHECK(st_scan.has_value());
+  auto st_mbist = sv::ir_sdc::ApplySdcOverlay(graph, *mbist_sdc, "constraints/mbist.sdc");
+  TEST_CHECK(st_mbist.has_value());
 
   // 4. Verify multi-apply named overlays + provenance via ExplainValueSource.
   const auto clk_id = graph.FindByPath("/top/clk");
@@ -205,6 +226,16 @@ set_output_delay -clock clk_scan 3.5 [get_ports dout]
       TEST_CHECK(scan_exp.winner->layer_name.find("scan") != std::string::npos);
       const auto* period = std::get_if<double>(&scan_exp.winner->value);
       TEST_CHECK(period != nullptr && ApproxEq(*period, 25.0));
+    }
+
+    const auto mbist_exp =
+        graph.Overlays().ExplainValueSource(*clk_id, "sdc.clock:mbist", "period_ns");
+    TEST_CHECK(mbist_exp.winner.has_value());
+    if (mbist_exp.winner.has_value()) {
+      TEST_CHECK(mbist_exp.winner->precedence == sv::spine::LayerPrecedence::kModeOverlay);
+      TEST_CHECK(mbist_exp.winner->layer_name.find("mbist") != std::string::npos);
+      const auto* period = std::get_if<double>(&mbist_exp.winner->value);
+      TEST_CHECK(period != nullptr && ApproxEq(*period, 10.0));
     }
 
     const auto func_gen = graph.Overlays().GetValue(*clk_id, "sdc.clock:func", "is_generated");
@@ -240,17 +271,24 @@ set_output_delay -clock clk_scan 3.5 [get_ports dout]
     const auto func_io_dir = graph.Overlays().GetValue(*din_a_id, "sdc.io_delay:func", "direction");
     const auto func_io_del = graph.Overlays().GetValue(*din_a_id, "sdc.io_delay:func", "delay_ns");
     const auto scan_io_del = graph.Overlays().GetValue(*din_a_id, "sdc.io_delay:scan", "delay_ns");
+    const auto mbist_io_del =
+        graph.Overlays().GetValue(*din_a_id, "sdc.io_delay:mbist", "delay_ns");
     TEST_CHECK(func_io_dir.has_value() && std::get<std::string>(*func_io_dir) == "input");
     TEST_CHECK(func_io_del.has_value() && ApproxEq(std::get<double>(*func_io_del), 1.25));
     TEST_CHECK(scan_io_del.has_value() && ApproxEq(std::get<double>(*scan_io_del), 4.0));
+    TEST_CHECK(mbist_io_del.has_value() && ApproxEq(std::get<double>(*mbist_io_del), 2.0));
   }
 
   const auto dout_id = graph.FindByPath("/top/dout");
   TEST_CHECK(dout_id.has_value());
   if (dout_id.has_value()) {
     const auto out_dir = graph.Overlays().GetValue(*dout_id, "sdc.io_delay:func", "direction");
+    const auto mbist_out_del =
+        graph.Overlays().GetValue(*dout_id, "sdc.io_delay:mbist", "delay_ns");
     TEST_CHECK(out_dir.has_value() && std::get<std::string>(*out_dir) == "output");
+    TEST_CHECK(mbist_out_del.has_value() && ApproxEq(std::get<double>(*mbist_out_del), 1.5));
     TEST_CHECK(graph.Overlays().HasSchema(*dout_id, "sdc.exception:func"));
+    TEST_CHECK(graph.Overlays().HasSchema(*dout_id, "sdc.exception:mbist"));
   }
 
   // Verify root exception overlay.
@@ -940,6 +978,138 @@ void TestThreadSafety() {
   TEST_CHECK(ok_c);
 }
 
+void TestRdlAndIpXactOverlapValidation() {
+  // 1. SystemRDL overlapping field bit-slices inside a register.
+  const std::string rdl_field_overlap = R"(
+addrmap bad_fields {
+  reg {
+    field { sw = rw; } lo[7:0];
+    field { sw = rw; } hi[11:4];
+  } CTRL @ 0x0;
+};
+)";
+  const auto rf_res = sv::ir_rdl::ParseSystemRdl(rdl_field_overlap);
+  TEST_CHECK(!rf_res.has_value());
+  if (!rf_res.has_value()) {
+    TEST_CHECK(rf_res.error().message.find("overlapping fields") != std::string::npos);
+  }
+
+  // 2. SystemRDL field exceeding register width.
+  const std::string rdl_field_oob = R"(
+addrmap bad_width {
+  reg {
+    regwidth = 32;
+    field { sw = rw; } wide[35:28];
+  } CTRL @ 0x0;
+};
+)";
+  const auto rw_res = sv::ir_rdl::ParseSystemRdl(rdl_field_oob);
+  TEST_CHECK(!rw_res.has_value());
+  if (!rw_res.has_value()) {
+    TEST_CHECK(rw_res.error().message.find("exceeds register") != std::string::npos);
+  }
+
+  // 3. SystemRDL colliding register address offsets (exact & 64-bit partial overlap & regfile).
+  const std::string rdl_reg_exact_overlap = R"(
+addrmap bad_offsets {
+  reg { field {} a[0]; } R0 @ 0x04;
+  reg { field {} b[0]; } R1 @ 0x04;
+};
+)";
+  const auto re_res = sv::ir_rdl::ParseSystemRdl(rdl_reg_exact_overlap);
+  TEST_CHECK(!re_res.has_value());
+  if (!re_res.has_value()) {
+    TEST_CHECK(re_res.error().message.find("overlapping register offsets") != std::string::npos);
+  }
+
+  const std::string rdl_reg_partial_overlap = R"(
+addrmap bad_partial {
+  reg { regwidth = 64; field {} w[63:0]; } R64 @ 0x00;
+  reg { regwidth = 32; field {} v[31:0]; } R32 @ 0x04;
+};
+)";
+  const auto rp_res = sv::ir_rdl::ParseSystemRdl(rdl_reg_partial_overlap);
+  TEST_CHECK(!rp_res.has_value());
+  if (!rp_res.has_value()) {
+    TEST_CHECK(rp_res.error().message.find("overlapping register offsets") != std::string::npos);
+  }
+
+  const std::string rdl_regfile_overlap = R"(
+addrmap bad_rf {
+  reg { field {} a[0]; } BASE_REG @ 0x10;
+  regfile {
+    reg { field {} b[0]; } INNER @ 0x00;
+  } RF @ 0x10;
+};
+)";
+  const auto rrf_res = sv::ir_rdl::ParseSystemRdl(rdl_regfile_overlap);
+  TEST_CHECK(!rrf_res.has_value());
+  if (!rrf_res.has_value()) {
+    TEST_CHECK(rrf_res.error().message.find("overlapping register offsets") != std::string::npos);
+  }
+
+  // 4. IP-XACT XML overlapping field bit-slices inside a register.
+  const std::string xml_field_overlap = R"(<?xml version="1.0"?>
+<ipxact:memoryMap>
+  <ipxact:name>bad_xml_fields</ipxact:name>
+  <ipxact:addressBlock>
+    <ipxact:name>blk</ipxact:name>
+    <ipxact:width>32</ipxact:width>
+    <ipxact:register>
+      <ipxact:name>CTRL</ipxact:name>
+      <ipxact:addressOffset>0x0</ipxact:addressOffset>
+      <ipxact:field><ipxact:name>f0</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset><ipxact:bitWidth>8</ipxact:bitWidth></ipxact:field>
+      <ipxact:field><ipxact:name>f1</ipxact:name><ipxact:bitOffset>6</ipxact:bitOffset><ipxact:bitWidth>4</ipxact:bitWidth></ipxact:field>
+    </ipxact:register>
+  </ipxact:addressBlock>
+</ipxact:memoryMap>
+)";
+  const auto xf_res = sv::ir_rdl::ParseIpXactXml(xml_field_overlap);
+  TEST_CHECK(!xf_res.has_value());
+  if (!xf_res.has_value()) {
+    TEST_CHECK(xf_res.error().message.find("overlapping fields") != std::string::npos);
+  }
+
+  // 5. IP-XACT XML colliding register address offsets (direct & registerFile).
+  const std::string xml_reg_overlap = R"(<?xml version="1.0"?>
+<ipxact:memoryMap>
+  <ipxact:name>bad_xml_offsets</ipxact:name>
+  <ipxact:addressBlock>
+    <ipxact:name>blk</ipxact:name>
+    <ipxact:width>32</ipxact:width>
+    <ipxact:register>
+      <ipxact:name>R0</ipxact:name>
+      <ipxact:addressOffset>0x10</ipxact:addressOffset>
+      <ipxact:size>32</ipxact:size>
+      <ipxact:field><ipxact:name>a</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset><ipxact:bitWidth>1</ipxact:bitWidth></ipxact:field>
+    </ipxact:register>
+    <ipxact:registerFile>
+      <ipxact:name>rf</ipxact:name>
+      <ipxact:addressOffset>0x10</ipxact:addressOffset>
+      <ipxact:register>
+        <ipxact:name>R1</ipxact:name>
+        <ipxact:addressOffset>0x00</ipxact:addressOffset>
+        <ipxact:size>32</ipxact:size>
+        <ipxact:field><ipxact:name>b</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset><ipxact:bitWidth>1</ipxact:bitWidth></ipxact:field>
+      </ipxact:register>
+    </ipxact:registerFile>
+  </ipxact:addressBlock>
+</ipxact:memoryMap>
+)";
+  const auto xr_res = sv::ir_rdl::ParseIpXactXml(xml_reg_overlap);
+  TEST_CHECK(!xr_res.has_value());
+  if (!xr_res.has_value()) {
+    TEST_CHECK(xr_res.error().message.find("overlapping register offsets") != std::string::npos);
+  }
+
+  // 6. PluginRegistry dispatch must fail closed on both invalid .rdl and .xml.
+  sv::plugin::PluginRegistry registry;
+  TEST_CHECK(sv::ir_rdl::RegisterRdlPlugin(registry).has_value());
+  sv::spine::DesignGraph g;
+  TEST_CHECK(!registry.RunFrontend(".rdl", g, "bad.rdl", rdl_field_overlap).has_value());
+  TEST_CHECK(!registry.RunFrontend(".xml", g, "bad.xml", xml_reg_overlap).has_value());
+}
+
 }  // namespace
 
 int main() {
@@ -947,6 +1117,7 @@ int main() {
   TestSdcWildcardMatching();
   TestSystemRdlParsingAndGraphIngestion();
   TestIpXactXmlParsingAndGraphIngestion();
+  TestRdlAndIpXactOverlapValidation();
   TestPluginRegistryDispatch();
   TestThreadSafety();
 

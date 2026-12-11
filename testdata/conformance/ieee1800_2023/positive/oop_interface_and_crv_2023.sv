@@ -122,14 +122,14 @@ module ieee2023_oop_interface_and_crv_top;
         typedef ts_mixin#(base_txn) blk_ts_t;
         typedef tag_mixin#(blk_ts_t) blk_full_t;
 
-        crv_txn t = new();
-        high_region_policy p = new();
-        pkg_full_t pf = new(1, 10, "PKG");
-        mod_full_t mf = new(2, 20, "MOD");
-        blk_full_t bf = new(3, 30, "BLK");
-        bfm_proxy p0 = u_if0.bfm;
-        bfm_proxy p1 = u_if1.bfm;
-        ctor_base cb = ctor_derived::new(7);
+        automatic crv_txn t = new();
+        automatic high_region_policy p = new();
+        automatic pkg_full_t pf = new(1, 10, "PKG");
+        automatic mod_full_t mf = new(2, 20, "MOD");
+        automatic blk_full_t bf = new(3, 30, "BLK");
+        automatic bfm_proxy p0 = u_if0.bfm;
+        automatic bfm_proxy p1 = u_if1.bfm;
+        automatic ctor_base cb = ctor_derived::new(7);
 
         t.pol = p;
         void'(t.randomize());

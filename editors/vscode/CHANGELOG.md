@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0
+
+- **Bundles `svlang 0.9.0` (100% IEEE 1800-2023 Conformance, Pure-Rust RDL/SDC/Overlay & Formal Fixes):**
+  - Added IEEE 1800-2023 §6.21 implicitly static procedural variable initializer diagnostics (`CMP-ERR-001`), §20.9 `$countbits` constant folding & netlist lowering, persistent explicit `static` procedural locals in `sv-netlist`, and computed-clock/multi-clock `async_reset` fixes in `sv-btor2`.
+  - Added pure-Rust SystemRDL 2.0, IEEE 1685 IP-XACT XML, multi-mode (`func`/`scan`/`mbist`) SDC 2.1, and unified `DesignGraph` overlay provenance in `svlang-model`.
+
 ## 0.8.0
 
 - **Bundles `svlang 0.8.0` (Multi-Unit LSP, OOP Semantics & Scale Hardening):**

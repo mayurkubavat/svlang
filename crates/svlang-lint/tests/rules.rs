@@ -855,6 +855,27 @@ fn compiler_errors() {
 }
 
 #[test]
+fn compiler_errors_implicit_static_init_6_21() {
+    let bad = "module m;\n\
+               int ok_mod = 1;\n\
+               initial begin\n\
+                 static int ok_s = 1;\n\
+                 automatic int ok_a = 2;\n\
+                 int bad_x = 3;\n\
+                 for (int i = 0; i < 2; i++) ok_mod = i + ok_s + ok_a + bad_x;\n\
+               end\n\
+               endmodule\n";
+    assert_eq!(rule_lines(bad, "CMP-ERR-001"), vec![6]);
+    let good = "module automatic m_auto;\n\
+                initial begin\n\
+                  int ok_auto = 1;\n\
+                  void'(ok_auto);\n\
+                end\n\
+                endmodule\n";
+    assert!(rule_lines(good, "CMP-ERR-001").is_empty());
+}
+
+#[test]
 fn unused_variable() {
     let src = "class c;\n\
                int q[$];\n\

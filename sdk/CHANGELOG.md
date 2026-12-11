@@ -4,6 +4,12 @@ All notable changes to `svlang-sdk` (`sdk/`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `svlang-sdk` adheres to semantic versioning for CMake packages (`svlang-sdk`, `svlang`) and the frozen C11 ABI (`SVSDK_ABI_VERSION_MAJOR.MINOR`).
 
+## [0.9.0] — 2026-12-11
+
+- **Full IEEE 1800-2023 Negative Conformance & Netlist Parity (`sv::syntax`, `sv::sema`, `sv_lint`):** Implemented `elab_conformance` closing all 27 missing negative SV diagnostics + §6.21 implicitly static procedural variable initializer checks (`6/6` shared negative suites, `38/38` positive suites, `428/428` lint parity, `rust_only_fail = 0`).
+- **UPF 3.1 / Si2 CPF 2.0 (`sv::ir_power`):** Added `LP-PST-001..005` PST validation, `LP-LS-001..003` level-shifter validation, multi-`-state` parsing fix, and native Si2 CPF 2.0 import (`ParseCpf`/`ParseCpfFile`).
+- **SystemRDL 2.0 / IP-XACT / SDC Multi-Mode (`sv::ir_rdl`, `sv::ir_sdc`, `sv::c_api`, `sv::mcp`):** Added `ValidateRdlAddrMap` field overlap & register address collision diagnostics and `mbist` SDC overlay mode across C11 ABI and MCP.
+
 ## [0.8.0] — 2026-12-07
 
 - **Wave 1A (`sv::syntax`):** O(1) incremental `Scanner::MakeLoc`, lossless UTF-8 BOM trivia, `SourceManager` `+incdir+` dir-listing cache + path dedup + `VfsSnapshot` + `ResolveCallSiteLoc`, gated `=?=`/`!?=` VCS ops, `ParseTokensRecovering()`, standalone/labeled `begin ... end` generate blocks + `int`/`integer` genvars, 6 IEEE 1800 UVM/CRV grammar forms, `ClassDecl::{is_interface_class, extra_bases, implements_list, imports}`, raised `PreprocessOptions` budgets + `record_metadata` (`MacroDef`, `MacroRef`, `InactiveRange`), and `ProcessFile` buffer stability fix.

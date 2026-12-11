@@ -51,7 +51,7 @@ module ch08_classes;
   import ch08_pkg::*;
   initial begin
     shape s;
-    square sq = new(2.0);
+    automatic square sq = new(2.0);
     square back;
     s = sq;
     if ($cast(back, s)) $display("%s %f %0d", s.show(), back.area(), shape::how_many());

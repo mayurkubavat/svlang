@@ -84,7 +84,7 @@ module tier1_corpus_gaps_2023 #(
 
   initial begin
     int c_val;
-    string multi = """line1
+    automatic string multi = """line1
 line2""";
     c_val = const'(din);
     wait_order (e1, e2) $display("%s %0d", multi, c_val); else $display("ooo");

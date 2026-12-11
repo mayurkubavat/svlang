@@ -847,6 +847,35 @@ impl<'t> Builder<'t> {
                         let m = a.two_state().v.trunc(a.w, false).sub(&Int::from(1));
                         Some(CVal::int(if m.is_neg() { 0 } else { m.active_bits() as i128 }))
                     }
+                    "$countbits" => {
+                        if args.len() < 2 {
+                            return None;
+                        }
+                        let v = self.eval(args[0], scope, env, depth + 1)?;
+                        let (mut wz, mut wo, mut wx, mut wzz) = (false, false, false, false);
+                        for &ca in &args[1..] {
+                            let c = self.eval(ca, scope, env, depth + 1)?;
+                            match c.bit_state(0) {
+                                sv_ir::cval::BitState::Zero => wz = true,
+                                sv_ir::cval::BitState::One => wo = true,
+                                sv_ir::cval::BitState::X => wx = true,
+                                sv_ir::cval::BitState::Z => wzz = true,
+                            }
+                        }
+                        let mut cnt = 0i128;
+                        for i in 0..v.w.max(1) {
+                            let hit = match v.bit_state(i) {
+                                sv_ir::cval::BitState::Zero => wz,
+                                sv_ir::cval::BitState::One => wo,
+                                sv_ir::cval::BitState::X => wx,
+                                sv_ir::cval::BitState::Z => wzz,
+                            };
+                            if hit {
+                                cnt += 1;
+                            }
+                        }
+                        Some(CVal::int(cnt))
+                    }
                     "$bits" => {
                         let a = *args.first()?;
                         let w = match self.kind(a) {

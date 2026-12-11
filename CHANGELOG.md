@@ -4,6 +4,20 @@ What changed in each release of the svlang crates (`svlang`, `sv-*`,
 `svlang-model`, `svlang-lint`, `svlang-lsp`, `svlang-cli`), `pysvlang`, and the
 `svlang.svlang` VS Code / Open VSX extension. They share one version number.
 
+## 0.9.0 (2026-12-11)
+
+### 100% EDA-Lean Multi-Standard Conformance, Pure-Rust RDL/SDC/Overlay & Formal Lowering Fixes
+
+- **IEEE 1800-2023 Conformance & Parity (`sv-checks`, `sv-expr`, `sv-netlist`, `sv-btor2`, `svlang-lint`, `svlang-sdk`):**
+  - Added IEEE 1800-2023 §6.21 implicitly static procedural variable initializer diagnostics across pure-Rust `sv-checks`, C++23 `sv::sema`, and `svlang-lint` (`CMP-ERR-001`), plus full C++23 negative conformance parity (`6/6` shared negative suites, `38/38` positive suites, `rust_only_fail = 0` on netlist diff gate).
+  - Implemented IEEE 1800-2023 §20.9 `$countbits` binding, deduplicated 4-state constant folding, and word-level netlist lowering (`lower_countbits`) across `sv-expr`, `sv-semantic`, and `sv-netlist`.
+  - Fixed `sv-netlist` to lower explicit `static` procedural locals inside `always_ff` as persistent initialized `State` registers instead of per-activation temporaries.
+  - Fixed `sv-btor2` computed-clock and multi-clock `async_reset` semantics so active asynchronous resets override held register values even when a gated/divided clock has no active edge.
+- **Pure-Rust SystemRDL 2.0, IP-XACT XML, SDC 2.1 Multi-Mode & `DesignGraph` Overlays (`svlang-model`):**
+  - Added `svlang_model::{rdl, sdc, overlay}` with native SystemRDL 2.0 parsing, field bit-slice overlap & register offset collision diagnostics (`validate_rdl_addrmap`), IEEE 1685 IP-XACT XML canonical parity, multi-mode (`func`/`scan`/`mbist`) SDC 2.1 parsing, and unified multi-domain `DesignGraph` provenance.
+- **C++23 `svlang-sdk` (`sv::ir_power`, `sv::ir_rdl`, `sv::ir_sdc`, `sv::sema`):**
+  - Added Si2 CPF 2.0 import (`ParseCpf`/`ParseCpfFile`), UPF 3.1 PST validation (`LP-PST-001..005`), level-shifter diagnostics (`LP-LS-001..003`), SystemRDL/IP-XACT overlap & collision validation (`ValidateRdlAddrMap`), and `mbist` SDC mode overlays across C11 ABI and MCP.
+
 ## 0.8.1 (2026-12-08)
 
 ### `pysvlang` Python Bindings Parity (`crates/svlang`, `crates/svlang-py`)

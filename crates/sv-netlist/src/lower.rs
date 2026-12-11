@@ -77,6 +77,13 @@ pub(crate) struct DesignLowerer<'a> {
     /// 1-based `(start_line, end_line)` spans per `design.files` index guarded by
     /// `// synopsys translate_off`, `/* synthesis translate_off */`, or `` `pragma translate_off ``.
     pub translate_off_lines: FxMap<u32, Vec<(u32, u32)>>,
+    /// Persistent storage slots allocated for explicit `static` procedural local declarations,
+    /// keyed by `(instance, scope_prefix, tree_idx, declarator_node)` so re-entering the same
+    /// declaration (e.g. both reset and sync branches of an async-reset `always_ff`) resolves
+    /// to the same state slot.
+    pub static_local_slots: FxMap<(InstanceId, String, usize, NodeId), ObjSlot>,
+    /// Maps procedural `LocalId`s of explicit `static` local declarations to their persistent `ObjSlot`.
+    pub static_local_bindings: FxMap<LocalId, ObjSlot>,
 }
 
 /// Scans a SystemVerilog source buffer for synthesis `translate_off` / `synthesis_off`
@@ -213,6 +220,8 @@ pub fn lower_design(trees: &[Tree], design: &ElaboratedDesign, config: &LowerCon
             }
             map
         },
+        static_local_slots: FxMap::default(),
+        static_local_bindings: FxMap::default(),
     };
     if let Err(diag) = lowerer.mark_black_boxes(top_id) {
         return LowerOutcome::Error(vec![diag]);
@@ -780,7 +789,7 @@ impl<'a> DesignLowerer<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn alloc_type_slot(
+    pub(crate) fn alloc_type_slot(
         &mut self,
         sym_id: Option<SymbolId>,
         full_path: &str,
@@ -1014,7 +1023,13 @@ impl<'a> DesignLowerer<'a> {
         }
     }
 
-    fn apply_type_defaults_to_slot(&mut self, inst_id: InstanceId, slot: &ObjSlot, ty: &RtlType, scope_prefix: &str) {
+    pub(crate) fn apply_type_defaults_to_slot(
+        &mut self,
+        inst_id: InstanceId,
+        slot: &ObjSlot,
+        ty: &RtlType,
+        scope_prefix: &str,
+    ) {
         match (slot, ty) {
             (ObjSlot::Struct(sfields), RtlType::UnpackedStruct { is_union: false, fields, defaults, .. }) => {
                 for (idx, (fname, fslot)) in sfields.iter().enumerate() {
@@ -3891,6 +3906,8 @@ pub(crate) fn lower_external_property_on_netlist(
             cur_proc_root: None,
             check_scopes: Vec::new(),
             translate_off_lines: FxMap::default(),
+            static_local_slots: FxMap::default(),
+            static_local_bindings: FxMap::default(),
         };
         lower_bound_property_exprs(
             arena_ref,

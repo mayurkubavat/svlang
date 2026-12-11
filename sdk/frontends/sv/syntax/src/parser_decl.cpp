@@ -118,10 +118,14 @@ Status Parser::ParseImportDecl(std::vector<ModuleItem>& items) {
 
 Status Parser::ParseDpiDecl(std::vector<ModuleItem>& items, bool is_export) {
   const Token kw = Advance();  // 'import' | 'export'
-  SV_RETURN_IF_ERROR(Expect(TokenKind::kStringLiteral, "\"DPI-C\""));
+  if (!Check(TokenKind::kStringLiteral)) {
+    return std::unexpected(Error::Make(ErrorCode::kCompile, "expected \"DPI-C\"", Peek().loc));
+  }
+  const Token spec_tok = Advance();
 
   DpiImportDecl dpi;
   dpi.is_export = is_export;
+  dpi.spec_string = spec_tok.text;
   dpi.loc = kw.loc;
 
   if (Match(TokenKind::kKwPure)) {
@@ -245,6 +249,7 @@ Status Parser::ParseGateInstDecl(std::vector<ModuleItem>& items) {
   do {
     GateInstDecl g;
     g.kind = gk;
+    g.primitive_kw = kw.text;
     g.loc = kw.loc;
     if (Check(TokenKind::kIdent)) {
       g.inst_name = Advance().text;
@@ -800,9 +805,13 @@ Result<DataType> Parser::ParseDataType() {
       dt.kind = BaseTypeKind::kTime;
       break;
     case TokenKind::kKwReal:
+      Advance();
+      dt.kind = BaseTypeKind::kReal;
+      break;
     case TokenKind::kKwRealtime:
       Advance();
       dt.kind = BaseTypeKind::kReal;
+      dt.is_realtime = true;
       break;
     case TokenKind::kKwShortreal:
       Advance();

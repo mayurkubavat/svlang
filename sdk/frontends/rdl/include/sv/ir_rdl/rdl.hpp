@@ -66,6 +66,11 @@ struct RdlAddrMap {
 /// or unprefixed elements) into the canonical `RdlAddrMap` structure.
 [[nodiscard]] Result<RdlAddrMap> ParseIpXactXml(std::string_view xml_source);
 
+/// Validates `map` for SystemRDL 2.0 / IEEE 1685 IP-XACT structural legality:
+/// rejects overlapping field bit-slices within any register, fields exceeding
+/// register width, and colliding/overlapping register address ranges.
+[[nodiscard]] Status ValidateRdlAddrMap(const RdlAddrMap& map);
+
 /// Ingests `map` into `graph` under `/<addrmap>/<reg>/<field>` and attaches
 /// `"rdl.register"` and `"rdl.field"` Applied Domain Overlays.
 [[nodiscard]] Status IngestRdlToGraph(spine::DesignGraph& graph, const RdlAddrMap& map,

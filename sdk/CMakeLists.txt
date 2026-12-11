@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.28)
 
 project(
   svlang
-  VERSION 0.8.0
+  VERSION 0.9.0
   DESCRIPTION "svlang-sdk: Pure C++23 & C ABI Hardware/EDA SDK (SV/RTL/UPF/Plugins/Arrow)"
   HOMEPAGE_URL "https://github.com/mayurkubavat/svlang"
   LANGUAGES C CXX)

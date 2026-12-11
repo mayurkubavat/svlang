@@ -597,6 +597,106 @@ void TestCpp23RaiiSessionFacade() {
   TEST_CHECK(reg.RunPasses(graph).has_value());
 }
 
+void TestCAbiSdcMbistAndRdlOverlapValidation() {
+  svsdk_error_t* err = nullptr;
+  svsdk_host_t* host = svsdk_host_create();
+  TEST_CHECK(host != nullptr);
+
+  const std::string sv_src =
+      "module soc(input logic clk, input logic [7:0] din, output logic [7:0] dout);\n"
+      "  assign dout = din;\n"
+      "endmodule\n";
+  const std::string func_sdc = "create_clock -name clk_func -period 5.0 [get_ports clk]\n";
+  const std::string scan_sdc = "create_clock -name clk_scan -period 25.0 [get_ports clk]\n";
+  const std::string mbist_sdc = "create_clock -name clk_mbist -period 10.0 [get_ports clk]\n";
+  const std::string good_rdl =
+      "addrmap soc_csr { reg { field { sw = rw; } en[0]; } CTRL @ 0x0; };\n";
+
+  TEST_CHECK(svsdk_host_set_file(host, "soc.sv", sv_src.data(), sv_src.size(), SVSDK_DURABILITY_LOW,
+                                 &err) == SVSDK_OK);
+  TEST_CHECK(svsdk_host_set_file(host, "constraints/func.sdc", func_sdc.data(), func_sdc.size(),
+                                 SVSDK_DURABILITY_MEDIUM, &err) == SVSDK_OK);
+  TEST_CHECK(svsdk_host_set_file(host, "constraints/scan.sdc", scan_sdc.data(), scan_sdc.size(),
+                                 SVSDK_DURABILITY_MEDIUM, &err) == SVSDK_OK);
+  TEST_CHECK(svsdk_host_set_file(host, "constraints/mbist.sdc", mbist_sdc.data(), mbist_sdc.size(),
+                                 SVSDK_DURABILITY_MEDIUM, &err) == SVSDK_OK);
+  TEST_CHECK(svsdk_host_set_file(host, "soc.rdl", good_rdl.data(), good_rdl.size(),
+                                 SVSDK_DURABILITY_HIGH, &err) == SVSDK_OK);
+
+  svsdk_snapshot_t* snap = nullptr;
+  TEST_CHECK(svsdk_host_snapshot_take(host, &snap, &err) == SVSDK_OK);
+  svsdk_graph_t* graph = nullptr;
+  TEST_CHECK(svsdk_snapshot_build_graph(snap, "soc", &graph, &err) == SVSDK_OK);
+  TEST_CHECK(graph != nullptr);
+
+  uint32_t clk_id = 0;
+  TEST_CHECK(svsdk_graph_find_entity(graph, "/soc/clk", &clk_id) == SVSDK_OK);
+
+  char* func_json = nullptr;
+  TEST_CHECK(svsdk_graph_explain_overlay_json(graph, clk_id, "sdc.clock:func", "period_ns",
+                                              &func_json, &err) == SVSDK_OK);
+  TEST_CHECK(func_json != nullptr &&
+             std::string_view(func_json).find("5") != std::string_view::npos);
+  svsdk_string_destroy(func_json);
+
+  char* scan_json = nullptr;
+  TEST_CHECK(svsdk_graph_explain_overlay_json(graph, clk_id, "sdc.clock:scan", "period_ns",
+                                              &scan_json, &err) == SVSDK_OK);
+  TEST_CHECK(scan_json != nullptr &&
+             std::string_view(scan_json).find("25") != std::string_view::npos);
+  svsdk_string_destroy(scan_json);
+
+  char* mbist_json = nullptr;
+  TEST_CHECK(svsdk_graph_explain_overlay_json(graph, clk_id, "sdc.clock:mbist", "period_ns",
+                                              &mbist_json, &err) == SVSDK_OK);
+  TEST_CHECK(mbist_json != nullptr &&
+             std::string_view(mbist_json).find("10") != std::string_view::npos);
+  svsdk_string_destroy(mbist_json);
+
+  svsdk_graph_destroy(graph);
+  svsdk_snapshot_destroy(snap);
+
+  // Overlapping RDL field must fail closed in `svsdk_snapshot_build_graph`.
+  const std::string bad_rdl =
+      "addrmap soc_csr { reg { field {} a[7:0]; field {} b[11:4]; } CTRL @ 0x0; };\n";
+  TEST_CHECK(svsdk_host_set_file(host, "soc.rdl", bad_rdl.data(), bad_rdl.size(),
+                                 SVSDK_DURABILITY_HIGH, &err) == SVSDK_OK);
+  svsdk_snapshot_t* bad_rdl_snap = nullptr;
+  TEST_CHECK(svsdk_host_snapshot_take(host, &bad_rdl_snap, &err) == SVSDK_OK);
+  svsdk_graph_t* bad_rdl_graph = nullptr;
+  TEST_CHECK(svsdk_snapshot_build_graph(bad_rdl_snap, "soc", &bad_rdl_graph, &err) ==
+             SVSDK_ERR_PARSE);
+  TEST_CHECK(bad_rdl_graph == nullptr && err != nullptr);
+  svsdk_error_destroy(err);
+  err = nullptr;
+  svsdk_snapshot_destroy(bad_rdl_snap);
+
+  // Overlapping IP-XACT register offset must fail closed in `svsdk_snapshot_build_graph`.
+  TEST_CHECK(svsdk_host_set_file(host, "soc.rdl", good_rdl.data(), good_rdl.size(),
+                                 SVSDK_DURABILITY_HIGH, &err) == SVSDK_OK);
+  const std::string bad_xml =
+      "<ipxact:memoryMap><ipxact:name>m</ipxact:name><ipxact:addressBlock><ipxact:name>b</"
+      "ipxact:name>"
+      "<ipxact:register><ipxact:name>R0</ipxact:name><ipxact:addressOffset>0</ipxact:addressOffset>"
+      "<ipxact:field><ipxact:name>f</ipxact:name><ipxact:bitOffset>0</"
+      "ipxact:bitOffset><ipxact:bitWidth>1</ipxact:bitWidth></ipxact:field></ipxact:register>"
+      "<ipxact:register><ipxact:name>R1</ipxact:name><ipxact:addressOffset>0</ipxact:addressOffset>"
+      "<ipxact:field><ipxact:name>g</ipxact:name><ipxact:bitOffset>0</"
+      "ipxact:bitOffset><ipxact:bitWidth>1</ipxact:bitWidth></ipxact:field></ipxact:register>"
+      "</ipxact:addressBlock></ipxact:memoryMap>";
+  TEST_CHECK(svsdk_host_set_file(host, "bad_ipxact.xml", bad_xml.data(), bad_xml.size(),
+                                 SVSDK_DURABILITY_HIGH, &err) == SVSDK_OK);
+  svsdk_snapshot_t* bad_xml_snap = nullptr;
+  TEST_CHECK(svsdk_host_snapshot_take(host, &bad_xml_snap, &err) == SVSDK_OK);
+  svsdk_graph_t* bad_xml_graph = nullptr;
+  TEST_CHECK(svsdk_snapshot_build_graph(bad_xml_snap, "soc", &bad_xml_graph, &err) ==
+             SVSDK_ERR_PARSE);
+  TEST_CHECK(bad_xml_graph == nullptr && err != nullptr);
+  svsdk_error_destroy(err);
+  svsdk_snapshot_destroy(bad_xml_snap);
+  svsdk_host_destroy(host);
+}
+
 }  // namespace
 
 int main() {
@@ -606,6 +706,7 @@ int main() {
   TestLintAndTransactionalAtomicChange();
   TestCPluginRegistryAndPasses();
   TestCpp23RaiiSessionFacade();
+  TestCAbiSdcMbistAndRdlOverlapValidation();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "test_c_api FAILED with %d failure(s)\n", g_failures);

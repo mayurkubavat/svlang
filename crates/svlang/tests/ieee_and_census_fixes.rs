@@ -713,7 +713,7 @@ fn ieee1800_2023_conformance_suite_positive_and_negative() {
         .filter(|p| p.extension().is_some_and(|ext| ext == "sv"))
         .collect();
     pos_files.sort();
-    assert_eq!(pos_files.len(), 14);
+    assert_eq!(pos_files.len(), 15);
     for path in &pos_files {
         let name = path.file_name().unwrap().to_str().unwrap();
         let comp = Driver::new().add_file(path).compile().expect("positive 2023 file must compile");
@@ -872,6 +872,66 @@ fn ieee1800_2023_conformance_suite_positive_and_negative() {
     ] {
         assert!(sg_msgs.iter().any(|m| m.contains(needle)), "missing {needle:?} in {sg_msgs:?}");
     }
+
+    // IEEE §6.21 negative suite: implicit-static variable initializers in procedural contexts.
+    let isi_neg = Driver::new()
+        .add_file(base.join("negative/implicit_static_init_errors.sv"))
+        .compile()
+        .expect("implicit_static_init_errors.sv must parse");
+    let (isi_diags, _) = isi_neg.check();
+    let isi_msgs: Vec<String> = isi_diags.iter().map(|d| d.message.clone()).collect();
+    assert_eq!(isi_msgs.len(), 7, "expected exactly 7 IEEE §6.21 diagnostics, got {isi_msgs:?}");
+    for vname in ["bad_if_init", "bad_esf", "bad_fn_var", "bad_tk_var", "bad_init_var", "bad_comb_var", "bad_final_var"]
+    {
+        let needle = format!("variable '{vname}' with an initializer");
+        assert!(
+            isi_msgs.iter().any(|m| m.contains(&needle) && m.contains("IEEE 1800-2023 §6.21")),
+            "missing {needle:?} in {isi_msgs:?}"
+        );
+    }
+}
+
+#[test]
+fn m1_interface_nested_class_crv_corners() {
+    // Positive M1 file verified cleanly in `ieee1800_2023_conformance_suite_positive_and_negative`;
+    // also verify Policy A §8.7 `new_expr_arg_ret` rejection inside an interface-nested class
+    // combined with `crv_foreach_dist`.
+    let neg_src = r#"
+interface m1_neg_if;
+  class bad_burst;
+    rand bit [7:0] beats[4];
+    int tag;
+    constraint c_dist {
+      foreach (beats[k]) {
+        beats[k] dist { 8'h00 := 1, [8'h01:8'hFF] :/ 3 };
+      }
+    }
+    function new(int t = 0);
+      tag = t;
+    endfunction
+    static function bad_burst make_illegal(int t);
+      return new(t);
+    endfunction
+    function void accept_other(bad_burst o);
+    endfunction
+  endclass
+  initial begin
+    automatic bad_burst b = new(1);
+    b.accept_other(new(2));
+  end
+endinterface
+module m1_neg_top;
+  m1_neg_if u_if();
+endmodule
+"#;
+    let comp = Compilation::from_source("m1_neg_if.sv", neg_src);
+    let (diags, _) = comp.check();
+    let msgs: Vec<String> = diags.iter().map(|d| d.message.clone()).collect();
+    assert_eq!(
+        msgs.iter().filter(|m| m.contains("'new' is only legal on the right-hand side")).count(),
+        2,
+        "expected 2 §8.7 errors (return new + arg new) in interface-nested class, got {msgs:?}"
+    );
 }
 
 #[test]

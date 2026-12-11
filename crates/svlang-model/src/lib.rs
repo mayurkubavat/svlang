@@ -1,12 +1,17 @@
 //! The owned SystemVerilog/UVM design model every tool reads: classes, their
 //! UVM role, properties and methods, with source locations, plus UVM RAL
-//! extraction ([`ral`]).
+//! extraction ([`ral`]), SystemRDL 2.0 / IEEE 1685 IP-XACT register maps
+//! ([`rdl`]), SDC 2.1 multi-mode timing constraints ([`sdc`]), and unified
+//! multi-domain overlay provenance graphs ([`overlay`]).
 //!
 //! A [`Design`] is an owned snapshot built natively from `sv-semantic` via
 //! [`load`], [`load_with_trees`], [`design_of`], or [`Design::from_sv`];
 //! [`Design::from_parts`] lets another front end populate the exact same types.
 
+pub mod overlay;
 pub mod ral;
+pub mod rdl;
+pub mod sdc;
 
 pub use svlang::semantic::model::{
     format_scoped_call, format_scoped_chain, format_type, Argument, Assignment, Call, ClassId, Constraint, Direction,

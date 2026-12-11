@@ -17,6 +17,7 @@
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/format.hpp"
 #include "sv/base/logic4.hpp"
+#include "sv/sema/elab.hpp"
 #include "sv/syntax/lexer.hpp"
 #include "sv/syntax/parser.hpp"
 #include "sv/syntax/preprocessor.hpp"
@@ -645,6 +646,7 @@ LintResult LintBuffer(std::string_view filename, std::string_view content,
         check_cls_sem(*cls);
       }
     }
+    sv::sema::CheckImplicitStaticInit(*parsed_unit, diags, fid);
   }
 
   for (const Diagnostic& d : diags.Diagnostics()) {

@@ -22,8 +22,8 @@ endclass
 
 module ch18_random;
   initial begin
-    ch18_item it = new();
-    int limit = 4;
+    automatic ch18_item it = new();
+    automatic int limit = 4;
     int x;
     void'(it.randomize() with { len <= local::limit; });
     it.c_unique.constraint_mode(0);

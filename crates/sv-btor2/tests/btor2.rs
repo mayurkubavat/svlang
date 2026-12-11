@@ -615,3 +615,364 @@ fn inout_ports_and_tristate_buses_emit_well_formed_btor2() {
     assert!(bad_syms.contains(&"io_xcvr.ibus._tri_contention"), "{bad_syms:?}");
     assert!(bad_syms.contains(&"io_xcvr.ibus._tri_floating"), "{bad_syms:?}");
 }
+
+/// Minimal 64-bit Btor2 transition-system simulator for semantic test verification.
+struct BtorSim {
+    lines: Vec<(u64, String, Vec<String>)>,
+    sort_w: std::collections::HashMap<u64, u32>,
+    state_vals: std::collections::HashMap<u64, u64>,
+    state_w: std::collections::HashMap<u64, u32>,
+    vals: std::collections::HashMap<u64, u64>,
+    outputs: std::collections::HashMap<String, u64>,
+    states_by_name: std::collections::HashMap<String, u64>,
+    next_map: Vec<(u64, u64)>,
+}
+
+impl BtorSim {
+    fn new(btor: &str) -> Self {
+        let mut lines = Vec::new();
+        let mut sort_w = std::collections::HashMap::new();
+        let mut state_vals = std::collections::HashMap::new();
+        let mut state_w = std::collections::HashMap::new();
+        let mut outputs = std::collections::HashMap::new();
+        let mut states_by_name = std::collections::HashMap::new();
+        let mut next_map = Vec::new();
+        let mut consts = std::collections::HashMap::new();
+        for raw in btor.lines().filter(|l| !l.is_empty() && !l.starts_with(';')) {
+            let w: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
+            let id: u64 = w[0].parse().unwrap();
+            let op = w[1].clone();
+            let args = w[2..].to_vec();
+            match op.as_str() {
+                "sort" if args[0] == "bitvec" => {
+                    sort_w.insert(id, args[1].parse().unwrap());
+                }
+                "const" => {
+                    consts.insert(id, u64::from_str_radix(&args[1], 2).unwrap());
+                }
+                "state" => {
+                    let sw = sort_w[&args[0].parse::<u64>().unwrap()];
+                    state_w.insert(id, sw);
+                    state_vals.insert(id, 0);
+                    if let Some(name) = args.get(1) {
+                        states_by_name.insert(name.clone(), id);
+                    }
+                }
+                "init" => {
+                    let sid: u64 = args[1].parse().unwrap();
+                    let vid: u64 = args[2].parse().unwrap();
+                    state_vals.insert(sid, consts[&vid]);
+                }
+                "next" => {
+                    next_map.push((args[1].parse().unwrap(), args[2].parse().unwrap()));
+                }
+                "output" => {
+                    if let Some(name) = args.get(1) {
+                        outputs.insert(name.clone(), args[0].parse().unwrap());
+                    }
+                }
+                _ => {}
+            }
+            lines.push((id, op, args));
+        }
+        Self { lines, sort_w, state_vals, state_w, vals: Default::default(), outputs, states_by_name, next_map }
+    }
+
+    fn mask(w: u32) -> u64 {
+        if w >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << w) - 1
+        }
+    }
+
+    fn eval(&mut self, inputs: &[(&str, u64)]) {
+        self.vals.clear();
+        let in_map: std::collections::HashMap<&str, u64> = inputs.iter().copied().collect();
+        for (id, op, args) in &self.lines {
+            let sid_w = |idx: usize| self.sort_w[&args[idx].parse::<u64>().unwrap()];
+            let v = |idx: usize, vals: &std::collections::HashMap<u64, u64>| vals[&args[idx].parse::<u64>().unwrap()];
+            let out = match op.as_str() {
+                "sort" | "init" | "next" | "bad" | "constraint" | "output" => continue,
+                "const" => u64::from_str_radix(&args[1], 2).unwrap(),
+                "input" => {
+                    let w = sid_w(0);
+                    let name = args.get(1).map(String::as_str).unwrap_or("");
+                    in_map.get(name).copied().unwrap_or(0) & Self::mask(w)
+                }
+                "state" => self.state_vals[id],
+                "not" => (!v(1, &self.vals)) & Self::mask(sid_w(0)),
+                "and" => (v(1, &self.vals) & v(2, &self.vals)) & Self::mask(sid_w(0)),
+                "or" => (v(1, &self.vals) | v(2, &self.vals)) & Self::mask(sid_w(0)),
+                "xor" => (v(1, &self.vals) ^ v(2, &self.vals)) & Self::mask(sid_w(0)),
+                "add" => v(1, &self.vals).wrapping_add(v(2, &self.vals)) & Self::mask(sid_w(0)),
+                "sub" => v(1, &self.vals).wrapping_sub(v(2, &self.vals)) & Self::mask(sid_w(0)),
+                "urem" => v(1, &self.vals) % v(2, &self.vals),
+                "eq" => u64::from(v(1, &self.vals) == v(2, &self.vals)),
+                "neq" => u64::from(v(1, &self.vals) != v(2, &self.vals)),
+                "ugte" => u64::from(v(1, &self.vals) >= v(2, &self.vals)),
+                "ulte" => u64::from(v(1, &self.vals) <= v(2, &self.vals)),
+                "uext" => v(1, &self.vals) & Self::mask(sid_w(0)),
+                "slice" => {
+                    let hi: u32 = args[2].parse().unwrap();
+                    let lo: u32 = args[3].parse().unwrap();
+                    (v(1, &self.vals) >> lo) & Self::mask(hi - lo + 1)
+                }
+                "ite" => {
+                    if v(1, &self.vals) != 0 {
+                        v(2, &self.vals)
+                    } else {
+                        v(3, &self.vals)
+                    }
+                }
+                "redor" => u64::from(v(1, &self.vals) != 0),
+                other => panic!("unsupported Btor2 op in test simulator: {other}"),
+            };
+            self.vals.insert(*id, out);
+        }
+    }
+
+    fn step(&mut self) {
+        let updates: Vec<(u64, u64)> =
+            self.next_map.iter().map(|&(st, nxt)| (st, self.vals[&nxt] & Self::mask(self.state_w[&st]))).collect();
+        for (st, val) in updates {
+            self.state_vals.insert(st, val);
+        }
+    }
+
+    fn out(&self, name: &str) -> u64 {
+        if let Some(&id) = self.outputs.get(name) {
+            return self.vals[&id];
+        }
+        if let Some(&id) = self.states_by_name.get(name) {
+            return self.vals[&id];
+        }
+        panic!("unknown output or state '{name}' in BtorSim");
+    }
+}
+
+#[test]
+fn countbits_lowers_to_well_formed_and_exact_btor2() {
+    let nl = netlist(
+        "module cb(\n\
+           input  logic [7:0] x,\n\
+           input  logic       c1,\n\
+           input  logic       c2,\n\
+           output int         n1,\n\
+           output int         n0,\n\
+           output int         n01,\n\
+           output int         ndyn\n\
+         );\n\
+           assign n1   = $countbits(x, 1'b1, 1'b1);\n\
+           assign n0   = $countbits(x, 1'b0);\n\
+           assign n01  = $countbits(x, 1'b0, 1'b1);\n\
+           assign ndyn = $countbits(x, c1, c2);\n\
+         endmodule\n",
+    );
+    let mut opts = Options::default();
+    opts.trace_outputs = true;
+    let m = write(&nl, &opts).unwrap();
+    well_formed(&m.btor2);
+
+    let mut sim = BtorSim::new(&m.btor2);
+    for (xv, ones) in [(0b1010_0011u64, 4u64), (0x00, 0), (0xff, 8), (0b0110_1000, 3)] {
+        for (c1, c2) in [(0u64, 0u64), (1, 1), (0, 1), (1, 0)] {
+            sim.eval(&[("cb.x", xv), ("cb.c1", c1), ("cb.c2", c2)]);
+            assert_eq!(sim.out("cb.n1"), ones);
+            assert_eq!(sim.out("cb.n0"), 8 - ones);
+            assert_eq!(sim.out("cb.n01"), 8);
+            let want = match (c1, c2) {
+                (0, 0) => 8 - ones,
+                (1, 1) => ones,
+                _ => 8,
+            };
+            assert_eq!(sim.out("cb.ndyn"), want);
+        }
+    }
+}
+
+#[test]
+fn static_local_in_always_ff_emits_initialized_btor2_state() {
+    let nl = netlist(
+        "module sl(\n\
+           input  logic       clk,\n\
+           input  logic       rst,\n\
+           input  logic [7:0] d,\n\
+           output logic [7:0] q\n\
+         );\n\
+           always_ff @(posedge clk) begin\n\
+             static logic [7:0] acc = 8'd0;\n\
+             if (rst) acc <= 8'd0;\n\
+             else     acc <= acc + d;\n\
+             q <= acc;\n\
+           end\n\
+         endmodule\n",
+    );
+    let mut opts = Options::default();
+    opts.zero_init = true;
+    opts.trace_outputs = true;
+    let m = write(&nl, &opts).unwrap();
+    well_formed(&m.btor2);
+
+    let acc_state = lines(&m.btor2, "state")
+        .into_iter()
+        .find(|l| l.contains("$static_") && l.ends_with("_acc"))
+        .unwrap_or_else(|| panic!("expected persistent static state for acc:\n{}", m.btor2));
+    let acc_id = acc_state.split_whitespace().next().unwrap();
+    assert!(
+        lines(&m.btor2, "init").iter().any(|l| l.split_whitespace().nth(3) == Some(acc_id)),
+        "expected init line for static acc state:\n{}",
+        m.btor2
+    );
+
+    let mut sim = BtorSim::new(&m.btor2);
+    let expected_q = [0u64, 0, 3, 8, 15];
+    let ds = [3u64, 5, 7, 1, 0];
+    for (step, (&want_q, &dv)) in expected_q.iter().zip(ds.iter()).enumerate() {
+        sim.eval(&[("sl.rst", 0), ("sl.d", dv)]);
+        assert_eq!(sim.out("sl.q"), want_q, "step {step}");
+        sim.step();
+    }
+}
+
+#[test]
+fn computed_clock_and_multiclock_async_reset_semantics() {
+    let nl = netlist(
+        "module cg_cell (input logic clk_i, input logic en_i, output logic clk_o);\n\
+           logic clk_en;\n\
+           always_latch if (!clk_i) clk_en <= en_i;\n\
+           assign clk_o = clk_i & clk_en;\n\
+         endmodule\n\
+         module arst_cmp (\n\
+           input  logic       clk,\n\
+           input  logic       rst_l,\n\
+           input  logic       en,\n\
+           input  logic [7:0] d,\n\
+           input  logic [3:0] seed,\n\
+           output logic [7:0] q_icg,\n\
+           output logic [7:0] q_ref,\n\
+           output logic [7:0] q_inv,\n\
+           output logic [7:0] q_neg,\n\
+           output logic [3:0] slow_cnt\n\
+         );\n\
+           logic gclk, clk_n, div;\n\
+           cg_cell u_cg (.clk_i(clk), .en_i(en), .clk_o(gclk));\n\
+           assign clk_n = ~clk;\n\
+           always_ff @(posedge gclk or negedge rst_l)\n\
+             if (!rst_l) q_icg <= 8'h00;\n\
+             else        q_icg <= q_icg + d;\n\
+           always_ff @(posedge clk or negedge rst_l)\n\
+             if (!rst_l) q_ref <= 8'h00;\n\
+             else if (en) q_ref <= q_ref + d;\n\
+           always_ff @(posedge clk_n or negedge rst_l)\n\
+             if (!rst_l) q_inv <= 8'h00;\n\
+             else        q_inv <= q_inv + d;\n\
+           always_ff @(negedge clk or negedge rst_l)\n\
+             if (!rst_l) q_neg <= 8'h00;\n\
+             else        q_neg <= q_neg + d;\n\
+           always_ff @(posedge clk or negedge rst_l)\n\
+             if (!rst_l) div <= 1'b0;\n\
+             else        div <= ~div;\n\
+           always_ff @(posedge div or negedge rst_l)\n\
+             if (!rst_l) slow_cnt <= seed;\n\
+             else        slow_cnt <= slow_cnt + 4'd1;\n\
+         endmodule\n",
+    );
+    let mut opts = Options::default();
+    opts.clocks = vec![Clock { input: "clk".into(), half_period: 1, phase: 0 }];
+    opts.zero_init = true;
+    opts.trace_outputs = true;
+    let m = write(&nl, &opts).unwrap();
+    well_formed(&m.btor2);
+
+    // Trace 16 half-cycle ticks: clk alternates 0, 1, 0, 1, ...
+    // Covers:
+    //  - tick 0..1: async reset while en=0 (gclk completely idle) and non-zero seed=5 -> 9
+    //  - tick 2..5: counting with en=1, then en=0
+    //  - tick 6:    mid-run async reset while clk=0 & en=0 (gclk idle, div idle) with seed=3
+    //  - tick 7..10: counting again (div rises and increments slow_cnt)
+    //  - tick 11:   mid-run async reset while clk=1 & en=0 (posedge clk NOT firing, div falling!) with seed=12
+    //  - tick 12:   async reset while clk=0 & en=1 (gclk would rise!) with seed=7
+    //  - tick 13..15: resume normal operation
+    let trace: &[(u64, u64, u64, u64)] = &[
+        // (rst_l, en, d, seed)
+        (0, 0, 10, 5),  // tick 0 (clk=0, rise=1): reset with gclk idle
+        (0, 0, 10, 9),  // tick 1 (clk=1, fall=1): reset with clk=1
+        (1, 1, 3, 9),   // tick 2 (clk=0, rise=1): en=1 -> q_icg/q_ref += 3, div: 0->1 -> slow_cnt: 9->10
+        (1, 1, 4, 9),   // tick 3 (clk=1, fall=1): q_inv/q_neg += 4
+        (1, 0, 7, 9),   // tick 4 (clk=0, rise=1): en=0 -> q_icg/q_ref hold 3, div: 1->0
+        (1, 1, 5, 9),   // tick 5 (clk=1, fall=1): q_inv/q_neg += 5
+        (0, 0, 99, 3),  // tick 6 (clk=0, rise=1): mid-run async reset with en=0 (gclk idle!)
+        (1, 1, 2, 3),   // tick 7 (clk=1, fall=1): after reset -> all reset! q_inv/q_neg += 2
+        (1, 1, 6, 3),   // tick 8 (clk=0, rise=1): q_icg/q_ref += 6, div: 0->1 -> slow_cnt: 3->4
+        (1, 1, 1, 3),   // tick 9 (clk=1, fall=1): q_inv/q_neg += 1
+        (1, 1, 8, 3),   // tick 10 (clk=0, rise=1): q_icg/q_ref += 8, div: 1->0
+        (0, 0, 77, 12), // tick 11 (clk=1, fall=1): async reset on clk=1 with en=0 (NO posedge clk, NO posedge gclk!)
+        (0, 1, 55, 7),  // tick 12 (clk=0, rise=1): async reset with en=1 (active edge concurrent with reset!)
+        (1, 1, 11, 7),  // tick 13 (clk=1, fall=1): after reset -> q_icg=q_ref=0, q_inv=q_neg=0, slow_cnt=7
+        (1, 1, 13, 7),  // tick 14 (clk=0, rise=1): q_icg/q_ref += 13, div: 0->1 -> slow_cnt: 7->8
+        (1, 0, 2, 7),   // tick 15 (clk=1, fall=1): verify post-reset count
+    ];
+    let mut sim = BtorSim::new(&m.btor2);
+    let mut prev_rst_l = 1u64;
+    let mut prev_seed = 0u64;
+    for (tick, &(rst_l, en, d, seed)) in trace.iter().enumerate() {
+        let clk = (tick as u64) & 1;
+        sim.eval(&[
+            ("arst_cmp.clk", clk),
+            ("arst_cmp.rst_l", rst_l),
+            ("arst_cmp.en", en),
+            ("arst_cmp.d", d),
+            ("arst_cmp.seed", seed),
+        ]);
+        let q_icg = sim.out("arst_cmp.q_icg");
+        let q_ref = sim.out("arst_cmp.q_ref");
+        let q_inv = sim.out("arst_cmp.q_inv");
+        let q_neg = sim.out("arst_cmp.q_neg");
+        let slow_cnt = sim.out("arst_cmp.slow_cnt");
+
+        assert_eq!(q_icg, q_ref, "tick {tick}: ICG computed clock diverged from direct clock");
+        assert_eq!(q_inv, q_neg, "tick {tick}: inverted computed clock diverged from direct negedge");
+        if prev_rst_l == 0 {
+            assert_eq!(q_icg, 0, "tick {tick}: q_icg failed to reset after rst_l=0");
+            assert_eq!(q_inv, 0, "tick {tick}: q_inv failed to reset after rst_l=0");
+            assert_eq!(slow_cnt, prev_seed, "tick {tick}: slow_cnt failed to reset to seed after rst_l=0");
+        }
+        // Spot-check expected non-reset counting milestones.
+        match tick {
+            3 => {
+                assert_eq!(q_icg, 3);
+                assert_eq!(slow_cnt, 10);
+            }
+            4 => assert_eq!(q_inv, 4),
+            5 => assert_eq!(q_icg, 3),
+            6 => assert_eq!(q_inv, 9),
+            9 => {
+                assert_eq!(q_icg, 6);
+                assert_eq!(slow_cnt, 4);
+            }
+            11 => assert_eq!(q_icg, 14),
+            12 => {
+                // Immediately after tick 11's clk=1 async reset (with en=0 and no rising edge)!
+                assert_eq!(q_icg, 0);
+                assert_eq!(q_ref, 0);
+                assert_eq!(slow_cnt, 12);
+            }
+            13 => {
+                // Immediately after tick 12's async reset with en=1!
+                assert_eq!(q_icg, 0);
+                assert_eq!(q_inv, 0);
+                assert_eq!(slow_cnt, 7);
+            }
+            15 => {
+                assert_eq!(q_icg, 13);
+                assert_eq!(q_inv, 11);
+                assert_eq!(slow_cnt, 8);
+            }
+            _ => {}
+        }
+        prev_rst_l = rst_l;
+        prev_seed = seed;
+        sim.step();
+    }
+}

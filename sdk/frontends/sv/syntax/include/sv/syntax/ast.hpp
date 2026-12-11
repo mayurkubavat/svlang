@@ -146,6 +146,7 @@ struct DataType {
   bool is_signed = false;
   bool explicit_unsigned = false;
   bool is_shortreal = false;  ///< True for 32-bit IEEE-754 `shortreal`.
+  bool is_realtime = false;   ///< True for `realtime` (disallowed as DPI return type, §35.5.5).
   bool is_type_op = false;    ///< True when parsed from `type(expr_or_type)` (§6.23).
   std::string type_name;      ///< For `kNamed` or `kVirtualInterface` (interface name).
   std::string modport_name;   ///< Optional `.modport` on `virtual interface` or interface port.
@@ -652,15 +653,27 @@ struct SubprogramArg {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+/// IEEE 1800-2023 §8.20 / §8.21 / §18.5 override specifiers (`:initial`, `:extends`, `:final`).
+struct OverrideSpecifiers {
+  bool is_initial = false;
+  bool is_extends = false;
+  bool is_final = false;
+
+  [[nodiscard]] bool operator==(const OverrideSpecifiers&) const noexcept = default;
+};
+
 struct SubprogramDecl {
   bool is_task = false;
   bool is_automatic = false;
+  bool has_explicit_static_lifetime = false;
   bool is_virtual = false;
   bool is_static = false;
   bool is_extern = false;
   bool is_pure = false;
   bool is_local = false;
   bool is_protected = false;
+  bool has_default_ctor_arg = false;  ///< True for IEEE 1800-2023 §8.17 `function new(default);`.
+  OverrideSpecifiers override_specs{};
   DataType return_type;
   std::string name;
   std::vector<SubprogramArg> args;
@@ -678,6 +691,7 @@ struct DpiImportDecl {
   bool is_task = false;
   bool is_context = false;
   bool is_pure = false;
+  std::string spec_string;  ///< DPI specification string (e.g., `"DPI-C"`, `"DPI"`).
   std::string c_name;
   std::string sv_name;
   DataType return_type;
@@ -720,10 +734,14 @@ enum class GateKind : uint8_t {
   kBufif1,
   kNotif0,
   kNotif1,
+  kSwitchBidi,  ///< Bidirectional pass switches (`tran`, `tranif0`, `tranif1`, `rtran*`).
+  kSwitchUni,  ///< Unidirectional MOS switches (`nmos`, `pmos`, `rnmos`, `rpmos`, `cmos`, `rcmos`).
+  kPull,       ///< Pull sources (`pullup`, `pulldown`).
 };
 
 struct GateInstDecl {
   GateKind kind = GateKind::kBufif1;
+  std::string primitive_kw;  ///< Source gate/switch keyword (`"and"`, `"tran"`, `"pullup"`, ...).
   std::string inst_name;
   std::optional<RangeDim> array_range;  ///< e.g. `bufif1 drv [3:0] (bus, din, oe);`
   std::vector<ExprPtr> terminals;       ///< `[output, input, (control)]`
@@ -792,6 +810,7 @@ struct ClockingSignalDecl {
 
 struct ClockingDecl {
   bool is_default = false;        ///< True for `default clocking ...`.
+  bool is_global = false;         ///< True for `global clocking ...` (§14.14).
   bool is_default_ref = false;    ///< True for `default clocking [scope.]cb;` reference.
   std::string default_ref_scope;  ///< Optional scope prefix in `default clocking bus.cb;`.
   std::string name;
@@ -873,6 +892,7 @@ struct ConstraintDecl {
   bool is_static = false;
   bool is_extern = false;
   bool is_soft = false;
+  OverrideSpecifiers override_specs{};
   std::vector<AstConstraintItem> items;
   SourceLoc loc = SourceLoc::Unknown();
 };
@@ -998,6 +1018,7 @@ struct ClassDecl {
   std::vector<ClassParamArg> base_param_args;
   bool is_virtual = false;
   bool is_interface_class = false;
+  OverrideSpecifiers override_specs{};
   std::vector<ClassBaseRef> extra_bases;
   std::vector<ClassBaseRef> implements_list;
   std::vector<ImportDecl> imports;
@@ -1168,7 +1189,9 @@ struct ModuleDecl {
   bool is_interface = false;
   bool is_program = false;
   bool is_checker = false;
+  bool is_primitive = false;  ///< True for IEEE 1800-2023 §29 User-Defined Primitive (`primitive`).
   bool is_nested = false;
+  bool is_automatic = false;  ///< True when declared `module/interface/program automatic`.
   std::string name;
   std::vector<ParamDecl> params;
   std::vector<PortDecl> ports;
@@ -1180,6 +1203,7 @@ struct ModuleDecl {
 };
 
 struct PackageDecl {
+  bool is_automatic = false;  ///< True when declared `package automatic`.
   std::string name;
   std::vector<ModuleItem> items;
   SourceLoc loc = SourceLoc::Unknown();

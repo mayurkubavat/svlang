@@ -371,6 +371,40 @@ endclass
   std::filesystem::remove_all(tmp_dir, ec);
 }
 
+void TestCmpErrImplicitStaticInit621() {
+  using namespace sv::lint;
+  LintOptions opts;
+  opts.select = {"CMP-ERR-001"};
+
+  const std::string bad_src =
+      "module m;\n"
+      "  int ok_mod = 1;\n"
+      "  initial begin\n"
+      "    static int ok_s = 1;\n"
+      "    automatic int ok_a = 2;\n"
+      "    int bad_x = 3;\n"
+      "    for (int i = 0; i < 2; i++) ok_mod = i + ok_s + ok_a + bad_x;\n"
+      "  end\n"
+      "endmodule\n";
+  const LintResult bad_res = LintBuffer("implicit_static_bad.sv", bad_src, opts);
+  TEST_CHECK(bad_res.findings.size() == 1);
+  if (bad_res.findings.size() == 1) {
+    TEST_CHECK(bad_res.findings[0].rule_id == "CMP-ERR-001");
+    TEST_CHECK(bad_res.findings[0].line == 6);
+    TEST_CHECK(bad_res.findings[0].message.find("IEEE 1800-2023 §6.21") != std::string::npos);
+  }
+
+  const std::string good_src =
+      "module automatic m_auto;\n"
+      "  initial begin\n"
+      "    int ok_auto = 1;\n"
+      "    void'(ok_auto);\n"
+      "  end\n"
+      "endmodule\n";
+  const LintResult good_res = LintBuffer("implicit_static_good.sv", good_src, opts);
+  TEST_CHECK(good_res.findings.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -379,6 +413,7 @@ int main() {
   TestLspServerEndToEndSession();
   TestFixEngineSafetyMacrosAndFixedPoint();
   TestMultiFileUvmTlmAndUnreadProperty();
+  TestCmpErrImplicitStaticInit621();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_lint_lsp_test: %d failure(s)\n", g_failures);
     return 1;

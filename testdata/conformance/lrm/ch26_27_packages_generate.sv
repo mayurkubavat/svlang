@@ -29,7 +29,7 @@ module ch26_27_packages_generate import ch26_mid::*; #(parameter int N = 3, para
     default: begin : g_many end
   endcase
   initial begin
-    std::semaphore s = new();
+    automatic std::semaphore s = new();
     $display("%0d", g_regs[0].i);
   end
 endmodule

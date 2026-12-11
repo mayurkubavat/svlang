@@ -2309,3 +2309,454 @@ endmodule
         PropExpr::Seq(SeqExpr::Delay { range, .. }) if *range == CycleRange::unbounded(0)
     ));
 }
+
+#[test]
+fn m2_netlist_six_corners_fail_closed() {
+    let four_state_cfg = LowerConfig { allow_four_state_ops: true, ..LowerConfig::default() };
+
+    // Corner 1: async-reset-style `always_latch` + `$isunknown` fails closed in default 2-state mode
+    // and lowers cleanly as a transparent latch with explicit `isunknown` op when `allow_four_state_ops` is enabled.
+    let latch_isunknown = r#"
+module m2_latch_isunknown (
+    input  logic       rst_n,
+    input  logic       en,
+    input  logic [3:0] d,
+    output logic [3:0] q
+);
+    always_latch begin
+        if (!rst_n) q = 4'd0;
+        else if (en) q = $isunknown(d) ? 4'd0 : d;
+    end
+endmodule
+"#;
+    match lower_src(latch_isunknown) {
+        LowerOutcome::Unsupported(ds) => {
+            assert!(
+                ds.iter().any(|d| d.message.contains("$isunknown")),
+                "corner 1: expected $isunknown Unsupported, got {ds:#?}"
+            );
+        }
+        other => panic!("corner 1: expected Unsupported in 2-state mode, got {other:?}"),
+    }
+    let l1_nl = expect_lowered(lower_src_cfg(latch_isunknown, &[], &four_state_cfg));
+    assert!(l1_nl.states.iter().any(|s| s.latch_enable.is_some()), "corner 1: expected latch state");
+    assert!(l1_nl.dump().contains("isunknown("), "corner 1: expected isunknown op in 4-state mode");
+
+    // Corner 2: async-reset-style `always_latch` + 4-state X-prop (`casez` with dynamic pattern under 4-state mode
+    // fails closed; constant `===` with 4-state literal lowers cleanly with `case_eq`).
+    let latch_xprop_dyn = r#"
+module m2_latch_xprop_dyn (
+    input  logic       rst_n,
+    input  logic       en,
+    input  logic [3:0] d,
+    input  logic [3:0] pat,
+    output logic [3:0] q
+);
+    always_latch begin
+        if (!rst_n) q = 4'd0;
+        else if (en) begin
+            casez (d)
+                pat:     q = 4'hA;
+                default: q = d;
+            endcase
+        end
+    end
+endmodule
+"#;
+    match lower_src_cfg(latch_xprop_dyn, &[], &four_state_cfg) {
+        LowerOutcome::Unsupported(ds) => {
+            assert!(
+                ds.iter().any(|d| d.message.contains("casez/casex")),
+                "corner 2a: expected non-constant casez/casex Unsupported, got {ds:#?}"
+            );
+        }
+        other => panic!("corner 2a: expected Unsupported on dynamic casez under 4-state mode, got {other:?}"),
+    }
+    let latch_xprop_const = r#"
+module m2_latch_xprop_const (
+    input  logic       rst_n,
+    input  logic       en,
+    input  logic [3:0] d,
+    output logic [3:0] q
+);
+    always_latch begin
+        if (!rst_n) q = 4'd0;
+        else if (en) q = (d === 4'b1x0z) ? 4'hF : d;
+    end
+endmodule
+"#;
+    let l2_nl = expect_lowered(lower_src_cfg(latch_xprop_const, &[], &four_state_cfg));
+    assert!(l2_nl.states.iter().any(|s| s.latch_enable.is_some()), "corner 2b: expected latch state");
+    assert!(l2_nl.dump().contains("case_eq("), "corner 2b: expected case_eq op");
+
+    // Corner 3: `cont_assign_mem` + `$isunknown` fails closed in default 2-state mode
+    // and lowers cleanly with explicit `isunknown` op when `allow_four_state_ops` is enabled.
+    let cont_mem_isunknown = r#"
+module m2_cont_mem_isunknown (
+    input  logic [1:0] addr,
+    input  logic [7:0] d0, d1, d2, d3,
+    output logic [7:0] y
+);
+    logic [7:0] mem [0:3];
+    assign mem[0] = d0;
+    assign mem[1] = d1;
+    assign mem[2] = d2;
+    assign mem[3] = d3;
+    assign y = $isunknown(mem[addr]) ? 8'd0 : mem[addr];
+endmodule
+"#;
+    match lower_src(cont_mem_isunknown) {
+        LowerOutcome::Unsupported(ds) => {
+            assert!(
+                ds.iter().any(|d| d.message.contains("$isunknown")),
+                "corner 3: expected $isunknown Unsupported, got {ds:#?}"
+            );
+        }
+        other => panic!("corner 3: expected Unsupported in 2-state mode, got {other:?}"),
+    }
+    let m3_nl = expect_lowered(lower_src_cfg(cont_mem_isunknown, &[], &four_state_cfg));
+    assert!(m3_nl.dump().contains("isunknown("), "corner 3: expected isunknown op in 4-state mode");
+
+    // Corner 4: `cont_assign_mem` + 4-state X-prop (`===` / `'x` propagation on continuous-assigned memory
+    // AND fail-closed dynamic-index continuous write to memory).
+    let cont_mem_xprop = r#"
+module m2_cont_mem_xprop (
+    input  logic [1:0] addr,
+    input  logic [7:0] d0, d1,
+    output logic [7:0] y
+);
+    logic [7:0] mem [0:3];
+    assign mem[0] = (d0 === 8'h5A) ? 8'hAA : 8'hxx;
+    assign mem[1] = d1;
+    assign mem[2] = 8'h33;
+    assign mem[3] = 8'h44;
+    assign y = (mem[addr] === 8'hAA) ? 8'h11 : 8'h22;
+endmodule
+"#;
+    let m4_nl = expect_lowered(lower_src_cfg(cont_mem_xprop, &[], &four_state_cfg));
+    assert!(m4_nl.dump().contains("case_eq("), "corner 4a: expected case_eq op");
+    let cont_mem_dyn_lhs = r#"
+module m2_cont_mem_dyn_lhs (
+    input  logic [1:0] addr,
+    input  logic [7:0] d,
+    output logic [7:0] y
+);
+    logic [7:0] mem [0:3];
+    assign mem[addr] = d;
+    assign y = mem[0];
+endmodule
+"#;
+    match lower_src(cont_mem_dyn_lhs) {
+        LowerOutcome::Error(_) | LowerOutcome::Unsupported(_) => {}
+        LowerOutcome::Lowered(nl) => {
+            panic!("corner 4b: dynamic-index continuous assign to memory must fail closed, got:\n{}", nl.dump());
+        }
+    }
+
+    // Corner 5: `always_ff` async reset polarity mismatch combined with 4-state `$isunknown`/X-prop
+    // MUST fail closed under both default and 4-state configs.
+    let ff_pol_xprop = r#"
+module m2_ff_pol_xprop (
+    input  logic       clk,
+    input  logic       rst_n,
+    input  logic [3:0] d,
+    output logic [3:0] q
+);
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (rst_n) q <= 4'd0;
+        else       q <= $isunknown(d) ? 4'd0 : d;
+    end
+endmodule
+"#;
+    for cfg in [LowerConfig::default(), four_state_cfg.clone()] {
+        match lower_src_cfg(ff_pol_xprop, &[], &cfg) {
+            LowerOutcome::Error(ds) => {
+                assert!(
+                    ds.iter().any(|d| d.message.contains("asynchronous reset 'if' condition does not match")),
+                    "corner 5: expected async reset polarity mismatch error, got {ds:#?}"
+                );
+            }
+            other => panic!("corner 5: expected Error for async reset polarity mismatch + X-prop, got {other:?}"),
+        }
+    }
+
+    // Corner 6: `always_ff` async reset polarity mismatch combined with multi-driver
+    // MUST fail closed cleanly with diagnostics (never emit a netlist).
+    let ff_pol_multidrv = r#"
+module m2_ff_pol_multidrv (
+    input  logic       clk,
+    input  logic       rst_n,
+    input  logic [3:0] d1,
+    input  logic [3:0] d2,
+    output logic [3:0] q
+);
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (rst_n) q <= 4'd0;
+        else       q <= d1;
+    end
+    always_ff @(posedge clk) begin
+        q <= d2;
+    end
+endmodule
+"#;
+    match lower_src(ff_pol_multidrv) {
+        LowerOutcome::Error(ds) => {
+            assert!(
+                ds.iter().any(|d| d.message.contains("asynchronous reset 'if' condition does not match")
+                    || d.message.contains("cannot be written by another process")
+                    || d.message.contains("overlapping drivers")),
+                "corner 6a: expected polarity mismatch or multi-driver error, got {ds:#?}"
+            );
+        }
+        other => panic!("corner 6a: expected Error for always_ff polarity mismatch + multi-driver, got {other:?}"),
+    }
+
+    // Legacy `always` bypasses `sv-checks` `always_ff`-only multi-driver check so `sv-netlist`
+    // itself must reject the polarity mismatch + overlapping drivers fail-closed.
+    let always_pol_multidrv = r#"
+module m2_always_pol_multidrv (
+    input  logic       clk,
+    input  logic       rst_n,
+    input  logic [3:0] d1,
+    input  logic [3:0] d2,
+    output logic [3:0] q
+);
+    always @(posedge clk or negedge rst_n) begin
+        if (rst_n) q <= 4'd0;
+        else       q <= d1;
+    end
+    always @(posedge clk) begin
+        q <= d2;
+    end
+endmodule
+"#;
+    match lower_src(always_pol_multidrv) {
+        LowerOutcome::Error(ds) => {
+            assert!(
+                ds.iter().any(|d| d.message.contains("asynchronous reset 'if' condition does not match")),
+                "corner 6b: expected async reset polarity mismatch error in sv-netlist, got {ds:#?}"
+            );
+        }
+        other => panic!("corner 6b: expected Error for always polarity mismatch + multi-driver, got {other:?}"),
+    }
+}
+
+#[test]
+fn countbits_const_dynamic_and_four_state_lowering() {
+    let src = r#"
+module cb_mod (
+    input  logic [7:0] x,
+    input  logic       c1,
+    input  logic       c2,
+    output int         k_dup,
+    output int         k_zero,
+    output int         k_both,
+    output int         k_xz,
+    output int         d_one,
+    output int         d_zero,
+    output int         d_both,
+    output int         d_dup,
+    output int         d_c1,
+    output int         d_c12
+);
+    assign k_dup  = $countbits(8'b1010_0011, 1'b1, 1'b1);
+    assign k_zero = $countbits(8'b1010_0011, 1'b0);
+    assign k_both = $countbits(8'b1010_0011, 1'b0, 1'b1);
+    assign k_xz   = $countbits(4'b10xz, 1'bx, 1'bz);
+
+    assign d_one  = $countbits(x, 1'b1);
+    assign d_zero = $countbits(x, 1'b0);
+    assign d_both = $countbits(x, 1'b0, 1'b1);
+    assign d_dup  = $countbits(x, 1'b1, 1'b1);
+    assign d_c1   = $countbits(x, c1);
+    assign d_c12  = $countbits(x, c1, c2);
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let mut s = NetlistSim::new(&nl);
+    for xv in [0x00u8, 0xff, 0b1010_0011, 0b0101_1100, 0x01] {
+        let ones = xv.count_ones() as i128;
+        let zeros = 8 - ones;
+        for c1 in [0i128, 1] {
+            for c2 in [0i128, 1] {
+                s.set_u("x", xv as i128);
+                s.set_u("c1", c1);
+                s.set_u("c2", c2);
+                assert_eq!(s.out_i("k_dup"), 4);
+                assert_eq!(s.out_i("k_zero"), 4);
+                assert_eq!(s.out_i("k_both"), 8);
+                assert_eq!(s.out_i("k_xz"), 2);
+                assert_eq!(s.out_i("d_one"), ones);
+                assert_eq!(s.out_i("d_zero"), zeros);
+                assert_eq!(s.out_i("d_both"), 8);
+                assert_eq!(s.out_i("d_dup"), ones);
+                assert_eq!(s.out_i("d_c1"), if c1 == 1 { ones } else { zeros });
+                let want_c12 = match (c1, c2) {
+                    (0, 0) => zeros,
+                    (1, 1) => ones,
+                    _ => 8,
+                };
+                assert_eq!(s.out_i("d_c12"), want_c12);
+            }
+        }
+    }
+
+    // Dynamic `$countbits` with `x`/`z` control bits fails closed in default 2-state mode.
+    let xz_src = r#"
+module cb_xz (
+    input  logic [3:0] x,
+    input  logic       c,
+    output int         cx,
+    output int         cz,
+    output int         cxz,
+    output int         c01,
+    output int         c1z,
+    output int         cdyn
+);
+    assign cx   = $countbits(x, 1'bx);
+    assign cz   = $countbits(x, 1'bz);
+    assign cxz  = $countbits(x, 1'bx, 1'bz);
+    assign c01  = $countbits(x, 1'b0, 1'b1);
+    assign c1z  = $countbits(x, 1'b1, 1'bz);
+    assign cdyn = $countbits(x, c);
+endmodule
+"#;
+    match lower_src(xz_src) {
+        LowerOutcome::Unsupported(ds) => {
+            assert!(
+                ds.iter().any(|d| d.message.contains("$countbits with x/z control bit requires allow_four_state_ops")),
+                "expected $countbits x/z fail-closed Unsupported, got {ds:#?}"
+            );
+        }
+        other => panic!("expected Unsupported for $countbits(x, 1'bx) in 2-state mode, got {other:?}"),
+    }
+
+    // With `isunknown_is_false = true` in 2-state mode, `x`/`z` control bits match 0 bits.
+    let unk_false_cfg = LowerConfig { isunknown_is_false: true, ..LowerConfig::default() };
+    let nl_unk_false = expect_lowered(lower_src_cfg(xz_src, &[], &unk_false_cfg));
+    let mut su = NetlistSim::new(&nl_unk_false);
+    su.set_u("x", 0b1011);
+    su.set_u("c", 1);
+    assert_eq!(su.out_i("cx"), 0);
+    assert_eq!(su.out_i("cz"), 0);
+    assert_eq!(su.out_i("cxz"), 0);
+    assert_eq!(su.out_i("c01"), 4);
+    assert_eq!(su.out_i("c1z"), 3);
+    assert_eq!(su.out_i("cdyn"), 3);
+
+    // With `allow_four_state_ops = true`, exact 4-state `0`/`1`/`x`/`z` bit counting works for both
+    // constant and dynamic control bits.
+    let four_cfg = LowerConfig { allow_four_state_ops: true, ..LowerConfig::default() };
+    let nl_4s = expect_lowered(lower_src_cfg(xz_src, &[], &four_cfg));
+    let mut s4 = NetlistSim::new(&nl_4s);
+    let x_10xz = sv_semantic::CVal::parse_literal("4'b10xz").unwrap();
+    s4.set_cval("x", x_10xz);
+    for (ctrl_lit, expected_dyn) in [("1'b0", 1i128), ("1'b1", 1), ("1'bx", 1), ("1'bz", 1)] {
+        s4.set_cval("c", sv_semantic::CVal::parse_literal(ctrl_lit).unwrap());
+        assert_eq!(s4.out_i("cx"), 1);
+        assert_eq!(s4.out_i("cz"), 1);
+        assert_eq!(s4.out_i("cxz"), 2);
+        assert_eq!(s4.out_i("c01"), 2);
+        assert_eq!(s4.out_i("c1z"), 2);
+        assert_eq!(s4.out_i("cdyn"), expected_dyn);
+    }
+}
+
+#[test]
+fn static_procedural_locals_in_always_ff_persist_as_states() {
+    let src = r#"
+module static_local_ff (
+    input  logic       clk,
+    input  logic       rst,
+    input  logic       rst_n,
+    input  logic [7:0] d,
+    output logic [7:0] q_nba,
+    output logic [7:0] q_blk,
+    output logic [7:0] q_arst,
+    output logic [7:0] q_auto
+);
+    // Persistent static local with NBA and synchronous reset.
+    always_ff @(posedge clk) begin
+        static logic [7:0] acc = 8'd0;
+        if (rst) acc <= 8'd0;
+        else     acc <= acc + d;
+        q_nba <= acc;
+    end
+
+    // Second block declaring another `static logic [7:0] acc` with a different init and blocking update.
+    always_ff @(posedge clk) begin
+        static logic [7:0] acc = 8'd10;
+        if (rst) acc = 8'd10;
+        else     acc = acc + d;
+        q_blk <= acc;
+    end
+
+    // Persistent static local inside async-reset `always_ff`.
+    always_ff @(posedge clk or negedge rst_n) begin
+        static logic [7:0] acc = 8'd5;
+        if (!rst_n) begin
+            acc    <= 8'd5;
+            q_arst <= 8'd0;
+        end else begin
+            acc    <= acc + d;
+            q_arst <= acc;
+        end
+    end
+
+    // Explicit `automatic` local must remain per-activation (NOT a persistent register).
+    always_ff @(posedge clk) begin
+        automatic logic [7:0] tmp = 8'd3;
+        tmp = tmp + d;
+        q_auto <= tmp;
+    end
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let static_states: Vec<&sv_netlist::State> = nl.states.iter().filter(|st| st.name.contains("$static_")).collect();
+    assert_eq!(static_states.len(), 3, "expected 3 distinct static-local states, got: {static_states:#?}");
+    assert!(
+        !nl.states.iter().any(|st| st.name.contains("tmp")),
+        "automatic local `tmp` must not become a persistent State"
+    );
+    let inits: Vec<i128> = static_states.iter().map(|st| st.init.as_ref().expect("static init").i()).collect();
+    assert_eq!(inits, vec![0, 10, 5]);
+    assert!(static_states[2].async_reset.is_some(), "async-reset static local must carry async_reset");
+
+    let mut s = NetlistSim::new(&nl);
+    s.set_u("rst", 0);
+    s.set_u("rst_n", 1);
+    s.set_u("d", 3);
+    // Cycle 1: acc_nba: 0 -> 3 (q_nba <= old 0); acc_blk: 10 -> 13 (q_blk <= new 13);
+    //          acc_arst: 5 -> 8 (q_arst <= old 5); q_auto <= 3 + 3 = 6.
+    s.tick_posedge("clk");
+    assert_eq!(s.out_i("q_nba"), 0);
+    assert_eq!(s.out_i("q_blk"), 13);
+    assert_eq!(s.out_i("q_arst"), 5);
+    assert_eq!(s.out_i("q_auto"), 6);
+
+    // Cycle 2 (d = 4): acc_nba: 3 -> 7 (q_nba <= 3); acc_blk: 13 -> 17 (q_blk <= 17);
+    //                  acc_arst: 8 -> 12 (q_arst <= 8); q_auto <= 3 + 4 = 7 (re-initialized!).
+    s.set_u("d", 4);
+    s.tick_posedge("clk");
+    assert_eq!(s.out_i("q_nba"), 3);
+    assert_eq!(s.out_i("q_blk"), 17);
+    assert_eq!(s.out_i("q_arst"), 8);
+    assert_eq!(s.out_i("q_auto"), 7);
+
+    // Cycle 3 (d = 2): acc_nba: 7 -> 9 (q_nba <= 7); acc_blk: 17 -> 19 (q_blk <= 19);
+    //                  acc_arst: 12 -> 14 (q_arst <= 12); q_auto <= 3 + 2 = 5.
+    s.set_u("d", 2);
+    s.tick_posedge("clk");
+    assert_eq!(s.out_i("q_nba"), 7);
+    assert_eq!(s.out_i("q_blk"), 19);
+    assert_eq!(s.out_i("q_arst"), 12);
+    assert_eq!(s.out_i("q_auto"), 5);
+
+    // Async reset resets acc_arst to 5 and q_arst to 0 immediately.
+    s.set_u("rst_n", 0);
+    assert_eq!(s.out_i("q_arst"), 0);
+    s.set_u("rst_n", 1);
+    s.set_u("d", 1);
+    s.tick_posedge("clk");
+    assert_eq!(s.out_i("q_arst"), 5);
+}

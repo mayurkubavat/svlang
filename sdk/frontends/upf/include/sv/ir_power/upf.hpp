@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "sv/base/diagnostic.hpp"
@@ -130,13 +131,21 @@ struct PstRow {
   std::vector<std::string> supply_states;
 };
 
+struct PstTransition {
+  std::string pst_name;
+  std::string from_state;
+  std::string to_state;
+  bool is_illegal = false;
+};
+
 struct PowerStateTable {
   std::string name;
   std::vector<std::string> supplies;
   std::vector<PstRow> rows;
+  std::vector<PstTransition> transitions;
 };
 
-/// Canonical IEEE 1801-2024 (UPF 3.1) low-power intent graph.
+/// Canonical IEEE 1801-2024 (UPF 3.1) / Si2 CPF 2.0 low-power intent graph.
 struct PowerIntent {
   std::string upf_version = "3.1";
   std::string top_scope;
@@ -150,6 +159,8 @@ struct PowerIntent {
   std::vector<LevelShifterRule> level_shifters;
   std::vector<PowerState> power_states;
   std::vector<PowerStateTable> psts;
+  std::vector<std::pair<std::string, std::string>> orphan_pst_states;  ///< (pst_name, state_name)
+  std::vector<PstTransition> orphan_pst_transitions;
 
   [[nodiscard]] const PowerDomain* FindDomain(std::string_view name) const noexcept;
   [[nodiscard]] const SupplySet* FindSupplySet(std::string_view name) const noexcept;
@@ -177,6 +188,14 @@ struct LpViolation {
 
 /// Parses a UPF file from disk.
 [[nodiscard]] Result<PowerIntent> ParseUpfFile(const std::filesystem::path& path,
+                                               DiagnosticBag* diags = nullptr);
+
+/// Parses a Si2 Common Power Format (CPF 2.0) script from source text and lowers it into
+/// the canonical `PowerIntent` IR for parity validation (`ValidatePowerIntent`) and JSON export.
+[[nodiscard]] Result<PowerIntent> ParseCpf(std::string_view source, DiagnosticBag* diags = nullptr);
+
+/// Parses a Si2 CPF 2.0 file from disk.
+[[nodiscard]] Result<PowerIntent> ParseCpfFile(const std::filesystem::path& path,
                                                DiagnosticBag* diags = nullptr);
 
 /// Runs static IEEE 1801 structural and semantic low-power checks against `intent`

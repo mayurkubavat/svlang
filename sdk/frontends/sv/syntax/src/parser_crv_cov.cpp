@@ -10,8 +10,8 @@ Result<ConstraintDecl> Parser::ParseConstraintDecl(bool is_static, bool is_exter
   const SourceLoc loc = Peek().loc;
   SV_RETURN_IF_ERROR(CheckUnsupportedGuard());
   SV_RETURN_IF_ERROR(Expect(TokenKind::kKwConstraint, "'constraint'"));
-  SkipOptionalOverrideSpecifiers();
   ConstraintDecl constr_decl;
+  ParseOptionalOverrideSpecifiers(constr_decl.override_specs);
   constr_decl.loc = loc;
   constr_decl.is_static = is_static;
   constr_decl.is_extern = is_extern;

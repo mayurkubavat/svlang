@@ -70,7 +70,7 @@ svlang_apply_strict_cxx(sv_systemc_test)
 add_test(NAME sv_systemc_test COMMAND sv_systemc_test)
 
 add_executable(sv_mcp_test mcp_test.cpp)
-target_link_libraries(sv_mcp_test PRIVATE sv::mcp sv::plugin sv::refactor sv::lint sv::spine sv::ir_power sv::ir_rtl sv::sema sv::syntax sv::query sv::base)
+target_link_libraries(sv_mcp_test PRIVATE sv::mcp sv::ir_sdc sv::ir_rdl sv::plugin sv::refactor sv::lint sv::spine sv::ir_power sv::ir_rtl sv::sema sv::syntax sv::query sv::base)
 svlang_apply_strict_cxx(sv_mcp_test)
 add_test(NAME sv_mcp_test COMMAND sv_mcp_test)
 

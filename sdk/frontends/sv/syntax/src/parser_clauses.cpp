@@ -610,11 +610,13 @@ Result<StmtPtr> Parser::ParseRandsequenceStmt(SpanAnchor start) {
     pblk.local_vars.push_back(VarDecl{.type = CloneDataType(int_dt),
                                       .name = ret_var,
                                       .init = MakeIntLit(0u, prod.loc),
+                                      .is_automatic = true,
                                       .loc = prod.loc});
     for (size_t fi = 0; fi < prod.formals.size(); ++fi) {
       VarDecl fvar;
       fvar.type = CloneDataType(prod.formals[fi].type);
       fvar.name = prod.formals[fi].name;
+      fvar.is_automatic = true;
       fvar.loc = prod.formals[fi].loc;
       if (fi < actuals.size() && actuals[fi] != nullptr) {
         fvar.init = CloneExprForRs(actuals[fi].get());
@@ -712,8 +714,11 @@ Result<StmtPtr> Parser::ParseRandsequenceStmt(SpanAnchor start) {
   DataType int_dt;
   int_dt.kind = BaseTypeKind::kInt;
   int_dt.is_signed = true;
-  outer.local_vars.push_back(VarDecl{
-      .type = std::move(int_dt), .name = abort_var, .init = MakeIntLit(0u, loc), .loc = loc});
+  outer.local_vars.push_back(VarDecl{.type = std::move(int_dt),
+                                     .name = abort_var,
+                                     .init = MakeIntLit(0u, loc),
+                                     .is_automatic = true,
+                                     .loc = loc});
   std::vector<ExprPtr> empty_args;
   SV_ASSIGN_OR_RETURN(StmtPtr root_stmt, expand_prod(start_prod, empty_args, 0u, expand_prod));
   outer.stmts.push_back(std::move(root_stmt));
@@ -775,31 +780,43 @@ bool Parser::IsSwitchOrPullPrimitiveAhead() const noexcept {
   return k1 == TokenKind::kLParen || k1 == TokenKind::kHash || k1 == TokenKind::kIdent;
 }
 
-Status Parser::ParseSwitchOrPullInstDecl() {
-  Advance();  // primitive keyword
+Status Parser::ParseSwitchOrPullInstDecl(std::vector<ModuleItem>& items) {
+  const Token kw = Advance();  // primitive keyword
+  GateKind gk = GateKind::kSwitchUni;
+  if (kw.text == "pullup" || kw.text == "pulldown") {
+    gk = GateKind::kPull;
+  } else if (kw.text == "tran" || kw.text == "tranif0" || kw.text == "tranif1" ||
+             kw.text == "rtran" || kw.text == "rtranif0" || kw.text == "rtranif1") {
+    gk = GateKind::kSwitchBidi;
+  }
   SV_RETURN_IF_ERROR(TrySkipDriveStrength());
   if (Match(TokenKind::kHash)) {
     SV_ASSIGN_OR_RETURN(ExprPtr ignored_delay, ParseDelayExpr());
     (void)ignored_delay;
   }
   do {
+    GateInstDecl g;
+    g.kind = gk;
+    g.primitive_kw = kw.text;
+    g.loc = kw.loc;
     if (Check(TokenKind::kIdent)) {
-      Advance();  // optional instance name
+      g.inst_name = Advance().text;
     }
     if (Check(TokenKind::kLBracket)) {
       SV_ASSIGN_OR_RETURN(RangeDim r, ParseSingleDim());
-      (void)r;
+      g.array_range = std::move(r);
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
     if (!Check(TokenKind::kRParen)) {
       do {
         if (!Check(TokenKind::kComma) && !Check(TokenKind::kRParen)) {
           SV_ASSIGN_OR_RETURN(ExprPtr term, ParseExpr());
-          (void)term;
+          g.terminals.push_back(std::move(term));
         }
       } while (Match(TokenKind::kComma));
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    items.push_back(ModuleItem{.node = std::move(g), .loc = kw.loc});
   } while (Match(TokenKind::kComma));
   SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
   return OkStatus();

@@ -8,6 +8,7 @@
 
 #include "elab_class.hpp"
 #include "elab_clocking_bind.hpp"
+#include "elab_conformance.hpp"
 #include "elab_eval.hpp"
 #include "elab_program_checker.hpp"
 #include "sv/base/format.hpp"
@@ -59,6 +60,7 @@ class Elaborator {
         } else {
           if (td->is_nettype) {
             rt->is_user_nettype = true;
+            rt->user_nettype_name = td->name;
             rt->net_kind = NetKind::kUserDefined;
             rt->nettype_resolve_fn = td->nettype_resolve_fn;
             rt->nettype_resolve_pkg = td->nettype_resolve_pkg;
@@ -111,11 +113,20 @@ class Elaborator {
     }
     design.module_decls = modules_;
 
+    const auto emit_conformance_err = [this](std::string msg, SourceLoc loc) -> Status {
+      return EmitTier2Error(std::move(msg), loc);
+    };
+    SV_RETURN_IF_ERROR(detail::ValidateUnitConformanceSemantics(unit_, pkg_envs_, unit_scope_,
+                                                                emit_conformance_err));
+
     if (unit_.modules.empty()) {
       if (opts_.allow_no_modules && !opts_.top_module.has_value()) {
         detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, unit_scope_,
                                                 class_specializations_);
         design.class_specializations = std::move(class_specializations_);
+        if (opts_.diagnostics != nullptr && opts_.diagnostics->ErrorCount() > errs_before) {
+          return std::unexpected(opts_.diagnostics->FirstError());
+        }
         return design;
       }
       const Error err =
@@ -201,6 +212,7 @@ class Elaborator {
     }
     for (const ElaboratedInstance& root : design.roots) {
       SV_RETURN_IF_ERROR(ValidateTier2Semantics(root));
+      SV_RETURN_IF_ERROR(detail::ValidateInstanceConformanceSemantics(root, emit_conformance_err));
     }
     detail::DiscoverParameterizedVifClassSpecs(unit_, modules_, unit_scope_, pkg_envs_,
                                                class_specializations_);
@@ -283,6 +295,7 @@ class Elaborator {
         SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(td->type, env));
         if (td->is_nettype) {
           rt.is_user_nettype = true;
+          rt.user_nettype_name = td->name;
           rt.net_kind = NetKind::kUserDefined;
           rt.nettype_resolve_fn = td->nettype_resolve_fn;
           rt.nettype_resolve_pkg =
@@ -663,6 +676,7 @@ class Elaborator {
               SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(node.type, env));
               if (node.is_nettype) {
                 rt.is_user_nettype = true;
+                rt.user_nettype_name = node.name;
                 rt.net_kind = NetKind::kUserDefined;
                 rt.nettype_resolve_fn = node.nettype_resolve_fn;
                 rt.nettype_resolve_pkg = node.nettype_resolve_pkg;
@@ -1564,7 +1578,8 @@ class Elaborator {
     // 1. IEEE 1800-2023 §6.7.1: built-in nets (`wire`, `tri`, etc.) cannot have a 2-state data
     // type (`bit`, `byte`, `shortint`, `int`, `longint`).
     auto is_2state_net = [](const ResolvedType& rt) noexcept {
-      if (rt.net_kind == NetKind::kNone) {
+      if (rt.net_kind == NetKind::kNone || rt.is_user_nettype ||
+          rt.net_kind == NetKind::kUserDefined) {
         return false;
       }
       switch (rt.kind) {

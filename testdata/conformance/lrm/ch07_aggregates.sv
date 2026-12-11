@@ -29,9 +29,9 @@ module ch07_aggregates;
     packed2d[1] = wu.bytes[0];
     unpacked[0][1] = $size(dyn) + $dimensions(unpacked) + q.size() + recs[0].id;
     begin
-      int found [$] = q.find with (item > 1);
-      int idx [$] = q.find_index with (item == 2);
-      int total = q.sum();
+      automatic int found [$] = q.find with (item > 1);
+      automatic int idx [$] = q.find_index with (item == 2);
+      automatic int total = q.sum();
       $display("%0d %0d %0d %0d", found.size(), idx.size(), total, $high(unpacked));
     end
   end

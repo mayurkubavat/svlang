@@ -711,3 +711,62 @@ endmodule
     assert!(binder.bind_assigned(0, scalar_lit, &mem_ty).is_none(), "scalar assigned to unpacked array must fail");
     assert!(binder.diags.iter().any(|d| d.message.contains("incompatible types in unpacked aggregate assignment")));
 }
+
+#[test]
+fn countbits_const_folding_and_binding() {
+    let src = r#"
+module m (input logic [7:0] x, input logic c);
+    localparam int P_DUP   = $countbits(8'b1010_0011, 1'b1, 1'b1);
+    localparam int P_ZERO  = $countbits(8'b1010_0011, 1'b0);
+    localparam int P_BOTH  = $countbits(8'b1010_0011, 1'b0, 1'b1);
+    localparam int P_XZ    = $countbits(4'b10xz, 1'bx, 1'bz);
+    localparam int P_XONLY = $countbits(4'b10xz, 1'bx);
+    localparam int P_INT0  = $countbits(8'b1010_0011, 0);
+    logic [P_DUP-1:0] sized_vec;
+
+    int dyn_one  = $countbits(x, 1'b1);
+    int dyn_ctrl = $countbits(x, c, 1'b0);
+    int bad_arity = $countbits(x);
+endmodule
+"#;
+    let tree = parse_source(src, "countbits.sv", Options::default());
+    assert!(tree.errors.is_empty(), "parse errors: {:?}", tree.errors);
+    let trees = [tree];
+    let elab = elaborate_with_params(&trees, &[], &[]);
+    assert!(elab.diags.is_empty(), "elab diags: {:?}", elab.diags);
+    let top = elab.design.tops[0];
+
+    let vec_sid = elab.design.symbol_by_path("m.sized_vec").expect("m.sized_vec");
+    assert_eq!(elab.design.symbol(vec_sid).ty.bit_width(), Some(4));
+
+    let mut arena = ExprArena::new();
+    let mut binder = ExprBinder::new(&trees, &elab.design, top, "", &[], &mut arena);
+
+    for (name, expected) in [("P_DUP", 4i128), ("P_ZERO", 4), ("P_BOTH", 8), ("P_XZ", 2), ("P_XONLY", 1), ("P_INT0", 4)]
+    {
+        let sid = elab.design.symbol_by_path(&format!("m.{name}")).unwrap();
+        let sym = elab.design.symbol(sid);
+        let init_n = sym.init_node.unwrap().1;
+        let eid = binder.bind_self(0, init_n).unwrap_or_else(|| panic!("failed to bind {name}: {:?}", binder.diags));
+        let be = binder.arena.get(eid);
+        assert_eq!(be.ty, RtlType::Integral { width: 32, signed: true, four_state: false }, "{name}");
+        assert_eq!(be.cval.as_ref().map(CVal::i), Some(expected), "{name}");
+    }
+    assert!(binder.diags.is_empty(), "unexpected diags: {:?}", binder.diags);
+
+    for name in ["dyn_one", "dyn_ctrl"] {
+        let sid = elab.design.symbol_by_path(&format!("m.{name}")).unwrap();
+        let init_n = elab.design.symbol(sid).init_node.unwrap().1;
+        let eid = binder.bind_self(0, init_n).unwrap_or_else(|| panic!("failed to bind {name}: {:?}", binder.diags));
+        let be = binder.arena.get(eid);
+        assert_eq!(be.ty, RtlType::Integral { width: 32, signed: true, four_state: false });
+        assert!(be.cval.is_none());
+        assert!(matches!(be.kind, ExprKind::SysCall { func: sv_semantic::SysFunc::CountBits, .. }));
+    }
+    assert!(binder.diags.is_empty());
+
+    let bad_sid = elab.design.symbol_by_path("m.bad_arity").unwrap();
+    let bad_n = elab.design.symbol(bad_sid).init_node.unwrap().1;
+    assert!(binder.bind_self(0, bad_n).is_none());
+    assert!(binder.diags.iter().any(|d| d.message.contains("$countbits expects at least 2 arguments")));
+}

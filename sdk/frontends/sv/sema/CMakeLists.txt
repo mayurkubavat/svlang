@@ -6,6 +6,7 @@ add_library(
   src/elab_const_func.cpp
   src/elab_class.cpp
   src/elab_clocking_bind.cpp
+  src/elab_conformance.cpp
   src/elab_program_checker.cpp
   src/type_format.cpp
   src/design_index.cpp

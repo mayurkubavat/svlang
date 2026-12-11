@@ -6,13 +6,20 @@
 
 namespace sv::syntax::detail {
 
-void Parser::SkipOptionalOverrideSpecifiers() noexcept {
+void Parser::ParseOptionalOverrideSpecifiers(OverrideSpecifiers& out) noexcept {
   // IEEE 1800-2023 §8.20/§8.21/§18.5 `:initial`, `:extends`, `:final` specifiers.
   while (Check(TokenKind::kColon) &&
          (Peek(1).Is(TokenKind::kKwInitial) || Peek(1).Is(TokenKind::kKwExtends) ||
           Peek(1).Is(TokenKind::kKwFinal))) {
     Advance();  // ':'
-    Advance();  // 'initial' | 'extends' | 'final'
+    const Token spec = Advance();
+    if (spec.Is(TokenKind::kKwInitial)) {
+      out.is_initial = true;
+    } else if (spec.Is(TokenKind::kKwExtends)) {
+      out.is_extends = true;
+    } else if (spec.Is(TokenKind::kKwFinal)) {
+      out.is_final = true;
+    }
   }
 }
 
@@ -31,12 +38,14 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
     sub.is_automatic = true;
   } else if (Match(TokenKind::kKwStatic)) {
     sub.is_automatic = false;
+    sub.has_explicit_static_lifetime = true;
   }
-  SkipOptionalOverrideSpecifiers();
+  ParseOptionalOverrideSpecifiers(sub.override_specs);
   if (Match(TokenKind::kKwAutomatic)) {
     sub.is_automatic = true;
   } else if (Match(TokenKind::kKwStatic)) {
     sub.is_automatic = false;
+    sub.has_explicit_static_lifetime = true;
   }
 
   if (!sub.is_task) {
@@ -83,6 +92,7 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
   if (Match(TokenKind::kLParen)) {
     if (Check(TokenKind::kKwDefault) && Peek(1).Is(TokenKind::kRParen)) {
       // IEEE 1800-2023 §8.17 `function new(default);`
+      sub.has_default_ctor_arg = true;
       Advance();
     } else if (!Check(TokenKind::kRParen)) {
       SV_RETURN_IF_ERROR(ParseSubprogramArgs(sub.args));
@@ -298,11 +308,11 @@ Result<ClassDecl> Parser::ParseClassDecl() {
     cls.is_interface_class = true;
   }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kKwClass, "'class'"));
-  SkipOptionalOverrideSpecifiers();
+  ParseOptionalOverrideSpecifiers(cls.override_specs);
   if (Check(TokenKind::kKwAutomatic) || Check(TokenKind::kKwStatic)) {
     Advance();
   }
-  SkipOptionalOverrideSpecifiers();
+  ParseOptionalOverrideSpecifiers(cls.override_specs);
   SV_ASSIGN_OR_RETURN(cls.name, ExpectIdent("class name"));
   if (Match(TokenKind::kHash)) {
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
@@ -981,6 +991,7 @@ DataType Parser::CloneDataType(const DataType& dt) {
   out.is_signed = dt.is_signed;
   out.explicit_unsigned = dt.explicit_unsigned;
   out.is_shortreal = dt.is_shortreal;
+  out.is_realtime = dt.is_realtime;
   out.is_type_op = dt.is_type_op;
   out.type_name = dt.type_name;
   out.modport_name = dt.modport_name;

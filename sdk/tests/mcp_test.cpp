@@ -12,6 +12,8 @@
 #include "sv/base/cancel.hpp"
 #include "sv/base/error.hpp"
 #include "sv/base/format.hpp"
+#include "sv/ir_rdl/rdl.hpp"
+#include "sv/ir_sdc/sdc.hpp"
 #include "sv/mcp/server.hpp"
 #include "sv/mcp/task_store.hpp"
 
@@ -785,6 +787,82 @@ void TestTaskStoreMultiThreadedSafety() {
   TEST_CHECK(cancelled_count.load(std::memory_order_relaxed) > 0);
 }
 
+void TestMcpSdcMbistAndRdlOverlayExplain() {
+  sv::mcp::McpServer srv;
+  TEST_CHECK(sv::ir_sdc::RegisterSdcPlugin(srv.Plugins()).has_value());
+  TEST_CHECK(sv::ir_rdl::RegisterRdlPlugin(srv.Plugins()).has_value());
+
+  const std::string ws_resp = CallTool(srv, 500, "workspace_open", "{}");
+  const auto ws_id = ExtractStringField(ExtractStructured(ws_resp), "workspace_id");
+  TEST_CHECK(ws_id.has_value());
+  if (!ws_id.has_value()) {
+    return;
+  }
+
+  const std::string sv_src =
+      "module soc(input logic clk, input logic [7:0] din, output logic [7:0] dout);\n"
+      "  assign dout = din;\n"
+      "endmodule\n";
+  const std::string func_sdc = "create_clock -name clk_func -period 5.0 [get_ports clk]\n";
+  const std::string scan_sdc = "create_clock -name clk_scan -period 25.0 [get_ports clk]\n";
+  const std::string mbist_sdc = "create_clock -name clk_mbist -period 10.0 [get_ports clk]\n";
+  const std::string rdl_src =
+      "addrmap soc_csr { reg { field { sw = rw; reset = 1; } en[0]; } CTRL @ 0x0; };\n";
+
+  (void)CallTool(
+      srv, 501, "workspace_set_file",
+      sv::Format(R"({"workspace_id":{},"path":"soc.sv","content":{},"durability":"low"})",
+                 EscapeForTestJson(*ws_id), EscapeForTestJson(sv_src)));
+  (void)CallTool(
+      srv, 502, "workspace_set_file",
+      sv::Format(
+          R"({"workspace_id":{},"path":"constraints/func.sdc","content":{},"durability":"medium"})",
+          EscapeForTestJson(*ws_id), EscapeForTestJson(func_sdc)));
+  (void)CallTool(
+      srv, 503, "workspace_set_file",
+      sv::Format(
+          R"({"workspace_id":{},"path":"constraints/scan.sdc","content":{},"durability":"medium"})",
+          EscapeForTestJson(*ws_id), EscapeForTestJson(scan_sdc)));
+  (void)CallTool(
+      srv, 504, "workspace_set_file",
+      sv::Format(
+          R"({"workspace_id":{},"path":"constraints/mbist.sdc","content":{},"durability":"medium"})",
+          EscapeForTestJson(*ws_id), EscapeForTestJson(mbist_sdc)));
+  (void)CallTool(
+      srv, 505, "workspace_set_file",
+      sv::Format(R"({"workspace_id":{},"path":"soc.rdl","content":{},"durability":"high"})",
+                 EscapeForTestJson(*ws_id), EscapeForTestJson(rdl_src)));
+
+  const std::string graph_resp =
+      CallTool(srv, 507, "design_build_graph",
+               sv::Format(R"({"workspace_id":{},"top":"soc"})", EscapeForTestJson(*ws_id)));
+  TEST_CHECK(graph_resp.find(R"("isError":false)") != std::string::npos);
+  const auto graph_id = ExtractStringField(ExtractStructured(graph_resp), "graph_id");
+  TEST_CHECK(graph_id.has_value());
+  if (!graph_id.has_value()) {
+    return;
+  }
+
+  const std::string exp_mbist = CallTool(
+      srv, 508, "overlay_explain",
+      sv::Format(
+          R"({"graph_id":{},"path":"/soc/clk","schema":"sdc.clock:mbist","property":"period_ns"})",
+          EscapeForTestJson(*graph_id)));
+  TEST_CHECK(exp_mbist.find(R"("isError":false)") != std::string::npos);
+  TEST_CHECK(ExtractStructured(exp_mbist).find("10") != std::string::npos);
+
+  const std::string exp_rdl = CallTool(
+      srv, 509, "overlay_explain",
+      sv::Format(
+          R"({"graph_id":{},"path":"/soc_csr/CTRL/en","schema":"rdl.field","property":"reset"})",
+          EscapeForTestJson(*graph_id)));
+  TEST_CHECK(exp_rdl.find(R"("isError":false)") != std::string::npos);
+  TEST_CHECK(ExtractStructured(exp_rdl).find("1") != std::string::npos);
+
+  (void)CallTool(srv, 510, "workspace_close",
+                 sv::Format(R"({"workspace_id":{}})", EscapeForTestJson(*ws_id)));
+}
+
 }  // namespace
 
 int main() {
@@ -795,6 +873,7 @@ int main() {
   TestTaskStoreAndMcpTasksProtocol();
   TestProtocolErrorsAndStdioLoop();
   TestTaskStoreMultiThreadedSafety();
+  TestMcpSdcMbistAndRdlOverlayExplain();
 
   const int failures = g_failures.load(std::memory_order_relaxed);
   if (failures != 0) {

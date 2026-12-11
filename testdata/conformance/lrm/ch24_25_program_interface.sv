@@ -35,7 +35,7 @@ module ch24_25_program_interface;
   ch25_bus #(8) bus (clk);
   ch24_test t (bus.drv);
   initial begin
-    ch25_driver d = new(bus);
+    automatic ch25_driver d = new(bus);
     $display("%b", d.vif.valid);
   end
 endmodule
