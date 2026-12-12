@@ -1,13 +1,38 @@
 {
   "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
-  "name": "UPF",
+  "name": "UPF / CPF",
   "scopeName": "source.upf",
   "patterns": [
     { "name": "comment.line.number-sign.upf", "match": "#.*$" },
-    { "name": "string.quoted.double.upf", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.upf", "match": "\\\\." }] },
-    { "name": "keyword.control.upf", "match": "\\b(upf_version|set_design_top|set_scope|create_power_domain|create_supply_port|create_supply_net|create_supply_set|connect_supply_net|associate_supply_set|create_power_switch|map_power_switch|set_isolation|map_isolation_cell|set_level_shifter|map_level_shifter_cell|set_retention|map_retention_cell|add_power_state|create_pst|add_pst_state|load_upf|set_port_attributes|set_design_attributes|find_objects)\\b" },
-    { "name": "entity.other.attribute-name.upf", "match": "(?<=\\s)-[A-Za-z_][A-Za-z0-9_]*" },
-    { "name": "variable.other.upf", "match": "\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[^}]+\\}" },
-    { "name": "constant.numeric.upf", "match": "\\b\\d+(?:\\.\\d+)?\\b" }
+    { "name": "constant.character.escape.continuation.upf", "match": "\\\\$" },
+    {
+      "name": "string.quoted.double.upf",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.upf", "match": "\\\\." },
+        { "name": "variable.other.upf", "match": "\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[^}]+\\}" }
+      ]
+    },
+    {
+      "name": "keyword.control.upf",
+      "match": "\\b(upf_version|set_design_top|set_scope|load_upf|save_upf|create_power_domain|create_supply_port|create_supply_net|create_supply_set|connect_supply_net|connect_supply_set|associate_supply_set|create_power_switch|map_power_switch|set_isolation|set_isolation_control|map_isolation_cell|use_interface_cell|set_level_shifter|map_level_shifter_cell|set_retention|set_retention_control|set_retention_elements|map_retention_cell|add_power_state|add_port_state|create_pst|add_pst_state|create_composite_domain|set_port_attributes|set_design_attributes|set_simstate_behavior|connect_logic_net|create_logic_port|create_logic_net|find_objects|set_cpf_version|set_top_design|end_design|set_hierarchy_separator|create_nominal_condition|update_nominal_condition|create_power_mode|update_power_mode|update_power_domain|create_isolation_rule|update_isolation_rule|create_level_shifter_rule|update_level_shifter_rule|create_state_retention_rule|update_state_retention_rule|create_power_switch_rule|create_ground_nets|create_power_nets)\\b"
+    },
+    {
+      "name": "constant.language.state.upf",
+      "match": "\\b(FULL_ON|PARTIAL_ON|OFF|UNDETERMINED|CORRUPT|CORRUPT_ON_ACTIVITY|CORRUPT_STATE_ON_ACTIVITY|CORRUPT_STATE_ON_CHANGE|NORMAL|clamp_0|clamp_1|latch|and|or|nand|nor|high|low|high_to_low|low_to_high|both|parent|self|fanout|automatic|inputs|outputs|inout)\\b"
+    },
+    {
+      "name": "entity.other.attribute-name.upf",
+      "match": "(?<=\\s|\\[)-[A-Za-z_][A-Za-z0-9_]*"
+    },
+    {
+      "name": "variable.other.upf",
+      "match": "\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[^}]+\\}"
+    },
+    {
+      "name": "constant.numeric.upf",
+      "match": "\\b[+-]?\\d+(?:\\.\\d+)?\\b"
+    }
   ]
 }

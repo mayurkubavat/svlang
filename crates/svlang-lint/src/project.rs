@@ -18,8 +18,14 @@ use std::path::{Path, PathBuf};
 use crate::json::Json;
 use crate::{Finding, Severity};
 
-/// Config file names, in the order svlang-lint looks for them in each folder.
-pub(crate) const NAMES: [&str; 6] = [
+/// Config file names, in the order `svlang` looks for them in each folder.
+/// `.svlang/` is the unified canonical project directory; legacy `.svlang-lint/`
+/// names remain supported as zero-breakage fallbacks.
+pub const NAMES: [&str; 10] = [
+    ".svlang/project.json",
+    ".svlang/config.py",
+    ".svlang/config.json",
+    "svlang.json",
     ".svlang-lint/config.py",
     ".svlang-lint/config.json",
     "svlang_lint_config.py",
@@ -27,6 +33,50 @@ pub(crate) const NAMES: [&str; 6] = [
     ".svlang-lint.json",
     "svlang-lint.json",
 ];
+
+/// Returns the active dot-directory for `root`: `.svlang` when present or when
+/// neither exists, falling back to `.svlang-lint` only when a legacy `.svlang-lint`
+/// directory already exists without `.svlang`.
+pub fn project_dot_dir(root: &Path) -> PathBuf {
+    let primary = root.join(".svlang");
+    if primary.is_dir() {
+        return primary;
+    }
+    let legacy = root.join(".svlang-lint");
+    if legacy.is_dir() {
+        return legacy;
+    }
+    primary
+}
+
+/// Resolves a collateral filename (`waivers.json`, `baseline.json`, ...) under `root`,
+/// preferring `.svlang/<filename>` when present, then `.svlang-lint/<filename>`, else
+/// placing new files inside [`project_dot_dir`].
+pub fn resolve_collateral_file(root: &Path, filename: &str) -> PathBuf {
+    let primary = root.join(".svlang").join(filename);
+    if primary.is_file() {
+        return primary;
+    }
+    let legacy = root.join(".svlang-lint").join(filename);
+    if legacy.is_file() {
+        return legacy;
+    }
+    project_dot_dir(root).join(filename)
+}
+
+/// A named build/verification target declared in `.svlang/project.json` (`rtl`, `dv:<tb>`, `fpv:<name>`).
+#[derive(Clone, Debug, Default)]
+pub struct ConfiguredTarget {
+    pub name: String,
+    pub kind: String,
+    pub top: Option<String>,
+    pub preset: Option<String>,
+    pub compile_args: Vec<String>,
+    pub filelists: Vec<String>,
+    pub sources: Vec<String>,
+    pub include_dirs: Vec<String>,
+    pub defines: Vec<String>,
+}
 
 /// A path pattern, anchored as svlang-lint's PathPattern: `$VAR` and `~`
 /// expanded (unset: never matches), a bare name matches in any folder,
@@ -324,11 +374,23 @@ pub struct Config {
     /// Waivers past their `expires` date (`label expired DATE`), for the
     /// waiver report.
     pub expired: Vec<String>,
-    /// Layered Python configs: this file and the parents it builds on.
+    /// Layers read by layered Python configs.
     pub layers: Vec<String>,
     /// Each rule's `options` object as written (rule key, JSON text), for
     /// Python rules.
     pub rule_options: Vec<(String, String)>,
+    /// Whether automatic directory scanning is allowed alongside this config
+    /// (defaults to `false` so pre-configured `.svlang/project.json` never auto-scans or auto-generates).
+    pub auto_discover: bool,
+    /// Optional default target name when `"targets"` are configured.
+    pub default_target: Option<String>,
+    /// Named multi-TB / RTL / FPV targets declared under `"targets"`.
+    pub targets: Vec<ConfiguredTarget>,
+    /// Optional non-SV hardware collateral paths (`rdl`, `ipxact`, `sdc`, `upf`).
+    pub collaterals_rdl: Vec<String>,
+    pub collaterals_ipxact: Vec<String>,
+    pub collaterals_sdc: Vec<String>,
+    pub collaterals_upf: Vec<String>,
 }
 
 fn severity(s: &str) -> Option<Severity> {
@@ -417,17 +479,14 @@ fn load_json(file: &Path) -> Result<Json, String> {
 }
 
 impl Config {
-    /// Reads `file` and, next to its project root, `.svlang-lint/waivers.json`.
+    /// Reads `file` and, next to its project root, `.svlang/waivers.json` (or `.svlang-lint/waivers.json`).
     pub fn load(file: &Path) -> Result<Config, String> {
         let root = load_json(file)?;
         let base = file.parent().map(Path::to_path_buf).unwrap_or_default();
-        // `.svlang-lint/config.py` belongs to the folder above `.svlang-lint`.
-        let project = if base.file_name().is_some_and(|n| n == ".svlang-lint") {
-            base.parent().map(Path::to_path_buf).unwrap_or_default()
-        } else {
-            base.clone()
-        };
-        let base = if base.file_name().is_some_and(|n| n == ".svlang-lint") { project.clone() } else { base };
+        // `.svlang/project.json` and `.svlang-lint/config.py` belong to the folder above the dot-dir.
+        let is_dot_dir = base.file_name().is_some_and(|n| matches!(n.to_str(), Some(".svlang" | ".svlang-lint")));
+        let project = if is_dot_dir { base.parent().map(Path::to_path_buf).unwrap_or_default() } else { base.clone() };
+        let base = if is_dot_dir { project.clone() } else { base };
         let mut c = Config { file: file.to_path_buf(), ..Config::default() };
         let pats = |c: &mut Config, v: &Json, what: &str| -> Vec<Pattern> {
             strings(v)
@@ -571,6 +630,16 @@ impl Config {
         c.warnings.extend(strings(root.get("warnings")));
         c.layers.extend(strings(root.get("layers")));
         c.root = project;
+        c.auto_discover = root.get("auto_discover").as_bool().unwrap_or(false);
+        c.default_target =
+            root.get("default_target").as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        if let Json::Obj(_) = root.get("collaterals") {
+            let col = root.get("collaterals");
+            c.collaterals_rdl = strings(col.get("rdl"));
+            c.collaterals_ipxact = strings(col.get("ipxact"));
+            c.collaterals_sdc = strings(col.get("sdc"));
+            c.collaterals_upf = strings(col.get("upf"));
+        }
         // Compile settings.
         for s in strings(root.get("filelists")) {
             // Paths in the list are relative to it, as svlang-lint reads config file
@@ -585,6 +654,68 @@ impl Config {
         }
         for s in strings(root.get("sources")) {
             c.compile_args.push(anchor(&s, &base));
+        }
+        if let Json::Obj(targets_obj) = root.get("targets") {
+            for (t_name, t_val) in targets_obj {
+                if !matches!(t_val, Json::Obj(_)) {
+                    continue;
+                }
+                let kind = t_val
+                    .get("kind")
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if t_name.starts_with("rtl") {
+                            "rtl"
+                        } else if t_name.starts_with("fpv") || t_name.starts_with("formal") {
+                            "fpv"
+                        } else {
+                            "dv"
+                        }
+                    })
+                    .to_string();
+                let top = t_val.get("top").as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+                let preset = t_val.get("preset").as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+                if let Some(tp) = &preset {
+                    crate::rule_selection(Some(tp), false)
+                        .map(|_| ())
+                        .map_err(|e| format!("targets.{t_name}.preset: {e}"))?;
+                }
+                let filelists = strings(t_val.get("filelists"));
+                let include_dirs = strings(t_val.get("include_dirs"));
+                let defines = strings(t_val.get("defines"));
+                let sources = strings(t_val.get("sources"));
+                let mut t_args = Vec::new();
+                for s in &filelists {
+                    t_args.extend(["-F".to_string(), anchor(s, &base)]);
+                }
+                for s in &include_dirs {
+                    t_args.push(format!("+incdir+{}", anchor(s, &base)));
+                }
+                for s in &defines {
+                    t_args.push(format!("+define+{s}"));
+                }
+                for s in &sources {
+                    t_args.push(anchor(s, &base));
+                }
+                c.targets.push(ConfiguredTarget {
+                    name: t_name.clone(),
+                    kind,
+                    top,
+                    preset,
+                    compile_args: t_args,
+                    filelists,
+                    sources,
+                    include_dirs,
+                    defines,
+                });
+            }
+        }
+        if c.compile_args.is_empty() && !c.targets.is_empty() {
+            if let Some(def_t) = c.active_target(None) {
+                c.compile_args = def_t.compile_args.clone();
+            }
         }
         Ok(c)
     }
@@ -767,6 +898,84 @@ impl Config {
     /// The config's waivers, in order.
     pub(crate) fn waivers(&self) -> &[Waiver] {
         &self.waivers
+    }
+
+    /// Looks up a configured target by exact name (e.g. `"rtl"`, `"dv:dma_tb"`).
+    pub fn target_named(&self, name: &str) -> Option<&ConfiguredTarget> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.targets.iter().find(|t| t.name == trimmed)
+    }
+
+    /// Resolves `requested` target if provided and found, else `default_target`, else first target.
+    pub fn active_target(&self, requested: Option<&str>) -> Option<&ConfiguredTarget> {
+        if let Some(req) = requested.and_then(|r| self.target_named(r)) {
+            return Some(req);
+        }
+        if let Some(def) = self.default_target.as_deref().and_then(|d| self.target_named(d)) {
+            return Some(def);
+        }
+        self.targets.first()
+    }
+
+    /// Best-matching target owning `file` (by exact source match or deepest source/include directory prefix).
+    pub fn target_for_file(&self, file: &Path) -> Option<&ConfiguredTarget> {
+        if self.targets.is_empty() {
+            return None;
+        }
+        let norm_file = normalized(&file.to_string_lossy());
+        let mut best: Option<(&ConfiguredTarget, usize)> = None;
+        for t in &self.targets {
+            for s in &t.sources {
+                let anchored = normalized(&anchor(s, &self.root));
+                if anchored == norm_file {
+                    return Some(t);
+                }
+                if let Some(parent) = Path::new(&anchored).parent() {
+                    let p_str = parent.to_string_lossy();
+                    if !p_str.is_empty()
+                        && p_str != normalized(&self.root.to_string_lossy())
+                        && norm_file.starts_with(&format!("{p_str}/"))
+                        && best.is_none_or(|(_, len)| p_str.len() > len)
+                    {
+                        best = Some((t, p_str.len()));
+                    }
+                }
+            }
+            for inc in &t.include_dirs {
+                let anchored = normalized(&anchor(inc, &self.root));
+                if norm_file.starts_with(&format!("{anchored}/")) && best.is_none_or(|(_, len)| anchored.len() > len) {
+                    best = Some((t, anchored.len()));
+                }
+            }
+            for fl in &t.filelists {
+                let fl_path = PathBuf::from(anchor(fl, &self.root));
+                if fl_path.is_file() {
+                    let cwd = fl_path.parent().unwrap_or(&self.root);
+                    let parsed = svlang::source::FileList::read_args(
+                        ["-F", &fl_path.display().to_string()],
+                        cwd,
+                        svlang::source::Dialect::Any,
+                        &svlang::source::ProcessEnv,
+                    );
+                    for src in &parsed.sources {
+                        if normalized(&src.value.to_string_lossy()) == norm_file {
+                            return Some(t);
+                        }
+                    }
+                    for inc in parsed.include_dir_paths() {
+                        let inc_s = normalized(&inc.to_string_lossy());
+                        if norm_file.starts_with(&format!("{inc_s}/")) && best.is_none_or(|(_, len)| inc_s.len() > len)
+                        {
+                            best = Some((t, inc_s.len()));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(t, _)| t)
     }
 }
 

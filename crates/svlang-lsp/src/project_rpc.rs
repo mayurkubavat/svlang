@@ -24,14 +24,7 @@ fn range_coords(l0: u32, c0: u32, l1: u32, c1: u32) -> Json {
 }
 
 fn find_repo_config_in(root: &Path) -> Option<PathBuf> {
-    for rel in [
-        ".svlang-lint/config.py",
-        ".svlang-lint/config.json",
-        "svlang_lint_config.py",
-        ".svlang-lint.py",
-        ".svlang-lint.json",
-        "svlang-lint.json",
-    ] {
+    for rel in svlang_lint::project::NAMES {
         let p = root.join(rel);
         if p.is_file() {
             return Some(p);
@@ -90,10 +83,39 @@ pub fn project_info(
     let project_name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "workspace".into());
 
     let repo_cfg = find_repo_config_in(&root).or_else(|| editor.config_path.clone().filter(|cp| cp.is_file()));
-    let disc = svlang_lint::init::discover(&root, &[]);
+    let loaded_cfg = repo_cfg.as_ref().and_then(|p| svlang_lint::project::Config::load(p).ok());
+    let allow_auto_discover = loaded_cfg.as_ref().map_or(repo_cfg.is_none(), |c| c.auto_discover);
+    let disc = if allow_auto_discover {
+        svlang_lint::init::discover(&root, &[])
+    } else {
+        svlang_lint::init::Discovery { root: root.clone(), ..Default::default() }
+    };
+
+    let req_target = p
+        .get("target")
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(editor.target.as_deref().filter(|s| !s.is_empty()));
+
+    let active_target_name: Option<String> = if let Some(cfg) = &loaded_cfg {
+        cfg.active_target(req_target).map(|t| t.name.clone())
+    } else {
+        disc.active_target(req_target).map(|t| t.name.clone())
+    };
+    let default_target_name: Option<String> = if let Some(cfg) = &loaded_cfg {
+        cfg.default_target.clone().or_else(|| cfg.targets.first().map(|t| t.name.clone()))
+    } else {
+        disc.default_target.clone()
+    };
 
     let (mode, active_fls): (&str, Vec<String>) = if repo_cfg.is_some() {
-        ("config", disc.filelists_rel.clone())
+        let fls = loaded_cfg
+            .as_ref()
+            .and_then(|c| c.active_target(req_target))
+            .map(|t| t.filelists.clone())
+            .unwrap_or_default();
+        ("config", fls)
     } else if !editor.filelists.is_empty() {
         ("filelist", editor.filelists.clone())
     } else if !disc.filelists_rel.is_empty() {
@@ -106,8 +128,12 @@ pub fn project_info(
     let mut compile_paths: Vec<PathBuf> = Vec::new();
     let mut include_paths: Vec<PathBuf> = Vec::new();
     let mut defines: Vec<String> = editor.defines.clone();
+    let mut ed_with_target = editor.clone();
+    if let Some(rt) = req_target {
+        ed_with_target.target = Some(rt.to_string());
+    }
 
-    if let Ok(lint_ws) = svlang_lint::Workspace::open_with_editor(&root, editor) {
+    if let Ok(lint_ws) = svlang_lint::Workspace::open_with_editor(&root, &ed_with_target) {
         let args = lint_ws.compile_args_resolved();
         let fl = svlang::source::FileList::read_args(
             &args,
@@ -131,9 +157,11 @@ pub fn project_info(
             }
         }
     }
-    for inc in disc.include_dir_paths() {
-        if !include_paths.contains(&inc) {
-            include_paths.push(inc);
+    if allow_auto_discover {
+        for inc in disc.include_dir_paths() {
+            if !include_paths.contains(&inc) {
+                include_paths.push(inc);
+            }
         }
     }
 
@@ -221,14 +249,90 @@ pub fn project_info(
         }
     };
 
-    let tops_json: Vec<Json> = disc.top_modules.iter().map(|m| sym_loc_json(m, SymKind::Module)).collect();
+    let mut top_names: Vec<String> = disc.top_modules.clone();
+    if let Some(cfg) = &loaded_cfg {
+        for t in &cfg.targets {
+            if let Some(tp) = &t.top {
+                if !top_names.contains(tp) {
+                    top_names.push(tp.clone());
+                }
+            }
+        }
+    }
+    let tops_json: Vec<Json> = top_names.iter().map(|m| sym_loc_json(m, SymKind::Module)).collect();
     let uvm_tests_json: Vec<Json> = disc.uvm_tests.iter().map(|t| sym_loc_json(t, SymKind::Class)).collect();
 
-    let waiver_file = root.join(".svlang-lint/waivers.json");
-    let baseline_file = root.join(".svlang-lint/baseline.json");
+    let targets_json: Vec<Json> = if let Some(cfg) = &loaded_cfg {
+        cfg.targets
+            .iter()
+            .map(|t| {
+                let is_act = active_target_name.as_deref() == Some(t.name.as_str());
+                obj(vec![
+                    ("name", t.name.clone().into()),
+                    ("kind", t.kind.clone().into()),
+                    ("top", t.top.clone().map(Into::into).unwrap_or(Json::Null)),
+                    ("preset", t.preset.clone().map(Into::into).unwrap_or(Json::Null)),
+                    ("active", is_act.into()),
+                    ("filelists", Json::Arr(t.filelists.iter().cloned().map(Into::into).collect())),
+                    ("sourceCount", (t.sources.len() as u32).into()),
+                ])
+            })
+            .collect()
+    } else {
+        disc.targets
+            .iter()
+            .map(|t| {
+                let is_act = active_target_name.as_deref() == Some(t.name.as_str());
+                obj(vec![
+                    ("name", t.name.clone().into()),
+                    ("kind", t.kind.clone().into()),
+                    ("top", t.top.clone().map(Into::into).unwrap_or(Json::Null)),
+                    ("preset", t.preset.clone().into()),
+                    ("active", is_act.into()),
+                    ("filelists", Json::Arr(t.filelists_rel.iter().cloned().map(Into::into).collect())),
+                    ("sourceCount", (t.sources_rel.len() as u32).into()),
+                ])
+            })
+            .collect()
+    };
+
+    let col_entries = |rels: &[String]| -> Json {
+        Json::Arr(
+            rels.iter()
+                .map(|r| {
+                    let full = root.join(r);
+                    obj(vec![
+                        ("relPath", r.as_str().into()),
+                        ("path", full.to_string_lossy().into_owned().into()),
+                        ("uri", path_to_uri(&full).into()),
+                    ])
+                })
+                .collect(),
+        )
+    };
+    let collaterals_json = if let Some(cfg) = &loaded_cfg {
+        obj(vec![
+            ("rdl", col_entries(&cfg.collaterals_rdl)),
+            ("ipxact", col_entries(&cfg.collaterals_ipxact)),
+            ("sdc", col_entries(&cfg.collaterals_sdc)),
+            ("upf", col_entries(&cfg.collaterals_upf)),
+        ])
+    } else {
+        obj(vec![
+            ("rdl", col_entries(&disc.rdl_files_rel)),
+            ("ipxact", col_entries(&disc.ipxact_files_rel)),
+            ("sdc", col_entries(&disc.sdc_files_rel)),
+            ("upf", col_entries(&disc.upf_files_rel)),
+        ])
+    };
+
+    let waiver_file = svlang_lint::project::resolve_collateral_file(&root, "waivers.json");
+    let baseline_file = svlang_lint::project::resolve_collateral_file(&root, "baseline.json");
+    let sv_file_count = if allow_auto_discover { disc.sv_files } else { compile_paths.len() };
 
     obj(vec![
         ("mode", mode.into()),
+        ("autoDiscover", allow_auto_discover.into()),
         ("projectName", project_name.into()),
         ("root", root.to_string_lossy().into_owned().into()),
         ("configPath", repo_cfg.as_ref().map(|p| p.to_string_lossy().into_owned().into()).unwrap_or(Json::Null)),
@@ -236,7 +340,11 @@ pub fn project_info(
         ("waiverPath", waiver_file.to_string_lossy().into_owned().into()),
         ("hasBaseline", baseline_file.is_file().into()),
         ("baselinePath", baseline_file.to_string_lossy().into_owned().into()),
-        ("svFiles", (disc.sv_files as u32).into()),
+        ("svFiles", (sv_file_count as u32).into()),
+        ("activeTarget", active_target_name.map(Into::into).unwrap_or(Json::Null)),
+        ("defaultTarget", default_target_name.map(Into::into).unwrap_or(Json::Null)),
+        ("targets", Json::Arr(targets_json)),
+        ("collaterals", collaterals_json),
         ("activeFilelists", Json::Arr(active_fls.into_iter().map(Into::into).collect())),
         ("discoveredFilelists", Json::Arr(all_fls_json)),
         ("includeDirs", Json::Arr(inc_json)),
@@ -249,13 +357,14 @@ pub fn project_info(
     ])
 }
 
-/// `svlang/initProject`: pure-Rust project file materializer!
+/// `svlang/initProject`: pure-Rust `.svlang/` project & multi-target collateral materializer!
 /// Supports:
-/// - `format: "json"` (default): writes `svlang.f` (when no usable `.f` already exists) + `.svlang-lint/config.json`
-/// - `format: "filelist"`: writes `svlang.f` (or `outputPath`) only
-/// - `format: "py"`: writes `.svlang-lint/config.py`
-/// - `writeBaseline: true`: also generates `.svlang-lint/baseline.json` so legacy debt is baselined in 1 step!
-/// - `rawArgs`: optional simulator command string (`vcs -sverilog +incdir+...`) to import into `svlang.f`!
+/// - `format: "json"` (default): writes `.svlang/project.json` (`"auto_discover": false`),
+///   `.svlang/generated/<target>.f` per discovered RTL/DV/FPV target, and `.svlang/generated/scan.json`
+/// - `format: "filelist"`: writes `.svlang/generated/<target>.f` filelist(s) only
+/// - `format: "py"`: writes `.svlang/config.py`
+/// - `writeBaseline: true`: also generates `.svlang/baseline.json` across all targets in 1 step!
+/// - `rawArgs`: optional simulator command string (`vcs -sverilog +incdir+...`) to import into `.svlang/generated/imported.f`!
 pub fn init_project(
     ws: &Workspace,
     default_root: &Path,
@@ -277,9 +386,12 @@ pub fn init_project(
         .filter(|s| !s.is_empty())
         .or(editor.preset.as_deref().filter(|s| !s.is_empty()));
 
+    let dot_dir = root.join(".svlang");
+    let gen_dir = dot_dir.join("generated");
     let mut created: Vec<PathBuf> = Vec::new();
+    let mut imported_rel_fl: Option<String> = None;
 
-    // Optional: import raw simulator command (`vcs` / `xrun`) directly into `svlang.f`.
+    // Optional: import raw simulator command (`vcs` / `xrun`) directly into `.svlang/generated/imported.f`.
     if let Some(raw_cmd) = p.get("rawArgs").as_str().map(str::trim).filter(|s| !s.is_empty()) {
         let mut tokens: Vec<String> = raw_cmd.split_whitespace().map(String::from).collect();
         if matches!(
@@ -294,27 +406,30 @@ pub fn init_project(
             svlang::source::Dialect::Any,
             &svlang::source::ProcessEnv,
         );
-        let rel_to_root = |pb: &Path| -> String {
+        let rel_to_gen = |pb: &Path| -> String {
             let cr = root.canonicalize().unwrap_or_else(|_| root.clone());
             let cp = pb.canonicalize().unwrap_or_else(|_| pb.to_path_buf());
             match cp.strip_prefix(&cr) {
-                Ok(r) if !r.as_os_str().is_empty() => r.to_string_lossy().replace('\\', "/"),
+                Ok(r) if !r.as_os_str().is_empty() => format!("../../{}", r.to_string_lossy().replace('\\', "/")),
+                Ok(_) => "../..".into(),
                 _ => pb.to_string_lossy().replace('\\', "/"),
             }
         };
         let mut fl_out = String::from("// Imported from simulator command by svlang\n\n");
         for inc in parsed.include_dir_paths() {
-            fl_out.push_str(&format!("+incdir+{}\n", rel_to_root(&inc)));
+            fl_out.push_str(&format!("+incdir+{}\n", rel_to_gen(&inc)));
         }
         for def in parsed.preprocessor_defines() {
             fl_out.push_str(&format!("+define+{def}\n"));
         }
         for src in &parsed.sources {
-            fl_out.push_str(&format!("{}\n", rel_to_root(&src.value)));
+            fl_out.push_str(&format!("{}\n", rel_to_gen(&src.value)));
         }
-        let fl_path = root.join("svlang.f");
+        std::fs::create_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
+        let fl_path = gen_dir.join("imported.f");
         std::fs::write(&fl_path, fl_out).map_err(|e| format!("{}: {e}", fl_path.display()))?;
         created.push(fl_path);
+        imported_rel_fl = Some(".svlang/generated/imported.f".to_string());
     }
 
     let disc = svlang_lint::init::discover(&root, &[]);
@@ -323,14 +438,39 @@ pub fn init_project(
     }
 
     if format == "filelist" {
-        let fl_path = root.join("svlang.f");
         if created.is_empty() {
-            if fl_path.exists() && !overwrite {
-                return Err(format!("{} already exists", fl_path.display()));
+            std::fs::create_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
+            if disc.targets.is_empty() {
+                let fl_path = gen_dir.join("project.f");
+                if fl_path.exists() && !overwrite {
+                    return Err(format!("{} already exists", fl_path.display()));
+                }
+                let fallback = svlang_lint::init::ProjectTarget {
+                    name: "default".into(),
+                    slug: "project".into(),
+                    kind: "dv".into(),
+                    top: disc.top_modules.first().cloned(),
+                    preset: "default".into(),
+                    filelists_rel: disc.filelists_rel.clone(),
+                    sources_rel: disc.sources_rel.clone(),
+                    include_dirs_rel: disc.include_dirs_rel.clone(),
+                    defines: disc.defines.clone(),
+                    subtree_rel: None,
+                };
+                let content = disc.render_target_filelist(&fallback, &editor.defines, "../../");
+                std::fs::write(&fl_path, content).map_err(|e| format!("{}: {e}", fl_path.display()))?;
+                created.push(fl_path);
+            } else {
+                for t in &disc.targets {
+                    let fl_path = gen_dir.join(format!("{}.f", t.slug));
+                    if fl_path.exists() && !overwrite {
+                        return Err(format!("{} already exists", fl_path.display()));
+                    }
+                    let content = disc.render_target_filelist(t, &editor.defines, "../../");
+                    std::fs::write(&fl_path, content).map_err(|e| format!("{}: {e}", fl_path.display()))?;
+                    created.push(fl_path);
+                }
             }
-            let content = disc.render_filelist(&editor.defines);
-            std::fs::write(&fl_path, content).map_err(|e| format!("{}: {e}", fl_path.display()))?;
-            created.push(fl_path);
         }
         let uris: Vec<Json> = created.iter().map(|c| path_to_uri(c).into()).collect();
         let paths: Vec<Json> = created.iter().map(|c| c.to_string_lossy().into_owned().into()).collect();
@@ -342,10 +482,8 @@ pub fn init_project(
         ]));
     }
 
-    // Best-effort UVM house-naming inference (never aborts init if partial code fails to compile).
+    // Best-effort UVM house-naming inference (handles multi-TB projects cleanly).
     let naming = disc.infer_naming_for_discovery();
-
-    let dot_dir = root.join(".svlang-lint");
     std::fs::create_dir_all(&dot_dir).map_err(|e| format!("{}: {e}", dot_dir.display()))?;
 
     if format == "py" {
@@ -357,25 +495,24 @@ pub fn init_project(
         std::fs::write(&py_path, text).map_err(|e| format!("{}: {e}", py_path.display()))?;
         created.push(py_path);
     } else {
-        let cfg_path = dot_dir.join("config.json");
+        let cfg_path = dot_dir.join("project.json");
         if cfg_path.exists() && !overwrite {
             return Err(format!("{} already exists", cfg_path.display()));
         }
-        // Materialize `svlang.f` alongside `.svlang-lint/config.json` when the repo has no `.f` filelist yet!
-        let fl_override: Option<Vec<String>> = if !created.is_empty() {
-            Some(vec!["svlang.f".to_string()])
-        } else if disc.filelists_rel.is_empty() {
-            let fl_path = root.join("svlang.f");
-            let fl_text = disc.render_filelist(&editor.defines);
-            std::fs::write(&fl_path, fl_text).map_err(|e| format!("{}: {e}", fl_path.display()))?;
-            created.push(fl_path);
-            Some(vec!["svlang.f".to_string()])
+        if let Some(imp_fl) = imported_rel_fl {
+            let cfg_text =
+                svlang_lint::init::render_config_json(&disc, &naming, preset, Some(std::slice::from_ref(&imp_fl)));
+            std::fs::write(&cfg_path, cfg_text).map_err(|e| format!("{}: {e}", cfg_path.display()))?;
+            created.insert(0, cfg_path);
         } else {
-            None
-        };
-        let cfg_text = svlang_lint::init::render_config_json(&disc, &naming, preset, fl_override.as_deref());
-        std::fs::write(&cfg_path, cfg_text).map_err(|e| format!("{}: {e}", cfg_path.display()))?;
-        created.insert(0, cfg_path);
+            let mut mat = disc.materialize_svlang_dir(&naming, preset, &editor.defines)?;
+            // Put `.svlang/project.json` first in `created` so UI opens the manifest directly.
+            if let Some(pos) = mat.iter().position(|p| p.ends_with("project.json")) {
+                let pj = mat.remove(pos);
+                mat.insert(0, pj);
+            }
+            created.extend(mat);
+        }
     }
 
     let mut baselined = 0usize;
@@ -385,7 +522,7 @@ pub fn init_project(
             ed_for_base.preset = Some(pr.to_string());
         }
         if let Ok(lint_ws) = svlang_lint::Workspace::open_with_editor(&root, &ed_for_base) {
-            let base_path = dot_dir.join("baseline.json");
+            let base_path = svlang_lint::project::resolve_collateral_file(&root, "baseline.json");
             if let Ok(n) = lint_ws.write_baseline(&base_path) {
                 baselined = n;
                 created.push(base_path);
@@ -430,7 +567,7 @@ pub fn waive_finding(ws: &Workspace, default_root: &Path, p: &Json) -> Result<Js
     ]))
 }
 
-/// `svlang/updateBaseline`: snapshots all current project lint findings into `.svlang-lint/baseline.json`.
+/// `svlang/updateBaseline`: snapshots all current project lint findings into `.svlang/baseline.json`.
 pub fn update_baseline(
     ws: &Workspace,
     default_root: &Path,
@@ -440,7 +577,10 @@ pub fn update_baseline(
     let active_uri = p.get("activeUri").as_str();
     let root = active_project_root(ws, default_root, active_uri);
     let lint_ws = svlang_lint::Workspace::open_with_editor(&root, editor)?;
-    let baseline_path = root.join(".svlang-lint/baseline.json");
+    let baseline_path = svlang_lint::project::resolve_collateral_file(&root, "baseline.json");
+    if let Some(parent) = baseline_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
     let count = lint_ws.write_baseline(&baseline_path)?;
     Ok(obj(vec![
         ("ok", true.into()),

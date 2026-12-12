@@ -4,6 +4,10 @@ All notable changes to `svlang-sdk` (`sdk/`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `svlang-sdk` adheres to semantic versioning for CMake packages (`svlang-sdk`, `svlang`) and the frozen C11 ABI (`SVSDK_ABI_VERSION_MAJOR.MINOR`).
 
+## [0.9.2] — 2026-12-11
+
+- Version sync with `svlang` `0.9.2` ecosystem release (zero C++23 SDK / C11 ABI v1.1 changes).
+
 ## [0.9.1] — 2026-12-11
 
 - Version sync with `svlang` `0.9.1` ecosystem release (zero C++23 SDK / C11 ABI v1.1 changes).

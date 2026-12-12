@@ -1049,11 +1049,11 @@ endmodule
             drv_hdr.display()
         ),
     );
-    assert!(waive_res.contains(r#""ok":true"#) && dir.join(".svlang-lint/waivers.json").is_file(), "{waive_res}");
+    assert!(waive_res.contains(r#""ok":true"#) && dir.join(".svlang/waivers.json").is_file(), "{waive_res}");
     let hdr_after_waive = c.diagnostics(&drv_hdr);
     assert!(
         !hdr_after_waive.contains("SVL-COR-010"),
-        "waiver in waivers.json must clear diagnostic: {hdr_after_waive}"
+        "waiver in .svlang/waivers.json must clear diagnostic: {hdr_after_waive}"
     );
 
     std::fs::write(
@@ -1064,19 +1064,24 @@ endmodule
     let init_res = c.request("svlang/initProject", r#"{"format":"json","writeBaseline":true}"#);
     assert!(
         init_res.contains(r#""ok":true"#)
-            && dir.join(".svlang-lint/config.json").is_file()
-            && dir.join("svlang.f").is_file()
-            && dir.join(".svlang-lint/baseline.json").is_file(),
+            && dir.join(".svlang/project.json").is_file()
+            && dir.join(".svlang/generated/rtl.f").is_file()
+            && dir.join(".svlang/generated/dv.f").is_file()
+            && dir.join(".svlang/generated/scan.json").is_file()
+            && dir.join(".svlang/baseline.json").is_file(),
         "pure-Rust initProject failed: {init_res}"
     );
-    let generated_fl = std::fs::read_to_string(dir.join("svlang.f")).unwrap();
+    let generated_fl = std::fs::read_to_string(dir.join(".svlang/generated/dv.f")).unwrap();
     assert!(
         generated_fl.find("pkg/z_types_pkg.sv").unwrap() < generated_fl.find("pkg/a_axi_pkg.sv").unwrap(),
-        "svlang.f must preserve topological package order: {generated_fl}"
+        ".svlang/generated/dv.f must preserve topological package order: {generated_fl}"
     );
 
     let pinfo_after = c.request("svlang/projectInfo", "{}");
-    assert!(pinfo_after.contains(r#""mode":"config""#), "{pinfo_after}");
+    assert!(
+        pinfo_after.contains(r#""mode":"config""#) && pinfo_after.contains(r#""autoDiscover":false"#),
+        "{pinfo_after}"
+    );
 
     let triage = c.request("svlang/lintProject", "{}");
     assert!(
@@ -1086,6 +1091,334 @@ endmodule
 
     let explain = c.request("svlang/explainRule", r#"{"rule":"SVL-CON-024"}"#);
     assert!(explain.contains("SVL-CON-024"), "{explain}");
+
+    let _ = c.request("shutdown", "null");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dot_svlang_locked_multitb_collaterals_svg_hover_macro_expand_bind_and_xmr() {
+    let dir = std::env::temp_dir().join(format!("svlang-lsp-unified-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for sub in ["rtl", "dv/dma_tb", "dv/pcie_tb", "fpv", "specs", "untracked_junk", ".svlang"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let dir = dir.canonicalize().unwrap();
+
+    // 0. Untracked broken file on disk: must NOT be indexed or linted because `.svlang/project.json`
+    //    is set up beforehand with `"auto_discover": false`!
+    std::fs::write(dir.join("untracked_junk/ghost.sv"), "module ghost_junk_mod( $$$ syntax error ;\n").unwrap();
+
+    // 1. RTL core with generate block + internal CSR signal + macro invocation.
+    let rtl_file = dir.join("rtl/dma_core.sv");
+    let rtl_src = "\
+`define DECL_CSR_REG(nm, w) logic [w-1:0] nm; assign nm = '0;
+module dma_leaf(input logic clk_i, output logic valid_o);
+  assign valid_o = clk_i;
+endmodule
+
+module dma_core(input logic clk_i, input logic rst_ni, output logic done_o);
+  `DECL_CSR_REG(ctrl_shadow, 32)
+  logic [31:0] internal_fsm_q;
+  genvar g;
+  generate
+    for (g = 0; g < 2; g++) begin : gen_lanes
+      dma_leaf u_leaf(.clk_i(clk_i), .valid_o(done_o));
+    end
+  endgenerate
+endmodule
+";
+    std::fs::write(&rtl_file, rtl_src).unwrap();
+
+    // 2. Two separate testbenches (`dv/dma_tb` and `dv/pcie_tb`), BOTH declaring `module tb_top` and `tb_cfg.svh`!
+    std::fs::write(dir.join("dv/dma_tb/tb_cfg.svh"), "`define TB_TAG 1\n").unwrap();
+    let dma_tb_file = dir.join("dv/dma_tb/tb_top.sv");
+    let dma_tb_src = "\
+`include \"tb_cfg.svh\"
+class ctrl_reg;
+  int enable;
+endclass
+
+module tb_top;
+  logic clk, rst_n, done;
+  ctrl_reg m_ctrl;
+  dma_core u_dut(.clk_i(clk), .rst_ni(rst_n), .done_o(done));
+  initial begin
+    void'($root.tb_top.u_dut.gen_lanes[0].u_leaf.valid_o);
+    uvm_hdl_read(\"tb_top.u_dut.internal_fsm_q\", clk);
+  end
+endmodule
+";
+    std::fs::write(&dma_tb_file, dma_tb_src).unwrap();
+
+    std::fs::write(dir.join("dv/pcie_tb/tb_cfg.svh"), "`define TB_TAG 2\n").unwrap();
+    let pcie_tb_file = dir.join("dv/pcie_tb/tb_top.sv");
+    let pcie_tb_src = "\
+`include \"tb_cfg.svh\"
+module tb_top;
+  logic clk, rst_n, done;
+  dma_core u_dut(.clk_i(clk), .rst_ni(rst_n), .done_o(done));
+endmodule
+";
+    std::fs::write(&pcie_tb_file, pcie_tb_src).unwrap();
+
+    // 3. FPV bind file binding `dma_sva_chk` onto `dma_core` and referencing `internal_fsm_q` in `dma_core` scope!
+    let fpv_file = dir.join("fpv/dma_binds.sv");
+    let fpv_src = "\
+module dma_sva_chk(input logic clk_i, input logic [31:0] fsm_sig);
+endmodule
+bind dma_core dma_sva_chk u_dma_chk(.clk_i(clk_i), .fsm_sig(internal_fsm_q));
+";
+    std::fs::write(&fpv_file, fpv_src).unwrap();
+
+    // 4. Collaterals: SystemRDL (`regs.rdl`), IP-XACT (`regs.xml`), SDC (`func.sdc`), UPF (`power.upf`).
+    let rdl_file = dir.join("specs/regs.rdl");
+    let rdl_valid_src = "\
+addrmap dma_regs {
+  reg {
+    field { sw = rw; hw = r; desc = \"Channel enable\"; } enable[0:0] = 0x0;
+    field { sw = r;  hw = w; desc = \"Busy status\"; } busy[1:1] = 0x0;
+  } ctrl_reg @ 0x0;
+};
+";
+    std::fs::write(&rdl_file, rdl_valid_src).unwrap();
+
+    let ipx_file = dir.join("specs/ipxact_bad.xml");
+    let ipx_bad_src = "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<ipxact:component xmlns:ipxact=\"http://www.accellera.org/XMLSchema/IPXACT/1685-2014\">
+  <ipxact:name>dma_ipx</ipxact:name>
+  <ipxact:memoryMaps>
+    <ipxact:memoryMap>
+      <ipxact:name>mm0</ipxact:name>
+      <ipxact:addressBlock>
+        <ipxact:name>ab0</ipxact:name>
+        <ipxact:baseAddress>0x0</ipxact:baseAddress>
+        <ipxact:width>32</ipxact:width>
+        <ipxact:register>
+          <ipxact:name>r0</ipxact:name>
+          <ipxact:addressOffset>0x0</ipxact:addressOffset>
+          <ipxact:size>32</ipxact:size>
+          <ipxact:field><ipxact:name>f0</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset><ipxact:bitWidth>8</ipxact:bitWidth></ipxact:field>
+        </ipxact:register>
+        <ipxact:register>
+          <ipxact:name>r1_collide</ipxact:name>
+          <ipxact:addressOffset>0x0</ipxact:addressOffset>
+          <ipxact:size>32</ipxact:size>
+          <ipxact:field><ipxact:name>f1</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset><ipxact:bitWidth>8</ipxact:bitWidth></ipxact:field>
+        </ipxact:register>
+      </ipxact:addressBlock>
+    </ipxact:memoryMap>
+  </ipxact:memoryMaps>
+</ipxact:component>
+";
+    std::fs::write(&ipx_file, ipx_bad_src).unwrap();
+
+    let sdc_file = dir.join("specs/func.sdc");
+    let sdc_src = "create_clock -name sys_clk -period 2.0 [get_ports clk_i]\nset_input_delay -clock sys_clk 0.4 [get_ports rst_ni]\n";
+    std::fs::write(&sdc_file, sdc_src).unwrap();
+
+    let upf_file = dir.join("specs/power.upf");
+    let upf_src = "set_design_top dma_core\ncreate_power_domain PD_TOP -include_scope\nset_isolation iso_bad -domain PD_MISSING\n";
+    std::fs::write(&upf_file, upf_src).unwrap();
+
+    // 5. Pre-configure `.svlang/project.json` BEFORE starting `svlang lsp` (`auto_discover: false`!).
+    let pre_project_json = "\
+{
+  \"auto_discover\": false,
+  \"default_target\": \"dv:dma_tb\",
+  \"targets\": {
+    \"rtl\": {
+      \"kind\": \"rtl\",
+      \"top\": \"dma_core\",
+      \"preset\": \"soundness\",
+      \"sources\": [\"rtl/dma_core.sv\"]
+    },
+    \"dv:dma_tb\": {
+      \"kind\": \"dv\",
+      \"top\": \"tb_top\",
+      \"preset\": \"default\",
+      \"include_dirs\": [\"dv/dma_tb\"],
+      \"sources\": [\"rtl/dma_core.sv\", \"dv/dma_tb/tb_top.sv\"]
+    },
+    \"dv:pcie_tb\": {
+      \"kind\": \"dv\",
+      \"top\": \"tb_top\",
+      \"preset\": \"default\",
+      \"include_dirs\": [\"dv/pcie_tb\"],
+      \"sources\": [\"rtl/dma_core.sv\", \"dv/pcie_tb/tb_top.sv\"]
+    },
+    \"fpv\": {
+      \"kind\": \"fpv\",
+      \"top\": \"dma_core\",
+      \"preset\": \"formal-ready\",
+      \"sources\": [\"rtl/dma_core.sv\", \"fpv/dma_binds.sv\"]
+    }
+  },
+  \"collaterals\": {
+    \"rdl\": [\"specs/regs.rdl\"],
+    \"ipxact\": [\"specs/ipxact_bad.xml\"],
+    \"sdc\": [\"specs/func.sdc\"],
+    \"upf\": [\"specs/power.upf\"]
+  }
+}
+";
+    std::fs::write(dir.join(".svlang/project.json"), pre_project_json).unwrap();
+
+    let mut c = Client::start_with_opts(&dir, r#"{"useUvmHome":false}"#);
+
+    // A. Verify pre-configured `.svlang/project.json` did NOT auto-generate `.svlang/generated` and did NOT index `untracked_junk/ghost.sv`!
+    assert!(!dir.join(".svlang/generated").exists(), "pre-configured .svlang must not auto-generate files");
+    let ws_syms = c.request("workspace/symbol", r#"{"query":"ghost_junk"}"#);
+    assert!(
+        ws_syms.contains(r#""result":[]"#),
+        "locked .svlang/project.json must not index unreferenced directories: {ws_syms}"
+    );
+    let pinfo = c.request("svlang/projectInfo", "{}");
+    assert!(
+        pinfo.contains(r#""mode":"config""#)
+            && pinfo.contains(r#""autoDiscover":false"#)
+            && pinfo.contains(r#""dv:dma_tb""#)
+            && pinfo.contains(r#""dv:pcie_tb""#)
+            && pinfo.contains("specs/regs.rdl"),
+        "projectInfo failed: {pinfo}"
+    );
+    // Multi-target `lintProject` checks all 4 targets cleanly without duplicate `tb_top` errors or `untracked_junk` syntax errors!
+    let multi_lint = c.request("svlang/lintProject", "{}");
+    assert!(multi_lint.contains(r#""errors":0"#), "multi-TB lintProject should have 0 errors: {multi_lint}");
+
+    // B. Macro Expansion Hover + `svlang/expandMacro` full side-tab RPC on `` `DECL_CSR_REG(ctrl_shadow, 32) ``
+    let (ml, mc) = pos(rtl_src, "`DECL_CSR_REG(ctrl_shadow", 0, 3);
+    let macro_hov = c.at("textDocument/hover", &rtl_file, ml, mc);
+    assert!(
+        macro_hov.contains("Preprocessor Expansion")
+            && macro_hov.contains("ctrl_shadow")
+            && macro_hov.contains("command:svlang.expandMacro?"),
+        "macro expansion hover missing expected content: {macro_hov}"
+    );
+    let macro_rpc = c.at("svlang/expandMacro", &rtl_file, ml, mc);
+    assert!(
+        macro_rpc.contains(r#""ok":true"#) && macro_rpc.contains("logic [32 - 1:0] ctrl_shadow"),
+        "svlang/expandMacro RPC failed: {macro_rpc}"
+    );
+
+    // C. RTL Port Hover includes `[Trace Drivers & Loads](command:svlang.traceSignal?...)`
+    let (pl, pc) = pos(rtl_src, "clk_i, input logic rst_ni", 0, 2);
+    let port_hov = c.at("textDocument/hover", &rtl_file, pl, pc);
+    assert!(port_hov.contains("command:svlang.traceSignal?"), "RTL port hover missing traceSignal action: {port_hov}");
+
+    // D. `bind` directive: internal target signal jump (`internal_fsm_q` in `fpv/dma_binds.sv` -> `rtl/dma_core.sv`) + `Bound:` CodeLens on `dma_core`!
+    let (bl, bc) = pos(fpv_src, "internal_fsm_q", 0, 4);
+    let bind_sig_def = c.at("textDocument/definition", &fpv_file, bl, bc);
+    assert!(
+        bind_sig_def.contains("rtl/dma_core.sv"),
+        "bind arg should resolve internal signal in target module scope: {bind_sig_def}"
+    );
+    let rtl_lenses =
+        c.request("textDocument/codeLens", &format!(r#"{{"textDocument":{{"uri":"file://{}"}}}}"#, rtl_file.display()));
+    assert!(
+        rtl_lenses.contains("Bound: dma_sva_chk (u_dma_chk)"),
+        "expected Bound checker CodeLens on dma_core: {rtl_lenses}"
+    );
+
+    // E. Hierarchical XMR jumps (`$root.tb_top.u_dut.gen_lanes[0].u_leaf.valid_o` and `uvm_hdl_read("tb_top.u_dut.internal_fsm_q", ...)`)
+    let (xl, xc) = pos(dma_tb_src, "valid_o);", 0, 2);
+    let xmr_def = c.at("textDocument/definition", &dma_tb_file, xl, xc);
+    assert!(xmr_def.contains("rtl/dma_core.sv"), "$root + generate XMR jump failed: {xmr_def}");
+
+    let (hl, hc) = pos(dma_tb_src, "internal_fsm_q\",", 0, 4);
+    let hdl_str_def = c.at("textDocument/definition", &dma_tb_file, hl, hc);
+    assert!(hdl_str_def.contains("rtl/dma_core.sv"), "uvm_hdl_read XMR string jump failed: {hdl_str_def}");
+
+    // F. SystemRDL LSP: Outline, Base64 SVG Hover + Linked SV jump, and live overlap diagnostic (`RDL-VAL-004`)
+    c.notify(
+        "textDocument/didOpen",
+        &format!(
+            r#"{{"textDocument":{{"uri":"file://{}","languageId":"systemrdl","version":1,"text":{}}}}}"#,
+            rdl_file.display(),
+            json_str(rdl_valid_src)
+        ),
+    );
+    let rdl_syms = c.request(
+        "textDocument/documentSymbol",
+        &format!(r#"{{"textDocument":{{"uri":"file://{}"}}}}"#, rdl_file.display()),
+    );
+    assert!(
+        rdl_syms.contains("dma_regs") && rdl_syms.contains("ctrl_reg") && rdl_syms.contains("enable"),
+        "{rdl_syms}"
+    );
+    let (rl, rc) = pos(rdl_valid_src, "ctrl_reg @", 0, 3);
+    let rdl_hov = c.at("textDocument/hover", &rdl_file, rl, rc);
+    assert!(
+        rdl_hov.contains("data:image/svg+xml;base64,")
+            && rdl_hov.contains("Channel enable")
+            && rdl_hov.contains("command:svlang.openLocation?"),
+        "RDL hover missing inline Base64 SVG diagram or jump action: {rdl_hov}"
+    );
+    let rdl_to_sv_def = c.at("textDocument/definition", &rdl_file, rl, rc);
+    assert!(rdl_to_sv_def.contains("dv/dma_tb/tb_top.sv"), "RDL -> SV RAL class jump failed: {rdl_to_sv_def}");
+
+    // Reverse SV RAL class `ctrl_reg` Hover shows inline Base64 SVG bit-field diagram from `specs/regs.rdl`!
+    let (crl, crc) = pos(dma_tb_src, "class ctrl_reg", 0, 8);
+    let sv_ral_hov = c.at("textDocument/hover", &dma_tb_file, crl, crc);
+    assert!(
+        sv_ral_hov.contains("data:image/svg+xml;base64,") && sv_ral_hov.contains("regs.rdl"),
+        "SV RAL class hover should embed RDL SVG bitfield card: {sv_ral_hov}"
+    );
+
+    // Mutate RDL to introduce bit overlap `[1:0]` vs `[1:1]` -> expect `RDL-VAL-004`!
+    let rdl_overlap = rdl_valid_src.replace("enable[0:0]", "enable[1:0]");
+    c.notify(
+        "textDocument/didChange",
+        &format!(
+            r#"{{"textDocument":{{"uri":"file://{}","version":2}},"contentChanges":[{{"text":{}}}]}}"#,
+            rdl_file.display(),
+            json_str(&rdl_overlap)
+        ),
+    );
+    let rdl_diags = c.diagnostics(&rdl_file);
+    assert!(rdl_diags.contains("RDL-VAL-004"), "expected RDL field overlap diagnostic: {rdl_diags}");
+
+    // G. IP-XACT XML (`IPX-VAL-005` offset collision), SDC (`500.00 MHz` hover + `clk_i` -> RTL port jump), and UPF (`UPF-DOM-002` + `dma_core` -> RTL jump)
+    c.notify(
+        "textDocument/didOpen",
+        &format!(
+            r#"{{"textDocument":{{"uri":"file://{}","languageId":"ipxact","version":1,"text":{}}}}}"#,
+            ipx_file.display(),
+            json_str(ipx_bad_src)
+        ),
+    );
+    let ipx_diags = c.diagnostics(&ipx_file);
+    assert!(ipx_diags.contains("IPX-VAL-005"), "expected IP-XACT register collision diagnostic: {ipx_diags}");
+
+    c.notify(
+        "textDocument/didOpen",
+        &format!(
+            r#"{{"textDocument":{{"uri":"file://{}","languageId":"sdc","version":1,"text":{}}}}}"#,
+            sdc_file.display(),
+            json_str(sdc_src)
+        ),
+    );
+    let (sl, sc) = pos(sdc_src, "sys_clk -period", 0, 2);
+    let sdc_hov = c.at("textDocument/hover", &sdc_file, sl, sc);
+    assert!(sdc_hov.contains("500.00 MHz"), "SDC clock hover should compute MHz: {sdc_hov}");
+    let (spl, spc) = pos(sdc_src, "clk_i]", 0, 2);
+    let sdc_def = c.at("textDocument/definition", &sdc_file, spl, spc);
+    assert!(sdc_def.contains("rtl/dma_core.sv"), "SDC get_ports jump to RTL port failed: {sdc_def}");
+
+    c.notify(
+        "textDocument/didOpen",
+        &format!(
+            r#"{{"textDocument":{{"uri":"file://{}","languageId":"upf","version":1,"text":{}}}}}"#,
+            upf_file.display(),
+            json_str(upf_src)
+        ),
+    );
+    let upf_diags = c.diagnostics(&upf_file);
+    assert!(upf_diags.contains("UPF-DOM-002"), "expected UPF missing domain warning: {upf_diags}");
+    let (ul, uc) = pos(upf_src, "dma_core", 0, 3);
+    let upf_def = c.at("textDocument/definition", &upf_file, ul, uc);
+    assert!(upf_def.contains("rtl/dma_core.sv"), "UPF set_design_top jump to RTL module failed: {upf_def}");
 
     let _ = c.request("shutdown", "null");
     let _ = std::fs::remove_dir_all(&dir);

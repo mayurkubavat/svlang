@@ -13,6 +13,21 @@ use svlang_model::Design;
 
 const MAX_FILES: usize = 50_000;
 
+/// An auto-discovered or generated build/verification target (`rtl`, `dv`, `dv:<tb>`, `fpv`).
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct ProjectTarget {
+    pub name: String,
+    pub slug: String,
+    pub kind: String,
+    pub top: Option<String>,
+    pub preset: String,
+    pub filelists_rel: Vec<String>,
+    pub sources_rel: Vec<String>,
+    pub include_dirs_rel: Vec<String>,
+    pub defines: Vec<String>,
+    pub subtree_rel: Option<String>,
+}
+
 /// What `--init` (and zero-config `AutoProject`) found. The `*_rel` lists are
 /// relative to `root` (or start with `$UVM_HOME`) and go into the config.
 #[derive(Clone, Default, Debug)]
@@ -35,6 +50,18 @@ pub struct Discovery {
     pub top_modules: Vec<String>,
     /// Candidate `uvm_test` subclasses discovered during scan.
     pub uvm_tests: Vec<String>,
+    /// Auto-partitioned RTL, per-testbench DV, and FPV targets.
+    pub targets: Vec<ProjectTarget>,
+    /// Recommended default target name.
+    pub default_target: Option<String>,
+    /// Discovered SystemRDL 2.0 (`.rdl`) files relative to `root`.
+    pub rdl_files_rel: Vec<String>,
+    /// Discovered IEEE 1685 IP-XACT XML (`.ipxact` / `ipxact:`/`spirit:` `.xml`) files relative to `root`.
+    pub ipxact_files_rel: Vec<String>,
+    /// Discovered Synopsys Design Constraints (`.sdc`) files relative to `root`.
+    pub sdc_files_rel: Vec<String>,
+    /// Discovered IEEE 1801 UPF / CPF (`.upf`, `.cpf`) files relative to `root`.
+    pub upf_files_rel: Vec<String>,
     /// Resolved `uvm_pkg.sv` path when discovered (in-tree, `$UVM_HOME`, or `~/.cache/svlang`).
     pub uvm_pkg_path: Option<PathBuf>,
     /// Where UVM came from, for the config comment / status tooltip.
@@ -86,7 +113,28 @@ fn rel(p: &Path, root: &Path) -> String {
     }
 }
 
-fn walk(dir: &Path, sv: &mut Vec<PathBuf>, lists: &mut Vec<PathBuf>) {
+#[derive(Default)]
+struct CollateralsWalk {
+    rdl: Vec<PathBuf>,
+    ipxact: Vec<PathBuf>,
+    sdc: Vec<PathBuf>,
+    upf: Vec<PathBuf>,
+}
+
+fn looks_like_ipxact_xml(p: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(p) else { return false };
+    let mut buf = [0u8; 4096];
+    let n = f.read(&mut buf).unwrap_or(0);
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.contains("<ipxact:")
+        || head.contains("<spirit:")
+        || head.contains("xmlns:ipxact")
+        || head.contains("xmlns:spirit")
+        || (head.contains("<component") && head.contains("<memoryMaps"))
+}
+
+fn walk(dir: &Path, sv: &mut Vec<PathBuf>, lists: &mut Vec<PathBuf>, cols: &mut CollateralsWalk) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
@@ -96,13 +144,22 @@ fn walk(dir: &Path, sv: &mut Vec<PathBuf>, lists: &mut Vec<PathBuf>) {
         }
         if p.is_dir() {
             if !p.file_name().is_some_and(|n| skip_dir(&n.to_string_lossy())) {
-                walk(&p, sv, lists);
+                walk(&p, sv, lists, cols);
             }
             continue;
         }
         match p.extension().and_then(|e| e.to_str()) {
             Some("sv" | "svh" | "v" | "vh" | "svi" | "svp") => sv.push(p),
             Some("f" | "F" | "vc") => lists.push(p),
+            Some("rdl" | "RDL") => cols.rdl.push(p),
+            Some("ipxact") => cols.ipxact.push(p),
+            Some("xml" | "XML") => {
+                if looks_like_ipxact_xml(&p) {
+                    cols.ipxact.push(p);
+                }
+            }
+            Some("sdc" | "SDC") => cols.sdc.push(p),
+            Some("upf" | "UPF" | "cpf" | "CPF") => cols.upf.push(p),
             _ => {}
         }
     }
@@ -115,7 +172,7 @@ fn includes(text: &str) -> Vec<String> {
 
 /// Lightweight lexical summary of a SystemVerilog file for topological compile ordering
 /// and zero-config project discovery.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct UnitSummary {
     packages: Vec<String>,
     imports: Vec<String>,
@@ -125,6 +182,11 @@ struct UnitSummary {
     has_interface: bool,
     has_design_unit: bool,
     declares_uvm_base: bool,
+    has_class: bool,
+    has_program: bool,
+    has_checker: bool,
+    has_bind: bool,
+    calls_run_test: bool,
 }
 
 fn strip_comments(text: &str) -> String {
@@ -260,10 +322,25 @@ fn summarize_unit(raw_text: &str) -> UnitSummary {
             "endmodule" => {
                 in_module = false;
             }
-            "program" | "checker" | "primitive" | "config" => {
+            "program" => {
+                s.has_design_unit = true;
+                s.has_program = true;
+            }
+            "checker" => {
+                s.has_design_unit = true;
+                s.has_checker = true;
+            }
+            "bind" => {
+                s.has_bind = true;
+            }
+            "run_test" => {
+                s.calls_run_test = true;
+            }
+            "primitive" | "config" => {
                 s.has_design_unit = true;
             }
             "class" => {
+                s.has_class = true;
                 let mut k = i + 1;
                 if matches!(tokens.get(k).copied(), Some("automatic" | "static")) {
                     k += 1;
@@ -488,6 +565,403 @@ fn usable_filelist(f: &Path) -> bool {
     !fl.has_errors() && !fl.sources.is_empty()
 }
 
+fn sanitize_slug(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "target".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_dv_dir_segment(seg: &str) -> bool {
+    let low = seg.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "dv" | "tb" | "verif" | "verification" | "testbench" | "testbenches" | "tests" | "uvm" | "vip" | "bfm"
+    ) || low.ends_with("_tb")
+        || low.starts_with("tb_")
+}
+
+fn is_fpv_dir_segment(seg: &str) -> bool {
+    let low = seg.to_ascii_lowercase();
+    matches!(low.as_str(), "fpv" | "formal" | "sva" | "props" | "properties")
+        || low.ends_with("_fpv")
+        || low.starts_with("fpv_")
+        || low.ends_with("_sva")
+}
+
+/// Identifies a distinct testbench cluster key `(cluster_name, subtree_rel)` for multi-TB repos,
+/// e.g. `dv/dma_tb/env.sv` -> `Some(("dma_tb", "dv/dma_tb"))` or `pcie_tb/tb_top.sv` -> `Some(("pcie_tb", "pcie_tb"))`.
+fn dv_cluster_for_rel(rel_path: &str) -> Option<(String, String)> {
+    const GENERIC_SUBDIRS: &[&str] = &[
+        "agents",
+        "agent",
+        "env",
+        "envs",
+        "seq",
+        "seqs",
+        "sequences",
+        "tests",
+        "test",
+        "include",
+        "inc",
+        "pkg",
+        "pkgs",
+        "common",
+        "shared",
+        "vip",
+        "bfm",
+        "ral",
+        "cov",
+        "coverage",
+        "scoreboard",
+        "scb",
+        "monitors",
+        "drivers",
+        "src",
+        "sv",
+    ];
+    let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 3 {
+        let p0 = parts[0].to_ascii_lowercase();
+        if matches!(p0.as_str(), "dv" | "tb" | "verif" | "verification" | "testbench" | "testbenches" | "sim") {
+            let sub = parts[1];
+            let sub_low = sub.to_ascii_lowercase();
+            if !GENERIC_SUBDIRS.contains(&sub_low.as_str()) {
+                return Some((sub.to_string(), format!("{}/{}", parts[0], sub)));
+            }
+        }
+    }
+    if parts.len() >= 2 {
+        let p0 = parts[0];
+        let p0_low = p0.to_ascii_lowercase();
+        if p0_low.ends_with("_tb") || p0_low.starts_with("tb_") {
+            return Some((p0.to_string(), p0.to_string()));
+        }
+    }
+    None
+}
+
+fn classify_unit_role(rel_path: &str, sum: &UnitSummary) -> &'static str {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    let dir_parts = if parts.len() > 1 { &parts[..parts.len() - 1] } else { &[][..] };
+    let stem = Path::new(rel_path).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+
+    let in_fpv_dir = dir_parts.iter().any(|s| is_fpv_dir_segment(s));
+    let in_dv_dir = dir_parts.iter().any(|s| is_dv_dir_segment(s));
+    let imports_uvm = sum.imports.iter().any(|p| p == "uvm_pkg" || p.starts_with("uvm_"));
+
+    if in_fpv_dir
+        || ((sum.has_bind || sum.has_checker) && !sum.has_class && !imports_uvm && !sum.calls_run_test && !in_dv_dir)
+    {
+        return "fpv";
+    }
+    if in_dv_dir
+        || sum.has_program
+        || sum.has_class
+        || imports_uvm
+        || sum.calls_run_test
+        || !sum.uvm_tests.is_empty()
+        || stem == "tb_top"
+        || stem == "tb"
+        || stem.ends_with("_tb")
+        || stem.ends_with("_tb_top")
+    {
+        return "dv";
+    }
+    "rtl"
+}
+
+fn build_filelist_targets(d: &mut Discovery) {
+    let multi = d.filelists_rel.len() > 1;
+    for fl in &d.filelists_rel {
+        let stem =
+            Path::new(fl).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into());
+        let low = stem.to_ascii_lowercase();
+        let (kind, preset) = if matches!(low.as_str(), "rtl" | "design" | "synth" | "dut") || low.starts_with("rtl_") {
+            ("rtl", "soundness")
+        } else if low.contains("fpv") || low.contains("formal") {
+            ("fpv", "formal-ready")
+        } else {
+            ("dv", "default")
+        };
+        let name = if !multi || low == kind { kind.to_string() } else { format!("{kind}:{stem}") };
+        let slug = sanitize_slug(&name);
+        let subtree_rel =
+            Path::new(fl).parent().map(|p| p.to_string_lossy().into_owned()).filter(|s| !s.is_empty() && s != ".");
+        d.targets.push(ProjectTarget {
+            name,
+            slug,
+            kind: kind.to_string(),
+            top: None,
+            preset: preset.to_string(),
+            filelists_rel: vec![fl.clone()],
+            sources_rel: Vec::new(),
+            include_dirs_rel: Vec::new(),
+            defines: d.defines.clone(),
+            subtree_rel,
+        });
+    }
+    d.default_target = d.targets.first().map(|t| t.name.clone());
+}
+
+fn build_discovered_targets(
+    d: &mut Discovery,
+    ordered_all: &[PathBuf],
+    summaries: &BTreeMap<PathBuf, UnitSummary>,
+    uvm_pkg: &str,
+    uvm_inc: &str,
+) {
+    let mut rtl_files: Vec<PathBuf> = Vec::new();
+    let mut dv_files: Vec<PathBuf> = Vec::new();
+    let mut fpv_files: Vec<PathBuf> = Vec::new();
+
+    for f in ordered_all {
+        let r = rel(f, &d.root);
+        let role = summaries.get(f).map_or("rtl", |s| classify_unit_role(&r, s));
+        match role {
+            "fpv" => fpv_files.push(f.clone()),
+            "dv" => dv_files.push(f.clone()),
+            _ => rtl_files.push(f.clone()),
+        }
+    }
+
+    // Group discovered include_dirs by cluster subtree so sibling testbenches never leak private headers.
+    let user_incs: Vec<String> = d.include_dirs_rel.iter().filter(|inc| inc.as_str() != uvm_inc).cloned().collect();
+
+    let rtl_inc_dirs: Vec<String> = user_incs
+        .iter()
+        .filter(|inc| !inc.split('/').any(|seg| is_dv_dir_segment(seg) || is_fpv_dir_segment(seg)))
+        .cloned()
+        .collect();
+
+    // 1. Pure synthesizable RTL target (when RTL sources exist).
+    if !rtl_files.is_empty() {
+        let ordered_rtl = order_top_sources(&rtl_files, summaries, &d.package_files);
+        let mut rtl_mods = BTreeSet::new();
+        let mut rtl_inst = BTreeSet::new();
+        for f in &ordered_rtl {
+            if let Some(s) = summaries.get(f) {
+                rtl_mods.extend(s.modules.iter().cloned());
+                rtl_inst.extend(s.instantiated_modules.iter().cloned());
+            }
+        }
+        let rtl_top = rtl_mods.iter().find(|m| !rtl_inst.contains(*m)).or_else(|| rtl_mods.iter().next()).cloned();
+        d.targets.push(ProjectTarget {
+            name: "rtl".into(),
+            slug: "rtl".into(),
+            kind: "rtl".into(),
+            top: rtl_top,
+            preset: "soundness".into(),
+            filelists_rel: Vec::new(),
+            sources_rel: ordered_rtl.iter().map(|f| rel(f, &d.root)).collect(),
+            include_dirs_rel: rtl_inc_dirs.clone(),
+            defines: d.defines.clone(),
+            subtree_rel: None,
+        });
+    }
+
+    // 2. DV target(s): detect multiple separate testbenches by cluster subtrees or distinct uninstantiated TB tops.
+    if !dv_files.is_empty() {
+        let mut clusters: BTreeMap<String, (String, Vec<PathBuf>)> = BTreeMap::new();
+        let mut shared_dv: Vec<PathBuf> = Vec::new();
+        for f in &dv_files {
+            let r = rel(f, &d.root);
+            if let Some((cname, cprefix)) = dv_cluster_for_rel(&r) {
+                clusters.entry(cname).or_insert_with(|| (cprefix, Vec::new())).1.push(f.clone());
+            } else {
+                shared_dv.push(f.clone());
+            }
+        }
+
+        let make_dv_sources = |extra_dv: &[PathBuf]| -> (Vec<String>, bool) {
+            let mut combined: Vec<PathBuf> = rtl_files.clone();
+            for f in extra_dv {
+                if !combined.contains(f) {
+                    combined.push(f.clone());
+                }
+            }
+            let ordered = order_top_sources(&combined, summaries, &d.package_files);
+            let needs_uvm = ordered.iter().any(|f| {
+                summaries.get(f).is_some_and(|s| {
+                    s.imports.iter().any(|p| p == "uvm_pkg") || !s.uvm_tests.is_empty() || s.calls_run_test
+                })
+            }) || !uvm_pkg.is_empty();
+            let mut srcs = Vec::new();
+            if needs_uvm && !uvm_pkg.is_empty() {
+                srcs.push(uvm_pkg.to_string());
+            }
+            srcs.extend(ordered.iter().map(|f| rel(f, &d.root)));
+            (srcs, needs_uvm)
+        };
+
+        if clusters.len() >= 2 {
+            // Multiple directory-isolated testbenches (e.g. `dv/dma_tb` + `dv/pcie_tb`).
+            let all_cluster_prefixes: Vec<String> = clusters.values().map(|(p, _)| p.clone()).collect();
+            for (cname, (cprefix, cfiles)) in &clusters {
+                let mut dv_unit_set = shared_dv.clone();
+                dv_unit_set.extend(cfiles.iter().cloned());
+                let (srcs, needs_uvm) = make_dv_sources(&dv_unit_set);
+
+                let mut incs = Vec::new();
+                if needs_uvm && !uvm_inc.is_empty() {
+                    incs.push(uvm_inc.to_string());
+                }
+                for inc in &user_incs {
+                    let belongs_to_other_cluster = all_cluster_prefixes.iter().any(|other_p| {
+                        other_p != cprefix && (inc == other_p || inc.starts_with(&format!("{other_p}/")))
+                    });
+                    if !belongs_to_other_cluster && !incs.contains(inc) {
+                        incs.push(inc.clone());
+                    }
+                }
+                // Ensure the cluster's own directory is in `+incdir+` if headers exist inside it.
+                if d.root.join(cprefix).is_dir() && !incs.contains(cprefix) {
+                    incs.push(cprefix.clone());
+                }
+
+                let mut c_mods = BTreeSet::new();
+                let mut c_inst = BTreeSet::new();
+                for f in cfiles {
+                    if let Some(s) = summaries.get(f) {
+                        c_mods.extend(s.modules.iter().cloned());
+                        c_inst.extend(s.instantiated_modules.iter().cloned());
+                    }
+                }
+                let tb_top = c_mods.iter().find(|m| !c_inst.contains(*m)).or_else(|| c_mods.iter().next()).cloned();
+                let tname = format!("dv:{cname}");
+                d.targets.push(ProjectTarget {
+                    slug: sanitize_slug(&tname),
+                    name: tname,
+                    kind: "dv".into(),
+                    top: tb_top,
+                    preset: "default".into(),
+                    filelists_rel: Vec::new(),
+                    sources_rel: srcs,
+                    include_dirs_rel: incs,
+                    defines: d.defines.clone(),
+                    subtree_rel: Some(cprefix.clone()),
+                });
+            }
+        } else {
+            // Check if a flat DV folder holds >= 2 distinct uninstantiated TB top-module files.
+            let mut all_inst = BTreeSet::new();
+            for s in summaries.values() {
+                all_inst.extend(s.instantiated_modules.iter().cloned());
+            }
+            let mut dv_top_files: Vec<(String, PathBuf)> = Vec::new();
+            let mut non_top_dv: Vec<PathBuf> = Vec::new();
+            for f in &dv_files {
+                let top_mod = summaries.get(f).and_then(|s| {
+                    if !s.packages.is_empty() || s.modules.is_empty() {
+                        None
+                    } else {
+                        s.modules.iter().find(|m| !all_inst.contains(*m)).cloned()
+                    }
+                });
+                if let Some(tm) = top_mod {
+                    dv_top_files.push((tm, f.clone()));
+                } else {
+                    non_top_dv.push(f.clone());
+                }
+            }
+
+            if dv_top_files.len() >= 2 {
+                for (tm, tf) in &dv_top_files {
+                    let mut dv_unit_set = non_top_dv.clone();
+                    dv_unit_set.push(tf.clone());
+                    let (srcs, needs_uvm) = make_dv_sources(&dv_unit_set);
+                    let mut incs = Vec::new();
+                    if needs_uvm && !uvm_inc.is_empty() {
+                        incs.push(uvm_inc.to_string());
+                    }
+                    for inc in &user_incs {
+                        if !incs.contains(inc) {
+                            incs.push(inc.clone());
+                        }
+                    }
+                    let tname = format!("dv:{tm}");
+                    d.targets.push(ProjectTarget {
+                        slug: sanitize_slug(&tname),
+                        name: tname,
+                        kind: "dv".into(),
+                        top: Some(tm.clone()),
+                        preset: "default".into(),
+                        filelists_rel: Vec::new(),
+                        sources_rel: srcs,
+                        include_dirs_rel: incs,
+                        defines: d.defines.clone(),
+                        subtree_rel: None,
+                    });
+                }
+            } else {
+                let (srcs, needs_uvm) = make_dv_sources(&dv_files);
+                let mut incs = Vec::new();
+                if needs_uvm && !uvm_inc.is_empty() {
+                    incs.push(uvm_inc.to_string());
+                }
+                for inc in &user_incs {
+                    if !incs.contains(inc) {
+                        incs.push(inc.clone());
+                    }
+                }
+                let tb_top = dv_top_files.first().map(|(m, _)| m.clone());
+                d.targets.push(ProjectTarget {
+                    name: "dv".into(),
+                    slug: "dv".into(),
+                    kind: "dv".into(),
+                    top: tb_top,
+                    preset: "default".into(),
+                    filelists_rel: Vec::new(),
+                    sources_rel: srcs,
+                    include_dirs_rel: incs,
+                    defines: d.defines.clone(),
+                    subtree_rel: clusters.values().next().map(|(p, _)| p.clone()),
+                });
+            }
+        }
+    }
+
+    // 3. FPV / SVA target (when standalone SVA checker / bind files exist).
+    if !fpv_files.is_empty() {
+        let mut combined = rtl_files.clone();
+        combined.extend(fpv_files);
+        let ordered_fpv = order_top_sources(&combined, summaries, &d.package_files);
+        let fpv_incs: Vec<String> =
+            user_incs.iter().filter(|inc| !inc.split('/').any(is_dv_dir_segment)).cloned().collect();
+        let rtl_top = d.targets.iter().find(|t| t.kind == "rtl").and_then(|t| t.top.clone());
+        d.targets.push(ProjectTarget {
+            name: "fpv".into(),
+            slug: "fpv".into(),
+            kind: "fpv".into(),
+            top: rtl_top,
+            preset: "formal-ready".into(),
+            filelists_rel: Vec::new(),
+            sources_rel: ordered_fpv.iter().map(|f| rel(f, &d.root)).collect(),
+            include_dirs_rel: fpv_incs,
+            defines: d.defines.clone(),
+            subtree_rel: None,
+        });
+    }
+
+    // Choose default target: single `dv` when unambiguous, else `rtl` when multiple colliding TBs exist, else first.
+    let dv_count = d.targets.iter().filter(|t| t.kind == "dv").count();
+    d.default_target = if dv_count == 1 {
+        d.targets.iter().find(|t| t.kind == "dv").map(|t| t.name.clone())
+    } else {
+        d.targets.iter().find(|t| t.kind == "rtl").or_else(|| d.targets.first()).map(|t| t.name.clone())
+    };
+}
+
 /// Topologically orders `top_files` so defining `package`s precede importers,
 /// followed by `$unit` class/typedef bundles, `interface`s, and `module`/`program`/`checker`s.
 fn order_top_sources(
@@ -562,10 +1036,14 @@ fn order_top_sources(
 pub fn discover(root: &Path, cli_files: &[PathBuf]) -> Discovery {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut d = Discovery { root: root.clone(), ..Discovery::default() };
-    let (mut sv, mut lists) = (Vec::new(), Vec::new());
-    walk(&root, &mut sv, &mut lists);
+    let (mut sv, mut lists, mut cols) = (Vec::new(), Vec::new(), CollateralsWalk::default());
+    walk(&root, &mut sv, &mut lists, &mut cols);
     d.sv_files = sv.len();
     d.all_filelists_rel = lists.iter().map(|f| rel(f, &root)).collect();
+    d.rdl_files_rel = cols.rdl.iter().map(|f| rel(f, &root)).collect();
+    d.ipxact_files_rel = cols.ipxact.iter().map(|f| rel(f, &root)).collect();
+    d.sdc_files_rel = cols.sdc.iter().map(|f| rel(f, &root)).collect();
+    d.upf_files_rel = cols.upf.iter().map(|f| rel(f, &root)).collect();
 
     let uvm_src = sv
         .iter()
@@ -702,7 +1180,7 @@ pub fn discover(root: &Path, cli_files: &[PathBuf]) -> Discovery {
     d.uvm_tests = uvm_tests.into_iter().collect();
 
     if !uvm_pkg.is_empty() {
-        d.sources_rel.push(uvm_pkg);
+        d.sources_rel.push(uvm_pkg.clone());
     }
     if !uvm_inc.is_empty() {
         d.include_dirs_rel.push(uvm_inc.clone());
@@ -745,9 +1223,12 @@ pub fn discover(root: &Path, cli_files: &[PathBuf]) -> Discovery {
             }
         }
         let ordered = order_top_sources(&top_candidates, &summaries, &d.package_files);
-        for f in ordered {
-            d.sources_rel.push(rel(&f, &root));
+        for f in &ordered {
+            d.sources_rel.push(rel(f, &root));
         }
+        build_discovered_targets(&mut d, &ordered, &summaries, &uvm_pkg, &uvm_inc);
+    } else if !d.filelists_rel.is_empty() {
+        build_filelist_targets(&mut d);
     }
     d
 }
@@ -899,14 +1380,233 @@ impl Discovery {
     }
 
     /// Best-effort UVM house-naming inference over discovered compile arguments.
+    /// In multi-TB projects where distinct testbenches may define identically named top modules
+    /// (`module tb_top`), falls back to per-target loading so naming inference succeeds cleanly.
     pub fn infer_naming_for_discovery(&self) -> Vec<NamingChoice> {
-        svlang_model::load_with_trees(&self.compile_args())
-            .ok()
-            .map(|(design, _)| {
-                let lib = self.library_rel.first().map(|l| self.resolve_path(l));
-                infer_naming(&design, lib.as_deref())
-            })
-            .unwrap_or_default()
+        let lib = self.library_rel.first().map(|l| self.resolve_path(l));
+        if let Ok((design, _)) = svlang_model::load_with_trees(&self.compile_args()) {
+            return infer_naming(&design, lib.as_deref());
+        }
+        let mut merged: Vec<NamingChoice> = Vec::new();
+        for t in self.targets.iter().filter(|t| t.kind == "dv") {
+            if let Ok((design, _)) = svlang_model::load_with_trees(&self.compile_args_for_target(t)) {
+                for nc in infer_naming(&design, lib.as_deref()) {
+                    if !merged.iter().any(|m| m.target == nc.target) {
+                        merged.push(nc);
+                    }
+                }
+            }
+        }
+        merged
+    }
+
+    /// Looks up an auto-discovered target by name (`"rtl"`, `"dv"`, `"dv:dma_tb"`, `"fpv"`).
+    pub fn target_named(&self, name: &str) -> Option<&ProjectTarget> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.targets.iter().find(|t| t.name == trimmed)
+    }
+
+    /// Resolves `requested` target if given, else `default_target`, else first discovered target.
+    pub fn active_target(&self, requested: Option<&str>) -> Option<&ProjectTarget> {
+        if let Some(t) = requested.and_then(|r| self.target_named(r)) {
+            return Some(t);
+        }
+        if let Some(t) = self.default_target.as_deref().and_then(|d| self.target_named(d)) {
+            return Some(t);
+        }
+        self.targets.first()
+    }
+
+    /// Routes an opened source or header file `path` to its owning discovered target.
+    pub fn target_for_file(&self, path: &Path) -> Option<&ProjectTarget> {
+        if self.targets.is_empty() {
+            return None;
+        }
+        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let r = rel(&canon, &self.root);
+        // 1. Subtree match for isolated DV testbenches (`dv/dma_tb/...` -> `dv:dma_tb`).
+        let mut best_subtree: Option<(&ProjectTarget, usize)> = None;
+        for t in &self.targets {
+            if let Some(sub) = &t.subtree_rel {
+                if (r == *sub || r.starts_with(&format!("{sub}/")))
+                    && best_subtree.is_none_or(|(_, len)| sub.len() > len)
+                {
+                    best_subtree = Some((t, sub.len()));
+                }
+            }
+        }
+        if let Some((t, _)) = best_subtree {
+            return Some(t);
+        }
+        // 2. Exact source membership: prefer narrowest target (e.g. `rtl` for pure RTL files,
+        //    or the unique `dv:*` target owning a TB top file).
+        let matching: Vec<&ProjectTarget> =
+            self.targets.iter().filter(|t| t.sources_rel.iter().any(|s| s == &r)).collect();
+        if matching.len() == 1 {
+            return Some(matching[0]);
+        }
+        if let Some(rtl_t) = matching.iter().copied().find(|t| t.kind == "rtl") {
+            return Some(rtl_t);
+        }
+        matching.first().copied().or_else(|| self.active_target(None))
+    }
+
+    /// Builds resolved compiler arguments for a single [`ProjectTarget`].
+    pub fn compile_args_for_target(&self, target: &ProjectTarget) -> Vec<String> {
+        let mut out = Vec::new();
+        for inc in &target.include_dirs_rel {
+            out.push(format!("+incdir+{}", self.resolve_path(inc).display()));
+        }
+        for def in &target.defines {
+            out.push(format!("+define+{def}"));
+        }
+        for fl in &target.filelists_rel {
+            out.extend(["-F".to_string(), self.resolve_path(fl).display().to_string()]);
+        }
+        for src in &target.sources_rel {
+            out.push(self.resolve_path(src).display().to_string());
+        }
+        out
+    }
+
+    /// Renders a simulator-compatible `.f` filelist for a specific [`ProjectTarget`].
+    /// `rel_prefix` is `""` for root-level `.f` files or `"../../"` for `.svlang/generated/<slug>.f`
+    /// so `-F .svlang/generated/<slug>.f` resolves cleanly in VCS, Xcelium, Verilator, Slang, and svlang.
+    pub fn render_target_filelist(&self, target: &ProjectTarget, extra_defines: &[String], rel_prefix: &str) -> String {
+        let prefix_rel = |p: &str| -> String {
+            if rel_prefix.is_empty() || p.starts_with('$') || p.starts_with('/') || Path::new(p).is_absolute() {
+                p.to_string()
+            } else if p == "." {
+                rel_prefix.trim_end_matches('/').to_string()
+            } else {
+                format!("{rel_prefix}{p}")
+            }
+        };
+        let mut o = format!(
+            "// Auto-generated by svlang — target `{}` ({}) — compatible with VCS, Xcelium, Verilator, Slang & InFormal\n",
+            target.name, target.kind
+        );
+        if let Some(top) = &target.top {
+            o.push_str(&format!("// Top: {top}\n"));
+        }
+        o.push_str(&format!("// {}\n\n", self.uvm_note));
+        if !target.include_dirs_rel.is_empty() {
+            for inc in &target.include_dirs_rel {
+                o.push_str(&format!("+incdir+{}\n", prefix_rel(inc)));
+            }
+            o.push('\n');
+        }
+        let mut all_defs = target.defines.clone();
+        for d in extra_defines {
+            let trimmed = d.trim();
+            if !trimmed.is_empty() && !all_defs.iter().any(|x| x == trimmed) {
+                all_defs.push(trimmed.to_string());
+            }
+        }
+        if !all_defs.is_empty() {
+            for def in &all_defs {
+                o.push_str(&format!("+define+{def}\n"));
+            }
+            o.push('\n');
+        }
+        for fl in &target.filelists_rel {
+            o.push_str(&format!("-F {}\n", prefix_rel(fl)));
+        }
+        for s in &target.sources_rel {
+            o.push_str(&format!("{}\n", prefix_rel(s)));
+        }
+        o
+    }
+
+    /// Renders `.svlang/generated/scan.json` capturing discovered targets, package DAG,
+    /// top modules, UVM tests, and RDL/IP-XACT/SDC/UPF collaterals.
+    pub fn render_scan_json(&self) -> String {
+        let mut o = String::from("{\n  \"generator\": \"svlang\",\n");
+        o.push_str(&format!("  \"sv_files\": {},\n", self.sv_files));
+        o.push_str(&format!("  \"uvm_note\": {},\n", json_escape(&self.uvm_note)));
+        o.push_str(&format!("  \"top_modules\": {},\n", json_str_array(&self.top_modules, "  ")));
+        o.push_str(&format!("  \"uvm_tests\": {},\n", json_str_array(&self.uvm_tests, "  ")));
+        o.push_str("  \"collaterals\": {\n");
+        o.push_str(&format!("    \"rdl\": {},\n", json_str_array(&self.rdl_files_rel, "    ")));
+        o.push_str(&format!("    \"ipxact\": {},\n", json_str_array(&self.ipxact_files_rel, "    ")));
+        o.push_str(&format!("    \"sdc\": {},\n", json_str_array(&self.sdc_files_rel, "    ")));
+        o.push_str(&format!("    \"upf\": {}\n", json_str_array(&self.upf_files_rel, "    ")));
+        o.push_str("  },\n");
+        o.push_str("  \"targets\": [\n");
+        for (idx, t) in self.targets.iter().enumerate() {
+            let comma = if idx + 1 < self.targets.len() { "," } else { "" };
+            let top_json = t.top.as_deref().map(json_escape).unwrap_or_else(|| "null".into());
+            let gen_fl = format!(".svlang/generated/{}.f", t.slug);
+            o.push_str(&format!(
+                "    {{ \"name\": {}, \"kind\": {}, \"top\": {top_json}, \"preset\": {}, \"generated_filelist\": {}, \"sources\": {} }}{comma}\n",
+                json_escape(&t.name),
+                json_escape(&t.kind),
+                json_escape(&t.preset),
+                json_escape(&gen_fl),
+                t.sources_rel.len()
+            ));
+        }
+        o.push_str("  ]\n}\n");
+        o
+    }
+
+    /// Materializes the unified `.svlang/` project layout:
+    /// - `.svlang/generated/<target>.f` per discovered RTL / DV / FPV target
+    /// - `.svlang/generated/scan.json` machine-readable auto-scan inventory
+    /// - `.svlang/project.json` locked (`"auto_discover": false`) multi-target manifest
+    pub fn materialize_svlang_dir(
+        &self,
+        naming: &[NamingChoice],
+        preset: Option<&str>,
+        extra_defines: &[String],
+    ) -> Result<Vec<PathBuf>, String> {
+        let dot_dir = self.root.join(".svlang");
+        let gen_dir = dot_dir.join("generated");
+        std::fs::create_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
+        let mut created = Vec::new();
+
+        let use_generated_fls = self.filelists_rel.is_empty();
+        if use_generated_fls {
+            if self.targets.is_empty() {
+                let fallback_fl = gen_dir.join("project.f");
+                let fallback_target = ProjectTarget {
+                    name: "default".into(),
+                    slug: "project".into(),
+                    kind: "dv".into(),
+                    top: self.top_modules.first().cloned(),
+                    preset: preset.unwrap_or("default").into(),
+                    filelists_rel: Vec::new(),
+                    sources_rel: self.sources_rel.clone(),
+                    include_dirs_rel: self.include_dirs_rel.clone(),
+                    defines: self.defines.clone(),
+                    subtree_rel: None,
+                };
+                let txt = self.render_target_filelist(&fallback_target, extra_defines, "../../");
+                std::fs::write(&fallback_fl, txt).map_err(|e| format!("{}: {e}", fallback_fl.display()))?;
+                created.push(fallback_fl);
+            } else {
+                for t in &self.targets {
+                    let fl_path = gen_dir.join(format!("{}.f", t.slug));
+                    let txt = self.render_target_filelist(t, extra_defines, "../../");
+                    std::fs::write(&fl_path, txt).map_err(|e| format!("{}: {e}", fl_path.display()))?;
+                    created.push(fl_path);
+                }
+            }
+        }
+
+        let scan_path = gen_dir.join("scan.json");
+        std::fs::write(&scan_path, self.render_scan_json()).map_err(|e| format!("{}: {e}", scan_path.display()))?;
+        created.push(scan_path);
+
+        let proj_path = dot_dir.join("project.json");
+        let proj_json = render_project_json(self, naming, preset, use_generated_fls, extra_defines);
+        std::fs::write(&proj_path, proj_json).map_err(|e| format!("{}: {e}", proj_path.display()))?;
+        created.push(proj_path);
+
+        Ok(created)
     }
 
     /// Renders a clean, simulator-compatible `.f` filelist (`svlang.f`) relative to `self.root`.
@@ -989,6 +1689,99 @@ pub fn render_config_json(
         o.push_str(&format!("  \"sources\": {},\n", json_str_array(&d.sources_rel, "  ")));
         o.push_str(&format!("  \"include_dirs\": {},\n", json_str_array(&d.include_dirs_rel, "  ")));
         o.push_str(&format!("  \"defines\": {},\n", json_str_array(&d.defines, "  ")));
+    }
+    o.push_str(&format!("  \"library_paths\": {}", json_str_array(&d.library_rel, "  ")));
+    if !naming.is_empty() {
+        o.push_str(",\n  \"naming\": {\n");
+        for (idx, n) in naming.iter().enumerate() {
+            let comma = if idx + 1 < naming.len() { "," } else { "" };
+            if n.disable {
+                o.push_str(&format!("    {}: {{ \"enabled\": false }}{comma}\n", json_escape(&n.target)));
+            } else {
+                o.push_str(&format!(
+                    "    {}: {{ \"pattern\": {}, \"prefix\": \"\", \"suffix\": \"\" }}{comma}\n",
+                    json_escape(&n.target),
+                    json_escape(&n.pattern)
+                ));
+            }
+        }
+        o.push_str("  }");
+    }
+    o.push_str(",\n  \"waivers\": []\n}\n");
+    o
+}
+
+/// Renders the unified `.svlang/project.json` manifest supporting pre-configured lock
+/// (`"auto_discover": false`), multiple RTL/DV/FPV targets, hardware collaterals
+/// (`rdl`, `ipxact`, `sdc`, `upf`), library paths, house naming, and waivers.
+pub fn render_project_json(
+    d: &Discovery,
+    naming: &[NamingChoice],
+    preset: Option<&str>,
+    use_generated_filelists: bool,
+    extra_defines: &[String],
+) -> String {
+    let explicit_preset = preset.map(str::trim).filter(|s| !s.is_empty());
+    let top_preset = explicit_preset.unwrap_or("default");
+    let mut o = String::from("{\n");
+    o.push_str("  \"auto_discover\": false,\n");
+    o.push_str(&format!("  \"preset\": {},\n", json_escape(top_preset)));
+    if let Some(def_t) = &d.default_target {
+        o.push_str(&format!("  \"default_target\": {},\n", json_escape(def_t)));
+    }
+    if !d.targets.is_empty() {
+        o.push_str("  \"targets\": {\n");
+        for (idx, t) in d.targets.iter().enumerate() {
+            let comma = if idx + 1 < d.targets.len() { "," } else { "" };
+            let t_preset = explicit_preset.unwrap_or(t.preset.as_str());
+            o.push_str(&format!("    {}: {{\n", json_escape(&t.name)));
+            o.push_str(&format!("      \"kind\": {},\n", json_escape(&t.kind)));
+            if let Some(top) = &t.top {
+                o.push_str(&format!("      \"top\": {},\n", json_escape(top)));
+            }
+            o.push_str(&format!("      \"preset\": {},\n", json_escape(t_preset)));
+            if use_generated_filelists && t.filelists_rel.is_empty() {
+                let gen_fl = vec![format!(".svlang/generated/{}.f", t.slug)];
+                o.push_str(&format!("      \"filelists\": {}\n", json_str_array(&gen_fl, "      ")));
+            } else if !t.filelists_rel.is_empty() {
+                o.push_str(&format!("      \"filelists\": {}\n", json_str_array(&t.filelists_rel, "      ")));
+            } else {
+                o.push_str(&format!("      \"sources\": {},\n", json_str_array(&t.sources_rel, "      ")));
+                o.push_str(&format!("      \"include_dirs\": {},\n", json_str_array(&t.include_dirs_rel, "      ")));
+                let mut defs = t.defines.clone();
+                for ed in extra_defines {
+                    let tr = ed.trim();
+                    if !tr.is_empty() && !defs.iter().any(|x| x == tr) {
+                        defs.push(tr.to_string());
+                    }
+                }
+                o.push_str(&format!("      \"defines\": {}\n", json_str_array(&defs, "      ")));
+            }
+            o.push_str(&format!("    }}{comma}\n"));
+        }
+        o.push_str("  },\n");
+    } else if use_generated_filelists {
+        let gen_fl = vec![".svlang/generated/project.f".to_string()];
+        o.push_str(&format!("  \"filelists\": {},\n", json_str_array(&gen_fl, "  ")));
+    } else {
+        if !d.filelists_rel.is_empty() {
+            o.push_str(&format!("  \"filelists\": {},\n", json_str_array(&d.filelists_rel, "  ")));
+        }
+        o.push_str(&format!("  \"sources\": {},\n", json_str_array(&d.sources_rel, "  ")));
+        o.push_str(&format!("  \"include_dirs\": {},\n", json_str_array(&d.include_dirs_rel, "  ")));
+        o.push_str(&format!("  \"defines\": {},\n", json_str_array(&d.defines, "  ")));
+    }
+    if !d.rdl_files_rel.is_empty()
+        || !d.ipxact_files_rel.is_empty()
+        || !d.sdc_files_rel.is_empty()
+        || !d.upf_files_rel.is_empty()
+    {
+        o.push_str("  \"collaterals\": {\n");
+        o.push_str(&format!("    \"rdl\": {},\n", json_str_array(&d.rdl_files_rel, "    ")));
+        o.push_str(&format!("    \"ipxact\": {},\n", json_str_array(&d.ipxact_files_rel, "    ")));
+        o.push_str(&format!("    \"sdc\": {},\n", json_str_array(&d.sdc_files_rel, "    ")));
+        o.push_str(&format!("    \"upf\": {}\n", json_str_array(&d.upf_files_rel, "    ")));
+        o.push_str("  },\n");
     }
     o.push_str(&format!("  \"library_paths\": {}", json_str_array(&d.library_rel, "  ")));
     if !naming.is_empty() {
@@ -1238,6 +2031,67 @@ mod tests {
         let loaded = crate::project::Config::load(&cfg_path).expect("pure-Rust config.json loads cleanly");
         assert_eq!(loaded.preset.as_deref(), Some("soundness"));
         assert!(!loaded.compile_args.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_partitions_multi_tb_and_rtl_and_materializes_dot_svlang() {
+        let dir = std::env::temp_dir().join(format!("svlang-multi-tb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("rtl")).unwrap();
+        std::fs::create_dir_all(dir.join("dv/dma_tb")).unwrap();
+        std::fs::create_dir_all(dir.join("dv/pcie_tb")).unwrap();
+        std::fs::create_dir_all(dir.join("fpv")).unwrap();
+        std::fs::create_dir_all(dir.join("rdl")).unwrap();
+
+        std::fs::write(
+            dir.join("rtl/dut_core.sv"),
+            "module dut_core(input logic clk, output logic q); assign q = clk; endmodule\n",
+        )
+        .unwrap();
+        // Both TBs intentionally declare `module tb_top` and their own `tb_defs.svh`!
+        std::fs::write(dir.join("dv/dma_tb/tb_defs.svh"), "`define TB_ID 1\n").unwrap();
+        std::fs::write(
+            dir.join("dv/dma_tb/tb_top.sv"),
+            "`include \"tb_defs.svh\"\nmodule tb_top; logic clk, q; dut_core u_dut(.clk(clk), .q(q)); endmodule\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("dv/pcie_tb/tb_defs.svh"), "`define TB_ID 2\n").unwrap();
+        std::fs::write(
+            dir.join("dv/pcie_tb/tb_top.sv"),
+            "`include \"tb_defs.svh\"\nmodule tb_top; logic clk, q; dut_core u_dut(.clk(clk), .q(q)); endmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("fpv/dut_binds.sv"),
+            "module dut_sva(input logic clk, input logic q); endmodule\nbind dut_core dut_sva u_sva(.clk(clk), .q(q));\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("rdl/regs.rdl"), "addrmap regs { reg { field {} en[0:0]; } ctrl @ 0x0; };\n").unwrap();
+
+        let d = discover(&dir, &[]);
+        let target_names: Vec<&str> = d.targets.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(target_names, vec!["rtl", "dv:dma_tb", "dv:pcie_tb", "fpv"]);
+        assert_eq!(d.rdl_files_rel, vec!["rdl/regs.rdl".to_string()]);
+
+        // Verify sibling include dirs do not bleed between `dv:dma_tb` and `dv:pcie_tb`.
+        let dma_t = d.target_named("dv:dma_tb").unwrap();
+        assert!(dma_t.include_dirs_rel.iter().any(|i| i == "dv/dma_tb"));
+        assert!(!dma_t.include_dirs_rel.iter().any(|i| i == "dv/pcie_tb"));
+
+        // Materialize `.svlang/` and verify `Config::load` parses `.svlang/project.json` with `auto_discover == false`.
+        let created = d.materialize_svlang_dir(&[], None, &[]).unwrap();
+        assert!(created.iter().any(|p| p.ends_with(".svlang/project.json")));
+        assert!(created.iter().any(|p| p.ends_with(".svlang/generated/rtl.f")));
+        assert!(created.iter().any(|p| p.ends_with(".svlang/generated/dv_dma_tb.f")));
+        assert!(created.iter().any(|p| p.ends_with(".svlang/generated/dv_pcie_tb.f")));
+        assert!(created.iter().any(|p| p.ends_with(".svlang/generated/fpv.f")));
+
+        let cfg = crate::project::Config::load(&dir.join(".svlang/project.json")).unwrap();
+        assert!(!cfg.auto_discover);
+        assert_eq!(cfg.targets.len(), 4);
+        assert_eq!(cfg.target_for_file(&dir.join("dv/pcie_tb/tb_top.sv")).map(|t| t.name.as_str()), Some("dv:pcie_tb"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

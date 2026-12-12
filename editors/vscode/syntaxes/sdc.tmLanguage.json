@@ -4,10 +4,39 @@
   "scopeName": "source.sdc",
   "patterns": [
     { "name": "comment.line.number-sign.sdc", "match": "#.*$" },
-    { "name": "string.quoted.double.sdc", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.sdc", "match": "\\\\." }] },
-    { "name": "keyword.control.sdc", "match": "\\b(set_sdc_version|set_units|create_clock|create_generated_clock|set_clock_groups|set_clock_uncertainty|set_clock_latency|set_clock_transition|set_input_delay|set_output_delay|set_false_path|set_multicycle_path|set_max_delay|set_min_delay|set_disable_timing|set_case_analysis|set_load|set_driving_cell|set_max_fanout|set_max_transition|set_max_capacitance|group_path|get_ports|get_pins|get_nets|get_cells|get_clocks|all_inputs|all_outputs|all_clocks|all_registers|current_design)\\b" },
-    { "name": "entity.other.attribute-name.sdc", "match": "(?<=\\s)-[A-Za-z_][A-Za-z0-9_]*" },
-    { "name": "variable.other.sdc", "match": "\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[^}]+\\}" },
-    { "name": "constant.numeric.sdc", "match": "\\b\\d+(?:\\.\\d+)?\\b" }
+    { "name": "constant.character.escape.continuation.sdc", "match": "\\\\$" },
+    {
+      "name": "string.quoted.double.sdc",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.sdc", "match": "\\\\." },
+        { "name": "variable.other.sdc", "match": "\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[^}]+\\}" }
+      ]
+    },
+    {
+      "name": "keyword.control.constraint.sdc",
+      "match": "\\b(set_sdc_version|set_units|set_hierarchy_separator|create_clock|create_generated_clock|set_clock_groups|set_clock_uncertainty|set_clock_latency|set_clock_transition|set_clock_sense|set_propagated_clock|set_ideal_network|set_input_delay|set_output_delay|set_input_transition|set_false_path|set_multicycle_path|set_max_delay|set_min_delay|set_disable_timing|set_case_analysis|set_data_check|set_load|set_driving_cell|set_drive|set_resistance|set_max_fanout|set_max_transition|set_max_capacitance|set_min_capacitance|set_max_area|set_operating_conditions|set_wire_load_model|set_wire_load_mode|group_path|current_design|current_instance)\\b"
+    },
+    {
+      "name": "support.function.query.sdc",
+      "match": "\\b(get_ports|get_pins|get_nets|get_cells|get_clocks|get_registers|get_lib_cells|get_lib_pins|all_inputs|all_outputs|all_clocks|all_registers|filter_collection|sizeof_collection|foreach_in_collection|index_collection|add_to_collection|remove_from_collection|expr|list|set|if|else|elseif|foreach|for|proc|return|source)\\b"
+    },
+    {
+      "name": "entity.other.attribute-name.flag.sdc",
+      "match": "(?<=\\s|\\[)-(?:name|period|waveform|add|comment|source|divide_by|multiply_by|duty_cycle|edges|edge_shift|invert|master_clock|combinational|asynchronous|physically_exclusive|logically_exclusive|group|clock|clock_fall|level_sensitive|network_latency_included|source_latency_included|rise|fall|max|min|setup|hold|start|end|from|rise_from|fall_from|to|rise_to|fall_to|through|rise_through|fall_through|of_objects|hierarchical|quiet|regexp|nocase|filter)\\b"
+    },
+    {
+      "name": "entity.other.attribute-name.sdc",
+      "match": "(?<=\\s)-[A-Za-z_][A-Za-z0-9_]*"
+    },
+    {
+      "name": "variable.other.sdc",
+      "match": "\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[^}]+\\}"
+    },
+    {
+      "name": "constant.numeric.sdc",
+      "match": "\\b[+-]?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b"
+    }
   ]
 }

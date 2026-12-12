@@ -130,11 +130,12 @@ impl Suppress {
         }
         // Waiver file entries are groups of their own, after the config's.
         let first_group = s.waivers.iter().map(|w| w.group + 1).max().unwrap_or(0);
-        let dot = root.join(".svlang-lint");
         let pick = |given: Option<&str>, name: &str| -> Option<PathBuf> {
             match given {
                 Some(g) => Some(PathBuf::from(g)),
-                None if !no_config => Some(dot.join(name)).filter(|p| p.is_file()),
+                None if !no_config => {
+                    Some(crate::project::resolve_collateral_file(&root, name)).filter(|p| p.is_file())
+                }
                 None => None,
             }
         };

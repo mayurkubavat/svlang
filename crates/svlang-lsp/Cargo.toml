@@ -12,4 +12,5 @@ categories.workspace = true
 
 [dependencies]
 svlang.workspace = true
+svlang-model.workspace = true
 svlang-lint.workspace = true

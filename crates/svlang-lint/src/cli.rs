@@ -32,6 +32,7 @@ pub struct Extra {
     pub dump_config: Option<String>,
     pub library_globs: Vec<String>,
     pub exclude_globs: Vec<String>,
+    pub target: Option<String>,
 }
 
 /// What [`Extra::after_suppress`] decided for the exit status.
@@ -44,7 +45,7 @@ pub struct Outcome {
     pub hygiene_failed: bool,
 }
 
-const VALUED: [&str; 9] = [
+const VALUED: [&str; 10] = [
     "--explain",
     "--changed-since",
     "--cache-dir",
@@ -54,6 +55,7 @@ const VALUED: [&str; 9] = [
     "--dump-config",
     "--library",
     "--exclude",
+    "--target",
 ];
 
 impl Extra {
@@ -75,6 +77,7 @@ impl Extra {
             "--dump-config" => self.dump_config = Some(value()?),
             "--library" => self.library_globs.push(value()?),
             "--exclude" => self.exclude_globs.push(value()?),
+            "--target" => self.target = Some(value()?),
             "--conformance" => self.conformance = true,
             "--strict-new-files" => self.strict_new_files = true,
             "--waiver-report" => self.waiver_report = true,

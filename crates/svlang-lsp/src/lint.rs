@@ -230,16 +230,12 @@ impl Project {
             let p = Path::new(fl);
             files.push(if p.is_relative() { base.join(p) } else { p.to_path_buf() });
         }
-        for n in [
-            ".svlang-lint/config.py",
-            ".svlang-lint/config.json",
-            "svlang_lint_config.py",
-            ".svlang-lint.py",
-            ".svlang-lint.json",
-            "svlang-lint.json",
-            ".svlang-lint/waivers.json",
-            ".svlang-lint/baseline.json",
-        ] {
+        for n in svlang_lint::project::NAMES {
+            files.push(base.join(n));
+        }
+        for n in
+            [".svlang/waivers.json", ".svlang/baseline.json", ".svlang-lint/waivers.json", ".svlang-lint/baseline.json"]
+        {
             files.push(base.join(n));
         }
         files.sort();

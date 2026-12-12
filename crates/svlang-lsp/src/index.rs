@@ -123,6 +123,26 @@ pub struct Symbol {
     pub doc: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct MacroExpansion {
+    pub name: String,
+    pub start: u32,
+    pub end: u32,
+    pub call_text: String,
+    pub expanded: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BindInfo {
+    /// Target module or hierarchical instance path segments (`["axi_fifo"]` or `["tb_top", "u_dut", "u_fifo"]`).
+    pub target_chain: Vec<String>,
+    pub bound_type: String,
+    pub bound_scope: Option<String>,
+    pub inst_name: String,
+    pub start: u32,
+    pub end: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct FileIndex {
     pub path: PathBuf,
@@ -137,6 +157,10 @@ pub struct FileIndex {
     pub scoped_imports: Vec<(Option<u32>, String, Option<String>)>,
     /// `` `include "file.svh" `` directives with innermost enclosing scope index.
     pub includes: Vec<(Option<u32>, String)>,
+    /// Compiler-backed preprocessor macro expansions for hover preview.
+    pub macro_expansions: Vec<MacroExpansion>,
+    /// `bind <target> <checker/module> <inst>(...)` directives in this file.
+    pub binds: Vec<BindInfo>,
 }
 
 impl FileIndex {
@@ -157,24 +181,50 @@ impl FileIndex {
     /// included files (`origin.file != 0`) remain excluded from this file's own symbol table.
     pub fn build_with_options(path: &Path, text: String, opts: svlang::syntax::Options) -> FileIndex {
         let tree = svlang::syntax::parse_source(&text, &path.to_string_lossy(), opts);
-        let mut b =
-            Builder { tree: &tree, text: &text, syms: Vec::new(), imports: Vec::new(), scoped_imports: Vec::new() };
+        let mut b = Builder {
+            tree: &tree,
+            text: &text,
+            syms: Vec::new(),
+            imports: Vec::new(),
+            scoped_imports: Vec::new(),
+            binds: Vec::new(),
+        };
         b.walk(tree.root, None, false);
         let mut idents: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut macro_toks_by_off: HashMap<u32, Vec<&svlang::syntax::Token>> = HashMap::new();
         for t in &tree.tokens {
-            if t.from_macro || t.origin.file != 0 {
+            if t.origin.file != 0 {
+                continue;
+            }
+            if t.from_macro {
+                macro_toks_by_off.entry(t.origin.offset).or_default().push(t);
                 continue;
             }
             if matches!(t.kind, TokenKind::Identifier | TokenKind::EscapedIdentifier) {
                 idents.entry(t.text.to_string()).or_default().push(t.origin.offset);
             }
         }
+        let mut macro_expansions = Vec::new();
         for m in &tree.macro_uses {
             if m.origin.file == 0 {
                 idents.entry(format!("`{}", m.name)).or_default().push(m.origin.offset);
+                let start = m.origin.offset;
+                let end = m
+                    .call_end_origin
+                    .filter(|o| o.file == 0 && o.offset >= start)
+                    .map(|o| o.offset)
+                    .unwrap_or_else(|| start + 1 + m.name.len() as u32);
+                let call_text = text
+                    .get((start as usize).min(text.len())..(end as usize).min(text.len()))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let expanded =
+                    macro_toks_by_off.get(&start).map(|toks| format_expanded_macro(toks)).unwrap_or_default();
+                macro_expansions.push(MacroExpansion { name: m.name.to_string(), start, end, call_text, expanded });
             }
         }
-        let Builder { mut syms, imports, scoped_imports, .. } = b;
+        let Builder { mut syms, imports, scoped_imports, binds, .. } = b;
         let includes = include_directives(&text, &syms);
         macro_defs(&text, &mut syms, &mut idents);
         FileIndex {
@@ -186,6 +236,8 @@ impl FileIndex {
             imports,
             scoped_imports,
             includes,
+            macro_expansions,
+            binds,
         }
     }
 
@@ -226,6 +278,7 @@ struct Builder<'a> {
     syms: Vec<Symbol>,
     imports: Vec<String>,
     scoped_imports: Vec<(Option<u32>, String, Option<String>)>,
+    binds: Vec<BindInfo>,
 }
 
 impl Builder<'_> {
@@ -315,6 +368,13 @@ impl Builder<'_> {
                 }
                 Child::Node(k) => {
                     if tree.kind(k) == K::ParamList {
+                        continue;
+                    }
+                    if tree.kind(k) == K::Name {
+                        let nm = tree.bare_text(k).trim().to_string();
+                        if !nm.is_empty() {
+                            parts.push(nm);
+                        }
                         continue;
                     }
                     if !parts.is_empty() {
@@ -702,6 +762,88 @@ impl Builder<'_> {
                     }
                 }
             }
+            K::BindDirective => {
+                let dt_node = tree.child(n, K::DataType);
+                let (ts, ty) = dt_node.map(|d| self.type_name_with_scope(d)).unwrap_or((None, None));
+                // Extract `bind <target_chain> [: <inst_list>]` identifiers preceding `DataType`.
+                let dt_first_tok = dt_node.and_then(|d| tree.token_bounds(d).map(|(f, _)| f));
+                let mut target_chain = Vec::new();
+                for &ti in &tree.token_range(n) {
+                    if dt_first_tok.is_some_and(|df| ti >= df) {
+                        break;
+                    }
+                    let tok = &tree.tokens[ti as usize];
+                    let txt = tok.text.as_ref();
+                    if txt == ":" {
+                        break;
+                    }
+                    if txt != "bind"
+                        && txt != "$root"
+                        && matches!(tok.kind, TokenKind::Identifier | TokenKind::EscapedIdentifier)
+                    {
+                        target_chain.push(txt.to_string());
+                    }
+                }
+                let (b_start, b_end) = self.range(n).unwrap_or((0, 0));
+                let bind_detail = self.detail(n, true);
+                let bind_doc = self.doc(b_start, b_end);
+                for inst in tree.children(n).filter(|&c| tree.kind(c) == K::Instance).collect::<Vec<_>>() {
+                    let sym_idx = if let Some(i) = self.decl(inst, SymKind::Instance, parent, local, None) {
+                        Some(i)
+                    } else {
+                        // `assertions::bind` emits the instance identifier token directly under `K::Instance`.
+                        let inst_tok = tree.node(inst).children.iter().find_map(|c| match *c {
+                            Child::Token(t) => {
+                                let tok = &tree.tokens[t as usize];
+                                (!tok.from_macro
+                                    && tok.origin.file == 0
+                                    && matches!(tok.kind, TokenKind::Identifier | TokenKind::EscapedIdentifier))
+                                .then_some(tok)
+                            }
+                            Child::Node(_) => None,
+                        });
+                        inst_tok.map(|tok| {
+                            let ss = tok.origin.offset;
+                            let se = ss + tok.text.len() as u32;
+                            let (istart, iend) = self.range(inst).unwrap_or((ss, se));
+                            self.push(Symbol {
+                                name: tok.text.to_string(),
+                                kind: SymKind::Instance,
+                                start: istart,
+                                end: iend,
+                                sel_start: ss,
+                                sel_end: se,
+                                parent,
+                                detail: bind_detail.clone(),
+                                type_name: None,
+                                type_scope: None,
+                                is_interface_class: false,
+                                extra_bases: Vec::new(),
+                                implements: Vec::new(),
+                                scope_class: None,
+                                local,
+                                doc: bind_doc.clone(),
+                            })
+                        })
+                    };
+                    if let Some(i) = sym_idx {
+                        let inst_name = self.syms[i as usize].name.clone();
+                        self.syms[i as usize].type_scope = ts.clone();
+                        self.syms[i as usize].type_name = ty.clone();
+                        self.syms[i as usize].detail = bind_detail.clone();
+                        if let Some(bound_ty) = &ty {
+                            self.binds.push(BindInfo {
+                                target_chain: target_chain.clone(),
+                                bound_type: bound_ty.clone(),
+                                bound_scope: ts.clone(),
+                                inst_name,
+                                start: b_start,
+                                end: b_end,
+                            });
+                        }
+                    }
+                }
+            }
             K::ModportDecl => {
                 for c in tree.preorder_of(n) {
                     if tree.kind(c) == K::Name {
@@ -813,6 +955,124 @@ fn join_tokens<'a>(toks: impl Iterator<Item = &'a str>, stop_at_semicolon: bool)
         }
     }
     s
+}
+
+/// Formats macro-expanded tokens into readable multi-line SystemVerilog for IDE Hover previews.
+fn format_expanded_macro(toks: &[&svlang::syntax::Token]) -> String {
+    format_expanded_macro_with_limit(toks, Some(55))
+}
+
+/// Formats macro-expanded tokens with an optional maximum line cap (`None` for full side-tab expansion).
+fn format_expanded_macro_with_limit(toks: &[&svlang::syntax::Token], max_lines: Option<usize>) -> String {
+    let mut out = String::new();
+    let mut indent = 0usize;
+    let mut at_line_start = true;
+    let mut paren_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut prev = "";
+    let mut line_count = 0usize;
+
+    for tok in toks {
+        let txt = tok.text.as_ref();
+        if matches!(txt, "end" | "endclass" | "endfunction" | "endtask" | "endcase" | "join" | "join_any" | "join_none")
+        {
+            indent = indent.saturating_sub(1);
+            if !at_line_start {
+                out.push('\n');
+                line_count += 1;
+                at_line_start = true;
+            }
+        }
+        if max_lines.is_some_and(|cap| line_count >= cap) {
+            out.push_str("\n// ... (expansion truncated)");
+            break;
+        }
+        if at_line_start {
+            for _ in 0..indent {
+                out.push_str("  ");
+            }
+            at_line_start = false;
+        } else {
+            let glue = matches!(txt, ")" | "]" | "," | ";" | "::" | ".")
+                || matches!(prev, "(" | "[" | "::" | "." | "#" | "$")
+                || (bracket_depth > 0 && (txt == ":" || prev == ":"))
+                || (txt == "("
+                    && (prev.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') || prev == "#"));
+            if !glue && (tok.space_before || !out.ends_with(' ')) {
+                out.push(' ');
+            }
+        }
+        out.push_str(txt);
+        match txt {
+            "(" => paren_depth += 1,
+            ")" => paren_depth = (paren_depth - 1).max(0),
+            "[" => bracket_depth += 1,
+            "]" => bracket_depth = (bracket_depth - 1).max(0),
+            "begin" | "class" | "function" | "task" | "case" | "fork" => {
+                indent += 1;
+                if txt == "begin" && paren_depth == 0 {
+                    out.push('\n');
+                    line_count += 1;
+                    at_line_start = true;
+                }
+            }
+            ";" if paren_depth == 0 => {
+                out.push('\n');
+                line_count += 1;
+                at_line_start = true;
+            }
+            "end" | "endclass" | "endfunction" | "endtask" | "endcase" if paren_depth == 0 => {
+                out.push('\n');
+                line_count += 1;
+                at_line_start = true;
+            }
+            _ => {}
+        }
+        prev = txt;
+    }
+    out.trim().to_string()
+}
+
+/// Computes the complete, untruncated formatted preprocessor expansion for the macro
+/// invocation at `(line, col)` (or on `line` when invoked via Command Palette).
+pub fn expand_macro_full(
+    path: &Path,
+    text: &str,
+    opts: svlang::syntax::Options,
+    line: u32,
+    col: u32,
+) -> Option<MacroExpansion> {
+    let lines = LineIndex::new(text);
+    let off = lines.offset(text, line, col);
+    let tree = svlang::syntax::parse_source(text, &path.to_string_lossy(), opts);
+
+    let mut chosen = None;
+    for m in &tree.macro_uses {
+        if m.origin.file != 0 {
+            continue;
+        }
+        let start = m.origin.offset;
+        let end = m
+            .call_end_origin
+            .filter(|o| o.file == 0 && o.offset >= start)
+            .map(|o| o.offset)
+            .unwrap_or_else(|| start + 1 + m.name.len() as u32);
+        if start <= off && off <= end {
+            chosen = Some((m, start, end));
+            break;
+        }
+        let (ml, _) = lines.position(text, start);
+        if ml == line && chosen.is_none() {
+            chosen = Some((m, start, end));
+        }
+    }
+    let (mu, start, end) = chosen?;
+    let toks: Vec<&svlang::syntax::Token> =
+        tree.tokens.iter().filter(|t| t.from_macro && t.origin.file == 0 && t.origin.offset == start).collect();
+    let call_text =
+        text.get((start as usize).min(text.len())..(end as usize).min(text.len())).unwrap_or("").trim().to_string();
+    let expanded = format_expanded_macro_with_limit(&toks, None);
+    Some(MacroExpansion { name: mu.name.to_string(), start, end, call_text, expanded })
 }
 
 fn clean_comment(l: &str) -> String {

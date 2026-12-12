@@ -4,6 +4,21 @@ What changed in each release of the svlang crates (`svlang`, `sv-*`,
 `svlang-model`, `svlang-lint`, `svlang-lsp`, `svlang-cli`), `pysvlang`, and the
 `svlang.svlang` VS Code / Open VSX extension. They share one version number.
 
+## 0.9.2 (2026-12-11)
+
+### Unified `.svlang/` Multi-Target Engine, SystemRDL / IP-XACT / SDC / UPF LSP, Base64 SVG Register Hovers & Macro Expansion (`svlang-lint`, `svlang-lsp`, `svlang-model`, `editors/vscode`)
+
+- **Unified `.svlang/` Project Layout, Locked Pre-Configured Mode & Multi-Testbench Target Partitioning (`svlang-lint`, `svlang-lsp`):**
+  - Unified project configuration and generated collaterals under `.svlang/` (`.svlang/project.json`, `.svlang/waivers.json`, `.svlang/baseline.json`, `.svlang/generated/<target>.f`, `.svlang/generated/scan.json`) with seamless fallback to legacy `.svlang-lint/*`.
+  - Pre-configured `.svlang/project.json` defaults `"auto_discover": false` — strictly disabling heuristic directory scanning and never auto-generating `.svlang/generated/*` files unless `svlang lint --init-json` or `svlang/initProject` is invoked.
+  - Multi-target partitioning (`rtl`, `dv:<tb_name>`, `fpv`) automatically isolates multiple separate testbenches in the same repository (preventing duplicate `module tb_top` and per-TB `+incdir+` header collisions), routes per-file checks to their owning target, suppresses `UVM-*` rules on pure `rtl` targets, and exposes `--target <NAME>` + VS Code `svlang.selectTarget` / `svlang.target`.
+- **Multi-Domain Collateral LSP & Inline Base64 SVG Register Bit-Field Strips (`svlang-lsp`, `svlang-model`):**
+  - Live `svlang-lsp` diagnostics (`RDL-*`, `IPX-*`, `SDC-*`, `UPF-*`), `DocumentSymbol` outlines, SDC MHz clock hovers, and cross-domain Go-to-Definition (`SystemRDL / IP-XACT <-> UVM uvm_reg / uvm_reg_field`, `SDC / UPF -> RTL` clocks, ports, and hierarchy instances) across `.rdl`, `.ipxact` / `<ipxact:`/`<spirit:` `.xml`, `.sdc`, and `.upf`/`.cpf`.
+  - Added WaveDrom-style color-coded inline Base64 SVG `[msb:lsb]` register bit-field lane diagrams (`render_reg_bitfield_svg_img`), Codicon headers, and clickable `command:` hover action footers (`Open Full Expansion`, `Trace Drivers & Loads`, `Jump to Spec`) on `.rdl`, IP-XACT, and linked `uvm_reg` hovers.
+- **Full Macro Expansion Side-Editor (`svlang/expandMacro`) & `bind` / Hierarchical XMR Navigation (`svlang-lsp`, `editors/vscode`):**
+  - Added untruncated recursive macro expansion (`svlang/expandMacro` + `svlang-macro:` read-only SystemVerilog virtual documents) alongside hover previews, `K::BindDirective` target-to-checker CodeLens (`Bound: <chk> (<inst>)`) and internal target-signal resolution, and `$root` / `clocking` / `modport` / `generate`-block / `uvm_hdl_*("tb_top.u_dut...")` XMR Go-to-Definition.
+  - Upgraded TextMate grammars for SystemRDL 2.0, IEEE 1685 IP-XACT XML (with automatic `.xml` `<ipxact:`/`<spirit:` language promotion), SDC 2.1, and IEEE 1801 UPF 3.1 / Si2 CPF 2.0, plus trusted hover middleware and `Targets` / `Hardware Collaterals` Explorer tree groups.
+
 ## 0.9.1 (2026-12-11)
 
 ### DVT / Verissimo-Class Zero-Step `AutoProject`, Cross-File Hyperlinks, Pure-Rust Materializers & Explorer Triage (`svlang-lsp`, `svlang-lint`, `editors/vscode`)

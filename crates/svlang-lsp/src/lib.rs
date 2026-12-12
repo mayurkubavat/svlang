@@ -9,6 +9,7 @@
 //! svlang lsp --index DIR...  # index and print a summary (for testing)
 //! ```
 
+mod collaterals;
 mod hierarchy;
 mod index;
 mod json;

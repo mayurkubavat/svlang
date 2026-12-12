@@ -71,8 +71,26 @@ interface AutoLinkedLibrary {
     fileCount: number;
 }
 
+interface ProjectTargetEntry {
+    name: string;
+    kind: 'rtl' | 'dv' | 'fpv' | string;
+    top?: string | null;
+    preset?: string | null;
+    active: boolean;
+    filelists: string[];
+    sourceCount: number;
+}
+
+interface ProjectCollaterals {
+    rdl: ProjectDirEntry[];
+    ipxact: ProjectDirEntry[];
+    sdc: ProjectDirEntry[];
+    upf: ProjectDirEntry[];
+}
+
 interface ProjectInfo {
     mode: 'config' | 'filelist' | 'inferred';
+    autoDiscover?: boolean;
     projectName: string;
     root: string;
     configPath?: string | null;
@@ -81,6 +99,10 @@ interface ProjectInfo {
     hasBaseline?: boolean;
     baselinePath?: string;
     svFiles: number;
+    activeTarget?: string | null;
+    defaultTarget?: string | null;
+    targets?: ProjectTargetEntry[];
+    collaterals?: ProjectCollaterals;
     activeFilelists: string[];
     discoveredFilelists: ProjectFilelistEntry[];
     includeDirs: ProjectDirEntry[];
@@ -90,6 +112,20 @@ interface ProjectInfo {
     compileOrder: ProjectCompileUnit[];
     autoLinkedLibraries: AutoLinkedLibrary[];
     uvmNote?: string;
+}
+
+interface ExpandMacroResult {
+    ok: boolean;
+    error?: string;
+    name?: string;
+    callText?: string;
+    expanded?: string;
+    definition?: {
+        uri: string;
+        path: string;
+        line: number;
+        detail: string;
+    } | null;
 }
 
 interface InitProjectResult {
@@ -223,12 +259,29 @@ let triageProvider: LintTriageProvider | undefined;
 let triageTreeView: vscode.TreeView<vscode.TreeItem> | undefined;
 let lastActiveSvUri: string | undefined;
 
-const SV_LANGUAGES = new Set(['systemverilog', 'verilog', 'sv-filelist']);
+const SV_LANGUAGES = new Set([
+    'systemverilog',
+    'verilog',
+    'sv-filelist',
+    'systemrdl',
+    'ipxact',
+    'sdc',
+    'upf'
+]);
+
+const MACRO_SCHEME = 'svlang-macro';
+const macroVirtualDocs = new Map<string, string>();
+const macroDocEmitter = new vscode.EventEmitter<vscode.Uri>();
+let macroDocSeq = 0;
 
 const documentSelector = [
     { scheme: 'file', language: 'systemverilog' },
     { scheme: 'file', language: 'verilog' },
-    { scheme: 'file', language: 'sv-filelist' }
+    { scheme: 'file', language: 'sv-filelist' },
+    { scheme: 'file', language: 'systemrdl' },
+    { scheme: 'file', language: 'ipxact' },
+    { scheme: 'file', language: 'sdc' },
+    { scheme: 'file', language: 'upf' }
 ];
 
 const PRESETS: Array<{ label: string; value: string; description: string }> = [
@@ -302,6 +355,10 @@ export async function activate(context: vscode.ExtensionContext) {
         }),
         triageTreeView,
         vscode.window.registerTreeDataProvider('svlang.signalTrace', traceProvider),
+        vscode.workspace.registerTextDocumentContentProvider(MACRO_SCHEME, {
+            onDidChange: macroDocEmitter.event,
+            provideTextDocumentContent: (uri: vscode.Uri) => macroVirtualDocs.get(uri.toString()) ?? ''
+        }),
         vscode.languages.registerCodeActionsProvider(
             [
                 { scheme: 'file', language: 'systemverilog' },
@@ -314,7 +371,14 @@ export async function activate(context: vscode.ExtensionContext) {
 
     registerCommands(context);
 
+    for (const doc of vscode.workspace.textDocuments) {
+        maybePromoteIpxactDocument(doc);
+    }
+
     context.subscriptions.push(
+        vscode.workspace.onDidOpenTextDocument(doc => {
+            maybePromoteIpxactDocument(doc);
+        }),
         vscode.window.onDidChangeActiveTextEditor(ed => {
             updateStatusBarVisibility();
             if (ed) {
@@ -414,6 +478,15 @@ function registerCommands(context: vscode.ExtensionContext) {
         }),
         vscode.commands.registerCommand('svlang.lintProject', () => runProjectLint(context)),
         vscode.commands.registerCommand('svlang.updateBaseline', () => runUpdateBaseline(context)),
+        vscode.commands.registerCommand('svlang.selectTarget', async (targetName?: string) => {
+            await selectActiveTarget(targetName);
+        }),
+        vscode.commands.registerCommand(
+            'svlang.expandMacro',
+            async (arg?: { uri?: string; line?: number; character?: number }) => {
+                await expandMacroAtCursor(context, arg);
+            }
+        ),
         vscode.commands.registerCommand('svlang.switchTrigger', async () => {
             const cur = effectiveTrigger();
             const picked = await vscode.window.showQuickPick(
@@ -492,9 +565,12 @@ function registerCommands(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand('svlang.openSettings', () => {
             void vscode.commands.executeCommand('workbench.action.openSettings', '@ext:svlang.svlang');
         }),
-        vscode.commands.registerCommand('svlang.traceSignal', async () => {
-            await traceSignalAtCursor();
-        }),
+        vscode.commands.registerCommand(
+            'svlang.traceSignal',
+            async (arg?: { uri?: string; line?: number; character?: number }) => {
+                await traceSignalAtCursor(arg);
+            }
+        ),
         vscode.commands.registerCommand('svlang.refreshProjectView', () => {
             void refreshProjectInfo(true);
         }),
@@ -597,13 +673,20 @@ async function showProjectMenu(_context: vscode.ExtensionContext) {
 
     const items: ActionItem[] = [
         {
-            label: '$(save) Save Auto-Discovered Project (.svlang-lint/config.json + svlang.f)',
-            description: 'Zero-Python pure-Rust config + topological simulator filelist',
+            label: '$(target) Switch Active Target (RTL / Testbench / FPV)...',
+            description: info?.activeTarget
+                ? `Active: ${info.activeTarget} (${info.targets?.length ?? 1} target(s))`
+                : `${info?.targets?.length ?? 0} target(s) discovered`,
+            run: () => vscode.commands.executeCommand('svlang.selectTarget')
+        },
+        {
+            label: '$(save) Save Auto-Discovered Project (.svlang/project.json + generated/*.f)',
+            description: 'Zero-Python multi-target manifest (auto_discover: false) + per-target .f filelists',
             run: () => vscode.commands.executeCommand('svlang.saveAutoProject')
         },
         {
-            label: '$(file-code) Generate Simulator Filelist Only (svlang.f)',
-            description: 'Auto-infer +incdir+, package compile order, and design sources',
+            label: '$(file-code) Generate Simulator Filelists Only (.svlang/generated/*.f)',
+            description: 'Auto-infer +incdir+, package compile order, and per-target RTL/DV/FPV filelists',
             run: () => vscode.commands.executeCommand('svlang.generateFilelist')
         },
         {
@@ -612,8 +695,8 @@ async function showProjectMenu(_context: vscode.ExtensionContext) {
             run: () => vscode.commands.executeCommand('svlang.selectFilelist')
         },
         {
-            label: '$(terminal) Import VCS / Xcelium Compile Command -> svlang.f...',
-            description: 'Paste a simulator compile command to generate svlang.f',
+            label: '$(terminal) Import VCS / Xcelium Compile Command -> .svlang/generated/imported.f...',
+            description: 'Paste a simulator compile command to generate a portable .f filelist',
             run: () => vscode.commands.executeCommand('svlang.importSimCommand')
         },
         {
@@ -678,9 +761,14 @@ async function showControlMenu(context: vscode.ExtensionContext) {
             run: () => vscode.commands.executeCommand('svlang.lintProject')
         },
         {
-            label: '$(shield) Baseline Existing Project Findings (.svlang-lint/baseline.json)',
-            description: 'Silence current legacy debt so only newly introduced issues report',
+            label: '$(shield) Baseline Existing Project Findings (.svlang/baseline.json)',
+            description: 'Silence current legacy debt across all targets so only new issues report',
             run: () => vscode.commands.executeCommand('svlang.updateBaseline')
+        },
+        {
+            label: '$(target) Switch Active Target (RTL / Testbench / FPV)...',
+            description: latestProject?.activeTarget ? `Current: ${latestProject.activeTarget}` : 'Auto / Default',
+            run: () => vscode.commands.executeCommand('svlang.selectTarget')
         },
         {
             label: '$(zap) Set Lint Trigger...',
@@ -695,16 +783,21 @@ async function showControlMenu(context: vscode.ExtensionContext) {
         {
             label: hasCfg
                 ? '$(go-to-file) Open Active Project Config'
-                : '$(save) Save Auto-Discovered Project (.svlang-lint/config.json)',
+                : '$(save) Save Auto-Discovered Project (.svlang/project.json)',
             description: hasCfg
                 ? path.basename(latestProject?.configPath ?? latestStatus.configPath ?? findWorkspaceConfigFile() ?? '')
-                : 'Materialize pure-Rust config.json + svlang.f',
+                : 'Materialize pure-Rust .svlang/project.json + generated/*.f',
             run: () => vscode.commands.executeCommand(hasCfg ? 'svlang.openConfig' : 'svlang.saveAutoProject')
         },
         {
-            label: '$(exclude) Open Project Waiver File (.svlang-lint/waivers.json)',
+            label: '$(exclude) Open Project Waiver File (.svlang/waivers.json)',
             description: latestProject?.hasWaivers ? 'Active waivers.json' : 'Create or inspect external waivers',
             run: () => vscode.commands.executeCommand('svlang.openWaivers')
+        },
+        {
+            label: '$(open-preview) Expand Preprocessor Macro at Cursor',
+            description: 'Open full SystemVerilog macro expansion in a side editor',
+            run: () => vscode.commands.executeCommand('svlang.expandMacro')
         },
         {
             label: '$(CallIncoming) Trace Signal Drivers & Loads at Cursor',
@@ -789,17 +882,17 @@ async function runQuickLinterSetup(context: vscode.ExtensionContext) {
             {
                 label: '$(shield) Save Project Config + Baseline Existing Warnings (Recommended for Legacy Repos)',
                 mode: 'saveAndBaseline',
-                description: 'Writes .svlang-lint/config.json + baseline.json and enables On-Save linting'
+                description: 'Writes .svlang/project.json + baseline.json (+ generated/*.f) and enables On-Save linting'
             },
             {
                 label: '$(save) Save Project Config & Audit All Existing Findings',
                 mode: 'saveAndAudit',
-                description: 'Writes .svlang-lint/config.json (+ svlang.f), enables On-Save linting, and opens Lint Triage'
+                description: 'Writes .svlang/project.json (+ generated/*.f), enables On-Save linting, and opens Lint Triage'
             },
             {
                 label: '$(zap) Run In-Memory Audit Only (Write Zero Files to Repo)',
                 mode: 'inMemory',
-                description: 'Updates workspace settings and runs project lint without creating .svlang-lint/'
+                description: 'Updates workspace settings and runs project lint without creating .svlang/'
             }
         ],
         {
@@ -848,8 +941,8 @@ async function runMaterializeProject(
             location: vscode.ProgressLocation.Notification,
             title:
                 format === 'filelist'
-                    ? 'svlang: Auto-discovering include dirs & compile order into svlang.f...'
-                    : 'svlang: Materializing auto-discovered project config...'
+                    ? 'svlang: Auto-discovering include dirs & compile order into .svlang/generated/*.f...'
+                    : 'svlang: Materializing .svlang/project.json & per-target filelists...'
         },
         () =>
             client!.sendRequest<InitProjectResult>('svlang/initProject', {
@@ -876,6 +969,43 @@ async function runMaterializeProject(
     vscode.window.showInformationMessage(
         `svlang: Created ${(res.created ?? []).map(p => path.basename(p)).join(', ')}${baseMsg}.`
     );
+}
+
+async function selectActiveTarget(directTarget?: string) {
+    if (typeof directTarget === 'string') {
+        await vscode.workspace.getConfiguration('svlang').update('target', directTarget, configTarget());
+        return;
+    }
+    await refreshProjectInfo(false);
+    const targets = latestProject?.targets ?? [];
+    interface TargetPick extends vscode.QuickPickItem {
+        targetValue: string;
+    }
+    const curSetting = vscode.workspace.getConfiguration('svlang').get<string>('target', '').trim();
+    const items: TargetPick[] = targets.map(t => {
+        const icon = t.kind === 'rtl' ? '$(circuit-board)' : t.kind === 'fpv' ? '$(verified)' : '$(beaker)';
+        const check = t.active ? '$(check) ' : '';
+        const meta = [t.kind.toUpperCase(), t.top ? `top: ${t.top}` : '', t.preset ? `preset: ${t.preset}` : '']
+            .filter(Boolean)
+            .join(' · ');
+        return {
+            label: `${check}${icon} ${t.name}`,
+            description: meta,
+            targetValue: t.name
+        };
+    });
+    items.push({
+        label: `${!curSetting ? '$(check) ' : ''}$(sparkle) Auto (Project Default / Per-File Multi-TB Routing)`,
+        description: latestProject?.defaultTarget ? `Default: ${latestProject.defaultTarget}` : 'Route automatically by opened file',
+        targetValue: ''
+    });
+    const picked = await vscode.window.showQuickPick(items, {
+        title: 'svlang: Switch Active Target (RTL / Multiple Testbenches / FPV)',
+        placeHolder: 'Select an RTL, DV testbench, or FPV target'
+    });
+    if (picked) {
+        await vscode.workspace.getConfiguration('svlang').update('target', picked.targetValue, configTarget());
+    }
 }
 
 async function selectActiveFilelist() {
@@ -956,7 +1086,9 @@ async function importSimulatorCommand(context: vscode.ExtensionContext) {
         vscode.window.showWarningMessage(`svlang import failed: ${res?.error ?? 'unknown error'}`);
         return;
     }
-    await vscode.workspace.getConfiguration('svlang').update('compile.filelists', ['svlang.f'], configTarget());
+    await vscode.workspace
+        .getConfiguration('svlang')
+        .update('compile.filelists', ['.svlang/generated/imported.f'], configTarget());
     await refreshProjectInfo(true);
     if (res.created?.[0] && fs.existsSync(res.created[0])) {
         const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(res.created[0]));
@@ -980,8 +1112,9 @@ async function waiveFindingInProject(ruleId: string, uriStr: string, line1Based:
     }
     await refreshProjectInfo(false);
     const scopeText = line1Based > 0 ? `line ${line1Based}` : path.basename(vscode.Uri.parse(uriStr).fsPath);
+    const waiverLabel = res.waiverFile ? path.relative(latestProject?.root ?? '', res.waiverFile) || 'waivers.json' : '.svlang/waivers.json';
     const action = await vscode.window.showInformationMessage(
-        `Waived ${ruleId} (${scopeText}) in .svlang-lint/waivers.json.`,
+        `Waived ${ruleId} (${scopeText}) in ${waiverLabel}.`,
         'Open waivers.json'
     );
     if (action === 'Open waivers.json' && res.waiverFile && fs.existsSync(res.waiverFile)) {
@@ -1000,7 +1133,7 @@ async function runUpdateBaseline(context: vscode.ExtensionContext) {
     const res = await vscode.window.withProgress(
         {
             location: vscode.ProgressLocation.Notification,
-            title: 'svlang: Baselining existing project findings into .svlang-lint/baseline.json...'
+            title: 'svlang: Baselining existing project findings into .svlang/baseline.json...'
         },
         () =>
             client!.sendRequest<BaselineResult>('svlang/updateBaseline', {
@@ -1016,7 +1149,7 @@ async function runUpdateBaseline(context: vscode.ExtensionContext) {
         await runProjectLint(context);
     }
     const choice = await vscode.window.showInformationMessage(
-        `svlang: Baselined ${res.baselined ?? 0} existing finding(s) in .svlang-lint/baseline.json.`,
+        `svlang: Baselined ${res.baselined ?? 0} existing finding(s) in .svlang/baseline.json.`,
         'Open baseline.json'
     );
     if (choice === 'Open baseline.json' && res.baselineFile && fs.existsSync(res.baselineFile)) {
@@ -1055,13 +1188,98 @@ async function openWaiversFile() {
     if (!root) {
         return;
     }
-    const waiverPath = path.join(root, '.svlang-lint', 'waivers.json');
+    const legacyPath = path.join(root, '.svlang-lint', 'waivers.json');
+    const primaryPath = path.join(root, '.svlang', 'waivers.json');
+    const waiverPath =
+        latestProject?.waiverPath ||
+        (fs.existsSync(primaryPath)
+            ? primaryPath
+            : fs.existsSync(legacyPath)
+                ? legacyPath
+                : fs.existsSync(path.join(root, '.svlang-lint')) && !fs.existsSync(path.join(root, '.svlang'))
+                    ? legacyPath
+                    : primaryPath);
     if (!fs.existsSync(waiverPath)) {
         fs.mkdirSync(path.dirname(waiverPath), { recursive: true });
         fs.writeFileSync(waiverPath, '{\n  "waivers": []\n}\n', 'utf8');
     }
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(waiverPath));
     await vscode.window.showTextDocument(doc);
+}
+
+function maybePromoteIpxactDocument(doc: vscode.TextDocument) {
+    if (doc.languageId !== 'xml' && !doc.fileName.toLowerCase().endsWith('.xml')) {
+        return;
+    }
+    if (doc.languageId === 'ipxact') {
+        return;
+    }
+    const head = doc.getText(new vscode.Range(0, 0, Math.min(doc.lineCount, 80), 0));
+    if (
+        head.includes('<ipxact:') ||
+        head.includes('<spirit:') ||
+        head.includes('xmlns:ipxact') ||
+        head.includes('xmlns:spirit') ||
+        (head.includes('<component') && head.includes('<memoryMaps'))
+    ) {
+        void vscode.languages.setTextDocumentLanguage(doc, 'ipxact');
+    }
+}
+
+async function expandMacroAtCursor(
+    context: vscode.ExtensionContext,
+    arg?: { uri?: string; line?: number; character?: number }
+) {
+    if (!client) {
+        await startServer(context);
+    }
+    if (!client) {
+        return;
+    }
+    const ed = vscode.window.activeTextEditor;
+    const uri = arg?.uri ?? ed?.document.uri.toString();
+    const line = arg?.line ?? ed?.selection.active.line ?? 0;
+    const character = arg?.character ?? ed?.selection.active.character ?? 0;
+    if (!uri) {
+        return;
+    }
+    const res = await client.sendRequest<ExpandMacroResult>('svlang/expandMacro', {
+        textDocument: { uri },
+        position: { line, character }
+    });
+    if (!res?.ok || !res.name) {
+        vscode.window.showInformationMessage(
+            res?.error ?? 'Place the cursor on a SystemVerilog preprocessor macro invocation (e.g. `MY_MACRO) to expand.'
+        );
+        return;
+    }
+    const srcFile = path.basename(vscode.Uri.parse(uri).fsPath);
+    const headerLines = [
+        `// ============================================================================`,
+        `// svlang Preprocessor Expansion: ${res.callText || `\`${res.name}`}`,
+        `// Invocation Site : ${srcFile}:${line + 1}:${character + 1}`
+    ];
+    if (res.definition?.path) {
+        headerLines.push(`// Macro Definition: ${path.basename(res.definition.path)}:${res.definition.line}`);
+        if (res.definition.detail) {
+            headerLines.push(`// Signature       : ${res.definition.detail}`);
+        }
+    }
+    headerLines.push(`// ============================================================================`, '');
+    const body = `${headerLines.join('\n')}${res.expanded || '// (expands to empty token stream)'}\n`;
+
+    macroDocSeq += 1;
+    const virtualUri = vscode.Uri.parse(`${MACRO_SCHEME}:/${res.name}.sv?seq=${macroDocSeq}`);
+    macroVirtualDocs.set(virtualUri.toString(), body);
+    macroDocEmitter.fire(virtualUri);
+
+    const doc = await vscode.workspace.openTextDocument(virtualUri);
+    await vscode.languages.setTextDocumentLanguage(doc, 'systemverilog');
+    await vscode.window.showTextDocument(doc, {
+        viewColumn: vscode.ViewColumn.Beside,
+        preview: true,
+        preserveFocus: false
+    });
 }
 
 async function showRuleExplanation(ruleId?: string) {
@@ -1097,9 +1315,11 @@ async function showRuleExplanation(ruleId?: string) {
 async function startServer(context: vscode.ExtensionContext) {
     const config = vscode.workspace.getConfiguration('svlang');
     const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    const watcher = vscode.workspace.createFileSystemWatcher('**/*.{sv,svh,v,vh,svi,svp,f,F,vc}');
+    const watcher = vscode.workspace.createFileSystemWatcher(
+        '**/*.{sv,svh,v,vh,svi,svp,f,F,vc,rdl,ipxact,sdc,upf,cpf}'
+    );
     const configWatcher = vscode.workspace.createFileSystemWatcher(
-        '**/{.svlang-lint/*,svlang_lint_config.py,.svlang-lint.py,.svlang-lint.json,svlang-lint.json}'
+        '**/{.svlang/*,.svlang/generated/*,svlang.json,.svlang-lint/*,svlang_lint_config.py,.svlang-lint.py,.svlang-lint.json,svlang-lint.json}'
     );
     watchers.push(watcher, configWatcher);
 
@@ -1133,7 +1353,32 @@ async function startServer(context: vscode.ExtensionContext) {
     const clientOptions: LanguageClientOptions = {
         documentSelector,
         synchronize: { fileEvents: [watcher, configWatcher] },
-        initializationOptions
+        initializationOptions,
+        middleware: {
+            provideHover: async (document, position, token, next) => {
+                const hover = await next(document, position, token);
+                if (!hover) {
+                    return hover;
+                }
+                hover.contents = hover.contents.map(item => {
+                    if (item instanceof vscode.MarkdownString) {
+                        const ms = new vscode.MarkdownString(item.value, true);
+                        ms.isTrusted = true;
+                        ms.supportThemeIcons = true;
+                        ms.supportHtml = true;
+                        return ms;
+                    }
+                    const val =
+                        typeof item === 'string' ? item : `\`\`\`${item.language}\n${item.value}\n\`\`\``;
+                    const ms = new vscode.MarkdownString(val, true);
+                    ms.isTrusted = true;
+                    ms.supportThemeIcons = true;
+                    ms.supportHtml = true;
+                    return ms;
+                });
+                return hover;
+            }
+        }
     };
 
     client = new LanguageClient('svlang', 'svlang', serverOptions, clientOptions);
@@ -1268,7 +1513,8 @@ function collectLintOptions() {
         ignore: cfg.get<string[]>('lint.ignore', []),
         filelists: cfg.get<string[]>('compile.filelists', []),
         defines: cfg.get<string[]>('compile.defines', []),
-        includeDirs: cfg.get<string[]>('compile.includeDirs', [])
+        includeDirs: cfg.get<string[]>('compile.includeDirs', []),
+        target: cfg.get<string>('target', '').trim()
     };
 }
 
@@ -1331,9 +1577,11 @@ function isSvDocument(doc: vscode.TextDocument | undefined): boolean {
     }
     const base = path.basename(doc.fileName);
     return (
+        base === 'svlang.json' ||
         base === 'svlang_lint_config.py' ||
         base === 'svlang-lint.json' ||
         base === '.svlang-lint.json' ||
+        doc.fileName.includes(`${path.sep}.svlang${path.sep}`) ||
         doc.fileName.includes(`${path.sep}.svlang-lint${path.sep}`)
     );
 }
@@ -1368,21 +1616,29 @@ function updateProjectStatusBar() {
         return;
     }
     const topHint = p.topModules[0]?.name ?? p.uvmTests[0]?.name ?? p.projectName;
+    const targetBadge = p.activeTarget ? ` [${p.activeTarget}]` : '';
     if (p.mode === 'config') {
-        const cfgBase = p.configPath ? path.basename(p.configPath) : 'config';
-        projectStatusBar.text = `$(chip) ${topHint} · ${cfgBase}`;
+        const icon = p.autoDiscover === false ? '$(lock)' : '$(chip)';
+        const cfgBase = p.configPath ? path.basename(p.configPath) : 'project.json';
+        projectStatusBar.text = `${icon} ${topHint}${targetBadge} · ${cfgBase}`;
     } else if (p.mode === 'filelist' && p.activeFilelists.length) {
-        projectStatusBar.text = `$(chip) ${path.basename(p.activeFilelists[0])}`;
+        projectStatusBar.text = `$(chip) ${path.basename(p.activeFilelists[0])}${targetBadge}`;
     } else {
-        projectStatusBar.text = `$(chip) ${topHint} (Auto · ${p.svFiles})`;
+        projectStatusBar.text = `$(chip) ${topHint}${targetBadge} (Auto · ${p.svFiles})`;
     }
 
     const tip = new vscode.MarkdownString(undefined, true);
     tip.isTrusted = true;
+    tip.supportThemeIcons = true;
     tip.appendMarkdown(`**svlang Project** — \`${p.projectName}\`\n\n`);
     tip.appendMarkdown(
-        `- **Discovery Mode**: \`${p.mode}\` (${p.svFiles} SV files, ${p.includeDirs.length} \`+incdir+\` dirs)\n`
+        `- **Mode**: \`${p.mode}\`${p.autoDiscover === false ? ' (`auto_discover: false` — locked pre-configured `.svlang`)' : ''} (${p.svFiles} SV files, ${p.includeDirs.length} \`+incdir+\` dirs)\n`
     );
+    if (p.activeTarget || p.targets?.length) {
+        tip.appendMarkdown(
+            `- **Active Target**: \`${p.activeTarget ?? 'auto'}\` (${p.targets?.map(t => t.name).join(', ') || 'default'})\n`
+        );
+    }
     if (p.activeFilelists.length) {
         tip.appendMarkdown(`- **Active Filelist(s)**: \`${p.activeFilelists.join(', ')}\`\n`);
     }
@@ -1396,7 +1652,7 @@ function updateProjectStatusBar() {
         tip.appendMarkdown(`- **Defines**: \`${p.defines.join(', ')}\`\n`);
     }
     tip.appendMarkdown(
-        `\n[Save config.json + svlang.f](command:svlang.saveAutoProject) · [Select .f Filelist](command:svlang.selectFilelist) · [Project Menu](command:svlang.projectMenu)`
+        `\n[$(target) Switch Target](command:svlang.selectTarget) · [$(save) Save .svlang/project.json](command:svlang.saveAutoProject) · [$(gear) Project Menu](command:svlang.projectMenu)`
     );
     projectStatusBar.tooltip = tip;
 }
@@ -1539,7 +1795,7 @@ class SvlangQuickFixProvider implements vscode.CodeActionProvider {
             if (vscode.workspace.workspaceFolders?.length && !seenLineKey.has(lineKey)) {
                 seenLineKey.add(lineKey);
                 const waiveLine = new vscode.CodeAction(
-                    `Waive ${code} on line ${line1} in .svlang-lint/waivers.json`,
+                    `Waive ${code} on line ${line1} in .svlang/waivers.json`,
                     vscode.CodeActionKind.QuickFix
                 );
                 waiveLine.command = {
@@ -1558,7 +1814,7 @@ class SvlangQuickFixProvider implements vscode.CodeActionProvider {
 
             if (vscode.workspace.workspaceFolders?.length) {
                 const waiveFile = new vscode.CodeAction(
-                    `Waive ${code} for ${fileName} in .svlang-lint/waivers.json`,
+                    `Waive ${code} for ${fileName} in .svlang/waivers.json`,
                     vscode.CodeActionKind.QuickFix
                 );
                 waiveFile.command = {
@@ -1639,6 +1895,10 @@ function findWorkspaceConfigFile(): string | undefined {
         return undefined;
     }
     for (const rel of [
+        '.svlang/project.json',
+        '.svlang/config.py',
+        '.svlang/config.json',
+        'svlang.json',
         '.svlang-lint/config.py',
         '.svlang-lint/config.json',
         'svlang_lint_config.py',
@@ -1658,8 +1918,8 @@ async function openActiveConfig() {
     const cfgPath = latestProject?.configPath || latestStatus.configPath || findWorkspaceConfigFile();
     if (!cfgPath || !fs.existsSync(cfgPath)) {
         const choice = await vscode.window.showInformationMessage(
-            'No .svlang-lint config file found in this workspace yet.',
-            'Save Auto-Discovered Config (config.json)'
+            'No .svlang/project.json config file found in this workspace yet.',
+            'Save Auto-Discovered Project (.svlang/project.json)'
         );
         if (choice) {
             await vscode.commands.executeCommand('svlang.saveAutoProject');
@@ -1720,17 +1980,40 @@ class ProjectFilesProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
         const out: vscode.TreeItem[] = [];
         const modeBanner = new vscode.TreeItem(
             p.mode === 'config'
-                ? `Config: ${path.basename(p.configPath ?? 'config.json')}`
+                ? `${p.autoDiscover === false ? 'Locked ' : ''}Config: ${path.basename(p.configPath ?? 'project.json')}`
                 : p.mode === 'filelist'
                     ? `Filelist: ${p.activeFilelists.join(', ')}`
-                    : `Auto-Inferred (${p.svFiles} SV files — click Save to export)`
+                    : `Auto-Inferred (${p.svFiles} SV files — click Save to export .svlang/)`
         );
-        modeBanner.iconPath = new vscode.ThemeIcon(p.mode === 'inferred' ? 'sparkle' : 'check');
+        modeBanner.iconPath = new vscode.ThemeIcon(
+            p.mode === 'inferred' ? 'sparkle' : p.autoDiscover === false ? 'lock' : 'check'
+        );
         modeBanner.command = {
             command: p.mode === 'config' ? 'svlang.openConfig' : 'svlang.projectMenu',
             title: 'Configure Project'
         };
         out.push(modeBanner);
+
+        // 0. Multi-Target RTL / DV Testbenches / FPV Switcher
+        if (p.targets?.length) {
+            const targetItems = p.targets.map(t => {
+                const it = new vscode.TreeItem(t.name, vscode.TreeItemCollapsibleState.None);
+                const meta = [t.kind.toUpperCase(), t.top ? `top: ${t.top}` : '', t.active ? 'active' : '']
+                    .filter(Boolean)
+                    .join(' · ');
+                it.description = meta;
+                it.iconPath = new vscode.ThemeIcon(
+                    t.active ? 'pass' : t.kind === 'rtl' ? 'circuit-board' : t.kind === 'fpv' ? 'verified' : 'beaker'
+                );
+                it.command = {
+                    command: 'svlang.selectTarget',
+                    title: 'Activate Target',
+                    arguments: [t.name]
+                };
+                return it;
+            });
+            out.push(new ProjectGroupItem(`Targets (${targetItems.length})`, 'target', targetItems, true));
+        }
 
         // 1. Tops & UVM Tests
         if (p.topModules.length || p.uvmTests.length) {
@@ -1813,7 +2096,34 @@ class ProjectFilesProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
             out.push(new ProjectGroupItem(`Filelists (${flItems.length})`, 'files', flItems, false));
         }
 
-        // 5. Auto-Linked External Libraries ($UVM_HOME)
+        // 5. Hardware Collaterals (SystemRDL, IP-XACT, SDC, UPF/CPF)
+        if (p.collaterals) {
+            const colItems: vscode.TreeItem[] = [];
+            const pushCols = (entries: ProjectDirEntry[] | undefined, badge: string, icon: string) => {
+                for (const c of entries ?? []) {
+                    const it = new vscode.TreeItem(c.relPath, vscode.TreeItemCollapsibleState.None);
+                    it.description = badge;
+                    it.iconPath = new vscode.ThemeIcon(icon);
+                    it.command = {
+                        command: 'vscode.open',
+                        title: `Open ${badge} File`,
+                        arguments: [vscode.Uri.parse(c.uri)]
+                    };
+                    colItems.push(it);
+                }
+            };
+            pushCols(p.collaterals.rdl, 'SystemRDL', 'table');
+            pushCols(p.collaterals.ipxact, 'IP-XACT', 'file-code');
+            pushCols(p.collaterals.sdc, 'SDC', 'watch');
+            pushCols(p.collaterals.upf, 'UPF/CPF', 'zap');
+            if (colItems.length) {
+                out.push(
+                    new ProjectGroupItem(`Hardware Collaterals (${colItems.length})`, 'circuit-board', colItems, true)
+                );
+            }
+        }
+
+        // 6. Auto-Linked External Libraries ($UVM_HOME)
         if (p.autoLinkedLibraries.length) {
             const libItems = p.autoLinkedLibraries.map(lib => {
                 const it = new vscode.TreeItem(lib.label, vscode.TreeItemCollapsibleState.None);
@@ -2082,15 +2392,21 @@ class SignalTraceProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
     }
 }
 
-async function traceSignalAtCursor() {
+async function traceSignalAtCursor(arg?: { uri?: string; line?: number; character?: number }) {
+    if (!client) {
+        return;
+    }
     const ed = vscode.window.activeTextEditor;
-    if (!ed || !client) {
+    const uri = arg?.uri ?? ed?.document.uri.toString();
+    const line = arg?.line ?? ed?.selection.active.line;
+    const character = arg?.character ?? ed?.selection.active.character;
+    if (!uri || line === undefined || character === undefined) {
         return;
     }
     try {
         const res = await client.sendRequest<TraceResult | null>('svlang/traceSignal', {
-            textDocument: { uri: ed.document.uri.toString() },
-            position: { line: ed.selection.active.line, character: ed.selection.active.character }
+            textDocument: { uri },
+            position: { line, character }
         });
         if (!res) {
             vscode.window.showInformationMessage(

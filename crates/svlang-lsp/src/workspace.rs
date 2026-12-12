@@ -418,7 +418,7 @@ impl Workspace {
 
     // ---- resolution ----
 
-    fn named(&self, name: &str) -> &[SymRef] {
+    pub(crate) fn named(&self, name: &str) -> &[SymRef] {
         self.globals.get(name).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
@@ -592,6 +592,11 @@ impl Workspace {
             }
         }
         let s = self.sym(scope);
+        if s.kind == SymKind::Clocking {
+            if let Some(p) = self.parent_of(scope) {
+                self.members_into(p, out, seen, depth + 1);
+            }
+        }
         if s.kind == SymKind::Class {
             if let Some(mut base) = s.type_name.clone() {
                 let mut base_scope = s.type_scope.clone();
@@ -769,7 +774,9 @@ impl Workspace {
             | SymKind::Module
             | SymKind::Interface
             | SymKind::Program
-            | SymKind::Checker => Some(r),
+            | SymKind::Checker
+            | SymKind::Clocking => Some(r),
+            SymKind::Modport => self.parent_of(r),
             SymKind::Typedef => {
                 if let Some(t) = s.type_name.as_ref() {
                     if let Some(hit) = self
@@ -777,7 +784,7 @@ impl Workspace {
                             r.0,
                             s.type_scope.as_deref(),
                             t,
-                            &[SymKind::Class, SymKind::Module, SymKind::Interface, SymKind::Program],
+                            &[SymKind::Class, SymKind::Module, SymKind::Interface, SymKind::Program, SymKind::Checker],
                         )
                         .into_iter()
                         .next()
@@ -789,7 +796,7 @@ impl Workspace {
             }
             SymKind::Variable | SymKind::Port | SymKind::Parameter | SymKind::Instance | SymKind::Function => {
                 let t = s.type_name.as_ref()?;
-                let kinds = [SymKind::Class, SymKind::Module, SymKind::Interface, SymKind::Program];
+                let kinds = [SymKind::Class, SymKind::Module, SymKind::Interface, SymKind::Program, SymKind::Checker];
                 if let Some(hit) = self.resolve_scoped_type(r.0, s.type_scope.as_deref(), t, &kinds).into_iter().next()
                 {
                     return Some(hit);
@@ -815,10 +822,13 @@ impl Workspace {
     }
 
     /// Resolves a chain of names (`a`, `.b`, `::c`) to the scope its last
-    /// part leads to.
+    /// part leads to (including `$root.tb_top.u_dut...` and RTL `generate` block scopes).
     pub fn resolve_chain(&self, f: usize, offset: u32, chain: &[(Sep, String)], trailing: Sep) -> Option<SymRef> {
         let mut cur: Option<SymRef> = None;
         for (k, (sep, name)) in chain.iter().enumerate() {
+            if k == 0 && name == "$root" {
+                continue;
+            }
             let next_sep = chain.get(k + 1).map(|c| c.0).or(Some(trailing));
             cur = match cur {
                 None => match name.as_str() {
@@ -861,9 +871,16 @@ impl Workspace {
                             .or(Some(scope))
                     } else if name == "super" {
                         Some(scope)
-                    } else {
-                        let m = self.members(scope).into_iter().find(|&r| self.sym(r).name == *name)?;
+                    } else if let Some(m) = self.members(scope).into_iter().find(|&r| self.sym(r).name == *name) {
                         self.target_of(m)
+                    } else if matches!(self.sym(scope).kind, SymKind::Module | SymKind::Interface)
+                        && self.file(scope.0).idents.contains_key(name)
+                    {
+                        // Named `generate` block label (`u_dut.gen_lanes[0].u_lane`): instances inside
+                        // `gen_lanes` are indexed under `scope`, so pass through cleanly.
+                        Some(scope)
+                    } else {
+                        None
                     }
                 }
             };
@@ -955,6 +972,16 @@ impl Workspace {
                     .collect();
                 hits.extend(extra);
                 if !hits.is_empty() {
+                    // For hierarchical XMR instance segments (`tb_top.u_dut.u_core.sig`), when clicking `u_core`,
+                    // include both the `Instance` declaration AND its target `Module`/`Interface` definition.
+                    let inst_targets: Vec<SymRef> = hits
+                        .iter()
+                        .copied()
+                        .filter(|&r| self.sym(r).kind == SymKind::Instance)
+                        .filter_map(|r| self.target_of(r))
+                        .filter(|t| !hits.contains(t))
+                        .collect();
+                    hits.extend(inst_targets);
                     return hits;
                 }
             }
@@ -998,6 +1025,43 @@ impl Workspace {
                 }
             }
             return out;
+        }
+
+        // `bind <target_mod_or_path> <chk> <u_chk>(.port(target_internal_sig))`:
+        // Expressions inside a `bind` argument list evaluate in the bound target module's scope!
+        if chain.is_empty() && sep == Sep::None {
+            if let Some(bind) = file.binds.iter().find(|b| b.start <= offset && offset <= b.end) {
+                if bind.target_chain.len() == 1 && bind.target_chain[0] == word {
+                    let mods =
+                        self.scopes_named_near(f, word, &[SymKind::Module, SymKind::Interface, SymKind::Program]);
+                    if !mods.is_empty() {
+                        return mods;
+                    }
+                }
+                let target_scopes: Vec<SymRef> = if bind.target_chain.len() == 1 {
+                    self.scopes_named_near(
+                        f,
+                        &bind.target_chain[0],
+                        &[SymKind::Module, SymKind::Interface, SymKind::Program],
+                    )
+                } else {
+                    crate::collaterals::resolve_hier_path_in_ws(self, &bind.target_chain.join("."))
+                        .into_iter()
+                        .filter_map(|r| self.target_of(r))
+                        .collect()
+                };
+                let mut bind_hits = Vec::new();
+                for tsc in target_scopes.into_iter().take(2) {
+                    for m in self.members(tsc) {
+                        if self.sym(m).name == word {
+                            bind_hits.push(m);
+                        }
+                    }
+                }
+                if !bind_hits.is_empty() {
+                    return bind_hits;
+                }
+            }
         }
 
         // Anything else of that name; types and units in the closest repo/dir first.
@@ -1249,7 +1313,33 @@ impl Workspace {
             }
         }
 
-        // 3. UVM factory type strings / `run_test("axi_test")` / `+UVM_TESTNAME=axi_test`.
+        // 3. Dotted / slash-separated HDL XMR paths in strings (`uvm_hdl_read("tb_top.u_dut.u_core.reg_q", ...)`).
+        if (lit.contains('.') || lit.contains('/')) && !lit.contains(' ') {
+            // Slice up to the segment containing the cursor so clicking `u_dut` inside `"tb_top.u_dut.sig"` jumps to `u_dut`.
+            let rel_in_lit = (off - line_start).saturating_sub(q_open + 1).min(lit.len());
+            let seg_end = lit[rel_in_lit..].find(['.', '/']).map(|i| rel_in_lit + i).unwrap_or(lit.len());
+            let prefix_path = &lit[..seg_end];
+            let valid_hier = prefix_path.split(['.', '/']).filter(|s| !s.is_empty() && *s != "$root").all(|seg| {
+                let base = seg.split('[').next().unwrap_or(seg);
+                !base.is_empty() && base.bytes().all(is_ident_byte) && !base.bytes().next().unwrap().is_ascii_digit()
+            });
+            if valid_hier {
+                let xmr_hits = crate::collaterals::resolve_hier_path_in_ws(self, prefix_path);
+                if !xmr_hits.is_empty() {
+                    return xmr_hits
+                        .into_iter()
+                        .take(16)
+                        .map(|r| {
+                            let s = self.sym(r);
+                            let tf = self.file(r.0);
+                            (tf.path.clone(), tf.position(s.sel_start), tf.position(s.sel_end))
+                        })
+                        .collect();
+                }
+            }
+        }
+
+        // 4. UVM factory type strings / `run_test("axi_test")` / `+UVM_TESTNAME=axi_test`.
         let cand_ident = lit.strip_prefix("+UVM_TESTNAME=").unwrap_or(lit).trim();
         let valid_ident = !cand_ident.is_empty()
             && cand_ident.bytes().all(is_ident_byte)
@@ -1339,6 +1429,8 @@ fn enclosing_quoted_string(line: &str, rel_off: usize) -> Option<(usize, usize)>
 fn discover_project_root(start_dir: &Path) -> Option<PathBuf> {
     for anc in start_dir.ancestors() {
         if anc.join(".git").exists()
+            || anc.join(".svlang").exists()
+            || anc.join("svlang.json").exists()
             || anc.join(".svlang-lint").exists()
             || anc.join("svlang_lint_config.py").exists()
             || anc.join(".svlang-lint.json").exists()

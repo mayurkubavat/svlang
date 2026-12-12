@@ -20,6 +20,8 @@ pub struct Server {
     exclude: Vec<String>,
     open: HashSet<PathBuf>,
     open_filelists: HashMap<PathBuf, (String, String)>,
+    open_collaterals: HashMap<PathBuf, (String, crate::collaterals::CollateralKind, String)>,
+    collateral_files: Arc<RwLock<Vec<(PathBuf, crate::collaterals::CollateralKind)>>>,
     code_lens_enabled: bool,
     shutdown: bool,
     indexing: Arc<AtomicBool>,
@@ -62,6 +64,8 @@ impl Server {
             exclude: Vec::new(),
             open: HashSet::new(),
             open_filelists: HashMap::new(),
+            open_collaterals: HashMap::new(),
+            collateral_files: Arc::new(RwLock::new(Vec::new())),
             code_lens_enabled: true,
             shutdown: false,
             indexing: Arc::new(AtomicBool::new(false)),
@@ -153,6 +157,11 @@ impl Server {
                     self.publish_filelist_diagnostics(&path, uri, &text);
                     return None;
                 }
+                if let Some(kind) = crate::collaterals::classify_collateral(&path, Some(&text)) {
+                    self.open_collaterals.insert(path.clone(), (uri.to_string(), kind, text.clone()));
+                    self.publish_collateral_diagnostics(kind, &path, uri, &text);
+                    return None;
+                }
                 self.open.insert(path.clone());
                 if let Some(l) = &self.linter {
                     l.opened(&path, uri, &text);
@@ -173,6 +182,16 @@ impl Server {
                     self.publish_filelist_diagnostics(&path, uri, &text);
                     return None;
                 }
+                if let Some(kind) = self
+                    .open_collaterals
+                    .get(&path)
+                    .map(|(_, k, _)| *k)
+                    .or_else(|| crate::collaterals::classify_collateral(&path, Some(&text)))
+                {
+                    self.open_collaterals.insert(path.clone(), (uri.to_string(), kind, text.clone()));
+                    self.publish_collateral_diagnostics(kind, &path, uri, &text);
+                    return None;
+                }
                 if let Some(l) = &self.linter {
                     l.changed(&path, uri, &text);
                 }
@@ -187,6 +206,13 @@ impl Server {
                 let path = uri_to_path(uri);
                 if crate::links::is_filelist_path(&path) {
                     self.open_filelists.remove(&path);
+                    self.notify(
+                        "textDocument/publishDiagnostics",
+                        obj(vec![("uri", uri.into()), ("diagnostics", Json::Arr(Vec::new()))]),
+                    );
+                    return None;
+                }
+                if self.open_collaterals.remove(&path).is_some() {
                     self.notify(
                         "textDocument/publishDiagnostics",
                         obj(vec![("uri", uri.into()), ("diagnostics", Json::Arr(Vec::new()))]),
@@ -273,6 +299,9 @@ impl Server {
             "textDocument/documentLink" => {
                 let uri = p.at(&["textDocument", "uri"]).as_str().unwrap_or("");
                 let path = uri_to_path(uri);
+                if let Some((kind, text)) = self.collateral_for_path(&path) {
+                    return Some(crate::collaterals::collateral_document_links(kind, &path, &text));
+                }
                 if !uri.is_empty() && !crate::links::is_filelist_path(&path) {
                     let _ = self.ensure_file(&path);
                 }
@@ -363,7 +392,8 @@ impl Server {
                 if !p.get("codeLens").is_null() {
                     self.code_lens_enabled = p.get("codeLens").as_bool() != Some(false);
                 }
-                let reload_ws_pp = !p.get("filelists").is_null() || !p.get("includeDirs").is_null();
+                let reload_ws_pp =
+                    !p.get("filelists").is_null() || !p.get("includeDirs").is_null() || !p.get("target").is_null();
                 let mut updated_ed = None;
                 if let Some(l) = &self.linter {
                     let trig = p.get("trigger").as_str().map(crate::lint::LintTrigger::from_str);
@@ -462,6 +492,7 @@ impl Server {
                 Ok(r) => Some(r),
                 Err(e) => Some(obj(vec![("ok", false.into()), ("error", e.into())])),
             },
+            "svlang/expandMacro" => Some(self.expand_macro_rpc(p)),
             _ => None,
         }
     }
@@ -583,27 +614,51 @@ impl Server {
         );
     }
 
+    fn publish_collateral_diagnostics(
+        &mut self,
+        kind: crate::collaterals::CollateralKind,
+        path: &Path,
+        uri: &str,
+        text: &str,
+    ) {
+        let diags_on =
+            self.linter.as_ref().is_none_or(|l| l.editor_options().syntax_diagnostics || l.status().state != "off");
+        let diags = if diags_on { crate::collaterals::collateral_diagnostics(kind, path, text) } else { Vec::new() };
+        self.notify(
+            "textDocument/publishDiagnostics",
+            obj(vec![("uri", uri.into()), ("diagnostics", Json::Arr(diags))]),
+        );
+    }
+
+    fn collateral_for_path(&self, path: &Path) -> Option<(crate::collaterals::CollateralKind, String)> {
+        if let Some((_, kind, txt)) = self.open_collaterals.get(path) {
+            return Some((*kind, txt.clone()));
+        }
+        let kind = crate::collaterals::classify_collateral(path, None)?;
+        let txt = std::fs::read_to_string(path).ok()?;
+        Some((kind, txt))
+    }
+
     fn configure_workspace_preprocessor(&self, root: &Path, editor: &svlang_lint::EditorOptions) {
         let mut args: Vec<String> = Vec::new();
         let editor_first = editor.config_preference.eq_ignore_ascii_case("editorFirst");
+        let mut allow_auto_discover = true;
 
-        // 1. Pull compile args from repository `.svlang-lint/config.{json,py}` when present.
+        // 1. Pull compile args from repository `.svlang/project.json` (or legacy `.svlang-lint/*`) when present.
         if !editor_first || editor.filelists.is_empty() {
-            let repo_cfg = [
-                ".svlang-lint/config.py",
-                ".svlang-lint/config.json",
-                "svlang_lint_config.py",
-                ".svlang-lint.py",
-                ".svlang-lint.json",
-                "svlang-lint.json",
-            ]
-            .iter()
-            .map(|rel| root.join(rel))
-            .find(|p| p.is_file())
-            .or_else(|| editor.config_path.clone().filter(|p| p.is_file()));
+            let repo_cfg = svlang_lint::project::NAMES
+                .iter()
+                .map(|rel| root.join(rel))
+                .find(|p| p.is_file())
+                .or_else(|| editor.config_path.clone().filter(|p| p.is_file()));
             if let Some(cfg_file) = repo_cfg {
                 if let Ok(cfg) = svlang_lint::project::Config::load(&cfg_file) {
-                    args.extend(cfg.compile_args);
+                    allow_auto_discover = cfg.auto_discover;
+                    if let Some(t) = cfg.active_target(editor.target.as_deref()) {
+                        args.extend(t.compile_args.clone());
+                    } else {
+                        args.extend(cfg.compile_args);
+                    }
                 }
             }
         }
@@ -629,9 +684,9 @@ impl Server {
             }
         }
 
-        // 3. Zero-config AutoProject fallback: auto-discover `+incdir+` and `.f` defines for single-project roots!
+        // 3. Zero-config AutoProject fallback (skipped when a pre-configured `.svlang/project.json` sets `auto_discover: false`).
         let has_inc_or_fl = args.iter().any(|a| a == "-f" || a == "-F" || a.starts_with("+incdir+"));
-        if !has_inc_or_fl && root.is_dir() {
+        if allow_auto_discover && !has_inc_or_fl && root.is_dir() {
             let single_proj = is_explicit_project_root(root) || {
                 let roots_buf = [root.to_path_buf()];
                 let (_, over_cap) = Workspace::collect_paths_lockfree(
@@ -644,12 +699,26 @@ impl Server {
             };
             if single_proj {
                 let disc = svlang_lint::init::discover(root, &[]);
-                for inc in disc.include_dir_paths() {
-                    args.push(format!("+incdir+{}", inc.display()));
-                }
-                for def in disc.effective_defines() {
-                    if !editor.defines.iter().any(|ed| ed.trim() == def) {
-                        args.push(format!("+define+{def}"));
+                if let Some(t) = editor.target.as_deref().and_then(|req| disc.target_named(req)) {
+                    for inc_rel in &t.include_dirs_rel {
+                        let p = disc.resolve_path(inc_rel);
+                        if p.is_dir() {
+                            args.push(format!("+incdir+{}", p.display()));
+                        }
+                    }
+                    for def in &t.defines {
+                        if !editor.defines.iter().any(|ed| ed.trim() == def) {
+                            args.push(format!("+define+{def}"));
+                        }
+                    }
+                } else {
+                    for inc in disc.include_dir_paths() {
+                        args.push(format!("+incdir+{}", inc.display()));
+                    }
+                    for def in disc.effective_defines() {
+                        if !editor.defines.iter().any(|ed| ed.trim() == def) {
+                            args.push(format!("+define+{def}"));
+                        }
                     }
                 }
             }
@@ -693,13 +762,64 @@ impl Server {
         let t0 = Instant::now();
         let exclude = self.exclude.clone();
 
-        // Partition roots: real project roots (having `.git` / `.svlang-lint` / `svlang_lint_config.py`)
-        // vs umbrella parent folders (e.g. `~/Silicon` holding many independent git clones).
+        // Partition roots: locked pre-configured `.svlang/project.json` roots (`auto_discover: false`),
+        // auto-discoverable project roots (`.git` / `.svlang-lint` / `auto_discover: true`),
+        // and multi-repo umbrella parent folders (e.g. `~/Silicon`).
         let mut eager_roots: Vec<PathBuf> = self.libraries.clone();
+        let mut scan_collateral_roots: Vec<PathBuf> = Vec::new();
+        let mut locked_sv_paths: Vec<PathBuf> = Vec::new();
+        let mut configured_collaterals: Vec<(PathBuf, crate::collaterals::CollateralKind)> = Vec::new();
         let mut umbrella_roots: Vec<PathBuf> = Vec::new();
+
         for r in &self.roots {
-            if is_explicit_project_root(r) {
+            let loaded_cfg = svlang_lint::project::NAMES
+                .iter()
+                .map(|rel| r.join(rel))
+                .find(|p| p.is_file())
+                .and_then(|p| svlang_lint::project::Config::load(&p).ok());
+            if let Some(cfg) = loaded_cfg.filter(|c| !c.auto_discover) {
+                // Locked pre-configured `.svlang/project.json`: index ONLY configured sources, filelists,
+                // include_dirs, and declared collaterals (never walk unreferenced directories on disk!).
+                let mut all_args = cfg.compile_args.clone();
+                for t in &cfg.targets {
+                    all_args.extend(t.compile_args.iter().cloned());
+                }
+                let fl = svlang::source::FileList::read_args(
+                    &all_args,
+                    r,
+                    svlang::source::Dialect::Any,
+                    &svlang::source::ProcessEnv,
+                );
+                for s in &fl.sources {
+                    if !locked_sv_paths.contains(&s.value) {
+                        locked_sv_paths.push(s.value.clone());
+                    }
+                }
+                let inc_dirs = fl.include_dir_paths();
+                if !inc_dirs.is_empty() {
+                    let (inc_svs, _) = Workspace::collect_paths_lockfree(&inc_dirs, &exclude, 5_000, None);
+                    for p in inc_svs {
+                        if !locked_sv_paths.contains(&p) {
+                            locked_sv_paths.push(p);
+                        }
+                    }
+                }
+                for rel_rdl in &cfg.collaterals_rdl {
+                    let p = r.join(rel_rdl);
+                    if p.is_file() {
+                        configured_collaterals.push((p, crate::collaterals::CollateralKind::SystemRdl));
+                    }
+                }
+                for rel_ipx in &cfg.collaterals_ipxact {
+                    let p = r.join(rel_ipx);
+                    if p.is_file() {
+                        configured_collaterals.push((p, crate::collaterals::CollateralKind::IpXact));
+                    }
+                }
+                self.ws.write().unwrap_or_else(|e| e.into_inner()).mark_warmed(r.clone());
+            } else if is_explicit_project_root(r) {
                 eager_roots.push(r.clone());
+                scan_collateral_roots.push(r.clone());
             } else {
                 umbrella_roots.push(r.clone());
             }
@@ -716,7 +836,8 @@ impl Server {
                 Some(Instant::now() + Duration::from_millis(40)),
             );
             if !over_cap {
-                eager_roots.push(u);
+                eager_roots.push(u.clone());
+                scan_collateral_roots.push(u);
             } else {
                 let _ = probe;
                 let msg = format!(
@@ -728,7 +849,16 @@ impl Server {
             }
         }
 
-        if eager_roots.is_empty() {
+        if !scan_collateral_roots.is_empty() {
+            configured_collaterals.extend(crate::collaterals::collect_rdl_ipxact_files(
+                &scan_collateral_roots,
+                &exclude,
+                250,
+            ));
+        }
+        *self.collateral_files.write().unwrap_or_else(|e| e.into_inner()) = configured_collaterals;
+
+        if eager_roots.is_empty() && locked_sv_paths.is_empty() {
             let status = self.current_status();
             self.notify("svlang/status", status);
             return;
@@ -736,12 +866,21 @@ impl Server {
 
         // Fast bounded scan (<= 300 files, <= 30 ms): finishes small/medium single-IP repos
         // deterministically in a single step while never blocking large workspaces.
-        let (initial_paths, truncated) = Workspace::collect_paths_lockfree(
-            &eager_roots,
-            &exclude,
-            300,
-            Some(Instant::now() + Duration::from_millis(30)),
-        );
+        let (mut initial_paths, truncated) = if eager_roots.is_empty() {
+            (Vec::new(), false)
+        } else {
+            Workspace::collect_paths_lockfree(
+                &eager_roots,
+                &exclude,
+                300,
+                Some(Instant::now() + Duration::from_millis(30)),
+            )
+        };
+        for lp in locked_sv_paths {
+            if !initial_paths.contains(&lp) {
+                initial_paths.push(lp);
+            }
+        }
 
         if !truncated {
             let (to_build, opts): (Vec<PathBuf>, svlang::syntax::Options) = {
@@ -984,6 +1123,9 @@ impl Server {
             return Json::Arr(vec![]);
         };
         let path = uri_to_path(uri);
+        if let Some((kind, text)) = self.collateral_for_path(&path) {
+            return crate::collaterals::collateral_document_symbols(kind, &path, &text);
+        }
         let Some(f) = self.ensure_file(&path) else {
             return Json::Arr(vec![]);
         };
@@ -1081,6 +1223,12 @@ impl Server {
                     .unwrap_or_default();
                 return crate::links::filelist_definition(&path, &text, line, col);
             }
+            if let Some((kind, text)) = self.collateral_for_path(&path) {
+                let line = p.at(&["position", "line"]).as_u32().unwrap_or(0);
+                let col = p.at(&["position", "character"]).as_u32().unwrap_or(0);
+                let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+                return crate::collaterals::collateral_definition(&ws, kind, &path, &text, line, col);
+            }
         }
         let Some((f, off)) = self.at(p) else {
             return Json::Null;
@@ -1108,7 +1256,32 @@ impl Server {
             );
         }
         let defs = ws.definitions(f, off);
-        Json::Arr(defs.into_iter().take(50).map(|r| location_in(&ws, r)).collect())
+        let mut locs: Vec<Json> = defs.iter().take(50).map(|&r| location_in(&ws, r)).collect();
+        // Reverse jump: Ctrl+Clicking a `uvm_reg` / `uvm_reg_block` class declaration jumps to its RDL / IP-XACT spec!
+        if let Some(&first) = defs.first() {
+            let sy = ws.sym(first);
+            if sy.kind == SymKind::Class && first.0 == f && sy.sel_start <= off && off <= sy.sel_end {
+                let indexed_cols = self.collateral_files.read().unwrap_or_else(|e| e.into_inner());
+                if let Some((spec_path, ln0, _)) =
+                    crate::collaterals::find_rdl_spec_for_sv_symbol(&sy.name, &self.open_collaterals, &indexed_cols)
+                {
+                    locs.insert(
+                        0,
+                        obj(vec![
+                            ("uri", path_to_uri(&spec_path).into()),
+                            (
+                                "range",
+                                obj(vec![
+                                    ("start", obj(vec![("line", ln0.into()), ("character", 0u32.into())])),
+                                    ("end", obj(vec![("line", ln0.into()), ("character", 0u32.into())])),
+                                ]),
+                            ),
+                        ]),
+                    );
+                }
+            }
+        }
+        Json::Arr(locs)
     }
 
     fn type_definition(&self, p: &Json) -> Json {
@@ -1209,17 +1382,67 @@ impl Server {
                     .unwrap_or_default();
                 return crate::links::filelist_hover(&path, &text, line, col);
             }
+            if let Some((kind, text)) = self.collateral_for_path(&path) {
+                let line = p.at(&["position", "line"]).as_u32().unwrap_or(0);
+                let col = p.at(&["position", "character"]).as_u32().unwrap_or(0);
+                let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+                return crate::collaterals::collateral_hover(&ws, kind, &path, &text, line, col);
+            }
         }
         let Some((f, off)) = self.at(p) else {
             return Json::Null;
         };
+        let doc_uri = p.at(&["textDocument", "uri"]).as_str().unwrap_or("").to_string();
+        let req_line = p.at(&["position", "line"]).as_u32().unwrap_or(0);
+        let req_col = p.at(&["position", "character"]).as_u32().unwrap_or(0);
         let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+        let file_here = ws.file(f);
+        let macro_exp = file_here.macro_expansions.iter().find(|m| m.start <= off && off <= m.end);
+
         let defs = ws.definitions(f, off);
-        let Some(&r) = defs.first() else {
+        if defs.is_empty() {
+            if let Some(m) = macro_exp {
+                let (ml, mc) = file_here.position(m.start);
+                let expand_args = crate::collaterals::encode_command_args(&Json::Arr(vec![obj(vec![
+                    ("uri", doc_uri.into()),
+                    ("line", ml.into()),
+                    ("character", mc.into()),
+                ])]));
+                let mut md = format!("### $(symbol-constant) Macro `` `{}` ``\n", m.name);
+                if !m.call_text.is_empty() {
+                    md.push_str(&format!("\nInvocation: `{}`\n", m.call_text));
+                }
+                if !m.expanded.is_empty() {
+                    md.push_str(&format!(
+                        "\n**$(layers) Preprocessor Expansion:**\n```systemverilog\n{}\n```",
+                        m.expanded
+                    ));
+                }
+                md.push_str(&format!(
+                    "\n\n---\n[$(open-preview) Open Full Expansion](command:svlang.expandMacro?{expand_args})"
+                ));
+                return obj(vec![
+                    ("contents", obj(vec![("kind", "markdown".into()), ("value", md.into())])),
+                    ("range", range_in(&ws, f, m.start, m.end)),
+                ]);
+            }
             return Json::Null;
-        };
+        }
+        let r = defs[0];
         let s = ws.sym(r);
         let file = ws.file(r.0);
+        let codicon = match s.kind {
+            SymKind::Module | SymKind::Program | SymKind::Checker => "$(circuit-board)",
+            SymKind::Interface | SymKind::Modport => "$(plug)",
+            SymKind::Package => "$(package)",
+            SymKind::Class => "$(symbol-class)",
+            SymKind::Function | SymKind::Task => "$(symbol-method)",
+            SymKind::Port => "$(symbol-interface)",
+            SymKind::Instance => "$(symbol-Namespace)",
+            SymKind::Parameter => "$(symbol-constant)",
+            SymKind::Macro => "$(symbol-constant)",
+            _ => "$(symbol-variable)",
+        };
         let mut md = format!("```systemverilog\n{}\n```\n", s.detail);
         let container = s
             .parent
@@ -1231,7 +1454,7 @@ impl Server {
         let (line, _) = file.position(s.sel_start);
         let fname = file.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         md.push_str(&format!(
-            "\n*{}*{} · {}:{}",
+            "\n{codicon} *{}*{} · {}:{}",
             kind_label,
             container.map(|c| format!(" in {}", c)).unwrap_or_default(),
             fname,
@@ -1262,6 +1485,60 @@ impl Server {
                 md.push_str(&format!("\n\nCanonical: `{formatted}`"));
             }
         }
+
+        let mut actions: Vec<String> = Vec::new();
+
+        if let Some(m) = macro_exp {
+            if !m.expanded.is_empty() {
+                md.push_str(&format!(
+                    "\n\n---\n\n**$(layers) Preprocessor Expansion** (`{}`):\n```systemverilog\n{}\n```",
+                    if m.call_text.is_empty() { format!("`{}", m.name) } else { m.call_text.clone() },
+                    m.expanded
+                ));
+            }
+            let (ml, mc) = file_here.position(m.start);
+            let expand_args = crate::collaterals::encode_command_args(&Json::Arr(vec![obj(vec![
+                ("uri", doc_uri.clone().into()),
+                ("line", ml.into()),
+                ("character", mc.into()),
+            ])]));
+            actions.push(format!("[$(open-preview) Open Full Expansion](command:svlang.expandMacro?{expand_args})"));
+        }
+
+        if matches!(s.kind, SymKind::Port | SymKind::Variable)
+            && s.parent.is_some_and(|p| matches!(file.symbols[p as usize].kind, SymKind::Module | SymKind::Interface))
+        {
+            let trace_args = crate::collaterals::encode_command_args(&Json::Arr(vec![obj(vec![
+                ("uri", doc_uri.clone().into()),
+                ("line", req_line.into()),
+                ("character", req_col.into()),
+            ])]));
+            actions.push(format!(
+                "[$(type-hierarchy-sub) Trace Drivers & Loads](command:svlang.traceSignal?{trace_args})"
+            ));
+        }
+
+        if matches!(s.kind, SymKind::Class | SymKind::Variable | SymKind::Instance) {
+            let spec_lookup_name =
+                if s.kind == SymKind::Class { Some(s.name.as_str()) } else { s.type_name.as_deref() };
+            if let Some(nm) = spec_lookup_name {
+                let indexed_cols = self.collateral_files.read().unwrap_or_else(|e| e.into_inner());
+                if let Some((spec_path, spec_ln, spec_md)) =
+                    crate::collaterals::find_rdl_spec_for_sv_symbol(nm, &self.open_collaterals, &indexed_cols)
+                {
+                    let sfn = spec_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let spec_uri = path_to_uri(&spec_path);
+                    let jump_args = crate::collaterals::encode_command_args(&Json::Arr(vec![
+                        spec_uri.into(),
+                        obj(vec![("line", spec_ln.into()), ("character", 0u32.into())]),
+                    ]));
+                    md.push_str(&format!("\n\n---\n\n{spec_md}\n*Spec: {}:{}*", sfn, spec_ln + 1));
+                    actions.push(format!(
+                        "[$(go-to-file) Jump to Linked Spec ({sfn})](command:svlang.openLocation?{jump_args})"
+                    ));
+                }
+            }
+        }
         if !s.doc.is_empty() {
             md.push_str("\n\n---\n\n");
             md.push_str(&s.doc);
@@ -1269,11 +1546,61 @@ impl Server {
         if defs.len() > 1 {
             md.push_str(&format!("\n\n*{} more definitions*", defs.len() - 1));
         }
-        let file_here = ws.file(f);
+        if !actions.is_empty() {
+            md.push_str(&format!("\n\n---\n{}", actions.join(" &nbsp;·&nbsp; ")));
+        }
         let word_span = word_at(&file_here.text, off).unwrap_or((off as usize, off as usize));
         obj(vec![
             ("contents", obj(vec![("kind", "markdown".into()), ("value", md.into())])),
             ("range", range_in(&ws, f, word_span.0 as u32, word_span.1 as u32)),
+        ])
+    }
+
+    /// `svlang/expandMacro`: returns the complete untruncated formatted SystemVerilog
+    /// preprocessor expansion for the macro at `(uri, position)`, for display in a
+    /// side-by-side virtual document (`svlang-macro:` URI scheme).
+    fn expand_macro_rpc(&self, p: &Json) -> Json {
+        let Some(uri) = p.at(&["textDocument", "uri"]).as_str() else {
+            return obj(vec![("ok", false.into()), ("error", "missing textDocument.uri".into())]);
+        };
+        let line = p.at(&["position", "line"]).as_u32().unwrap_or(0);
+        let col = p.at(&["position", "character"]).as_u32().unwrap_or(0);
+        let path = uri_to_path(uri);
+        let Some(f) = self.ensure_file(&path) else {
+            return obj(vec![("ok", false.into()), ("error", "file could not be indexed".into())]);
+        };
+        let (text, opts) = {
+            let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+            (ws.file(f).text.clone(), ws.preprocessor_options())
+        };
+        let Some(exp) = crate::index::expand_macro_full(&path, &text, opts, line, col) else {
+            return obj(vec![
+                ("ok", false.into()),
+                ("error", "no preprocessor macro invocation found at cursor".into()),
+            ]);
+        };
+        let ws = self.ws.read().unwrap_or_else(|e| e.into_inner());
+        let mut def_info = Json::Null;
+        for &r in ws.named(&exp.name) {
+            let sy = ws.sym(r);
+            if sy.kind == SymKind::Macro {
+                let fx = ws.file(r.0);
+                let (dl, _) = fx.position(sy.sel_start);
+                def_info = obj(vec![
+                    ("uri", path_to_uri(&fx.path).into()),
+                    ("path", fx.path.to_string_lossy().into_owned().into()),
+                    ("line", (dl + 1).into()),
+                    ("detail", sy.detail.clone().into()),
+                ]);
+                break;
+            }
+        }
+        obj(vec![
+            ("ok", true.into()),
+            ("name", exp.name.into()),
+            ("callText", exp.call_text.into()),
+            ("expanded", exp.expanded.into()),
+            ("definition", def_info),
         ])
     }
 
@@ -1422,6 +1749,8 @@ fn location_in(ws: &Workspace, r: SymRef) -> Json {
 
 fn is_explicit_project_root(dir: &Path) -> bool {
     dir.join(".git").exists()
+        || dir.join(".svlang").exists()
+        || dir.join("svlang.json").exists()
         || dir.join(".svlang-lint").exists()
         || dir.join("svlang_lint_config.py").exists()
         || dir.join(".svlang-lint.py").exists()
@@ -1549,6 +1878,9 @@ fn apply_editor_json(ed: &mut svlang_lint::EditorOptions, j: &Json) {
     }
     if let Some(incs) = str_list(j, "includeDirs") {
         ed.include_dirs = incs;
+    }
+    if !j.get("target").is_null() {
+        ed.target = j.get("target").as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     }
 }
 

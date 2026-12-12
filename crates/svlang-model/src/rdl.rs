@@ -254,6 +254,38 @@ pub fn validate_rdl_addrmap(map: &RdlAddrMap) -> Result<(), Vec<RdlDiag>> {
     }
 }
 
+fn attach_rdl_diag_lines(diags: &mut [RdlDiag], map: &RdlAddrMap, lines: &RdlLineMap) {
+    for d in diags {
+        if d.line > 0 {
+            continue;
+        }
+        // Match field or register name in message to assign precise 1-based line from `RdlLineMap`.
+        for reg in &map.registers {
+            let rtag = format!("'{}'", reg.name);
+            if d.message.contains(&rtag) {
+                for f in &reg.fields {
+                    let ftag = format!("'{}'", f.name);
+                    if d.message.contains(&ftag) {
+                        let fl = lines.field_line(&reg.name, &f.name);
+                        if fl > 0 {
+                            d.line = fl;
+                        }
+                    }
+                }
+                if d.line == 0 {
+                    let rl = lines.reg_line(&reg.name);
+                    if rl > 0 {
+                        d.line = rl;
+                    }
+                }
+            }
+        }
+        if d.line == 0 && lines.map_line > 0 {
+            d.line = lines.map_line;
+        }
+    }
+}
+
 // ---- Integer literal parsing ------------------------------------------------
 
 fn parse_digits_with_base(digits: &str, base: u64) -> Option<u64> {
@@ -1232,9 +1264,29 @@ pub fn parse_system_rdl_with_lines(source: &str) -> Result<(RdlAddrMap, RdlLineM
     let mut parser = RdlParser::new(tokens);
     let (map, lines) = parser.parse_top()?;
     if let Err(mut diags) = validate_rdl_addrmap(&map) {
+        attach_rdl_diag_lines(&mut diags, &map, &lines);
         return Err(diags.remove(0));
     }
     Ok((map, lines))
+}
+
+/// IDE-oriented SystemRDL 2.0 parse + structural validation returning the partial/complete
+/// `(RdlAddrMap, RdlLineMap)` alongside **all** line-attributed [`RdlDiag`]s so LSP clients
+/// keep Outline, Hover, and cross-domain navigation live even when validation errors exist.
+pub fn parse_system_rdl_all_diags(source: &str) -> (Option<(RdlAddrMap, RdlLineMap)>, Vec<RdlDiag>) {
+    let tokens = match lex_rdl(source) {
+        Ok(t) => t,
+        Err(d) => return (None, vec![d]),
+    };
+    let mut parser = RdlParser::new(tokens);
+    match parser.parse_top() {
+        Ok((map, lines)) => {
+            let mut diags = validate_rdl_addrmap(&map).err().unwrap_or_default();
+            attach_rdl_diag_lines(&mut diags, &map, &lines);
+            (Some((map, lines)), diags)
+        }
+        Err(d) => (None, vec![d]),
+    }
 }
 
 /// Parses a SystemRDL 2.0 text buffer into a validated canonical [`RdlAddrMap`].
@@ -1809,6 +1861,28 @@ fn parse_ipxact_register_container(
 /// Parses an IEEE 1685 IP-XACT XML register map (`ipxact:`, `spirit:`, or unprefixed)
 /// into the canonical validated [`RdlAddrMap`] plus [`RdlLineMap`] line provenance.
 pub fn parse_ipxact_xml_with_lines(xml_source: &str) -> Result<(RdlAddrMap, RdlLineMap), RdlDiag> {
+    let (map, lines) = parse_ipxact_xml_raw(xml_source)?;
+    if let Err(mut diags) = validate_rdl_addrmap(&map) {
+        attach_rdl_diag_lines(&mut diags, &map, &lines);
+        return Err(diags.remove(0));
+    }
+    Ok((map, lines))
+}
+
+/// IDE-oriented IEEE 1685 IP-XACT XML parse + structural validation returning the
+/// `(RdlAddrMap, RdlLineMap)` alongside **all** line-attributed [`RdlDiag`]s.
+pub fn parse_ipxact_xml_all_diags(xml_source: &str) -> (Option<(RdlAddrMap, RdlLineMap)>, Vec<RdlDiag>) {
+    match parse_ipxact_xml_raw(xml_source) {
+        Ok((map, lines)) => {
+            let mut diags = validate_rdl_addrmap(&map).err().unwrap_or_default();
+            attach_rdl_diag_lines(&mut diags, &map, &lines);
+            (Some((map, lines)), diags)
+        }
+        Err(d) => (None, vec![d]),
+    }
+}
+
+fn parse_ipxact_xml_raw(xml_source: &str) -> Result<(RdlAddrMap, RdlLineMap), RdlDiag> {
     let mut parser = XmlParser::new(xml_source);
     let root = parser.parse_document()?;
 
@@ -1892,9 +1966,6 @@ pub fn parse_ipxact_xml_with_lines(xml_source: &str) -> Result<(RdlAddrMap, RdlL
         parse_ipxact_register_container(block, offset_bias, block_width, &mut next_offset, &mut map, &mut lines)?;
     }
 
-    if let Err(mut diags) = validate_rdl_addrmap(&map) {
-        return Err(diags.remove(0));
-    }
     Ok((map, lines))
 }
 

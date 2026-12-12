@@ -280,13 +280,43 @@ pub fn run_with(raw_args: &[String], serve_lsp: Option<fn() -> !>) {
             if !cfg.unapplied.is_empty() {
                 eprintln!("note: {}: {} not applied", file.display(), cfg.unapplied.join(", "));
             }
-            args.extend(cfg.compile_args.iter().cloned());
+            if let Some(req_target) = &extra.target {
+                let Some(t) = cfg.target_named(req_target) else {
+                    let avail: Vec<&str> = cfg.targets.iter().map(|t| t.name.as_str()).collect();
+                    fail(format!(
+                        "unknown target '{req_target}' in {} (available targets: {})",
+                        file.display(),
+                        if avail.is_empty() { "none".to_string() } else { avail.join(", ") }
+                    ));
+                };
+                args.extend(t.compile_args.iter().cloned());
+                if preset.is_none() {
+                    if let Some(tp) = &t.preset {
+                        preset = Some(tp.clone());
+                    }
+                }
+            } else {
+                args.extend(cfg.compile_args.iter().cloned());
+            }
             svlang_lint::options::set(&cfg.options);
             svlang_lint::options::set_str(&cfg.str_options);
             svlang_lint::options::set_list(&cfg.list_options);
             svlang_lint::options::set_style(&cfg.style);
             svlang_lint::options::set_naming(&cfg.naming);
             loaded_cfg = Some(cfg);
+        } else if let Some(req_target) = &extra.target {
+            let disc = svlang_lint::init::discover(&cwd_for_cfg, &[]);
+            let Some(t) = disc.target_named(req_target) else {
+                let avail: Vec<&str> = disc.targets.iter().map(|t| t.name.as_str()).collect();
+                fail(format!(
+                    "unknown target '{req_target}' (auto-discovered targets: {})",
+                    if avail.is_empty() { "none".to_string() } else { avail.join(", ") }
+                ));
+            };
+            args.extend(disc.compile_args_for_target(t));
+            if preset.is_none() {
+                preset = Some(t.preset.clone());
+            }
         }
     }
     if !extra.library_globs.is_empty() || !extra.exclude_globs.is_empty() {
@@ -334,15 +364,14 @@ pub fn run_with(raw_args: &[String], serve_lsp: Option<fn() -> !>) {
             inputs.push(c.file.clone());
             inputs.extend(c.layers.iter().map(std::path::PathBuf::from));
         }
-        let dot = root.join(".svlang-lint");
         match &waivers_file {
             Some(w) => inputs.push(w.into()),
-            None if !no_config => inputs.push(dot.join("waivers.json")),
+            None if !no_config => inputs.push(svlang_lint::project::resolve_collateral_file(&root, "waivers.json")),
             None => {}
         }
         match &baseline_file {
             Some(b) => inputs.push(b.into()),
-            None if !no_config => inputs.push(dot.join("baseline.json")),
+            None if !no_config => inputs.push(svlang_lint::project::resolve_collateral_file(&root, "baseline.json")),
             None => {}
         }
         inputs.extend(extra.python_rules.iter().map(std::path::PathBuf::from));
@@ -713,7 +742,7 @@ fn init_project(args: &[String], json_mode: bool, preset: Option<&str>) -> ! {
         eprintln!("error: {e}");
         std::process::exit(2);
     };
-    for existing in [".svlang-lint/config.py", ".svlang-lint/config.json", "svlang_lint_config.py"] {
+    for existing in svlang_lint::project::NAMES {
         if std::path::Path::new(existing).exists() {
             fail(format!("{existing} already exists; remove it to run --init again"));
         }
@@ -742,32 +771,32 @@ fn init_project(args: &[String], json_mode: bool, preset: Option<&str>) -> ! {
         },
         d.uvm_note
     );
-    let (design, _trees) = svlang_model::load_with_trees(&d.compile_args()).unwrap_or_else(|e| fail(e.to_string()));
-    let library = d.library_rel.first().map(|l| {
-        let e = match l.strip_prefix("$UVM_HOME") {
-            Some(rest) => format!("{}{rest}", std::env::var("UVM_HOME").unwrap_or_default()),
-            None => l.clone(),
-        };
-        let p = d.root.join(e);
-        p.canonicalize().unwrap_or(p)
-    });
-    let naming = svlang_lint::init::infer_naming(&design, library.as_deref());
+    let naming = if json_mode && d.targets.len() > 1 {
+        d.infer_naming_for_discovery()
+    } else {
+        let (design, _trees) = svlang_model::load_with_trees(&d.compile_args()).unwrap_or_else(|e| fail(e.to_string()));
+        let library = d.library_rel.first().map(|l| {
+            let e = match l.strip_prefix("$UVM_HOME") {
+                Some(rest) => format!("{}{rest}", std::env::var("UVM_HOME").unwrap_or_default()),
+                None => l.clone(),
+            };
+            let p = d.root.join(e);
+            p.canonicalize().unwrap_or(p)
+        });
+        svlang_lint::init::infer_naming(&design, library.as_deref())
+    };
     let wrote_cfg = if json_mode {
-        let fl_override = if d.filelists_rel.is_empty() && cli_files.is_empty() {
-            if let Err(e) = std::fs::write("svlang.f", d.render_filelist(&[])) {
-                fail(format!("cannot write svlang.f: {e}"));
+        if !cli_files.is_empty() {
+            let cfg_json = svlang_lint::init::render_config_json(&d, &naming, preset, None);
+            if let Err(e) =
+                std::fs::create_dir_all(".svlang").and_then(|()| std::fs::write(".svlang/project.json", cfg_json))
+            {
+                fail(format!("cannot write .svlang/project.json: {e}"));
             }
-            Some(vec!["svlang.f".to_string()])
-        } else {
-            None
-        };
-        let cfg_json = svlang_lint::init::render_config_json(&d, &naming, preset, fl_override.as_deref());
-        if let Err(e) =
-            std::fs::create_dir_all(".svlang-lint").and_then(|()| std::fs::write(".svlang-lint/config.json", cfg_json))
-        {
-            fail(format!("cannot write .svlang-lint/config.json: {e}"));
+        } else if let Err(e) = d.materialize_svlang_dir(&naming, preset, &[]) {
+            fail(format!("cannot materialize .svlang/: {e}"));
         }
-        ".svlang-lint/config.json"
+        ".svlang/project.json"
     } else {
         if let Err(e) = std::fs::create_dir_all(".svlang-lint")
             .and_then(|()| std::fs::write(".svlang-lint/config.py", svlang_lint::init::render_config(&d, &naming)))
@@ -779,7 +808,8 @@ fn init_project(args: &[String], json_mode: bool, preset: Option<&str>) -> ! {
     // Lint with the new config (which names the sources) for the baseline.
     let given: Vec<String> = std::env::args().skip(1).collect();
     let mut rerun: Vec<String> = Vec::new();
-    let mut baseline = ".svlang-lint/baseline.json".to_string();
+    let mut baseline =
+        if json_mode { ".svlang/baseline.json".to_string() } else { ".svlang-lint/baseline.json".to_string() };
     let mut it = given.iter().enumerate();
     while let Some((idx, a)) = it.next() {
         if a == "--init"
@@ -798,18 +828,25 @@ fn init_project(args: &[String], json_mode: bool, preset: Option<&str>) -> ! {
         }
         rerun.push(a.clone());
     }
-    rerun.extend(["--no-cache".to_string(), "--update-baseline".to_string(), baseline.clone()]);
-    let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("svlang"));
-    if exe.file_stem().is_some_and(|s| s == "svlang") && rerun.first().map(String::as_str) != Some("lint") {
-        rerun.insert(0, "lint".to_string());
-    }
-    let out = std::process::Command::new(exe)
-        .args(&rerun)
-        .stderr(std::process::Stdio::inherit())
-        .output()
-        .unwrap_or_else(|e| fail(format!("cannot lint with the new config: {e}")));
-    if out.status.code() == Some(2) {
-        std::process::exit(2);
+    if json_mode {
+        let ws = svlang_lint::Workspace::open_with_preset(std::path::Path::new("."), preset)
+            .unwrap_or_else(|e| fail(format!("cannot open initialized project: {e}")));
+        ws.write_baseline(std::path::Path::new(&baseline))
+            .unwrap_or_else(|e| fail(format!("cannot write baseline {baseline}: {e}")));
+    } else {
+        rerun.extend(["--no-cache".to_string(), "--update-baseline".to_string(), baseline.clone()]);
+        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("svlang"));
+        if exe.file_stem().is_some_and(|s| s == "svlang") && rerun.first().map(String::as_str) != Some("lint") {
+            rerun.insert(0, "lint".to_string());
+        }
+        let out = std::process::Command::new(exe)
+            .args(&rerun)
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .unwrap_or_else(|e| fail(format!("cannot lint with the new config: {e}")));
+        if out.status.code() == Some(2) {
+            std::process::exit(2);
+        }
     }
     print!("\n[svlang-lint] Wrote {wrote_cfg}");
     if naming.is_empty() {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.2
+
+- **Bundles `svlang 0.9.2` (Unified `.svlang/` Multi-Target Engine, SystemRDL / IP-XACT / SDC / UPF LSP, Inline SVG Register Hovers & Full Macro Expansion):**
+  - **Unified `.svlang/` Layout & Multi-Testbench Targets (`rtl`, `dv:<tb>`, `fpv`):** Consolidates project metadata and optional generated filelists under `.svlang/` (`project.json`, `waivers.json`, `baseline.json`, `generated/<target>.f`, `generated/scan.json`) while supporting pre-authored `.svlang/project.json` (`"auto_discover": false`) with zero auto-scanning or file generation. Isolates multiple separate testbenches in the same repo without `tb_top` or `+incdir+` collisions (`svlang: Select Active Project Target`).
+  - **SystemRDL 2.0, IP-XACT XML, SDC 2.1 & UPF/CPF Intelligence:** Upgraded syntax highlighting (including auto-detection of `<ipxact:` / `<spirit:` `.xml` files), live diagnostics (`RDL-*`, `IPX-*`, `SDC-*`, `UPF-*`), document outlines, SDC MHz clock period hovers, and cross-domain `F12` Go-to-Definition (`RDL / IP-XACT <-> UVM RAL`, `SDC / UPF -> RTL`).
+  - **Inline Base64 SVG Register Bit-Field Diagrams & Interactive Hovers:** Trusted Markdown hovers render WaveDrom-style color-coded `[msb:lsb]` SVG bit-field lane strips on `.rdl`, IP-XACT, and linked `uvm_reg` classes, plus Codicon headers and clickable action links (`Open Full Expansion`, `Trace Drivers & Loads`, `Jump to Spec`).
+  - **Full Macro Expansion Preview & `bind` / XMR Jumps:** Added `svlang: Expand Preprocessor Macro` (`svlang-macro:` read-only side-editor preview for full UVM/CSR macro expansions), `Bound: <checker> (<inst>)` CodeLens + target-signal navigation on `bind` directives, and `$root` / `clocking` / `modport` / `generate` / `uvm_hdl_*("...")` hierarchical XMR jumps.
+
 ## 0.9.1
 
 - **Bundles `svlang 0.9.1` (DVT / Verissimo-Class Zero-Step `AutoProject`, Click-Everything Navigation & Surgical Waivers):**

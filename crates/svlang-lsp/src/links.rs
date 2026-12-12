@@ -537,7 +537,7 @@ pub fn code_lenses(ws: &Workspace, libraries: &[PathBuf], uri: &str) -> Json {
                     let count = inst_locs.len();
                     let label = if count == 1 { "1 instance".to_string() } else { format!("{count} instances") };
                     lenses.push(obj(vec![
-                        ("range", lens_range),
+                        ("range", lens_range.clone()),
                         (
                             "command",
                             obj(vec![
@@ -556,13 +556,68 @@ pub fn code_lenses(ws: &Workspace, libraries: &[PathBuf], uri: &str) -> Json {
                     ]));
                 } else if sym.kind == SymKind::Module {
                     lenses.push(obj(vec![
-                        ("range", lens_range),
+                        ("range", lens_range.clone()),
                         (
                             "command",
                             obj(vec![
                                 ("title", "Top module".into()),
                                 ("command", "svlang.refreshRtlHierarchy".into()),
                                 ("arguments", Json::Arr(Vec::new())),
+                            ]),
+                        ),
+                    ]));
+                }
+
+                // Bound SVA / checker CodeLens (`bind <this_mod> <chk> <u_chk>(...)`).
+                let mut bind_locs = Vec::new();
+                let mut bound_names = Vec::new();
+                for fx in ws.files.iter().flatten() {
+                    for b in &fx.binds {
+                        let matches_mod = b.target_chain.first().is_some_and(|t| t == &sym.name)
+                            || crate::collaterals::resolve_hier_path_in_ws(ws, &b.target_chain.join("."))
+                                .into_iter()
+                                .any(|r| {
+                                    ws.sym(r).name == sym.name
+                                        || ws.target_of(r).is_some_and(|tr| ws.sym(tr).name == sym.name)
+                                });
+                        if matches_mod {
+                            let (l0, c0) = fx.position(b.start);
+                            let (l1, c1) = fx.position(b.end.max(b.start));
+                            bind_locs.push(obj(vec![
+                                ("uri", path_to_uri(&fx.path).into()),
+                                ("range", range_coords(l0, c0, l1, c1)),
+                            ]));
+                            let disp = match &b.bound_scope {
+                                Some(sc) => format!("{sc}::{} ({})", b.bound_type, b.inst_name),
+                                None => format!("{} ({})", b.bound_type, b.inst_name),
+                            };
+                            if !bound_names.contains(&disp) {
+                                bound_names.push(disp);
+                            }
+                        }
+                    }
+                }
+                if !bind_locs.is_empty() {
+                    let title = if bind_locs.len() == 1 {
+                        format!("Bound: {}", bound_names.first().map(String::as_str).unwrap_or("checker"))
+                    } else {
+                        format!("Bound: {} checkers ({})", bind_locs.len(), bound_names.join(", "))
+                    };
+                    lenses.push(obj(vec![
+                        ("range", lens_range),
+                        (
+                            "command",
+                            obj(vec![
+                                ("title", title.into()),
+                                ("command", "svlang.peekLocations".into()),
+                                (
+                                    "arguments",
+                                    Json::Arr(vec![
+                                        uri.into(),
+                                        obj(vec![("line", decl_line.into()), ("character", decl_col.into())]),
+                                        Json::Arr(bind_locs),
+                                    ]),
+                                ),
                             ]),
                         ),
                     ]));

@@ -1,0 +1,52 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "IP-XACT XML",
+  "scopeName": "text.xml.ipxact",
+  "patterns": [
+    { "name": "comment.block.xml.ipxact", "begin": "<!--", "end": "-->" },
+    { "name": "string.unquoted.cdata.xml.ipxact", "begin": "<!\\[CDATA\\[", "end": "\\]\\]>" },
+    {
+      "name": "meta.tag.preprocessor.xml.ipxact",
+      "begin": "<\\?xml",
+      "end": "\\?>",
+      "patterns": [
+        { "name": "entity.other.attribute-name.xml.ipxact", "match": "\\b[A-Za-z_:][A-Za-z0-9_.:-]*(?=\\s*=)" },
+        { "name": "string.quoted.double.xml.ipxact", "begin": "\"", "end": "\"" }
+      ]
+    },
+    {
+      "name": "entity.name.tag.structure.ipxact",
+      "match": "</?(?:(?:ipxact|spirit):)?(?:component|memoryMaps|memoryMap|addressBlock|registerFile|register|field|alternateRegisters|alternateRegister|enumeratedValues|enumeratedValue|busInterfaces|busInterface|ports|port|model|parameters|parameter|reset|resets)\\b"
+    },
+    {
+      "name": "support.type.property-name.ipxact",
+      "match": "</?(?:(?:ipxact|spirit):)?(?:vendor|library|name|version|displayName|description|baseAddress|addressOffset|range|width|size|bitOffset|bitWidth|access|modifiedWriteValue|readAction|volatile|isPresent|value|mask|typeIdentifier|addressUnitBits|endianness)\\b"
+    },
+    {
+      "name": "entity.name.tag.xml.ipxact",
+      "match": "</?[A-Za-z_:][A-Za-z0-9_.:-]*"
+    },
+    {
+      "name": "entity.other.attribute-name.xml.ipxact",
+      "match": "\\b(?:xmlns(?::[A-Za-z0-9_-]+)?|xsi:[A-Za-z0-9_-]+|[A-Za-z_:][A-Za-z0-9_.:-]*)(?=\\s*=)"
+    },
+    {
+      "name": "constant.language.access.ipxact",
+      "match": "\\b(read-write|read-only|write-only|read-writeOnce|writeOnce|oneToClear|oneToSet|oneToToggle|zeroToClear|zeroToSet|zeroToToggle|clear|set|modify|true|false)\\b"
+    },
+    {
+      "name": "constant.numeric.ipxact",
+      "match": "(?:'[hHbBoOdD][0-9a-fA-F_]+|\\b0[xX][0-9a-fA-F_]+\\b|#[0-9a-fA-F_]+\\b|\\b\\d+\\b)"
+    },
+    {
+      "name": "string.quoted.double.xml.ipxact",
+      "begin": "\"",
+      "end": "\""
+    },
+    {
+      "name": "string.quoted.single.xml.ipxact",
+      "begin": "'",
+      "end": "'"
+    }
+  ]
+}

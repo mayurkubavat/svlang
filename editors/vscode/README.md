@@ -6,20 +6,22 @@ Bundles a self-contained native `svlang` binary — **zero C++, Python, Java, or
 
 ---
 
-## Quick Start (Zero-Config Auto-Project)
+## Quick Start (Zero-Config `AutoProject` or Pre-Configured `.svlang/`)
 
-1. **Open any SystemVerilog / UVM folder or `.sv`, `.svh`, `.v`, `.vh`, `.f` file**:
-   - **Zero-step auto-analysis (`AutoProject`) starts immediately**: `svlang lsp` automatically scans `.f` filelists (or `.dvt/default.build` / `.slang/server.json`), reverse-solves `` `include "..." `` paths into `+incdir+` roots, topologically orders `package` dependencies, binds `.svh` headers to their owning `package` scopes, and auto-links `$UVM_HOME`.
-   - **Click-everything cross-file navigation** works out of the box: `` `include "hdr.svh" `` links, `.f` filelist paths (`$ENV_VAR` expanded), named module/interface `.port(sig)` and `#(.PARAM(val))` pins, `my_drv::type_id::create(...)` -> `new()`, `uvm_config_db::set` <-> `get` key pairs, UVM factory/test strings, and clickable **CodeLens** pills (`N instances`, `M subclasses`, `Included in package ...`).
+1. **Open any SystemVerilog / UVM folder or `.sv`, `.svh`, `.v`, `.vh`, `.f`, `.rdl`, `.ipxact`, `.sdc`, `.upf`, `.cpf` file**:
+   - **Zero-step auto-analysis (`AutoProject`) or locked `.svlang/project.json`**: Unconfigured repos automatically partition pure **RTL** (`rtl`), **multiple separate testbenches** (`dv:<tb_name>`), and **FPV** (`fpv`) targets with isolated `+incdir+` roots, topological `package` ordering, `.svh` owner-package binding, and `$UVM_HOME` auto-linking. Checking in `.svlang/project.json` (`"auto_discover": false`) locks exact targets and collaterals with zero background scanning or generated files.
+   - **Click-everything cross-file & cross-domain navigation**: `` `include "hdr.svh" `` links, `.f` filelists (`$ENV_VAR` expanded), named `.port(sig)` / `#(.PARAM(val))` pins, `bind` directives (`Bound: <chk> (<inst>)` CodeLens + target internal signals), hierarchical XMRs (`$root`, `clocking`, `modport`, `generate` blocks, `uvm_hdl_*("tb_top.u_dut...")`), `type_id::create(...)` -> `new()`, `uvm_config_db::set` <-> `get`, and **SystemRDL / IP-XACT <-> UVM `uvm_reg`** & **SDC / UPF -> RTL** jumps.
+   - **Designer-Grade Hovers & Macro Expansion**: WaveDrom-style inline SVG `[msb:lsb]` register bit-field lane diagrams on `.rdl`, IP-XACT `.xml`/`.ipxact`, and linked `uvm_reg` classes, clickable hover action bars (`Open Full Expansion`, `Trace Drivers & Loads`, `Jump to Spec`), and `svlang: Expand Preprocessor Macro` side-by-side virtual documents for full UVM/CSR macro expansions.
 2. **Click the Status Bar Pills** (bottom-right):
-   - **`$(chip) <Project>` Pill (Project & Auto-Discovery Menu)**:
-     - **Save Auto-Discovered Project** — exports pure-Rust `.svlang-lint/config.json` + portable `svlang.f` (compatible with VCS, Xcelium, Verilator, Slang & InFormal; zero Python required).
+   - **`$(chip) <Project>` Pill (Project & Target Menu)**:
+     - **Select Active Project Target** — switch between `rtl`, multiple `dv:<tb>` testbenches, and `fpv` targets.
+     - **Save Auto-Discovered Project (`.svlang/`)** — materializes pure-Rust `.svlang/project.json` + portable per-target `.svlang/generated/<target>.f` filelists (compatible with VCS, Xcelium, Verilator, Slang & InFormal; zero Python required).
      - **Select Active `.f` Filelist** or **Import VCS / Xcelium Compile Command**.
    - **`$(svlang-logo) svlang` Pill (Linter Control & 2-Step Onboarding)**:
-     - **Quick Linter Setup** — pick a ruleset (`default`, `formal-ready`, `soundness`, `methodology`, `all`) and baseline existing legacy warnings into `.svlang-lint/baseline.json` in 2 clicks.
-     - **Lint Entire Project** — populates **Explorer → Lint Triage** grouped by Domain (`CMP`, `RTL`, `UVM`, `SVA`, `SVL`) → Rule → File.
-3. **Explore Project, RTL & UVM Structure in the Explorer Sidebar**:
-   - **Project & Compile Order**: inspect active `.f` / topological compile units, `+incdir+` directories, candidate tops, and *Auto-Linked Libraries* (`$UVM_HOME`).
+     - **Quick Linter Setup** — pick a ruleset (`default`, `formal-ready`, `soundness`, `methodology`, `all`) and baseline existing legacy warnings into `.svlang/baseline.json` in 2 clicks.
+     - **Lint Entire Project** — runs isolated per-target checks and populates **Explorer → Lint Triage** grouped by Domain (`CMP`, `RTL`, `UVM`, `SVA`, `SVL`) → Rule → File.
+3. **Explore Project, Collaterals, RTL & UVM Structure in the Explorer Sidebar**:
+   - **Project & Compile Order**: inspect multi-TB `Targets`, `Hardware Collaterals` (`.rdl`, `.ipxact`, `.sdc`, `.upf`), topological compile units, `+incdir+` directories, and *Auto-Linked Libraries* (`$UVM_HOME`).
    - **RTL Hierarchy** & **UVM Hierarchy**: navigate both elaborated module/interface trees and `uvm_test_top -> env -> agent -> driver/monitor/sequencer` topologies.
    - **Signal Trace**: right-click any signal, port, variable, or class field → **`svlang: Trace Signal Drivers & Loads`**.
    - **Lint Triage**: audit and baseline project-wide findings by domain and rule.
@@ -29,12 +31,13 @@ Bundles a self-contained native `svlang` binary — **zero C++, Python, Java, or
 ## Key Capabilities
 
 - **Compiler-Backed Highlighting & `` `ifdef `` Dimming**: True semantic tokens (`class`, `interface`, `namespace`, `type`, `enumMember`, `parameter`, `property`, `method`, `macro`) plus configurable dimming of untaken `` `ifdef `` / `` `ifndef `` / `` `elsif `` / `` `else `` regions.
+- **Multi-Domain Hardware Collateral Intelligence**: Native syntax highlighting, live validation (`RDL-*`, `IPX-*`, `SDC-*`, `UPF-*`), outlines, SVG bit-field hovers, and cross-domain Go-to-Definition for **SystemRDL 2.0** (`.rdl`), **IEEE 1685 IP-XACT** (`.ipxact`, `<ipxact:`/`<spirit:` `.xml`), **SDC 2.1** (`.sdc`), and **UPF 3.1 / Si2 CPF 2.0** (`.upf`, `.cpf`).
 - **Structured `DOM-GRP-NNN` (`3-3-3`) Linter (475 Rules)**: Organized across 5 EDA domains (`CMP`, `RTL`, `SVL`, `SVA`, `UVM`) and 34 3-letter groups with prefix wildcard selection and ignoring (`"RTL-*"`, `"SVL-CON-*"`, `"UVM-NAM-*"`).
 - **One-Click Quick Fixes (`Cmd+.` / `Ctrl+.`)**:
   - Apply simulation-safe rule rewrites (or fix all safe issues on save via `"editor.codeActionsOnSave": { "source.fixAll.svlang": "explicit" }`).
-  - **Waive `<RULE>` on line or file in `.svlang-lint/waivers.json`** (Verissimo-style external project waivers — zero RTL/TB source edits, shared 1:1 with CI).
+  - **Waive `<RULE>` on line or file in `.svlang/waivers.json`** (Verissimo-style external project waivers — zero RTL/TB source edits, shared 1:1 with CI; legacy `.svlang-lint/waivers.json` honored automatically).
   - Insert inline waivers (`// svlang-lint-disable-next-line <RULE>`), **Explain `<RULE>`**, or **Ignore `<RULE>` in Workspace/User Settings**.
-- **First-Class Simulator `.f` Filelist LSP**: Clickable `DocumentLink`s, `$ENV_VAR` hover expansion, `F12` jump-to-file, live missing-path diagnostics (`FL-PATH-001`), and 1-click `svlang.f` auto-generation.
+- **First-Class Simulator `.f` Filelist LSP**: Clickable `DocumentLink`s, `$ENV_VAR` hover expansion, `F12` jump-to-file, live missing-path diagnostics (`FL-PATH-001`), and 1-click `.svlang/generated/<target>.f` materialization.
 
 ---
 

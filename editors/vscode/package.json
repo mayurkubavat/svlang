@@ -1,8 +1,8 @@
 {
   "name": "svlang",
   "displayName": "svlang — SystemVerilog & UVM",
-  "description": "IEEE 1800-2023 SystemVerilog, UVM, UPF, SDC & SystemRDL language support, semantic highlighting, RTL/signal tracing, static linter (475 rules, quick fixes), and MCP integration.",
-  "version": "0.9.1",
+  "description": "IEEE 1800-2023 SystemVerilog, UVM, SystemRDL, IP-XACT, SDC & UPF/CPF language support, SVG register hovers, macro expansion, RTL/signal tracing, and 475-rule linter.",
+  "version": "0.9.2",
   "publisher": "svlang",
   "license": "Apache-2.0",
   "engines": {
@@ -23,13 +23,22 @@
     "lint",
     "eda",
     "asic",
-    "fpga"
+    "fpga",
+    "systemrdl",
+    "ipxact",
+    "sdc",
+    "upf"
   ],
   "activationEvents": [
     "onLanguage:systemverilog",
     "onLanguage:verilog",
     "onLanguage:sv-filelist",
-    "workspaceContains:**/*.{sv,svh,v,vh,svi,svp}",
+    "onLanguage:systemrdl",
+    "onLanguage:ipxact",
+    "onLanguage:sdc",
+    "onLanguage:upf",
+    "workspaceContains:**/*.{sv,svh,v,vh,svi,svp,rdl,ipxact,sdc,upf,cpf}",
+    "workspaceContains:**/.svlang/*",
     "workspaceContains:**/.svlang-lint/*"
   ],
   "main": "./out/extension.js",
@@ -80,13 +89,13 @@
             "type": "boolean",
             "default": false,
             "scope": "resource",
-            "markdownDescription": "When `true`, automatic linting only runs in workspaces that have a `.svlang-lint/config.py` (or `.svlang-lint.json`, or `svlang.lint.configPath`). Unconfigured folders stay in quiet navigation-only mode until `Lint Now` or `Initialize Project Config` is invoked."
+            "markdownDescription": "When `true`, automatic linting only runs in workspaces that have a `.svlang/project.json` (or `.svlang-lint/config.py`, or `svlang.lint.configPath`). Unconfigured folders stay in quiet navigation-only mode until `Lint Now` or `Initialize Project Config` is invoked."
           },
           "svlang.lint.configPath": {
             "type": "string",
             "default": "",
             "scope": "resource",
-            "markdownDescription": "Optional path to a shared or global `.svlang-lint/config.py` (for example `~/.config/svlang/config.py`). Supports `~` and `$ENV_VAR` expansion."
+            "markdownDescription": "Optional path to a shared or global `.svlang/project.json` or `.svlang/config.py` (for example `~/.config/svlang/project.json`). Supports `~` and `$ENV_VAR` expansion."
           },
           "svlang.lint.configPreference": {
             "type": "string",
@@ -172,6 +181,12 @@
             "default": [],
             "scope": "resource",
             "markdownDescription": "Additional file extensions to treat as SystemVerilog (for example `[\".sva\", \".inc\", \".vams\"]`). Automatically updates workspace `files.associations`."
+          },
+          "svlang.target": {
+            "type": "string",
+            "default": "",
+            "scope": "resource",
+            "markdownDescription": "Active build/verification target (for example `\"rtl\"`, `\"dv:dma_tb\"`, or `\"fpv\"`). When empty, uses `.svlang/project.json` `default_target` or automatic per-file target routing across multiple testbenches."
           },
           "svlang.compile.filelists": {
             "type": "array",
@@ -335,8 +350,18 @@
       },
       {
         "command": "svlang.updateBaseline",
-        "title": "svlang: Baseline Existing Project Findings (.svlang-lint/baseline.json)",
+        "title": "svlang: Baseline Existing Project Findings (.svlang/baseline.json)",
         "icon": "$(shield)"
+      },
+      {
+        "command": "svlang.selectTarget",
+        "title": "svlang: Switch Active Target (RTL / Testbench / FPV)",
+        "icon": "$(target)"
+      },
+      {
+        "command": "svlang.expandMacro",
+        "title": "svlang: Expand Preprocessor Macro",
+        "icon": "$(open-preview)"
       },
       {
         "command": "svlang.switchTrigger",
@@ -352,12 +377,12 @@
       },
       {
         "command": "svlang.saveAutoProject",
-        "title": "svlang: Save Auto-Discovered Project (.svlang-lint/config.json + svlang.f)",
+        "title": "svlang: Save Auto-Discovered Project (.svlang/project.json + generated/*.f)",
         "icon": "$(save)"
       },
       {
         "command": "svlang.generateFilelist",
-        "title": "svlang: Generate Simulator Filelist (svlang.f)"
+        "title": "svlang: Generate Simulator Filelists (.svlang/generated/*.f)"
       },
       {
         "command": "svlang.selectFilelist",
@@ -365,11 +390,11 @@
       },
       {
         "command": "svlang.importSimCommand",
-        "title": "svlang: Import VCS / Xcelium Compile Command -> svlang.f"
+        "title": "svlang: Import VCS / Xcelium Compile Command -> .svlang/generated/imported.f"
       },
       {
         "command": "svlang.initConfig",
-        "title": "svlang: Initialize Project Config (.svlang-lint/config.json)"
+        "title": "svlang: Initialize Project Config (.svlang/project.json)"
       },
       {
         "command": "svlang.openConfig",
@@ -377,15 +402,15 @@
       },
       {
         "command": "svlang.openWaivers",
-        "title": "svlang: Open Project Waiver File (.svlang-lint/waivers.json)"
+        "title": "svlang: Open Project Waiver File (.svlang/waivers.json)"
       },
       {
         "command": "svlang.waiveFindingLine",
-        "title": "svlang: Waive Finding on This Line (.svlang-lint/waivers.json)"
+        "title": "svlang: Waive Finding on This Line (.svlang/waivers.json)"
       },
       {
         "command": "svlang.waiveRuleFile",
-        "title": "svlang: Waive Rule for This File (.svlang-lint/waivers.json)"
+        "title": "svlang: Waive Rule for This File (.svlang/waivers.json)"
       },
       {
         "command": "svlang.explainRule",
@@ -497,9 +522,19 @@
           "command": "svlang.traceSignal",
           "when": "editorLangId == systemverilog || editorLangId == verilog",
           "group": "navigation@5"
+        },
+        {
+          "command": "svlang.expandMacro",
+          "when": "editorLangId == systemverilog || editorLangId == verilog",
+          "group": "navigation@6"
         }
       ],
       "view/title": [
+        {
+          "command": "svlang.selectTarget",
+          "when": "view == svlang.projectFiles",
+          "group": "navigation@0"
+        },
         {
           "command": "svlang.saveAutoProject",
           "when": "view == svlang.projectFiles",
@@ -591,11 +626,15 @@
         "id": "upf",
         "aliases": [
           "UPF",
+          "CPF",
           "Unified Power Format",
-          "upf"
+          "Common Power Format",
+          "upf",
+          "cpf"
         ],
         "extensions": [
-          ".upf"
+          ".upf",
+          ".cpf"
         ],
         "configuration": "./tcl-language-configuration.json"
       },
@@ -622,6 +661,24 @@
           ".rdl"
         ],
         "configuration": "./rdl-language-configuration.json"
+      },
+      {
+        "id": "ipxact",
+        "aliases": [
+          "IP-XACT",
+          "IEEE 1685 IP-XACT",
+          "ipxact"
+        ],
+        "extensions": [
+          ".ipxact"
+        ],
+        "filenamePatterns": [
+          "*ipxact*.xml",
+          "*regmap*.xml",
+          "*memorymap*.xml"
+        ],
+        "firstLine": "<\\?xml.*(ipxact|spirit)|<(ipxact|spirit):",
+        "configuration": "./xml-language-configuration.json"
       }
     ],
     "grammars": [
@@ -654,6 +711,11 @@
         "language": "systemrdl",
         "scopeName": "source.systemrdl",
         "path": "./syntaxes/systemrdl.tmLanguage.json"
+      },
+      {
+        "language": "ipxact",
+        "scopeName": "text.xml.ipxact",
+        "path": "./syntaxes/ipxact.tmLanguage.json"
       }
     ],
     "snippets": [
