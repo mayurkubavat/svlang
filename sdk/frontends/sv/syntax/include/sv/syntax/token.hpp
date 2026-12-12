@@ -695,7 +695,8 @@ struct Token {
   [[nodiscard]] bool IsEof() const noexcept { return kind == TokenKind::kEof; }
 };
 
-static_assert(sizeof(Token) <= 80, "Token must remain compact (<= 80 bytes)");
+static_assert(sizeof(Token) <= 56 + sizeof(std::string),
+              "Token must remain compact (<= 56 + sizeof(std::string) bytes)");
 
 /// Reconstructs exact original source bytes from a token stream lexed with `capture_trivia = true`.
 [[nodiscard]] std::string ReconstructSource(std::span<const Token> tokens);

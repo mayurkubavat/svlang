@@ -406,7 +406,15 @@ struct Expr {
   [[nodiscard]] SourceLoc EndLoc() const noexcept { return span.end; }
 };
 
-static_assert(sizeof(Expr) <= 144, "Expr must remain compact (<= 144 bytes)");
+// Compactness budget anchored to 24-byte std::string/std::vector (libc++), scaling cleanly
+// for libstdc++ (32-byte std::string) and MSVC debug STL (40-byte std::string / 32-byte vector).
+inline constexpr size_t kExtraStdStringBytes =
+    sizeof(std::string) > 24 ? (sizeof(std::string) - 24) : 0;
+inline constexpr size_t kExtraStdVecBytes =
+    sizeof(std::vector<int>) > 24 ? (sizeof(std::vector<int>) - 24) : 0;
+
+static_assert(sizeof(Expr) <= 144 + (4 * kExtraStdStringBytes) + (4 * kExtraStdVecBytes),
+              "Expr must remain compact");
 
 // =============================================================================
 // 3. Event Controls & Statements (IEEE 1800-2023 §9, §10, §12)
@@ -1292,7 +1300,8 @@ struct ModuleItem {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
-static_assert(sizeof(ModuleItem) <= 288, "ModuleItem must remain compact (<= 288 bytes)");
+static_assert(sizeof(ModuleItem) <= 288 + (6 * kExtraStdStringBytes) + (6 * kExtraStdVecBytes),
+              "ModuleItem must remain compact");
 
 struct ModuleDecl {
   bool is_interface = false;
