@@ -44,10 +44,8 @@ endmodule
             .compile()
             .expect("compilation should complete with diagnostics");
         assert!(
-            comp.diagnostics()
-                .iter()
-                .any(|d| d.stage == DiagnosticStage::Preprocessor
-                    && d.message.contains("1800-2005 is disabled by the active EditionPolicy")),
+            comp.diagnostics().iter().any(|d| d.stage == DiagnosticStage::Preprocessor
+                && d.message.contains("1800-2005 is disabled by the active EditionPolicy")),
             "expected disabled EditionPolicy diagnostic for 1800-2005 under {policy:?}, got {:?}",
             comp.diagnostics()
         );
@@ -332,10 +330,7 @@ endpackage
 "#;
     let neg_comp1 = Compilation::from_source("sv2012_neg_ic_member.sv", neg_data_member);
     let (neg_diags1, _) = neg_comp1.check();
-    assert!(
-        !neg_diags1.is_empty(),
-        "expected diagnostic for data member inside interface class, got none"
-    );
+    assert!(!neg_diags1.is_empty(), "expected diagnostic for data member inside interface class, got none");
 
     // 2. A class cannot `extends` an interface class (must use `implements`).
     let neg_extends_ic = r#"

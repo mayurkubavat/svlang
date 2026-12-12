@@ -14,7 +14,9 @@
 
 mod edition;
 mod keywords;
-pub use edition::{compile_time_enabled_mask, edition_descriptor, EditionDescriptor, EditionPolicy, LrmFeature, EDITIONS};
+pub use edition::{
+    compile_time_enabled_mask, edition_descriptor, EditionDescriptor, EditionPolicy, LrmFeature, EDITIONS,
+};
 pub use keywords::{is_keyword, is_keyword_in, KeywordVersion, KEYWORDS};
 
 /// What a [`Token`] is. Trivia kinds come first (see [`Kind::is_trivia`]).

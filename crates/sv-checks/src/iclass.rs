@@ -280,11 +280,7 @@ fn class_rules(cx: &Classes, ix: usize, t: &Tree, n: NodeId, out: &mut Vec<Diag>
             }
         }
         if let Some(&d) = implements.first() {
-            out.push(Diag {
-                tree: ix,
-                node: d,
-                message: format!("interface class '{cname}' cannot use 'implements'"),
-            });
+            out.push(Diag { tree: ix, node: d, message: format!("interface class '{cname}' cannot use 'implements'") });
         }
         for &d in &extends_list {
             let (name, _) = item(t, d);

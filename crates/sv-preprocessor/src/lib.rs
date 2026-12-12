@@ -692,10 +692,7 @@ impl Preprocessor {
                             self.keyword_versions.push(v);
                         }
                         Some(v) => {
-                            self.diag(
-                                t.origin,
-                                format!("{} is disabled by the active EditionPolicy", v.specifier()),
-                            );
+                            self.diag(t.origin, format!("{} is disabled by the active EditionPolicy", v.specifier()));
                         }
                         None => self.diag(t.origin, "unknown `begin_keywords version".into()),
                     }
@@ -2002,11 +1999,9 @@ mod tests {
         );
 
         let src_2023 = "`begin_keywords \"1800-2023\"\nmodule m; logic x; endmodule\n`end_keywords\n";
-        let out_2023 = Preprocessor::new(Options {
-            edition_policy: EditionPolicy::sv2023_only(),
-            ..Default::default()
-        })
-        .run_source(src_2023, "k.sv");
+        let out_2023 =
+            Preprocessor::new(Options { edition_policy: EditionPolicy::sv2023_only(), ..Default::default() })
+                .run_source(src_2023, "k.sv");
         assert!(out_2023.diagnostics.is_empty(), "{:?}", out_2023.diagnostics);
 
         if cfg!(feature = "edition-2005") {
