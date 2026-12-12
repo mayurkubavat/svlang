@@ -170,6 +170,7 @@ struct PackageSymbol {
   std::string name;
   const syntax::PackageDecl* decl = nullptr;
   std::vector<syntax::ImportDecl> imports;
+  std::vector<syntax::PackageExportDecl> export_decls;
   std::vector<std::string> exports;
   std::vector<uint32_t> typedef_ids;
   std::vector<uint32_t> enum_const_ids;
@@ -427,6 +428,9 @@ class DesignIndex {
 
   [[nodiscard]] ScopedSymbolResult LookupDirectInPackage(uint32_t package_id,
                                                          std::string_view name) const;
+  [[nodiscard]] ScopedSymbolResult LookupDirectInPackageRec(uint32_t package_id,
+                                                            std::string_view name,
+                                                            std::vector<uint32_t>& visited) const;
   [[nodiscard]] ScopedSymbolResult LookupDirectInModule(uint32_t module_id,
                                                         std::string_view name) const;
   [[nodiscard]] ScopedSymbolResult LookupDirectInUnit(std::string_view name) const;

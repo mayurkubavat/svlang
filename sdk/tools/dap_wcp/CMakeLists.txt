@@ -14,12 +14,6 @@ target_sources(sv_dap_wcp
       include/sv/dap_wcp/dap.hpp
 )
 
-target_link_libraries(sv_dap_wcp
-  PUBLIC
-    sv::base
-    sv::spine
-    sv::db
-    sv::views
-)
+target_link_libraries(sv_dap_wcp PUBLIC sv::views)
 
 svlang_apply_strict_cxx(sv_dap_wcp)

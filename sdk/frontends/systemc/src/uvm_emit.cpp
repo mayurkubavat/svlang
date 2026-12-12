@@ -56,7 +56,7 @@ std::string MapSvTypeToCpp(const DataType& dt) {
     if (dt.type_name == "uvm_analysis_port") {
       return "uvm::uvm_analysis_port<uvm::uvm_sequence_item>";
     }
-    return dt.type_name;
+    return {dt.type_name.data(), dt.type_name.size()};
   }
   switch (dt.kind) {
     case BaseTypeKind::kString:

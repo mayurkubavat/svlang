@@ -5,11 +5,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 #include "sv/base/format.hpp"
+#include "sv/base/work_pool.hpp"
 #include "sv/syntax/source.hpp"
 
 namespace sv::syntax {
@@ -150,6 +153,11 @@ namespace {
           if (node.type != nullptr) {
             seed = HashDataTypeSignature(seed, *node.type);
           }
+        } else if constexpr (std::is_same_v<T, TypeOpExpr>) {
+          if (node.data_type != nullptr) {
+            seed = HashDataTypeSignature(seed, *node.data_type);
+          }
+          seed = HashExprSignature(seed, node.expr.get());
         }
       },
       expr->node);
@@ -188,6 +196,9 @@ namespace {
   }
   if (dt.enum_base != nullptr) {
     seed = HashDataTypeSignature(seed, *dt.enum_base);
+  }
+  if (dt.type_op_expr != nullptr) {
+    seed = HashExprSignature(seed, dt.type_op_expr.get());
   }
   return seed;
 }
@@ -482,6 +493,7 @@ void CollectItemPkgRefs(const ModuleItem& mi, std::vector<std::string>& imported
   h = sv::query::HashCombine(h, file_entry.content_hash);
   h = sv::query::HashCombine(
       h, (features.enable_crv ? 1ULL : 0ULL) | (features.enable_coverage ? 2ULL : 0ULL));
+  h = sv::query::HashCombine(h, static_cast<uint64_t>(features.edition));
   h = sv::query::HashCombine(
       h, (pp_opts.vcs_compat_ops ? 1ULL : 0ULL) | (pp_opts.record_metadata ? 2ULL : 0ULL));
   h = sv::query::HashCombine(h, static_cast<uint64_t>(pp_opts.max_include_depth));
@@ -548,7 +560,199 @@ void CollectItemPkgRefs(const ModuleItem& mi, std::vector<std::string>& imported
   h = sv::query::HashCombine(h, static_cast<uint64_t>(art.unit.modules.size()));
   h = sv::query::HashCombine(h, static_cast<uint64_t>(art.unit.packages.size()));
   h = sv::query::HashCombine(h, static_cast<uint64_t>(art.unit.unit_items.size()));
+  h = sv::query::HashCombine(h, static_cast<uint64_t>(art.unit.configs.size()));
   return h;
+}
+
+/// Immutable read-only parse context shared safely across parallel workers.
+struct ImmutableParseContext {
+  std::shared_ptr<const sv::VfsSnapshot> vfs;
+  std::vector<std::string> include_dirs;
+  PreprocessOptions base_pp_opts;
+  FeatureFlags features{};
+};
+
+[[nodiscard]] Status CheckCancelled(const CancellationToken* user_cancel,
+                                    const sv::query::AnalysisSnapshot& snap,
+                                    std::string_view operation) {
+  if (user_cancel != nullptr && user_cancel->IsCancelled()) {
+    return user_cancel->Check(operation);
+  }
+  return snap.CheckCancelled(operation);
+}
+
+[[nodiscard]] ImmutableParseContext BuildParseContext(
+    const std::shared_ptr<const sv::VfsSnapshot>& vfs, const sv::query::FilelistResult& filelist,
+    const PreprocessOptions& pp_opts, const FeatureFlags& features) {
+  ImmutableParseContext ctx;
+  ctx.vfs = vfs;
+  ctx.include_dirs = filelist.include_dirs;
+  ctx.base_pp_opts = pp_opts;
+  for (const auto& [k, v] : filelist.defines) {
+    ctx.base_pp_opts.initial_defines.try_emplace(k, v);
+  }
+  ctx.base_pp_opts.vfs.reset();
+  ctx.base_pp_opts.diagnostics = nullptr;
+  ctx.features = features;
+  return ctx;
+}
+
+/// Preprocesses and parses a single compilation unit lock-free using worker-local
+/// `SourceManager`, `DiagnosticBag`, and `Preprocessor` over immutable `ctx`.
+[[nodiscard]] Result<ParsedUnitArtifact> ParseUnitLockFree(const std::string& norm_path,
+                                                           const ImmutableParseContext& ctx,
+                                                           const CancellationToken* user_cancel,
+                                                           const CancellationToken* snap_cancel) {
+  if (user_cancel != nullptr && user_cancel->IsCancelled()) {
+    return std::unexpected(user_cancel->Check("sv.parse_unit").error());
+  }
+  if (snap_cancel != nullptr && snap_cancel->IsCancelled()) {
+    return std::unexpected(snap_cancel->Check("sv.parse_unit").error());
+  }
+
+  SourceManager sm;
+  sm.SetVfsSnapshot(ctx.vfs);
+  for (const std::string& inc_dir : ctx.include_dirs) {
+    sm.AddIncludeDir(inc_dir);
+  }
+
+  SV_ASSIGN_OR_RETURN(uint32_t root_fid, sm.LoadFile(norm_path));
+
+  DiagnosticBag bag;
+  PreprocessOptions pp = ctx.base_pp_opts;
+  pp.vfs = ctx.vfs;
+  pp.diagnostics = &bag;
+
+  Preprocessor preproc(sm, std::move(pp));
+  auto pp_res = preproc.PreprocessFiles({root_fid});
+
+  ParsedUnitArtifact art;
+  art.path = norm_path;
+
+  if (!pp_res.has_value()) {
+    bag.Emit(Diagnostic::FromError(pp_res.error()));
+    art.had_errors = true;
+  } else {
+    RecoveringParseResult parsed = ParseTokensRecovering(*pp_res, ctx.features, &sm, bag);
+    art.unit = std::move(parsed.unit);
+    art.had_errors = parsed.had_errors || bag.HasErrors();
+    art.macro_defs = std::move(pp_res->macro_defs);
+    art.macro_refs = std::move(pp_res->macro_refs);
+    art.inactive_ranges = std::move(pp_res->inactive_ranges);
+  }
+
+  art.diagnostics = bag.Diagnostics();
+  for (const SourceFile& sf : sm.Files()) {
+    std::string inc_norm = NormalizePath(sf.path);
+    if (!inc_norm.empty() && inc_norm != norm_path &&
+        std::ranges::find(art.included_files, inc_norm) == art.included_files.end()) {
+      art.included_files.push_back(std::move(inc_norm));
+    }
+  }
+  art.interface_hash = ComputeInterfaceHash(art.unit, art.had_errors);
+  return art;
+}
+
+/// Partitions normalized unit paths into deterministic package-dependency strata
+/// using Kahn level-by-level decomposition over `graph`.
+///
+/// Units within each stratum have zero unresolved package dependencies on each
+/// other and are ordered lexicographically for deterministic execution and commit.
+[[nodiscard]] std::vector<std::vector<std::string>> BuildDependencyStrata(
+    const std::vector<std::string>& unit_paths, const sv::query::CompilationGraph& graph) {
+  std::vector<std::string> sorted_units = unit_paths;
+  std::ranges::sort(sorted_units);
+  const auto unique_tail = std::ranges::unique(sorted_units);
+  sorted_units.erase(unique_tail.begin(), unique_tail.end());
+
+  const size_t n = sorted_units.size();
+  if (n == 0u) {
+    return {};
+  }
+
+  std::unordered_map<std::string_view, std::vector<size_t>> pkg_to_definers;
+  for (size_t i = 0u; i < n; ++i) {
+    const auto* summary = graph.GetUnit(sorted_units[i]);
+    if (summary == nullptr) {
+      continue;
+    }
+    for (const std::string& pkg : summary->defined_packages) {
+      if (!pkg.empty()) {
+        pkg_to_definers[pkg].push_back(i);
+      }
+    }
+  }
+
+  std::vector<std::vector<size_t>> adj(n);
+  std::vector<size_t> in_degree(n, 0u);
+  for (size_t u = 0u; u < n; ++u) {
+    const auto* summary = graph.GetUnit(sorted_units[u]);
+    if (summary == nullptr) {
+      continue;
+    }
+    std::unordered_set<size_t> preds;
+    for (const std::string& pkg : summary->imported_packages) {
+      const auto dit = pkg_to_definers.find(pkg);
+      if (dit == pkg_to_definers.end()) {
+        continue;
+      }
+      for (const size_t def_idx : dit->second) {
+        if (def_idx != u && preds.insert(def_idx).second) {
+          adj[def_idx].push_back(u);
+          ++in_degree[u];
+        }
+      }
+    }
+  }
+
+  std::vector<size_t> current;
+  current.reserve(n);
+  for (size_t i = 0u; i < n; ++i) {
+    if (in_degree[i] == 0u) {
+      current.push_back(i);
+    }
+  }
+
+  std::vector<bool> emitted(n, false);
+  std::vector<std::vector<std::string>> strata;
+  while (!current.empty()) {
+    std::ranges::sort(current);
+    std::vector<std::string> level;
+    level.reserve(current.size());
+    std::vector<size_t> next;
+    for (const size_t idx : current) {
+      if (emitted[idx]) {
+        continue;
+      }
+      emitted[idx] = true;
+      level.push_back(sorted_units[idx]);
+      for (const size_t succ : adj[idx]) {
+        if (in_degree[succ] > 0u) {
+          --in_degree[succ];
+          if (in_degree[succ] == 0u) {
+            next.push_back(succ);
+          }
+        }
+      }
+    }
+    if (!level.empty()) {
+      strata.push_back(std::move(level));
+    }
+    current = std::move(next);
+  }
+
+  // Deterministic fallback for cyclic package imports.
+  std::vector<std::string> cycle_stratum;
+  for (size_t i = 0u; i < n; ++i) {
+    if (!emitted[i]) {
+      cycle_stratum.push_back(sorted_units[i]);
+    }
+  }
+  if (!cycle_stratum.empty()) {
+    strata.push_back(std::move(cycle_stratum));
+  }
+
+  return strata;
 }
 
 }  // namespace
@@ -589,6 +793,7 @@ Status WorkspaceDriver::LoadFromFilelist(sv::query::FilelistResult filelist) {
 
   graph_ = sv::query::CompilationGraph{};
   parsed_units_.clear();
+  last_input_hashes_.clear();
   for (const std::string& f : filelist_.files) {
     if (!f.empty()) {
       graph_.UpsertUnit(sv::query::UnitDepSummary{.path = f});
@@ -617,51 +822,10 @@ Result<std::shared_ptr<const ParsedUnitArtifact>> WorkspaceDriver::ParseUnit(
     }
   }
 
+  const ImmutableParseContext parse_ctx =
+      BuildParseContext(snap.VfsPtr(), filelist_, pp_opts_, features_);
   auto parse_fresh = [&](const sv::query::AnalysisSnapshot& s) -> Result<ParsedUnitArtifact> {
-    SourceManager sm;
-    sm.SetVfsSnapshot(s.VfsPtr());
-    for (const std::string& inc_dir : filelist_.include_dirs) {
-      sm.AddIncludeDir(inc_dir);
-    }
-
-    SV_ASSIGN_OR_RETURN(uint32_t root_fid, sm.LoadFile(norm_path));
-
-    DiagnosticBag bag;
-    PreprocessOptions pp = pp_opts_;
-    for (const auto& [k, v] : filelist_.defines) {
-      pp.initial_defines.try_emplace(k, v);
-    }
-    pp.vfs = s.VfsPtr();
-    pp.diagnostics = &bag;
-
-    Preprocessor preproc(sm, std::move(pp));
-    auto pp_res = preproc.PreprocessFiles({root_fid});
-
-    ParsedUnitArtifact art;
-    art.path = norm_path;
-
-    if (!pp_res.has_value()) {
-      bag.Emit(Diagnostic::FromError(pp_res.error()));
-      art.had_errors = true;
-    } else {
-      RecoveringParseResult parsed = ParseTokensRecovering(*pp_res, features_, &sm, bag);
-      art.unit = std::move(parsed.unit);
-      art.had_errors = parsed.had_errors || bag.HasErrors();
-      art.macro_defs = std::move(pp_res->macro_defs);
-      art.macro_refs = std::move(pp_res->macro_refs);
-      art.inactive_ranges = std::move(pp_res->inactive_ranges);
-    }
-
-    art.diagnostics = bag.Diagnostics();
-    for (const SourceFile& sf : sm.Files()) {
-      std::string inc_norm = NormalizePath(sf.path);
-      if (!inc_norm.empty() && inc_norm != norm_path &&
-          std::ranges::find(art.included_files, inc_norm) == art.included_files.end()) {
-        art.included_files.push_back(std::move(inc_norm));
-      }
-    }
-    art.interface_hash = ComputeInterfaceHash(art.unit, art.had_errors);
-    return art;
+    return ParseUnitLockFree(norm_path, parse_ctx, nullptr, &s.CancelToken());
   };
 
   if (!parsed_units_.contains(norm_path)) {
@@ -682,6 +846,7 @@ Result<std::shared_ptr<const ParsedUnitArtifact>> WorkspaceDriver::ParseUnit(
                             },
                             semantic_hash_fn));
     parsed_units_.insert(norm_path);
+    last_input_hashes_[norm_path] = full_input_hash;
     return artifact;
   }
 
@@ -698,52 +863,293 @@ Result<std::shared_ptr<const ParsedUnitArtifact>> WorkspaceDriver::ParseUnit(
                                                        input_hash, parse_fresh, semantic_hash_fn));
 
   graph_.UpsertUnit(BuildDepSummary(*artifact));
+  last_input_hashes_[norm_path] = input_hash;
   return artifact;
 }
 
 Result<std::vector<std::shared_ptr<const ParsedUnitArtifact>>> WorkspaceDriver::ParseAll() {
-  std::vector<std::string> order;
-  std::unordered_set<std::string> seen;
+  return ParseAll(WorkspaceParseOptions{});
+}
 
-  if (graph_.UnitCount() > 0) {
+Result<std::vector<std::shared_ptr<const ParsedUnitArtifact>>> WorkspaceDriver::ParseAll(
+    const WorkspaceParseOptions& opts) {
+  if (opts.cancel != nullptr && opts.cancel->IsCancelled()) {
+    return std::unexpected(opts.cancel->Check("sv.parse_all").error());
+  }
+
+  // 1. Collect all unique normalized unit paths from graph and filelist.
+  std::vector<std::string> all_units;
+  std::unordered_set<std::string> seen;
+  if (graph_.UnitCount() > 0u) {
     for (const std::string& p : graph_.PackageTopologicalOrder()) {
-      if (seen.insert(p).second) {
-        order.push_back(p);
+      if (!p.empty() && seen.insert(p).second) {
+        all_units.push_back(p);
       }
     }
   }
   for (const std::string& f : filelist_.files) {
     const std::string norm = NormalizePath(f);
     if (!norm.empty() && seen.insert(norm).second) {
-      order.push_back(norm);
+      all_units.push_back(norm);
     }
   }
 
-  std::vector<std::shared_ptr<const ParsedUnitArtifact>> results;
-  results.reserve(order.size());
-  std::unordered_map<std::string, size_t> pos_in_results;
-  for (const std::string& unit_path : order) {
-    const uint64_t prev_hash = [&]() -> uint64_t {
-      const auto* prev = graph_.GetUnit(unit_path);
-      return prev != nullptr ? prev->interface_hash : 0ULL;
-    }();
-    SV_ASSIGN_OR_RETURN(auto art, ParseUnit(unit_path));
-    pos_in_results[unit_path] = results.size();
-    results.push_back(art);
-    if (art->interface_hash != prev_hash) {
-      const auto* sum = graph_.GetUnit(unit_path);
-      if (sum != nullptr && !sum->defined_packages.empty()) {
-        for (const std::string& dep_path :
-             graph_.AffectedUnits(std::array<std::string_view, 1>{unit_path})) {
-          if (dep_path != unit_path) {
-            if (const auto pit = pos_in_results.find(dep_path); pit != pos_in_results.end()) {
-              SV_ASSIGN_OR_RETURN(auto refreshed, ParseUnit(dep_path));
-              results[pit->second] = std::move(refreshed);
+  if (all_units.empty()) {
+    return std::vector<std::shared_ptr<const ParsedUnitArtifact>>{};
+  }
+
+  // 2. Partition into deterministic package-dependency strata.
+  const std::vector<std::vector<std::string>> strata = BuildDependencyStrata(all_units, graph_);
+
+  // 3. Ingest any missing on-disk units into host VFS on the main thread before
+  //    capturing a single immutable snapshot for lock-free worker execution.
+  {
+    const auto pre_snap = host_.Snapshot();
+    SV_RETURN_IF_ERROR(CheckCancelled(opts.cancel, pre_snap, "sv.parse_all"));
+    std::vector<sv::query::FileDelta> disk_deltas;
+    for (const auto& stratum : strata) {
+      for (const std::string& norm_path : stratum) {
+        SV_RETURN_IF_ERROR(CheckCancelled(opts.cancel, pre_snap, "sv.parse_all"));
+        if (!pre_snap.Vfs().Exists(norm_path)) {
+          SV_ASSIGN_OR_RETURN(std::string disk, ReadDiskFile(norm_path));
+          disk_deltas.push_back(sv::query::FileDelta{
+              .path = norm_path,
+              .content = std::move(disk),
+              .durability = Durability::kLow,
+          });
+        }
+      }
+    }
+    if (!disk_deltas.empty()) {
+      host_.ApplyChange(disk_deltas);
+    }
+  }
+
+  const auto snap = host_.Snapshot();
+  SV_RETURN_IF_ERROR(CheckCancelled(opts.cancel, snap, "sv.parse_all"));
+
+  const ImmutableParseContext parse_ctx =
+      BuildParseContext(snap.VfsPtr(), filelist_, pp_opts_, features_);
+
+  std::optional<sv::WorkPool> pool;
+  auto ensure_pool = [&]() -> sv::WorkPool& {
+    if (!pool.has_value()) {
+      pool.emplace(opts.worker_count);
+    }
+    return *pool;
+  };
+
+  std::unordered_map<std::string, std::shared_ptr<const ParsedUnitArtifact>> committed_artifacts;
+  committed_artifacts.reserve(all_units.size());
+  std::unordered_set<std::string> committed_paths;
+  committed_paths.reserve(all_units.size());
+  std::unordered_set<std::string> refresh_needed;
+
+  // Deterministic Stratum-Parallel Fork-Join Pipeline:
+  //   (a) Resolve memoized cache hits sequentially on main thread.
+  //   (b) Preprocess & parse all cache misses in parallel on `WorkPool` over
+  //       immutable read-only inputs with worker-local `SourceManager`.
+  //   (c) Commit `CompilationGraph` summaries and `AnalysisHost` memo entries
+  //       sequentially on the main thread in deterministic index order.
+  auto execute_stratum = [&](const std::vector<std::string>& stratum) -> Status {
+    SV_RETURN_IF_ERROR(CheckCancelled(opts.cancel, snap, "sv.parse_all"));
+
+    struct StratumEntry {
+      std::string path;
+      VfsFileEntry file_entry;
+      uint64_t prev_interface_hash = 0;
+      std::shared_ptr<const ParsedUnitArtifact> artifact;
+    };
+
+    std::vector<StratumEntry> entries;
+    entries.reserve(stratum.size());
+    std::vector<size_t> miss_indices;
+
+    // (a) Main-thread cache-hit fast path.
+    for (const std::string& norm_path : stratum) {
+      SV_RETURN_IF_ERROR(CheckCancelled(opts.cancel, snap, "sv.parse_all"));
+
+      auto file_entry = snap.Vfs().GetEntry(norm_path);
+      if (!file_entry.has_value()) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, sv::Format("unit '{}' missing from VFS", norm_path)));
+      }
+
+      const uint64_t prev_hash = [&]() -> uint64_t {
+        const auto* prev = graph_.GetUnit(norm_path);
+        return prev != nullptr ? prev->interface_hash : 0ULL;
+      }();
+
+      StratumEntry entry;
+      entry.path = norm_path;
+      entry.file_entry = std::move(*file_entry);
+      entry.prev_interface_hash = prev_hash;
+
+      if (parsed_units_.contains(norm_path)) {
+        Durability dep_durability = entry.file_entry.durability;
+        const uint64_t input_hash =
+            ComputeUnitInputHash(norm_path, entry.file_entry, features_, pp_opts_, filelist_,
+                                 graph_, snap.Vfs(), dep_durability);
+        const auto hit_it = last_input_hashes_.find(norm_path);
+        if (hit_it != last_input_hashes_.end() && hit_it->second == input_hash &&
+            snap.LastChangedAt("sv.parse_unit", norm_path).has_value()) {
+          bool recomputed_on_hit_path = false;
+          auto semantic_hash_fn = [&](const ParsedUnitArtifact& art) -> uint64_t {
+            return sv::query::HashCombine(input_hash, ComputeSemanticHash(art));
+          };
+          auto memo_res = snap.Memoize<ParsedUnitArtifact>(
+              "sv.parse_unit", norm_path, dep_durability, input_hash,
+              [&](const sv::query::AnalysisSnapshot&) -> Result<ParsedUnitArtifact> {
+                recomputed_on_hit_path = true;
+                return ParseUnitLockFree(norm_path, parse_ctx, opts.cancel, &snap.CancelToken());
+              },
+              semantic_hash_fn);
+          if (!memo_res.has_value()) {
+            return std::unexpected(std::move(memo_res.error()));
+          }
+          entry.artifact = std::move(*memo_res);
+          if (recomputed_on_hit_path) {
+            graph_.UpsertUnit(BuildDepSummary(*entry.artifact));
+          }
+        }
+      }
+
+      const size_t idx = entries.size();
+      if (entry.artifact == nullptr) {
+        miss_indices.push_back(idx);
+      }
+      entries.push_back(std::move(entry));
+    }
+
+    // (b) Fork-join parallel lex/preprocess/parse of all cache misses in this stratum.
+    if (!miss_indices.empty()) {
+      SV_RETURN_IF_ERROR(CheckCancelled(opts.cancel, snap, "sv.parse_all"));
+      const CancellationToken* pool_cancel =
+          (opts.cancel != nullptr) ? opts.cancel : &snap.CancelToken();
+      const CancellationToken* snap_cancel_ptr = &snap.CancelToken();
+
+      std::vector<ParsedUnitArtifact> parsed_misses;
+      if (miss_indices.size() >= 2u && opts.worker_count != 1u) {
+        auto mapped = ensure_pool().ParallelMap<ParsedUnitArtifact>(
+            miss_indices.size(), pool_cancel, [&](size_t work_idx) -> Result<ParsedUnitArtifact> {
+              const std::string& unit_path = entries[miss_indices[work_idx]].path;
+              return ParseUnitLockFree(unit_path, parse_ctx, opts.cancel, snap_cancel_ptr);
+            });
+        if (!mapped.has_value()) {
+          return std::unexpected(std::move(mapped.error()));
+        }
+        parsed_misses = std::move(*mapped);
+      } else {
+        parsed_misses.reserve(miss_indices.size());
+        for (const size_t idx : miss_indices) {
+          SV_RETURN_IF_ERROR(CheckCancelled(opts.cancel, snap, "sv.parse_all"));
+          SV_ASSIGN_OR_RETURN(
+              ParsedUnitArtifact art,
+              ParseUnitLockFree(entries[idx].path, parse_ctx, opts.cancel, snap_cancel_ptr));
+          parsed_misses.push_back(std::move(art));
+        }
+      }
+
+      // (c1) Sequential main-thread commit: upsert all dependency summaries in
+      //      deterministic stratum order so newly discovered intra-stratum package
+      //      interface hashes settle before memo commit.
+      for (size_t m = 0u; m < miss_indices.size(); ++m) {
+        graph_.UpsertUnit(BuildDepSummary(parsed_misses[m]));
+      }
+
+      // (c2) Sequential main-thread commit: store memoized artifacts into AnalysisHost.
+      for (size_t m = 0u; m < miss_indices.size(); ++m) {
+        SV_RETURN_IF_ERROR(CheckCancelled(opts.cancel, snap, "sv.parse_all"));
+        StratumEntry& entry = entries[miss_indices[m]];
+        ParsedUnitArtifact& raw_art = parsed_misses[m];
+
+        Durability dep_durability = entry.file_entry.durability;
+        const uint64_t commit_input_hash =
+            ComputeUnitInputHash(entry.path, entry.file_entry, features_, pp_opts_, filelist_,
+                                 graph_, snap.Vfs(), dep_durability);
+        auto semantic_hash_fn = [&](const ParsedUnitArtifact& art) -> uint64_t {
+          return sv::query::HashCombine(commit_input_hash, ComputeSemanticHash(art));
+        };
+        SV_ASSIGN_OR_RETURN(
+            auto memoized,
+            snap.Memoize<ParsedUnitArtifact>(
+                "sv.parse_unit", entry.path, dep_durability, commit_input_hash,
+                [&](const sv::query::AnalysisSnapshot&) -> Result<ParsedUnitArtifact> {
+                  return std::move(raw_art);
+                },
+                semantic_hash_fn));
+        parsed_units_.insert(entry.path);
+        last_input_hashes_[entry.path] = commit_input_hash;
+        entry.artifact = std::move(memoized);
+      }
+    }
+
+    // (d) Record committed artifacts and detect any earlier-stratum importers whose
+    //     settled package input hash changed due to a newly discovered or modified package.
+    for (StratumEntry& entry : entries) {
+      committed_artifacts[entry.path] = entry.artifact;
+      committed_paths.insert(entry.path);
+      if (entry.artifact->interface_hash != entry.prev_interface_hash) {
+        const auto* sum = graph_.GetUnit(entry.path);
+        if (sum != nullptr && !sum->defined_packages.empty()) {
+          for (const std::string& dep_path :
+               graph_.AffectedUnits(std::array<std::string_view, 1>{entry.path})) {
+            if (dep_path != entry.path && committed_paths.contains(dep_path)) {
+              const auto file_it = snap.Vfs().GetEntry(dep_path);
+              if (file_it.has_value()) {
+                Durability dep_dur = file_it->durability;
+                const uint64_t latest_hash =
+                    ComputeUnitInputHash(dep_path, *file_it, features_, pp_opts_, filelist_, graph_,
+                                         snap.Vfs(), dep_dur);
+                const auto hit_it = last_input_hashes_.find(dep_path);
+                if (hit_it == last_input_hashes_.end() || hit_it->second != latest_hash) {
+                  refresh_needed.insert(dep_path);
+                }
+              }
             }
           }
         }
       }
     }
+
+    return OkStatus();
+  };
+
+  for (const auto& stratum : strata) {
+    SV_RETURN_IF_ERROR(execute_stratum(stratum));
+  }
+
+  // 4. Re-synchronize any earlier-stratum importers invalidated by newly introduced
+  //    cross-stratum package edges.
+  if (!refresh_needed.empty()) {
+    std::vector<std::string> to_refresh(refresh_needed.begin(), refresh_needed.end());
+    refresh_needed.clear();
+    const auto refresh_strata = BuildDependencyStrata(to_refresh, graph_);
+    for (const auto& rstratum : refresh_strata) {
+      SV_RETURN_IF_ERROR(execute_stratum(rstratum));
+    }
+  }
+
+  // 5. Return artifacts in deterministic package-topological order.
+  std::vector<std::string> final_order;
+  std::unordered_set<std::string> emitted;
+  final_order.reserve(all_units.size());
+  emitted.reserve(all_units.size());
+  for (const std::string& p : graph_.PackageTopologicalOrder()) {
+    if (committed_artifacts.contains(p) && emitted.insert(p).second) {
+      final_order.push_back(p);
+    }
+  }
+  for (const std::string& p : all_units) {
+    if (committed_artifacts.contains(p) && emitted.insert(p).second) {
+      final_order.push_back(p);
+    }
+  }
+
+  std::vector<std::shared_ptr<const ParsedUnitArtifact>> results;
+  results.reserve(final_order.size());
+  for (const std::string& p : final_order) {
+    results.push_back(committed_artifacts.at(p));
   }
   return results;
 }
@@ -766,6 +1172,7 @@ std::vector<std::string> WorkspaceDriver::ApplyFileEdit(std::string_view path,
   host_.RemoveFile(norm_path);
   graph_.RemoveUnit(norm_path);
   parsed_units_.erase(norm_path);
+  last_input_hashes_.erase(norm_path);
   std::erase(affected, norm_path);
   return affected;
 }

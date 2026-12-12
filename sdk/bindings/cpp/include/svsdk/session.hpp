@@ -287,6 +287,64 @@ class Graph {
     return detail::TakeCString(json);
   }
 
+  [[nodiscard]] Status LoadUpf(const std::string& upf_text) {
+    svsdk_error_t* err = nullptr;
+    const svsdk_status_t st = svsdk_graph_load_upf(raw_, upf_text.c_str(), &err);
+    if (st != SVSDK_OK) {
+      return std::unexpected(detail::TakeError(st, err));
+    }
+    return {};
+  }
+
+  [[nodiscard]] Status LoadCpf(const std::string& cpf_text) {
+    svsdk_error_t* err = nullptr;
+    const svsdk_status_t st = svsdk_graph_load_cpf(raw_, cpf_text.c_str(), &err);
+    if (st != SVSDK_OK) {
+      return std::unexpected(detail::TakeError(st, err));
+    }
+    return {};
+  }
+
+  [[nodiscard]] Status LoadSdc(const std::string& sdc_text,
+                               std::optional<std::string_view> mode_name = std::nullopt) {
+    svsdk_error_t* err = nullptr;
+    const std::string mode_owned = mode_name.has_value() ? std::string(*mode_name) : std::string{};
+    const char* mode_cstr = mode_name.has_value() ? mode_owned.c_str() : nullptr;
+    const svsdk_status_t st = svsdk_graph_load_sdc(raw_, sdc_text.c_str(), mode_cstr, &err);
+    if (st != SVSDK_OK) {
+      return std::unexpected(detail::TakeError(st, err));
+    }
+    return {};
+  }
+
+  [[nodiscard]] Status LoadRdl(const std::string& rdl_text) {
+    svsdk_error_t* err = nullptr;
+    const svsdk_status_t st = svsdk_graph_load_rdl(raw_, rdl_text.c_str(), &err);
+    if (st != SVSDK_OK) {
+      return std::unexpected(detail::TakeError(st, err));
+    }
+    return {};
+  }
+
+  [[nodiscard]] Status LoadIpXact(const std::string& xml_text) {
+    svsdk_error_t* err = nullptr;
+    const svsdk_status_t st = svsdk_graph_load_ipxact(raw_, xml_text.c_str(), &err);
+    if (st != SVSDK_OK) {
+      return std::unexpected(detail::TakeError(st, err));
+    }
+    return {};
+  }
+
+  [[nodiscard]] Result<std::string> ValidateMultiDomainJson() const {
+    char* json = nullptr;
+    svsdk_error_t* err = nullptr;
+    const svsdk_status_t st = svsdk_graph_validate_multi_domain_json(raw_, &json, &err);
+    if (st != SVSDK_OK) {
+      return std::unexpected(detail::TakeError(st, err));
+    }
+    return detail::TakeCString(json);
+  }
+
   [[nodiscard]] Result<ArrowTable> ExportEntitiesArrow() const {
     ArrowSchema schema{};
     ArrowArray array{};
@@ -379,6 +437,21 @@ class Snapshot {
     return Graph(graph);
   }
 
+  [[nodiscard]] Result<std::string> RunAnalysisJson(
+      std::optional<std::string_view> top_module = std::nullopt,
+      uint32_t analysis_flags = SVSDK_ANALYSIS_ALL, uint32_t worker_count = 0u) const {
+    char* json = nullptr;
+    svsdk_error_t* err = nullptr;
+    const std::string top_owned = top_module.has_value() ? std::string(*top_module) : std::string{};
+    const char* top_cstr = top_module.has_value() ? top_owned.c_str() : nullptr;
+    const svsdk_status_t st =
+        svsdk_snapshot_run_analysis_json(raw_, top_cstr, analysis_flags, worker_count, &json, &err);
+    if (st != SVSDK_OK) {
+      return std::unexpected(detail::TakeError(st, err));
+    }
+    return detail::TakeCString(json);
+  }
+
   [[nodiscard]] Result<std::string> LintFileJson(const std::string& path) const {
     char* json = nullptr;
     svsdk_error_t* err = nullptr;
@@ -440,6 +513,38 @@ class Host {
   [[nodiscard]] Status RemoveFile(const std::string& path) {
     svsdk_error_t* err = nullptr;
     const svsdk_status_t st = svsdk_host_remove_file(raw_, path.c_str(), &err);
+    if (st != SVSDK_OK) {
+      return std::unexpected(detail::TakeError(st, err));
+    }
+    return {};
+  }
+
+  [[nodiscard]] Status AddIncludeDir(const std::string& dir_path) {
+    svsdk_error_t* err = nullptr;
+    const svsdk_status_t st = svsdk_host_add_include_dir(raw_, dir_path.c_str(), &err);
+    if (st != SVSDK_OK) {
+      return std::unexpected(detail::TakeError(st, err));
+    }
+    return {};
+  }
+
+  [[nodiscard]] Status AddDefine(const std::string& name,
+                                 std::optional<std::string_view> value = std::nullopt) {
+    svsdk_error_t* err = nullptr;
+    const std::string val_owned = value.has_value() ? std::string(*value) : std::string{};
+    const char* val_cstr = value.has_value() ? val_owned.c_str() : nullptr;
+    const svsdk_status_t st = svsdk_host_add_define(raw_, name.c_str(), val_cstr, &err);
+    if (st != SVSDK_OK) {
+      return std::unexpected(detail::TakeError(st, err));
+    }
+    return {};
+  }
+
+  [[nodiscard]] Status LoadFilelist(const std::string& filelist_path,
+                                    bool relative_to_filelist = false) {
+    svsdk_error_t* err = nullptr;
+    const svsdk_status_t st =
+        svsdk_host_load_filelist(raw_, filelist_path.c_str(), relative_to_filelist, &err);
     if (st != SVSDK_OK) {
       return std::unexpected(detail::TakeError(st, err));
     }

@@ -1,4 +1,4 @@
-//! Raw C11 FFI declarations for `libsvlang_sdk_c` (ABI v1.1).
+//! Raw C11 FFI declarations for `libsvlang_sdk_c` (ABI v1.2).
 //!
 //! Mirrors the frozen headers:
 //! - `svsdk/c_api.h`
@@ -16,7 +16,7 @@ use core::ptr;
 /// Frozen C ABI major version (`SVSDK_ABI_VERSION_MAJOR`).
 pub const SVSDK_ABI_VERSION_MAJOR: u32 = 1;
 /// Frozen C ABI minor version (`SVSDK_ABI_VERSION_MINOR`).
-pub const SVSDK_ABI_VERSION_MINOR: u32 = 1;
+pub const SVSDK_ABI_VERSION_MINOR: u32 = 2;
 /// Frozen C Plugin SPI version (`SVSDK_PLUGIN_ABI_VERSION`).
 pub const SVSDK_PLUGIN_ABI_VERSION: u32 = 1;
 
@@ -38,6 +38,15 @@ pub type svsdk_durability_t = u8;
 pub const SVSDK_DURABILITY_LOW: svsdk_durability_t = 0;
 pub const SVSDK_DURABILITY_MEDIUM: svsdk_durability_t = 1;
 pub const SVSDK_DURABILITY_HIGH: svsdk_durability_t = 2;
+
+/// IEEE 1800-2023 static analysis pass bitmask flags (`enum svsdk_analysis_flag`).
+pub const SVSDK_ANALYSIS_ALL: u32 = 0;
+pub const SVSDK_ANALYSIS_DRIVER_TRACKING: u32 = 0x01;
+pub const SVSDK_ANALYSIS_LATCH_AND_DATAFLOW: u32 = 0x02;
+pub const SVSDK_ANALYSIS_CASE_DECISION: u32 = 0x04;
+pub const SVSDK_ANALYSIS_ASSERTION_AND_COMPARE: u32 = 0x08;
+pub const SVSDK_ANALYSIS_FOUR_STATE_CASE_COVERAGE: u32 = 0x10;
+pub const SVSDK_ANALYSIS_ALLOW_INITIAL_OVERLAY: u32 = 0x20;
 
 /// Plugin capability bitmask flags (`enum svsdk_plugin_capability`).
 pub const SVSDK_CAP_NONE: u32 = 0;
@@ -285,6 +294,27 @@ extern "C" {
         out_err: *mut *mut svsdk_error_t,
     ) -> svsdk_status_t;
 
+    /* Compilation Context & Filelist Ingestion (ABI v1.2 Additive) */
+    pub fn svsdk_host_add_include_dir(
+        host: *mut svsdk_host_t,
+        dir_path: *const c_char,
+        out_err: *mut *mut svsdk_error_t,
+    ) -> svsdk_status_t;
+
+    pub fn svsdk_host_add_define(
+        host: *mut svsdk_host_t,
+        name: *const c_char,
+        value_or_null: *const c_char,
+        out_err: *mut *mut svsdk_error_t,
+    ) -> svsdk_status_t;
+
+    pub fn svsdk_host_load_filelist(
+        host: *mut svsdk_host_t,
+        filelist_path: *const c_char,
+        relative_to_filelist: bool,
+        out_err: *mut *mut svsdk_error_t,
+    ) -> svsdk_status_t;
+
     pub fn svsdk_host_revision(host: *const svsdk_host_t) -> u64;
 
     pub fn svsdk_host_snapshot_take(
@@ -296,6 +326,19 @@ extern "C" {
     pub fn svsdk_snapshot_destroy(snap: *mut svsdk_snapshot_t);
     pub fn svsdk_snapshot_revision(snap: *const svsdk_snapshot_t) -> u64;
     pub fn svsdk_snapshot_is_cancelled(snap: *const svsdk_snapshot_t) -> bool;
+
+    /* -------------------------------------------------------------------------
+     * IEEE 1800-2023 Static Analysis (ABI v1.2 Additive)
+     * ------------------------------------------------------------------------- */
+
+    pub fn svsdk_snapshot_run_analysis_json(
+        snap: *const svsdk_snapshot_t,
+        top_module_or_null: *const c_char,
+        analysis_flags: u32,
+        worker_count: u32,
+        out_json: *mut *mut c_char,
+        out_err: *mut *mut svsdk_error_t,
+    ) -> svsdk_status_t;
 
     /* -------------------------------------------------------------------------
      * Multi-Domain Design Graph, Overlays & Arrow Export
@@ -355,6 +398,44 @@ extern "C" {
     ) -> svsdk_status_t;
 
     pub fn svsdk_graph_power_crossings_json(
+        graph: *const svsdk_graph_t,
+        out_json: *mut *mut c_char,
+        out_err: *mut *mut svsdk_error_t,
+    ) -> svsdk_status_t;
+
+    /* First-Class Multi-Domain Collateral Loaders & Validation (ABI v1.2 Additive) */
+    pub fn svsdk_graph_load_upf(
+        graph: *mut svsdk_graph_t,
+        upf_text: *const c_char,
+        out_err: *mut *mut svsdk_error_t,
+    ) -> svsdk_status_t;
+
+    pub fn svsdk_graph_load_cpf(
+        graph: *mut svsdk_graph_t,
+        cpf_text: *const c_char,
+        out_err: *mut *mut svsdk_error_t,
+    ) -> svsdk_status_t;
+
+    pub fn svsdk_graph_load_sdc(
+        graph: *mut svsdk_graph_t,
+        sdc_text: *const c_char,
+        mode_name_or_null: *const c_char,
+        out_err: *mut *mut svsdk_error_t,
+    ) -> svsdk_status_t;
+
+    pub fn svsdk_graph_load_rdl(
+        graph: *mut svsdk_graph_t,
+        rdl_text: *const c_char,
+        out_err: *mut *mut svsdk_error_t,
+    ) -> svsdk_status_t;
+
+    pub fn svsdk_graph_load_ipxact(
+        graph: *mut svsdk_graph_t,
+        xml_text: *const c_char,
+        out_err: *mut *mut svsdk_error_t,
+    ) -> svsdk_status_t;
+
+    pub fn svsdk_graph_validate_multi_domain_json(
         graph: *const svsdk_graph_t,
         out_json: *mut *mut c_char,
         out_err: *mut *mut svsdk_error_t,

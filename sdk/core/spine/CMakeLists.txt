@@ -16,13 +16,6 @@ target_sources(sv_spine
       include/sv/spine/design_graph.hpp
 )
 
-target_link_libraries(sv_spine
-  PUBLIC
-    sv::base
-    sv::syntax
-    sv::sema
-    sv::ir_rtl
-    sv::ir_power
-)
+target_link_libraries(sv_spine PUBLIC sv::ir_power)
 
 svlang_apply_strict_cxx(sv_spine)

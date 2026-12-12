@@ -1,6 +1,8 @@
 add_library(
   sv_sema STATIC
   src/elab.cpp
+  src/elab_body_cache.cpp
+  src/elab_const_value.cpp
   src/elab_eval.cpp
   src/elab_eval_ops.cpp
   src/elab_const_func.cpp
@@ -24,9 +26,10 @@ target_sources(
          BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/include"
          FILES
            include/sv/sema/elab.hpp
+           include/sv/sema/elab_const_value.hpp
            include/sv/sema/type_format.hpp
            include/sv/sema/design_index.hpp
            include/sv/sema/type_resolver.hpp)
 
-target_link_libraries(sv_sema PUBLIC sv::syntax sv::base)
+target_link_libraries(sv_sema PUBLIC sv::syntax)
 svlang_apply_strict_cxx(sv_sema)

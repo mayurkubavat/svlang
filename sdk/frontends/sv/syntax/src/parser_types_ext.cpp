@@ -45,6 +45,8 @@ Result<DataType> Parser::ParseUnionType() {
     } else if (Match(TokenKind::kKwPacked)) {
       is_packed = true;
     } else if (Check(TokenKind::kIdent) && Peek().text == "soft") {
+      SV_RETURN_IF_ERROR(
+          RequireFeature(LrmFeature::kSv2023SoftPackedUnion, "'union soft packed'", Peek().loc));
       Advance();  // IEEE 1800-2023 §7.3.1 `union soft packed`
     } else if (Check(TokenKind::kKwSigned) || Check(TokenKind::kKwUnsigned)) {
       ParseOptionalSigning(dt);
@@ -222,20 +224,31 @@ Result<ExprPtr> Parser::ParseStreamExpr(SpanAnchor start) {
   return MakeExpr(std::move(se), start);
 }
 
-Status Parser::ParseCallArgList(std::vector<ExprPtr>& args, std::vector<std::string>& arg_names,
+Status Parser::ParseCallArgList(CompactVector<ExprPtr>& args, CompactVector<std::string>& arg_names,
                                 bool allow_type_arg) {
   if (Check(TokenKind::kRParen)) {
     return OkStatus();
   }
+  auto push_unnamed_slot = [&]() {
+    if (!arg_names.empty()) {
+      arg_names.emplace_back();
+    }
+  };
+  auto push_named_slot = [&](std::string aname) {
+    if (arg_names.empty() && args.size() > 1u) {
+      arg_names.resize(args.size() - 1u);
+    }
+    arg_names.push_back(std::move(aname));
+  };
   while (!AtEof() && !Check(TokenKind::kRParen)) {
     if (Check(TokenKind::kComma)) {
       // Omitted positional default argument: `foo(a, , c)` (IEEE 1800 §13.5.3).
       args.push_back(nullptr);
-      arg_names.emplace_back();
+      push_unnamed_slot();
     } else if (Match(TokenKind::kKwDefault)) {
       // IEEE 1800-2023 §8.17 `super.new(default)` constructor argument forwarding.
       args.push_back(nullptr);
-      arg_names.emplace_back();
+      push_unnamed_slot();
     } else if (Match(TokenKind::kDot)) {
       // Named argument: `.formal_name(expr)` or `.formal_name()` (IEEE 1800 §13.5.4).
       SV_ASSIGN_OR_RETURN(std::string aname, ExpectIdent("named argument"));
@@ -246,18 +259,18 @@ Status Parser::ParseCallArgList(std::vector<ExprPtr>& args, std::vector<std::str
       }
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
       args.push_back(std::move(aval));
-      arg_names.push_back(std::move(aname));
+      push_named_slot(std::move(aname));
     } else if (allow_type_arg && IsBuiltinTypeStart(Peek().kind) && !Peek(1).Is(TokenKind::kTick)) {
       // Type argument to `$bits(byte)`, `$bits(int)`, `$bits(logic [15:0])`, etc.
       const SpanAnchor tstart = MarkSpan();
       SV_ASSIGN_OR_RETURN(DataType dt, ParseDataType());
       args.push_back(
           MakeExpr(TypeArgExpr{.type = std::make_unique<DataType>(std::move(dt))}, tstart));
-      arg_names.emplace_back();
+      push_unnamed_slot();
     } else {
       SV_ASSIGN_OR_RETURN(ExprPtr arg, ParseExpr());
       args.push_back(std::move(arg));
-      arg_names.emplace_back();
+      push_unnamed_slot();
     }
     if (!Match(TokenKind::kComma)) {
       break;
@@ -265,7 +278,7 @@ Status Parser::ParseCallArgList(std::vector<ExprPtr>& args, std::vector<std::str
     if (Check(TokenKind::kRParen)) {
       // Trailing omitted default arg `foo(a,)`.
       args.push_back(nullptr);
-      arg_names.emplace_back();
+      push_unnamed_slot();
       break;
     }
   }
@@ -273,6 +286,13 @@ Status Parser::ParseCallArgList(std::vector<ExprPtr>& args, std::vector<std::str
 }
 
 Status Parser::ParseArrayWithClause(CallExpr& call) {
+  if (call.callee != nullptr) {
+    if (const auto* mem = std::get_if<MemberExpr>(&call.callee->node);
+        mem != nullptr && mem->member == "map") {
+      SV_RETURN_IF_ERROR(
+          RequireFeature(LrmFeature::kSv2023ArrayMap, "'array::map' method", call.callee->loc));
+    }
+  }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'with'"));
   SV_ASSIGN_OR_RETURN(call.array_with_expr, ParseExpr());
   SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));

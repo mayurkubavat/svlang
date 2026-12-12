@@ -6,11 +6,14 @@
 
 namespace sv::syntax::detail {
 
-void Parser::ParseOptionalOverrideSpecifiers(OverrideSpecifiers& out) noexcept {
+Status Parser::ParseOptionalOverrideSpecifiers(OverrideSpecifiers& out) {
   // IEEE 1800-2023 §8.20/§8.21/§18.5 `:initial`, `:extends`, `:final` specifiers.
   while (Check(TokenKind::kColon) &&
          (Peek(1).Is(TokenKind::kKwInitial) || Peek(1).Is(TokenKind::kKwExtends) ||
           Peek(1).Is(TokenKind::kKwFinal))) {
+    SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2023OverrideSpecifiers,
+                                      "override specifier (':initial'/':extends'/':final')",
+                                      Peek().loc));
     Advance();  // ':'
     const Token spec = Advance();
     if (spec.Is(TokenKind::kKwInitial)) {
@@ -21,6 +24,7 @@ void Parser::ParseOptionalOverrideSpecifiers(OverrideSpecifiers& out) noexcept {
       out.is_final = true;
     }
   }
+  return OkStatus();
 }
 
 Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_static,
@@ -40,7 +44,7 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
     sub.is_automatic = false;
     sub.has_explicit_static_lifetime = true;
   }
-  ParseOptionalOverrideSpecifiers(sub.override_specs);
+  SV_RETURN_IF_ERROR(ParseOptionalOverrideSpecifiers(sub.override_specs));
   if (Match(TokenKind::kKwAutomatic)) {
     sub.is_automatic = true;
   } else if (Match(TokenKind::kKwStatic)) {
@@ -92,6 +96,8 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
   if (Match(TokenKind::kLParen)) {
     if (Check(TokenKind::kKwDefault) && Peek(1).Is(TokenKind::kRParen)) {
       // IEEE 1800-2023 §8.17 `function new(default);`
+      SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2023DefaultCtorForwarding,
+                                        "'function new(default)' constructor", Peek().loc));
       sub.has_default_ctor_arg = true;
       Advance();
     } else if (!Check(TokenKind::kRParen)) {
@@ -251,7 +257,7 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
   return sub;
 }
 
-Status Parser::ParseSubprogramArgs(std::vector<SubprogramArg>& args) {
+Status Parser::ParseSubprogramArgs(CompactVector<SubprogramArg>& args) {
   PortDir sticky_dir = PortDir::kInput;
   bool sticky_const = false;
   DataType sticky_type;
@@ -303,16 +309,19 @@ Result<ClassDecl> Parser::ParseClassDecl() {
   cls.loc = start.loc;
   if (Match(TokenKind::kKwVirtual)) {
     cls.is_virtual = true;
-  } else if (Match(TokenKind::kKwInterface)) {
+  } else if (Check(TokenKind::kKwInterface)) {
+    SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2012InterfaceClass,
+                                      "'interface class' declaration", Peek().loc));
+    Advance();
     cls.is_virtual = true;
     cls.is_interface_class = true;
   }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kKwClass, "'class'"));
-  ParseOptionalOverrideSpecifiers(cls.override_specs);
+  SV_RETURN_IF_ERROR(ParseOptionalOverrideSpecifiers(cls.override_specs));
   if (Check(TokenKind::kKwAutomatic) || Check(TokenKind::kKwStatic)) {
     Advance();
   }
-  ParseOptionalOverrideSpecifiers(cls.override_specs);
+  SV_RETURN_IF_ERROR(ParseOptionalOverrideSpecifiers(cls.override_specs));
   SV_ASSIGN_OR_RETURN(cls.name, ExpectIdent("class name"));
   if (Match(TokenKind::kHash)) {
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
@@ -358,6 +367,8 @@ Result<ClassDecl> Parser::ParseClassDecl() {
   }
   // IEEE 1800 §8.26.2: `class C [extends Base] implements I1, I2#(T);`
   if (CheckIdentKw("implements")) {
+    SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2012InterfaceClass,
+                                      "'implements' interface class clause", Peek().loc));
     Advance();
     do {
       ClassBaseRef iface_ref;
@@ -714,6 +725,10 @@ Result<ClassDecl> Parser::ParseClassDecl() {
   return Peek(i).Is(TokenKind::kLParen);
 }
 
+Status Parser::ParseClassParamArgs(CompactVector<ClassParamArg>& out) {
+  return ParseClassParamArgs(out.MutableVec());
+}
+
 Status Parser::ParseClassParamArgs(std::vector<ClassParamArg>& out) {
   SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
   auto is_scoped_param_type = [&]() noexcept -> bool {
@@ -931,6 +946,13 @@ ExprPtr Parser::CloneExprSimple(const Expr* e) {
             ta.type = std::make_unique<DataType>(CloneDataType(*node.type));
           }
           return std::make_unique<Expr>(Expr{.node = std::move(ta), .loc = e->loc});
+        } else if constexpr (std::is_same_v<T, TypeOpExpr>) {
+          TypeOpExpr top;
+          if (node.data_type != nullptr) {
+            top.data_type = std::make_unique<DataType>(CloneDataType(*node.data_type));
+          }
+          top.expr = CloneExprSimple(node.expr.get());
+          return std::make_unique<Expr>(Expr{.node = std::move(top), .loc = e->loc});
         } else if constexpr (std::is_same_v<T, TaggedExpr>) {
           return std::make_unique<Expr>(Expr{
               .node = TaggedExpr{.member = node.member, .value = CloneExprSimple(node.value.get())},
@@ -1036,6 +1058,9 @@ DataType Parser::CloneDataType(const DataType& dt) {
   }
   if (dt.enum_base != nullptr) {
     out.enum_base = std::make_unique<DataType>(CloneDataType(*dt.enum_base));
+  }
+  if (dt.type_op_expr != nullptr) {
+    out.type_op_expr = CloneExprSimple(dt.type_op_expr.get());
   }
   return out;
 }

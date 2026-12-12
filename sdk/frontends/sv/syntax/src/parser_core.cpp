@@ -164,9 +164,23 @@ Result<CompilationUnit> Parser::ParseCompilationUnitImpl(Timescale timescale) {
       }
       continue;
     }
-    if (Check(TokenKind::kKwModule) || CheckIdentKw("macromodule") ||
-        (Check(TokenKind::kKwInterface) && !Peek(1).Is(TokenKind::kKwClass)) ||
-        Check(TokenKind::kKwProgram)) {
+    if (Check(TokenKind::kKwExtern) &&
+        (Peek(1).Is(TokenKind::kKwModule) || Peek(1).Is(TokenKind::kKwInterface) ||
+         Peek(1).Is(TokenKind::kKwProgram) ||
+         (Peek(1).Is(TokenKind::kIdent) && Peek(1).text == "macromodule"))) {
+      auto ext_mod = ParseExternDesignElem();
+      if (!ext_mod.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(ext_mod).error());
+        }
+        RecordError(ext_mod.error());
+        Synchronize(SyncScope::kTopLevel);
+        continue;
+      }
+      cu.modules.push_back(std::move(*ext_mod));
+    } else if (Check(TokenKind::kKwModule) || CheckIdentKw("macromodule") ||
+               (Check(TokenKind::kKwInterface) && !Peek(1).Is(TokenKind::kKwClass)) ||
+               Check(TokenKind::kKwProgram)) {
       auto mod = ParseModuleDecl();
       if (!mod.has_value()) {
         if (!Recovering()) {
@@ -178,6 +192,15 @@ Result<CompilationUnit> Parser::ParseCompilationUnitImpl(Timescale timescale) {
       }
       cu.modules.push_back(std::move(*mod));
     } else if (CheckIdentKw("checker")) {
+      if (auto ed = RequireFeature(LrmFeature::kSv2009Checker, "'checker' declaration", Peek().loc);
+          !ed.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(ed).error());
+        }
+        RecordError(ed.error());
+        Synchronize(SyncScope::kTopLevel);
+        continue;
+      }
       auto chk = ParseCheckerDecl();
       if (!chk.has_value()) {
         if (!Recovering()) {
@@ -233,14 +256,16 @@ Result<CompilationUnit> Parser::ParseCompilationUnitImpl(Timescale timescale) {
       cu.modules.push_back(std::move(udp));
     } else if (CheckIdentKw("config") && Peek(1).Is(TokenKind::kIdent) &&
                Peek(2).Is(TokenKind::kSemicolon)) {
-      if (auto cst = ParseConfigDecl(); !cst.has_value()) {
+      auto cfg = ParseConfigDecl();
+      if (!cfg.has_value()) {
         if (!Recovering()) {
-          return std::unexpected(std::move(cst).error());
+          return std::unexpected(std::move(cfg).error());
         }
-        RecordError(cst.error());
+        RecordError(cfg.error());
         Synchronize(SyncScope::kTopLevel);
         continue;
       }
+      cu.configs.push_back(std::move(*cfg));
     } else if (Check(TokenKind::kKwPackage)) {
       auto pkg = ParsePackageDecl();
       if (!pkg.has_value()) {
@@ -314,6 +339,47 @@ Status Parser::CheckUnsupportedGuard() const {
                    "or built with SVPP_ENABLE_FC4SC=OFF)",
                    t.text),
         t.loc));
+  }
+  return OkStatus();
+}
+
+Status Parser::RequireEdition(LrmEdition min_edition, std::string_view construct,
+                              SourceLoc loc) const {
+  if (!features_.edition_policy.IsEditionEnabled(features_.edition)) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kUnsupportedConstruct,
+        sv::Format("{} is disabled by the active EditionPolicy", LrmEditionName(features_.edition)),
+        loc));
+  }
+  if (static_cast<uint16_t>(features_.edition) < static_cast<uint16_t>(min_edition)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kUnsupportedConstruct,
+                    sv::Format("{} requires {} or later (active edition: {})", construct,
+                               LrmEditionName(min_edition), LrmEditionName(features_.edition)),
+                    loc));
+  }
+  return OkStatus();
+}
+
+Status Parser::RequireFeature(LrmFeature feature, std::string_view construct, SourceLoc loc) const {
+  if (!features_.edition_policy.IsEditionEnabled(features_.edition)) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kUnsupportedConstruct,
+        sv::Format("{} is disabled by the active EditionPolicy", LrmEditionName(features_.edition)),
+        loc));
+  }
+  if (!features_.edition_policy.Supports(features_.edition, feature)) {
+    const LrmEdition min_ed = FeatureMinEdition(feature);
+    if ((features_.edition_policy.disabled_features & FeatureBit(feature)) != 0u) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kUnsupportedConstruct,
+                      sv::Format("{} is disabled by the active EditionPolicy", construct), loc));
+    }
+    return std::unexpected(
+        Error::Make(ErrorCode::kUnsupportedConstruct,
+                    sv::Format("{} requires {} or later (active edition: {})", construct,
+                               LrmEditionName(min_ed), LrmEditionName(features_.edition)),
+                    loc));
   }
   return OkStatus();
 }
@@ -485,36 +551,105 @@ Result<ModuleDecl> Parser::ParseModuleDecl() {
   return mod;
 }
 
+Result<ModuleDecl> Parser::ParseExternDesignElem() {
+  SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2005ExternDesignElem,
+                                    "'extern' module/interface/program declaration", Peek().loc));
+  const SpanAnchor start = MarkSpan();
+  const Token ext_kw = Advance();  // 'extern'
+  const Token kw = Advance();      // 'module' | 'macromodule' | 'interface' | 'program'
+  ModuleDecl mod;
+  mod.is_extern = true;
+  mod.is_interface = kw.Is(TokenKind::kKwInterface);
+  mod.is_program = kw.Is(TokenKind::kKwProgram);
+  mod.loc = ext_kw.loc;
+
+  if (Match(TokenKind::kKwAutomatic)) {
+    mod.is_automatic = true;
+  } else {
+    (void)Match(TokenKind::kKwStatic);
+  }
+  SV_ASSIGN_OR_RETURN(mod.name, ExpectIdent("extern module/interface/program name"));
+
+  while (Check(TokenKind::kKwImport)) {
+    SV_RETURN_IF_ERROR(ParseImportDecl(mod.items));
+  }
+  if (Match(TokenKind::kHash)) {
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+    SV_RETURN_IF_ERROR(ParseParamPortList(mod.params));
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  }
+  if (Match(TokenKind::kLParen)) {
+    if (!Check(TokenKind::kRParen)) {
+      if (Match(TokenKind::kDotStar)) {
+        // IEEE 1800-2023 §23.2.1 `extern module m (.*);`
+      } else {
+        SV_RETURN_IF_ERROR(ParsePortList(mod.ports));
+      }
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  }
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+  mod.span = SpanFrom(start);
+  return mod;
+}
+
+Status Parser::ParseParamPortList(CompactVector<ParamDecl>& out) {
+  if (Check(TokenKind::kRParen)) {
+    return OkStatus();
+  }
+  return ParseParamPortList(out.MutableVec());
+}
+
 Status Parser::ParseParamPortList(std::vector<ParamDecl>& out) {
   bool last_local = false;
   bool last_is_type = false;
+  TypeParamRestriction last_restriction = TypeParamRestriction::kNone;
   DataType last_type;
   while (!AtEof() && !Check(TokenKind::kRParen)) {
     const SourceLoc loc = Peek().loc;
     if (Match(TokenKind::kKwParameter)) {
       last_local = false;
       last_is_type = false;
+      last_restriction = TypeParamRestriction::kNone;
       last_type = DataType{};
     } else if (Match(TokenKind::kKwLocalparam)) {
       last_local = true;
       last_is_type = false;
+      last_restriction = TypeParamRestriction::kNone;
       last_type = DataType{};
     }
 
     if (Check(TokenKind::kKwType) && !Peek(1).Is(TokenKind::kLParen)) {
       Advance();  // 'type'
       last_is_type = true;
+      last_restriction = TypeParamRestriction::kNone;
       // IEEE 1800-2023 §6.20.3 restricted type parameter (`parameter type
       // enum|struct|union|class`).
       if (Check(TokenKind::kKwInterface) && Peek(1).Is(TokenKind::kKwClass)) {
+        SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2023RestrictedTypeParams,
+                                          "restricted type parameter 'type interface class'",
+                                          Peek().loc));
         Advance();
         Advance();
+        last_restriction = TypeParamRestriction::kInterfaceClass;
       } else if (Check(TokenKind::kKwEnum) || Check(TokenKind::kKwStruct) ||
                  Check(TokenKind::kKwUnion) || Check(TokenKind::kKwClass)) {
-        Advance();
+        SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2023RestrictedTypeParams,
+                                          "restricted type parameter", Peek().loc));
+        const Token rtok = Advance();
+        if (rtok.Is(TokenKind::kKwEnum)) {
+          last_restriction = TypeParamRestriction::kEnum;
+        } else if (rtok.Is(TokenKind::kKwStruct)) {
+          last_restriction = TypeParamRestriction::kStruct;
+        } else if (rtok.Is(TokenKind::kKwUnion)) {
+          last_restriction = TypeParamRestriction::kUnion;
+        } else {
+          last_restriction = TypeParamRestriction::kClass;
+        }
       }
     } else if (last_is_type && (IsBuiltinTypeStart(Peek().kind) || Check(TokenKind::kLBracket))) {
       last_is_type = false;
+      last_restriction = TypeParamRestriction::kNone;
     }
 
     if (last_is_type) {
@@ -522,10 +657,12 @@ Status Parser::ParseParamPortList(std::vector<ParamDecl>& out) {
       ParamDecl p;
       p.is_localparam = last_local;
       p.is_type_param = true;
+      p.type_restriction = last_restriction;
       p.name = std::move(pname);
       p.loc = loc;
       if (Match(TokenKind::kAssign)) {
         SV_ASSIGN_OR_RETURN(p.type, ParseDataType());
+        p.has_default_type = true;
       }
       out.push_back(std::move(p));
     } else {
@@ -684,13 +821,18 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
     if (Peek(1).Is(TokenKind::kStringLiteral)) {
       return ParseDpiDecl(items, /*is_export=*/true);
     }
-    // Package export: skip to semicolon.
-    while (!AtEof() && !Match(TokenKind::kSemicolon)) {
-      Advance();
-    }
-    return OkStatus();
+    return ParsePackageExportDecl(items);
   }
   if (t.Is(TokenKind::kKwExtern)) {
+    // IEEE 1800-2023 §23.2.1 `extern module/interface/program` nested declaration.
+    if (Peek(1).Is(TokenKind::kKwModule) || Peek(1).Is(TokenKind::kKwInterface) ||
+        Peek(1).Is(TokenKind::kKwProgram) ||
+        (Peek(1).Is(TokenKind::kIdent) && Peek(1).text == "macromodule")) {
+      SV_ASSIGN_OR_RETURN(ModuleDecl ext_nested, ParseExternDesignElem());
+      ext_nested.is_nested = true;
+      nested_modules_.push_back(std::move(ext_nested));
+      return OkStatus();
+    }
     // IEEE 1800-2023 §25.7.1 / §25.7.2: `extern [forkjoin] task/function prototype;` in interface.
     Advance();  // 'extern'
     if (CheckIdentKw("forkjoin")) {
@@ -752,12 +894,17 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
   if (t.Is(TokenKind::kKwDefault) && Peek(1).Is(TokenKind::kKwDisable) &&
       Peek(2).Is(TokenKind::kKwIff)) {
     // IEEE 1800-2023 §16.15 `default disable iff expr;` (parentheses are optional).
-    Advance();  // 'default'
-    Advance();  // 'disable'
-    Advance();  // 'iff'
-    SV_ASSIGN_OR_RETURN(ExprPtr ignored_dis, ParseExpr());
-    (void)ignored_dis;
+    SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2009DefaultDisableIff,
+                                      "'default disable iff' declaration", Peek().loc));
+    const SourceLoc kw_loc = Advance().loc;  // 'default'
+    Advance();                               // 'disable'
+    Advance();                               // 'iff'
+    SV_ASSIGN_OR_RETURN(ExprPtr cond, ParseExpr());
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+    items.push_back(ModuleItem{
+        .node = DefaultDisableIffDecl{.cond = std::move(cond), .loc = kw_loc},
+        .loc = kw_loc,
+    });
     return OkStatus();
   }
   if (CheckIdentKw("timeunit") || CheckIdentKw("timeprecision")) {
@@ -783,17 +930,7 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
     return OkStatus();
   }
   if (CheckIdentKw("defparam")) {
-    // IEEE 1800-2023 §23.10.1 `defparam hier.path = expr [, ...];`.
-    Advance();
-    do {
-      SV_ASSIGN_OR_RETURN(ExprPtr lhs, ParsePrimaryAndPostfix());
-      (void)lhs;
-      SV_RETURN_IF_ERROR(Expect(TokenKind::kAssign, "'=' in defparam"));
-      SV_ASSIGN_OR_RETURN(ExprPtr rhs, ParseExpr());
-      (void)rhs;
-    } while (Match(TokenKind::kComma));
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-    return OkStatus();
+    return ParseDefparamDecl(items);
   }
   if (CheckIdentKw("specify")) {
     // IEEE 1800-2023 §30–§31 `specify ... endspecify`.
@@ -823,6 +960,8 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
     return OkStatus();
   }
   if (CheckIdentKw("checker")) {
+    SV_RETURN_IF_ERROR(
+        RequireFeature(LrmFeature::kSv2009Checker, "'checker' declaration", Peek().loc));
     SV_ASSIGN_OR_RETURN(ModuleDecl nested, ParseCheckerDecl());
     nested.is_nested = true;
     nested_modules_.push_back(std::move(nested));
@@ -831,18 +970,33 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
   if (t.Is(TokenKind::kSystemIdent) &&
       (t.text == "$fatal" || t.text == "$error" || t.text == "$warning" || t.text == "$info")) {
     // IEEE 1800-2023 §20.11 elaboration-time severity system task in module/generate body.
-    Advance();
+    const Token kw = Advance();
+    ElabSeverityDecl sev;
+    sev.loc = kw.loc;
+    if (kw.text == "$fatal") {
+      sev.severity = ElabSeverityDecl::Severity::kFatal;
+    } else if (kw.text == "$error") {
+      sev.severity = ElabSeverityDecl::Severity::kError;
+    } else if (kw.text == "$warning") {
+      sev.severity = ElabSeverityDecl::Severity::kWarning;
+    } else {
+      sev.severity = ElabSeverityDecl::Severity::kInfo;
+    }
     if (Match(TokenKind::kLParen)) {
       if (!Check(TokenKind::kRParen)) {
         do {
-          SV_ASSIGN_OR_RETURN(ExprPtr ignored_arg, ParseExpr());
-          (void)ignored_arg;
+          SV_ASSIGN_OR_RETURN(ExprPtr arg, ParseExpr());
+          sev.args.push_back(std::move(arg));
         } while (Match(TokenKind::kComma));
       }
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+    items.push_back(ModuleItem{.node = std::move(sev), .loc = kw.loc});
     return OkStatus();
+  }
+  if (CheckIdentKw("alias")) {
+    return ParseAliasDecl(items);
   }
   if (t.Is(TokenKind::kKwAssign)) {
     return ParseContinuousAssign(items);
@@ -945,15 +1099,37 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
 
 Result<CompilationUnit> ParseTokens(const PreprocessOutput& preprocessed, FeatureFlags features,
                                     const SourceManager* sources, DiagnosticBag* diags) {
+  if (!features.edition_policy.IsEditionEnabled(features.edition)) {
+    const std::string msg = sv::Format(
+        "{} is disabled by the active EditionPolicy (compile-time floor: {})",
+        LrmEditionName(features.edition), LrmEditionName(EditionPolicy::CompileTimeMinEdition()));
+    if (diags != nullptr) {
+      diags->EmitError(DiagnosticCode::kElabDisabledEdition, msg, DiagnosticSpan{});
+    }
+    return std::unexpected(Error::Make(ErrorCode::kUnsupportedConstruct, msg));
+  }
   detail::Parser parser(preprocessed.tokens, features, sources, diags);
-  return parser.ParseCompilationUnit(preprocessed.timescale);
+  SV_ASSIGN_OR_RETURN(CompilationUnit cu, parser.ParseCompilationUnit(preprocessed.timescale));
+  cu.default_nettype = preprocessed.default_nettype;
+  return cu;
 }
 
 RecoveringParseResult ParseTokensRecovering(const PreprocessOutput& preprocessed,
                                             FeatureFlags features, const SourceManager* sources,
                                             DiagnosticBag& diags) {
+  if (!features.edition_policy.IsEditionEnabled(features.edition)) {
+    diags.EmitError(
+        DiagnosticCode::kElabDisabledEdition,
+        sv::Format("{} is disabled by the active EditionPolicy (compile-time floor: {})",
+                   LrmEditionName(features.edition),
+                   LrmEditionName(EditionPolicy::CompileTimeMinEdition())),
+        DiagnosticSpan{});
+    return RecoveringParseResult{.unit = CompilationUnit{}, .had_errors = true};
+  }
   detail::Parser parser(preprocessed.tokens, features, sources, &diags);
-  return parser.ParseCompilationUnitRecovering(preprocessed.timescale);
+  auto res = parser.ParseCompilationUnitRecovering(preprocessed.timescale);
+  res.unit.default_nettype = preprocessed.default_nettype;
+  return res;
 }
 
 Result<CompilationUnit> ParseSourceString(SourceManager& sources, std::string virtual_path,
@@ -962,6 +1138,15 @@ Result<CompilationUnit> ParseSourceString(SourceManager& sources, std::string vi
   const uint32_t fid = sources.AddBuffer(std::move(virtual_path), std::move(content));
   if (diags != nullptr && pp_opts.diagnostics == nullptr) {
     pp_opts.diagnostics = diags;
+  }
+  // Intersect caller's preprocess policy with parser's policy so disabling an edition in
+  // `FeatureFlags::edition_policy` is automatically enforced on `` `begin_keywords `` too.
+  pp_opts.edition_policy.enabled_editions = static_cast<EditionMask>(
+      pp_opts.edition_policy.enabled_editions & features.edition_policy.enabled_editions);
+  pp_opts.edition_policy.disabled_features |= features.edition_policy.disabled_features;
+  if (pp_opts.edition_policy.default_edition == LrmEdition::kSv2023 &&
+      features.edition != LrmEdition::kSv2023) {
+    pp_opts.edition_policy.default_edition = features.edition;
   }
   Preprocessor pp(sources, std::move(pp_opts));
   SV_ASSIGN_OR_RETURN(PreprocessOutput out, pp.PreprocessFiles({fid}));

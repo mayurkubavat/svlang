@@ -175,7 +175,115 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
           }
           return {.width = unit * static_cast<uint32_t>(*cnt), .is_signed = false};
         } else if constexpr (std::is_same_v<T, IndexExpr>) {
+          const Expr* root_e = node.base.get();
+          uint32_t depth = 1u;
+          while (root_e != nullptr) {
+            if (const auto* inner_ix = std::get_if<IndexExpr>(&root_e->node); inner_ix != nullptr) {
+              root_e = inner_ix->base.get();
+              ++depth;
+            } else {
+              break;
+            }
+          }
+          if (root_e != nullptr) {
+            if (const auto* bid = std::get_if<IdentExpr>(&root_e->node); bid != nullptr) {
+              const ElabScopeEnv* lookup = &env;
+              if (!bid->package_scope.empty()) {
+                if (const auto pit = pkg_envs.find(bid->package_scope); pit != pkg_envs.end()) {
+                  lookup = &pit->second;
+                }
+              }
+              if (const auto agit = lookup->aggregate_params.find(bid->name);
+                  agit != lookup->aggregate_params.end()) {
+                const AggregateConstValue* cur = &agit->second;
+                for (uint32_t d = 0; d < depth && cur != nullptr; ++d) {
+                  if (const auto* arr = cur->AsArray(); arr != nullptr && !arr->elements.empty()) {
+                    cur = &arr->elements.front();
+                  } else if (const auto* assoc = cur->AsAssoc();
+                             assoc != nullptr && !assoc->entries.empty()) {
+                    cur = &assoc->entries.begin()->second;
+                  } else {
+                    cur = nullptr;
+                  }
+                }
+                if (cur != nullptr) {
+                  if (const auto* lv = cur->AsLogic(); lv != nullptr) {
+                    return {.width = lv->Width(), .is_signed = lv->IsSigned()};
+                  }
+                }
+                if (const auto ptit = lookup->param_types.find(bid->name);
+                    ptit != lookup->param_types.end() && ptit->second.width > 0u) {
+                  return {.width = ptit->second.width, .is_signed = ptit->second.is_signed};
+                }
+              }
+              if (depth == 1u) {
+                if (const auto ait = lookup->array_params.find(bid->name);
+                    ait != lookup->array_params.end() && !ait->second.empty()) {
+                  if (const auto* lv = std::get_if<Logic4>(&ait->second.front()); lv != nullptr) {
+                    return {.width = lv->Width(), .is_signed = lv->IsSigned()};
+                  }
+                }
+              }
+            } else if (std::holds_alternative<MemberExpr>(root_e->node)) {
+              return {.width = 32u, .is_signed = true};
+            }
+          }
           return {.width = 1u, .is_signed = false};
+        } else if constexpr (std::is_same_v<T, MemberExpr>) {
+          // Walk chained field selects on aggregate or packed struct parameters.
+          std::vector<std::string_view> chain;
+          const Expr* cur_e = &e;
+          while (const auto* me = std::get_if<MemberExpr>(&cur_e->node)) {
+            chain.push_back(me->member);
+            cur_e = me->base.get();
+            if (cur_e == nullptr) {
+              break;
+            }
+          }
+          if (cur_e != nullptr) {
+            if (const auto* bid = std::get_if<IdentExpr>(&cur_e->node); bid != nullptr) {
+              const ElabScopeEnv* lookup = &env;
+              if (!bid->package_scope.empty()) {
+                if (const auto pit = pkg_envs.find(bid->package_scope); pit != pkg_envs.end()) {
+                  lookup = &pit->second;
+                }
+              }
+              if (const auto agit = lookup->aggregate_params.find(bid->name);
+                  agit != lookup->aggregate_params.end()) {
+                const AggregateConstValue* cur_val = &agit->second;
+                for (size_t i = chain.size(); i-- > 0 && cur_val != nullptr;) {
+                  cur_val = LookupAggregateField(*cur_val, chain[i]);
+                }
+                if (cur_val != nullptr) {
+                  if (const auto* lv = cur_val->AsLogic(); lv != nullptr) {
+                    return {.width = lv->Width(), .is_signed = lv->IsSigned()};
+                  }
+                }
+              }
+              if (const auto ptit = lookup->param_types.find(bid->name);
+                  ptit != lookup->param_types.end() && !ptit->second.struct_fields.empty()) {
+                const std::vector<ResolvedStructField>* fields = &ptit->second.struct_fields;
+                const ResolvedStructField* matched = nullptr;
+                for (size_t i = chain.size(); i-- > 0;) {
+                  matched = nullptr;
+                  for (const ResolvedStructField& sf : *fields) {
+                    if (sf.name == chain[i]) {
+                      matched = &sf;
+                      break;
+                    }
+                  }
+                  if (matched == nullptr) {
+                    break;
+                  }
+                  fields = &matched->sub_fields;
+                }
+                if (matched != nullptr) {
+                  return {.width = matched->width, .is_signed = matched->is_signed};
+                }
+              }
+            }
+          }
+          return {.width = 32u, .is_signed = true};
         } else if constexpr (std::is_same_v<T, SliceExpr>) {
           if (node.kind == SliceKind::kConstRange) {
             const auto hi = EvalElabConstI64(*node.lhs, env, pkg_envs);
@@ -294,6 +402,14 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
             if (id->name == "$unsigned") {
               const ConstTypeInfo inner = InferConstType(*node.args[0], env, pkg_envs);
               return {.width = inner.width, .is_signed = false};
+            }
+            if (id->name == "$onehot" || id->name == "$onehot0" || id->name == "$isunknown" ||
+                id->name == "$isunbounded") {
+              return {.width = 1u, .is_signed = false};
+            }
+            if (id->name == "$countones" || id->name == "$countbits" || id->name == "$clog2" ||
+                id->name == "$bits") {
+              return {.width = 32u, .is_signed = true};
             }
           }
           return {.width = 32u, .is_signed = true};

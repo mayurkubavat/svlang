@@ -11,7 +11,7 @@ Result<ConstraintDecl> Parser::ParseConstraintDecl(bool is_static, bool is_exter
   SV_RETURN_IF_ERROR(CheckUnsupportedGuard());
   SV_RETURN_IF_ERROR(Expect(TokenKind::kKwConstraint, "'constraint'"));
   ConstraintDecl constr_decl;
-  ParseOptionalOverrideSpecifiers(constr_decl.override_specs);
+  SV_RETURN_IF_ERROR(ParseOptionalOverrideSpecifiers(constr_decl.override_specs));
   constr_decl.loc = loc;
   constr_decl.is_static = is_static;
   constr_decl.is_extern = is_extern;
@@ -88,8 +88,11 @@ Result<AstDistConstraint> Parser::ParseDistConstraintBody(ExprPtr target, bool i
   dc.is_soft = is_soft;
   while (!AtEof() && !Check(TokenKind::kRBrace)) {
     AstDistItem item;
-    if (Match(TokenKind::kKwDefault)) {
+    if (Check(TokenKind::kKwDefault)) {
       // IEEE 1800-2023 §18.5.4 `default := w` / `default :/ w`.
+      SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2023DistDefault,
+                                        "'default' item in 'dist' constraint", Peek().loc));
+      Advance();
       item.is_default = true;
     } else if (Match(TokenKind::kLBracket)) {
       SV_ASSIGN_OR_RETURN(item.low, ParseExpr());
@@ -344,7 +347,12 @@ Result<CovergroupDecl> Parser::ParseCovergroupDecl() {
   SV_RETURN_IF_ERROR(Expect(TokenKind::kKwCovergroup, "'covergroup'"));
   CovergroupDecl cg;
   cg.loc = loc;
-  cg.is_extends = Match(TokenKind::kKwExtends);
+  if (Check(TokenKind::kKwExtends)) {
+    SV_RETURN_IF_ERROR(
+        RequireFeature(LrmFeature::kSv2023CovergroupExtends, "'covergroup extends'", Peek().loc));
+    Advance();
+    cg.is_extends = true;
+  }
   SV_ASSIGN_OR_RETURN(cg.name, ExpectIdent("covergroup name"));
 
   if (Match(TokenKind::kLParen)) {

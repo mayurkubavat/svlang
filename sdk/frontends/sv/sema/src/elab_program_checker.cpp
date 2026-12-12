@@ -23,4 +23,18 @@ Status NormalizeProgramAndCheckerInstance(const ModuleDecl& mod, ElaboratedInsta
   return OkStatus();
 }
 
+Status NormalizeProgramAndCheckerBody(const ModuleDecl& mod, CanonicalInstanceBody& body) {
+  body.is_program = mod.is_program;
+  body.is_checker = mod.is_checker;
+
+  if (mod.is_checker) {
+    for (ElaboratedSignal& port : body.ports) {
+      if (port.port_dir == PortDir::kNone) {
+        port.port_dir = PortDir::kInput;
+      }
+    }
+  }
+  return OkStatus();
+}
+
 }  // namespace sv::sema::detail

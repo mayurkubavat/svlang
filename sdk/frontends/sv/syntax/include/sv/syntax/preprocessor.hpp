@@ -28,6 +28,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -38,10 +39,15 @@
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
 #include "sv/base/vfs.hpp"
+#include "sv/syntax/edition.hpp"
 #include "sv/syntax/source.hpp"
 #include "sv/syntax/token.hpp"
 
 namespace sv::syntax {
+
+namespace pp_detail {
+class TokenChunkBuffer;
+}  // namespace pp_detail
 
 /// Parsed `` `timescale <unit> / <precision> `` in base-10 log seconds
 /// (e.g. `1ns` -> `-9`, `100ps` -> `-10`, `1ps` -> `-12`).
@@ -88,8 +94,9 @@ struct PreprocessOptions {
   uint32_t max_macro_depth = 64;
   uint64_t max_macro_expansions = 2'000'000;                              ///< `0` = unlimited.
   size_t max_expanded_bytes = size_t{256} * size_t{1024} * size_t{1024};  ///< `0` = unlimited.
-  bool vcs_compat_ops = false;   ///< Accept legacy VCS/Vera `=?=` / `!?=` operators.
+  bool vcs_compat_ops = false;   ///< Accept legacy wildcard equality `=?=` / `!?=` operators.
   bool record_metadata = false;  ///< Capture `macro_defs`, `macro_refs`, and `inactive_ranges`.
+  EditionPolicy edition_policy = EditionPolicy::All();  ///< Active IEEE edition policy.
   std::shared_ptr<const sv::VfsSnapshot> vfs;  ///< Optional immutable VFS overlay for includes.
   DiagnosticBag* diagnostics = nullptr;        ///< Optional multi-diagnostic collector.
 };
@@ -119,6 +126,22 @@ class Preprocessor {
   [[nodiscard]] bool IsDefined(std::string_view name) const noexcept;
 
  private:
+  struct CompiledMacro {
+    MacroDef def;
+    bool self_referencing = false;
+    bool has_backtick = false;
+  };
+
+  struct TransparentStringHash {
+    using is_transparent = void;
+    [[nodiscard]] size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+    [[nodiscard]] size_t operator()(const std::string& s) const noexcept {
+      return std::hash<std::string_view>{}(s);
+    }
+  };
+
   struct CondFrame {
     bool parent_active = true;
     bool any_branch_taken = false;
@@ -133,16 +156,18 @@ class Preprocessor {
 
   Status EmitOrFail(DiagnosticCode code, std::string message, SourceLoc loc, uint32_t span_len = 1,
                     std::vector<std::string> suggestions = {}) const;
-  Status ProcessFile(uint32_t file_id, uint32_t include_depth, std::vector<Token>& out);
+  Status ProcessFile(uint32_t file_id, uint32_t include_depth, pp_detail::TokenChunkBuffer& out);
   Status ExpandText(std::string_view text, uint32_t file_id, uint32_t base_offset,
                     uint32_t include_depth, uint32_t macro_depth, uint32_t exp_file,
-                    uint32_t exp_line, SourceLoc macro_def_loc, std::vector<Token>& out);
+                    uint32_t exp_line, SourceLoc macro_def_loc, pp_detail::TokenChunkBuffer& out);
   Status HandleDirective(std::string_view text, size_t& pos, uint32_t file_id, uint32_t base_offset,
                          uint32_t include_depth, uint32_t macro_depth, uint32_t exp_file,
-                         uint32_t exp_line, SourceLoc macro_def_loc, std::vector<Token>& out);
+                         uint32_t exp_line, SourceLoc macro_def_loc,
+                         pp_detail::TokenChunkBuffer& out);
   Status ParseDefine(std::string_view text, size_t& pos, SourceLoc loc);
   Status ParseTimescale(std::string_view text, size_t& pos, SourceLoc loc);
-  Result<std::string> SubstituteMacro(const MacroDef& def, const std::vector<std::string>& args,
+  Result<std::string> SubstituteMacro(const CompiledMacro& compiled,
+                                      const std::vector<std::string>& args,
                                       SourceLoc call_loc) const;
   void ResetMetadata() noexcept;
   void RecordMacroDef(const MacroDef& def);
@@ -163,13 +188,15 @@ class Preprocessor {
 
   SourceManager& sources_;
   PreprocessOptions options_;
-  std::unordered_map<std::string, MacroDef> macros_;
+  std::unordered_map<std::string, std::shared_ptr<const CompiledMacro>, TransparentStringHash,
+                     std::equal_to<>>
+      macros_;
   std::vector<CondFrame> cond_stack_;
   Timescale timescale_{};
   std::string default_nettype_ = "wire";
   uint32_t current_expansion_id_ = 0;
   std::vector<std::string> active_macros_;
-  std::vector<bool> legacy_verilog_kw_stack_;  ///< IEEE §22.14 `begin_keywords "1364-*"` stack.
+  std::vector<LrmEdition> keyword_edition_stack_;  ///< IEEE §22.14 `begin_keywords` stack.
   uint64_t macro_expansion_count_ = 0;
   size_t invocation_expanded_bytes_ = 0;
   bool macro_limit_reported_ = false;

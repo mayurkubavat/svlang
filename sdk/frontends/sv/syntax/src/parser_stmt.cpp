@@ -258,9 +258,18 @@ Result<StmtPtr> Parser::ParseStmt() {
     return MakeStmt(std::move(fk), start);
   }
 
-  // Optional `unique` / `unique0` / `priority` prefix on `if` / `case`.
-  if (Check(TokenKind::kKwUnique) || Check(TokenKind::kKwUnique0) ||
-      Check(TokenKind::kKwPriority)) {
+  // Optional `unique` / `unique0` / `priority` prefix on `if` / `case` (IEEE 1800-2023 §12.5.3).
+  CaseQualifier case_qual = CaseQualifier::kNone;
+  if (Check(TokenKind::kKwUnique)) {
+    case_qual = CaseQualifier::kUnique;
+    Advance();
+  } else if (Check(TokenKind::kKwUnique0)) {
+    SV_RETURN_IF_ERROR(
+        RequireFeature(LrmFeature::kSv2009Unique0, "'unique0' qualifier", Peek().loc));
+    case_qual = CaseQualifier::kUnique0;
+    Advance();
+  } else if (Check(TokenKind::kKwPriority)) {
+    case_qual = CaseQualifier::kPriority;
     Advance();
   }
 
@@ -274,16 +283,18 @@ Result<StmtPtr> Parser::ParseStmt() {
     if (Match(TokenKind::kKwElse)) {
       SV_ASSIGN_OR_RETURN(else_b, ParseStmt());
     }
-    return MakeStmt(IfStmt{.cond = std::move(cond),
+    return MakeStmt(IfStmt{.qualifier = case_qual,
+                           .cond = std::move(cond),
                            .then_branch = std::move(then_b),
                            .else_branch = std::move(else_b)},
                     start);
   }
 
-  // `case` / `casex` / `casez` [inside]
+  // `case` / `casex` / `casez` [inside | matches]
   if (Check(TokenKind::kKwCase) || Check(TokenKind::kKwCasex) || Check(TokenKind::kKwCasez)) {
     const Token ckw = Advance();
     CaseStmt cs;
+    cs.qualifier = case_qual;
     if (ckw.Is(TokenKind::kKwCasex)) {
       cs.kind = CaseKind::kCasex;
     } else if (ckw.Is(TokenKind::kKwCasez)) {
@@ -497,7 +508,10 @@ Result<StmtPtr> Parser::ParseStmt() {
       SV_ASSIGN_OR_RETURN(Token ztok, Expect(TokenKind::kIntLiteral, "'0'"));
       (void)ztok;
       ia.defer_kind = ImmediateAssertStmt::DeferKind::kObserved;
-    } else if (Match(TokenKind::kKwFinal)) {
+    } else if (Check(TokenKind::kKwFinal)) {
+      SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2012DeferredFinalAssert,
+                                        "deferred 'final' assertion", Peek().loc));
+      Advance();
       ia.defer_kind = ImmediateAssertStmt::DeferKind::kFinal;
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
@@ -571,7 +585,10 @@ Result<StmtPtr> Parser::ParseStmt() {
       SV_ASSIGN_OR_RETURN(Token ztok, Expect(TokenKind::kIntLiteral, "'0'"));
       (void)ztok;
       ia.defer_kind = ImmediateAssertStmt::DeferKind::kObserved;
-    } else if (Match(TokenKind::kKwFinal)) {
+    } else if (Check(TokenKind::kKwFinal)) {
+      SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2012DeferredFinalAssert,
+                                        "deferred 'final' assertion", Peek().loc));
+      Advance();
       ia.defer_kind = ImmediateAssertStmt::DeferKind::kFinal;
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
@@ -684,13 +701,13 @@ Result<StmtPtr> Parser::ParseAssignOrExprStmt(SpanAnchor start, bool expect_semi
     if (expect_semi) {
       SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
     }
-    return MakeStmt(AssignStmt{.kind = ak,
-                               .compound_op = std::nullopt,
-                               .lhs = std::move(lhs),
+    return MakeStmt(AssignStmt{.lhs = std::move(lhs),
                                .rhs = std::move(rhs),
                                .intra_delay = std::move(intra_delay),
                                .intra_cycle_delay = std::move(intra_cycle_delay),
-                               .intra_ev = std::move(intra_ev)},
+                               .intra_ev = std::move(intra_ev),
+                               .kind = ak,
+                               .compound_op = std::nullopt},
                     start);
   }
 
@@ -700,12 +717,12 @@ Result<StmtPtr> Parser::ParseAssignOrExprStmt(SpanAnchor start, bool expect_semi
     if (expect_semi) {
       SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
     }
-    return MakeStmt(AssignStmt{.kind = AssignKind::kBlocking,
-                               .compound_op = cop,
-                               .lhs = std::move(lhs),
+    return MakeStmt(AssignStmt{.lhs = std::move(lhs),
                                .rhs = std::move(rhs),
                                .intra_delay = nullptr,
-                               .intra_ev = std::nullopt},
+                               .intra_ev = std::nullopt,
+                               .kind = AssignKind::kBlocking,
+                               .compound_op = cop},
                     start);
   }
 
@@ -795,8 +812,9 @@ Status Parser::ParseForeachHeader(ExprPtr& array_expr, std::vector<std::string>&
       pkg_scope = std::move(arr_name);
       SV_ASSIGN_OR_RETURN(arr_name, ExpectIdent("foreach scoped array"));
     }
-    array_expr = MakeExpr(
-        IdentExpr{.package_scope = std::move(pkg_scope), .name = std::move(arr_name)}, arr_start);
+    array_expr = MakeExpr(IdentExpr{.package_scope = CompactString(std::move(pkg_scope)),
+                                    .name = std::move(arr_name)},
+                          arr_start);
   }
   while (true) {
     if (Match(TokenKind::kDot)) {

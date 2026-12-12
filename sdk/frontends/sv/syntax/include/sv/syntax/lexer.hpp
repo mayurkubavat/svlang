@@ -25,6 +25,7 @@
 
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
+#include "sv/syntax/edition.hpp"
 #include "sv/syntax/source.hpp"
 #include "sv/syntax/token.hpp"
 
@@ -35,9 +36,10 @@ struct LexOptions {
   /// When true, captures leading whitespace/comments/attributes and verbatim raw token text
   /// on every token (including trailing trivia on `kEof`) for lossless CST / `--fix` / LSP.
   bool capture_trivia = false;
-  /// When true, accepts legacy VCS/Vera wildcard equality operators `=?=` (`==?`) and `!?=`
-  /// (`!=?`).
+  /// When true, accepts legacy wildcard equality operators `=?=` (`==?`) and `!?=` (`!=?`).
   bool vcs_compat_ops = false;
+  /// Active IEEE 1364/1800 keyword edition (IEEE 1800 §22.14).
+  LrmEdition keyword_edition = LrmEdition::kSv2023;
 };
 
 /// Scans a source buffer from `SourceManager` into raw tokens (including `` `directives ``).

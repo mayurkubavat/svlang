@@ -1040,7 +1040,7 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
       } else if (!StartsWith(t, "`timescale") && !StartsWith(t, "`define") &&
                  !StartsWith(t, "`ifdef") && !StartsWith(t, "`ifndef") &&
                  !StartsWith(t, "`endif") && !StartsWith(t, "`else")) {
-        if (masked_lines[i].first.find('`') != std::string_view::npos) {
+        if (i < masked_lines.size() && masked_lines[i].first.find('`') != std::string_view::npos) {
           uses_macro = true;
         }
       }

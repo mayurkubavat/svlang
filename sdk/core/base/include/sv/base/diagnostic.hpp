@@ -7,8 +7,9 @@
 //   1. Structured `Diagnostic` entries carry `DiagnosticSeverity`,
 //      `DiagnosticCode` (ID + slug), `DiagnosticSpan`, secondary/macro-expansion
 //      `DiagnosticNote` stacks, and `DidYouMean` Levenshtein suggestions.
-//   2. `DiagnosticBag` collects multiple diagnostics with `-Werror` promotion
-//      and `-Wno-<id>` warning suppression.
+//   2. `DiagnosticBag` collects multiple diagnostics with `-Werror`,
+//      `-Werror=<slug|group>`, `-Wno-<slug|group>`, and `-W<slug|group>`
+//      warning group/code filtering.
 //   3. Zero-dependency renderers emit:
 //        - `RenderHuman(...)`: source snippets + `~~~^` carets + notes
 //        - `RenderJson(...)` : structured JSON (configurable schema name)
@@ -80,10 +81,26 @@ enum class DiagnosticCode : uint16_t {
   kElabUnsupportedTarget = 3010,
   kElabUnknownPort = 3011,
   kElabUnknownParam = 3012,
+  kElabEnumRangeIllegal = 3013,
+  kElabRefBindingIllegal = 3014,
+  kElabConfigBinding = 3015,
+  kElabLrmEditionFeature = 3016,
+  kElabDisabledEdition = 3017,
+  kElabDefaultNettypeNone = 3018,
+  kElabInterfaceClassConformance = 3019,
+  kElabAccessViolation = 3020,
+  kElabRestrictedTypeParam = 3021,
+  kElabSeverityTask = 3022,
   kElabGeneral = 3099,
   kWarnUnusedSignal = 3501,
   kWarnDuplicatePortConn = 3502,
   kWarnEmptyModule = 3503,
+  kWarnWidthTruncation = 3504,
+  kWarnWidthExtension = 3505,
+  kWarnSignedUnsignedMix = 3506,
+  kWarnPortWidthMismatch = 3507,
+  kWarnShadowedDecl = 3508,
+  kWarnDefparamDeprecated = 3509,
 
   // CLI / I/O / Runtime / Watchdog / Internal
   kIoError = 4001,
@@ -99,6 +116,14 @@ enum class DiagnosticCode : uint16_t {
 
 /// Returns stable kebab-case slug used with `-Wno-<id>` (e.g. `"macro-redefined"`).
 [[nodiscard]] std::string_view DiagnosticCodeSlug(DiagnosticCode code) noexcept;
+
+/// Returns the IEEE 1800-2023 clause citation for lexer/preprocessor/parser/semantic codes,
+/// or an empty string for generic I/O, CLI, runtime, watchdog, internal, and note codes.
+[[nodiscard]] std::string_view DiagnosticClause(DiagnosticCode code) noexcept;
+
+/// Returns the warning group slug (e.g. `"width"`, `"signedness"`, `"shadow"`, `"deprecated"`,
+/// `"unused"`, `"ports"`) for warning codes, or an empty string for non-warning codes.
+[[nodiscard]] std::string_view DiagnosticGroup(DiagnosticCode code) noexcept;
 
 /// Maps a `DiagnosticCode` to its `sv::ErrorCode`.
 [[nodiscard]] ErrorCode DiagnosticCodeToErrorCode(DiagnosticCode code) noexcept;
@@ -185,13 +210,32 @@ struct Diagnostic {
   void AttachMacroStack(std::span<const MacroExpansionFrame> frames);
 };
 
-/// Filter configuration implementing `-Werror` and `-Wno-<id>` flags.
+/// Filter configuration implementing `-Werror`, `-Werror=<target>`, `-Wno-<target>`, and
+/// `-W<target>` warning group/code policies.
 struct DiagnosticFilter {
+  enum class RuleAction : uint8_t {
+    kSuppress = 0,
+    kEnable = 1,
+    kPromoteToError = 2,
+    kDemoteFromError = 3,
+  };
+
+  struct Rule {
+    std::string target;
+    RuleAction action = RuleAction::kSuppress;
+  };
+
   bool warnings_as_errors = false;
   std::vector<std::string> suppressed_warnings;
+  std::vector<std::string> promoted_errors;
+  std::vector<Rule> rules;
 
   void AddSuppress(std::string id);
+  void AddEnable(std::string id);
+  void AddPromoteToError(std::string id);
+  void AddDemoteFromError(std::string id);
   [[nodiscard]] bool IsSuppressed(DiagnosticCode code) const noexcept;
+  [[nodiscard]] bool IsPromotedToError(DiagnosticCode code) const noexcept;
 };
 
 /// Output serialization format selected by `--diag-format=human|json|sarif`.
@@ -219,6 +263,11 @@ class DiagnosticBag {
 
   void SetFilter(DiagnosticFilter filter) { filter_ = std::move(filter); }
   [[nodiscard]] const DiagnosticFilter& Filter() const noexcept { return filter_; }
+
+  void SuppressGroup(std::string_view group);
+  void PromoteGroupToError(std::string_view group);
+  void PromoteCodeToError(std::string_view code_or_slug);
+  bool ApplyWarningFlag(std::string_view flag);
 
   void SetMaxErrors(size_t max_errors) noexcept { max_errors_ = max_errors; }
   [[nodiscard]] size_t MaxErrors() const noexcept { return max_errors_; }

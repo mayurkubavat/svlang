@@ -403,20 +403,13 @@ void CheckModuleItems(const std::vector<ModuleItem>& items, uint32_t primary_fid
   }
 }
 
-// Raw-token rules utilizing lossless trivia offsets (`SVL-STY-001`, `SVL-BAN-001`) with safe
-// `--fix`.
+// Raw-token rules (`SVL-STY-001`, `SVL-BAN-001`) with safe `--fix` byte offsets.
 void CheckRawTokenRules(std::string_view content, const std::string& filename,
-                        const LintOptions& opts, std::vector<LintFinding>& out) {
-  SourceManager sm;
-  const uint32_t fid = sm.AddBuffer(filename, std::string(content));
-  auto toks = LexBuffer(sm, fid, 0, 0, nullptr, LexOptions{.capture_trivia = true});
-  if (!toks.has_value()) {
-    return;
-  }
-
+                        const std::vector<Token>& toks, const LintOptions& opts,
+                        std::vector<LintFinding>& out) {
   // `SVL-BAN-001`: legacy `reg` keyword (safe `--fix`: replace with `logic`).
   if (IsRuleEnabled(opts, "SVL-BAN-001")) {
-    for (const Token& tok : *toks) {
+    for (const Token& tok : toks) {
       if (tok.kind == TokenKind::kKwReg && tok.byte_length == 3u) {
         out.push_back(LintFinding{
             .rule_id = "SVL-BAN-001",
@@ -521,40 +514,45 @@ LintResult LintBuffer(std::string_view filename, std::string_view content,
   std::vector<LintFinding> raw_findings;
   const std::string fname(filename);
 
-  // 1. Lex raw tokens once (with lossless trivia for safe `--fix`).
+  // 1. Lex raw tokens once (byte offsets preserved without unused trivia payload).
   SourceManager raw_sm;
   const uint32_t raw_fid = raw_sm.AddBuffer(fname, std::string(content));
   std::vector<Token> raw_toks;
-  if (auto lexed = LexBuffer(raw_sm, raw_fid, 0, 0, nullptr, LexOptions{.capture_trivia = true});
+  if (auto lexed = LexBuffer(raw_sm, raw_fid, 0, 0, nullptr, LexOptions{.capture_trivia = false});
       lexed.has_value()) {
     raw_toks = std::move(*lexed);
   }
-  CheckRawTokenRules(content, fname, options, raw_findings);
+  CheckRawTokenRules(content, fname, raw_toks, options, raw_findings);
 
   // 2. Preprocess + Parse (collecting compiler diagnostics as `CMP-ERR-001`/`CMP-ERR-002`).
+  // Scope `pp_toks` tightly so the preprocessed token vector releases before rule passes run.
   SourceManager sm;
   for (const auto& inc : options.include_dirs) {
     sm.AddIncludeDir(inc);
   }
   const uint32_t fid = sm.AddBuffer(fname, std::string(content));
   DiagnosticBag diags;
-  PreprocessOptions pp_opts;
-  pp_opts.diagnostics = &diags;
-  Preprocessor pp(sm, pp_opts);
-  auto pp_toks = pp.PreprocessFiles({fid});
   std::optional<CompilationUnit> parsed_unit;
-  if (pp_toks.has_value()) {
-    FeatureFlags flags{.enable_crv = true, .enable_coverage = true};
-    auto parsed = ParseTokens(*pp_toks, flags, &sm, &diags);
-    if (parsed.has_value()) {
-      parsed_unit = std::move(*parsed);
-      CheckModuleItems(parsed_unit->unit_items, fid, fname, options, raw_findings);
-      for (const PackageDecl& pkg : parsed_unit->packages) {
-        CheckModuleItems(pkg.items, fid, fname, options, raw_findings);
+  {
+    PreprocessOptions pp_opts;
+    pp_opts.diagnostics = &diags;
+    Preprocessor pp(sm, pp_opts);
+    auto pp_toks = pp.PreprocessFiles({fid});
+    if (pp_toks.has_value()) {
+      FeatureFlags flags{.enable_crv = true, .enable_coverage = true};
+      auto parsed = ParseTokens(*pp_toks, flags, &sm, &diags);
+      if (parsed.has_value()) {
+        parsed_unit = std::move(*parsed);
       }
-      for (const ModuleDecl& mod : parsed_unit->modules) {
-        CheckModuleItems(mod.items, fid, fname, options, raw_findings);
-      }
+    }
+  }
+  if (parsed_unit.has_value()) {
+    CheckModuleItems(parsed_unit->unit_items, fid, fname, options, raw_findings);
+    for (const PackageDecl& pkg : parsed_unit->packages) {
+      CheckModuleItems(pkg.items, fid, fname, options, raw_findings);
+    }
+    for (const ModuleDecl& mod : parsed_unit->modules) {
+      CheckModuleItems(mod.items, fid, fname, options, raw_findings);
     }
   }
 

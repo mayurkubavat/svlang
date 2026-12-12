@@ -174,7 +174,9 @@ inline std::string MaskComments(std::string_view src, bool mask_strings = false)
       if (c == '\\' && i + 1 < out.size()) {
         if (mask_strings) {
           out[i] = ' ';
-          out[i + 1] = ' ';
+          if (out[i + 1] != '\n') {
+            out[i + 1] = ' ';
+          }
         }
         ++i;
         continue;

@@ -12,11 +12,6 @@ target_sources(sv_ir_power
       include/sv/ir_power/upf.hpp
 )
 
-target_link_libraries(sv_ir_power
-  PUBLIC
-    sv::ir_rtl
-    sv::sema
-    sv::base
-)
+target_link_libraries(sv_ir_power PUBLIC sv::ir_rtl)
 
 svlang_apply_strict_cxx(sv_ir_power)

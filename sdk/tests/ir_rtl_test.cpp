@@ -55,8 +55,8 @@ endmodule
   }
   EXPECT_TRUE(nl->VerifyTopology().has_value());
   EXPECT_TRUE(nl->states.size() == 1);
-  EXPECT_TRUE(nl->states[0].async_reset.has_value());
-  EXPECT_TRUE(!nl->states[0].async_reset->active_high);
+  const auto& arst0 = nl->states[0].async_reset;
+  EXPECT_TRUE(arst0.has_value() && !arst0->active_high);
   EXPECT_TRUE(nl->checks.size() == 1);
 
   const std::string dump1 = sv::ir_rtl::DumpNetlist(*nl);
@@ -314,8 +314,8 @@ endmodule
     return;
   }
   EXPECT_TRUE(nl_golden->states.size() == 1u);
-  EXPECT_TRUE(nl_golden->states[0].async_reset.has_value());
-  EXPECT_TRUE(!nl_golden->states[0].async_reset->active_high);
+  const auto& arst_golden = nl_golden->states[0].async_reset;
+  EXPECT_TRUE(arst_golden.has_value() && !arst_golden->active_high);
   const auto btor_golden = sv::ir_rtl::EmitBtor2(*nl_golden);
   EXPECT_TRUE(btor_golden.has_value());
   if (!btor_golden.has_value()) {
@@ -329,8 +329,8 @@ endmodule
     EXPECT_TRUE(nl_eq.has_value());
     if (nl_eq.has_value()) {
       EXPECT_TRUE(nl_eq->states.size() == 1u);
-      EXPECT_TRUE(nl_eq->states[0].async_reset.has_value());
-      EXPECT_TRUE(!nl_eq->states[0].async_reset->active_high);
+      const auto& arst_eq = nl_eq->states[0].async_reset;
+      EXPECT_TRUE(arst_eq.has_value() && !arst_eq->active_high);
       const auto btor_eq = sv::ir_rtl::EmitBtor2(*nl_eq);
       EXPECT_TRUE(btor_eq.has_value() && *btor_eq == *btor_golden);
     }
@@ -401,8 +401,8 @@ endmodule
 )sv");
   EXPECT_TRUE(nl_pos_golden.has_value() && nl_pos_flipped.has_value());
   if (nl_pos_golden.has_value() && nl_pos_flipped.has_value()) {
-    EXPECT_TRUE(nl_pos_golden->states[0].async_reset.has_value());
-    EXPECT_TRUE(nl_pos_golden->states[0].async_reset->active_high);
+    const auto& arst_pos = nl_pos_golden->states[0].async_reset;
+    EXPECT_TRUE(arst_pos.has_value() && arst_pos->active_high);
     EXPECT_TRUE(!nl_pos_flipped->states[0].async_reset.has_value());
     const auto btor_pos_golden = sv::ir_rtl::EmitBtor2(*nl_pos_golden);
     const auto btor_pos_flipped = sv::ir_rtl::EmitBtor2(*nl_pos_flipped);

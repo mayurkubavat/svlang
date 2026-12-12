@@ -14,18 +14,6 @@ target_sources(sv_mcp
       include/sv/mcp/server.hpp
 )
 
-target_link_libraries(sv_mcp
-  PUBLIC
-    sv::base
-    sv::query
-    sv::syntax
-    sv::sema
-    sv::ir_rtl
-    sv::ir_power
-    sv::spine
-    sv::lint
-    sv::refactor
-    sv::plugin
-)
+target_link_libraries(sv_mcp PUBLIC sv::plugin sv::refactor)
 
 svlang_apply_strict_cxx(sv_mcp)

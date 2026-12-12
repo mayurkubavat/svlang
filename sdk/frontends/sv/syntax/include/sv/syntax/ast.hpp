@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -118,7 +119,7 @@ enum class AstRandQual : uint8_t {
 struct StructFieldDecl {
   std::unique_ptr<DataType> type;
   std::string name;
-  std::vector<RangeDim> unpacked_dims;
+  CompactVector<RangeDim> unpacked_dims;
   ExprPtr default_init;
   AstRandQual rand_qual = AstRandQual::kNone;
   SourceLoc loc = SourceLoc::Unknown();
@@ -133,7 +134,7 @@ struct EnumMemberDecl {
 };
 
 struct ClassParamArg {
-  std::string param_name;  ///< Empty for positional `#(int, 8)`, set for `.T(int)`.
+  CompactString param_name;  ///< Empty for positional `#(int, 8)`, set for `.T(int)`.
   bool is_type = false;
   std::unique_ptr<DataType> type_val;
   ExprPtr expr_val;
@@ -145,17 +146,18 @@ struct DataType {
   bool is_packed = false;
   bool is_signed = false;
   bool explicit_unsigned = false;
-  bool is_shortreal = false;  ///< True for 32-bit IEEE-754 `shortreal`.
-  bool is_realtime = false;   ///< True for `realtime` (disallowed as DPI return type, §35.5.5).
-  bool is_type_op = false;    ///< True when parsed from `type(expr_or_type)` (§6.23).
-  std::string type_name;      ///< For `kNamed` or `kVirtualInterface` (interface name).
-  std::string modport_name;   ///< Optional `.modport` on `virtual interface` or interface port.
-  std::string package_name;   ///< Optional `pkg::type_name`.
-  std::vector<ClassParamArg> class_param_args;  ///< Parameterized class args `#(T, N)`.
-  std::vector<RangeDim> packed_dims;
-  std::vector<StructFieldDecl> struct_fields;
-  std::vector<EnumMemberDecl> enum_members;
+  bool is_shortreal = false;   ///< True for 32-bit IEEE-754 `shortreal`.
+  bool is_realtime = false;    ///< True for `realtime` (disallowed as DPI return type, §35.5.5).
+  bool is_type_op = false;     ///< True when parsed from `type(expr_or_type)` (§6.23).
+  CompactString type_name;     ///< For `kNamed` or `kVirtualInterface` (interface name).
+  CompactString modport_name;  ///< Optional `.modport` on `virtual interface` or interface port.
+  CompactString package_name;  ///< Optional `pkg::type_name`.
+  CompactVector<ClassParamArg> class_param_args;  ///< Parameterized class args `#(T, N)`.
+  CompactVector<RangeDim> packed_dims;
+  CompactVector<StructFieldDecl> struct_fields;
+  CompactVector<EnumMemberDecl> enum_members;
   std::unique_ptr<DataType> enum_base;  ///< Optional base type for `enum logic [1:0] { ... }`.
+  ExprPtr type_op_expr;                 ///< Expression operand for `type(expr)` (§6.23).
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -230,12 +232,13 @@ struct SuperExpr {};
 
 struct ScopeSegment {
   std::string name;
-  std::vector<ClassParamArg> param_args;
+  CompactVector<ClassParamArg> param_args;
 };
 
 struct IdentExpr {
-  std::string package_scope;              ///< Optional simple `pkg::` qualifier.
-  std::vector<ScopeSegment> scope_chain;  ///< Full `A#(T)::B::` chain when parameterized or nested.
+  CompactString package_scope;  ///< Optional simple `pkg::` qualifier.
+  CompactVector<ScopeSegment>
+      scope_chain;  ///< Full `A#(T)::B::` chain when parameterized or nested.
   std::string name;
 };
 
@@ -277,12 +280,12 @@ struct PatternItem {
 };
 
 struct AssignPatternExpr {
-  std::string target_type;                     ///< Optional type name (`s_t'{...}`).
-  std::string package_scope;                   ///< Optional `pkg::` (`pkg::s_t'{...}`).
-  std::vector<ScopeSegment> scope_chain;       ///< Full scope chain when parameterized.
+  CompactString target_type;                   ///< Optional type name (`s_t'{...}`).
+  CompactString package_scope;                 ///< Optional `pkg::` (`pkg::s_t'{...}`).
+  CompactVector<ScopeSegment> scope_chain;     ///< Full scope chain when parameterized.
   std::unique_ptr<DataType> target_data_type;  ///< Optional builtin/complex type (`int'{...}`).
   ExprPtr size_expr;                           ///< Optional size/count prefix (`4'{...}`).
-  std::vector<PatternItem> items;
+  CompactVector<PatternItem> items;
 };
 
 struct UnaryExpr {
@@ -318,20 +321,20 @@ struct AstConstraintItem;
 
 struct CallExpr {
   ExprPtr callee;  ///< `IdentExpr` (func/system task) or `MemberExpr` (`obj.method`).
-  std::vector<ExprPtr> args;
-  std::vector<std::string> arg_names;  ///< Parallel to `args`; non-empty for `.arg(val)` calls.
+  CompactVector<ExprPtr> args;
+  CompactVector<std::string> arg_names;  ///< Parallel to `args`; non-empty for `.arg(val)` calls.
   std::unique_ptr<EventControl> clocking_arg;  ///< Optional `@(event)` arg for `$past`/`$rose`/etc.
+  CompactVector<AstConstraintItem> with_constraints;
+  CompactString array_with_iter;  ///< Iterator name (`"item"` or explicit `(x)`).
+  ExprPtr array_with_expr;        ///< `with (expr)` predicate/key for §7.12 array methods.
   bool has_with_clause = false;
-  std::vector<AstConstraintItem> with_constraints;
   bool has_array_with = false;
-  std::string array_with_iter;  ///< Iterator name (`"item"` or explicit `(x)`).
-  ExprPtr array_with_expr;      ///< `with (expr)` predicate/key for §7.12 array methods.
 };
 
 struct CastExpr {
-  std::string target_type;                ///< Type name, `"signed"`, `"unsigned"`, or empty.
-  std::string package_scope;              ///< Optional `pkg::` qualifier (`pkg::t'(x)`).
-  std::vector<ScopeSegment> scope_chain;  ///< Full scope chain when parameterized.
+  CompactString target_type;                ///< Type name, `"signed"`, `"unsigned"`, or empty.
+  CompactString package_scope;              ///< Optional `pkg::` qualifier (`pkg::t'(x)`).
+  CompactVector<ScopeSegment> scope_chain;  ///< Full scope chain when parameterized.
   std::unique_ptr<DataType>
       target_data_type;  ///< Full type for `int unsigned'(x)`, `logic [7:0]'(x)`.
   ExprPtr width_expr;    ///< Non-null for `N'(expr)`.
@@ -340,15 +343,21 @@ struct CastExpr {
 
 struct NewExpr {
   ExprPtr array_size;  ///< Non-null for `new[n]` dynamic array allocation.
-  std::vector<ExprPtr> args;
-  std::vector<std::string> arg_names;  ///< Parallel to `args`; non-empty for `new(.field(val))`.
-  std::string class_scope;  ///< Non-empty for IEEE 1800-2023 §8.8 `D::new(...)` (target class).
-  std::vector<ScopeSegment> scope_chain;  ///< Full `pkg::D#(T)::new(...)` scope chain.
+  CompactVector<ExprPtr> args;
+  CompactVector<std::string> arg_names;  ///< Parallel to `args`; non-empty for `new(.field(val))`.
+  CompactString class_scope;  ///< Non-empty for IEEE 1800-2023 §8.8 `D::new(...)` (target class).
+  CompactVector<ScopeSegment> scope_chain;  ///< Full `pkg::D#(T)::new(...)` scope chain.
 };
 
 /// Explicit data-type argument expression (e.g. `$bits(byte)`, `$bits(logic [15:0])`).
 struct TypeArgExpr {
   std::unique_ptr<DataType> type;
+};
+
+/// IEEE 1800-2023 §6.23 `type(data_type_or_expr)` expression operator.
+struct TypeOpExpr {
+  std::unique_ptr<DataType> data_type;  ///< Non-null when parsed as a data type.
+  ExprPtr expr;                         ///< Non-null when parsed as an expression or named ref.
 };
 
 /// IEEE 1800-2023 §11.9 tagged union expression (`tagged Invalid`, `tagged Valid 42`).
@@ -360,19 +369,19 @@ struct TaggedExpr {
 /// IEEE 1800-2023 §12.6 pattern-match expression (`u matches tagged Valid .v`).
 struct MatchesExpr {
   ExprPtr expr;
-  std::string member;
-  std::string bind_var;                      ///< Non-empty for `.v` pattern binding.
-  std::vector<std::string> extra_bind_vars;  ///< Additional `.v2` bindings in struct patterns.
-  bool is_wildcard = false;                  ///< True for `.*` or omitted sub-pattern.
-  ExprPtr literal_pat;                       ///< Non-null for constant/expression sub-pattern.
+  CompactString member;
+  CompactString bind_var;                      ///< Non-empty for `.v` pattern binding.
+  CompactVector<std::string> extra_bind_vars;  ///< Additional `.v2` bindings in struct patterns.
+  ExprPtr literal_pat;                         ///< Non-null for constant/expression sub-pattern.
+  bool is_wildcard = false;                    ///< True for `.*` or omitted sub-pattern.
 };
 
 /// IEEE 1800-2023 §11.4.14 streaming concatenation (`{>>{...}}`, `{<<8{...}}`, `{<<byte{...}}`).
 struct StreamExpr {
-  bool is_left = false;                  ///< `false` = `>>`, `true` = `<<`.
   std::unique_ptr<DataType> slice_type;  ///< Optional type slice size (`byte`, `int`, ...).
   ExprPtr slice_expr;                    ///< Optional integer slice size (`8`, `4`, ...).
-  std::vector<ExprPtr> elements;
+  CompactVector<ExprPtr> elements;
+  bool is_left = false;  ///< `false` = `>>`, `true` = `<<`.
 };
 
 /// IEEE 1800-2023 §11.3.6 assignment operator inside an expression: `(a = b)`, `(a += 1)`.
@@ -386,8 +395,8 @@ using ExprVariant =
     std::variant<IntLiteralExpr, RealLiteralExpr, TimeLiteralExpr, StringLiteralExpr, DollarExpr,
                  NullExpr, ThisExpr, SuperExpr, IdentExpr, MemberExpr, IndexExpr, SliceExpr,
                  ConcatExpr, ReplicateExpr, AssignPatternExpr, UnaryExpr, BinaryExpr, TernaryExpr,
-                 InsideExpr, CallExpr, CastExpr, NewExpr, TypeArgExpr, TaggedExpr, MatchesExpr,
-                 StreamExpr, AssignExpr>;
+                 InsideExpr, CallExpr, CastExpr, NewExpr, TypeArgExpr, TypeOpExpr, TaggedExpr,
+                 MatchesExpr, StreamExpr, AssignExpr>;
 
 struct Expr {
   ExprVariant node;
@@ -396,6 +405,8 @@ struct Expr {
 
   [[nodiscard]] SourceLoc EndLoc() const noexcept { return span.end; }
 };
+
+static_assert(sizeof(Expr) <= 144, "Expr must remain compact (<= 144 bytes)");
 
 // =============================================================================
 // 3. Event Controls & Statements (IEEE 1800-2023 §9, §10, §12)
@@ -421,7 +432,7 @@ struct EventControl {
 struct VarDecl {
   DataType type;
   std::string name;
-  std::vector<RangeDim> unpacked_dims;
+  CompactVector<RangeDim> unpacked_dims;
   ExprPtr init;
   AstRandQual rand_qual = AstRandQual::kNone;
   bool is_static = false;
@@ -454,32 +465,40 @@ enum class CaseKind : uint8_t {
   kCaseMatches,
 };
 
+/// IEEE 1800-2023 §12.5.3 decision qualifier on `case` / `casez` / `casex`.
+enum class CaseQualifier : uint8_t {
+  kNone = 0,
+  kUnique,
+  kUnique0,
+  kPriority,
+};
+
 struct EmptyStmt {};
 
 struct TypedefDecl;
 
 struct BlockStmt {
-  std::string label;
-  std::vector<std::unique_ptr<TypedefDecl>> local_typedefs;
-  std::vector<VarDecl> local_vars;
+  CompactString label;
+  CompactVector<std::unique_ptr<TypedefDecl>> local_typedefs;
+  CompactVector<VarDecl> local_vars;
   std::vector<StmtPtr> stmts;
 };
 
 struct ForkStmt {
-  std::string label;
+  CompactString label;
+  CompactVector<VarDecl> locals;
+  CompactVector<StmtPtr> branches;
   ForkJoinKind join_kind = ForkJoinKind::kJoin;
-  std::vector<VarDecl> locals;
-  std::vector<StmtPtr> branches;
 };
 
 struct AssignStmt {
-  AssignKind kind = AssignKind::kBlocking;
-  std::optional<BinaryOp> compound_op;  ///< Set for `+=`, `-=`, `&=`, etc.
   ExprPtr lhs;
   ExprPtr rhs;
-  ExprPtr intra_delay;                   ///< Optional `#d` in `a = #5 b;`.
-  ExprPtr intra_cycle_delay;             ///< Optional `##N` in `cb.a <= ##2 b;`.
-  std::optional<EventControl> intra_ev;  ///< Optional `@(...)` in `a <= @(posedge clk) b;`.
+  ExprPtr intra_delay;                     ///< Optional `#d` in `a = #5 b;`.
+  ExprPtr intra_cycle_delay;               ///< Optional `##N` in `cb.a <= ##2 b;`.
+  CompactOptional<EventControl> intra_ev;  ///< Optional `@(...)` in `a <= @(posedge clk) b;`.
+  AssignKind kind = AssignKind::kBlocking;
+  std::optional<BinaryOp> compound_op;  ///< Set for `+=`, `-=`, `&=`, etc.
 };
 
 struct ForceReleaseStmt {
@@ -494,6 +513,7 @@ struct ExprStmt {
 };
 
 struct IfStmt {
+  CaseQualifier qualifier = CaseQualifier::kNone;
   ExprPtr cond;
   StmtPtr then_branch;
   StmtPtr else_branch;
@@ -507,15 +527,16 @@ struct CaseItem {
 
 struct CaseStmt {
   CaseKind kind = CaseKind::kCase;
+  CaseQualifier qualifier = CaseQualifier::kNone;
   ExprPtr selector;
   std::vector<CaseItem> items;
 };
 
 struct ForStmt {
-  std::vector<VarDecl> init_vars;
-  std::vector<StmtPtr> init_stmts;
+  CompactVector<VarDecl> init_vars;
+  CompactVector<StmtPtr> init_stmts;
   ExprPtr cond;
-  std::vector<StmtPtr> step_stmts;
+  CompactVector<StmtPtr> step_stmts;
   StmtPtr body;
 };
 
@@ -580,12 +601,12 @@ struct ContinueStmt {};
 struct ImmediateAssertStmt {
   enum class Kind : uint8_t { kAssert, kAssume, kCover };
   enum class DeferKind : uint8_t { kImmediate, kObserved, kFinal };
-  Kind kind = Kind::kAssert;
-  DeferKind defer_kind = DeferKind::kImmediate;
-  std::string label;
+  CompactString label;
   ExprPtr cond;
   StmtPtr pass_stmt;
   StmtPtr fail_stmt;
+  Kind kind = Kind::kAssert;
+  DeferKind defer_kind = DeferKind::kImmediate;
 };
 
 using StmtVariant =
@@ -606,12 +627,24 @@ struct Stmt {
 // 4. Module / Interface / Package / Class Items
 // =============================================================================
 
+/// IEEE 1800-2023 §6.20.3 type parameter restriction (`parameter type enum|struct|...`).
+enum class TypeParamRestriction : uint8_t {
+  kNone = 0,
+  kEnum,
+  kStruct,
+  kUnion,
+  kClass,
+  kInterfaceClass,
+};
+
 struct ParamDecl {
   bool is_localparam = false;
   bool is_type_param = false;
+  bool has_default_type = false;
+  TypeParamRestriction type_restriction = TypeParamRestriction::kNone;
   DataType type;
   std::string name;
-  std::vector<RangeDim> unpacked_dims;
+  CompactVector<RangeDim> unpacked_dims;
   ExprPtr default_value;
   SourceLoc loc = SourceLoc::Unknown();
 };
@@ -620,7 +653,7 @@ struct PortDecl {
   PortDir dir = PortDir::kNone;
   DataType type;
   std::string name;
-  std::vector<RangeDim> unpacked_dims;
+  CompactVector<RangeDim> unpacked_dims;
   ExprPtr default_value;
   bool is_untyped = false;        ///< True for untyped `checker` formal arguments.
   bool has_explicit_dir = false;  ///< True if `input`/`output`/`inout`/`ref` appeared on this port.
@@ -630,10 +663,10 @@ struct PortDecl {
 struct TypedefDecl {
   DataType type;
   std::string name;
-  std::vector<RangeDim> unpacked_dims;
-  bool is_nettype = false;          ///< True for IEEE 1800-2023 §6.6.7 `nettype` declarations.
-  std::string nettype_resolve_fn;   ///< Optional `with [pkg::]resolve_fn` function name.
-  std::string nettype_resolve_pkg;  ///< Optional package qualifier on `resolve_fn`.
+  CompactVector<RangeDim> unpacked_dims;
+  bool is_nettype = false;            ///< True for IEEE 1800-2023 §6.6.7 `nettype` declarations.
+  CompactString nettype_resolve_fn;   ///< Optional `with [pkg::]resolve_fn` function name.
+  CompactString nettype_resolve_pkg;  ///< Optional package qualifier on `resolve_fn`.
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -643,12 +676,46 @@ struct ImportDecl {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+/// IEEE 1800-2023 §26.6 package export declaration (`export pkg::sym;`, `export pkg::*;`,
+/// `export *::*;`).
+struct PackageExportDecl {
+  std::string package_name;  ///< `"*"` for `export *::*;`.
+  std::string symbol_name;   ///< `"*"` for wildcard `export pkg::*;` / `export *::*;`.
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// IEEE 1800-2023 §10.11 net alias statement (`alias a = b [= c ...];`).
+struct AliasDecl {
+  CompactVector<ExprPtr> nets;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// IEEE 1800-2023 §16.15 `default disable iff expr;` declaration.
+struct DefaultDisableIffDecl {
+  ExprPtr cond;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// IEEE 1800-2023 §20.11 elaboration-time severity system task
+/// (`$fatal`/`$error`/`$warning`/`$info`).
+struct ElabSeverityDecl {
+  enum class Severity : uint8_t {
+    kFatal = 0,
+    kError = 1,
+    kWarning = 2,
+    kInfo = 3,
+  };
+  Severity severity = Severity::kError;
+  CompactVector<ExprPtr> args;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
 struct SubprogramArg {
   PortDir dir = PortDir::kInput;
   bool is_const = false;
   DataType type;
   std::string name;
-  std::vector<RangeDim> unpacked_dims;
+  CompactVector<RangeDim> unpacked_dims;
   ExprPtr default_value;
   SourceLoc loc = SourceLoc::Unknown();
 };
@@ -676,10 +743,10 @@ struct SubprogramDecl {
   OverrideSpecifiers override_specs{};
   DataType return_type;
   std::string name;
-  std::vector<SubprogramArg> args;
-  std::vector<TypedefDecl> local_typedefs;
-  std::vector<VarDecl> local_vars;
-  std::vector<StmtPtr> body;
+  CompactVector<SubprogramArg> args;
+  CompactVector<TypedefDecl> local_typedefs;
+  CompactVector<VarDecl> local_vars;
+  CompactVector<StmtPtr> body;
   SourceLoc loc = SourceLoc::Unknown();
   SourceSpan span{};
 
@@ -691,11 +758,11 @@ struct DpiImportDecl {
   bool is_task = false;
   bool is_context = false;
   bool is_pure = false;
-  std::string spec_string;  ///< DPI specification string (e.g., `"DPI-C"`, `"DPI"`).
-  std::string c_name;
+  CompactString spec_string;  ///< DPI specification string (e.g., `"DPI-C"`, `"DPI"`).
+  CompactString c_name;
   std::string sv_name;
   DataType return_type;
-  std::vector<SubprogramArg> args;
+  CompactVector<SubprogramArg> args;
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -826,6 +893,44 @@ struct BindDecl {
   std::string target_scope;                   ///< Module name or hierarchical instance path.
   std::vector<std::string> target_instances;  ///< Optional `: u0, u1` filter for module targets.
   ModuleInstDecl inst;                        ///< Bound module/checker/interface instantiation.
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// Single hierarchical parameter override entry inside a `defparam` statement (§23.10.1).
+struct DefparamOverride {
+  std::string target_path;
+  ExprPtr value;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// IEEE 1800-2023 §23.10.1 `defparam hier.path = expr [, ...];` module item.
+struct DefparamDecl {
+  std::vector<DefparamOverride> overrides;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// Single configuration rule inside a `config ... endconfig` block (IEEE 1800-2023 Clause 33).
+struct ConfigRuleDecl {
+  enum class Kind : uint8_t {
+    kDefaultLiblist,
+    kInstanceUse,
+    kInstanceLiblist,
+    kCellUse,
+    kCellLiblist,
+  };
+  Kind kind = Kind::kDefaultLiblist;
+  std::string target;
+  std::string use_lib;
+  std::string use_cell;
+  std::vector<std::string> liblist;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// IEEE 1800-2023 Clause 33 `config ... endconfig` top-level declaration.
+struct ConfigDecl {
+  std::string name;
+  std::vector<std::pair<std::string, std::string>> design_cells;
+  std::vector<ConfigRuleDecl> rules;
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -994,42 +1099,42 @@ struct AstCrossDecl {
 struct CovergroupDecl {
   std::string name;
   bool is_extends = false;  ///< True for IEEE 1800-2023 §19.3 `covergroup extends cg;`.
-  std::vector<SubprogramArg> args;
-  std::vector<SubprogramArg> sample_args;
-  std::optional<EventControl> event;
-  std::vector<AstCovOptionAssign> options;
-  std::vector<TypedefDecl> typedefs;
-  std::vector<SubprogramDecl> functions;
-  std::vector<AstCoverpointDecl> coverpoints;
-  std::vector<AstCrossDecl> crosses;
+  CompactVector<SubprogramArg> args;
+  CompactVector<SubprogramArg> sample_args;
+  CompactOptional<EventControl> event;
+  CompactVector<AstCovOptionAssign> options;
+  CompactVector<TypedefDecl> typedefs;
+  CompactVector<SubprogramDecl> functions;
+  CompactVector<AstCoverpointDecl> coverpoints;
+  CompactVector<AstCrossDecl> crosses;
   SourceLoc loc = SourceLoc::Unknown();
 };
 
 /// Base or implemented interface class reference (`extends A, B#(T)` / `implements I1, I2#(T)`).
 struct ClassBaseRef {
   std::string name;
-  std::vector<ClassParamArg> param_args;
+  CompactVector<ClassParamArg> param_args;
   SourceLoc loc = SourceLoc::Unknown();
 };
 
 struct ClassDecl {
   std::string name;
-  std::string base_name;
-  std::vector<ClassParamArg> base_param_args;
+  CompactString base_name;
+  CompactVector<ClassParamArg> base_param_args;
   bool is_virtual = false;
   bool is_interface_class = false;
   OverrideSpecifiers override_specs{};
-  std::vector<ClassBaseRef> extra_bases;
-  std::vector<ClassBaseRef> implements_list;
-  std::vector<ImportDecl> imports;
-  std::vector<ParamDecl> params;
-  std::vector<ParamDecl> local_params;
-  std::vector<TypedefDecl> typedefs;
-  std::vector<VarDecl> fields;
-  std::vector<SubprogramDecl> methods;
-  std::vector<ConstraintDecl> constraints;
-  std::vector<CovergroupDecl> covergroups;
-  std::vector<ClassDecl> nested_classes;
+  CompactVector<ClassBaseRef> extra_bases;
+  CompactVector<ClassBaseRef> implements_list;
+  CompactVector<ImportDecl> imports;
+  CompactVector<ParamDecl> params;
+  CompactVector<ParamDecl> local_params;
+  CompactVector<TypedefDecl> typedefs;
+  CompactVector<VarDecl> fields;
+  CompactVector<SubprogramDecl> methods;
+  CompactVector<ConstraintDecl> constraints;
+  CompactVector<CovergroupDecl> covergroups;
+  CompactVector<ClassDecl> nested_classes;
   SourceLoc loc = SourceLoc::Unknown();
   SourceSpan span{};
 
@@ -1144,13 +1249,13 @@ enum class SvaImplicationKind : uint8_t {
 };
 
 struct SvaPropertyExpr {
-  std::optional<EventControl> clock_event;
+  CompactOptional<EventControl> clock_event;
   ExprPtr disable_iff;
-  std::string ref_name;  ///< Non-empty when invoking a named `property` / `sequence`.
-  std::vector<ExprPtr> ref_args;
+  CompactString ref_name;  ///< Non-empty when invoking a named `property` / `sequence`.
+  CompactVector<ExprPtr> ref_args;
   SvaImplicationKind implication = SvaImplicationKind::kNone;
-  std::vector<SvaSeqStep> antecedent;
-  std::vector<SvaSeqStep> consequent;
+  CompactVector<SvaSeqStep> antecedent;
+  CompactVector<SvaSeqStep> consequent;
   SvaPropExprPtr root_prop;  ///< Full recursive IEEE 1800 §16.12 property AST.
   SvaSeqExprPtr root_seq;    ///< Full recursive IEEE 1800 §16.9 sequence AST (for `sequence`).
 };
@@ -1158,8 +1263,8 @@ struct SvaPropertyExpr {
 struct SvaNamedDecl {
   bool is_sequence = false;  ///< `true` = `sequence`, `false` = `property`.
   std::string name;
-  std::vector<std::string> formal_args;
-  std::vector<VarDecl> local_vars;  ///< Sequence/property local variables (§16.10).
+  CompactVector<std::string> formal_args;
+  CompactVector<VarDecl> local_vars;  ///< Sequence/property local variables (§16.10).
   SvaPropertyExpr body;
   SourceLoc loc = SourceLoc::Unknown();
 };
@@ -1167,7 +1272,7 @@ struct SvaNamedDecl {
 struct ConcurrentAssertDecl {
   enum class Kind : uint8_t { kAssert, kAssume, kCover, kRestrict };
   Kind kind = Kind::kAssert;
-  std::string label;
+  CompactString label;
   SvaPropertyExpr prop;
   StmtPtr pass_stmt;
   StmtPtr fail_stmt;
@@ -1175,15 +1280,19 @@ struct ConcurrentAssertDecl {
 };
 
 using ModuleItemVariant =
-    std::variant<ParamDecl, VarDecl, TypedefDecl, ImportDecl, SubprogramDecl, DpiImportDecl,
+    std::variant<ParamDecl, VarDecl, TypedefDecl, ImportDecl, PackageExportDecl, AliasDecl,
+                 DefaultDisableIffDecl, ElabSeverityDecl, SubprogramDecl, DpiImportDecl,
                  ProcessDecl, ContinuousAssignDecl, GateInstDecl, ModuleInstDecl, BindDecl,
-                 GenvarDecl, GenerateIfDecl, GenerateForDecl, ModportDecl, ClockingDecl, ClassDecl,
-                 ConstraintDecl, CovergroupDecl, SvaNamedDecl, ConcurrentAssertDecl>;
+                 DefparamDecl, GenvarDecl, GenerateIfDecl, GenerateForDecl, ModportDecl,
+                 ClockingDecl, ClassDecl, ConstraintDecl, CovergroupDecl, SvaNamedDecl,
+                 ConcurrentAssertDecl>;
 
 struct ModuleItem {
   ModuleItemVariant node;
   SourceLoc loc = SourceLoc::Unknown();
 };
+
+static_assert(sizeof(ModuleItem) <= 288, "ModuleItem must remain compact (<= 288 bytes)");
 
 struct ModuleDecl {
   bool is_interface = false;
@@ -1192,6 +1301,7 @@ struct ModuleDecl {
   bool is_primitive = false;  ///< True for IEEE 1800-2023 §29 User-Defined Primitive (`primitive`).
   bool is_nested = false;
   bool is_automatic = false;  ///< True when declared `module/interface/program automatic`.
+  bool is_extern = false;  ///< True for IEEE 1800-2023 §23.2.1 `extern module/interface/program`.
   std::string name;
   std::vector<ParamDecl> params;
   std::vector<PortDecl> ports;
@@ -1215,9 +1325,11 @@ struct PackageDecl {
 /// Top-level parsed compilation unit.
 struct CompilationUnit {
   Timescale timescale{};
+  std::string default_nettype = "wire";  ///< Active IEEE 1800 §22.8 `` `default_nettype ``.
   std::vector<PackageDecl> packages;
   std::vector<ModuleDecl> modules;     ///< Includes `module`, `interface`, and `program`.
   std::vector<ModuleItem> unit_items;  ///< `$unit` typedefs, classes, imports, DPI decls.
+  std::vector<ConfigDecl> configs;     ///< Clause 33 `config ... endconfig` declarations.
 };
 
 }  // namespace sv::syntax

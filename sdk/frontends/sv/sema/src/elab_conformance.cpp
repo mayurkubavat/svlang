@@ -14,6 +14,8 @@
 #include <vector>
 
 #include "sv/base/format.hpp"
+#include "sv/sema/design_index.hpp"
+#include "sv/sema/type_resolver.hpp"
 
 namespace sv::sema::detail {
 
@@ -242,6 +244,11 @@ Status ValidateNewItems(const std::vector<ModuleItem>& items,
           } else if constexpr (std::is_same_v<T, ContinuousAssignDecl>) {
             SV_RETURN_IF_ERROR(ValidateNewExpr(node.lhs.get(), false, emit_error));
             return ValidateNewExpr(node.rhs.get(), false, emit_error);
+          } else if constexpr (std::is_same_v<T, AliasDecl>) {
+            for (const ExprPtr& net : node.nets) {
+              SV_RETURN_IF_ERROR(ValidateNewExpr(net.get(), false, emit_error));
+            }
+            return OkStatus();
           } else if constexpr (std::is_same_v<T, ProcessDecl>) {
             return ValidateNewStmt(node.body.get(), emit_error);
           } else if constexpr (std::is_same_v<T, SubprogramDecl>) {
@@ -1394,11 +1401,516 @@ Status ValidateImplicitStaticUnit(const CompilationUnit& unit,
   return OkStatus();
 }
 
+// =============================================================================
+// 6. IEEE 1800-2012 §8.26 Interface Class Conformance (E3019) &
+//    IEEE 1800-2005 §8.18 Local/Protected Member Access Control (E3020)
+// =============================================================================
+
+Status ValidateInterfaceClassConformance(const DesignIndex& index,
+                                         const EmitConformanceCodedErrorFn& emit_coded) {
+  for (const ClassSymbol& cls : index.Classes()) {
+    if (cls.decl == nullptr) {
+      continue;
+    }
+    if (cls.enclosing_kind == ScopeKind::kPackage) {
+      if (const PackageSymbol* pkg = index.GetPackage(cls.enclosing_id);
+          pkg != nullptr && pkg->name == "std") {
+        continue;
+      }
+    }
+
+    if (cls.is_interface_class) {
+      // (a) IEEE 1800-2012 §8.26.1: interface class may contain only pure virtual methods,
+      // typedefs, and parameters/localparams.
+      for (const VarDecl& f : cls.decl->fields) {
+        SV_RETURN_IF_ERROR(emit_coded(
+            DiagnosticCode::kElabInterfaceClassConformance,
+            sv::Format("interface class '{}' cannot declare data property '{}' (IEEE 1800-2023 "
+                       "§8.26.1)",
+                       cls.name, f.name),
+            f.loc));
+      }
+      for (const SubprogramDecl& m : cls.decl->methods) {
+        if (!m.is_pure || !m.is_virtual) {
+          SV_RETURN_IF_ERROR(emit_coded(
+              DiagnosticCode::kElabInterfaceClassConformance,
+              sv::Format("method '{}' in interface class '{}' must be declared 'pure virtual' "
+                         "(IEEE 1800-2023 §8.26.1)",
+                         m.name, cls.name),
+              m.loc));
+        }
+      }
+      for (const ConstraintDecl& c : cls.decl->constraints) {
+        SV_RETURN_IF_ERROR(emit_coded(
+            DiagnosticCode::kElabInterfaceClassConformance,
+            sv::Format("interface class '{}' cannot declare constraint '{}' (IEEE 1800-2023 "
+                       "§8.26.1)",
+                       cls.name, c.name),
+            c.loc));
+      }
+      for (const CovergroupDecl& cg : cls.decl->covergroups) {
+        SV_RETURN_IF_ERROR(emit_coded(
+            DiagnosticCode::kElabInterfaceClassConformance,
+            sv::Format("interface class '{}' cannot declare covergroup '{}' (IEEE 1800-2023 "
+                       "§8.26.1)",
+                       cls.name, cg.name),
+            cg.loc));
+      }
+      // (c) IEEE 1800-2012 §8.26.3: interface class cannot use `implements` and can only
+      // `extends` other interface classes.
+      if (!cls.decl->implements_list.empty()) {
+        SV_RETURN_IF_ERROR(emit_coded(
+            DiagnosticCode::kElabInterfaceClassConformance,
+            sv::Format("interface class '{}' cannot use 'implements'; use 'extends' (IEEE "
+                       "1800-2023 §8.26.3)",
+                       cls.name),
+            cls.loc));
+      }
+      for (const uint32_t bid : index.DirectBaseClasses(cls.id)) {
+        if (const ClassSymbol* base = index.GetClass(bid);
+            base != nullptr && !base->is_interface_class) {
+          SV_RETURN_IF_ERROR(emit_coded(
+              DiagnosticCode::kElabInterfaceClassConformance,
+              sv::Format("interface class '{}' cannot extend non-interface class '{}' (IEEE "
+                         "1800-2023 §8.26.3)",
+                         cls.name, base->name),
+              cls.loc));
+        }
+      }
+      continue;
+    }
+
+    // (c) Non-interface class cannot `extends` an interface class and cannot `implements` a
+    // non-interface class.
+    for (const uint32_t bid : index.DirectBaseClasses(cls.id)) {
+      if (const ClassSymbol* base = index.GetClass(bid);
+          base != nullptr && base->is_interface_class) {
+        SV_RETURN_IF_ERROR(emit_coded(
+            DiagnosticCode::kElabInterfaceClassConformance,
+            sv::Format("class '{}' cannot 'extends' interface class '{}'; use 'implements' (IEEE "
+                       "1800-2023 §8.26.2)",
+                       cls.name, base->name),
+            cls.loc));
+      }
+    }
+    for (const uint32_t iid : index.DirectImplementedInterfaces(cls.id)) {
+      if (const ClassSymbol* iface = index.GetClass(iid);
+          iface != nullptr && !iface->is_interface_class) {
+        SV_RETURN_IF_ERROR(emit_coded(
+            DiagnosticCode::kElabInterfaceClassConformance,
+            sv::Format("class '{}' cannot 'implements' non-interface class '{}' (IEEE 1800-2023 "
+                       "§8.26.2)",
+                       cls.name, iface->name),
+            cls.loc));
+      }
+    }
+
+    // (b) IEEE 1800-2012 §8.26.2: non-abstract class implementing interface classes must implement
+    // every transitive pure virtual method.
+    if (!cls.is_virtual) {
+      const std::vector<uint32_t> ifaces = index.ImplementedInterfaces(cls.id);
+      if (!ifaces.empty()) {
+        std::unordered_set<std::string_view> implemented_methods;
+        auto collect_impls = [&](uint32_t cid) {
+          const ClassSymbol* c = index.GetClass(cid);
+          if (c == nullptr || c->is_interface_class) {
+            return;
+          }
+          for (const uint32_t mid : c->method_ids) {
+            if (const SubprogramSymbol* ms = index.GetSubprogram(mid);
+                ms != nullptr && !ms->is_pure) {
+              implemented_methods.insert(ms->name);
+            }
+          }
+        };
+        collect_impls(cls.id);
+        for (const uint32_t bid : index.BaseClasses(cls.id)) {
+          collect_impls(bid);
+        }
+        for (const uint32_t iid : ifaces) {
+          const ClassSymbol* ic = index.GetClass(iid);
+          if (ic == nullptr || !ic->is_interface_class) {
+            continue;
+          }
+          for (const uint32_t mid : ic->method_ids) {
+            if (const SubprogramSymbol* req = index.GetSubprogram(mid);
+                req != nullptr && req->is_pure && !implemented_methods.contains(req->name)) {
+              SV_RETURN_IF_ERROR(emit_coded(
+                  DiagnosticCode::kElabInterfaceClassConformance,
+                  sv::Format("non-abstract class '{}' must implement pure virtual method '{}' from "
+                             "interface class '{}' (IEEE 1800-2023 §8.26.2)",
+                             cls.name, req->name, ic->name),
+                  cls.loc));
+            }
+          }
+        }
+      }
+    }
+  }
+  return OkStatus();
+}
+
+Status ValidateClassMemberAccess(const CompilationUnit& unit, const DesignIndex& index,
+                                 const TypeResolver& resolver,
+                                 const EmitConformanceCodedErrorFn& emit_coded) {
+  std::unordered_map<const ClassDecl*, uint32_t> class_by_decl;
+  class_by_decl.reserve(index.Classes().size());
+  for (const ClassSymbol& c : index.Classes()) {
+    if (c.decl != nullptr) {
+      class_by_decl.emplace(c.decl, c.id);
+    }
+  }
+  std::unordered_map<const SubprogramDecl*, uint32_t> sub_by_decl;
+  sub_by_decl.reserve(index.Subprograms().size());
+  for (const SubprogramSymbol& s : index.Subprograms()) {
+    if (s.decl != nullptr) {
+      sub_by_decl.emplace(s.decl, s.id);
+    }
+    if (s.impl_decl != nullptr) {
+      sub_by_decl.emplace(s.impl_decl, s.id);
+    }
+  }
+
+  auto check_member_vis = [&](const ClassMemberResult& mr, std::string_view member_name,
+                              uint32_t caller_cid, SourceLoc loc) -> Status {
+    bool is_local = false;
+    bool is_protected = false;
+    if (mr.kind == ClassMemberResult::Kind::kField && mr.field != nullptr) {
+      is_local = mr.field->is_local;
+      is_protected = mr.field->is_protected;
+    } else if (mr.kind == ClassMemberResult::Kind::kMethod && mr.method != nullptr) {
+      is_local = mr.method->is_local;
+      is_protected = mr.method->is_protected;
+    } else {
+      return OkStatus();
+    }
+    if (!is_local && !is_protected) {
+      return OkStatus();
+    }
+    const uint32_t owner_cid = mr.owner_class_id;
+    const ClassSymbol* owner_cls = index.GetClass(owner_cid);
+    const std::string_view owner_name =
+        owner_cls != nullptr ? std::string_view(owner_cls->name) : std::string_view("<class>");
+    if (is_local) {
+      if (caller_cid != owner_cid) {
+        return emit_coded(
+            DiagnosticCode::kElabAccessViolation,
+            sv::Format("cannot access 'local' member '{}' of class '{}' from outside its "
+                       "declaring class (IEEE 1800-2023 §8.18)",
+                       member_name, owner_name),
+            loc);
+      }
+      return OkStatus();
+    }
+    if (caller_cid == kInvalidSymbolId ||
+        (caller_cid != owner_cid && !index.InheritsFrom(caller_cid, owner_cid))) {
+      return emit_coded(
+          DiagnosticCode::kElabAccessViolation,
+          sv::Format("cannot access 'protected' member '{}' of class '{}' from unrelated scope "
+                     "(IEEE 1800-2023 §8.18)",
+                     member_name, owner_name),
+          loc);
+    }
+    return OkStatus();
+  };
+
+  auto is_local_or_arg = [](std::string_view name, const ScopeContext& ctx) noexcept -> bool {
+    if (ctx.local_vars.contains(std::string(name))) {
+      return true;
+    }
+    if (ctx.subprogram_decl != nullptr) {
+      for (const VarDecl& lv : ctx.subprogram_decl->local_vars) {
+        if (lv.name == name) {
+          return true;
+        }
+      }
+      for (const SubprogramArg& arg : ctx.subprogram_decl->args) {
+        if (arg.name == name) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  auto walk_expr = [&](const Expr* e, const ScopeContext& ctx, auto& self) -> Status {
+    if (e == nullptr) {
+      return OkStatus();
+    }
+    return std::visit(
+        [&](const auto& node) -> Status {
+          using T = std::decay_t<decltype(node)>;
+          if constexpr (std::is_same_v<T, MemberExpr>) {
+            SV_RETURN_IF_ERROR(self(node.base.get(), ctx, self));
+            if (node.base != nullptr) {
+              const ExprTypeResult base_res = resolver.TypeOf(*node.base, ctx);
+              if (base_res.class_sym != nullptr && base_res.unpacked_dims.empty()) {
+                const ClassMemberResult mr = index.FindMember(base_res.class_sym->id, node.member,
+                                                              /*include_inherited=*/true);
+                SV_RETURN_IF_ERROR(check_member_vis(mr, node.member, ctx.class_id, e->loc));
+              }
+            }
+          } else if constexpr (std::is_same_v<T, IdentExpr>) {
+            if (!node.package_scope.empty() && node.package_scope != "local") {
+              if (const ClassSymbol* cls = index.FindClass(node.package_scope, ctx);
+                  cls != nullptr) {
+                const ClassMemberResult mr =
+                    index.FindMember(cls->id, node.name, /*include_inherited=*/true);
+                SV_RETURN_IF_ERROR(check_member_vis(mr, node.name, ctx.class_id, e->loc));
+              }
+            } else if (!node.scope_chain.empty()) {
+              std::string qname;
+              for (size_t i = 0; i < node.scope_chain.size(); ++i) {
+                if (i > 0u) {
+                  qname += "::";
+                }
+                qname += node.scope_chain[i].name;
+              }
+              if (const ClassSymbol* cls = index.FindClass(qname, ctx); cls != nullptr) {
+                const ClassMemberResult mr =
+                    index.FindMember(cls->id, node.name, /*include_inherited=*/true);
+                SV_RETURN_IF_ERROR(check_member_vis(mr, node.name, ctx.class_id, e->loc));
+              }
+            } else if (ctx.class_id != kInvalidSymbolId && !is_local_or_arg(node.name, ctx)) {
+              const ClassMemberResult mr =
+                  index.FindMember(ctx.class_id, node.name, /*include_inherited=*/true);
+              if (mr && mr.owner_class_id != ctx.class_id) {
+                SV_RETURN_IF_ERROR(check_member_vis(mr, node.name, ctx.class_id, e->loc));
+              }
+            }
+          } else if constexpr (std::is_same_v<T, IndexExpr>) {
+            SV_RETURN_IF_ERROR(self(node.base.get(), ctx, self));
+            SV_RETURN_IF_ERROR(self(node.index.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, SliceExpr>) {
+            SV_RETURN_IF_ERROR(self(node.base.get(), ctx, self));
+            SV_RETURN_IF_ERROR(self(node.lhs.get(), ctx, self));
+            SV_RETURN_IF_ERROR(self(node.rhs.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+            SV_RETURN_IF_ERROR(self(node.operand.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+            SV_RETURN_IF_ERROR(self(node.lhs.get(), ctx, self));
+            SV_RETURN_IF_ERROR(self(node.rhs.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, TernaryExpr>) {
+            SV_RETURN_IF_ERROR(self(node.cond.get(), ctx, self));
+            SV_RETURN_IF_ERROR(self(node.then_expr.get(), ctx, self));
+            SV_RETURN_IF_ERROR(self(node.else_expr.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, CallExpr>) {
+            SV_RETURN_IF_ERROR(self(node.callee.get(), ctx, self));
+            for (const ExprPtr& arg : node.args) {
+              SV_RETURN_IF_ERROR(self(arg.get(), ctx, self));
+            }
+            SV_RETURN_IF_ERROR(self(node.array_with_expr.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, CastExpr>) {
+            SV_RETURN_IF_ERROR(self(node.operand.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, AssignExpr>) {
+            SV_RETURN_IF_ERROR(self(node.lhs.get(), ctx, self));
+            SV_RETURN_IF_ERROR(self(node.rhs.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, ConcatExpr>) {
+            for (const ExprPtr& el : node.elements) {
+              SV_RETURN_IF_ERROR(self(el.get(), ctx, self));
+            }
+          } else if constexpr (std::is_same_v<T, ReplicateExpr>) {
+            SV_RETURN_IF_ERROR(self(node.count.get(), ctx, self));
+            for (const ExprPtr& el : node.elements) {
+              SV_RETURN_IF_ERROR(self(el.get(), ctx, self));
+            }
+          } else if constexpr (std::is_same_v<T, InsideExpr>) {
+            SV_RETURN_IF_ERROR(self(node.value.get(), ctx, self));
+            for (const InsideRange& r : node.ranges) {
+              SV_RETURN_IF_ERROR(self(r.low.get(), ctx, self));
+              SV_RETURN_IF_ERROR(self(r.high.get(), ctx, self));
+            }
+          } else if constexpr (std::is_same_v<T, NewExpr>) {
+            SV_RETURN_IF_ERROR(self(node.array_size.get(), ctx, self));
+            for (const ExprPtr& arg : node.args) {
+              SV_RETURN_IF_ERROR(self(arg.get(), ctx, self));
+            }
+          }
+          return OkStatus();
+        },
+        e->node);
+  };
+
+  auto walk_stmt = [&](const Stmt* s, const ScopeContext& ctx, auto& self) -> Status {
+    if (s == nullptr) {
+      return OkStatus();
+    }
+    return std::visit(
+        [&](const auto& node) -> Status {
+          using T = std::decay_t<decltype(node)>;
+          if constexpr (std::is_same_v<T, BlockStmt>) {
+            ScopeContext inner = ctx;
+            for (const VarDecl& lv : node.local_vars) {
+              SV_RETURN_IF_ERROR(walk_expr(lv.init.get(), inner, walk_expr));
+              inner.local_vars.insert_or_assign(lv.name, &lv);
+            }
+            for (const StmtPtr& st : node.stmts) {
+              SV_RETURN_IF_ERROR(self(st.get(), inner, self));
+            }
+          } else if constexpr (std::is_same_v<T, ForkStmt>) {
+            ScopeContext inner = ctx;
+            for (const VarDecl& lv : node.locals) {
+              SV_RETURN_IF_ERROR(walk_expr(lv.init.get(), inner, walk_expr));
+              inner.local_vars.insert_or_assign(lv.name, &lv);
+            }
+            for (const StmtPtr& br : node.branches) {
+              SV_RETURN_IF_ERROR(self(br.get(), inner, self));
+            }
+          } else if constexpr (std::is_same_v<T, AssignStmt>) {
+            SV_RETURN_IF_ERROR(walk_expr(node.lhs.get(), ctx, walk_expr));
+            SV_RETURN_IF_ERROR(walk_expr(node.rhs.get(), ctx, walk_expr));
+          } else if constexpr (std::is_same_v<T, ExprStmt>) {
+            SV_RETURN_IF_ERROR(walk_expr(node.expr.get(), ctx, walk_expr));
+          } else if constexpr (std::is_same_v<T, IfStmt>) {
+            SV_RETURN_IF_ERROR(walk_expr(node.cond.get(), ctx, walk_expr));
+            SV_RETURN_IF_ERROR(self(node.then_branch.get(), ctx, self));
+            SV_RETURN_IF_ERROR(self(node.else_branch.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, CaseStmt>) {
+            SV_RETURN_IF_ERROR(walk_expr(node.selector.get(), ctx, walk_expr));
+            for (const CaseItem& ci : node.items) {
+              for (const ExprPtr& pat : ci.patterns) {
+                SV_RETURN_IF_ERROR(walk_expr(pat.get(), ctx, walk_expr));
+              }
+              SV_RETURN_IF_ERROR(self(ci.body.get(), ctx, self));
+            }
+          } else if constexpr (std::is_same_v<T, ForStmt>) {
+            ScopeContext inner = ctx;
+            for (const VarDecl& iv : node.init_vars) {
+              SV_RETURN_IF_ERROR(walk_expr(iv.init.get(), inner, walk_expr));
+              inner.local_vars.insert_or_assign(iv.name, &iv);
+            }
+            for (const StmtPtr& st : node.init_stmts) {
+              SV_RETURN_IF_ERROR(self(st.get(), inner, self));
+            }
+            SV_RETURN_IF_ERROR(walk_expr(node.cond.get(), inner, walk_expr));
+            for (const StmtPtr& st : node.step_stmts) {
+              SV_RETURN_IF_ERROR(self(st.get(), inner, self));
+            }
+            SV_RETURN_IF_ERROR(self(node.body.get(), inner, self));
+          } else if constexpr (std::is_same_v<T, ForeachStmt>) {
+            SV_RETURN_IF_ERROR(walk_expr(node.array_expr.get(), ctx, walk_expr));
+            SV_RETURN_IF_ERROR(self(node.body.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, WhileStmt>) {
+            SV_RETURN_IF_ERROR(walk_expr(node.cond.get(), ctx, walk_expr));
+            SV_RETURN_IF_ERROR(self(node.body.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, RepeatStmt>) {
+            SV_RETURN_IF_ERROR(walk_expr(node.count.get(), ctx, walk_expr));
+            SV_RETURN_IF_ERROR(self(node.body.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, ForeverStmt> || std::is_same_v<T, DelayStmt> ||
+                               std::is_same_v<T, EventCtrlStmt> || std::is_same_v<T, WaitStmt> ||
+                               std::is_same_v<T, CycleDelayStmt>) {
+            SV_RETURN_IF_ERROR(self(node.body.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, ReturnStmt>) {
+            SV_RETURN_IF_ERROR(walk_expr(node.value.get(), ctx, walk_expr));
+          } else if constexpr (std::is_same_v<T, ImmediateAssertStmt>) {
+            SV_RETURN_IF_ERROR(walk_expr(node.cond.get(), ctx, walk_expr));
+            SV_RETURN_IF_ERROR(self(node.pass_stmt.get(), ctx, self));
+            SV_RETURN_IF_ERROR(self(node.fail_stmt.get(), ctx, self));
+          }
+          return OkStatus();
+        },
+        s->node);
+  };
+
+  auto walk_sub = [&](const SubprogramDecl& sub, ScopeContext ctx) -> Status {
+    if (const auto sit = sub_by_decl.find(&sub); sit != sub_by_decl.end()) {
+      if (const SubprogramSymbol* sym = index.GetSubprogram(sit->second); sym != nullptr) {
+        ctx.subprogram_id = sym->id;
+        if (sym->owner_kind == ScopeKind::kClass) {
+          ctx = resolver.MakeClassScope(sym->owner_id);
+          ctx.subprogram_id = sym->id;
+        }
+      }
+    }
+    ctx.subprogram_decl = &sub;
+    for (const VarDecl& lv : sub.local_vars) {
+      SV_RETURN_IF_ERROR(walk_expr(lv.init.get(), ctx, walk_expr));
+    }
+    for (const StmtPtr& st : sub.body) {
+      SV_RETURN_IF_ERROR(walk_stmt(st.get(), ctx, walk_stmt));
+    }
+    return OkStatus();
+  };
+
+  auto walk_class = [&](const ClassDecl& cls, auto& self) -> Status {
+    ScopeContext cls_ctx;
+    if (const auto cit = class_by_decl.find(&cls); cit != class_by_decl.end()) {
+      cls_ctx = resolver.MakeClassScope(cit->second);
+    }
+    for (const VarDecl& f : cls.fields) {
+      SV_RETURN_IF_ERROR(walk_expr(f.init.get(), cls_ctx, walk_expr));
+    }
+    for (const SubprogramDecl& m : cls.methods) {
+      SV_RETURN_IF_ERROR(walk_sub(m, cls_ctx));
+    }
+    for (const ClassDecl& nested : cls.nested_classes) {
+      SV_RETURN_IF_ERROR(self(nested, self));
+    }
+    return OkStatus();
+  };
+
+  auto walk_items = [&](const std::vector<ModuleItem>& items, const ScopeContext& ctx,
+                        auto& self) -> Status {
+    for (const ModuleItem& item : items) {
+      Status st = std::visit(
+          [&](const auto& node) -> Status {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, VarDecl>) {
+              return walk_expr(node.init.get(), ctx, walk_expr);
+            } else if constexpr (std::is_same_v<T, ContinuousAssignDecl>) {
+              SV_RETURN_IF_ERROR(walk_expr(node.lhs.get(), ctx, walk_expr));
+              return walk_expr(node.rhs.get(), ctx, walk_expr);
+            } else if constexpr (std::is_same_v<T, ProcessDecl>) {
+              return walk_stmt(node.body.get(), ctx, walk_stmt);
+            } else if constexpr (std::is_same_v<T, SubprogramDecl>) {
+              return walk_sub(node, ctx);
+            } else if constexpr (std::is_same_v<T, ClassDecl>) {
+              return walk_class(node, walk_class);
+            } else if constexpr (std::is_same_v<T, GenerateIfDecl>) {
+              SV_RETURN_IF_ERROR(self(node.then_items, ctx, self));
+              return self(node.else_items, ctx, self);
+            } else if constexpr (std::is_same_v<T, GenerateForDecl>) {
+              return self(node.body_items, ctx, self);
+            }
+            return OkStatus();
+          },
+          item.node);
+      SV_RETURN_IF_ERROR(st);
+    }
+    return OkStatus();
+  };
+
+  SV_RETURN_IF_ERROR(walk_items(unit.unit_items, ScopeContext{}, walk_items));
+  for (const PackageDecl& pkg : unit.packages) {
+    ScopeContext pctx;
+    if (const PackageSymbol* ps = index.FindPackage(pkg.name); ps != nullptr) {
+      pctx = resolver.MakePackageScope(ps->id);
+    }
+    SV_RETURN_IF_ERROR(walk_items(pkg.items, pctx, walk_items));
+  }
+  for (const ModuleDecl& mod : unit.modules) {
+    ScopeContext mctx;
+    if (const ModuleSymbol* ms = index.FindModule(mod.name); ms != nullptr) {
+      mctx = resolver.MakeModuleScope(ms->id);
+    }
+    SV_RETURN_IF_ERROR(walk_items(mod.items, mctx, walk_items));
+  }
+  return OkStatus();
+}
+
 }  // namespace
 
 Status ValidateUnitConformanceSemantics(
     const CompilationUnit& unit, const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
-    const ElabScopeEnv& unit_scope, const EmitConformanceErrorFn& emit_error) {
+    const ElabScopeEnv& unit_scope, const EmitConformanceErrorFn& emit_error,
+    const EmitConformanceCodedErrorFn& emit_coded) {
+  const EmitConformanceCodedErrorFn coded_fn =
+      emit_coded ? emit_coded
+                 : EmitConformanceCodedErrorFn(
+                       [&](DiagnosticCode /*code*/, std::string msg, SourceLoc loc) -> Status {
+                         return emit_error(std::move(msg), loc);
+                       });
+
   // 1. IEEE 1800-2023 §8.7 `new` expression context across all scopes.
   SV_RETURN_IF_ERROR(ValidateNewItems(unit.unit_items, emit_error));
   for (const PackageDecl& pkg : unit.packages) {
@@ -1411,6 +1923,15 @@ Status ValidateUnitConformanceSemantics(
   // 2. IEEE 1800-2023 OOP override specifiers, inheritance cycles, `new(default)`,
   //    `covergroup extends`, and out-of-block constraint specifier parity.
   SV_RETURN_IF_ERROR(ValidateOopAndOverrides(unit, emit_error));
+
+  // 2b. IEEE 1800-2012 §8.26 interface class conformance (E3019) &
+  //     IEEE 1800-2005 §8.18 local/protected member access control (E3020).
+  {
+    const DesignIndex index = DesignIndex::Build(unit);
+    const TypeResolver resolver(index);
+    SV_RETURN_IF_ERROR(ValidateInterfaceClassConformance(index, coded_fn));
+    SV_RETURN_IF_ERROR(ValidateClassMemberAccess(unit, index, resolver, coded_fn));
+  }
 
   // 3. IEEE 1800-2023 Clause 35 DPI-C import/export validation.
   SV_RETURN_IF_ERROR(ValidateDpiScope(unit.unit_items, emit_error));
@@ -1430,8 +1951,493 @@ Status ValidateUnitConformanceSemantics(
   return OkStatus();
 }
 
-Status ValidateInstanceConformanceSemantics(const ElaboratedInstance& inst,
-                                            const EmitConformanceErrorFn& emit_error) {
+namespace {
+
+// =============================================================================
+// 7. Structured Semantic Warnings: Port Width Mismatch (§23.3.3.2) & Shadowing (§23.9)
+// =============================================================================
+
+bool IsCheckableIntegralSignal(const ElaboratedSignal& sig) noexcept {
+  if (sig.is_untyped || !sig.unpacked_dims.empty() || sig.type.is_user_nettype) {
+    return false;
+  }
+  if (sig.type.net_kind == NetKind::kInterconnect) {
+    return false;
+  }
+  switch (sig.type.kind) {
+    case BaseTypeKind::kLogic:
+    case BaseTypeKind::kBit:
+    case BaseTypeKind::kInt:
+    case BaseTypeKind::kInteger:
+    case BaseTypeKind::kShortint:
+    case BaseTypeKind::kLongint:
+    case BaseTypeKind::kByte:
+    case BaseTypeKind::kTime:
+    case BaseTypeKind::kEnum:
+    case BaseTypeKind::kStructPacked:
+    case BaseTypeKind::kUnionPacked:
+      return sig.type.is_packed && sig.type.width > 0u;
+    default:
+      return false;
+  }
+}
+
+std::optional<uint32_t> ParsePlainDecimalU32(std::string_view s) noexcept {
+  if (s.empty()) {
+    return std::nullopt;
+  }
+  uint64_t val = 0;
+  bool any_digit = false;
+  for (const char ch : s) {
+    if (ch == '_') {
+      continue;
+    }
+    if (ch < '0' || ch > '9') {
+      return std::nullopt;
+    }
+    any_digit = true;
+    val = val * 10u + static_cast<uint64_t>(ch - '0');
+    if (val > 0xFFFF'FFFFu) {
+      return std::nullopt;
+    }
+  }
+  if (!any_digit) {
+    return std::nullopt;
+  }
+  return static_cast<uint32_t>(val);
+}
+
+const ElaboratedSignal* LookupParentSignal(
+    std::string_view name,
+    const std::unordered_map<std::string, const ElaboratedSignal*>& parent_sigs,
+    std::string_view gen_prefix) {
+  if (!gen_prefix.empty()) {
+    std::string scoped;
+    scoped.reserve(gen_prefix.size() + 1u + name.size());
+    scoped.append(gen_prefix);
+    scoped.push_back('.');
+    scoped.append(name);
+    if (const auto sit = parent_sigs.find(scoped); sit != parent_sigs.end()) {
+      return sit->second;
+    }
+  }
+  if (const auto sit = parent_sigs.find(std::string(name)); sit != parent_sigs.end()) {
+    return sit->second;
+  }
+  return nullptr;
+}
+
+std::optional<uint32_t> InferPortConnExprWidth(
+    const Expr* e, const std::unordered_map<std::string, const ElaboratedSignal*>& parent_sigs,
+    std::string_view gen_prefix) {
+  if (e == nullptr) {
+    return std::nullopt;
+  }
+  if (const auto* id = BareIdentOf(e); id != nullptr) {
+    const ElaboratedSignal* sig = LookupParentSignal(id->name, parent_sigs, gen_prefix);
+    if (sig != nullptr && IsCheckableIntegralSignal(*sig)) {
+      return sig->type.width;
+    }
+    return std::nullopt;
+  }
+  if (const auto* lit = std::get_if<IntLiteralExpr>(&e->node); lit != nullptr) {
+    // Only multi-bit explicitly sized literals (e.g. `8'hFF`, `4'b0`) are flagged; unsized
+    // literals (`'0`, `'1`, `0`, `1`) and 1-bit scalar tie-offs (`1'b0`, `1'b1`) size implicitly.
+    const size_t tick = lit->raw.find('\'');
+    if (tick == std::string::npos || tick == 0u) {
+      return std::nullopt;
+    }
+    const auto w = ParsePlainDecimalU32(std::string_view(lit->raw).substr(0, tick));
+    if (w.has_value() && *w > 1u) {
+      return w;
+    }
+    return std::nullopt;
+  }
+  if (const auto* sl = std::get_if<SliceExpr>(&e->node); sl != nullptr) {
+    if (sl->kind == SliceKind::kIndexedPlus || sl->kind == SliceKind::kIndexedMinus) {
+      if (sl->rhs != nullptr) {
+        if (const auto* rlit = std::get_if<IntLiteralExpr>(&sl->rhs->node); rlit != nullptr) {
+          const auto w = ParsePlainDecimalU32(rlit->raw);
+          if (w.has_value() && *w > 0u) {
+            return w;
+          }
+        }
+      }
+      return std::nullopt;
+    }
+    if (const auto* base_id = BareIdentOf(sl->base.get()); base_id != nullptr) {
+      const ElaboratedSignal* bsig = LookupParentSignal(base_id->name, parent_sigs, gen_prefix);
+      if (bsig != nullptr && IsCheckableIntegralSignal(*bsig) &&
+          bsig->type.packed_elem_width == 0u && sl->lhs != nullptr && sl->rhs != nullptr) {
+        const auto* llit = std::get_if<IntLiteralExpr>(&sl->lhs->node);
+        const auto* rlit = std::get_if<IntLiteralExpr>(&sl->rhs->node);
+        if (llit != nullptr && rlit != nullptr) {
+          const auto hi = ParsePlainDecimalU32(llit->raw);
+          const auto lo = ParsePlainDecimalU32(rlit->raw);
+          if (hi.has_value() && lo.has_value()) {
+            return (*hi >= *lo) ? (*hi - *lo + 1u) : (*lo - *hi + 1u);
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto* ix = std::get_if<IndexExpr>(&e->node); ix != nullptr) {
+    if (const auto* base_id = BareIdentOf(ix->base.get()); base_id != nullptr) {
+      const ElaboratedSignal* bsig = LookupParentSignal(base_id->name, parent_sigs, gen_prefix);
+      if (bsig != nullptr && IsCheckableIntegralSignal(*bsig) &&
+          bsig->type.packed_elem_width == 0u) {
+        return 1u;
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto* cat = std::get_if<ConcatExpr>(&e->node);
+      cat != nullptr && !cat->elements.empty()) {
+    uint64_t total = 0;
+    for (const ExprPtr& el : cat->elements) {
+      const auto ew = InferPortConnExprWidth(el.get(), parent_sigs, gen_prefix);
+      if (!ew.has_value()) {
+        return std::nullopt;
+      }
+      total += *ew;
+      if (total > 0xFFFF'FFFFu) {
+        return std::nullopt;
+      }
+    }
+    return static_cast<uint32_t>(total);
+  }
+  return std::nullopt;
+}
+
+void CheckChildPortWidthMismatches(
+    const ElaboratedInstance& parent, const ElaboratedInstance& child,
+    const std::unordered_map<std::string, const ElaboratedSignal*>& parent_sigs,
+    const EmitConformanceWarningFn& emit_warning,
+    std::unordered_set<std::string>& reported_port_warns) {
+  if (!emit_warning || child.inst_ast == nullptr || child.decl == nullptr ||
+      child.decl->is_primitive || child.is_interface || child.is_checker ||
+      child.array_elem_index.has_value()) {
+    return;
+  }
+  std::unordered_map<std::string_view, const ElaboratedSignal*> child_ports;
+  child_ports.reserve(child.ports.size());
+  for (const ElaboratedSignal& p : child.ports) {
+    child_ports.emplace(p.name, &p);
+  }
+  const std::string_view gen_prefix =
+      (child.gen_ctx != nullptr) ? std::string_view(child.gen_ctx->prefix) : std::string_view{};
+  size_t pos_idx = 0;
+  for (const NamedConn& nc : child.inst_ast->port_conns) {
+    if (nc.is_wildcard) {
+      continue;
+    }
+    const ElaboratedSignal* port = nullptr;
+    if (!nc.port_name.empty()) {
+      if (const auto pit = child_ports.find(nc.port_name); pit != child_ports.end()) {
+        port = pit->second;
+      }
+    } else {
+      if (pos_idx < child.ports.size()) {
+        port = &child.ports[pos_idx];
+      }
+      ++pos_idx;
+    }
+    if (nc.is_unconnected || nc.expr == nullptr || port == nullptr ||
+        !IsCheckableIntegralSignal(*port)) {
+      continue;
+    }
+    const std::optional<uint32_t> actual_w =
+        InferPortConnExprWidth(nc.expr.get(), parent_sigs, gen_prefix);
+    if (!actual_w.has_value() || *actual_w == port->type.width) {
+      continue;
+    }
+    const SourceLoc wloc = nc.expr->loc.IsKnown() ? nc.expr->loc : child.inst_ast->loc;
+    const std::string warn_key =
+        sv::Format("{}:{}:{}:{}:{}:{}:{}", parent.module_name, child.inst_name, port->name,
+                   port->type.width, *actual_w, wloc.file, wloc.line);
+    if (!reported_port_warns.insert(warn_key).second) {
+      continue;
+    }
+    emit_warning(
+        DiagnosticCode::kWarnPortWidthMismatch,
+        sv::Format("port '{}' of instance '{}' ({}) has width {}, but connected expression has "
+                   "width {} (IEEE 1800-2023 §23.3.3.2)",
+                   port->name, child.inst_name, child.module_name, port->type.width, *actual_w),
+        wloc, static_cast<uint32_t>(port->name.size()));
+  }
+}
+
+void CheckShadowedStmtDecls(const Stmt* s, const std::unordered_set<std::string>& mod_sig_names,
+                            std::string_view module_name,
+                            const EmitConformanceWarningFn& emit_warning) {
+  if (s == nullptr || !emit_warning) {
+    return;
+  }
+  auto check_var = [&](const VarDecl& lv) {
+    if (!lv.name.empty() && mod_sig_names.contains(lv.name)) {
+      emit_warning(
+          DiagnosticCode::kWarnShadowedDecl,
+          sv::Format("local variable '{}' shadows module-level declaration of the same name in "
+                     "'{}' (IEEE 1800-2023 §23.9)",
+                     lv.name, module_name),
+          lv.loc, static_cast<uint32_t>(lv.name.size()));
+    }
+  };
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, BlockStmt>) {
+          for (const VarDecl& lv : node.local_vars) {
+            check_var(lv);
+          }
+          for (const StmtPtr& sub : node.stmts) {
+            CheckShadowedStmtDecls(sub.get(), mod_sig_names, module_name, emit_warning);
+          }
+        } else if constexpr (std::is_same_v<T, ForkStmt>) {
+          for (const VarDecl& lv : node.locals) {
+            check_var(lv);
+          }
+          for (const StmtPtr& br : node.branches) {
+            CheckShadowedStmtDecls(br.get(), mod_sig_names, module_name, emit_warning);
+          }
+        } else if constexpr (std::is_same_v<T, IfStmt>) {
+          CheckShadowedStmtDecls(node.then_branch.get(), mod_sig_names, module_name, emit_warning);
+          CheckShadowedStmtDecls(node.else_branch.get(), mod_sig_names, module_name, emit_warning);
+        } else if constexpr (std::is_same_v<T, CaseStmt>) {
+          for (const CaseItem& ci : node.items) {
+            CheckShadowedStmtDecls(ci.body.get(), mod_sig_names, module_name, emit_warning);
+          }
+        } else if constexpr (std::is_same_v<T, ForStmt>) {
+          for (const VarDecl& iv : node.init_vars) {
+            check_var(iv);
+          }
+          CheckShadowedStmtDecls(node.body.get(), mod_sig_names, module_name, emit_warning);
+        } else if constexpr (std::is_same_v<T, ForeachStmt> || std::is_same_v<T, WhileStmt> ||
+                             std::is_same_v<T, RepeatStmt> || std::is_same_v<T, ForeverStmt> ||
+                             std::is_same_v<T, DelayStmt> || std::is_same_v<T, EventCtrlStmt> ||
+                             std::is_same_v<T, WaitStmt> || std::is_same_v<T, CycleDelayStmt>) {
+          CheckShadowedStmtDecls(node.body.get(), mod_sig_names, module_name, emit_warning);
+        } else if constexpr (std::is_same_v<T, ImmediateAssertStmt>) {
+          CheckShadowedStmtDecls(node.pass_stmt.get(), mod_sig_names, module_name, emit_warning);
+          CheckShadowedStmtDecls(node.fail_stmt.get(), mod_sig_names, module_name, emit_warning);
+        }
+      },
+      s->node);
+}
+
+Status ValidateDefaultNettypeNoneInstance(const ElaboratedInstance& inst,
+                                          const EmitConformanceCodedErrorFn& emit_coded) {
+  if (inst.is_interface || inst.is_program || inst.is_checker ||
+      (inst.decl != nullptr && (inst.decl->is_primitive || inst.decl->is_extern))) {
+    return OkStatus();
+  }
+  std::unordered_set<std::string_view> declared;
+  declared.reserve(inst.ports.size() + inst.signals.size() + inst.params.size() +
+                   inst.enum_constants.size() + inst.children.size() + 16u);
+  for (const ElaboratedSignal& p : inst.ports) {
+    declared.insert(p.name);
+  }
+  for (const ElaboratedSignal& s : inst.signals) {
+    declared.insert(s.name);
+    if (const size_t dot = s.name.rfind('.'); dot != std::string::npos) {
+      declared.insert(std::string_view(s.name).substr(dot + 1u));
+    }
+  }
+  for (const auto& [k, _] : inst.params) {
+    declared.insert(k);
+  }
+  for (const auto& [k, _] : inst.array_params) {
+    declared.insert(k);
+  }
+  for (const auto& [k, _] : inst.aggregate_params) {
+    declared.insert(k);
+  }
+  for (const auto& [k, _] : inst.enum_constants) {
+    declared.insert(k);
+  }
+  for (const SubprogramDecl* sub : inst.subprograms) {
+    if (sub != nullptr) {
+      declared.insert(sub->name);
+    }
+  }
+  for (const ClockingDecl* cb : inst.clockings) {
+    if (cb != nullptr && !cb->name.empty()) {
+      declared.insert(cb->name);
+    }
+  }
+  for (const ElaboratedInstance& ch : inst.children) {
+    declared.insert(ch.inst_name);
+    if (const size_t br = ch.inst_name.find('['); br != std::string::npos) {
+      declared.insert(std::string_view(ch.inst_name).substr(0, br));
+    }
+    if (const size_t dot = ch.inst_name.rfind('.'); dot != std::string::npos) {
+      declared.insert(std::string_view(ch.inst_name).substr(dot + 1u));
+    }
+  }
+  if (inst.decl != nullptr) {
+    for (const ModuleItem& item : inst.decl->items) {
+      if (const auto* gv = std::get_if<GenvarDecl>(&item.node); gv != nullptr) {
+        for (const std::string& gname : gv->names) {
+          declared.insert(gname);
+        }
+      }
+    }
+  }
+
+  auto is_known = [&](std::string_view name, const GenerateContext* gctx) -> bool {
+    if (declared.contains(name)) {
+      return true;
+    }
+    if (gctx != nullptr) {
+      const std::string key(name);
+      if (gctx->params.contains(key) || gctx->array_params.contains(key) ||
+          gctx->aggregate_params.contains(key)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto check_net_expr = [&](const Expr* e, const GenerateContext* gctx, SourceLoc fallback_loc,
+                            auto& self) -> Status {
+    if (e == nullptr) {
+      return OkStatus();
+    }
+    return std::visit(
+        [&](const auto& node) -> Status {
+          using T = std::decay_t<decltype(node)>;
+          if constexpr (std::is_same_v<T, IdentExpr>) {
+            if (node.package_scope.empty() && node.scope_chain.empty() && !node.name.empty() &&
+                node.name[0] != '$' && !is_known(node.name, gctx)) {
+              return emit_coded(
+                  DiagnosticCode::kElabDefaultNettypeNone,
+                  sv::Format("implicit net '{}' is not allowed when `default_nettype is 'none' "
+                             "(IEEE 1800-2023 §22.8)",
+                             node.name),
+                  e->loc.IsKnown() ? e->loc : fallback_loc);
+            }
+          } else if constexpr (std::is_same_v<T, IndexExpr>) {
+            return self(node.base.get(), gctx, fallback_loc, self);
+          } else if constexpr (std::is_same_v<T, SliceExpr>) {
+            return self(node.base.get(), gctx, fallback_loc, self);
+          } else if constexpr (std::is_same_v<T, MemberExpr>) {
+            return self(node.base.get(), gctx, fallback_loc, self);
+          } else if constexpr (std::is_same_v<T, ConcatExpr>) {
+            for (const ExprPtr& el : node.elements) {
+              SV_RETURN_IF_ERROR(self(el.get(), gctx, fallback_loc, self));
+            }
+          } else if constexpr (std::is_same_v<T, ReplicateExpr>) {
+            for (const ExprPtr& el : node.elements) {
+              SV_RETURN_IF_ERROR(self(el.get(), gctx, fallback_loc, self));
+            }
+          }
+          return OkStatus();
+        },
+        e->node);
+  };
+
+  for (size_t i = 0; i < inst.assigns.size(); ++i) {
+    const ContinuousAssignDecl* ca = inst.assigns[i];
+    if (ca == nullptr) {
+      continue;
+    }
+    const GenerateContext* gctx =
+        (i < inst.assign_gen_ctxs.size()) ? inst.assign_gen_ctxs[i].get() : nullptr;
+    SV_RETURN_IF_ERROR(check_net_expr(ca->lhs.get(), gctx, ca->loc, check_net_expr));
+  }
+  for (const AliasDecl* al : inst.aliases) {
+    if (al == nullptr) {
+      continue;
+    }
+    for (const ExprPtr& net : al->nets) {
+      SV_RETURN_IF_ERROR(check_net_expr(net.get(), nullptr, al->loc, check_net_expr));
+    }
+  }
+  for (size_t i = 0; i < inst.gates.size(); ++i) {
+    const GateInstDecl* g = inst.gates[i];
+    if (g == nullptr) {
+      continue;
+    }
+    const GenerateContext* gctx =
+        (i < inst.gate_gen_ctxs.size()) ? inst.gate_gen_ctxs[i].get() : nullptr;
+    for (const ExprPtr& term : g->terminals) {
+      SV_RETURN_IF_ERROR(check_net_expr(term.get(), gctx, g->loc, check_net_expr));
+    }
+  }
+  for (const ElaboratedInstance& child : inst.children) {
+    if (child.inst_ast == nullptr) {
+      continue;
+    }
+    const GenerateContext* gctx = child.gen_ctx.get();
+    for (const NamedConn& nc : child.inst_ast->port_conns) {
+      if (nc.is_wildcard || nc.is_unconnected) {
+        continue;
+      }
+      if (nc.expr != nullptr) {
+        SV_RETURN_IF_ERROR(
+            check_net_expr(nc.expr.get(), gctx, child.inst_ast->loc, check_net_expr));
+      } else if (!nc.port_name.empty() && !is_known(nc.port_name, gctx)) {
+        SV_RETURN_IF_ERROR(emit_coded(
+            DiagnosticCode::kElabDefaultNettypeNone,
+            sv::Format("implicit net '{}' in port connection is not allowed when `default_nettype "
+                       "is 'none' (IEEE 1800-2023 §22.8)",
+                       nc.port_name),
+            child.inst_ast->loc));
+      }
+    }
+  }
+  return OkStatus();
+}
+
+Status ValidateInstanceConformanceSemanticsRec(
+    const ElaboratedInstance& inst, const EmitConformanceErrorFn& emit_error,
+    const EmitConformanceWarningFn& emit_warning, std::string_view default_nettype,
+    const EmitConformanceCodedErrorFn& emit_coded,
+    std::unordered_set<const CanonicalInstanceBody*>& validated_bodies,
+    std::unordered_set<std::string>& reported_port_warns) {
+  const CanonicalInstanceBody* body_ptr = inst.canonical_body.get();
+  const bool same_children =
+      (body_ptr != nullptr && inst.children.size() == body_ptr->child_specs.size());
+
+  std::unordered_map<std::string, const ElaboratedSignal*> parent_sigs;
+  if (emit_warning && !inst.children.empty()) {
+    parent_sigs.reserve(inst.ports.size() + inst.signals.size());
+    for (const ElaboratedSignal& p : inst.ports) {
+      parent_sigs.insert_or_assign(p.name, &p);
+    }
+    for (const ElaboratedSignal& s : inst.signals) {
+      parent_sigs.insert_or_assign(s.name, &s);
+    }
+  }
+
+  if (same_children && validated_bodies.contains(body_ptr)) {
+    for (const ElaboratedInstance& child : inst.children) {
+      if (emit_warning) {
+        CheckChildPortWidthMismatches(inst, child, parent_sigs, emit_warning, reported_port_warns);
+      }
+      SV_RETURN_IF_ERROR(ValidateInstanceConformanceSemanticsRec(
+          child, emit_error, emit_warning, default_nettype, emit_coded, validated_bodies,
+          reported_port_warns));
+    }
+    return OkStatus();
+  }
+
+  bool emitted_local = false;
+  const EmitConformanceErrorFn tracked_emit = [&](std::string msg, SourceLoc loc) -> Status {
+    emitted_local = true;
+    return emit_error(std::move(msg), loc);
+  };
+
+  if (default_nettype == "none") {
+    const EmitConformanceCodedErrorFn tracked_coded = [&](DiagnosticCode code, std::string msg,
+                                                          SourceLoc loc) -> Status {
+      emitted_local = true;
+      return emit_coded(code, std::move(msg), loc);
+    };
+    SV_RETURN_IF_ERROR(ValidateDefaultNettypeNoneInstance(inst, tracked_coded));
+  }
+
   // Map signal/port name -> optional user-defined nettype name (`std::nullopt` for built-in nets).
   std::unordered_map<std::string, std::optional<std::string>> sig_nettypes;
   auto record_sig = [&](const ElaboratedSignal& s) {
@@ -1466,7 +2472,7 @@ Status ValidateInstanceConformanceSemantics(const ElaboratedInstance& inst,
           const auto it1 = sig_nettypes.find(id1->name);
           if (it0 != sig_nettypes.end() && it1 != sig_nettypes.end() &&
               it0->second != it1->second) {
-            SV_RETURN_IF_ERROR(emit_error(
+            SV_RETURN_IF_ERROR(tracked_emit(
                 sv::Format("bidirectional switch '{}' terminals must have matching nettypes", gw),
                 g->loc));
           }
@@ -1480,7 +2486,7 @@ Status ValidateInstanceConformanceSemantics(const ElaboratedInstance& inst,
         }
         if (const auto it = sig_nettypes.find(id->name); it != sig_nettypes.end()) {
           if (const std::optional<std::string>& udnt = it->second; udnt.has_value()) {
-            SV_RETURN_IF_ERROR(emit_error(
+            SV_RETURN_IF_ERROR(tracked_emit(
                 sv::Format("gate '{}' terminal cannot connect to user-defined nettype '{}'", gw,
                            *udnt),
                 term->loc));
@@ -1500,7 +2506,7 @@ Status ValidateInstanceConformanceSemantics(const ElaboratedInstance& inst,
         }
         if (const auto it = sig_nettypes.find(id->name); it != sig_nettypes.end()) {
           if (const std::optional<std::string>& udnt = it->second; udnt.has_value()) {
-            SV_RETURN_IF_ERROR(emit_error(
+            SV_RETURN_IF_ERROR(tracked_emit(
                 sv::Format("UDP '{}' terminal cannot connect to user-defined nettype '{}'",
                            child.module_name, *udnt),
                 nc.expr->loc));
@@ -1508,7 +2514,31 @@ Status ValidateInstanceConformanceSemantics(const ElaboratedInstance& inst,
         }
       }
     }
-    SV_RETURN_IF_ERROR(ValidateInstanceConformanceSemantics(child, emit_error));
+    if (emit_warning) {
+      CheckChildPortWidthMismatches(inst, child, parent_sigs, emit_warning, reported_port_warns);
+    }
+    SV_RETURN_IF_ERROR(
+        ValidateInstanceConformanceSemanticsRec(child, emit_error, emit_warning, default_nettype,
+                                                emit_coded, validated_bodies, reported_port_warns));
+  }
+
+  // IEEE 1800-2023 §23.9: Warn when a procedural local variable shadows a module-level signal/port.
+  if (emit_warning && !inst.processes.empty()) {
+    std::unordered_set<std::string> mod_sig_names;
+    mod_sig_names.reserve(inst.ports.size() + inst.signals.size());
+    for (const ElaboratedSignal& p : inst.ports) {
+      mod_sig_names.insert(p.name);
+    }
+    for (const ElaboratedSignal& s : inst.signals) {
+      if (s.gen_ctx == nullptr) {
+        mod_sig_names.insert(s.name);
+      }
+    }
+    for (const ProcessDecl* proc : inst.processes) {
+      if (proc != nullptr) {
+        CheckShadowedStmtDecls(proc->body.get(), mod_sig_names, inst.module_name, emit_warning);
+      }
+    }
   }
 
   // Sensitivity-list undeclared identifier check & IEEE 1800-2023 §6.5 variable driver checks.
@@ -1590,8 +2620,8 @@ Status ValidateInstanceConformanceSemantics(const ElaboratedInstance& inst,
             continue;
           }
           SV_RETURN_IF_ERROR(
-              emit_error(sv::Format("undeclared identifier '{}' in sensitivity list", id->name),
-                         base != nullptr ? base->loc : proc->loc));
+              tracked_emit(sv::Format("undeclared identifier '{}' in sensitivity list", id->name),
+                           base != nullptr ? base->loc : proc->loc));
         }
       }
     }
@@ -1609,11 +2639,11 @@ Status ValidateInstanceConformanceSemantics(const ElaboratedInstance& inst,
           bare != nullptr && var_names.contains(bare->name)) {
         const uint32_t cnt = ++whole_cont_drivers[bare->name];
         if (cnt == 2u) {
-          SV_RETURN_IF_ERROR(
-              emit_error(sv::Format("cannot have multiple continuous assignments to variable '{}' "
-                                    "(IEEE 1800-2023 §6.5)",
-                                    bare->name),
-                         ca->loc));
+          SV_RETURN_IF_ERROR(tracked_emit(
+              sv::Format("cannot have multiple continuous assignments to variable '{}' "
+                         "(IEEE 1800-2023 §6.5)",
+                         bare->name),
+              ca->loc));
         }
         whole_cont_driven.insert(bare->name);
         any_cont_driven.insert(bare->name);
@@ -1642,7 +2672,7 @@ Status ValidateInstanceConformanceSemantics(const ElaboratedInstance& inst,
                     ((bare_lhs != nullptr && any_cont_driven.contains(base->name)) ||
                      whole_cont_driven.contains(base->name));
                 if (overlaps && reported_mixed.insert(base->name).second) {
-                  SV_RETURN_IF_ERROR(emit_error(
+                  SV_RETURN_IF_ERROR(tracked_emit(
                       sv::Format("cannot mix continuous and procedural assignments to variable "
                                  "'{}' (IEEE 1800-2023 §6.5)",
                                  base->name),
@@ -1704,7 +2734,29 @@ Status ValidateInstanceConformanceSemantics(const ElaboratedInstance& inst,
       }
     }
   }
+  if (same_children && !emitted_local) {
+    validated_bodies.insert(body_ptr);
+  }
   return OkStatus();
+}
+
+}  // namespace
+
+Status ValidateInstanceConformanceSemantics(const ElaboratedInstance& inst,
+                                            const EmitConformanceErrorFn& emit_error,
+                                            const EmitConformanceWarningFn& emit_warning,
+                                            std::string_view default_nettype,
+                                            const EmitConformanceCodedErrorFn& emit_coded) {
+  const EmitConformanceCodedErrorFn coded_fn =
+      emit_coded ? emit_coded
+                 : EmitConformanceCodedErrorFn(
+                       [&](DiagnosticCode /*code*/, std::string msg, SourceLoc loc) -> Status {
+                         return emit_error(std::move(msg), loc);
+                       });
+  std::unordered_set<const CanonicalInstanceBody*> validated_bodies;
+  std::unordered_set<std::string> reported_port_warns;
+  return ValidateInstanceConformanceSemanticsRec(inst, emit_error, emit_warning, default_nettype,
+                                                 coded_fn, validated_bodies, reported_port_warns);
 }
 
 }  // namespace sv::sema::detail

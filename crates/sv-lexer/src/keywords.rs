@@ -266,8 +266,8 @@ mod tests {
     }
 }
 
-/// The keyword sets `begin_keywords can select (IEEE 1800-2023 22.14).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The keyword sets `` `begin_keywords `` can select (IEEE 1800-2023 Clause 22.14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeywordVersion {
     /// IEEE 1364-1995 (Verilog-1995).
     V1364_1995,
@@ -290,7 +290,60 @@ pub enum KeywordVersion {
 }
 
 impl KeywordVersion {
-    /// Parses the string of a `begin_keywords directive, without quotes.
+    /// Every IEEE 1364 / IEEE 1800 keyword version in table order.
+    pub const ALL: [Self; 9] = [
+        Self::V1364_1995,
+        Self::V1364_2001,
+        Self::V1364_2001NoConfig,
+        Self::V1364_2005,
+        Self::V1800_2005,
+        Self::V1800_2009,
+        Self::V1800_2012,
+        Self::V1800_2017,
+        Self::V1800_2023,
+    ];
+
+    /// Zero-based index into [`crate::EDITIONS`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::V1364_1995 => 0,
+            Self::V1364_2001 => 1,
+            Self::V1364_2001NoConfig => 2,
+            Self::V1364_2005 => 3,
+            Self::V1800_2005 => 4,
+            Self::V1800_2009 => 5,
+            Self::V1800_2012 => 6,
+            Self::V1800_2017 => 7,
+            Self::V1800_2023 => 8,
+        }
+    }
+
+    /// Single-bit mask identifying this edition inside [`crate::EditionPolicy`].
+    pub const fn bit(self) -> u16 {
+        1u16 << self.index()
+    }
+
+    /// Official IEEE 1800 Clause 22.14 version specifier string (without quotes).
+    pub const fn specifier(self) -> &'static str {
+        match self {
+            Self::V1364_1995 => "1364-1995",
+            Self::V1364_2001 => "1364-2001",
+            Self::V1364_2001NoConfig => "1364-2001-noconfig",
+            Self::V1364_2005 => "1364-2005",
+            Self::V1800_2005 => "1800-2005",
+            Self::V1800_2009 => "1800-2009",
+            Self::V1800_2012 => "1800-2012",
+            Self::V1800_2017 => "1800-2017",
+            Self::V1800_2023 => "1800-2023",
+        }
+    }
+
+    /// Static [`crate::EditionDescriptor`] for this version.
+    pub const fn descriptor(self) -> &'static crate::EditionDescriptor {
+        crate::edition_descriptor(self)
+    }
+
+    /// Parses the string of a `` `begin_keywords `` directive, without quotes.
     pub fn from_specifier(s: &str) -> Option<Self> {
         Some(match s {
             "1364-1995" => Self::V1364_1995,
@@ -307,6 +360,13 @@ impl KeywordVersion {
     }
 }
 
+impl std::fmt::Display for KeywordVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.specifier())
+    }
+}
+
+#[cfg(feature = "edition-1364")]
 const V1995: &[&str] = &[
     "always",
     "and",
@@ -412,9 +472,11 @@ const V1995: &[&str] = &[
     "xor",
 ];
 
+#[cfg(feature = "edition-1364")]
 const V2001_CONFIG: &[&str] =
     &["cell", "config", "design", "endconfig", "incdir", "include", "instance", "liblist", "library", "use"];
 
+#[cfg(feature = "edition-1364")]
 const V2001_REST: &[&str] = &[
     "automatic",
     "endgenerate",
@@ -429,6 +491,7 @@ const V2001_REST: &[&str] = &[
     "unsigned",
 ];
 
+#[cfg(feature = "edition-2005")]
 const V2009_NEW: &[&str] = &[
     "accept_on",
     "checker",
@@ -455,24 +518,54 @@ const V2009_NEW: &[&str] = &[
     "weak",
 ];
 
+#[cfg(any(feature = "edition-2005", feature = "edition-2009"))]
 const V2012_NEW: &[&str] = &["implements", "interconnect", "nettype", "soft"];
 
-/// Whether `word` is a keyword under `version`.
+#[cfg(feature = "edition-1364")]
+fn is_verilog_keyword(word: &str, with_config: bool, uwire: bool) -> bool {
+    V1995.contains(&word)
+        || V2001_REST.contains(&word)
+        || (with_config && V2001_CONFIG.contains(&word))
+        || (uwire && word == "uwire")
+}
+
+/// Whether `word` is a reserved keyword under `version`.
+///
+/// Editions disabled at compile time via Cargo `edition-*` features return `false`.
 pub fn is_keyword_in(version: KeywordVersion, word: &str) -> bool {
     use KeywordVersion::*;
-    let verilog = |with_config: bool, uwire: bool| {
-        V1995.contains(&word)
-            || V2001_REST.contains(&word)
-            || (with_config && V2001_CONFIG.contains(&word))
-            || (uwire && word == "uwire")
-    };
     match version {
+        #[cfg(feature = "edition-1364")]
         V1364_1995 => V1995.contains(&word),
-        V1364_2001 => verilog(true, false),
-        V1364_2001NoConfig => verilog(false, false),
-        V1364_2005 => verilog(true, true),
+        #[cfg(feature = "edition-1364")]
+        V1364_2001 => is_verilog_keyword(word, true, false),
+        #[cfg(feature = "edition-1364")]
+        V1364_2001NoConfig => is_verilog_keyword(word, false, false),
+        #[cfg(feature = "edition-1364")]
+        V1364_2005 => is_verilog_keyword(word, true, true),
+        #[cfg(not(feature = "edition-1364"))]
+        V1364_1995 | V1364_2001 | V1364_2001NoConfig | V1364_2005 => false,
+
+        #[cfg(feature = "edition-2005")]
         V1800_2005 => is_keyword(word) && !V2009_NEW.contains(&word) && !V2012_NEW.contains(&word),
+        #[cfg(not(feature = "edition-2005"))]
+        V1800_2005 => false,
+
+        #[cfg(feature = "edition-2009")]
         V1800_2009 => is_keyword(word) && !V2012_NEW.contains(&word),
-        V1800_2012 | V1800_2017 | V1800_2023 => is_keyword(word),
+        #[cfg(not(feature = "edition-2009"))]
+        V1800_2009 => false,
+
+        #[cfg(feature = "edition-2012")]
+        V1800_2012 => is_keyword(word),
+        #[cfg(not(feature = "edition-2012"))]
+        V1800_2012 => false,
+
+        #[cfg(feature = "edition-2017")]
+        V1800_2017 => is_keyword(word),
+        #[cfg(not(feature = "edition-2017"))]
+        V1800_2017 => false,
+
+        V1800_2023 => is_keyword(word),
     }
 }

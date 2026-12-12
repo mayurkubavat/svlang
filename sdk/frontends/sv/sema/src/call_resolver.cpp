@@ -63,10 +63,13 @@ CallBinding TypeResolver::BindBuiltinMethod(const ExprTypeResult& base_res,
       return cb;
     }
     if (method_name == "find" || method_name == "find_first" || method_name == "find_last" ||
-        method_name == "find_index" || method_name == "unique" || method_name == "min" ||
-        method_name == "max") {
+        method_name == "find_index" || method_name == "find_first_index" ||
+        method_name == "find_last_index" || method_name == "unique" ||
+        method_name == "unique_index" || method_name == "min" || method_name == "max" ||
+        method_name == "map") {
       cb.is_bound = true;
-      if (method_name == "find_index") {
+      if (method_name == "find_index" || method_name == "find_first_index" ||
+          method_name == "find_last_index" || method_name == "unique_index") {
         cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kInt, 32, true, false);
         cb.return_type_name = "int";
       } else {
@@ -190,9 +193,12 @@ CallBinding TypeResolver::BindSystemCall(std::string_view sys_name) const {
   } else if (sys_name == "$time" || sys_name == "$stime") {
     cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kTime, 64, false, true);
     cb.return_type_name = "time";
-  } else if (sys_name == "$sformatf" || sys_name == "$psprintf") {
+  } else if (sys_name == "$sformatf" || sys_name == "$psprintf" || sys_name == "$typename") {
     cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kString, 64, false, false);
     cb.return_type_name = "string";
+  } else if (sys_name == "$inferred_clock" || sys_name == "$inferred_disable") {
+    cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kLogic, 1, false, true);
+    cb.return_type_name = "logic";
   } else {
     cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kVoid, 0, false, false);
     cb.return_type_name = "void";
@@ -307,10 +313,39 @@ CallBinding TypeResolver::BindCall(const syntax::CallExpr& call, const ScopeCont
       const ClassMemberResult mr =
           index_.FindMember(base_res.class_sym->id, me->member, /*include_inherited=*/true);
       if (mr.kind == ClassMemberResult::Kind::kMethod && mr.method != nullptr) {
-        const ScopeContext oc = MakeClassScope(mr.owner_class_id);
+        ScopeContext oc = MakeClassScope(mr.owner_class_id);
+        if (base_res.ast_type != nullptr && !base_res.ast_type->class_param_args.empty()) {
+          oc.type_param_bindings =
+              BindClassTypeArgs(*base_res.class_sym, base_res.ast_type->class_param_args, ctx);
+        }
         return BindResolvedSubprogram(*mr.method, base_res.class_sym,
                                       base_res.class_sym->name + "::" + me->member, ctx, oc);
       }
+    }
+
+    if (!base_res.unpacked_dims.empty() && me->member == "map" && call.has_array_with &&
+        call.array_with_expr != nullptr) {
+      CallBinding cb;
+      cb.is_bound = true;
+      cb.is_builtin_method = true;
+      cb.formatted_callee = base_res.type_name + ".map";
+      syntax::VarDecl iter_var;
+      iter_var.name = call.array_with_iter.empty() ? "item" : call.array_with_iter.Str();
+      iter_var.type.kind = base_res.type.kind;
+      iter_var.type.is_signed = base_res.type.is_signed;
+      iter_var.type.explicit_unsigned = !base_res.type.is_signed;
+      iter_var.type.is_shortreal = base_res.type.is_shortreal;
+      iter_var.type.type_name = base_res.type.type_name;
+      ScopeContext map_ctx = ctx;
+      map_ctx.local_vars.insert_or_assign(iter_var.name, &iter_var);
+      if (const ExprTypeResult mapped = TypeOf(*call.array_with_expr, map_ctx); mapped.is_valid) {
+        cb.return_type = mapped.type;
+        cb.return_type_name = mapped.type_name;
+      } else {
+        cb.return_type = base_res.type;
+        cb.return_type_name = base_res.type_name;
+      }
+      return cb;
     }
 
     if (const CallBinding bi = BindBuiltinMethod(base_res, me->member); bi.is_bound) {

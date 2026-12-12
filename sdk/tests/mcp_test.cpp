@@ -857,7 +857,7 @@ void TestMcpSdcMbistAndRdlOverlayExplain() {
           R"({"graph_id":{},"path":"/soc_csr/CTRL/en","schema":"rdl.field","property":"reset"})",
           EscapeForTestJson(*graph_id)));
   TEST_CHECK(exp_rdl.find(R"("isError":false)") != std::string::npos);
-  TEST_CHECK(ExtractStructured(exp_rdl).find("1") != std::string::npos);
+  TEST_CHECK(ExtractStructured(exp_rdl).find('1') != std::string::npos);
 
   (void)CallTool(srv, 510, "workspace_close",
                  sv::Format(R"({"workspace_id":{}})", EscapeForTestJson(*ws_id)));

@@ -12,12 +12,6 @@ target_sources(sv_lsp
       include/sv/lsp/server.hpp
 )
 
-target_link_libraries(sv_lsp
-  PUBLIC
-    sv::lint
-    sv::sema
-    sv::syntax
-    sv::base
-)
+target_link_libraries(sv_lsp PUBLIC sv::lint)
 
 svlang_apply_strict_cxx(sv_lsp)

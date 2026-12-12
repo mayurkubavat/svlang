@@ -177,16 +177,22 @@ class Parser {
   Result<Token> Expect(TokenKind k, std::string_view what);
   Result<std::string> ExpectIdent(std::string_view context);
   Status CheckUnsupportedGuard() const;
+  [[nodiscard]] Status RequireEdition(LrmEdition min_edition, std::string_view construct,
+                                      SourceLoc loc) const;
+  [[nodiscard]] Status RequireFeature(LrmFeature feature, std::string_view construct,
+                                      SourceLoc loc) const;
   void ConsumeOptionalEndLabel();
   Result<PackageDecl> ParsePackageDecl();
   Result<ModuleDecl> ParseModuleDecl();
+  Result<ModuleDecl> ParseExternDesignElem();
   Result<ModuleDecl> ParseCheckerDecl();
   Status ParseCheckerPortList(std::vector<PortDecl>& out);
   Status ParseParamPortList(std::vector<ParamDecl>& out);
+  Status ParseParamPortList(CompactVector<ParamDecl>& out);
   Status ParsePortList(std::vector<PortDecl>& out);
   Status ParseNonAnsiPortDecl(ModuleDecl& mod);
   Status ParseModuleItem(std::vector<ModuleItem>& items);
-  Status ParseSvaSeqSteps(std::vector<SvaSeqStep>& out);
+  Status ParseSvaSeqSteps(CompactVector<SvaSeqStep>& out);
   Status ParseSvaDelayRange(uint32_t& d_min, uint32_t& d_max, ExprPtr& min_expr, ExprPtr& max_expr);
   Status ParseSvaRangeBounds(uint32_t& r_min, uint32_t& r_max, ExprPtr& min_expr,
                              ExprPtr& max_expr);
@@ -212,8 +218,11 @@ class Parser {
   [[nodiscard]] bool IsSwitchOrPullPrimitiveAhead() const noexcept;
   Status ParseSwitchOrPullInstDecl(std::vector<ModuleItem>& items);
   Status ParseGenerateCase(std::vector<ModuleItem>& items);
-  Status ParseConfigDecl();
-  void ParseOptionalOverrideSpecifiers(OverrideSpecifiers& out) noexcept;
+  Status ParseDefparamDecl(std::vector<ModuleItem>& items);
+  Result<ConfigDecl> ParseConfigDecl();
+  Status ParseOptionalOverrideSpecifiers(OverrideSpecifiers& out);
+  Status ParseAliasDecl(std::vector<ModuleItem>& items);
+  Status ParsePackageExportDecl(std::vector<ModuleItem>& items);
   Result<std::string> ParseSolveVarRef();
   Result<SvaPropertyExpr> ParseSvaPropertyExpr();
   Status ParseSvaNamedDecl(std::vector<ModuleItem>& items);
@@ -223,7 +232,7 @@ class Parser {
   Status ParseImportDecl(std::vector<ModuleItem>& items);
   Status ParseDpiDecl(std::vector<ModuleItem>& items, bool is_export);
   Result<SubprogramDecl> ParseSubprogramDecl(bool is_virtual, bool is_static, bool is_extern);
-  Status ParseSubprogramArgs(std::vector<SubprogramArg>& args);
+  Status ParseSubprogramArgs(CompactVector<SubprogramArg>& args);
   Result<ClassDecl> ParseClassDecl();
   Result<ConstraintDecl> ParseConstraintDecl(bool is_static, bool is_extern);
   Status ParseConstraintBlockItems(std::vector<AstConstraintItem>& out);
@@ -256,9 +265,11 @@ class Parser {
   Status ParseConnList(std::vector<NamedConn>& out);
   Status ParseVarDeclListInto(std::vector<ModuleItem>& items);
   Status ParseLocalVarDeclList(std::vector<VarDecl>& out);
+  Status ParseLocalVarDeclList(CompactVector<VarDecl>& out);
   Result<DataType> ParseDataType();
   void ParseOptionalSigning(DataType& dt) noexcept;
-  Status ParsePackedDims(std::vector<RangeDim>& dims);
+  Status ParsePackedDims(CompactVector<RangeDim>& dims);
+  Status ParseUnpackedDims(CompactVector<RangeDim>& dims);
   Status ParseUnpackedDims(std::vector<RangeDim>& dims);
   Result<RangeDim> ParseSingleDim(bool allow_assoc = true);
   Status ParseForeachHeader(ExprPtr& array_expr, std::vector<std::string>& loop_vars);
@@ -277,7 +288,7 @@ class Parser {
   Result<ExprPtr> ParseTaggedExpr(SpanAnchor start);
   Result<ExprPtr> ParseMatchesExpr(ExprPtr lhs, SpanAnchor start);
   Result<ExprPtr> ParseStreamExpr(SpanAnchor start);
-  Status ParseCallArgList(std::vector<ExprPtr>& args, std::vector<std::string>& arg_names,
+  Status ParseCallArgList(CompactVector<ExprPtr>& args, CompactVector<std::string>& arg_names,
                           bool allow_type_arg);
   Status ParseArrayWithClause(CallExpr& call);
   // IEEE 1800 §6.6.7/§6.23/§11.12/§18.16/§18.17 clause extensions (`parser_clauses.cpp`).
@@ -294,6 +305,7 @@ class Parser {
   [[nodiscard]] bool IsDataTypeAheadForParam() const noexcept;
   [[nodiscard]] bool LooksLikeLocalVarDecl() const noexcept;
   [[nodiscard]] bool LooksLikeModuleInst() const noexcept;
+  Status ParseClassParamArgs(CompactVector<ClassParamArg>& out);
   Status ParseClassParamArgs(std::vector<ClassParamArg>& out);
   Status SkipBalancedParens();
   static ExprPtr CloneExprSimple(const Expr* e);

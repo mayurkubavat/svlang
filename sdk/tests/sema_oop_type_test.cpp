@@ -185,7 +185,7 @@ endpackage
     return;
   }
 
-  const sv::syntax::CompilationUnit* units[2] = {&*cu_a, &*cu_b};
+  const std::array<const sv::syntax::CompilationUnit*, 2> units = {&*cu_a, &*cu_b};
   const sv::sema::DesignIndex idx = sv::sema::DesignIndex::Build(units);
 
   const auto* i_root = idx.FindClass("pkg_a::i_root");

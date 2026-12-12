@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from svlang_sdk import (
+    AnalysisFlags,
     ArrowEntityTable,
     AtomicChange,
     Durability,
@@ -90,9 +91,9 @@ SC_MODULE(CpuCore) {
 
 
 class TestSvlangPythonSdk(unittest.TestCase):
-    def test_abi_version_and_all_39_symbols_bound(self) -> None:
-        self.assertEqual(abi_version(), (1, 1))
-        self.assertEqual(len(BOUND_SYMBOLS), 39)
+    def test_abi_version_and_all_49_symbols_bound(self) -> None:
+        self.assertEqual(abi_version(), (1, 2))
+        self.assertEqual(len(BOUND_SYMBOLS), 49)
         lib = get_lib()
         self.assertIsNotNone(loaded_library_path())
         for sym_name in BOUND_SYMBOLS:
@@ -420,6 +421,333 @@ class TestSvlangPythonSdk(unittest.TestCase):
         host.close()
         with self.assertRaises(RuntimeError):
             _ = host.revision
+
+    def test_v12_include_dir_define_and_filelist(self) -> None:
+        # 1) In-memory VFS add_include_dir + add_define
+        hdr = "`define DATA_W 12\n"
+        rtl = (
+            '`include "defs.svh"\n'
+            "module inc_top(\n"
+            "  input  logic [`DATA_W-1:0] a,\n"
+            "  output logic [`DATA_W-1:0] y\n"
+            ");\n"
+            "`ifdef INVERT_OUT\n"
+            "  assign y = ~a;\n"
+            "`else\n"
+            "  assign y = a;\n"
+            "`endif\n"
+            "endmodule\n"
+        )
+        with Host() as host:
+            host.set_file("inc/defs.svh", hdr, Durability.HIGH)
+            host.set_file("rtl/inc_top.sv", rtl, Durability.LOW)
+            host.add_include_dir("inc")
+            host.add_define("INVERT_OUT")
+            host.add_define("EXTRA_FLAG", "1")
+            with host.take_snapshot() as snap, snap.build_graph("inc_top") as graph:
+                self.assertIsNotNone(graph.find_entity("/inc_top/y"))
+                with graph.entities_arrow() as tbl:
+                    by_path = {row["path"]: row for row in tbl.to_pylist()}
+                    self.assertIn("/inc_top/y", by_path)
+                    self.assertEqual(by_path["/inc_top/y"]["width"], 12)
+
+        # 2) On-disk -F filelist (relative_to_filelist=True) with +incdir+, +define+, pkg order
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "inc").mkdir()
+            (root / "rtl").mkdir()
+            (root / "inc" / "bus_cfg.svh").write_text(
+                "`define BUS_BITS 16\n", encoding="utf-8"
+            )
+            (root / "rtl" / "z_types_pkg.sv").write_text(
+                '`include "bus_cfg.svh"\n'
+                "package z_types_pkg;\n"
+                "  typedef logic [`BUS_BITS-1:0] word_t;\n"
+                "endpackage\n",
+                encoding="utf-8",
+            )
+            (root / "rtl" / "a_top.sv").write_text(
+                "module a_top(\n"
+                "  input  z_types_pkg::word_t din,\n"
+                "  output z_types_pkg::word_t dout\n"
+                ");\n"
+                "`ifdef ENABLE_ADD\n"
+                "  assign dout = din + 16'd1;\n"
+                "`else\n"
+                "  assign dout = din;\n"
+                "`endif\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            fl_path = root / "design.f"
+            fl_path.write_text(
+                "+incdir+inc\n"
+                "+define+ENABLE_ADD=1\n"
+                "rtl/z_types_pkg.sv\n"
+                "rtl/a_top.sv\n",
+                encoding="utf-8",
+            )
+
+            with Host() as host:
+                host.load_filelist(fl_path, relative_to_filelist=True)
+                with host.take_snapshot() as snap:
+                    with snap.build_graph("a_top") as graph:
+                        self.assertIsNotNone(graph.find_entity("/a_top/dout"))
+                        with graph.entities_arrow() as tbl:
+                            by_path = {row["path"]: row for row in tbl.to_pylist()}
+                            self.assertEqual(by_path["/a_top/dout"]["width"], 16)
+                    report = snap.run_analysis(
+                        top_module="a_top", flags=AnalysisFlags.ALL, worker_count=1
+                    )
+                    self.assertEqual(report.get("instances_analyzed"), 1)
+
+                with self.assertRaises(SdkError) as missing_ctx:
+                    host.load_filelist(root / "does_not_exist.f", relative_to_filelist=True)
+                self.assertEqual(missing_ctx.exception.code, StatusCode.NOT_FOUND)
+
+    def test_v12_run_analysis(self) -> None:
+        analysis_sv = """\
+module anl_top(
+  input  logic        clk,
+  input  logic        sel,
+  input  logic [1:0]  mode,
+  input  logic [15:0] a,
+  output logic [15:0] conflict_bus,
+  output logic        latched_y,
+  output logic        case_y
+);
+  always_comb conflict_bus[11:0] = a[11:0];
+  always_comb conflict_bus[15:8] = a[15:8];
+
+  always_comb begin
+    if (sel) latched_y = a[0];
+  end
+
+  always_comb begin
+    unique casez (mode)
+      2'b1?: case_y = 1'b1;
+      2'b10: case_y = 1'b0;
+    endcase
+  end
+
+  assert property (@(posedge clk) sel == sel);
+endmodule
+"""
+        with Host() as host:
+            host.set_file("rtl/anl_top.sv", analysis_sv, Durability.LOW)
+            with host.take_snapshot() as snap:
+                report = snap.run_analysis(
+                    top_module="anl_top", flags=AnalysisFlags.ALL, worker_count=2
+                )
+                self.assertEqual(report.get("instances_analyzed"), 1)
+                self.assertGreaterEqual(report.get("procedures_analyzed", 0), 1)
+                self.assertGreaterEqual(report.get("driver_records", 0), 1)
+                self.assertEqual(report.get("case_statements_analyzed"), 1)
+                self.assertEqual(report.get("assertions_analyzed"), 1)
+
+                findings = report.get("findings", [])
+                codes = {f["code"] for f in findings}
+                self.assertIn("ANL-DRV-001", codes)
+                self.assertIn("ANL-LAT-001", codes)
+                self.assertIn("ANL-CAS-001", codes)
+                self.assertIn("ANL-CAS-002", codes)
+                for f in findings:
+                    self.assertIn("IEEE 1800-2023", f.get("clause", ""))
+                    self.assertIn("instance_path", f)
+                    self.assertIn("symbol_name", f)
+
+                # Flag-selective run: driver tracking only
+                drv_report = snap.run_analysis(
+                    top_module="anl_top",
+                    flags=AnalysisFlags.DRIVER_TRACKING,
+                    worker_count=1,
+                )
+                drv_codes = {f["code"] for f in drv_report.get("findings", [])}
+                self.assertIn("ANL-DRV-001", drv_codes)
+                self.assertNotIn("ANL-LAT-001", drv_codes)
+                self.assertNotIn("ANL-CAS-001", drv_codes)
+
+                # Mutating host supersedes snapshot -> CANCELLED
+                host.set_file(
+                    "rtl/anl_top.sv",
+                    "module anl_top(input logic a); endmodule\n",
+                    Durability.LOW,
+                )
+                with self.assertRaises(SdkError) as cancel_ctx:
+                    snap.run_analysis(top_module="anl_top")
+                self.assertEqual(cancel_ctx.exception.code, StatusCode.CANCELLED)
+
+    def test_v12_multi_domain_loaders_and_validation(self) -> None:
+        soc_sv = """\
+module blk_a(
+  input  logic [7:0] in_a,
+  output logic [7:0] out_a
+);
+  assign out_a = in_a;
+endmodule
+
+module blk_b(
+  input  logic [7:0] in_b,
+  output logic [7:0] out_b
+);
+  assign out_b = ~in_b;
+endmodule
+
+module md_top(
+  input  logic       clk,
+  input  logic [7:0] din,
+  output logic [7:0] dout
+);
+  logic [7:0] mid;
+  blk_a u_a(.in_a(din), .out_a(mid));
+  blk_b u_b(.in_b(mid), .out_b(dout));
+endmodule
+"""
+        clean_upf = """\
+upf_version 3.1
+create_supply_net VDD
+create_supply_net VSS
+create_power_domain PD_TOP -include_scope
+set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
+create_power_domain PD_A -elements {u_a}
+set_domain_supply_net PD_A -primary_power_net VDD -primary_ground_net VSS
+create_power_domain PD_B -elements {u_b}
+set_domain_supply_net PD_B -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso_top -domain PD_TOP -applies_to both -clamp_value 0 -isolation_signal iso_en
+set_isolation iso_a -domain PD_A -applies_to both -clamp_value 0 -isolation_signal iso_en
+set_isolation iso_b -domain PD_B -applies_to both -clamp_value 0 -isolation_signal iso_en
+"""
+        clean_sdc = "create_clock -name sys_clk -period 4.0 [get_ports clk]\n"
+        clean_rdl = "addrmap csr_a { reg { field { sw = rw; } en[0]; } CTRL @ 0x0; };\n"
+        clean_ipxact = (
+            "<ipxact:memoryMap><ipxact:name>csr_b</ipxact:name>"
+            "<ipxact:addressBlock><ipxact:name>blk</ipxact:name>"
+            "<ipxact:baseAddress>0x100</ipxact:baseAddress><ipxact:width>32</ipxact:width>"
+            "<ipxact:register><ipxact:name>STAT</ipxact:name>"
+            "<ipxact:addressOffset>0x0</ipxact:addressOffset>"
+            "<ipxact:field><ipxact:name>busy</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset>"
+            "<ipxact:bitWidth>1</ipxact:bitWidth></ipxact:field>"
+            "</ipxact:register></ipxact:addressBlock></ipxact:memoryMap>"
+        )
+
+        # 1) Clean multi-domain validation
+        with Host() as host:
+            host.set_file("rtl/md_top.sv", soc_sv, Durability.LOW)
+            with host.take_snapshot() as snap, snap.build_graph("md_top") as graph:
+                graph.load_upf(clean_upf)
+                graph.load_sdc(clean_sdc, mode_name="func")
+                graph.load_rdl(clean_rdl)
+                graph.load_ipxact(clean_ipxact)
+
+                clk_id = graph.find_entity("/md_top/clk")
+                self.assertIsNotNone(clk_id)
+                sdc_explain = graph.explain_overlay(clk_id, "sdc.clock:func", "period_ns")
+                self.assertIn("4", str(sdc_explain))
+
+                val = graph.validate_multi_domain()
+                self.assertTrue(val.get("ok"))
+                self.assertEqual(val.get("error_count"), 0)
+                self.assertEqual(val.get("power_intents_loaded"), 1)
+                self.assertEqual(val.get("sdc_modes_loaded"), 1)
+                self.assertEqual(val.get("rdl_maps_loaded"), 2)
+
+        # 2) Multi-domain violations (UPF + CPF + SDC + colliding RDL maps)
+        bad_upf = """\
+upf_version 3.1
+create_supply_net VDD
+create_supply_net VDD_SW
+create_supply_net VSS
+create_power_domain PD_TOP -include_scope
+set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
+create_power_domain PD_A -elements {u_a}
+set_domain_supply_net PD_A -primary_power_net VDD_SW -primary_ground_net VSS
+create_power_domain PD_B -elements {u_b}
+set_domain_supply_net PD_B -primary_power_net VDD -primary_ground_net VSS
+create_power_switch sw_a -domain PD_A -input_supply_port {in VDD} -output_supply_port {out VDD_SW} -control_port {ctrl pwr_en}
+add_pst_state S_ORPHAN -pst NO_SUCH_PST -state {ON}
+"""
+        sample_cpf = (
+            "set_cpf_version 2.0\n"
+            "create_power_domain -name PD_CPF_AUX -default\n"
+        )
+        bad_sdc = "create_clock -name ghost_clk -period 10.0 [get_ports no_such_port]\n"
+        rdl_map1 = "addrmap m1 { reg { field { sw = rw; } f0[0]; } R0 @ 0x0; };\n"
+        rdl_map2 = "addrmap m2 { reg { field { sw = rw; } f1[0]; } R1 @ 0x0; };\n"
+
+        with Host() as host:
+            host.set_file("rtl/md_top.sv", soc_sv, Durability.LOW)
+            with host.take_snapshot() as snap, snap.build_graph("md_top") as graph:
+                graph.load_upf(bad_upf)
+                graph.load_cpf(sample_cpf)
+                graph.load_sdc(bad_sdc, mode_name="scan")
+                graph.load_rdl(rdl_map1)
+                graph.load_rdl(rdl_map2)
+
+                val = graph.validate_multi_domain()
+                self.assertFalse(val.get("ok"))
+                self.assertGreater(val.get("error_count", 0), 0)
+                self.assertEqual(val.get("power_intents_loaded"), 2)
+                self.assertEqual(val.get("sdc_modes_loaded"), 1)
+                self.assertEqual(val.get("rdl_maps_loaded"), 2)
+                codes = {f["code"] for f in val.get("findings", [])}
+                self.assertIn("LP-ISO-001", codes)
+                self.assertIn("LP-PST-004", codes)
+                self.assertIn("MD-PWR-ISO-001", codes)
+                self.assertIn("MD-SDC-TGT-001", codes)
+                self.assertIn("MD-RDL-OVL-002", codes)
+
+    def test_v12_pcie7_real_soc_multi_domain_smoke(self) -> None:
+        pcie7_root = Path("/Users/mkubavat/Silicon/git/pcie7")
+        rtl_dir = pcie7_root / "rtl"
+        rdl_file = pcie7_root / "rdl" / "pcie7_ep.rdl"
+        if not rtl_dir.is_dir() or not rdl_file.is_file():
+            self.skipTest(f"Real-SoC fixture not present at {pcie7_root}")
+
+        sv_files = sorted(rtl_dir.glob("*.sv"))
+        self.assertGreater(len(sv_files), 0)
+        # Order packages ahead of modules via filelist ingestion.
+        pkg_files = [p for p in sv_files if p.name.endswith("_pkg.sv")]
+        mod_files = [p for p in sv_files if not p.name.endswith("_pkg.sv")]
+        ordered_files = pkg_files + mod_files
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fl_path = Path(tmpdir) / "pcie7.f"
+            fl_path.write_text(
+                "\n".join(str(p) for p in ordered_files) + "\n", encoding="utf-8"
+            )
+            rdl_text = rdl_file.read_text(encoding="utf-8")
+
+            with Host() as host:
+                host.load_filelist(fl_path, relative_to_filelist=False)
+                with host.take_snapshot() as snap:
+                    analysis = snap.run_analysis(
+                        top_module="pcie7_ep_top",
+                        flags=AnalysisFlags.ALL,
+                        worker_count=2,
+                    )
+                    self.assertGreaterEqual(analysis.get("instances_analyzed", 0), 1)
+                    self.assertIn("findings", analysis)
+
+                    with snap.build_graph(top_module="pcie7_ep_top") as graph:
+                        rtl_entities = graph.entity_count
+                        self.assertGreater(rtl_entities, 0)
+
+                        graph.load_rdl(rdl_text)
+                        self.assertGreater(graph.entity_count, rtl_entities)
+
+                        val = graph.validate_multi_domain()
+                        self.assertEqual(val.get("rdl_maps_loaded"), 1)
+                        self.assertIn("findings", val)
+
+                        with graph.entities_arrow() as tbl:
+                            self.assertTrue(tbl.is_valid)
+                            self.assertEqual(tbl.row_count, graph.entity_count)
+                            self.assertEqual(tbl.column_count, 6)
+
+                        if pa is not None:
+                            arr = pa.array(graph.entities_arrow())
+                            self.assertIsInstance(arr, pa.StructArray)
+                            self.assertEqual(len(arr), graph.entity_count)
 
 
 if __name__ == "__main__":

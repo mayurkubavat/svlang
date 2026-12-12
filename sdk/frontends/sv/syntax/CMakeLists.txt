@@ -1,6 +1,7 @@
 add_library(
   sv_syntax STATIC
   src/source.cpp
+  src/edition.cpp
   src/lexer.cpp
   src/preprocessor.cpp
   src/preprocessor_macro.cpp
@@ -17,6 +18,7 @@ add_library(
   src/parser_types_ext.cpp
   src/parser_clauses.cpp
   src/parser_span.cpp
+  src/rewriter.cpp
   src/workspace_driver.cpp)
 
 add_library(sv::syntax ALIAS sv_syntax)
@@ -28,12 +30,14 @@ target_sources(
          BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/include"
          FILES
            include/sv/syntax/ast.hpp
+           include/sv/syntax/edition.hpp
            include/sv/syntax/lexer.hpp
            include/sv/syntax/parser.hpp
            include/sv/syntax/preprocessor.hpp
+           include/sv/syntax/rewriter.hpp
            include/sv/syntax/source.hpp
            include/sv/syntax/token.hpp
            include/sv/syntax/workspace_driver.hpp)
 
-target_link_libraries(sv_syntax PUBLIC sv::query sv::base)
+target_link_libraries(sv_syntax PUBLIC sv::query)
 svlang_apply_strict_cxx(sv_syntax)

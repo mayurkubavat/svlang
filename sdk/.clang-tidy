@@ -7,6 +7,7 @@ Checks: >
   modernize-*,
   -modernize-use-trailing-return-type,
   -modernize-use-nodiscard,
+  -modernize-use-std-print,
   performance-*,
   readability-const-return-type,
   readability-else-after-return,
@@ -16,5 +17,6 @@ Checks: >
   readability-redundant-string-cstr,
   readability-simplify-boolean-expr
 WarningsAsErrors: '*'
-HeaderFilterRegex: '(core|frontends|ir|tools|abi|bindings)/.*/(include|src)/.*\.(hpp|h)$'
+SystemHeaders: false
+HeaderFilterRegex: '(core|frontends|analysis|ir|tools|abi|bindings)/.*/(include|src)/.*\.(hpp|h)$'
 FormatStyle: file

@@ -127,7 +127,12 @@ Status Parser::ParseModportDecl(std::vector<ModuleItem>& items) {
 Status Parser::ParseClockingDecl(std::vector<ModuleItem>& items) {
   const SourceLoc loc = Peek().loc;
   const bool is_default = Match(TokenKind::kKwDefault);
-  const bool is_global = !is_default && CheckIdentKw("global") && (Advance(), true);
+  const bool is_global = !is_default && CheckIdentKw("global");
+  if (is_global) {
+    SV_RETURN_IF_ERROR(
+        RequireFeature(LrmFeature::kSv2009GlobalClocking, "'global clocking' declaration", loc));
+    Advance();
+  }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kKwClocking, "'clocking'"));
 
   ClockingDecl cb;

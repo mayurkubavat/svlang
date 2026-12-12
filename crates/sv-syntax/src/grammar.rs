@@ -176,7 +176,7 @@ pub(crate) fn item(p: &mut Parser, ctx: Ctx) -> bool {
 fn item_body(p: &mut Parser, ctx: Ctx) -> Option<SyntaxKind> {
     // Qualifiers decide between a method, a constraint and a property.
     let mut q = 0;
-    while QUALIFIERS.contains(&p.nth(q)) {
+    while p.nth_kind(q) == Some(sv_lexer::Kind::Keyword) && QUALIFIERS.contains(&p.nth(q)) {
         q += 1;
     }
     let head = p.nth(q);
@@ -202,8 +202,10 @@ fn item_body(p: &mut Parser, ctx: Ctx) -> Option<SyntaxKind> {
         data_decl(p);
         return Some(DataDecl);
     }
-    let k = match p.cur() {
-        "" => return None,
+    if p.at_end() {
+        return None;
+    }
+    let k = match if p.at_ident() { "\0" } else { p.cur() } {
         ";" => {
             p.bump();
             EmptyItem
@@ -1319,7 +1321,7 @@ fn else_clause(p: &mut Parser) {
 }
 
 fn statement_body(p: &mut Parser) -> SyntaxKind {
-    match p.cur() {
+    match if p.at_ident() { "" } else { p.cur() } {
         ";" => {
             p.bump();
             EmptyStmt

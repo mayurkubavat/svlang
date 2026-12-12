@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "sv/sema/elab.hpp"
 
@@ -16,6 +17,7 @@ using sv::syntax::NetKind;
 struct ElabScopeEnv {
   std::unordered_map<std::string, ConstValue> params;
   std::unordered_map<std::string, std::vector<ConstValue>> array_params;
+  std::unordered_map<std::string, AggregateConstValue> aggregate_params;
   std::unordered_map<std::string, ResolvedType> param_types;
   std::unordered_map<std::string, ResolvedType> typedefs;
   std::unordered_map<std::string, ResolvedType> var_types;
@@ -40,8 +42,45 @@ struct ConstTypeInfo {
 [[nodiscard]] Result<ConstValue> EvalElabConst(
     const Expr& e, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
-    std::optional<uint32_t> ctx_width = std::nullopt,
-    std::optional<bool> ctx_signed = std::nullopt);
+    std::optional<uint32_t> ctx_width = std::nullopt, std::optional<bool> ctx_signed = std::nullopt,
+    ElabScopeEnv* mut_env = nullptr);
+
+/// Evaluates an expression to an `AggregateConstValue` (scalar, struct, union, array, queue,
+/// assoc).
+[[nodiscard]] Result<AggregateConstValue> EvalElabAggregateConst(
+    const Expr& e, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
+    const ResolvedType* target_type = nullptr,
+    const std::vector<ResolvedUnpackedDim>* target_dims = nullptr, ElabScopeEnv* mut_env = nullptr);
+
+/// Evaluates an assignment pattern (`'{...}`) into an `AggregateConstValue` for unpacked
+/// structs/unions, multidimensional unpacked arrays, queues, and associative arrays.
+[[nodiscard]] Result<AggregateConstValue> EvalElabAggregateAssignPattern(
+    const AssignPatternExpr& pat, const ResolvedType* target_type,
+    const std::vector<ResolvedUnpackedDim>* target_dims, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc,
+    ElabScopeEnv* mut_env = nullptr);
+
+/// Resolves a `DataType` purely against an `ElabScopeEnv` (for const-function locals & patterns).
+[[nodiscard]] Result<ResolvedType> ResolveDataTypeElab(
+    const DataType& dt, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
+
+/// Resolves unpacked array/queue/associative dimensions against an `ElabScopeEnv`.
+[[nodiscard]] Result<std::vector<ResolvedUnpackedDim>> ResolveUnpackedDimsElab(
+    const CompactVector<RangeDim>& dims, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
+
+/// Constructs a default-initialized `AggregateConstValue` matching `(rt, dims)`.
+[[nodiscard]] AggregateConstValue MakeDefaultAggregateValue(
+    const ResolvedType& rt, const std::vector<ResolvedUnpackedDim>& dims, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
+
+/// Resolves a mutable aggregate lvalue (`x`, `s.f`, `a[i]`, `m[k]`) inside `mut_env`.
+/// Auto-inserts a default slot when indexing an associative array (`AssocValue`).
+[[nodiscard]] Result<AggregateConstValue*> ResolveAggregateLvalueElab(
+    const Expr& lhs, ElabScopeEnv& mut_env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
 
 /// Evaluates a `ParamDecl` initializer with IEEE §6.20.2 / §11.6 target type context.
 [[nodiscard]] Result<ConstValue> EvalTypedParamElab(
@@ -59,6 +98,12 @@ struct ConstTypeInfo {
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc,
     uint32_t depth = 0);
 
+/// Evaluates IEEE 1800-2023 §13.4.3 constant function calls returning scalar or aggregate values.
+[[nodiscard]] Result<AggregateConstValue> EvalElabConstFuncCallAggregate(
+    const CallExpr& call, const IdentExpr& callee_id, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc,
+    uint32_t depth = 0);
+
 /// Evaluates constant assignment patterns (`'{...}`) against an optional resolved type.
 [[nodiscard]] Result<ConstValue> EvalElabAssignPattern(
     const AssignPatternExpr& pat, const ResolvedType* target_type, const ElabScopeEnv& env,
@@ -72,7 +117,7 @@ struct ConstTypeInfo {
 /// Evaluates complex constant expressions (concat, replicate, index, slice, assign pattern).
 [[nodiscard]] Result<ConstValue> EvalElabComplexExpr(
     const Expr& e, const ElabScopeEnv& env,
-    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, ElabScopeEnv* mut_env = nullptr);
 
 /// Evaluates and binds a `ParamDecl` (scalar, packed struct/array pattern, or unpacked array).
 [[nodiscard]] Status BindParamDeclElab(
@@ -80,13 +125,27 @@ struct ConstTypeInfo {
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
     const std::function<Result<ResolvedType>(const DataType&)>& resolve_type);
 
-/// Resolves packed struct, packed union, and tagged union bit layouts (§7.2.1, §7.3).
+/// Resolves packed/unpacked struct, union, and tagged union layouts (§7.2, §7.3).
 [[nodiscard]] Result<ResolvedType> ResolveStructOrUnionElab(
-    const DataType& dt, const std::function<Result<ResolvedType>(const DataType&)>& resolve_field);
+    const DataType& dt, const std::function<Result<ResolvedType>(const DataType&)>& resolve_field,
+    const std::function<Result<int64_t>(const Expr&)>& eval_i64 = {});
 
 /// Computes compile-time bit width for `$bits(type)` constant expressions (§20.6.2).
 [[nodiscard]] Result<uint32_t> EvalTypeBitWidthElab(
     const DataType& dt, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
+
+/// Infers the elaborated `ResolvedType` of an expression for `type(expr)` and `$typename` (§6.23).
+[[nodiscard]] ResolvedType InferExprResolvedTypeElab(
+    const Expr& expr, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
+
+/// Resolves an IEEE 1800-2023 §6.23 `type(data_type_or_expr)` expression node.
+[[nodiscard]] Result<ResolvedType> ResolveTypeOpElab(
+    const TypeOpExpr& top, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
+
+/// Returns true iff `a` and `b` are matching types per IEEE 1800-2023 §6.22.1 / §6.23.
+[[nodiscard]] bool AreTypesMatchingElab(const ResolvedType& a, const ResolvedType& b) noexcept;
 
 }  // namespace sv::sema::detail

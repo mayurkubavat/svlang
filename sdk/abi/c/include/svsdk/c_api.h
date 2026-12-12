@@ -56,7 +56,7 @@ extern "C" {
 #endif
 
 #define SVSDK_ABI_VERSION_MAJOR 1u
-#define SVSDK_ABI_VERSION_MINOR 1u
+#define SVSDK_ABI_VERSION_MINOR 2u
 
 #ifndef SVSDK_STATUS_T_DEFINED
 #define SVSDK_STATUS_T_DEFINED
@@ -120,6 +120,17 @@ SVSDK_API svsdk_status_t svsdk_host_set_file(svsdk_host_t* host, const char* pat
 SVSDK_API svsdk_status_t svsdk_host_remove_file(svsdk_host_t* host, const char* path,
                                                 svsdk_error_t** out_err);
 
+/* Compilation Context & Filelist Ingestion (ABI v1.2 Additive) */
+SVSDK_API svsdk_status_t svsdk_host_add_include_dir(svsdk_host_t* host, const char* dir_path,
+                                                    svsdk_error_t** out_err);
+
+SVSDK_API svsdk_status_t svsdk_host_add_define(svsdk_host_t* host, const char* name,
+                                               const char* value_or_null, svsdk_error_t** out_err);
+
+SVSDK_API svsdk_status_t svsdk_host_load_filelist(svsdk_host_t* host, const char* filelist_path,
+                                                  bool relative_to_filelist,
+                                                  svsdk_error_t** out_err);
+
 SVSDK_API uint64_t svsdk_host_revision(const svsdk_host_t* host);
 
 SVSDK_API svsdk_status_t svsdk_host_snapshot_take(const svsdk_host_t* host,
@@ -129,6 +140,26 @@ SVSDK_API svsdk_status_t svsdk_host_snapshot_take(const svsdk_host_t* host,
 SVSDK_API void svsdk_snapshot_destroy(svsdk_snapshot_t* snap);
 SVSDK_API uint64_t svsdk_snapshot_revision(const svsdk_snapshot_t* snap);
 SVSDK_API bool svsdk_snapshot_is_cancelled(const svsdk_snapshot_t* snap);
+
+/* ---------------------------------------------------------------------------
+ * IEEE 1800-2023 Static Analysis (ABI v1.2 Additive)
+ * --------------------------------------------------------------------------- */
+
+enum svsdk_analysis_flag {
+  SVSDK_ANALYSIS_ALL = 0,
+  SVSDK_ANALYSIS_DRIVER_TRACKING = 0x01,
+  SVSDK_ANALYSIS_LATCH_AND_DATAFLOW = 0x02,
+  SVSDK_ANALYSIS_CASE_DECISION = 0x04,
+  SVSDK_ANALYSIS_ASSERTION_AND_COMPARE = 0x08,
+  SVSDK_ANALYSIS_FOUR_STATE_CASE_COVERAGE = 0x10,
+  SVSDK_ANALYSIS_ALLOW_INITIAL_OVERLAY = 0x20
+};
+
+SVSDK_API svsdk_status_t svsdk_snapshot_run_analysis_json(const svsdk_snapshot_t* snap,
+                                                          const char* top_module_or_null,
+                                                          uint32_t analysis_flags,
+                                                          uint32_t worker_count, char** out_json,
+                                                          svsdk_error_t** out_err);
 
 /* ---------------------------------------------------------------------------
  * Multi-Domain Design Graph, Overlays & Arrow Export
@@ -167,6 +198,27 @@ SVSDK_API svsdk_status_t svsdk_graph_apply_overlay_str(svsdk_graph_t* graph, uin
 
 SVSDK_API svsdk_status_t svsdk_graph_power_crossings_json(const svsdk_graph_t* graph,
                                                           char** out_json, svsdk_error_t** out_err);
+
+/* First-Class Multi-Domain Collateral Loaders & Validation (ABI v1.2 Additive) */
+SVSDK_API svsdk_status_t svsdk_graph_load_upf(svsdk_graph_t* graph, const char* upf_text,
+                                              svsdk_error_t** out_err);
+
+SVSDK_API svsdk_status_t svsdk_graph_load_cpf(svsdk_graph_t* graph, const char* cpf_text,
+                                              svsdk_error_t** out_err);
+
+SVSDK_API svsdk_status_t svsdk_graph_load_sdc(svsdk_graph_t* graph, const char* sdc_text,
+                                              const char* mode_name_or_null,
+                                              svsdk_error_t** out_err);
+
+SVSDK_API svsdk_status_t svsdk_graph_load_rdl(svsdk_graph_t* graph, const char* rdl_text,
+                                              svsdk_error_t** out_err);
+
+SVSDK_API svsdk_status_t svsdk_graph_load_ipxact(svsdk_graph_t* graph, const char* xml_text,
+                                                 svsdk_error_t** out_err);
+
+SVSDK_API svsdk_status_t svsdk_graph_validate_multi_domain_json(const svsdk_graph_t* graph,
+                                                                char** out_json,
+                                                                svsdk_error_t** out_err);
 
 SVSDK_API svsdk_status_t svsdk_graph_export_entities_arrow(const svsdk_graph_t* graph,
                                                            struct ArrowSchema* out_schema,

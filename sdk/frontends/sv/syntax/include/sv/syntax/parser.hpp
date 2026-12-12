@@ -31,22 +31,29 @@
 
 #pragma once
 
+#include <cstdint>
+#include <string_view>
+
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
 #include "sv/syntax/ast.hpp"
+#include "sv/syntax/edition.hpp"
 #include "sv/syntax/preprocessor.hpp"
 #include "sv/syntax/source.hpp"
 
 namespace sv::syntax {
 
-/// Optional HVL feature gates controlling IEEE 1800-2023 §18 (CRV) and §19 (Coverage).
+/// Optional HVL feature gates controlling IEEE 1800-2023 §18 (CRV), §19 (Coverage),
+/// target LRM edition, and pluggable `EditionPolicy` retirement controls.
 ///
-/// Defaults to simulation-only (`false`/`false`) so core parser unit tests and
-/// `--sim-only` invocations continue to reject `rand`/`constraint`/`covergroup`
+/// Defaults to simulation-only (`false`/`false`) and IEEE 1800-2023 so core parser unit tests
+/// and `--sim-only` invocations continue to reject `rand`/`constraint`/`covergroup`
 /// with `ErrorCode::kUnsupportedConstruct` (CLI exit code 4).
 struct FeatureFlags {
   bool enable_crv = false;
   bool enable_coverage = false;
+  LrmEdition edition = LrmEdition::kSv2023;
+  EditionPolicy edition_policy = EditionPolicy::All();
 };
 
 /// Best-effort partial parse result produced by `ParseTokensRecovering`.

@@ -4,6 +4,18 @@ What changed in each release of the svlang crates (`svlang`, `sv-*`,
 `svlang-model`, `svlang-lint`, `svlang-lsp`, `svlang-cli`), `pysvlang`, and the
 `svlang.svlang` VS Code / Open VSX extension. They share one version number.
 
+## 0.10.0 (2026-12-12)
+
+### Pluggable IEEE 1800-2005..2023 `EditionPolicy`, C++23 SDK `sv::analysis` & C11 ABI v1.2
+
+- **Table-Driven IEEE 1364 / 1800-2005..2023 `EditionPolicy` & Compile-Time Retirement (`sv-lexer`, `sv-preprocessor`, `sv-syntax`, `svlang`, `sdk/`):**
+  - Introduced declarative `EditionDescriptor` tables, 64-bit `LrmFeature` capability masks, composable IEEE 1800 §22.14 keyword delta groups, and runtime `EditionPolicy` (`MinEdition`, `Only`, `Sv2023Only`, `Disable`, `DisableFeature`) across both pure-Rust crates and the C++23 SDK.
+  - Added compile-time edition retirement: additive Cargo features (`edition-1364`, `edition-2005`, `edition-2009`, `edition-2012`, `edition-2017`) in Rust and `-DSVLANG_MIN_IEEE_EDITION=1364|2005|2009|2012|2017|2023` in CMake.
+  - Fixed pure-Rust keyword isolation under `` `begin_keywords `` in `sv-syntax` and added IEEE 1800-2012 §8.26 `interface class` member/inheritance legality diagnostics in `sv-checks`.
+- **C++23 `svlang-sdk` Upgrades (C11 ABI v1.2, `sv::analysis`, Lossless Rewriter & IEEE 2005–2023 Completeness):**
+  - Added `sv::WorkPool`, AST/token compaction (`Token` 80B, `Expr` 144B, `ModuleItem` 288B), Flyweight `CanonicalInstanceBody` elaboration cache, Layer 1.5 `sv::analysis` (LSP multi-driver, CFG latches/uninit reads, 4-state case DAG, SVA clock inference), lossless `Rewriter`, C11 ABI v1.2 + synced C++/Python/Rust/TypeScript bindings, and full IEEE 1800-2005..2023 frontend/sema conformance (`alias`, `extern module`, `default_nettype none`, `local`/`protected` access checks, `std` package, `package export`, `interface class` conformance, `weak_reference#(T)`, `array::map`, semantic `type(x)==type(y)`, restricted type params, elaboration severity tasks, `$typename`, bit-query const-eval).
+  - Hardened zero-warning hygiene across all 22 CMake targets (`LINKER:-fatal_warnings`, `clang-tidy` 89/89 TUs clean).
+
 ## 0.9.2 (2026-12-11)
 
 ### Unified `.svlang/` Multi-Target Engine, SystemRDL / IP-XACT / SDC / UPF LSP, Base64 SVG Register Hovers & Macro Expansion (`svlang-lint`, `svlang-lsp`, `svlang-model`, `editors/vscode`)

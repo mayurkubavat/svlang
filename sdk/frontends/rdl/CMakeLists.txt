@@ -12,11 +12,6 @@ target_sources(sv_ir_rdl
       include/sv/ir_rdl/rdl.hpp
 )
 
-target_link_libraries(sv_ir_rdl
-  PUBLIC
-    sv::base
-    sv::spine
-    sv::plugin
-)
+target_link_libraries(sv_ir_rdl PUBLIC sv::plugin)
 
 svlang_apply_strict_cxx(sv_ir_rdl)

@@ -165,8 +165,7 @@ endmodule
     TEST_CHECK(loaded->netlist.top_name == "cnt4");
     TEST_CHECK(loaded->netlist.states.size() == snap.netlist.states.size());
     TEST_CHECK(loaded->netlist.checks.size() == snap.netlist.checks.size());
-    TEST_CHECK(loaded->power_intent.has_value());
-    TEST_CHECK(loaded->power_intent->domains.size() == 1);
+    TEST_CHECK(loaded->power_intent.has_value() && loaded->power_intent->domains.size() == 1);
   }
 
   // Flip a bit in the payload -> checksum MUST fail closed.

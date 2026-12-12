@@ -49,6 +49,7 @@ pub use sv_source as source;
 pub use sv_syntax as syntax;
 pub use sv_yosys as yosys;
 
+pub use sv_lexer::{EditionDescriptor, EditionPolicy, KeywordVersion, LrmFeature};
 pub use sv_netlist::{LowerConfig, LowerOutcome, Netlist, NetlistDiag};
 
 pub use sv_semantic::{
@@ -118,6 +119,7 @@ pub struct Driver {
     separate_units: bool,
     vcs_compat: bool,
     record_unknown_macro_uses: bool,
+    edition_policy: EditionPolicy,
     include_dirs: Vec<PathBuf>,
     defines: Vec<(String, Option<String>)>,
     tops: Vec<String>,
@@ -142,6 +144,7 @@ impl Driver {
             separate_units: false,
             vcs_compat: false,
             record_unknown_macro_uses: false,
+            edition_policy: EditionPolicy::all(),
             include_dirs: Vec::new(),
             defines: Vec::new(),
             tops: Vec::new(),
@@ -181,6 +184,12 @@ impl Driver {
     /// Records top-level invocations of undefined macros in [`Tree::macro_uses`].
     pub fn record_unknown_macro_uses(mut self, enabled: bool) -> Self {
         self.record_unknown_macro_uses = enabled;
+        self
+    }
+
+    /// Configures the IEEE 1364 / IEEE 1800 [`EditionPolicy`] enforced during preprocessing.
+    pub fn edition_policy(mut self, policy: EditionPolicy) -> Self {
+        self.edition_policy = policy;
         self
     }
 
@@ -307,6 +316,7 @@ impl Driver {
                 .collect(),
             vcs_compat: self.vcs_compat,
             record_unknown_macro_uses: self.record_unknown_macro_uses,
+            edition_policy: self.edition_policy,
             ..syntax::Options::default()
         }
     }

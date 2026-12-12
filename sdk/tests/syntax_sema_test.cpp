@@ -7,6 +7,7 @@
 
 #include "sv/base/diagnostic.hpp"
 #include "sv/sema/elab.hpp"
+#include "sv/sema/elab_const_value.hpp"
 #include "sv/syntax/lexer.hpp"
 #include "sv/syntax/parser.hpp"
 #include "sv/syntax/preprocessor.hpp"
@@ -1049,8 +1050,9 @@ endconfig
                   std::get<sv::Logic4>(iu->second).ToU64() == 1u);
       EXPECT_TRUE(nu != ch.params.end() && std::get_if<sv::Logic4>(&nu->second) != nullptr &&
                   std::get<sv::Logic4>(nu->second).ToU64() == 0u);
+      // `defparam u_sub.SCALE = 2.0;` overrides default `1.5` per IEEE 1800-2023 §23.10.1.
       EXPECT_TRUE(sc != ch.params.end() && std::get_if<double>(&sc->second) != nullptr &&
-                  std::get<double>(sc->second) == 1.5);
+                  std::get<double>(sc->second) == 2.0);
       EXPECT_TRUE(unb != ch.params.end() &&
                   std::holds_alternative<sv::sema::UnboundedConst>(unb->second));
     }
@@ -2042,6 +2044,1007 @@ endmodule
   }
 }
 
+void TestCanonicalBodyCacheFlyweight() {
+  // 1. Identical parameterized multi-level hierarchy hits cache, shares Flyweight body pointer,
+  //    and preserves distinct hierarchical `full_path`s.
+  {
+    const std::string src = R"sv(
+module sub #(
+  parameter int W = 8,
+  parameter type T = logic [7:0]
+) (
+  input  T d_i,
+  output T q_o
+);
+  T stage_q;
+  assign stage_q = d_i;
+  assign q_o = stage_q;
+endmodule
+
+module tile #(
+  parameter int W = 8,
+  parameter type T = logic [7:0]
+) (
+  input  logic [W-1:0] in_i,
+  output logic [W-1:0] out_o
+);
+  generate
+    if (W > 4) begin : g_wide
+      logic [W-1:0] wide_tap;
+      assign wide_tap = in_i;
+    end
+  endgenerate
+  sub #(.W(W), .T(T)) u_sub (.d_i(in_i), .q_o(out_o));
+endmodule
+
+module top;
+  logic [11:0] a, b, c;
+  tile #(.W(12), .T(logic [11:0])) u_0 (.in_i(a), .out_o(b));
+  tile #(.W(12), .T(logic [11:0])) u_1 (.in_i(b), .out_o(c));
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto unit = sv::syntax::ParseSourceString(sm, "cache_hit.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*unit, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value()) {
+        EXPECT_TRUE(elab->canonical_body_hits == 2u);
+        EXPECT_TRUE(elab->canonical_body_misses == 3u);
+        EXPECT_TRUE(elab->roots.size() == 1u);
+        const auto& top_inst = elab->roots[0];
+        EXPECT_TRUE(top_inst.children.size() == 2u);
+        const auto& u0 = top_inst.children[0];
+        const auto& u1 = top_inst.children[1];
+        EXPECT_TRUE(u0.full_path == "top.u_0");
+        EXPECT_TRUE(u1.full_path == "top.u_1");
+        EXPECT_TRUE(u0.canonical_body != nullptr);
+        EXPECT_TRUE(u0.canonical_body == u1.canonical_body);
+        EXPECT_TRUE(u0.ports.size() == 2u && u1.ports.size() == 2u);
+        EXPECT_TRUE(u0.ports[0].type.width == 12u && u1.ports[0].type.width == 12u);
+        EXPECT_TRUE(u0.signals.size() == 1u && u1.signals.size() == 1u);
+        EXPECT_TRUE(u0.signals[0].name == "g_wide.wide_tap");
+        EXPECT_TRUE(u1.signals[0].name == "g_wide.wide_tap");
+        EXPECT_TRUE(u0.signals[0].type.width == 12u && u1.signals[0].type.width == 12u);
+        EXPECT_TRUE(u0.children.size() == 1u && u1.children.size() == 1u);
+        EXPECT_TRUE(u0.children[0].full_path == "top.u_0.u_sub");
+        EXPECT_TRUE(u1.children[0].full_path == "top.u_1.u_sub");
+        EXPECT_TRUE(u0.children[0].canonical_body != nullptr);
+        EXPECT_TRUE(u0.children[0].canonical_body == u1.children[0].canonical_body);
+        EXPECT_TRUE(u0.children[0].ports[0].type.width == 12u);
+        EXPECT_TRUE(u1.children[0].ports[0].type.width == 12u);
+      }
+    }
+  }
+
+  // 2. Distinct parameter overrides (`#(.W(8))` vs `#(.W(16))`, distinct type overrides,
+  //    and signed vs unsigned untyped parameter values) miss cache and elaborate distinct bodies.
+  {
+    const std::string src = R"sv(
+module leaf #(
+  parameter int W = 8,
+  parameter type T = logic [7:0]
+) (
+  input  logic [W-1:0] d_i,
+  output T q_o
+);
+  assign q_o = d_i;
+endmodule
+
+module sign_leaf #(parameter P = 0) (
+  output logic flag_o
+);
+  generate
+    if (P < 0) begin : g_neg
+      logic neg_sig;
+      assign neg_sig = 1'b1;
+      assign flag_o = neg_sig;
+    end else begin : g_pos
+      logic [1:0] pos_sig;
+      assign pos_sig = 2'b00;
+      assign flag_o = pos_sig[0];
+    end
+  endgenerate
+endmodule
+
+module top;
+  logic [7:0] a8, b8;
+  logic [15:0] a16, b16;
+  logic f_neg, f_pos;
+  leaf #(.W(8), .T(logic [7:0])) u_w8 (.d_i(a8), .q_o(b8));
+  leaf #(.W(16), .T(logic [15:0])) u_w16 (.d_i(a16), .q_o(b16));
+  leaf #(.W(16), .T(logic [7:0])) u_w16_t8 (.d_i(a16), .q_o(b8));
+  sign_leaf #(.P(8'sd255)) u_signed (.flag_o(f_neg));
+  sign_leaf #(.P(8'd255)) u_unsigned (.flag_o(f_pos));
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto unit = sv::syntax::ParseSourceString(sm, "cache_miss.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*unit, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value()) {
+        EXPECT_TRUE(elab->canonical_body_hits == 0u);
+        EXPECT_TRUE(elab->canonical_body_misses == 6u);
+        const auto& kids = elab->roots[0].children;
+        EXPECT_TRUE(kids.size() == 5u);
+        EXPECT_TRUE(kids[0].canonical_body != kids[1].canonical_body);
+        EXPECT_TRUE(kids[1].canonical_body != kids[2].canonical_body);
+        EXPECT_TRUE(kids[0].ports[0].type.width == 8u && kids[0].ports[1].type.width == 8u);
+        EXPECT_TRUE(kids[1].ports[0].type.width == 16u && kids[1].ports[1].type.width == 16u);
+        EXPECT_TRUE(kids[2].ports[0].type.width == 16u && kids[2].ports[1].type.width == 8u);
+        EXPECT_TRUE(kids[3].canonical_body != kids[4].canonical_body);
+        EXPECT_TRUE(kids[3].signals.size() == 1u && kids[3].signals[0].name == "g_neg.neg_sig");
+        EXPECT_TRUE(kids[4].signals.size() == 1u && kids[4].signals[0].name == "g_pos.pos_sig");
+      }
+    }
+  }
+
+  // 3. 500-instance tiled hierarchy elaborates accurately with >= 499 cache hits
+  //    and unique hierarchical paths for every tile and sub-leaf.
+  {
+    const std::string src = R"sv(
+module leaf #(parameter int W = 8) (
+  input  logic [W-1:0] d_i,
+  output logic [W-1:0] q_o
+);
+  localparam int HALF = W / 2;
+  logic [HALF-1:0] mid;
+  assign mid = d_i[HALF-1:0];
+  assign q_o = d_i;
+endmodule
+
+module tile #(parameter int W = 8) (
+  input  logic [W-1:0] d_i,
+  output logic [W-1:0] q_o
+);
+  leaf #(.W(W)) u_leaf (.d_i(d_i), .q_o(q_o));
+endmodule
+
+module top;
+  logic [7:0] bus_in, bus_out;
+  generate
+    for (genvar i = 0; i < 500; i = i + 1) begin : g_tile
+      tile #(.W(8)) u_tile (.d_i(bus_in), .q_o(bus_out));
+    end
+  endgenerate
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto unit = sv::syntax::ParseSourceString(sm, "tiled_500.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*unit, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value()) {
+        EXPECT_TRUE(elab->TotalInstances() == 1001u);  // top + 500 tiles + 500 leaves
+        EXPECT_TRUE(elab->canonical_body_misses == 3u);
+        EXPECT_TRUE(elab->canonical_body_hits == 998u);
+        EXPECT_TRUE(elab->canonical_body_hits >= 499u);
+        const auto& tiles = elab->roots[0].children;
+        EXPECT_TRUE(tiles.size() == 500u);
+        const auto tile_body = tiles[0].canonical_body;
+        const auto leaf_body = tiles[0].children[0].canonical_body;
+        EXPECT_TRUE(tile_body != nullptr && leaf_body != nullptr);
+        EXPECT_TRUE(tiles[0].full_path == "top.g_tile[0].u_tile");
+        EXPECT_TRUE(tiles[0].children[0].full_path == "top.g_tile[0].u_tile.u_leaf");
+        EXPECT_TRUE(tiles[250].full_path == "top.g_tile[250].u_tile");
+        EXPECT_TRUE(tiles[250].children[0].full_path == "top.g_tile[250].u_tile.u_leaf");
+        EXPECT_TRUE(tiles[499].full_path == "top.g_tile[499].u_tile");
+        EXPECT_TRUE(tiles[499].children[0].full_path == "top.g_tile[499].u_tile.u_leaf");
+        for (size_t i = 0; i < 500u; ++i) {
+          EXPECT_TRUE(tiles[i].canonical_body == tile_body);
+          EXPECT_TRUE(tiles[i].children.size() == 1u);
+          EXPECT_TRUE(tiles[i].children[0].canonical_body == leaf_body);
+          EXPECT_TRUE(tiles[i].children[0].ports[0].type.width == 8u);
+          EXPECT_TRUE(tiles[i].children[0].signals[0].type.width == 4u);
+        }
+      }
+    }
+  }
+
+  // 4. Deterministic `BodyCacheKey` invariants (timescale & array-parameter sensitivity).
+  {
+    sv::syntax::ModuleDecl dummy_mod;
+    dummy_mod.name = "dummy";
+    std::unordered_map<std::string, sv::sema::ConstValue> p1;
+    p1.emplace("B", sv::Logic4::FromI64(32, 2, true));
+    p1.emplace("A", sv::Logic4::FromI64(32, 1, true));
+    std::unordered_map<std::string, sv::sema::ConstValue> p2;
+    p2.emplace("A", sv::Logic4::FromI64(32, 1, true));
+    p2.emplace("B", sv::Logic4::FromI64(32, 2, true));
+
+    const sv::syntax::Timescale ts_ns{.unit_exp = -9, .precision_exp = -12};
+    const sv::syntax::Timescale ts_ps{.unit_exp = -12, .precision_exp = -12};
+
+    const auto k1 = sv::sema::BodyCacheKey::Make(&dummy_mod, ts_ns, p1);
+    const auto k2 = sv::sema::BodyCacheKey::Make(&dummy_mod, ts_ns, p2);
+    const auto k_ts = sv::sema::BodyCacheKey::Make(&dummy_mod, ts_ps, p1);
+    EXPECT_TRUE(k1 == k2);
+    EXPECT_TRUE(k1.hash == k2.hash);
+    EXPECT_TRUE(!(k1 == k_ts));
+
+    std::unordered_map<std::string, std::vector<sv::sema::ConstValue>> arr1;
+    arr1.emplace("LUT", std::vector<sv::sema::ConstValue>{sv::Logic4::FromI64(32, 1, true),
+                                                          sv::Logic4::FromI64(32, 2, true)});
+    std::unordered_map<std::string, std::vector<sv::sema::ConstValue>> arr2;
+    arr2.emplace("LUT", std::vector<sv::sema::ConstValue>{sv::Logic4::FromI64(32, 1, true),
+                                                          sv::Logic4::FromI64(32, 3, true)});
+    const auto k_a1 = sv::sema::BodyCacheKey::Make(&dummy_mod, ts_ns, p1, nullptr, &arr1);
+    const auto k_a2 = sv::sema::BodyCacheKey::Make(&dummy_mod, ts_ns, p1, nullptr, &arr2);
+    EXPECT_TRUE(!(k_a1 == k_a2));
+  }
+}
+
+void TestAggregateConstEval() {
+  using sv::Logic4;
+  using sv::sema::AggregateConstValue;
+  using sv::sema::ArrayValue;
+  using sv::sema::AssocValue;
+  using sv::sema::ConstValue;
+  using sv::sema::StructValue;
+  using sv::sema::UnboundedConst;
+  using sv::sema::UnionValue;
+
+  // 1. Direct AggregateConstValue algebraic hierarchy & helper unit checks.
+  {
+    const ConstValue c_i = Logic4::FromI64(32, -42, true);
+    const ConstValue c_s = std::string("hello");
+    const ConstValue c_d = 3.5;
+    const ConstValue c_u = UnboundedConst{};
+
+    const AggregateConstValue a_i = sv::sema::FromConstValue(c_i);
+    const AggregateConstValue a_s = sv::sema::FromConstValue(c_s);
+    const AggregateConstValue a_d = sv::sema::FromConstValue(c_d);
+    const AggregateConstValue a_u = sv::sema::FromConstValue(c_u);
+    EXPECT_TRUE(a_i.IsScalar() && a_i.IsLogic());
+    EXPECT_TRUE(a_s.IsScalar() && a_s.IsString());
+    EXPECT_TRUE(a_d.IsScalar() && a_d.IsDouble());
+    EXPECT_TRUE(a_u.IsScalar() && a_u.IsUnbounded());
+    EXPECT_TRUE(sv::sema::ToConstValue(a_i).has_value());
+    EXPECT_TRUE(sv::sema::ToConstValue(a_s) == c_s);
+    EXPECT_TRUE(sv::sema::ToConstValue(a_d) == c_d);
+    const auto u_back = sv::sema::ToConstValue(a_u);
+    EXPECT_TRUE(u_back.has_value() && std::holds_alternative<UnboundedConst>(*u_back));
+
+    // Deep-copy value semantics for StructValue.
+    StructValue sv_obj;
+    sv_obj.type_name = "cfg_t";
+    sv_obj.fields.emplace_back("width",
+                               AggregateConstValue::MakeLogic(Logic4::FromI64(32, 16, true)));
+    sv_obj.fields.emplace_back("tag", AggregateConstValue::MakeString("rx"));
+    AggregateConstValue s1 = AggregateConstValue::MakeStruct(std::move(sv_obj));
+    AggregateConstValue s2 = s1;
+    EXPECT_TRUE(s1 == s2);
+    EXPECT_TRUE(s1.Hash() == s2.Hash());
+    EXPECT_TRUE(!sv::sema::ToConstValue(s1).has_value());
+    EXPECT_TRUE(sv::sema::SetAggregateField(
+        s2, "width", AggregateConstValue::MakeLogic(Logic4::FromI64(32, 64, true))));
+    EXPECT_TRUE(!(s1 == s2));
+    const auto* w1 = sv::sema::LookupAggregateField(s1, "width");
+    const auto* w2 = sv::sema::LookupAggregateField(s2, "width");
+    EXPECT_TRUE(w1 != nullptr && w1->AsLogic() != nullptr && w1->AsLogic()->ToU64() == 16u);
+    EXPECT_TRUE(w2 != nullptr && w2->AsLogic() != nullptr && w2->AsLogic()->ToU64() == 64u);
+
+    // UnionValue active member tracking.
+    UnionValue uv_obj;
+    uv_obj.active_field = "iv";
+    uv_obj.value = AggregateConstValue::MakeLogic(Logic4::FromI64(32, 7, true));
+    AggregateConstValue u = AggregateConstValue::MakeUnion(std::move(uv_obj));
+    EXPECT_TRUE(sv::sema::LookupAggregateField(u, "iv") != nullptr);
+    EXPECT_TRUE(sv::sema::LookupAggregateField(u, "sv") == nullptr);
+    EXPECT_TRUE(sv::sema::SetAggregateField(u, "sv", AggregateConstValue::MakeString("ok")));
+    EXPECT_TRUE(sv::sema::LookupAggregateField(u, "iv") == nullptr);
+    const auto* usv = sv::sema::LookupAggregateField(u, "sv");
+    EXPECT_TRUE(usv != nullptr && usv->AsString() != nullptr && *usv->AsString() == "ok");
+
+    // ArrayValue descending bounds & queue operations.
+    ArrayValue desc;
+    desc.left_bound = 3;
+    desc.right_bound = 1;
+    desc.elements.push_back(AggregateConstValue::MakeLogic(Logic4::FromI64(32, 10, true)));
+    desc.elements.push_back(AggregateConstValue::MakeLogic(Logic4::FromI64(32, 20, true)));
+    desc.elements.push_back(AggregateConstValue::MakeLogic(Logic4::FromI64(32, 30, true)));
+    const AggregateConstValue a_desc = AggregateConstValue::MakeArray(std::move(desc));
+    const auto* d3 = sv::sema::IndexAggregate(a_desc, 3);
+    const auto* d1 = sv::sema::IndexAggregate(a_desc, 1);
+    EXPECT_TRUE(d3 != nullptr && d3->AsLogic()->ToU64() == 10u);
+    EXPECT_TRUE(d1 != nullptr && d1->AsLogic()->ToU64() == 30u);
+    EXPECT_TRUE(sv::sema::IndexAggregate(a_desc, 0) == nullptr);
+
+    AggregateConstValue q = AggregateConstValue::MakeArray(
+        ArrayValue{.left_bound = 0, .right_bound = -1, .is_queue = true});
+    EXPECT_TRUE(
+        sv::sema::QueuePushBack(q, AggregateConstValue::MakeLogic(Logic4::FromI64(32, 2, true))));
+    EXPECT_TRUE(
+        sv::sema::QueuePushFront(q, AggregateConstValue::MakeLogic(Logic4::FromI64(32, 1, true))));
+    EXPECT_TRUE(
+        sv::sema::QueuePushBack(q, AggregateConstValue::MakeLogic(Logic4::FromI64(32, 3, true))));
+    EXPECT_TRUE(sv::sema::AggregateSize(q) == 3u);
+    const auto popped = sv::sema::QueuePopFront(q);
+    EXPECT_TRUE(popped.has_value() && popped->AsLogic()->ToU64() == 1u);
+    EXPECT_TRUE(sv::sema::AggregateSize(q) == 2u);
+
+    // AssocValue canonical keys, lookup, exists, delete.
+    AggregateConstValue assoc =
+        AggregateConstValue::MakeAssoc(AssocValue{.key_type = "string", .entries = {}});
+    auto* slot = sv::sema::IndexAggregateMut(assoc, "k1");
+    EXPECT_TRUE(slot != nullptr);
+    *slot = AggregateConstValue::MakeLogic(Logic4::FromI64(32, 55, true));
+    EXPECT_TRUE(sv::sema::AssocExists(assoc, "k1"));
+    EXPECT_TRUE(!sv::sema::AssocExists(assoc, "k2"));
+    EXPECT_TRUE(sv::sema::AggregateSize(assoc) == 1u);
+    EXPECT_TRUE(sv::sema::AssocDelete(assoc, "k1"));
+    EXPECT_TRUE(sv::sema::AggregateSize(assoc) == 0u);
+
+    // BodyCacheKey distinguishes differing aggregate_overrides.
+    sv::syntax::ModuleDecl dummy_mod;
+    dummy_mod.name = "dummy_agg";
+    const sv::syntax::Timescale ts{};
+    std::unordered_map<std::string, ConstValue> empty_p;
+    std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> ag1;
+    std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> ag2;
+    ag1.emplace("CFG", std::make_shared<const AggregateConstValue>(s1));
+    ag2.emplace("CFG", std::make_shared<const AggregateConstValue>(s2));
+    const auto k1 = sv::sema::BodyCacheKey::Make(&dummy_mod, ts, empty_p, nullptr, nullptr, &ag1);
+    const auto k2 = sv::sema::BodyCacheKey::Make(&dummy_mod, ts, empty_p, nullptr, nullptr, &ag2);
+    const auto k1b = sv::sema::BodyCacheKey::Make(&dummy_mod, ts, empty_p, nullptr, nullptr, &ag1);
+    EXPECT_TRUE(k1 == k1b);
+    EXPECT_TRUE(!(k1 == k2));
+  }
+
+  // 2. End-to-end SystemVerilog aggregate compile-time constant evaluation.
+  const std::string src = R"sv(
+package agg_pkg;
+  typedef struct {
+    int width;
+    int depth;
+    string tag;
+  } inner_cfg_t;
+
+  typedef struct {
+    inner_cfg_t inner;
+    int lanes;
+    bit enable;
+  } outer_cfg_t;
+
+  typedef struct {
+    int coeffs[3];
+    int bias;
+  } filter_t;
+
+  typedef struct {
+    int a = 7;
+    int b = 11;
+  } def_init_s;
+
+  typedef union {
+    int iv;
+    string sv;
+  } val_u;
+
+  typedef struct packed {
+    logic [3:0] hi;
+    logic [3:0] lo;
+  } packed_pair_t;
+
+  localparam outer_cfg_t PKG_CFG = '{
+    inner: '{width: 32, depth: 16, tag: "fifo"},
+    lanes: 4,
+    enable: 1'b1
+  };
+
+  function automatic int calc_depth(input outer_cfg_t c);
+    return c.inner.depth * c.lanes;
+  endfunction
+
+  function automatic outer_cfg_t make_cfg(input int w, input int d);
+    outer_cfg_t tmp;
+    tmp.inner.width = w;
+    tmp.inner.depth = d;
+    tmp.inner.tag = "gen";
+    tmp.lanes = 2;
+    tmp.enable = 1'b1;
+    return tmp;
+  endfunction
+endpackage
+
+module child_cfg #(
+  parameter agg_pkg::outer_cfg_t P_CFG = agg_pkg::PKG_CFG,
+  parameter int P_MAT [0:1][0:1] = '{'{1, 2}, '{3, 4}}
+) (
+  input  logic [P_CFG.inner.width-1:0] din,
+  output logic [P_CFG.inner.width-1:0] dout
+);
+  localparam int PORT_W = P_CFG.inner.width;
+  localparam int CORNER = P_MAT[1][1];
+  assign dout = din;
+endmodule
+
+module agg_top;
+  import agg_pkg::*;
+
+  // Nested unpacked structs, positional, default, default-init, packed struct member, union.
+  localparam outer_cfg_t CFG = PKG_CFG;
+  localparam int CFG_W = CFG.inner.width;
+  localparam int CFG_D = CFG.inner.depth;
+  localparam string CFG_TAG = CFG.inner.tag;
+  localparam int CFG_LANES = CFG.lanes;
+
+  localparam inner_cfg_t POS_IC = '{64, 8, "mem"};
+  localparam int POS_W = POS_IC.width;
+  localparam string POS_TAG = POS_IC.tag;
+
+  localparam outer_cfg_t ZERO_CFG = '{default: 0};
+  localparam int ZERO_D = ZERO_CFG.inner.depth;
+
+  localparam def_init_s DEF_S = '{a: 99};
+  localparam int DEF_A = DEF_S.a;
+  localparam int DEF_B = DEF_S.b;
+
+  localparam packed_pair_t PP = '{hi: 4'hA, lo: 4'h5};
+  localparam int PP_HI = PP.hi;
+  localparam int PP_LO = PP.lo;
+
+  localparam val_u U0 = '{iv: 123};
+  localparam int U0_V = U0.iv;
+
+  // Multidimensional unpacked arrays, replication, default fill, keyed items, descending bounds, slicing.
+  localparam int MAT [0:1][0:2] = '{'{1, 2, 3}, '{4, 5, 6}};
+  localparam int M12 = MAT[1][2];
+  localparam int M_DIM1 = $size(MAT, 1);
+  localparam int M_DIM2 = $size(MAT, 2);
+  localparam int M_DIMS = $dimensions(MAT);
+
+  localparam int CUBE [2][2][2] = '{
+    '{'{1, 2}, '{3, 4}},
+    '{'{5, 6}, '{7, 8}}
+  };
+  localparam int C101 = CUBE[1][0][1];
+
+  localparam int REP [4] = '{4{42}};
+  localparam int REP3 = REP[3];
+
+  localparam int REP2 [2][3] = '{2{'{3{9}}}};
+  localparam int REP2_12 = REP2[1][2];
+
+  localparam int ZMAT [2][3] = '{default: 7};
+  localparam int ZMAT_12 = ZMAT[1][2];
+
+  localparam int KEYED [4] = '{1: 100, 3: 300, default: 5};
+  localparam int K0 = KEYED[0];
+  localparam int K1 = KEYED[1];
+  localparam int K3 = KEYED[3];
+
+  localparam int DESC [3:1] = '{10, 20, 30};
+  localparam int DESC_3 = DESC[3];
+  localparam int DESC_1 = DESC[1];
+  localparam int DESC_LEFT = $left(DESC);
+  localparam int DESC_RIGHT = $right(DESC);
+
+  localparam int SLICED [2] = KEYED[1:2];
+  localparam int SL0 = SLICED[0];
+  localparam int SL1 = SLICED[1];
+
+  // Array of unpacked structs & struct containing unpacked array.
+  localparam outer_cfg_t CFGS [2] = '{
+    '{inner: '{width: 16, depth: 8, tag: "a"}, lanes: 2, enable: 1'b1},
+    '{inner: '{width: 64, depth: 32, tag: "b"}, lanes: 8, enable: 1'b0}
+  };
+  localparam int ARR_ST_D = CFGS[1].inner.depth;
+
+  localparam filter_t FLT = '{coeffs: '{10, 20, 30}, bias: 5};
+  localparam int FLT_SUM = FLT.coeffs[2] + FLT.bias;
+
+  // Constant functions with aggregate args, returns, queues, associative arrays, unions, foreach.
+  localparam int FN_DEPTH = calc_depth(CFG);
+  localparam outer_cfg_t MADE = make_cfg(128, 64);
+  localparam int MADE_W = MADE.inner.width;
+  localparam int DIRECT_W = make_cfg(256, 32).inner.width;
+
+  function automatic int test_queue_ops();
+    int q[$];
+    int first_v;
+    int s[$];
+    q.push_back(10);
+    q.push_back(20);
+    q.push_back(30);
+    q.push_front(5);
+    first_v = q.pop_front();
+    s = q[1:$];
+    return first_v * 100 + q.size() * 10 + s.size() + s[1];
+  endfunction
+
+  function automatic int test_assoc_ops();
+    int lut[string];
+    int total;
+    int ex_a;
+    int ex_z;
+    int n_before;
+    int n_after;
+    lut["alpha"] = 10;
+    lut["beta"] = 25;
+    ex_a = lut.exists("alpha");
+    ex_z = lut.exists("gamma");
+    n_before = lut.num();
+    total = 0;
+    foreach (lut[k]) begin
+      total += lut[k];
+    end
+    lut.delete("alpha");
+    n_after = lut.size();
+    return total * 100 + ex_a * 10 + ex_z + n_before * 2 + n_after;
+  endfunction
+
+  function automatic int test_mat_foreach(input int m[0:1][0:2]);
+    int acc;
+    acc = 0;
+    foreach (m[r, c]) begin
+      acc += m[r][c];
+    end
+    return acc;
+  endfunction
+
+  function automatic int test_union_ops();
+    val_u u;
+    u.iv = 77;
+    return u.iv;
+  endfunction
+
+  localparam int Q_RES = test_queue_ops();
+  localparam int A_RES = test_assoc_ops();
+  localparam int MF_RES = test_mat_foreach(MAT);
+  localparam int U_RES = test_union_ops();
+
+  // Child instantiations with differing aggregate overrides.
+  logic [15:0] d16, q16;
+  logic [63:0] d64, q64;
+  child_cfg #(.P_CFG(CFGS[0]), .P_MAT('{'{1, 2}, '{3, 9}})) u_c0 (.din(d16), .dout(q16));
+  child_cfg #(.P_CFG(CFGS[1]), .P_MAT('{'{5, 6}, '{7, 8}})) u_c1 (.din(d64), .dout(q64));
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "agg_const.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "agg_top";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  if (!elab.has_value()) {
+    std::fprintf(stderr, "Elaborate failed: %s\n", elab.error().message.c_str());
+    for (const auto& d : diags.Diagnostics()) {
+      std::fprintf(stderr, "  diag: %s\n", d.message.c_str());
+    }
+  }
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  const auto& top = elab->roots.at(0);
+  auto get_i64 = [&](std::string_view pname) -> int64_t {
+    const auto it = top.params.find(std::string(pname));
+    EXPECT_TRUE(it != top.params.end());
+    if (it == top.params.end()) {
+      return -999999;
+    }
+    const auto* lv = std::get_if<Logic4>(&it->second);
+    EXPECT_TRUE(lv != nullptr);
+    if (lv == nullptr) {
+      return -999999;
+    }
+    const auto wide = lv->Resize(64, lv->IsSigned()).ToU64();
+    return wide.has_value() ? static_cast<int64_t>(*wide) : -999999;
+  };
+  auto get_str = [&](std::string_view pname) -> std::string {
+    const auto it = top.params.find(std::string(pname));
+    EXPECT_TRUE(it != top.params.end());
+    if (it == top.params.end()) {
+      return {};
+    }
+    const auto* sv_p = std::get_if<std::string>(&it->second);
+    EXPECT_TRUE(sv_p != nullptr);
+    return sv_p != nullptr ? *sv_p : std::string{};
+  };
+
+  // Verify nested structs, positional, default, default-init, packed struct member, union.
+  EXPECT_TRUE(get_i64("CFG_W") == 32);
+  EXPECT_TRUE(get_i64("CFG_D") == 16);
+  EXPECT_TRUE(get_str("CFG_TAG") == "fifo");
+  EXPECT_TRUE(get_i64("CFG_LANES") == 4);
+  EXPECT_TRUE(get_i64("POS_W") == 64);
+  EXPECT_TRUE(get_str("POS_TAG") == "mem");
+  EXPECT_TRUE(get_i64("ZERO_D") == 0);
+  EXPECT_TRUE(get_i64("DEF_A") == 99);
+  EXPECT_TRUE(get_i64("DEF_B") == 11);
+  EXPECT_TRUE(get_i64("PP_HI") == 10);
+  EXPECT_TRUE(get_i64("PP_LO") == 5);
+  EXPECT_TRUE(get_i64("U0_V") == 123);
+
+  // Verify multidimensional arrays, replication, default fill, keyed items, descending bounds,
+  // slicing.
+  EXPECT_TRUE(get_i64("M12") == 6);
+  EXPECT_TRUE(get_i64("M_DIM1") == 2);
+  EXPECT_TRUE(get_i64("M_DIM2") == 3);
+  EXPECT_TRUE(get_i64("M_DIMS") == 2);
+  EXPECT_TRUE(get_i64("C101") == 6);
+  EXPECT_TRUE(get_i64("REP3") == 42);
+  EXPECT_TRUE(get_i64("REP2_12") == 9);
+  EXPECT_TRUE(get_i64("ZMAT_12") == 7);
+  EXPECT_TRUE(get_i64("K0") == 5);
+  EXPECT_TRUE(get_i64("K1") == 100);
+  EXPECT_TRUE(get_i64("K3") == 300);
+  EXPECT_TRUE(get_i64("DESC_3") == 10);
+  EXPECT_TRUE(get_i64("DESC_1") == 30);
+  EXPECT_TRUE(get_i64("DESC_LEFT") == 3);
+  EXPECT_TRUE(get_i64("DESC_RIGHT") == 1);
+  EXPECT_TRUE(get_i64("SL0") == 100);
+  EXPECT_TRUE(get_i64("SL1") == 5);
+
+  // Verify arrays of structs & structs with array fields.
+  EXPECT_TRUE(get_i64("ARR_ST_D") == 32);
+  EXPECT_TRUE(get_i64("FLT_SUM") == 35);
+
+  // Verify constant functions with aggregate args, returns, queues, assoc arrays, foreach, unions.
+  EXPECT_TRUE(get_i64("FN_DEPTH") == 64);
+  EXPECT_TRUE(get_i64("MADE_W") == 128);
+  EXPECT_TRUE(get_i64("DIRECT_W") == 256);
+  // queue_ops: first_v=5, q={10,20,30} (size=3), s={20,30} (size=2, s[1]=30) => 500 + 30 + 2 + 30 =
+  // 562
+  EXPECT_TRUE(get_i64("Q_RES") == 562);
+  // assoc_ops: total=35, ex_a=1, ex_z=0, n_before=2, n_after=1 => 3500 + 10 + 0 + 4 + 1 = 3515
+  EXPECT_TRUE(get_i64("A_RES") == 3515);
+  EXPECT_TRUE(get_i64("MF_RES") == 21);
+  EXPECT_TRUE(get_i64("U_RES") == 77);
+
+  // Verify aggregate_params stored on top instance & package_aggregate_params on design.
+  EXPECT_TRUE(top.aggregate_params.contains("CFG"));
+  EXPECT_TRUE(top.aggregate_params.contains("MAT"));
+  EXPECT_TRUE(top.aggregate_params.contains("MADE"));
+  EXPECT_TRUE(elab->package_aggregate_params.contains("agg_pkg"));
+  EXPECT_TRUE(elab->package_aggregate_params.at("agg_pkg").contains("PKG_CFG"));
+
+  // Verify child instances received distinct aggregate overrides & resolved port widths.
+  bool saw_c0 = false;
+  bool saw_c1 = false;
+  for (const auto& ch : top.children) {
+    if (ch.inst_name == "u_c0") {
+      saw_c0 = true;
+      EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 16u);
+      const auto corner = ch.params.find("CORNER");
+      EXPECT_TRUE(corner != ch.params.end() && std::get<Logic4>(corner->second).ToU64() == 9u);
+    } else if (ch.inst_name == "u_c1") {
+      saw_c1 = true;
+      EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 64u);
+      const auto corner = ch.params.find("CORNER");
+      EXPECT_TRUE(corner != ch.params.end() && std::get<Logic4>(corner->second).ToU64() == 8u);
+    }
+  }
+  EXPECT_TRUE(saw_c0 && saw_c1);
+
+  // Verify EvalAggregateConstExpr facade against ElaboratedInstance.
+  const sv::syntax::Expr* cfg_init = nullptr;
+  for (const auto& item : top.decl->items) {
+    if (const auto* p = std::get_if<sv::syntax::ParamDecl>(&item.node);
+        p != nullptr && p->name == "MADE") {
+      cfg_init = p->default_value.get();
+      break;
+    }
+  }
+  EXPECT_TRUE(cfg_init != nullptr);
+  if (cfg_init != nullptr) {
+    auto eval_res = sv::sema::EvalAggregateConstExpr(*cfg_init, top, &(*elab));
+    EXPECT_TRUE(eval_res.has_value());
+    if (eval_res.has_value()) {
+      const auto* inner = sv::sema::LookupAggregateField(*eval_res, "inner");
+      EXPECT_TRUE(inner != nullptr);
+      if (inner != nullptr) {
+        const auto* w = sv::sema::LookupAggregateField(*inner, "width");
+        EXPECT_TRUE(w != nullptr && w->AsLogic() != nullptr && w->AsLogic()->ToU64() == 128u);
+      }
+    }
+  }
+
+  // Verify EvalAggregateConstExpr standalone bindings facade (`CFG.inner.width`).
+  const sv::syntax::Expr* cfg_w_expr = nullptr;
+  for (const auto& item : top.decl->items) {
+    if (const auto* p = std::get_if<sv::syntax::ParamDecl>(&item.node);
+        p != nullptr && p->name == "CFG_W") {
+      cfg_w_expr = p->default_value.get();
+      break;
+    }
+  }
+  EXPECT_TRUE(cfg_w_expr != nullptr);
+  if (cfg_w_expr != nullptr) {
+    std::unordered_map<std::string, AggregateConstValue> bindings;
+    bindings.emplace("CFG", *top.aggregate_params.at("CFG"));
+    auto standalone_res = sv::sema::EvalAggregateConstExpr(*cfg_w_expr, bindings);
+    EXPECT_TRUE(standalone_res.has_value() && standalone_res->AsLogic() != nullptr &&
+                standalone_res->AsLogic()->ToU64() == 32u);
+  }
+}
+
+void TestConfigDefparamAndSemanticWarnings() {
+  // 1. Clause 33 `config` cell/instance binding + `design` top inference + invalid `use` (E3015).
+  {
+    const std::string src = R"sv(
+module slow_alu (input logic [7:0] a, output logic [7:0] y);
+  localparam int LATENCY = 4;
+  assign y = a;
+endmodule
+
+module fast_alu (input logic [7:0] a, output logic [7:0] y);
+  localparam int LATENCY = 1;
+  assign y = a;
+endmodule
+
+module med_alu (input logic [7:0] a, output logic [7:0] y);
+  localparam int LATENCY = 2;
+  assign y = a;
+endmodule
+
+module top (input logic [7:0] x, output logic [7:0] y0, output logic [7:0] y1);
+  slow_alu u0 (.a(x), .y(y0));
+  slow_alu u1 (.a(x), .y(y1));
+endmodule
+
+config cfg_inst_only;
+  design top;
+  instance top.u0 use fast_alu;
+endconfig
+
+config cfg_cell_and_inst;
+  design top;
+  cell slow_alu use med_alu;
+  instance top.u0 use fast_alu;
+endconfig
+
+config cfg_bad;
+  design top;
+  instance top.u0 use missing_cell;
+endconfig
+)sv";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag parse_diags;
+    auto unit = sv::syntax::ParseSourceString(sm, "cfg_test.sv", src, {}, {}, &parse_diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!parse_diags.HasErrors());
+    if (unit.has_value()) {
+      // 1a. `instance top.u0 use fast_alu;` redirects u0 while u1 keeps slow_alu; top inferred
+      //     from `design top;` with `top_module` unset.
+      sv::DiagnosticBag diags1;
+      sv::sema::ElaborateOptions opts1;
+      opts1.config_name = "cfg_inst_only";
+      opts1.sources = &sm;
+      opts1.diagnostics = &diags1;
+      auto elab1 = sv::sema::Elaborate(*unit, opts1);
+      EXPECT_TRUE(elab1.has_value());
+      EXPECT_TRUE(!diags1.HasErrors());
+      if (elab1.has_value()) {
+        EXPECT_TRUE(elab1->roots.size() == 1u);
+        const auto& root = elab1->roots[0];
+        EXPECT_TRUE(root.module_name == "top");
+        EXPECT_TRUE(root.children.size() == 2u);
+        if (root.children.size() == 2u) {
+          EXPECT_TRUE(root.children[0].inst_name == "u0");
+          EXPECT_TRUE(root.children[0].module_name == "fast_alu");
+          EXPECT_TRUE(std::get<sv::Logic4>(root.children[0].params.at("LATENCY")).ToU64() == 1u);
+          EXPECT_TRUE(root.children[1].inst_name == "u1");
+          EXPECT_TRUE(root.children[1].module_name == "slow_alu");
+          EXPECT_TRUE(std::get<sv::Logic4>(root.children[1].params.at("LATENCY")).ToU64() == 4u);
+        }
+      }
+
+      // 1b. `instance` rule takes precedence over `cell` rule.
+      sv::DiagnosticBag diags2;
+      sv::sema::ElaborateOptions opts2;
+      opts2.config_name = "cfg_cell_and_inst";
+      opts2.sources = &sm;
+      opts2.diagnostics = &diags2;
+      auto elab2 = sv::sema::Elaborate(*unit, opts2);
+      EXPECT_TRUE(elab2.has_value());
+      EXPECT_TRUE(!diags2.HasErrors());
+      if (elab2.has_value() && !elab2->roots.empty() && elab2->roots[0].children.size() == 2u) {
+        EXPECT_TRUE(elab2->roots[0].children[0].module_name == "fast_alu");
+        EXPECT_TRUE(elab2->roots[0].children[1].module_name == "med_alu");
+      }
+
+      // 1c. Invalid `use missing_cell;` emits E3015 (`kElabConfigBinding`).
+      sv::DiagnosticBag diags3;
+      sv::sema::ElaborateOptions opts3;
+      opts3.config_name = "cfg_bad";
+      opts3.sources = &sm;
+      opts3.diagnostics = &diags3;
+      auto elab3 = sv::sema::Elaborate(*unit, opts3);
+      EXPECT_TRUE(!elab3.has_value());
+      bool saw_cfg_err = false;
+      for (const auto& d : diags3.Diagnostics()) {
+        if (d.code == sv::DiagnosticCode::kElabConfigBinding &&
+            d.severity == sv::DiagnosticSeverity::kError) {
+          saw_cfg_err = true;
+        }
+      }
+      EXPECT_TRUE(saw_cfg_err);
+    }
+  }
+
+  // 2. IEEE 1800-2023 §23.10.1 hierarchical `defparam` resolution + W3509 deprecation warning.
+  {
+    const std::string src = R"sv(
+module leaf #(parameter int W = 8) (input logic [W-1:0] din, output logic [W-1:0] dout);
+  assign dout = din;
+endmodule
+
+module mid (input logic [31:0] din, output logic [31:0] dout);
+  leaf u_leaf (.din(din), .dout(dout));
+endmodule
+
+module dp_top (
+  input logic [15:0] a16,
+  output logic [15:0] y16,
+  input logic [31:0] a32,
+  output logic [31:0] y32,
+  input logic [7:0] a8,
+  output logic [7:0] y8
+);
+  leaf #(.W(8)) u_child (.din(a16), .dout(y16));
+  leaf u_default (.din(a8), .dout(y8));
+  mid u_mid (.din(a32), .dout(y32));
+  defparam u_child.W = 16;
+  defparam dp_top.u_mid.u_leaf.W = 32;
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto unit = sv::syntax::ParseSourceString(sm, "defparam_test.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "dp_top";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*unit, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value() && !elab->roots.empty()) {
+        const auto& root = elab->roots[0];
+        bool saw_child = false;
+        bool saw_default = false;
+        bool saw_deep_leaf = false;
+        for (const auto& ch : root.children) {
+          if (ch.inst_name == "u_child") {
+            saw_child = true;
+            EXPECT_TRUE(std::get<sv::Logic4>(ch.params.at("W")).ToU64() == 16u);
+            EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 16u);
+          } else if (ch.inst_name == "u_default") {
+            saw_default = true;
+            EXPECT_TRUE(std::get<sv::Logic4>(ch.params.at("W")).ToU64() == 8u);
+            EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 8u);
+          } else if (ch.inst_name == "u_mid" && !ch.children.empty()) {
+            const auto& lf = ch.children[0];
+            if (lf.inst_name == "u_leaf") {
+              saw_deep_leaf = true;
+              EXPECT_TRUE(std::get<sv::Logic4>(lf.params.at("W")).ToU64() == 32u);
+              EXPECT_TRUE(!lf.ports.empty() && lf.ports[0].type.width == 32u);
+            }
+          }
+        }
+        EXPECT_TRUE(saw_child && saw_default && saw_deep_leaf);
+      }
+
+      size_t dep_warns = 0;
+      size_t width_warns = 0;
+      for (const auto& d : diags.Diagnostics()) {
+        if (d.code == sv::DiagnosticCode::kWarnDefparamDeprecated &&
+            d.severity == sv::DiagnosticSeverity::kWarning) {
+          ++dep_warns;
+        }
+        if (d.code == sv::DiagnosticCode::kWarnPortWidthMismatch) {
+          ++width_warns;
+        }
+      }
+      EXPECT_TRUE(dep_warns == 2u);
+      // All widths match after defparam resolution (16, 8, 32).
+      EXPECT_TRUE(width_warns == 0u);
+    }
+  }
+
+  // 3. Structured semantic warnings: W3507 (port width mismatch) & W3508 (shadowed local decl).
+  {
+    const std::string src = R"sv(
+module sink (
+  input logic [3:0] p,
+  input logic [3:0] q,
+  input logic [3:0] tie_ok,
+  output logic [3:0] z
+);
+  assign z = p ^ q ^ tie_ok;
+endmodule
+
+module warn_top (
+  input logic [7:0] a,
+  input logic [3:0] b,
+  output logic [3:0] out_y
+);
+  logic [3:0] acc;
+  logic [3:0] z_wire;
+
+  // Named port width mismatch (`a` is 8-bit, `p` is 4-bit); matching `b` and unsized `'0` are clean.
+  sink u_s0 (.p(a), .q(b), .tie_ok('0), .z(z_wire));
+
+  // Procedural local variable `acc` shadows module-level signal `acc` (W3508).
+  always_comb begin
+    logic [3:0] acc;
+    acc = b ^ z_wire;
+    out_y = acc;
+  end
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto unit = sv::syntax::ParseSourceString(sm, "sem_warn_test.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "warn_top";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*unit, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+
+      size_t port_mismatch_warns = 0;
+      size_t shadow_warns = 0;
+      for (const auto& d : diags.Diagnostics()) {
+        if (d.code == sv::DiagnosticCode::kWarnPortWidthMismatch &&
+            d.severity == sv::DiagnosticSeverity::kWarning) {
+          ++port_mismatch_warns;
+        }
+        if (d.code == sv::DiagnosticCode::kWarnShadowedDecl &&
+            d.severity == sv::DiagnosticSeverity::kWarning) {
+          ++shadow_warns;
+        }
+      }
+      EXPECT_TRUE(port_mismatch_warns == 1u);
+      EXPECT_TRUE(shadow_warns == 1u);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2066,6 +3069,9 @@ int main() {
   TestNegativeClauses14_17_24_28_35Checks();
   TestNegativeImplicitStaticInitChecks();
   TestM1InterfaceNestedClassCrvCorners();
+  TestCanonicalBodyCacheFlyweight();
+  TestAggregateConstEval();
+  TestConfigDefparamAndSemanticWarnings();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

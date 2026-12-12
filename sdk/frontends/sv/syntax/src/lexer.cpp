@@ -1,49 +1,68 @@
 #include "sv/syntax/lexer.hpp"
 
-#include <cctype>
-#include <unordered_map>
+#include <algorithm>
+#include <utility>
 
+#include "preprocessor_internal.hpp"
 #include "sv/base/format.hpp"
 
 namespace sv::syntax {
 
 namespace {
 
-bool IsIdentStart(char c) noexcept {
-  const auto uc = static_cast<unsigned char>(c);
-  return std::isalpha(uc) != 0 || c == '_';
+inline bool IsAsciiSpace(char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
-bool IsIdentCont(char c) noexcept {
-  const auto uc = static_cast<unsigned char>(c);
-  return std::isalnum(uc) != 0 || c == '_' || c == '$';
+inline bool IsIdentStart(char c) noexcept {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
 }
 
-bool IsDigit(char c) noexcept {
+inline bool IsIdentCont(char c) noexcept {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+         c == '$';
+}
+
+inline bool IsDigit(char c) noexcept {
   return c >= '0' && c <= '9';
 }
 
-bool IsBasedDigit(char c) noexcept {
-  const auto uc = static_cast<unsigned char>(c);
-  const auto lc = static_cast<char>(std::tolower(uc));
-  return (lc >= '0' && lc <= '9') || (lc >= 'a' && lc <= 'f') || lc == 'x' || lc == 'z' ||
-         lc == '?' || lc == '_';
+inline bool IsBasedDigit(char c) noexcept {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == 'x' ||
+         c == 'X' || c == 'z' || c == 'Z' || c == '?' || c == '_';
 }
 
-bool IsBaseSpecifier(char c) noexcept {
-  const auto lc = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return lc == 'b' || lc == 'o' || lc == 'd' || lc == 'h';
+inline bool IsBaseSpecifier(char c) noexcept {
+  return c == 'b' || c == 'B' || c == 'o' || c == 'O' || c == 'd' || c == 'D' || c == 'h' ||
+         c == 'H';
 }
 
-bool IsTimeUnitStart(std::string_view s) noexcept {
+inline bool IsTimeUnitStart(std::string_view s) noexcept {
   return s == "s" || s == "ms" || s == "us" || s == "ns" || s == "ps" || s == "fs" || s == "step";
+}
+
+inline bool IsKeywordTokenKind(TokenKind k) noexcept {
+  return static_cast<uint8_t>(k) >= static_cast<uint8_t>(TokenKind::kKwModule) &&
+         static_cast<uint8_t>(k) <= static_cast<uint8_t>(TokenKind::kKwCross);
+}
+
+inline Token MakeToken(TokenKind kind, std::string text, SourceLoc loc, bool at_bol,
+                       uint32_t expansion_id = 0) noexcept {
+  Token tok;
+  tok.text = std::move(text);
+  tok.loc = loc;
+  tok.expansion_id = expansion_id;
+  tok.kind = kind;
+  tok.at_line_start = at_bol;
+  return tok;
 }
 
 class Scanner {
  public:
   Scanner(std::string_view src, const SourceManager* sources, uint32_t file_id,
           uint32_t expansion_file, uint32_t expansion_line, SourceLoc fixed_origin,
-          DiagnosticBag* diags = nullptr, uint32_t expansion_id = 0, LexOptions options = {})
+          DiagnosticBag* diags = nullptr, uint32_t expansion_id = 0, LexOptions options = {},
+          uint32_t base_byte_offset = 0)
       : src_(src),
         sources_(sources),
         file_id_(file_id),
@@ -53,13 +72,13 @@ class Scanner {
         diags_(diags),
         expansion_id_(expansion_id),
         options_(options),
+        base_byte_offset_(base_byte_offset),
+        keyword_edition_(options.keyword_edition),
         cursor_line_(fixed_origin.line),
         cursor_col_(fixed_origin.column > 0 ? fixed_origin.column : 1u) {}
 
-  Result<std::vector<Token>> Run() {
-    std::vector<Token> out;
-    out.reserve(src_.size() / 4 + 16);
-
+  template <typename Sink>
+  Status RunInto(Sink& out, bool emit_eof) {
     // Skip leading UTF-8 BOM (0xEF 0xBB 0xBF) at offset 0; preserve as whitespace trivia
     // when lossless trivia capture is enabled.
     if (src_.size() >= 3 && static_cast<unsigned char>(src_[0]) == 0xEFu &&
@@ -86,26 +105,35 @@ class Scanner {
       }
     }
 
-    Token eof_tok{
-        .kind = TokenKind::kEof,
-        .text = {},
-        .loc = MakeLoc(pos_),
-        .at_line_start = at_line_start_,
-        .byte_offset = static_cast<uint32_t>(pos_),
-        .byte_length = 0,
-    };
-    if (options_.capture_trivia && !pending_trivia_.empty()) {
-      eof_tok.leading_trivia = std::move(pending_trivia_);
-      pending_trivia_.clear();
+    if (emit_eof) {
+      Token eof_tok = MakeToken(TokenKind::kEof, {}, MakeLoc(pos_), at_line_start_, expansion_id_);
+      eof_tok.byte_offset = base_byte_offset_ + static_cast<uint32_t>(pos_);
+      eof_tok.byte_length = 0;
+      if (options_.capture_trivia && !pending_trivia_.empty()) {
+        eof_tok.leading_trivia = std::move(pending_trivia_);
+        pending_trivia_.clear();
+      }
+      out.push_back(std::move(eof_tok));
     }
-    out.push_back(std::move(eof_tok));
+    return OkStatus();
+  }
+
+  Result<std::vector<Token>> Run() {
+    std::vector<Token> out;
+    out.reserve(src_.size() / 4 + 16);
+    SV_RETURN_IF_ERROR(RunInto(out, /*emit_eof=*/true));
     return out;
   }
 
  private:
   void AttachMeta(Token& tok, size_t start, size_t end) {
-    tok.byte_offset = static_cast<uint32_t>(start);
+    tok.expansion_id = expansion_id_;
+    tok.byte_offset = base_byte_offset_ + static_cast<uint32_t>(start);
     tok.byte_length = static_cast<uint32_t>(end - start);
+    if (keyword_edition_ != LrmEdition::kSv2023 && IsKeywordTokenKind(tok.kind) &&
+        !IsKeywordInEdition(keyword_edition_, tok.text)) {
+      tok.kind = TokenKind::kIdent;
+    }
     if (options_.capture_trivia) {
       if (!pending_trivia_.empty()) {
         tok.leading_trivia = std::move(pending_trivia_);
@@ -113,148 +141,24 @@ class Scanner {
       }
       const std::string_view raw = src_.substr(start, end - start);
       if (raw != tok.text) {
-        tok.raw_text = std::string(raw);
+        tok.raw_text = raw;
       }
     }
   }
 
-  Status ScanSingleToken(size_t start, SourceLoc loc, bool at_bol, std::vector<Token>& out) {
+  template <typename Sink>
+  Status ScanSingleToken(size_t start, SourceLoc loc, bool at_bol, Sink& out) {
     const char c = src_[pos_];
 
-    // Compiler directive (`define, `ifdef, `include, `MACRO, ...)
-    if (c == '`') {
-      ++pos_;
-      if (pos_ < src_.size() && src_[pos_] == '"') {
-        ++pos_;
-        out.push_back(Token{
-            .kind = TokenKind::kDirective,
-            .text = "`\"",
-            .loc = loc,
-            .at_line_start = at_bol,
-        });
-        return OkStatus();
-      }
-      if (pos_ < src_.size() && src_[pos_] == '`') {
-        ++pos_;
-        out.push_back(Token{
-            .kind = TokenKind::kDirective,
-            .text = "``",
-            .loc = loc,
-            .at_line_start = at_bol,
-        });
-        return OkStatus();
-      }
-      while (pos_ < src_.size() && IsIdentCont(src_[pos_])) {
-        ++pos_;
-      }
-      out.push_back(Token{
-          .kind = TokenKind::kDirective,
-          .text = std::string(src_.substr(start, pos_ - start)),
-          .loc = loc,
-          .at_line_start = at_bol,
-      });
-      return OkStatus();
-    }
-
-    // Escaped identifier (\foo.bar[0] ) — terminated by whitespace (IEEE 1800 §5.6.1).
-    if (c == '\\') {
-      ++pos_;
-      const size_t id_start = pos_;
-      while (pos_ < src_.size() && std::isspace(static_cast<unsigned char>(src_[pos_])) == 0) {
-        ++pos_;
-      }
-      out.push_back(Token{
-          .kind = TokenKind::kIdent,
-          .text = std::string(src_.substr(id_start, pos_ - id_start)),
-          .loc = loc,
-          .at_line_start = at_bol,
-      });
-      return OkStatus();
-    }
-
-    // String literal.
-    if (c == '"') {
-      auto lit = ScanString(loc);
-      if (!lit.has_value()) {
-        if (diags_ == nullptr) {
-          return std::unexpected(std::move(lit).error());
-        }
-        EmitLexDiag(DiagnosticCode::kLexUnterminatedString, lit.error().message, loc, 1);
-        return OkStatus();
-      }
-      out.push_back(Token{
-          .kind = TokenKind::kStringLiteral,
-          .text = std::move(*lit),
-          .loc = loc,
-          .at_line_start = at_bol,
-          .expansion_id = expansion_id_,
-      });
-      return OkStatus();
-    }
-
-    // System identifier (`$display`, `$clog2`) or bare `$` (queue end).
-    if (c == '$') {
-      if (pos_ + 1 < src_.size() && IsIdentStart(src_[pos_ + 1])) {
-        ++pos_;
-        while (pos_ < src_.size() && IsIdentCont(src_[pos_])) {
-          ++pos_;
-        }
-        out.push_back(Token{
-            .kind = TokenKind::kSystemIdent,
-            .text = std::string(src_.substr(start, pos_ - start)),
-            .loc = loc,
-            .at_line_start = at_bol,
-        });
-      } else {
-        ++pos_;
-        out.push_back(Token{
-            .kind = TokenKind::kDollar,
-            .text = "$",
-            .loc = loc,
-            .at_line_start = at_bol,
-        });
-      }
-      return OkStatus();
-    }
-
-    // Identifier or keyword.
+    // Identifier or keyword (hottest path).
     if (IsIdentStart(c)) {
+      ++pos_;
       while (pos_ < src_.size() && IsIdentCont(src_[pos_])) {
         ++pos_;
       }
       const std::string_view word = src_.substr(start, pos_ - start);
       const TokenKind kw = LookupKeyword(word);
-      out.push_back(Token{
-          .kind = kw,
-          .text = std::string(word),
-          .loc = loc,
-          .at_line_start = at_bol,
-      });
-      return OkStatus();
-    }
-
-    // Tick-prefixed tokens: `'{`, `'0`, `'1`, `'x`, `'z`, `'hFF`, `'sd10`, or bare `'` (cast).
-    if (c == '\'') {
-      if (pos_ + 1 < src_.size() && src_[pos_ + 1] == '{') {
-        pos_ += 2;
-        out.push_back(Token{
-            .kind = TokenKind::kTickLBrace,
-            .text = "'{",
-            .loc = loc,
-            .at_line_start = at_bol,
-        });
-        return OkStatus();
-      }
-      if (TryScanBasedOrFillLiteral(start, loc, at_bol, out)) {
-        return OkStatus();
-      }
-      ++pos_;
-      out.push_back(Token{
-          .kind = TokenKind::kTick,
-          .text = "'",
-          .loc = loc,
-          .at_line_start = at_bol,
-      });
+      out.push_back(MakeToken(kw, std::string(word), loc, at_bol, expansion_id_));
       return OkStatus();
     }
 
@@ -269,12 +173,95 @@ class Scanner {
                     static_cast<uint32_t>(std::max<size_t>(1u, pos_ - start)));
         return OkStatus();
       }
-      num_tok->expansion_id = expansion_id_;
       out.push_back(std::move(*num_tok));
       return OkStatus();
     }
 
-    // Operators and punctuation (longest match first).
+    // Compiler directive (`define, `ifdef, `include, `MACRO, ...).
+    if (c == '`') {
+      ++pos_;
+      if (pos_ < src_.size() && src_[pos_] == '"') {
+        ++pos_;
+        out.push_back(MakeToken(TokenKind::kDirective, "`\"", loc, at_bol, expansion_id_));
+        return OkStatus();
+      }
+      if (pos_ < src_.size() && src_[pos_] == '`') {
+        ++pos_;
+        out.push_back(MakeToken(TokenKind::kDirective, "``", loc, at_bol, expansion_id_));
+        return OkStatus();
+      }
+      while (pos_ < src_.size() && IsIdentCont(src_[pos_])) {
+        ++pos_;
+      }
+      out.push_back(MakeToken(TokenKind::kDirective, std::string(src_.substr(start, pos_ - start)),
+                              loc, at_bol, expansion_id_));
+      return OkStatus();
+    }
+
+    // Escaped identifier (\foo.bar[0] ) — terminated by whitespace (IEEE 1800 §5.6.1).
+    if (c == '\\') {
+      ++pos_;
+      const size_t id_start = pos_;
+      while (pos_ < src_.size() && !IsAsciiSpace(src_[pos_])) {
+        ++pos_;
+      }
+      out.push_back(MakeToken(TokenKind::kIdent,
+                              std::string(src_.substr(id_start, pos_ - id_start)), loc, at_bol,
+                              expansion_id_));
+      return OkStatus();
+    }
+
+    // String literal.
+    if (c == '"') {
+      const bool is_triple = (pos_ + 2 < src_.size() && src_[pos_] == '"' &&
+                              src_[pos_ + 1] == '"' && src_[pos_ + 2] == '"');
+      auto lit = ScanString(loc);
+      if (!lit.has_value()) {
+        if (diags_ == nullptr) {
+          return std::unexpected(std::move(lit).error());
+        }
+        EmitLexDiag(DiagnosticCode::kLexUnterminatedString, lit.error().message, loc, 1);
+        return OkStatus();
+      }
+      Token tok = MakeToken(TokenKind::kStringLiteral, std::move(*lit), loc, at_bol, expansion_id_);
+      tok.is_triple_quoted = is_triple;
+      out.push_back(std::move(tok));
+      return OkStatus();
+    }
+
+    // System identifier (`$display`, `$clog2`) or bare `$` (queue end).
+    if (c == '$') {
+      if (pos_ + 1 < src_.size() && IsIdentStart(src_[pos_ + 1])) {
+        ++pos_;
+        while (pos_ < src_.size() && IsIdentCont(src_[pos_])) {
+          ++pos_;
+        }
+        out.push_back(MakeToken(TokenKind::kSystemIdent,
+                                std::string(src_.substr(start, pos_ - start)), loc, at_bol,
+                                expansion_id_));
+      } else {
+        ++pos_;
+        out.push_back(MakeToken(TokenKind::kDollar, "$", loc, at_bol, expansion_id_));
+      }
+      return OkStatus();
+    }
+
+    // Tick-prefixed tokens: `'{`, `'0`, `'1`, `'x`, `'z`, `'hFF`, `'sd10`, or bare `'` (cast).
+    if (c == '\'') {
+      if (pos_ + 1 < src_.size() && src_[pos_ + 1] == '{') {
+        pos_ += 2;
+        out.push_back(MakeToken(TokenKind::kTickLBrace, "'{", loc, at_bol, expansion_id_));
+        return OkStatus();
+      }
+      if (TryScanBasedOrFillLiteral(start, loc, at_bol, out)) {
+        return OkStatus();
+      }
+      ++pos_;
+      out.push_back(MakeToken(TokenKind::kTick, "'", loc, at_bol, expansion_id_));
+      return OkStatus();
+    }
+
+    // Operators and punctuation (O(1) first-character dispatch).
     auto op_tok = ScanOperator(loc, at_bol);
     if (!op_tok.has_value()) {
       if (diags_ == nullptr) {
@@ -283,10 +270,10 @@ class Scanner {
       EmitLexDiag(DiagnosticCode::kLexUnexpectedChar, op_tok.error().message, loc, 1);
       return OkStatus();
     }
-    op_tok->expansion_id = expansion_id_;
     out.push_back(std::move(*op_tok));
     return OkStatus();
   }
+
   SourceLoc MakeLoc(size_t offset) noexcept {
     if (sources_ != nullptr && file_id_ != 0) {
       return sources_->LookupLoc(file_id_, static_cast<uint32_t>(offset), expansion_file_,
@@ -324,9 +311,9 @@ class Scanner {
       return;
     }
     pending_trivia_.push_back(TriviaPiece{
-        .kind = kind,
         .text = std::string(src_.substr(start, end - start)),
-        .byte_offset = static_cast<uint32_t>(start),
+        .byte_offset = base_byte_offset_ + static_cast<uint32_t>(start),
+        .kind = kind,
     });
   }
 
@@ -342,6 +329,7 @@ class Scanner {
       }
       if (c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v') {
         const size_t tstart = pos_;
+        ++pos_;
         while (pos_ < src_.size()) {
           const char wc = src_[pos_];
           if (wc == ' ' || wc == '\t' || wc == '\r' || wc == '\f' || wc == '\v') {
@@ -353,37 +341,39 @@ class Scanner {
         PushTrivia(TriviaKind::kWhitespace, tstart, pos_);
         continue;
       }
-      if (c == '/' && pos_ + 1 < src_.size() && src_[pos_ + 1] == '/') {
-        const size_t tstart = pos_;
-        pos_ += 2;
-        while (pos_ < src_.size() && src_[pos_] != '\n') {
-          ++pos_;
-        }
-        PushTrivia(TriviaKind::kLineComment, tstart, pos_);
-        continue;
-      }
-      if (c == '/' && pos_ + 1 < src_.size() && src_[pos_ + 1] == '*') {
-        const size_t tstart = pos_;
-        pos_ += 2;
-        while (pos_ + 1 < src_.size() && (src_[pos_] != '*' || src_[pos_ + 1] != '/')) {
-          if (src_[pos_] == '\n') {
-            at_line_start_ = true;
-          }
-          ++pos_;
-        }
-        if (pos_ + 1 < src_.size()) {
+      if (c == '/' && pos_ + 1 < src_.size()) {
+        if (src_[pos_ + 1] == '/') {
+          const size_t tstart = pos_;
           pos_ += 2;
-        } else {
-          pos_ = src_.size();
+          while (pos_ < src_.size() && src_[pos_] != '\n') {
+            ++pos_;
+          }
+          PushTrivia(TriviaKind::kLineComment, tstart, pos_);
+          continue;
         }
-        PushTrivia(TriviaKind::kBlockComment, tstart, pos_);
-        continue;
+        if (src_[pos_ + 1] == '*') {
+          const size_t tstart = pos_;
+          pos_ += 2;
+          while (pos_ + 1 < src_.size() && (src_[pos_] != '*' || src_[pos_ + 1] != '/')) {
+            if (src_[pos_] == '\n') {
+              at_line_start_ = true;
+            }
+            ++pos_;
+          }
+          if (pos_ + 1 < src_.size()) {
+            pos_ += 2;
+          } else {
+            pos_ = src_.size();
+          }
+          PushTrivia(TriviaKind::kBlockComment, tstart, pos_);
+          continue;
+        }
       }
       // IEEE 1800-2023 §5.12 attribute instance `(* attr_spec, ... *)`.
       // Preserve `@(*)` combinational sensitivity lists where `(*` is followed directly by `)`.
       if (c == '(' && pos_ + 1 < src_.size() && src_[pos_ + 1] == '*') {
         size_t look = pos_ + 2;
-        while (look < src_.size() && std::isspace(static_cast<unsigned char>(src_[look])) != 0) {
+        while (look < src_.size() && IsAsciiSpace(src_[look])) {
           ++look;
         }
         if (look < src_.size() && src_[look] != ')') {
@@ -522,21 +512,18 @@ class Scanner {
     return std::unexpected(Error::Make(ErrorCode::kCompile, "unterminated string literal", loc));
   }
 
-  bool TryScanBasedOrFillLiteral(size_t start, SourceLoc loc, bool at_bol,
-                                 std::vector<Token>& out) {
+  template <typename Sink>
+  bool TryScanBasedOrFillLiteral(size_t start, SourceLoc loc, bool at_bol, Sink& out) {
     // Unbased unsized fill: `'0`, `'1`, `'x`, `'X`, `'z`, `'Z` (not followed by ident char).
     if (pos_ + 1 < src_.size()) {
       const char next = src_[pos_ + 1];
-      const auto lc = static_cast<char>(std::tolower(static_cast<unsigned char>(next)));
-      if ((lc == '0' || lc == '1' || lc == 'x' || lc == 'z') &&
+      if ((next == '0' || next == '1' || next == 'x' || next == 'X' || next == 'z' ||
+           next == 'Z') &&
           (pos_ + 2 >= src_.size() || !IsIdentCont(src_[pos_ + 2]))) {
         pos_ += 2;
-        out.push_back(Token{
-            .kind = TokenKind::kIntLiteral,
-            .text = std::string(src_.substr(start, pos_ - start)),
-            .loc = loc,
-            .at_line_start = at_bol,
-        });
+        out.push_back(MakeToken(TokenKind::kIntLiteral,
+                                std::string(src_.substr(start, pos_ - start)), loc, at_bol,
+                                expansion_id_));
         return true;
       }
     }
@@ -560,17 +547,14 @@ class Scanner {
         pos_ = p;
         // Strip internal whitespace so downstream parsers see canonical `'hFF`.
         std::string canonical;
+        canonical.reserve(pos_ - start);
         for (size_t i = start; i < pos_; ++i) {
           if (src_[i] != ' ' && src_[i] != '\t') {
             canonical.push_back(src_[i]);
           }
         }
-        out.push_back(Token{
-            .kind = TokenKind::kIntLiteral,
-            .text = std::move(canonical),
-            .loc = loc,
-            .at_line_start = at_bol,
-        });
+        out.push_back(
+            MakeToken(TokenKind::kIntLiteral, std::move(canonical), loc, at_bol, expansion_id_));
         return true;
       }
     }
@@ -609,17 +593,13 @@ class Scanner {
         }
         pos_ = p;
         std::string canonical;
+        canonical.reserve(pos_ - start);
         for (size_t i = start; i < pos_; ++i) {
           if (src_[i] != ' ' && src_[i] != '\t') {
             canonical.push_back(src_[i]);
           }
         }
-        return Token{
-            .kind = TokenKind::kIntLiteral,
-            .text = std::move(canonical),
-            .loc = loc,
-            .at_line_start = at_bol,
-        };
+        return MakeToken(TokenKind::kIntLiteral, std::move(canonical), loc, at_bol, expansion_id_);
       }
     }
 
@@ -654,23 +634,15 @@ class Scanner {
       }
       const std::string_view unit = src_.substr(ustart, pos_ - ustart);
       if (IsTimeUnitStart(unit)) {
-        return Token{
-            .kind = TokenKind::kTimeLiteral,
-            .text = std::string(src_.substr(start, pos_ - start)),
-            .loc = loc,
-            .at_line_start = at_bol,
-        };
+        return MakeToken(TokenKind::kTimeLiteral, std::string(src_.substr(start, pos_ - start)),
+                         loc, at_bol, expansion_id_);
       }
       // Not a valid time unit: rewind so it lexes as a separate identifier.
       pos_ = ustart;
     }
 
-    return Token{
-        .kind = is_real ? TokenKind::kRealLiteral : TokenKind::kIntLiteral,
-        .text = std::string(src_.substr(start, pos_ - start)),
-        .loc = loc,
-        .at_line_start = at_bol,
-    };
+    return MakeToken(is_real ? TokenKind::kRealLiteral : TokenKind::kIntLiteral,
+                     std::string(src_.substr(start, pos_ - start)), loc, at_bol, expansion_id_);
   }
 
   Result<Token> ScanOperator(SourceLoc loc, bool at_bol) {
@@ -678,118 +650,9 @@ class Scanner {
     auto emit = [&](size_t n, TokenKind k) {
       const std::string_view t = rem.substr(0, n);
       pos_ += n;
-      return Token{.kind = k, .text = std::string(t), .loc = loc, .at_line_start = at_bol};
+      return MakeToken(k, std::string(t), loc, at_bol, expansion_id_);
     };
 
-    // 4-char operators
-    if (rem.starts_with("<<<="))
-      return emit(4, TokenKind::kAShlEq);
-    if (rem.starts_with(">>>="))
-      return emit(4, TokenKind::kAShrEq);
-
-    // 3-char operators
-    if (rem.starts_with("==="))
-      return emit(3, TokenKind::kEqEqEq);
-    if (rem.starts_with("!=="))
-      return emit(3, TokenKind::kBangEqEq);
-    if (rem.starts_with("==?"))
-      return emit(3, TokenKind::kEqEqQ);
-    if (rem.starts_with("!=?"))
-      return emit(3, TokenKind::kBangEqQ);
-    if (options_.vcs_compat_ops) {
-      if (rem.starts_with("=?="))
-        return emit(3, TokenKind::kEqEqQ);
-      if (rem.starts_with("!?="))
-        return emit(3, TokenKind::kBangEqQ);
-    }
-    if (rem.starts_with("<<<"))
-      return emit(3, TokenKind::kAShl);
-    if (rem.starts_with(">>>"))
-      return emit(3, TokenKind::kAShr);
-    if (rem.starts_with("<<="))
-      return emit(3, TokenKind::kShlEq);
-    if (rem.starts_with(">>="))
-      return emit(3, TokenKind::kShrEq);
-    if (rem.starts_with("->>"))
-      return emit(3, TokenKind::kDoubleArrow);
-    if (rem.starts_with("<->"))
-      return emit(3, TokenKind::kEquiv);
-    if (rem.starts_with("|->"))
-      return emit(3, TokenKind::kPipeArrow);
-    if (rem.starts_with("|=>"))
-      return emit(3, TokenKind::kPipeEqArrow);
-    if (rem.starts_with("+:-") || rem.starts_with("+/-"))
-      return emit(3, TokenKind::kPlusColonMinus);
-    if (rem.starts_with("+:%") || rem.starts_with("+%-"))
-      return emit(3, TokenKind::kPlusColonPct);
-    if (rem.starts_with("&&&"))
-      return emit(3, TokenKind::kAmpAmp);
-
-    // 2-char operators
-    if (rem.starts_with("::"))
-      return emit(2, TokenKind::kDoubleColon);
-    if (rem.starts_with(":="))
-      return emit(2, TokenKind::kColonEq);
-    if (rem.starts_with(":/"))
-      return emit(2, TokenKind::kColonSlash);
-    if (rem.starts_with("=>"))
-      return emit(2, TokenKind::kEqArrow);
-    if (rem.starts_with(".*"))
-      return emit(2, TokenKind::kDotStar);
-    if (rem.starts_with("##"))
-      return emit(2, TokenKind::kDoubleHash);
-    if (rem.starts_with("**"))
-      return emit(2, TokenKind::kPower);
-    if (rem.starts_with("&&"))
-      return emit(2, TokenKind::kAmpAmp);
-    if (rem.starts_with("||"))
-      return emit(2, TokenKind::kPipePipe);
-    if (rem.starts_with("=="))
-      return emit(2, TokenKind::kEqEq);
-    if (rem.starts_with("!="))
-      return emit(2, TokenKind::kBangEq);
-    if (rem.starts_with("<="))
-      return emit(2, TokenKind::kLe);
-    if (rem.starts_with(">="))
-      return emit(2, TokenKind::kGe);
-    if (rem.starts_with("<<"))
-      return emit(2, TokenKind::kShl);
-    if (rem.starts_with(">>"))
-      return emit(2, TokenKind::kShr);
-    if (rem.starts_with("++"))
-      return emit(2, TokenKind::kPlusPlus);
-    if (rem.starts_with("--"))
-      return emit(2, TokenKind::kMinusMinus);
-    if (rem.starts_with("+="))
-      return emit(2, TokenKind::kPlusEq);
-    if (rem.starts_with("-="))
-      return emit(2, TokenKind::kMinusEq);
-    if (rem.starts_with("*="))
-      return emit(2, TokenKind::kStarEq);
-    if (rem.starts_with("/="))
-      return emit(2, TokenKind::kSlashEq);
-    if (rem.starts_with("%="))
-      return emit(2, TokenKind::kPercentEq);
-    if (rem.starts_with("&="))
-      return emit(2, TokenKind::kAmpEq);
-    if (rem.starts_with("|="))
-      return emit(2, TokenKind::kPipeEq);
-    if (rem.starts_with("^="))
-      return emit(2, TokenKind::kCaretEq);
-    if (rem.starts_with("+:"))
-      return emit(2, TokenKind::kPlusColon);
-    if (rem.starts_with("-:"))
-      return emit(2, TokenKind::kMinusColon);
-    if (rem.starts_with("->"))
-      return emit(2, TokenKind::kArrow);
-    if (rem.starts_with("~&"))
-      return emit(2, TokenKind::kTildeAmp);
-    if (rem.starts_with("~|"))
-      return emit(2, TokenKind::kTildePipe);
-    if (rem.starts_with("~^") || rem.starts_with("^~"))
-      return emit(2, TokenKind::kTildeCaret);
-
-    // 1-char punctuation & operators
     switch (rem[0]) {
       case '(':
         return emit(1, TokenKind::kLParen);
@@ -805,44 +668,231 @@ class Scanner {
         return emit(1, TokenKind::kRBrace);
       case ';':
         return emit(1, TokenKind::kSemicolon);
-      case ':':
-        return emit(1, TokenKind::kColon);
       case ',':
         return emit(1, TokenKind::kComma);
-      case '.':
-        return emit(1, TokenKind::kDot);
       case '?':
         return emit(1, TokenKind::kQuestion);
       case '@':
         return emit(1, TokenKind::kAt);
+      case '.':
+        if (rem.size() >= 2 && rem[1] == '*') {
+          return emit(2, TokenKind::kDotStar);
+        }
+        return emit(1, TokenKind::kDot);
       case '#':
+        if (rem.size() >= 2 && rem[1] == '#') {
+          return emit(2, TokenKind::kDoubleHash);
+        }
         return emit(1, TokenKind::kHash);
+      case ':':
+        if (rem.size() >= 2) {
+          if (rem[1] == ':') {
+            return emit(2, TokenKind::kDoubleColon);
+          }
+          if (rem[1] == '=') {
+            return emit(2, TokenKind::kColonEq);
+          }
+          if (rem[1] == '/') {
+            return emit(2, TokenKind::kColonSlash);
+          }
+        }
+        return emit(1, TokenKind::kColon);
       case '=':
+        if (rem.size() >= 3) {
+          if (rem[1] == '=' && rem[2] == '=') {
+            return emit(3, TokenKind::kEqEqEq);
+          }
+          if (rem[1] == '=' && rem[2] == '?') {
+            return emit(3, TokenKind::kEqEqQ);
+          }
+          if (options_.vcs_compat_ops && rem[1] == '?' && rem[2] == '=') {
+            return emit(3, TokenKind::kEqEqQ);
+          }
+        }
+        if (rem.size() >= 2) {
+          if (rem[1] == '=') {
+            return emit(2, TokenKind::kEqEq);
+          }
+          if (rem[1] == '>') {
+            return emit(2, TokenKind::kEqArrow);
+          }
+        }
         return emit(1, TokenKind::kAssign);
+      case '!':
+        if (rem.size() >= 3) {
+          if (rem[1] == '=' && rem[2] == '=') {
+            return emit(3, TokenKind::kBangEqEq);
+          }
+          if (rem[1] == '=' && rem[2] == '?') {
+            return emit(3, TokenKind::kBangEqQ);
+          }
+          if (options_.vcs_compat_ops && rem[1] == '?' && rem[2] == '=') {
+            return emit(3, TokenKind::kBangEqQ);
+          }
+        }
+        if (rem.size() >= 2 && rem[1] == '=') {
+          return emit(2, TokenKind::kBangEq);
+        }
+        return emit(1, TokenKind::kBang);
       case '<':
+        if (rem.size() >= 4 && rem[1] == '<' && rem[2] == '<' && rem[3] == '=') {
+          return emit(4, TokenKind::kAShlEq);
+        }
+        if (rem.size() >= 3) {
+          if (rem[1] == '<' && rem[2] == '<') {
+            return emit(3, TokenKind::kAShl);
+          }
+          if (rem[1] == '<' && rem[2] == '=') {
+            return emit(3, TokenKind::kShlEq);
+          }
+          if (rem[1] == '-' && rem[2] == '>') {
+            return emit(3, TokenKind::kEquiv);
+          }
+        }
+        if (rem.size() >= 2) {
+          if (rem[1] == '=') {
+            return emit(2, TokenKind::kLe);
+          }
+          if (rem[1] == '<') {
+            return emit(2, TokenKind::kShl);
+          }
+        }
         return emit(1, TokenKind::kLt);
       case '>':
+        if (rem.size() >= 4 && rem[1] == '>' && rem[2] == '>' && rem[3] == '=') {
+          return emit(4, TokenKind::kAShrEq);
+        }
+        if (rem.size() >= 3) {
+          if (rem[1] == '>' && rem[2] == '>') {
+            return emit(3, TokenKind::kAShr);
+          }
+          if (rem[1] == '>' && rem[2] == '=') {
+            return emit(3, TokenKind::kShrEq);
+          }
+        }
+        if (rem.size() >= 2) {
+          if (rem[1] == '=') {
+            return emit(2, TokenKind::kGe);
+          }
+          if (rem[1] == '>') {
+            return emit(2, TokenKind::kShr);
+          }
+        }
         return emit(1, TokenKind::kGt);
       case '+':
+        if (rem.size() >= 3) {
+          if ((rem[1] == ':' && rem[2] == '-') || (rem[1] == '/' && rem[2] == '-')) {
+            return emit(3, TokenKind::kPlusColonMinus);
+          }
+          if ((rem[1] == ':' && rem[2] == '%') || (rem[1] == '%' && rem[2] == '-')) {
+            return emit(3, TokenKind::kPlusColonPct);
+          }
+        }
+        if (rem.size() >= 2) {
+          if (rem[1] == '+') {
+            return emit(2, TokenKind::kPlusPlus);
+          }
+          if (rem[1] == '=') {
+            return emit(2, TokenKind::kPlusEq);
+          }
+          if (rem[1] == ':') {
+            return emit(2, TokenKind::kPlusColon);
+          }
+        }
         return emit(1, TokenKind::kPlus);
       case '-':
+        if (rem.size() >= 3 && rem[1] == '>' && rem[2] == '>') {
+          return emit(3, TokenKind::kDoubleArrow);
+        }
+        if (rem.size() >= 2) {
+          if (rem[1] == '-') {
+            return emit(2, TokenKind::kMinusMinus);
+          }
+          if (rem[1] == '=') {
+            return emit(2, TokenKind::kMinusEq);
+          }
+          if (rem[1] == ':') {
+            return emit(2, TokenKind::kMinusColon);
+          }
+          if (rem[1] == '>') {
+            return emit(2, TokenKind::kArrow);
+          }
+        }
         return emit(1, TokenKind::kMinus);
       case '*':
+        if (rem.size() >= 2) {
+          if (rem[1] == '*') {
+            return emit(2, TokenKind::kPower);
+          }
+          if (rem[1] == '=') {
+            return emit(2, TokenKind::kStarEq);
+          }
+        }
         return emit(1, TokenKind::kStar);
       case '/':
+        if (rem.size() >= 2 && rem[1] == '=') {
+          return emit(2, TokenKind::kSlashEq);
+        }
         return emit(1, TokenKind::kSlash);
       case '%':
+        if (rem.size() >= 2 && rem[1] == '=') {
+          return emit(2, TokenKind::kPercentEq);
+        }
         return emit(1, TokenKind::kPercent);
       case '&':
+        if (rem.size() >= 3 && rem[1] == '&' && rem[2] == '&') {
+          return emit(3, TokenKind::kAmpAmp);
+        }
+        if (rem.size() >= 2) {
+          if (rem[1] == '&') {
+            return emit(2, TokenKind::kAmpAmp);
+          }
+          if (rem[1] == '=') {
+            return emit(2, TokenKind::kAmpEq);
+          }
+        }
         return emit(1, TokenKind::kAmp);
       case '|':
+        if (rem.size() >= 3) {
+          if (rem[1] == '-' && rem[2] == '>') {
+            return emit(3, TokenKind::kPipeArrow);
+          }
+          if (rem[1] == '=' && rem[2] == '>') {
+            return emit(3, TokenKind::kPipeEqArrow);
+          }
+        }
+        if (rem.size() >= 2) {
+          if (rem[1] == '|') {
+            return emit(2, TokenKind::kPipePipe);
+          }
+          if (rem[1] == '=') {
+            return emit(2, TokenKind::kPipeEq);
+          }
+        }
         return emit(1, TokenKind::kPipe);
       case '^':
+        if (rem.size() >= 2) {
+          if (rem[1] == '=') {
+            return emit(2, TokenKind::kCaretEq);
+          }
+          if (rem[1] == '~') {
+            return emit(2, TokenKind::kTildeCaret);
+          }
+        }
         return emit(1, TokenKind::kCaret);
       case '~':
+        if (rem.size() >= 2) {
+          if (rem[1] == '&') {
+            return emit(2, TokenKind::kTildeAmp);
+          }
+          if (rem[1] == '|') {
+            return emit(2, TokenKind::kTildePipe);
+          }
+          if (rem[1] == '^') {
+            return emit(2, TokenKind::kTildeCaret);
+          }
+        }
         return emit(1, TokenKind::kTilde);
-      case '!':
-        return emit(1, TokenKind::kBang);
       default:
         ++pos_;
         return std::unexpected(Error::Make(ErrorCode::kCompile,
@@ -875,6 +925,8 @@ class Scanner {
   DiagnosticBag* diags_ = nullptr;
   uint32_t expansion_id_ = 0;
   LexOptions options_{};
+  uint32_t base_byte_offset_ = 0;
+  LrmEdition keyword_edition_ = LrmEdition::kSv2023;
   std::vector<TriviaPiece> pending_trivia_;
   size_t pos_ = 0;
   bool at_line_start_ = true;
@@ -886,160 +938,425 @@ class Scanner {
 }  // namespace
 
 TokenKind LookupKeyword(std::string_view text) noexcept {
-  static const std::unordered_map<std::string_view, TokenKind> kKeywords = {
-      {"module", TokenKind::kKwModule},
-      {"endmodule", TokenKind::kKwEndmodule},
-      {"interface", TokenKind::kKwInterface},
-      {"endinterface", TokenKind::kKwEndinterface},
-      {"modport", TokenKind::kKwModport},
-      {"clocking", TokenKind::kKwClocking},
-      {"endclocking", TokenKind::kKwEndclocking},
-      {"package", TokenKind::kKwPackage},
-      {"endpackage", TokenKind::kKwEndpackage},
-      {"program", TokenKind::kKwProgram},
-      {"endprogram", TokenKind::kKwEndprogram},
-      {"class", TokenKind::kKwClass},
-      {"endclass", TokenKind::kKwEndclass},
-      {"extends", TokenKind::kKwExtends},
-      {"virtual", TokenKind::kKwVirtual},
-      {"pure", TokenKind::kKwPure},
-      {"extern", TokenKind::kKwExtern},
-      {"new", TokenKind::kKwNew},
-      {"super", TokenKind::kKwSuper},
-      {"this", TokenKind::kKwThis},
-      {"null", TokenKind::kKwNull},
-      {"import", TokenKind::kKwImport},
-      {"export", TokenKind::kKwExport},
-      {"context", TokenKind::kKwContext},
-      {"typedef", TokenKind::kKwTypedef},
-      {"struct", TokenKind::kKwStruct},
-      {"union", TokenKind::kKwUnion},
-      {"enum", TokenKind::kKwEnum},
-      {"packed", TokenKind::kKwPacked},
-      {"tagged", TokenKind::kKwTagged},
-      {"matches", TokenKind::kKwMatches},
-      {"input", TokenKind::kKwInput},
-      {"output", TokenKind::kKwOutput},
-      {"inout", TokenKind::kKwInout},
-      {"ref", TokenKind::kKwRef},
-      {"const", TokenKind::kKwConst},
-      {"static", TokenKind::kKwStatic},
-      {"automatic", TokenKind::kKwAutomatic},
-      {"local", TokenKind::kKwLocal},
-      {"protected", TokenKind::kKwProtected},
-      {"signed", TokenKind::kKwSigned},
-      {"unsigned", TokenKind::kKwUnsigned},
-      {"parameter", TokenKind::kKwParameter},
-      {"localparam", TokenKind::kKwLocalparam},
-      {"genvar", TokenKind::kKwGenvar},
-      {"generate", TokenKind::kKwGenerate},
-      {"endgenerate", TokenKind::kKwEndgenerate},
-      {"logic", TokenKind::kKwLogic},
-      {"reg", TokenKind::kKwReg},
-      {"bit", TokenKind::kKwBit},
-      {"wire", TokenKind::kKwWire},
-      {"uwire", TokenKind::kKwUwire},
-      {"tri", TokenKind::kKwTri},
-      {"tri0", TokenKind::kKwTri0},
-      {"tri1", TokenKind::kKwTri1},
-      {"triand", TokenKind::kKwTriand},
-      {"trior", TokenKind::kKwTrior},
-      {"trireg", TokenKind::kKwTrireg},
-      {"wand", TokenKind::kKwWand},
-      {"wor", TokenKind::kKwWor},
-      {"supply0", TokenKind::kKwSupply0},
-      {"supply1", TokenKind::kKwSupply1},
-      {"integer", TokenKind::kKwInteger},
-      {"int", TokenKind::kKwInt},
-      {"shortint", TokenKind::kKwShortint},
-      {"longint", TokenKind::kKwLongint},
-      {"byte", TokenKind::kKwByte},
-      {"time", TokenKind::kKwTime},
-      {"realtime", TokenKind::kKwRealtime},
-      {"real", TokenKind::kKwReal},
-      {"shortreal", TokenKind::kKwShortreal},
-      {"string", TokenKind::kKwString},
-      {"event", TokenKind::kKwEvent},
-      {"chandle", TokenKind::kKwChandle},
-      {"void", TokenKind::kKwVoid},
-      {"var", TokenKind::kKwVar},
-      {"type", TokenKind::kKwType},
-      {"assign", TokenKind::kKwAssign},
-      {"deassign", TokenKind::kKwDeassign},
-      {"force", TokenKind::kKwForce},
-      {"release", TokenKind::kKwRelease},
-      {"initial", TokenKind::kKwInitial},
-      {"final", TokenKind::kKwFinal},
-      {"always", TokenKind::kKwAlways},
-      {"always_comb", TokenKind::kKwAlwaysComb},
-      {"always_ff", TokenKind::kKwAlwaysFf},
-      {"always_latch", TokenKind::kKwAlwaysLatch},
-      {"begin", TokenKind::kKwBegin},
-      {"end", TokenKind::kKwEnd},
-      {"fork", TokenKind::kKwFork},
-      {"join", TokenKind::kKwJoin},
-      {"join_any", TokenKind::kKwJoinAny},
-      {"join_none", TokenKind::kKwJoinNone},
-      {"wait", TokenKind::kKwWait},
-      {"disable", TokenKind::kKwDisable},
-      {"if", TokenKind::kKwIf},
-      {"else", TokenKind::kKwElse},
-      {"unique", TokenKind::kKwUnique},
-      {"unique0", TokenKind::kKwUnique0},
-      {"priority", TokenKind::kKwPriority},
-      {"case", TokenKind::kKwCase},
-      {"casex", TokenKind::kKwCasex},
-      {"casez", TokenKind::kKwCasez},
-      {"inside", TokenKind::kKwInside},
-      {"default", TokenKind::kKwDefault},
-      {"endcase", TokenKind::kKwEndcase},
-      {"for", TokenKind::kKwFor},
-      {"foreach", TokenKind::kKwForeach},
-      {"while", TokenKind::kKwWhile},
-      {"do", TokenKind::kKwDo},
-      {"repeat", TokenKind::kKwRepeat},
-      {"forever", TokenKind::kKwForever},
-      {"return", TokenKind::kKwReturn},
-      {"break", TokenKind::kKwBreak},
-      {"continue", TokenKind::kKwContinue},
-      {"function", TokenKind::kKwFunction},
-      {"endfunction", TokenKind::kKwEndfunction},
-      {"task", TokenKind::kKwTask},
-      {"endtask", TokenKind::kKwEndtask},
-      {"posedge", TokenKind::kKwPosedge},
-      {"negedge", TokenKind::kKwNegedge},
-      {"edge", TokenKind::kKwEdge},
-      {"or", TokenKind::kKwOr},
-      {"iff", TokenKind::kKwIff},
-      {"with", TokenKind::kKwWith},
-      {"and", TokenKind::kKwAnd},
-      {"nand", TokenKind::kKwNand},
-      {"nor", TokenKind::kKwNor},
-      {"xor", TokenKind::kKwXor},
-      {"xnor", TokenKind::kKwXnor},
-      {"buf", TokenKind::kKwBuf},
-      {"not", TokenKind::kKwNot},
-      {"bufif0", TokenKind::kKwBufif0},
-      {"bufif1", TokenKind::kKwBufif1},
-      {"notif0", TokenKind::kKwNotif0},
-      {"notif1", TokenKind::kKwNotif1},
-      {"assert", TokenKind::kKwAssert},
-      {"assume", TokenKind::kKwAssume},
-      {"cover", TokenKind::kKwCover},
-      {"property", TokenKind::kKwProperty},
-      {"endproperty", TokenKind::kKwEndproperty},
-      {"sequence", TokenKind::kKwSequence},
-      {"endsequence", TokenKind::kKwEndsequence},
-      {"rand", TokenKind::kKwRand},
-      {"randc", TokenKind::kKwRandc},
-      {"constraint", TokenKind::kKwConstraint},
-      {"covergroup", TokenKind::kKwCovergroup},
-      {"endgroup", TokenKind::kKwEndgroup},
-      {"coverpoint", TokenKind::kKwCoverpoint},
-      {"cross", TokenKind::kKwCross},
-  };
-  const auto it = kKeywords.find(text);
-  return it != kKeywords.end() ? it->second : TokenKind::kIdent;
+  // O(1) length-and-prefix dispatch table (zero heap allocation, zero hash table buckets).
+  switch (text.size()) {
+    case 2:
+      if (text == "if") {
+        return TokenKind::kKwIf;
+      }
+      if (text == "do") {
+        return TokenKind::kKwDo;
+      }
+      if (text == "or") {
+        return TokenKind::kKwOr;
+      }
+      return TokenKind::kIdent;
+    case 3:
+      switch (text[0]) {
+        case 'a':
+          return text == "and" ? TokenKind::kKwAnd : TokenKind::kIdent;
+        case 'b':
+          if (text == "bit") {
+            return TokenKind::kKwBit;
+          }
+          return text == "buf" ? TokenKind::kKwBuf : TokenKind::kIdent;
+        case 'e':
+          return text == "end" ? TokenKind::kKwEnd : TokenKind::kIdent;
+        case 'f':
+          return text == "for" ? TokenKind::kKwFor : TokenKind::kIdent;
+        case 'i':
+          if (text == "int") {
+            return TokenKind::kKwInt;
+          }
+          return text == "iff" ? TokenKind::kKwIff : TokenKind::kIdent;
+        case 'n':
+          if (text == "new") {
+            return TokenKind::kKwNew;
+          }
+          if (text == "not") {
+            return TokenKind::kKwNot;
+          }
+          return text == "nor" ? TokenKind::kKwNor : TokenKind::kIdent;
+        case 'r':
+          if (text == "reg") {
+            return TokenKind::kKwReg;
+          }
+          return text == "ref" ? TokenKind::kKwRef : TokenKind::kIdent;
+        case 't':
+          return text == "tri" ? TokenKind::kKwTri : TokenKind::kIdent;
+        case 'v':
+          return text == "var" ? TokenKind::kKwVar : TokenKind::kIdent;
+        case 'w':
+          return text == "wor" ? TokenKind::kKwWor : TokenKind::kIdent;
+        case 'x':
+          return text == "xor" ? TokenKind::kKwXor : TokenKind::kIdent;
+        default:
+          return TokenKind::kIdent;
+      }
+    case 4:
+      switch (text[0]) {
+        case 'b':
+          return text == "byte" ? TokenKind::kKwByte : TokenKind::kIdent;
+        case 'c':
+          return text == "case" ? TokenKind::kKwCase : TokenKind::kIdent;
+        case 'e':
+          if (text == "else") {
+            return TokenKind::kKwElse;
+          }
+          if (text == "enum") {
+            return TokenKind::kKwEnum;
+          }
+          return text == "edge" ? TokenKind::kKwEdge : TokenKind::kIdent;
+        case 'f':
+          return text == "fork" ? TokenKind::kKwFork : TokenKind::kIdent;
+        case 'j':
+          return text == "join" ? TokenKind::kKwJoin : TokenKind::kIdent;
+        case 'n':
+          if (text == "null") {
+            return TokenKind::kKwNull;
+          }
+          return text == "nand" ? TokenKind::kKwNand : TokenKind::kIdent;
+        case 'p':
+          return text == "pure" ? TokenKind::kKwPure : TokenKind::kIdent;
+        case 'r':
+          if (text == "real") {
+            return TokenKind::kKwReal;
+          }
+          return text == "rand" ? TokenKind::kKwRand : TokenKind::kIdent;
+        case 't':
+          if (text == "this") {
+            return TokenKind::kKwThis;
+          }
+          if (text == "task") {
+            return TokenKind::kKwTask;
+          }
+          if (text == "type") {
+            return TokenKind::kKwType;
+          }
+          if (text == "time") {
+            return TokenKind::kKwTime;
+          }
+          if (text == "tri0") {
+            return TokenKind::kKwTri0;
+          }
+          return text == "tri1" ? TokenKind::kKwTri1 : TokenKind::kIdent;
+        case 'v':
+          return text == "void" ? TokenKind::kKwVoid : TokenKind::kIdent;
+        case 'w':
+          if (text == "wire") {
+            return TokenKind::kKwWire;
+          }
+          if (text == "with") {
+            return TokenKind::kKwWith;
+          }
+          if (text == "wait") {
+            return TokenKind::kKwWait;
+          }
+          return text == "wand" ? TokenKind::kKwWand : TokenKind::kIdent;
+        case 'x':
+          return text == "xnor" ? TokenKind::kKwXnor : TokenKind::kIdent;
+        default:
+          return TokenKind::kIdent;
+      }
+    case 5:
+      switch (text[0]) {
+        case 'b':
+          if (text == "begin") {
+            return TokenKind::kKwBegin;
+          }
+          return text == "break" ? TokenKind::kKwBreak : TokenKind::kIdent;
+        case 'c':
+          if (text == "class") {
+            return TokenKind::kKwClass;
+          }
+          if (text == "const") {
+            return TokenKind::kKwConst;
+          }
+          if (text == "cover") {
+            return TokenKind::kKwCover;
+          }
+          if (text == "cross") {
+            return TokenKind::kKwCross;
+          }
+          if (text == "casex") {
+            return TokenKind::kKwCasex;
+          }
+          return text == "casez" ? TokenKind::kKwCasez : TokenKind::kIdent;
+        case 'e':
+          return text == "event" ? TokenKind::kKwEvent : TokenKind::kIdent;
+        case 'f':
+          if (text == "final") {
+            return TokenKind::kKwFinal;
+          }
+          return text == "force" ? TokenKind::kKwForce : TokenKind::kIdent;
+        case 'i':
+          if (text == "input") {
+            return TokenKind::kKwInput;
+          }
+          return text == "inout" ? TokenKind::kKwInout : TokenKind::kIdent;
+        case 'l':
+          if (text == "logic") {
+            return TokenKind::kKwLogic;
+          }
+          return text == "local" ? TokenKind::kKwLocal : TokenKind::kIdent;
+        case 'r':
+          return text == "randc" ? TokenKind::kKwRandc : TokenKind::kIdent;
+        case 's':
+          return text == "super" ? TokenKind::kKwSuper : TokenKind::kIdent;
+        case 't':
+          return text == "trior" ? TokenKind::kKwTrior : TokenKind::kIdent;
+        case 'u':
+          if (text == "union") {
+            return TokenKind::kKwUnion;
+          }
+          return text == "uwire" ? TokenKind::kKwUwire : TokenKind::kIdent;
+        case 'w':
+          return text == "while" ? TokenKind::kKwWhile : TokenKind::kIdent;
+        default:
+          return TokenKind::kIdent;
+      }
+    case 6:
+      switch (text[0]) {
+        case 'a':
+          if (text == "assign") {
+            return TokenKind::kKwAssign;
+          }
+          if (text == "always") {
+            return TokenKind::kKwAlways;
+          }
+          if (text == "assert") {
+            return TokenKind::kKwAssert;
+          }
+          return text == "assume" ? TokenKind::kKwAssume : TokenKind::kIdent;
+        case 'b':
+          if (text == "bufif0") {
+            return TokenKind::kKwBufif0;
+          }
+          return text == "bufif1" ? TokenKind::kKwBufif1 : TokenKind::kIdent;
+        case 'e':
+          if (text == "extern") {
+            return TokenKind::kKwExtern;
+          }
+          return text == "export" ? TokenKind::kKwExport : TokenKind::kIdent;
+        case 'g':
+          return text == "genvar" ? TokenKind::kKwGenvar : TokenKind::kIdent;
+        case 'i':
+          if (text == "import") {
+            return TokenKind::kKwImport;
+          }
+          return text == "inside" ? TokenKind::kKwInside : TokenKind::kIdent;
+        case 'm':
+          return text == "module" ? TokenKind::kKwModule : TokenKind::kIdent;
+        case 'n':
+          if (text == "notif0") {
+            return TokenKind::kKwNotif0;
+          }
+          return text == "notif1" ? TokenKind::kKwNotif1 : TokenKind::kIdent;
+        case 'o':
+          return text == "output" ? TokenKind::kKwOutput : TokenKind::kIdent;
+        case 'p':
+          return text == "packed" ? TokenKind::kKwPacked : TokenKind::kIdent;
+        case 'r':
+          if (text == "return") {
+            return TokenKind::kKwReturn;
+          }
+          return text == "repeat" ? TokenKind::kKwRepeat : TokenKind::kIdent;
+        case 's':
+          if (text == "string") {
+            return TokenKind::kKwString;
+          }
+          if (text == "static") {
+            return TokenKind::kKwStatic;
+          }
+          if (text == "struct") {
+            return TokenKind::kKwStruct;
+          }
+          return text == "signed" ? TokenKind::kKwSigned : TokenKind::kIdent;
+        case 't':
+          if (text == "tagged") {
+            return TokenKind::kKwTagged;
+          }
+          if (text == "triand") {
+            return TokenKind::kKwTriand;
+          }
+          return text == "trireg" ? TokenKind::kKwTrireg : TokenKind::kIdent;
+        case 'u':
+          return text == "unique" ? TokenKind::kKwUnique : TokenKind::kIdent;
+        default:
+          return TokenKind::kIdent;
+      }
+    case 7:
+      switch (text[0]) {
+        case 'c':
+          if (text == "chandle") {
+            return TokenKind::kKwChandle;
+          }
+          return text == "context" ? TokenKind::kKwContext : TokenKind::kIdent;
+        case 'd':
+          if (text == "default") {
+            return TokenKind::kKwDefault;
+          }
+          return text == "disable" ? TokenKind::kKwDisable : TokenKind::kIdent;
+        case 'e':
+          if (text == "extends") {
+            return TokenKind::kKwExtends;
+          }
+          if (text == "endcase") {
+            return TokenKind::kKwEndcase;
+          }
+          return text == "endtask" ? TokenKind::kKwEndtask : TokenKind::kIdent;
+        case 'f':
+          if (text == "foreach") {
+            return TokenKind::kKwForeach;
+          }
+          return text == "forever" ? TokenKind::kKwForever : TokenKind::kIdent;
+        case 'i':
+          if (text == "initial") {
+            return TokenKind::kKwInitial;
+          }
+          return text == "integer" ? TokenKind::kKwInteger : TokenKind::kIdent;
+        case 'l':
+          return text == "longint" ? TokenKind::kKwLongint : TokenKind::kIdent;
+        case 'm':
+          if (text == "modport") {
+            return TokenKind::kKwModport;
+          }
+          return text == "matches" ? TokenKind::kKwMatches : TokenKind::kIdent;
+        case 'n':
+          return text == "negedge" ? TokenKind::kKwNegedge : TokenKind::kIdent;
+        case 'p':
+          if (text == "package") {
+            return TokenKind::kKwPackage;
+          }
+          if (text == "posedge") {
+            return TokenKind::kKwPosedge;
+          }
+          return text == "program" ? TokenKind::kKwProgram : TokenKind::kIdent;
+        case 'r':
+          return text == "release" ? TokenKind::kKwRelease : TokenKind::kIdent;
+        case 's':
+          if (text == "supply0") {
+            return TokenKind::kKwSupply0;
+          }
+          return text == "supply1" ? TokenKind::kKwSupply1 : TokenKind::kIdent;
+        case 't':
+          return text == "typedef" ? TokenKind::kKwTypedef : TokenKind::kIdent;
+        case 'u':
+          return text == "unique0" ? TokenKind::kKwUnique0 : TokenKind::kIdent;
+        case 'v':
+          return text == "virtual" ? TokenKind::kKwVirtual : TokenKind::kIdent;
+        default:
+          return TokenKind::kIdent;
+      }
+    case 8:
+      switch (text[0]) {
+        case 'c':
+          if (text == "continue") {
+            return TokenKind::kKwContinue;
+          }
+          return text == "clocking" ? TokenKind::kKwClocking : TokenKind::kIdent;
+        case 'd':
+          return text == "deassign" ? TokenKind::kKwDeassign : TokenKind::kIdent;
+        case 'e':
+          if (text == "endclass") {
+            return TokenKind::kKwEndclass;
+          }
+          return text == "endgroup" ? TokenKind::kKwEndgroup : TokenKind::kIdent;
+        case 'f':
+          return text == "function" ? TokenKind::kKwFunction : TokenKind::kIdent;
+        case 'g':
+          return text == "generate" ? TokenKind::kKwGenerate : TokenKind::kIdent;
+        case 'j':
+          return text == "join_any" ? TokenKind::kKwJoinAny : TokenKind::kIdent;
+        case 'p':
+          if (text == "property") {
+            return TokenKind::kKwProperty;
+          }
+          return text == "priority" ? TokenKind::kKwPriority : TokenKind::kIdent;
+        case 'r':
+          return text == "realtime" ? TokenKind::kKwRealtime : TokenKind::kIdent;
+        case 's':
+          if (text == "shortint") {
+            return TokenKind::kKwShortint;
+          }
+          return text == "sequence" ? TokenKind::kKwSequence : TokenKind::kIdent;
+        case 'u':
+          return text == "unsigned" ? TokenKind::kKwUnsigned : TokenKind::kIdent;
+        default:
+          return TokenKind::kIdent;
+      }
+    case 9:
+      switch (text[0]) {
+        case 'a':
+          if (text == "automatic") {
+            return TokenKind::kKwAutomatic;
+          }
+          return text == "always_ff" ? TokenKind::kKwAlwaysFf : TokenKind::kIdent;
+        case 'e':
+          return text == "endmodule" ? TokenKind::kKwEndmodule : TokenKind::kIdent;
+        case 'i':
+          return text == "interface" ? TokenKind::kKwInterface : TokenKind::kIdent;
+        case 'j':
+          return text == "join_none" ? TokenKind::kKwJoinNone : TokenKind::kIdent;
+        case 'p':
+          if (text == "parameter") {
+            return TokenKind::kKwParameter;
+          }
+          return text == "protected" ? TokenKind::kKwProtected : TokenKind::kIdent;
+        case 's':
+          return text == "shortreal" ? TokenKind::kKwShortreal : TokenKind::kIdent;
+        default:
+          return TokenKind::kIdent;
+      }
+    case 10:
+      switch (text[0]) {
+        case 'c':
+          if (text == "covergroup") {
+            return TokenKind::kKwCovergroup;
+          }
+          if (text == "coverpoint") {
+            return TokenKind::kKwCoverpoint;
+          }
+          return text == "constraint" ? TokenKind::kKwConstraint : TokenKind::kIdent;
+        case 'e':
+          if (text == "endpackage") {
+            return TokenKind::kKwEndpackage;
+          }
+          return text == "endprogram" ? TokenKind::kKwEndprogram : TokenKind::kIdent;
+        case 'l':
+          return text == "localparam" ? TokenKind::kKwLocalparam : TokenKind::kIdent;
+        default:
+          return TokenKind::kIdent;
+      }
+    case 11:
+      switch (text[0]) {
+        case 'a':
+          return text == "always_comb" ? TokenKind::kKwAlwaysComb : TokenKind::kIdent;
+        case 'e':
+          if (text == "endfunction") {
+            return TokenKind::kKwEndfunction;
+          }
+          if (text == "endgenerate") {
+            return TokenKind::kKwEndgenerate;
+          }
+          if (text == "endclocking") {
+            return TokenKind::kKwEndclocking;
+          }
+          if (text == "endproperty") {
+            return TokenKind::kKwEndproperty;
+          }
+          return text == "endsequence" ? TokenKind::kKwEndsequence : TokenKind::kIdent;
+        default:
+          return TokenKind::kIdent;
+      }
+    case 12:
+      if (text == "always_latch") {
+        return TokenKind::kKwAlwaysLatch;
+      }
+      return text == "endinterface" ? TokenKind::kKwEndinterface : TokenKind::kIdent;
+    default:
+      return TokenKind::kIdent;
+  }
 }
 
 std::string_view TokenKindName(TokenKind kind) noexcept {
@@ -1129,5 +1446,29 @@ Result<std::vector<Token>> LexSnippet(std::string_view text, SourceLoc origin, D
                   expansion_id, options);
   return scanner.Run();
 }
+
+namespace pp_detail {
+
+Status LexSnippetInto(std::string_view text, SourceLoc origin, uint32_t base_byte_offset,
+                      LrmEdition keyword_edition, DiagnosticBag* diags,
+                      const SourceManager* sources, uint32_t expansion_id, LexOptions options,
+                      TokenChunkBuffer& out) {
+  options.keyword_edition = keyword_edition;
+  Scanner scanner(text, sources, 0, origin.expansion_file, origin.expansion_line, origin, diags,
+                  expansion_id, options, base_byte_offset);
+  return scanner.RunInto(out, /*emit_eof=*/false);
+}
+
+Status LexSnippetInto(std::string_view text, SourceLoc origin, uint32_t base_byte_offset,
+                      LrmEdition keyword_edition, DiagnosticBag* diags,
+                      const SourceManager* sources, uint32_t expansion_id, LexOptions options,
+                      std::vector<Token>& out) {
+  options.keyword_edition = keyword_edition;
+  Scanner scanner(text, sources, 0, origin.expansion_file, origin.expansion_line, origin, diags,
+                  expansion_id, options, base_byte_offset);
+  return scanner.RunInto(out, /*emit_eof=*/false);
+}
+
+}  // namespace pp_detail
 
 }  // namespace sv::syntax

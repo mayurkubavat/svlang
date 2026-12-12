@@ -12,12 +12,6 @@ target_sources(sv_db
       include/sv/db/svdb.hpp
 )
 
-target_link_libraries(sv_db
-  PUBLIC
-    sv::base
-    sv::spine
-    sv::ir_rtl
-    sv::ir_power
-)
+target_link_libraries(sv_db PUBLIC sv::spine)
 
 svlang_apply_strict_cxx(sv_db)

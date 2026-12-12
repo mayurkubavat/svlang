@@ -12,10 +12,6 @@ target_sources(sv_plugin
       include/sv/plugin/registry.hpp
 )
 
-target_link_libraries(sv_plugin
-  PUBLIC
-    sv::base
-    sv::spine
-)
+target_link_libraries(sv_plugin PUBLIC sv::spine)
 
 svlang_apply_strict_cxx(sv_plugin)

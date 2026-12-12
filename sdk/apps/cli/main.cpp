@@ -89,9 +89,18 @@ int main(int argc, char** argv) {
 
   if (subcmd == "mcp") {
     sv::mcp::McpServer server;
-    (void)sv::ir_sc::RegisterSystemCPlugin(server.Plugins());
-    (void)sv::ir_sdc::RegisterSdcPlugin(server.Plugins());
-    (void)sv::ir_rdl::RegisterRdlPlugin(server.Plugins());
+    if (const auto st = sv::ir_sc::RegisterSystemCPlugin(server.Plugins()); !st.has_value()) {
+      std::fprintf(stderr, "%s\n", st.error().Format().c_str());
+      return static_cast<int>(sv::ExitCode::kWatchdog);
+    }
+    if (const auto st = sv::ir_sdc::RegisterSdcPlugin(server.Plugins()); !st.has_value()) {
+      std::fprintf(stderr, "%s\n", st.error().Format().c_str());
+      return static_cast<int>(sv::ExitCode::kWatchdog);
+    }
+    if (const auto st = sv::ir_rdl::RegisterRdlPlugin(server.Plugins()); !st.has_value()) {
+      std::fprintf(stderr, "%s\n", st.error().Format().c_str());
+      return static_cast<int>(sv::ExitCode::kWatchdog);
+    }
     return server.RunStdio(std::cin, std::cout);
   }
 

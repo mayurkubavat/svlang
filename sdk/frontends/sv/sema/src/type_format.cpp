@@ -327,6 +327,14 @@ std::string FormatExpr(const syntax::Expr& expr) {
           return target + "'(" + op + ")";
         } else if constexpr (std::is_same_v<T, syntax::TypeArgExpr>) {
           return node.type != nullptr ? FormatDataType(*node.type) : "";
+        } else if constexpr (std::is_same_v<T, syntax::TypeOpExpr>) {
+          if (node.data_type != nullptr) {
+            return "type(" + FormatDataType(*node.data_type) + ")";
+          }
+          if (node.expr != nullptr) {
+            return "type(" + FormatExpr(*node.expr) + ")";
+          }
+          return "type()";
         } else if constexpr (std::is_same_v<T, syntax::NewExpr>) {
           std::string out;
           if (!node.scope_chain.empty()) {
@@ -395,6 +403,9 @@ std::string FormatClassParamArgs(std::span<const syntax::ClassParamArg> args) {
 
 std::string FormatDataType(const syntax::DataType& dt) {
   if (dt.is_type_op) {
+    if (dt.type_op_expr != nullptr) {
+      return "type(" + FormatExpr(*dt.type_op_expr) + ")";
+    }
     return "type(" + dt.type_name + ")";
   }
 

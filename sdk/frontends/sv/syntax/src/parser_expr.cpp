@@ -165,7 +165,7 @@ Result<ExprPtr> Parser::ParsePrimaryAndPostfix() {
         CallExpr call;
         call.callee = std::move(expr);
         call.has_with_clause = true;
-        SV_RETURN_IF_ERROR(ParseConstraintBlockItems(call.with_constraints));
+        SV_RETURN_IF_ERROR(ParseConstraintBlockItems(call.with_constraints.MutableVec()));
         expr = MakeExpr(std::move(call), start);
       } else if (Check(TokenKind::kKwWith) && Peek(1).Is(TokenKind::kLParen)) {
         Advance();  // 'with'
@@ -263,7 +263,7 @@ Result<ExprPtr> Parser::ParsePrimaryAndPostfix() {
           SV_RETURN_IF_ERROR(SkipBalancedParens());
         }
         call.has_with_clause = true;
-        SV_RETURN_IF_ERROR(ParseConstraintBlockItems(call.with_constraints));
+        SV_RETURN_IF_ERROR(ParseConstraintBlockItems(call.with_constraints.MutableVec()));
       } else if (!is_randomize_call && Check(TokenKind::kKwWith) &&
                  Peek(1).Is(TokenKind::kLParen)) {
         Advance();  // 'with'
@@ -341,6 +341,10 @@ Result<ExprPtr> Parser::ParsePrimary() {
     return MakeExpr(TimeLiteralExpr{.raw = t.text}, start);
   }
   if (t.Is(TokenKind::kStringLiteral)) {
+    if (t.is_triple_quoted) {
+      SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2023TripleQuoteStrings,
+                                        "triple-quoted string literal", t.loc));
+    }
     Advance();
     return MakeExpr(StringLiteralExpr{.value = t.text}, start);
   }
@@ -392,9 +396,10 @@ Result<ExprPtr> Parser::ParsePrimary() {
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' in type cast"));
     SV_ASSIGN_OR_RETURN(ExprPtr op, ParseExpr());
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
-    return MakeExpr(
-        CastExpr{.target_type = std::move(tname), .width_expr = nullptr, .operand = std::move(op)},
-        start);
+    return MakeExpr(CastExpr{.target_type = CompactString(std::move(tname)),
+                             .width_expr = nullptr,
+                             .operand = std::move(op)},
+                    start);
   }
 
   // Builtin/multi-token type cast (`int'(x)`, `int unsigned'(x)`, `logic [7:0]'(x)`, `void'(x)`)
@@ -430,6 +435,10 @@ Result<ExprPtr> Parser::ParsePrimary() {
 
   // System identifier (`$display`, `$clog2`, `$time`, ...)
   if (t.Is(TokenKind::kSystemIdent)) {
+    if (t.text == "$inferred_clock" || t.text == "$inferred_disable") {
+      SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2009InferredClockDisable,
+                                        "'$inferred_clock'/'$inferred_disable'", t.loc));
+    }
     Advance();
     return MakeExpr(IdentExpr{.package_scope = {}, .name = t.text}, start);
   }

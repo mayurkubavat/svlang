@@ -5,14 +5,25 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
+#include <shared_mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "sv/analysis/manager.hpp"
 #include "sv/base/cancel.hpp"
+#include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
 #include "sv/base/format.hpp"
 #include "sv/base/ids.hpp"
@@ -26,6 +37,7 @@
 #include "sv/ir_sdc/sdc.hpp"
 #include "sv/lint/linter.hpp"
 #include "sv/plugin/registry.hpp"
+#include "sv/query/filelist.hpp"
 #include "sv/query/host.hpp"
 #include "sv/refactor/atomic_change.hpp"
 #include "sv/sema/elab.hpp"
@@ -35,6 +47,12 @@
 #include "sv/syntax/preprocessor.hpp"
 #include "sv/syntax/source.hpp"
 
+struct CompilationConfig {
+  std::vector<std::string> include_dirs;
+  std::map<std::string, std::string> defines;
+  std::vector<std::string> filelist_files;
+};
+
 struct svsdk_error {
   svsdk_status_t code = SVSDK_OK;
   std::string message;
@@ -43,16 +61,23 @@ struct svsdk_error {
 struct svsdk_host {
   svsdk_host() = default;
   sv::query::AnalysisHost host;
+  mutable std::shared_mutex config_mu;
+  CompilationConfig config;
 };
 
 struct svsdk_snapshot {
   sv::query::AnalysisSnapshot snapshot;
-  explicit svsdk_snapshot(sv::query::AnalysisSnapshot snap) noexcept : snapshot(std::move(snap)) {}
+  CompilationConfig config;
+  svsdk_snapshot(sv::query::AnalysisSnapshot snap, CompilationConfig cfg) noexcept
+      : snapshot(std::move(snap)), config(std::move(cfg)) {}
 };
 
 struct svsdk_graph {
   std::optional<sv::spine::DesignGraph> owned;
   sv::spine::DesignGraph* ptr = nullptr;
+  std::vector<sv::ir_power::PowerIntent> power_intents;
+  std::vector<sv::ir_sdc::SdcConstraints> sdc_constraints;
+  std::vector<sv::ir_rdl::RdlAddrMap> rdl_maps;
 
   [[nodiscard]] const sv::spine::DesignGraph* Get() const noexcept { return ptr; }
   [[nodiscard]] sv::spine::DesignGraph* GetMutable() noexcept { return ptr; }
@@ -194,6 +219,10 @@ void ClearErrorOut(svsdk_error_t** out_err) noexcept {
   return ext == ".upf";
 }
 
+[[nodiscard]] bool IsCpfExt(std::string_view ext) noexcept {
+  return ext == ".cpf";
+}
+
 [[nodiscard]] bool IsSdcExt(std::string_view ext) noexcept {
   return ext == ".sdc";
 }
@@ -213,6 +242,557 @@ void ClearErrorOut(svsdk_error_t** out_err) noexcept {
     lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
   }
   return lower.ends_with(".sc.h") || lower.ends_with(".sc.hpp") || lower.ends_with(".sysc.h");
+}
+
+[[nodiscard]] sv::Durability DurabilityForPath(std::string_view path) {
+  const std::string ext = LowerExtension(path);
+  if (IsUpfExt(ext) || IsCpfExt(ext) || IsRdlExt(ext) || IsIpXactExt(ext)) {
+    return sv::Durability::kHigh;
+  }
+  if (IsSdcExt(ext)) {
+    return sv::Durability::kMedium;
+  }
+  return sv::Durability::kLow;
+}
+
+[[nodiscard]] sv::Result<std::string> ReadDiskFile(const std::string& path) {
+  std::ifstream in(std::filesystem::path(path), std::ios::binary | std::ios::ate);
+  if (!in.is_open()) {
+    return std::unexpected(
+        sv::Error::Make(sv::ErrorCode::kIo, sv::Format("failed to open file '{}'", path)));
+  }
+  const std::streampos end_pos = in.tellg();
+  std::string content;
+  if (end_pos > 0) {
+    content.resize(static_cast<size_t>(end_pos));
+    in.seekg(0, std::ios::beg);
+    in.read(content.data(), static_cast<std::streamsize>(content.size()));
+    const std::streamsize bytes_read = in.gcount();
+    if (bytes_read >= 0 && static_cast<size_t>(bytes_read) < content.size()) {
+      content.resize(static_cast<size_t>(bytes_read));
+    }
+  } else if (end_pos < 0) {
+    in.clear();
+    in.seekg(0, std::ios::beg);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    content = ss.str();
+  }
+  return content;
+}
+
+void AppendUniquePath(std::vector<std::string>& out, std::string value) {
+  if (value.empty()) {
+    return;
+  }
+  if (std::ranges::find(out, value) == out.end()) {
+    out.push_back(std::move(value));
+  }
+}
+
+[[nodiscard]] uint64_t HashCompilationConfig(const CompilationConfig& cfg) noexcept {
+  uint64_t h = 14695981039346656037ULL;
+  h = sv::query::HashCombine(h, cfg.include_dirs.size());
+  for (const std::string& d : cfg.include_dirs) {
+    h = sv::query::HashCombine(h, sv::Fnv1a64(d));
+  }
+  h = sv::query::HashCombine(h, cfg.defines.size());
+  for (const auto& [k, v] : cfg.defines) {
+    h = sv::query::HashCombine(h, sv::Fnv1a64(k));
+    h = sv::query::HashCombine(h, sv::Fnv1a64(v));
+  }
+  h = sv::query::HashCombine(h, cfg.filelist_files.size());
+  for (const std::string& f : cfg.filelist_files) {
+    h = sv::query::HashCombine(h, sv::Fnv1a64(f));
+  }
+  return h;
+}
+
+[[nodiscard]] std::vector<std::string> CollectOrderedSvPaths(const sv::VfsSnapshot& vfs,
+                                                             const CompilationConfig& cfg) {
+  std::vector<std::string> sv_paths;
+  std::unordered_set<std::string> seen;
+
+  for (const std::string& raw : cfg.filelist_files) {
+    const std::string norm = sv::NormalizeVfsPath(raw);
+    if (!IsSystemVerilogSourceExt(LowerExtension(norm))) {
+      continue;
+    }
+    if (vfs.Exists(norm) && seen.insert(norm).second) {
+      sv_paths.push_back(norm);
+    }
+  }
+
+  for (const std::string& p : vfs.ListPaths()) {
+    if (IsSystemVerilogSourceExt(LowerExtension(p)) && seen.insert(p).second) {
+      sv_paths.push_back(p);
+    }
+  }
+  return sv_paths;
+}
+
+struct ElaboratedSnapshotBundle {
+  sv::syntax::SourceManager sources;
+  sv::syntax::CompilationUnit unit;
+  sv::sema::ElaboratedDesign design;
+};
+
+[[nodiscard]] sv::Result<std::unique_ptr<ElaboratedSnapshotBundle>> ElaborateSnapshotSv(
+    const sv::query::AnalysisSnapshot& s, const CompilationConfig& cfg,
+    const std::vector<std::string>& sv_paths, const std::string& top_name,
+    std::string_view op_name) {
+  auto bundle = std::make_unique<ElaboratedSnapshotBundle>();
+  bundle->sources.SetVfsSnapshot(s.VfsPtr());
+  for (const std::string& inc_dir : cfg.include_dirs) {
+    bundle->sources.AddIncludeDir(inc_dir);
+  }
+
+  std::vector<uint32_t> file_ids;
+  file_ids.reserve(sv_paths.size());
+  for (const std::string& p : sv_paths) {
+    SV_RETURN_IF_ERROR(s.CheckCancelled(op_name));
+    const auto text = s.Vfs().ReadFile(p);
+    if (!text.has_value()) {
+      continue;
+    }
+    file_ids.push_back(bundle->sources.AddBuffer(p, std::string(*text)));
+  }
+
+  sv::syntax::PreprocessOptions pp_opts;
+  pp_opts.vfs = s.VfsPtr();
+  for (const auto& [name, val] : cfg.defines) {
+    pp_opts.initial_defines.emplace(name, val);
+  }
+
+  sv::syntax::Preprocessor pp(bundle->sources, std::move(pp_opts));
+  auto pp_res = pp.PreprocessFiles(file_ids);
+  if (!pp_res.has_value()) {
+    sv::Error err = std::move(pp_res).error();
+    if (err.code != sv::ErrorCode::kCancelled) {
+      err.code = sv::ErrorCode::kCompile;
+    }
+    return std::unexpected(std::move(err));
+  }
+
+  SV_RETURN_IF_ERROR(s.CheckCancelled(op_name));
+  auto unit_res = sv::syntax::ParseTokens(*pp_res, {}, &bundle->sources);
+  if (!unit_res.has_value()) {
+    sv::Error err = std::move(unit_res).error();
+    if (err.code != sv::ErrorCode::kCancelled) {
+      err.code = sv::ErrorCode::kCompile;
+    }
+    return std::unexpected(std::move(err));
+  }
+  bundle->unit = std::move(*unit_res);
+
+  SV_RETURN_IF_ERROR(s.CheckCancelled(op_name));
+  sv::sema::ElaborateOptions elab_opts;
+  if (!top_name.empty()) {
+    elab_opts.top_module = top_name;
+  }
+  elab_opts.sources = &bundle->sources;
+  auto elab_res = sv::sema::Elaborate(bundle->unit, elab_opts);
+  if (!elab_res.has_value()) {
+    sv::Error err = std::move(elab_res).error();
+    if (err.code != sv::ErrorCode::kCancelled) {
+      err.code = sv::ErrorCode::kElaboration;
+    }
+    return std::unexpected(std::move(err));
+  }
+  bundle->design = std::move(*elab_res);
+  return bundle;
+}
+
+struct MemoGraphBundle {
+  sv::spine::DesignGraph graph;
+  std::vector<sv::ir_power::PowerIntent> power_intents;
+  std::vector<sv::ir_sdc::SdcConstraints> sdc_constraints;
+  std::vector<sv::ir_rdl::RdlAddrMap> rdl_maps;
+};
+
+[[nodiscard]] std::string FormatAnalysisReportJson(const sv::analysis::AnalysisReport& report) {
+  std::string out;
+  out.reserve(160 + report.findings.size() * 192);
+  out.append("{\"instances_analyzed\":");
+  out.append(std::to_string(report.instances_analyzed));
+  out.append(",\"procedures_analyzed\":");
+  out.append(std::to_string(report.procedures_analyzed));
+  out.append(",\"driver_records\":");
+  out.append(std::to_string(report.driver_records));
+  out.append(",\"case_statements_analyzed\":");
+  out.append(std::to_string(report.case_statements_analyzed));
+  out.append(",\"assertions_analyzed\":");
+  out.append(std::to_string(report.assertions_analyzed));
+  out.append(",\"findings\":[");
+  for (size_t i = 0; i < report.findings.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    const sv::analysis::AnalysisFinding& f = report.findings[i];
+    out.append("{\"code\":");
+    out.append(EscapeJsonString(f.code));
+    out.append(",\"severity\":");
+    out.append(EscapeJsonString(sv::DiagnosticSeverityName(f.severity)));
+    out.append(",\"clause\":");
+    out.append(EscapeJsonString(f.clause));
+    out.append(",\"instance_path\":");
+    out.append(EscapeJsonString(f.instance_path));
+    out.append(",\"symbol_name\":");
+    out.append(EscapeJsonString(f.symbol_name));
+    out.append(",\"message\":");
+    out.append(EscapeJsonString(f.message));
+    out.append(",\"line\":");
+    out.append(std::to_string(f.loc.line));
+    out.append(",\"column\":");
+    out.append(std::to_string(f.loc.column));
+    out.push_back('}');
+  }
+  out.append("]}");
+  return out;
+}
+
+[[nodiscard]] std::string_view TrimAsciiView(std::string_view s) noexcept {
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())) != 0) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+[[nodiscard]] bool SdcTargetMatchesEntity(const sv::spine::EntityRecord& rec,
+                                          std::string_view raw_target) {
+  const std::string_view target = TrimAsciiView(raw_target);
+  if (target.empty()) {
+    return false;
+  }
+  if (rec.kind == sv::spine::EntityKind::kRoot) {
+    return target == "/";
+  }
+  if (rec.name == target || rec.path.LeafName() == target) {
+    return true;
+  }
+  if (rec.path.MatchesGlob(target)) {
+    return true;
+  }
+  std::string norm(target);
+  const bool has_slash = (norm.find('/') != std::string::npos);
+  if (!has_slash && norm.find('.') != std::string::npos) {
+    std::ranges::replace(norm, '.', '/');
+  }
+  if (!norm.empty() && norm.front() != '/') {
+    if (rec.path.MatchesGlob("/" + norm)) {
+      return true;
+    }
+    if (rec.path.MatchesGlob("/**/" + norm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool GraphHasSdcTarget(const sv::spine::DesignGraph& graph, std::string_view target) {
+  const size_t total = graph.EntityCount();
+  for (size_t idx = 0; idx < total; ++idx) {
+    const sv::spine::EntityRecord* rec = graph.GetEntity(sv::EntityId(static_cast<uint32_t>(idx)));
+    if (rec != nullptr && SdcTargetMatchesEntity(*rec, target)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool GraphHasPowerElement(const sv::spine::DesignGraph& graph, std::string_view scope,
+                                        std::string_view elem) {
+  if (elem.empty() || elem == ".") {
+    return true;
+  }
+  if (!scope.empty()) {
+    if (graph.FindByPath(std::string(scope) + "/" + std::string(elem)).has_value()) {
+      return true;
+    }
+  }
+  if (graph.FindByPath(elem).has_value()) {
+    return true;
+  }
+  const size_t total = graph.EntityCount();
+  for (size_t idx = 0; idx < total; ++idx) {
+    const sv::spine::EntityRecord* rec = graph.GetEntity(sv::EntityId(static_cast<uint32_t>(idx)));
+    if (rec == nullptr) {
+      continue;
+    }
+    if (rec->kind == sv::spine::EntityKind::kPowerDomain ||
+        rec->kind == sv::spine::EntityKind::kPowerSwitch ||
+        rec->kind == sv::spine::EntityKind::kIsolationRule) {
+      continue;
+    }
+    if (rec->name == elem || rec->path.Str().ends_with("/" + std::string(elem))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct MultiDomainFinding {
+  std::string domain;
+  std::string code;
+  std::string severity;
+  std::string target;
+  std::string message;
+};
+
+[[nodiscard]] std::string ValidateMultiDomainJson(const svsdk_graph& handle) {
+  const sv::spine::DesignGraph& g = *handle.Get();
+  std::vector<MultiDomainFinding> findings;
+
+  // 1. Power-domain crossings from unified DesignGraph.
+  const std::vector<sv::spine::PowerCrossing> crossings = g.FindPowerCrossings();
+  size_t unisolated_crossings = 0u;
+  for (const sv::spine::PowerCrossing& cx : crossings) {
+    if (!cx.has_isolation) {
+      ++unisolated_crossings;
+      const auto* src_rec = g.GetEntity(cx.src);
+      const auto* dst_rec = g.GetEntity(cx.dst);
+      const std::string_view src_path =
+          (src_rec != nullptr) ? src_rec->path.Str() : std::string_view("<unknown>");
+      const std::string_view dst_path =
+          (dst_rec != nullptr) ? dst_rec->path.Str() : std::string_view("<unknown>");
+      findings.push_back(MultiDomainFinding{
+          .domain = "power",
+          .code = "MD-PWR-ISO-001",
+          .severity = "error",
+          .target = sv::Format("{} -> {}", src_path, dst_path),
+          .message = sv::Format("unisolated power-domain crossing '{}' ({}) -> '{}' ({})", src_path,
+                                cx.src_domain, dst_path, cx.dst_domain),
+      });
+    }
+  }
+
+  // Check whether DesignGraph contains elaborated RTL hierarchy entities for element resolution.
+  bool has_rtl_hierarchy = false;
+  for (size_t idx = 0; idx < g.EntityCount(); ++idx) {
+    const auto* rec = g.GetEntity(sv::EntityId(static_cast<uint32_t>(idx)));
+    if (rec != nullptr && (rec->kind == sv::spine::EntityKind::kModule ||
+                           rec->kind == sv::spine::EntityKind::kInstance)) {
+      has_rtl_hierarchy = true;
+      break;
+    }
+  }
+
+  // 2. IEEE 1801 UPF / CPF structural & Power State Table (PST) checks.
+  for (const sv::ir_power::PowerIntent& intent : handle.power_intents) {
+    const std::vector<sv::ir_power::LpViolation> violations =
+        sv::ir_power::ValidatePowerIntent(intent);
+    for (const sv::ir_power::LpViolation& v : violations) {
+      findings.push_back(MultiDomainFinding{
+          .domain = "power",
+          .code = v.rule_id,
+          .severity =
+              (v.severity == sv::ir_power::LpViolationSeverity::kError) ? "error" : "warning",
+          .target = v.target,
+          .message = v.message,
+      });
+    }
+    if (has_rtl_hierarchy) {
+      for (const sv::ir_power::PowerDomain& pd : intent.domains) {
+        for (const std::string& el : pd.elements) {
+          if (!GraphHasPowerElement(g, pd.scope, el)) {
+            findings.push_back(MultiDomainFinding{
+                .domain = "power",
+                .code = "LP-DOM-002",
+                .severity = "error",
+                .target = el,
+                .message = sv::Format("power domain '{}' references unknown hierarchy element '{}'",
+                                      pd.name, el),
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // 3. SDC timing constraint target & clock reference validation.
+  std::unordered_set<std::string> declared_clocks;
+  for (const sv::ir_sdc::SdcConstraints& sdc : handle.sdc_constraints) {
+    for (const sv::ir_sdc::SdcClock& clk : sdc.clocks) {
+      if (!clk.name.empty()) {
+        declared_clocks.insert(clk.name);
+      }
+    }
+  }
+  for (const sv::ir_sdc::SdcConstraints& sdc : handle.sdc_constraints) {
+    const std::string& mode = sdc.mode_name;
+    for (const sv::ir_sdc::SdcClock& clk : sdc.clocks) {
+      for (const std::string& tgt : clk.targets) {
+        if (!TrimAsciiView(tgt).empty() && !GraphHasSdcTarget(g, tgt)) {
+          findings.push_back(MultiDomainFinding{
+              .domain = "sdc",
+              .code = "MD-SDC-TGT-001",
+              .severity = "error",
+              .target = tgt,
+              .message = sv::Format("SDC mode '{}' clock '{}' target '{}' matches no graph entity",
+                                    mode, clk.name, tgt),
+          });
+        }
+      }
+    }
+    for (const sv::ir_sdc::SdcIoDelay& io : sdc.io_delays) {
+      if (!io.clock_name.empty() && !declared_clocks.contains(io.clock_name)) {
+        findings.push_back(MultiDomainFinding{
+            .domain = "sdc",
+            .code = "MD-SDC-CLK-001",
+            .severity = "warning",
+            .target = io.clock_name,
+            .message = sv::Format("SDC mode '{}' IO delay references undeclared clock '{}'", mode,
+                                  io.clock_name),
+        });
+      }
+      for (const std::string& tgt : io.targets) {
+        if (!TrimAsciiView(tgt).empty() && !GraphHasSdcTarget(g, tgt)) {
+          findings.push_back(MultiDomainFinding{
+              .domain = "sdc",
+              .code = "MD-SDC-TGT-002",
+              .severity = "error",
+              .target = tgt,
+              .message = sv::Format("SDC mode '{}' IO delay target '{}' matches no graph entity",
+                                    mode, tgt),
+          });
+        }
+      }
+    }
+    for (const sv::ir_sdc::SdcException& ex : sdc.exceptions) {
+      auto check_endpoints = [&](const std::vector<std::string>& endpoints) {
+        for (const std::string& ep : endpoints) {
+          const std::string_view trimmed = TrimAsciiView(ep);
+          if (trimmed.empty() || declared_clocks.contains(std::string(trimmed))) {
+            continue;
+          }
+          if (!GraphHasSdcTarget(g, trimmed)) {
+            findings.push_back(MultiDomainFinding{
+                .domain = "sdc",
+                .code = "MD-SDC-TGT-003",
+                .severity = "warning",
+                .target = ep,
+                .message = sv::Format("SDC mode '{}' {} endpoint '{}' matches no clock or entity",
+                                      mode, ex.kind, ep),
+            });
+          }
+        }
+      };
+      check_endpoints(ex.from);
+      check_endpoints(ex.to);
+    }
+  }
+
+  // 4. SystemRDL 2.0 / IEEE 1685 IP-XACT intra-map and cross-map address overlap checks.
+  struct FlatRegisterSpan {
+    std::string map_name;
+    std::string reg_name;
+    uint64_t start = 0;
+    uint64_t end = 0;
+    size_t map_index = 0;
+  };
+  std::vector<FlatRegisterSpan> spans;
+  for (size_t mi = 0; mi < handle.rdl_maps.size(); ++mi) {
+    const sv::ir_rdl::RdlAddrMap& map = handle.rdl_maps[mi];
+    if (auto st = sv::ir_rdl::ValidateRdlAddrMap(map); !st.has_value()) {
+      findings.push_back(MultiDomainFinding{
+          .domain = "rdl",
+          .code = "MD-RDL-OVL-001",
+          .severity = "error",
+          .target = map.name,
+          .message = st.error().message,
+      });
+    }
+    for (const sv::ir_rdl::RdlRegister& reg : map.registers) {
+      const uint64_t bytes =
+          std::max<uint64_t>(1u, (static_cast<uint64_t>(reg.width_bits) + 7u) / 8u);
+      const uint64_t start = (map.base_addr <= std::numeric_limits<uint64_t>::max() - reg.offset)
+                                 ? (map.base_addr + reg.offset)
+                                 : std::numeric_limits<uint64_t>::max();
+      const uint64_t span = bytes - 1u;
+      const uint64_t end = (start <= std::numeric_limits<uint64_t>::max() - span)
+                               ? (start + span)
+                               : std::numeric_limits<uint64_t>::max();
+      spans.push_back(FlatRegisterSpan{
+          .map_name = map.name,
+          .reg_name = reg.name,
+          .start = start,
+          .end = end,
+          .map_index = mi,
+      });
+    }
+  }
+  for (size_t i = 0; i < spans.size(); ++i) {
+    for (size_t j = i + 1u; j < spans.size(); ++j) {
+      if (spans[i].map_index == spans[j].map_index) {
+        continue;
+      }
+      if (spans[i].start <= spans[j].end && spans[j].start <= spans[i].end) {
+        findings.push_back(MultiDomainFinding{
+            .domain = "rdl",
+            .code = "MD-RDL-OVL-002",
+            .severity = "error",
+            .target = sv::Format("{}.{} <-> {}.{}", spans[i].map_name, spans[i].reg_name,
+                                 spans[j].map_name, spans[j].reg_name),
+            .message = sv::Format(
+                "cross-map register address collision: '{}.{}' [{}..{}] overlaps '{}.{}' [{}..{}]",
+                spans[i].map_name, spans[i].reg_name, spans[i].start, spans[i].end,
+                spans[j].map_name, spans[j].reg_name, spans[j].start, spans[j].end),
+        });
+      }
+    }
+  }
+
+  size_t error_count = 0u;
+  size_t warning_count = 0u;
+  for (const MultiDomainFinding& f : findings) {
+    if (f.severity == "error") {
+      ++error_count;
+    } else {
+      ++warning_count;
+    }
+  }
+
+  std::string out;
+  out.reserve(256 + findings.size() * 192);
+  out.append("{\"ok\":");
+  out.append(error_count == 0u ? "true" : "false");
+  out.append(",\"error_count\":");
+  out.append(std::to_string(error_count));
+  out.append(",\"warning_count\":");
+  out.append(std::to_string(warning_count));
+  out.append(",\"power_intents_loaded\":");
+  out.append(std::to_string(handle.power_intents.size()));
+  out.append(",\"sdc_modes_loaded\":");
+  out.append(std::to_string(handle.sdc_constraints.size()));
+  out.append(",\"rdl_maps_loaded\":");
+  out.append(std::to_string(handle.rdl_maps.size()));
+  out.append(",\"power_crossings\":");
+  out.append(std::to_string(crossings.size()));
+  out.append(",\"unisolated_power_crossings\":");
+  out.append(std::to_string(unisolated_crossings));
+  out.append(",\"findings\":[");
+  for (size_t i = 0; i < findings.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    const MultiDomainFinding& f = findings[i];
+    out.append("{\"domain\":");
+    out.append(EscapeJsonString(f.domain));
+    out.append(",\"code\":");
+    out.append(EscapeJsonString(f.code));
+    out.append(",\"severity\":");
+    out.append(EscapeJsonString(f.severity));
+    out.append(",\"target\":");
+    out.append(EscapeJsonString(f.target));
+    out.append(",\"message\":");
+    out.append(EscapeJsonString(f.message));
+    out.push_back('}');
+  }
+  out.append("]}");
+  return out;
 }
 
 [[nodiscard]] uint64_t HashDesignGraph(const sv::spine::DesignGraph& graph) noexcept {
@@ -403,6 +983,110 @@ svsdk_status_t svsdk_host_remove_file(svsdk_host_t* host, const char* path,
   return SVSDK_OK;
 }
 
+svsdk_status_t svsdk_host_add_include_dir(svsdk_host_t* host, const char* dir_path,
+                                          svsdk_error_t** out_err) {
+  ClearErrorOut(out_err);
+  if (host == nullptr || dir_path == nullptr || dir_path[0] == '\0') {
+    return Fail(out_err, SVSDK_ERR_INVALID_ARG,
+                "svsdk_host_add_include_dir requires non-null host and non-empty dir_path");
+  }
+  {
+    std::unique_lock lock(host->config_mu);
+    AppendUniquePath(host->config.include_dirs, sv::NormalizeVfsPath(dir_path));
+  }
+  return SVSDK_OK;
+}
+
+svsdk_status_t svsdk_host_add_define(svsdk_host_t* host, const char* name,
+                                     const char* value_or_null, svsdk_error_t** out_err) {
+  ClearErrorOut(out_err);
+  if (host == nullptr || name == nullptr || name[0] == '\0') {
+    return Fail(out_err, SVSDK_ERR_INVALID_ARG,
+                "svsdk_host_add_define requires non-null host and non-empty name");
+  }
+  {
+    std::unique_lock lock(host->config_mu);
+    host->config.defines[std::string(name)] =
+        (value_or_null != nullptr) ? std::string(value_or_null) : std::string{};
+  }
+  return SVSDK_OK;
+}
+
+svsdk_status_t svsdk_host_load_filelist(svsdk_host_t* host, const char* filelist_path,
+                                        bool relative_to_filelist, svsdk_error_t** out_err) {
+  ClearErrorOut(out_err);
+  if (host == nullptr || filelist_path == nullptr || filelist_path[0] == '\0') {
+    return Fail(out_err, SVSDK_ERR_INVALID_ARG,
+                "svsdk_host_load_filelist requires non-null host and non-empty filelist_path");
+  }
+
+  const sv::query::AnalysisSnapshot snap = host->host.Snapshot();
+  sv::query::FilelistParseOptions opts;
+  opts.vfs = &snap.Vfs();
+  auto fl_res = sv::query::ParseFilelistFile(filelist_path, relative_to_filelist, std::move(opts));
+  if (!fl_res.has_value()) {
+    const svsdk_status_t code = (fl_res.error().code == sv::ErrorCode::kIo)
+                                    ? SVSDK_ERR_NOT_FOUND
+                                    : MapErrorCode(fl_res.error().code);
+    return Fail(out_err, code, fl_res.error().message);
+  }
+  for (const sv::Diagnostic& diag : fl_res->diagnostics) {
+    if (diag.severity == sv::DiagnosticSeverity::kError) {
+      return Fail(out_err, SVSDK_ERR_PARSE, diag.message);
+    }
+  }
+
+  std::vector<sv::query::FileDelta> deltas;
+  std::vector<std::string> ordered_paths;
+  ordered_paths.reserve(fl_res->files.size() + fl_res->lib_files.size());
+
+  auto ingest_list = [&](const std::vector<std::string>& paths) -> svsdk_status_t {
+    for (const std::string& p : paths) {
+      const std::string norm = sv::NormalizeVfsPath(p);
+      AppendUniquePath(ordered_paths, norm);
+      if (snap.Vfs().Exists(norm)) {
+        continue;
+      }
+      auto content = ReadDiskFile(p);
+      if (!content.has_value()) {
+        return Fail(out_err, SVSDK_ERR_NOT_FOUND,
+                    sv::Format("filelist '{}' references unreadable file '{}'", filelist_path, p));
+      }
+      deltas.push_back(sv::query::FileDelta{
+          .path = norm,
+          .content = std::move(*content),
+          .durability = DurabilityForPath(norm),
+      });
+    }
+    return SVSDK_OK;
+  };
+
+  if (const svsdk_status_t st = ingest_list(fl_res->files); st != SVSDK_OK) {
+    return st;
+  }
+  if (const svsdk_status_t st = ingest_list(fl_res->lib_files); st != SVSDK_OK) {
+    return st;
+  }
+
+  if (!deltas.empty()) {
+    (void)host->host.ApplyChange(deltas);
+  }
+
+  {
+    std::unique_lock lock(host->config_mu);
+    for (const std::string& inc : fl_res->include_dirs) {
+      AppendUniquePath(host->config.include_dirs, sv::NormalizeVfsPath(inc));
+    }
+    for (const auto& [k, v] : fl_res->defines) {
+      host->config.defines[k] = v;
+    }
+    for (const std::string& p : ordered_paths) {
+      AppendUniquePath(host->config.filelist_files, p);
+    }
+  }
+  return SVSDK_OK;
+}
+
 uint64_t svsdk_host_revision(const svsdk_host_t* host) {
   if (host == nullptr) {
     return 0u;
@@ -420,7 +1104,12 @@ svsdk_status_t svsdk_host_snapshot_take(const svsdk_host_t* host, svsdk_snapshot
     return Fail(out_err, SVSDK_ERR_INVALID_ARG,
                 "svsdk_host_snapshot_take requires non-null host and out_snap");
   }
-  auto* snap = new (std::nothrow) svsdk_snapshot(host->host.Snapshot());
+  CompilationConfig cfg_copy;
+  {
+    std::shared_lock lock(host->config_mu);
+    cfg_copy = host->config;
+  }
+  auto* snap = new (std::nothrow) svsdk_snapshot(host->host.Snapshot(), std::move(cfg_copy));
   if (snap == nullptr) {
     return Fail(out_err, SVSDK_ERR_INTERNAL, "failed to allocate svsdk_snapshot");
   }
@@ -446,6 +1135,60 @@ bool svsdk_snapshot_is_cancelled(const svsdk_snapshot_t* snap) {
   return snap->snapshot.CancelToken().IsCancelled();
 }
 
+svsdk_status_t svsdk_snapshot_run_analysis_json(const svsdk_snapshot_t* snap,
+                                                const char* top_module_or_null,
+                                                uint32_t analysis_flags, uint32_t worker_count,
+                                                char** out_json, svsdk_error_t** out_err) {
+  ClearErrorOut(out_err);
+  if (out_json != nullptr) {
+    *out_json = nullptr;
+  }
+  if (snap == nullptr || out_json == nullptr) {
+    return Fail(out_err, SVSDK_ERR_INVALID_ARG,
+                "svsdk_snapshot_run_analysis_json requires non-null snap and out_json");
+  }
+  if (auto st = snap->snapshot.CheckCancelled("svsdk_snapshot_run_analysis_json");
+      !st.has_value()) {
+    return Fail(out_err, SVSDK_ERR_CANCELLED, st.error().message);
+  }
+
+  const std::string top_name = (top_module_or_null != nullptr && top_module_or_null[0] != '\0')
+                                   ? std::string(top_module_or_null)
+                                   : std::string{};
+  const std::vector<std::string> sv_paths =
+      CollectOrderedSvPaths(snap->snapshot.Vfs(), snap->config);
+
+  sv::analysis::AnalysisReport report;
+  if (!sv_paths.empty()) {
+    auto elab_bundle = ElaborateSnapshotSv(snap->snapshot, snap->config, sv_paths, top_name,
+                                           "svsdk_snapshot_run_analysis_json");
+    if (!elab_bundle.has_value()) {
+      return Fail(out_err, MapErrorCode(elab_bundle.error().code), elab_bundle.error().message);
+    }
+
+    sv::analysis::AnalysisOptions opts;
+    opts.flags =
+        (analysis_flags == 0u) ? static_cast<uint32_t>(sv::analysis::kAnalysisAll) : analysis_flags;
+    opts.worker_count = worker_count;
+    opts.cancel = &snap->snapshot.CancelToken();
+
+    sv::analysis::AnalysisManager manager(opts);
+    auto analysis_res = manager.Analyze((*elab_bundle)->design);
+    if (!analysis_res.has_value()) {
+      return Fail(out_err, MapErrorCode(analysis_res.error().code), analysis_res.error().message);
+    }
+    report = std::move(*analysis_res);
+  }
+
+  const std::string json = FormatAnalysisReportJson(report);
+  char* copy = AllocCString(json);
+  if (copy == nullptr) {
+    return Fail(out_err, SVSDK_ERR_INTERNAL, "failed to allocate JSON string");
+  }
+  *out_json = copy;
+  return SVSDK_OK;
+}
+
 svsdk_status_t svsdk_snapshot_build_graph(const svsdk_snapshot_t* snap,
                                           const char* top_module_or_null, svsdk_graph_t** out_graph,
                                           svsdk_error_t** out_err) {
@@ -464,26 +1207,29 @@ svsdk_status_t svsdk_snapshot_build_graph(const svsdk_snapshot_t* snap,
   const std::string top_name = (top_module_or_null != nullptr && top_module_or_null[0] != '\0')
                                    ? std::string(top_module_or_null)
                                    : std::string{};
-  const uint64_t input_hash =
+  uint64_t input_hash =
       sv::query::HashCombine(snap->snapshot.Vfs().TreeHash(), sv::Fnv1a64(top_name));
+  input_hash = sv::query::HashCombine(input_hash, HashCompilationConfig(snap->config));
 
-  auto memo_res = snap->snapshot.Memoize<sv::spine::DesignGraph>(
-      "c_api.build_graph", top_name, sv::Durability::kLow, input_hash,
-      [&top_name](const sv::query::AnalysisSnapshot& s) -> sv::Result<sv::spine::DesignGraph> {
+  const CompilationConfig& cfg = snap->config;
+  auto memo_res = snap->snapshot.Memoize<MemoGraphBundle>(
+      "c_api.build_graph.v2", top_name, sv::Durability::kLow, input_hash,
+      [&top_name, &cfg](const sv::query::AnalysisSnapshot& s) -> sv::Result<MemoGraphBundle> {
         SV_RETURN_IF_ERROR(s.CheckCancelled("svsdk_snapshot_build_graph"));
         const std::vector<std::string> all_paths = s.Vfs().ListPaths();
-        std::vector<std::string> sv_paths;
+        const std::vector<std::string> sv_paths = CollectOrderedSvPaths(s.Vfs(), cfg);
         std::vector<std::string> upf_paths;
+        std::vector<std::string> cpf_paths;
         std::vector<std::string> sc_paths;
         std::vector<std::string> sdc_paths;
         std::vector<std::string> rdl_paths;
         std::vector<std::string> xml_paths;
         for (const std::string& p : all_paths) {
           const std::string ext = LowerExtension(p);
-          if (IsSystemVerilogSourceExt(ext)) {
-            sv_paths.push_back(p);
-          } else if (IsUpfExt(ext)) {
+          if (IsUpfExt(ext)) {
             upf_paths.push_back(p);
+          } else if (IsCpfExt(ext)) {
+            cpf_paths.push_back(p);
           } else if (IsSystemCSourcePath(p)) {
             sc_paths.push_back(p);
           } else if (IsSdcExt(ext)) {
@@ -495,59 +1241,15 @@ svsdk_status_t svsdk_snapshot_build_graph(const svsdk_snapshot_t* snap,
           }
         }
 
-        sv::spine::DesignGraph graph;
+        MemoGraphBundle out;
+        sv::spine::DesignGraph& graph = out.graph;
         if (!sv_paths.empty()) {
-          sv::syntax::SourceManager sm;
-          std::vector<uint32_t> file_ids;
-          file_ids.reserve(sv_paths.size());
-          for (const std::string& p : sv_paths) {
-            SV_RETURN_IF_ERROR(s.CheckCancelled("svsdk_snapshot_build_graph"));
-            const auto text = s.Vfs().ReadFile(p);
-            if (!text.has_value()) {
-              continue;
-            }
-            file_ids.push_back(sm.AddBuffer(p, std::string(*text)));
-          }
-
-          sv::syntax::Preprocessor pp(sm);
-          auto pp_res = pp.PreprocessFiles(file_ids);
-          if (!pp_res.has_value()) {
-            sv::Error err = std::move(pp_res).error();
-            if (err.code != sv::ErrorCode::kCancelled) {
-              err.code = sv::ErrorCode::kCompile;
-            }
-            return std::unexpected(std::move(err));
-          }
-
+          SV_ASSIGN_OR_RETURN(auto elab_bundle, ElaborateSnapshotSv(s, cfg, sv_paths, top_name,
+                                                                    "svsdk_snapshot_build_graph"));
           SV_RETURN_IF_ERROR(s.CheckCancelled("svsdk_snapshot_build_graph"));
-          auto unit_res = sv::syntax::ParseTokens(*pp_res, {}, &sm);
-          if (!unit_res.has_value()) {
-            sv::Error err = std::move(unit_res).error();
-            if (err.code != sv::ErrorCode::kCancelled) {
-              err.code = sv::ErrorCode::kCompile;
-            }
-            return std::unexpected(std::move(err));
-          }
-
-          SV_RETURN_IF_ERROR(s.CheckCancelled("svsdk_snapshot_build_graph"));
-          sv::sema::ElaborateOptions elab_opts;
-          if (!top_name.empty()) {
-            elab_opts.top_module = top_name;
-          }
-          elab_opts.sources = &sm;
-          auto elab_res = sv::sema::Elaborate(*unit_res, elab_opts);
-          if (!elab_res.has_value()) {
-            sv::Error err = std::move(elab_res).error();
-            if (err.code != sv::ErrorCode::kCancelled) {
-              err.code = sv::ErrorCode::kElaboration;
-            }
-            return std::unexpected(std::move(err));
-          }
-
-          SV_RETURN_IF_ERROR(s.CheckCancelled("svsdk_snapshot_build_graph"));
-          auto nl_res = sv::ir_rtl::LowerToNetlist(*elab_res);
+          auto nl_res = sv::ir_rtl::LowerToNetlist(elab_bundle->design);
           const sv::ir_rtl::Netlist* nl_ptr = nl_res.has_value() ? &*nl_res : nullptr;
-          SV_RETURN_IF_ERROR(graph.MergeDesign(&*elab_res, nl_ptr, s.CancelToken()));
+          SV_RETURN_IF_ERROR(graph.MergeDesign(&elab_bundle->design, nl_ptr, s.CancelToken()));
         }
 
         for (const std::string& upf_path : upf_paths) {
@@ -565,6 +1267,25 @@ svsdk_status_t svsdk_snapshot_build_graph(const svsdk_snapshot_t* snap,
             return std::unexpected(std::move(err));
           }
           SV_RETURN_IF_ERROR(graph.ApplyPowerIntent(*upf_res, upf_path, s.CancelToken()));
+          out.power_intents.push_back(std::move(*upf_res));
+        }
+
+        for (const std::string& cpf_path : cpf_paths) {
+          SV_RETURN_IF_ERROR(s.CheckCancelled("svsdk_snapshot_build_graph"));
+          const auto text = s.Vfs().ReadFile(cpf_path);
+          if (!text.has_value()) {
+            continue;
+          }
+          auto cpf_res = sv::ir_power::ParseCpf(*text);
+          if (!cpf_res.has_value()) {
+            sv::Error err = std::move(cpf_res).error();
+            if (err.code != sv::ErrorCode::kCancelled) {
+              err.code = sv::ErrorCode::kCompile;
+            }
+            return std::unexpected(std::move(err));
+          }
+          SV_RETURN_IF_ERROR(graph.ApplyPowerIntent(*cpf_res, cpf_path, s.CancelToken()));
+          out.power_intents.push_back(std::move(*cpf_res));
         }
 
         for (const std::string& sc_path : sc_paths) {
@@ -594,6 +1315,7 @@ svsdk_status_t svsdk_snapshot_build_graph(const svsdk_snapshot_t* snap,
           }
           SV_RETURN_IF_ERROR(
               sv::ir_sdc::ApplySdcOverlay(graph, *sdc_res, sdc_path, s.CancelToken()));
+          out.sdc_constraints.push_back(std::move(*sdc_res));
         }
 
         for (const std::string& rdl_path : rdl_paths) {
@@ -612,6 +1334,7 @@ svsdk_status_t svsdk_snapshot_build_graph(const svsdk_snapshot_t* snap,
           }
           SV_RETURN_IF_ERROR(
               sv::ir_rdl::IngestRdlToGraph(graph, *rdl_res, rdl_path, s.CancelToken()));
+          out.rdl_maps.push_back(std::move(*rdl_res));
         }
 
         for (const std::string& xml_path : xml_paths) {
@@ -630,11 +1353,18 @@ svsdk_status_t svsdk_snapshot_build_graph(const svsdk_snapshot_t* snap,
           }
           SV_RETURN_IF_ERROR(
               sv::ir_rdl::IngestRdlToGraph(graph, *xml_res, xml_path, s.CancelToken()));
+          out.rdl_maps.push_back(std::move(*xml_res));
         }
 
-        return graph;
+        return out;
       },
-      [](const sv::spine::DesignGraph& g) -> uint64_t { return HashDesignGraph(g); });
+      [](const MemoGraphBundle& b) -> uint64_t {
+        uint64_t h = HashDesignGraph(b.graph);
+        h = sv::query::HashCombine(h, b.power_intents.size());
+        h = sv::query::HashCombine(h, b.sdc_constraints.size());
+        h = sv::query::HashCombine(h, b.rdl_maps.size());
+        return h;
+      });
 
   if (!memo_res.has_value()) {
     return Fail(out_err, MapErrorCode(memo_res.error().code), memo_res.error().message);
@@ -644,8 +1374,11 @@ svsdk_status_t svsdk_snapshot_build_graph(const svsdk_snapshot_t* snap,
   if (handle == nullptr) {
     return Fail(out_err, SVSDK_ERR_INTERNAL, "failed to allocate svsdk_graph");
   }
-  handle->owned.emplace(**memo_res);
+  handle->owned.emplace((*memo_res)->graph);
   handle->ptr = &*handle->owned;
+  handle->power_intents = (*memo_res)->power_intents;
+  handle->sdc_constraints = (*memo_res)->sdc_constraints;
+  handle->rdl_maps = (*memo_res)->rdl_maps;
   *out_graph = handle;
   return SVSDK_OK;
 }
@@ -799,6 +1532,131 @@ svsdk_status_t svsdk_graph_power_crossings_json(const svsdk_graph_t* graph, char
   }
   const std::vector<sv::spine::PowerCrossing> crossings = g->FindPowerCrossings();
   const std::string json = FormatPowerCrossingsJson(*g, crossings);
+  char* copy = AllocCString(json);
+  if (copy == nullptr) {
+    return Fail(out_err, SVSDK_ERR_INTERNAL, "failed to allocate JSON string");
+  }
+  *out_json = copy;
+  return SVSDK_OK;
+}
+
+svsdk_status_t svsdk_graph_load_upf(svsdk_graph_t* graph, const char* upf_text,
+                                    svsdk_error_t** out_err) {
+  ClearErrorOut(out_err);
+  if (graph == nullptr || graph->GetMutable() == nullptr || upf_text == nullptr) {
+    return Fail(out_err, SVSDK_ERR_INVALID_ARG,
+                "svsdk_graph_load_upf requires non-null graph and upf_text");
+  }
+  auto upf_res = sv::ir_power::ParseUpf(upf_text);
+  if (!upf_res.has_value()) {
+    const svsdk_status_t code =
+        (upf_res.error().code == sv::ErrorCode::kCancelled) ? SVSDK_ERR_CANCELLED : SVSDK_ERR_PARSE;
+    return Fail(out_err, code, upf_res.error().message);
+  }
+  if (auto st = graph->GetMutable()->ApplyPowerIntent(*upf_res, "c-api://upf"); !st.has_value()) {
+    return Fail(out_err, MapErrorCode(st.error().code), st.error().message);
+  }
+  graph->power_intents.push_back(std::move(*upf_res));
+  return SVSDK_OK;
+}
+
+svsdk_status_t svsdk_graph_load_cpf(svsdk_graph_t* graph, const char* cpf_text,
+                                    svsdk_error_t** out_err) {
+  ClearErrorOut(out_err);
+  if (graph == nullptr || graph->GetMutable() == nullptr || cpf_text == nullptr) {
+    return Fail(out_err, SVSDK_ERR_INVALID_ARG,
+                "svsdk_graph_load_cpf requires non-null graph and cpf_text");
+  }
+  auto cpf_res = sv::ir_power::ParseCpf(cpf_text);
+  if (!cpf_res.has_value()) {
+    const svsdk_status_t code =
+        (cpf_res.error().code == sv::ErrorCode::kCancelled) ? SVSDK_ERR_CANCELLED : SVSDK_ERR_PARSE;
+    return Fail(out_err, code, cpf_res.error().message);
+  }
+  if (auto st = graph->GetMutable()->ApplyPowerIntent(*cpf_res, "c-api://cpf"); !st.has_value()) {
+    return Fail(out_err, MapErrorCode(st.error().code), st.error().message);
+  }
+  graph->power_intents.push_back(std::move(*cpf_res));
+  return SVSDK_OK;
+}
+
+svsdk_status_t svsdk_graph_load_sdc(svsdk_graph_t* graph, const char* sdc_text,
+                                    const char* mode_name_or_null, svsdk_error_t** out_err) {
+  ClearErrorOut(out_err);
+  if (graph == nullptr || graph->GetMutable() == nullptr || sdc_text == nullptr) {
+    return Fail(out_err, SVSDK_ERR_INVALID_ARG,
+                "svsdk_graph_load_sdc requires non-null graph and sdc_text");
+  }
+  const std::string_view mode = (mode_name_or_null != nullptr && mode_name_or_null[0] != '\0')
+                                    ? std::string_view(mode_name_or_null)
+                                    : std::string_view("default");
+  auto sdc_res = sv::ir_sdc::ParseSdc(sdc_text, mode);
+  if (!sdc_res.has_value()) {
+    const svsdk_status_t code =
+        (sdc_res.error().code == sv::ErrorCode::kCancelled) ? SVSDK_ERR_CANCELLED : SVSDK_ERR_PARSE;
+    return Fail(out_err, code, sdc_res.error().message);
+  }
+  if (auto st = sv::ir_sdc::ApplySdcOverlay(*graph->GetMutable(), *sdc_res, "c-api://sdc");
+      !st.has_value()) {
+    return Fail(out_err, MapErrorCode(st.error().code), st.error().message);
+  }
+  graph->sdc_constraints.push_back(std::move(*sdc_res));
+  return SVSDK_OK;
+}
+
+svsdk_status_t svsdk_graph_load_rdl(svsdk_graph_t* graph, const char* rdl_text,
+                                    svsdk_error_t** out_err) {
+  ClearErrorOut(out_err);
+  if (graph == nullptr || graph->GetMutable() == nullptr || rdl_text == nullptr) {
+    return Fail(out_err, SVSDK_ERR_INVALID_ARG,
+                "svsdk_graph_load_rdl requires non-null graph and rdl_text");
+  }
+  auto rdl_res = sv::ir_rdl::ParseSystemRdl(rdl_text);
+  if (!rdl_res.has_value()) {
+    const svsdk_status_t code =
+        (rdl_res.error().code == sv::ErrorCode::kCancelled) ? SVSDK_ERR_CANCELLED : SVSDK_ERR_PARSE;
+    return Fail(out_err, code, rdl_res.error().message);
+  }
+  if (auto st = sv::ir_rdl::IngestRdlToGraph(*graph->GetMutable(), *rdl_res, "c-api://rdl");
+      !st.has_value()) {
+    return Fail(out_err, MapErrorCode(st.error().code), st.error().message);
+  }
+  graph->rdl_maps.push_back(std::move(*rdl_res));
+  return SVSDK_OK;
+}
+
+svsdk_status_t svsdk_graph_load_ipxact(svsdk_graph_t* graph, const char* xml_text,
+                                       svsdk_error_t** out_err) {
+  ClearErrorOut(out_err);
+  if (graph == nullptr || graph->GetMutable() == nullptr || xml_text == nullptr) {
+    return Fail(out_err, SVSDK_ERR_INVALID_ARG,
+                "svsdk_graph_load_ipxact requires non-null graph and xml_text");
+  }
+  auto xml_res = sv::ir_rdl::ParseIpXactXml(xml_text);
+  if (!xml_res.has_value()) {
+    const svsdk_status_t code =
+        (xml_res.error().code == sv::ErrorCode::kCancelled) ? SVSDK_ERR_CANCELLED : SVSDK_ERR_PARSE;
+    return Fail(out_err, code, xml_res.error().message);
+  }
+  if (auto st = sv::ir_rdl::IngestRdlToGraph(*graph->GetMutable(), *xml_res, "c-api://ipxact");
+      !st.has_value()) {
+    return Fail(out_err, MapErrorCode(st.error().code), st.error().message);
+  }
+  graph->rdl_maps.push_back(std::move(*xml_res));
+  return SVSDK_OK;
+}
+
+svsdk_status_t svsdk_graph_validate_multi_domain_json(const svsdk_graph_t* graph, char** out_json,
+                                                      svsdk_error_t** out_err) {
+  ClearErrorOut(out_err);
+  if (out_json != nullptr) {
+    *out_json = nullptr;
+  }
+  if (graph == nullptr || graph->Get() == nullptr || out_json == nullptr) {
+    return Fail(out_err, SVSDK_ERR_INVALID_ARG,
+                "svsdk_graph_validate_multi_domain_json requires non-null graph and out_json");
+  }
+  const std::string json = ValidateMultiDomainJson(*graph);
   char* copy = AllocCString(json);
   if (copy == nullptr) {
     return Fail(out_err, SVSDK_ERR_INTERNAL, "failed to allocate JSON string");

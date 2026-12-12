@@ -1,5 +1,6 @@
 #include "sv/base/diagnostic.hpp"
 
+#include <array>
 #include <cctype>
 #include <utility>
 
@@ -89,6 +90,144 @@ void AppendSnippet(std::string& out, const DiagnosticSpan& span, const SourceLoo
   out.push_back('\n');
 }
 
+constexpr std::array<DiagnosticCode, 56> kAllDiagnosticCodes = {
+    DiagnosticCode::kLexUnterminatedString,
+    DiagnosticCode::kLexInvalidNumber,
+    DiagnosticCode::kLexUnexpectedChar,
+    DiagnosticCode::kPpIncludeNotFound,
+    DiagnosticCode::kPpIncludeDepth,
+    DiagnosticCode::kPpUndefinedMacro,
+    DiagnosticCode::kPpMacroDepth,
+    DiagnosticCode::kPpMacroArgs,
+    DiagnosticCode::kPpDirectiveSyntax,
+    DiagnosticCode::kPpConditionalMismatch,
+    DiagnosticCode::kPpTimescale,
+    DiagnosticCode::kPpRedefinedMacro,
+    DiagnosticCode::kParseUnexpectedToken,
+    DiagnosticCode::kParseExpectedToken,
+    DiagnosticCode::kParseExpectedIdent,
+    DiagnosticCode::kParseUnsupportedConstruct,
+    DiagnosticCode::kParseInvalidExpr,
+    DiagnosticCode::kParseInvalidDecl,
+    DiagnosticCode::kElabNoModules,
+    DiagnosticCode::kElabUnknownTop,
+    DiagnosticCode::kElabUnknownModule,
+    DiagnosticCode::kElabUnknownPackage,
+    DiagnosticCode::kElabUnknownIdent,
+    DiagnosticCode::kElabUnknownSubprogram,
+    DiagnosticCode::kElabConstExpr,
+    DiagnosticCode::kElabHierarchyDepth,
+    DiagnosticCode::kElabGenerateLimit,
+    DiagnosticCode::kElabUnsupportedTarget,
+    DiagnosticCode::kElabUnknownPort,
+    DiagnosticCode::kElabUnknownParam,
+    DiagnosticCode::kElabEnumRangeIllegal,
+    DiagnosticCode::kElabRefBindingIllegal,
+    DiagnosticCode::kElabConfigBinding,
+    DiagnosticCode::kElabLrmEditionFeature,
+    DiagnosticCode::kElabDisabledEdition,
+    DiagnosticCode::kElabDefaultNettypeNone,
+    DiagnosticCode::kElabInterfaceClassConformance,
+    DiagnosticCode::kElabAccessViolation,
+    DiagnosticCode::kElabRestrictedTypeParam,
+    DiagnosticCode::kElabSeverityTask,
+    DiagnosticCode::kElabGeneral,
+    DiagnosticCode::kWarnUnusedSignal,
+    DiagnosticCode::kWarnDuplicatePortConn,
+    DiagnosticCode::kWarnEmptyModule,
+    DiagnosticCode::kWarnWidthTruncation,
+    DiagnosticCode::kWarnWidthExtension,
+    DiagnosticCode::kWarnSignedUnsignedMix,
+    DiagnosticCode::kWarnPortWidthMismatch,
+    DiagnosticCode::kWarnShadowedDecl,
+    DiagnosticCode::kWarnDefparamDeprecated,
+    DiagnosticCode::kIoError,
+    DiagnosticCode::kCliUsage,
+    DiagnosticCode::kRuntimeError,
+    DiagnosticCode::kWatchdogError,
+    DiagnosticCode::kInternalError,
+    DiagnosticCode::kNote,
+};
+
+bool MatchesTarget(DiagnosticCode code, std::string_view target) noexcept {
+  if (target.empty()) {
+    return false;
+  }
+  if (EqualsIgnoreCase(target, "all")) {
+    return true;
+  }
+  if (EqualsIgnoreCase(target, DiagnosticCodeId(code))) {
+    return true;
+  }
+  if (EqualsIgnoreCase(target, DiagnosticCodeSlug(code))) {
+    return true;
+  }
+  const std::string_view group = DiagnosticGroup(code);
+  return !group.empty() && EqualsIgnoreCase(target, group);
+}
+
+bool IsKnownDiagnosticTarget(std::string_view target) noexcept {
+  if (target.empty()) {
+    return false;
+  }
+  if (EqualsIgnoreCase(target, "all")) {
+    return true;
+  }
+  for (DiagnosticCode code : kAllDiagnosticCodes) {
+    if (MatchesTarget(code, target)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct FilterDecision {
+  bool suppressed = false;
+  bool promoted = false;
+};
+
+FilterDecision EvaluateFilter(const DiagnosticFilter& filter, DiagnosticCode code) noexcept {
+  FilterDecision out{
+      .suppressed = false,
+      .promoted = filter.warnings_as_errors,
+  };
+  for (const std::string& raw : filter.suppressed_warnings) {
+    if (MatchesTarget(code, raw)) {
+      out.suppressed = true;
+      break;
+    }
+  }
+  for (const std::string& raw : filter.promoted_errors) {
+    if (MatchesTarget(code, raw)) {
+      out.promoted = true;
+      break;
+    }
+  }
+  for (const DiagnosticFilter::Rule& rule : filter.rules) {
+    if (!MatchesTarget(code, rule.target)) {
+      continue;
+    }
+    switch (rule.action) {
+      case DiagnosticFilter::RuleAction::kSuppress:
+        out.suppressed = true;
+        break;
+      case DiagnosticFilter::RuleAction::kEnable:
+        out.suppressed = false;
+        break;
+      case DiagnosticFilter::RuleAction::kPromoteToError:
+        out.promoted = true;
+        if (!EqualsIgnoreCase(rule.target, "all")) {
+          out.suppressed = false;
+        }
+        break;
+      case DiagnosticFilter::RuleAction::kDemoteFromError:
+        out.promoted = false;
+        break;
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 std::string_view DiagnosticSeverityName(DiagnosticSeverity sev) noexcept {
@@ -165,6 +304,26 @@ std::string_view DiagnosticCodeId(DiagnosticCode code) noexcept {
       return "E3011";
     case DiagnosticCode::kElabUnknownParam:
       return "E3012";
+    case DiagnosticCode::kElabEnumRangeIllegal:
+      return "E3013";
+    case DiagnosticCode::kElabRefBindingIllegal:
+      return "E3014";
+    case DiagnosticCode::kElabConfigBinding:
+      return "E3015";
+    case DiagnosticCode::kElabLrmEditionFeature:
+      return "E3016";
+    case DiagnosticCode::kElabDisabledEdition:
+      return "E3017";
+    case DiagnosticCode::kElabDefaultNettypeNone:
+      return "E3018";
+    case DiagnosticCode::kElabInterfaceClassConformance:
+      return "E3019";
+    case DiagnosticCode::kElabAccessViolation:
+      return "E3020";
+    case DiagnosticCode::kElabRestrictedTypeParam:
+      return "E3021";
+    case DiagnosticCode::kElabSeverityTask:
+      return "E3022";
     case DiagnosticCode::kElabGeneral:
       return "E3099";
     case DiagnosticCode::kWarnUnusedSignal:
@@ -173,6 +332,18 @@ std::string_view DiagnosticCodeId(DiagnosticCode code) noexcept {
       return "W3002";
     case DiagnosticCode::kWarnEmptyModule:
       return "W3003";
+    case DiagnosticCode::kWarnWidthTruncation:
+      return "W3504";
+    case DiagnosticCode::kWarnWidthExtension:
+      return "W3505";
+    case DiagnosticCode::kWarnSignedUnsignedMix:
+      return "W3506";
+    case DiagnosticCode::kWarnPortWidthMismatch:
+      return "W3507";
+    case DiagnosticCode::kWarnShadowedDecl:
+      return "W3508";
+    case DiagnosticCode::kWarnDefparamDeprecated:
+      return "W3509";
     case DiagnosticCode::kIoError:
       return "E4001";
     case DiagnosticCode::kCliUsage:
@@ -251,6 +422,26 @@ std::string_view DiagnosticCodeSlug(DiagnosticCode code) noexcept {
       return "unknown-port";
     case DiagnosticCode::kElabUnknownParam:
       return "unknown-param";
+    case DiagnosticCode::kElabEnumRangeIllegal:
+      return "enum-range-illegal";
+    case DiagnosticCode::kElabRefBindingIllegal:
+      return "ref-binding-illegal";
+    case DiagnosticCode::kElabConfigBinding:
+      return "config-binding";
+    case DiagnosticCode::kElabLrmEditionFeature:
+      return "lrm-edition-feature";
+    case DiagnosticCode::kElabDisabledEdition:
+      return "disabled-edition";
+    case DiagnosticCode::kElabDefaultNettypeNone:
+      return "default-nettype-none";
+    case DiagnosticCode::kElabInterfaceClassConformance:
+      return "interface-class-conformance";
+    case DiagnosticCode::kElabAccessViolation:
+      return "access-violation";
+    case DiagnosticCode::kElabRestrictedTypeParam:
+      return "restricted-type-param";
+    case DiagnosticCode::kElabSeverityTask:
+      return "elab-severity-task";
     case DiagnosticCode::kElabGeneral:
       return "elaboration";
     case DiagnosticCode::kWarnUnusedSignal:
@@ -259,6 +450,18 @@ std::string_view DiagnosticCodeSlug(DiagnosticCode code) noexcept {
       return "duplicate-port-connection";
     case DiagnosticCode::kWarnEmptyModule:
       return "empty-module";
+    case DiagnosticCode::kWarnWidthTruncation:
+      return "width-truncation";
+    case DiagnosticCode::kWarnWidthExtension:
+      return "width-extension";
+    case DiagnosticCode::kWarnSignedUnsignedMix:
+      return "signed-unsigned-mix";
+    case DiagnosticCode::kWarnPortWidthMismatch:
+      return "port-width-mismatch";
+    case DiagnosticCode::kWarnShadowedDecl:
+      return "shadowed-decl";
+    case DiagnosticCode::kWarnDefparamDeprecated:
+      return "defparam-deprecated";
     case DiagnosticCode::kIoError:
       return "io-error";
     case DiagnosticCode::kCliUsage:
@@ -273,6 +476,179 @@ std::string_view DiagnosticCodeSlug(DiagnosticCode code) noexcept {
       return "note";
   }
   return "internal-error";
+}
+
+std::string_view DiagnosticClause(DiagnosticCode code) noexcept {
+  switch (code) {
+    case DiagnosticCode::kLexUnterminatedString:
+      return "IEEE 1800-2023 §5.9";
+    case DiagnosticCode::kLexInvalidNumber:
+      return "IEEE 1800-2023 §5.7";
+    case DiagnosticCode::kLexUnexpectedChar:
+      return "IEEE 1800-2023 §5.2";
+    case DiagnosticCode::kPpIncludeNotFound:
+    case DiagnosticCode::kPpIncludeDepth:
+      return "IEEE 1800-2023 §22.4";
+    case DiagnosticCode::kPpUndefinedMacro:
+    case DiagnosticCode::kPpMacroDepth:
+    case DiagnosticCode::kPpMacroArgs:
+    case DiagnosticCode::kPpRedefinedMacro:
+      return "IEEE 1800-2023 §22.5.1";
+    case DiagnosticCode::kPpDirectiveSyntax:
+      return "IEEE 1800-2023 §22.1";
+    case DiagnosticCode::kPpConditionalMismatch:
+      return "IEEE 1800-2023 §22.6";
+    case DiagnosticCode::kPpTimescale:
+      return "IEEE 1800-2023 §22.7";
+    case DiagnosticCode::kParseUnexpectedToken:
+    case DiagnosticCode::kParseExpectedToken:
+    case DiagnosticCode::kParseUnsupportedConstruct:
+      return "IEEE 1800-2023 §A.1";
+    case DiagnosticCode::kParseExpectedIdent:
+      return "IEEE 1800-2023 §5.6";
+    case DiagnosticCode::kParseInvalidExpr:
+      return "IEEE 1800-2023 §11.2";
+    case DiagnosticCode::kParseInvalidDecl:
+      return "IEEE 1800-2023 §6.2";
+    case DiagnosticCode::kElabNoModules:
+    case DiagnosticCode::kWarnEmptyModule:
+      return "IEEE 1800-2023 §23.2";
+    case DiagnosticCode::kElabUnknownTop:
+      return "IEEE 1800-2023 §23.3.1";
+    case DiagnosticCode::kElabUnknownModule:
+    case DiagnosticCode::kElabHierarchyDepth:
+      return "IEEE 1800-2023 §23.3.2";
+    case DiagnosticCode::kElabUnknownPackage:
+      return "IEEE 1800-2023 §26.3";
+    case DiagnosticCode::kElabUnknownIdent:
+    case DiagnosticCode::kWarnShadowedDecl:
+      return "IEEE 1800-2023 §23.9";
+    case DiagnosticCode::kElabUnknownSubprogram:
+      return "IEEE 1800-2023 §13.5";
+    case DiagnosticCode::kElabConstExpr:
+      return "IEEE 1800-2023 §11.2.1";
+    case DiagnosticCode::kElabGenerateLimit:
+      return "IEEE 1800-2023 §27.4";
+    case DiagnosticCode::kElabUnsupportedTarget:
+      return "IEEE 1800-2023 §23.3";
+    case DiagnosticCode::kElabUnknownPort:
+    case DiagnosticCode::kWarnDuplicatePortConn:
+      return "IEEE 1800-2023 §23.3.2.2";
+    case DiagnosticCode::kElabUnknownParam:
+      return "IEEE 1800-2023 §23.10.2.2";
+    case DiagnosticCode::kElabEnumRangeIllegal:
+      return "IEEE 1800-2023 §6.19";
+    case DiagnosticCode::kElabRefBindingIllegal:
+      return "IEEE 1800-2023 §13.5.2";
+    case DiagnosticCode::kElabConfigBinding:
+      return "IEEE 1800-2023 §33.4";
+    case DiagnosticCode::kElabLrmEditionFeature:
+      return "IEEE 1800-2023 §1.4";
+    case DiagnosticCode::kElabDisabledEdition:
+      return "IEEE 1800-2023 §22.14";
+    case DiagnosticCode::kElabDefaultNettypeNone:
+      return "IEEE 1800-2023 §22.8";
+    case DiagnosticCode::kElabInterfaceClassConformance:
+      return "IEEE 1800-2023 §8.26";
+    case DiagnosticCode::kElabAccessViolation:
+      return "IEEE 1800-2023 §8.18";
+    case DiagnosticCode::kElabRestrictedTypeParam:
+      return "IEEE 1800-2023 §6.20.3";
+    case DiagnosticCode::kElabSeverityTask:
+      return "IEEE 1800-2023 §20.11";
+    case DiagnosticCode::kElabGeneral:
+      return "IEEE 1800-2023 §23.10";
+    case DiagnosticCode::kWarnUnusedSignal:
+      return "IEEE 1800-2023 §6.5";
+    case DiagnosticCode::kWarnWidthTruncation:
+    case DiagnosticCode::kWarnWidthExtension:
+      return "IEEE 1800-2023 §10.7";
+    case DiagnosticCode::kWarnSignedUnsignedMix:
+      return "IEEE 1800-2023 §11.8.1";
+    case DiagnosticCode::kWarnPortWidthMismatch:
+      return "IEEE 1800-2023 §23.3.3.2";
+    case DiagnosticCode::kWarnDefparamDeprecated:
+      return "IEEE 1800-2023 §23.10.1";
+    case DiagnosticCode::kIoError:
+    case DiagnosticCode::kCliUsage:
+    case DiagnosticCode::kRuntimeError:
+    case DiagnosticCode::kWatchdogError:
+    case DiagnosticCode::kInternalError:
+    case DiagnosticCode::kNote:
+      return "";
+  }
+  return "";
+}
+
+std::string_view DiagnosticGroup(DiagnosticCode code) noexcept {
+  switch (code) {
+    case DiagnosticCode::kPpRedefinedMacro:
+      return "preprocessor";
+    case DiagnosticCode::kWarnUnusedSignal:
+      return "unused";
+    case DiagnosticCode::kWarnDuplicatePortConn:
+      return "ports";
+    case DiagnosticCode::kWarnEmptyModule:
+      return "module";
+    case DiagnosticCode::kWarnWidthTruncation:
+    case DiagnosticCode::kWarnWidthExtension:
+    case DiagnosticCode::kWarnPortWidthMismatch:
+      return "width";
+    case DiagnosticCode::kWarnSignedUnsignedMix:
+      return "signedness";
+    case DiagnosticCode::kWarnShadowedDecl:
+      return "shadow";
+    case DiagnosticCode::kWarnDefparamDeprecated:
+      return "deprecated";
+    case DiagnosticCode::kLexUnterminatedString:
+    case DiagnosticCode::kLexInvalidNumber:
+    case DiagnosticCode::kLexUnexpectedChar:
+    case DiagnosticCode::kPpIncludeNotFound:
+    case DiagnosticCode::kPpIncludeDepth:
+    case DiagnosticCode::kPpUndefinedMacro:
+    case DiagnosticCode::kPpMacroDepth:
+    case DiagnosticCode::kPpMacroArgs:
+    case DiagnosticCode::kPpDirectiveSyntax:
+    case DiagnosticCode::kPpConditionalMismatch:
+    case DiagnosticCode::kPpTimescale:
+    case DiagnosticCode::kParseUnexpectedToken:
+    case DiagnosticCode::kParseExpectedToken:
+    case DiagnosticCode::kParseExpectedIdent:
+    case DiagnosticCode::kParseUnsupportedConstruct:
+    case DiagnosticCode::kParseInvalidExpr:
+    case DiagnosticCode::kParseInvalidDecl:
+    case DiagnosticCode::kElabNoModules:
+    case DiagnosticCode::kElabUnknownTop:
+    case DiagnosticCode::kElabUnknownModule:
+    case DiagnosticCode::kElabUnknownPackage:
+    case DiagnosticCode::kElabUnknownIdent:
+    case DiagnosticCode::kElabUnknownSubprogram:
+    case DiagnosticCode::kElabConstExpr:
+    case DiagnosticCode::kElabHierarchyDepth:
+    case DiagnosticCode::kElabGenerateLimit:
+    case DiagnosticCode::kElabUnsupportedTarget:
+    case DiagnosticCode::kElabUnknownPort:
+    case DiagnosticCode::kElabUnknownParam:
+    case DiagnosticCode::kElabEnumRangeIllegal:
+    case DiagnosticCode::kElabRefBindingIllegal:
+    case DiagnosticCode::kElabConfigBinding:
+    case DiagnosticCode::kElabLrmEditionFeature:
+    case DiagnosticCode::kElabDisabledEdition:
+    case DiagnosticCode::kElabDefaultNettypeNone:
+    case DiagnosticCode::kElabInterfaceClassConformance:
+    case DiagnosticCode::kElabAccessViolation:
+    case DiagnosticCode::kElabRestrictedTypeParam:
+    case DiagnosticCode::kElabSeverityTask:
+    case DiagnosticCode::kElabGeneral:
+    case DiagnosticCode::kIoError:
+    case DiagnosticCode::kCliUsage:
+    case DiagnosticCode::kRuntimeError:
+    case DiagnosticCode::kWatchdogError:
+    case DiagnosticCode::kInternalError:
+    case DiagnosticCode::kNote:
+      return "";
+  }
+  return "";
 }
 
 ErrorCode DiagnosticCodeToErrorCode(DiagnosticCode code) noexcept {
@@ -309,10 +685,26 @@ ErrorCode DiagnosticCodeToErrorCode(DiagnosticCode code) noexcept {
     case DiagnosticCode::kElabUnsupportedTarget:
     case DiagnosticCode::kElabUnknownPort:
     case DiagnosticCode::kElabUnknownParam:
+    case DiagnosticCode::kElabEnumRangeIllegal:
+    case DiagnosticCode::kElabRefBindingIllegal:
+    case DiagnosticCode::kElabConfigBinding:
+    case DiagnosticCode::kElabLrmEditionFeature:
+    case DiagnosticCode::kElabDisabledEdition:
+    case DiagnosticCode::kElabDefaultNettypeNone:
+    case DiagnosticCode::kElabInterfaceClassConformance:
+    case DiagnosticCode::kElabAccessViolation:
+    case DiagnosticCode::kElabRestrictedTypeParam:
+    case DiagnosticCode::kElabSeverityTask:
     case DiagnosticCode::kElabGeneral:
     case DiagnosticCode::kWarnUnusedSignal:
     case DiagnosticCode::kWarnDuplicatePortConn:
     case DiagnosticCode::kWarnEmptyModule:
+    case DiagnosticCode::kWarnWidthTruncation:
+    case DiagnosticCode::kWarnWidthExtension:
+    case DiagnosticCode::kWarnSignedUnsignedMix:
+    case DiagnosticCode::kWarnPortWidthMismatch:
+    case DiagnosticCode::kWarnShadowedDecl:
+    case DiagnosticCode::kWarnDefparamDeprecated:
       return ErrorCode::kElaboration;
     case DiagnosticCode::kIoError:
       return ErrorCode::kIo;
@@ -416,19 +808,37 @@ void Diagnostic::AttachMacroStack(std::span<const MacroExpansionFrame> frames) {
 
 void DiagnosticFilter::AddSuppress(std::string id) {
   if (!id.empty()) {
-    suppressed_warnings.push_back(std::move(id));
+    suppressed_warnings.push_back(id);
+    rules.push_back(Rule{.target = std::move(id), .action = RuleAction::kSuppress});
+  }
+}
+
+void DiagnosticFilter::AddEnable(std::string id) {
+  if (!id.empty()) {
+    rules.push_back(Rule{.target = std::move(id), .action = RuleAction::kEnable});
+  }
+}
+
+void DiagnosticFilter::AddPromoteToError(std::string id) {
+  if (!id.empty()) {
+    promoted_errors.push_back(id);
+    rules.push_back(Rule{.target = std::move(id), .action = RuleAction::kPromoteToError});
+  }
+}
+
+void DiagnosticFilter::AddDemoteFromError(std::string id) {
+  if (!id.empty()) {
+    rules.push_back(Rule{.target = std::move(id), .action = RuleAction::kDemoteFromError});
   }
 }
 
 bool DiagnosticFilter::IsSuppressed(DiagnosticCode code) const noexcept {
-  const std::string_view cid = DiagnosticCodeId(code);
-  const std::string_view slug = DiagnosticCodeSlug(code);
-  for (const std::string& raw : suppressed_warnings) {
-    if (EqualsIgnoreCase(raw, "all") || EqualsIgnoreCase(raw, cid) || EqualsIgnoreCase(raw, slug)) {
-      return true;
-    }
-  }
-  return false;
+  return EvaluateFilter(*this, code).suppressed;
+}
+
+bool DiagnosticFilter::IsPromotedToError(DiagnosticCode code) const noexcept {
+  const FilterDecision decision = EvaluateFilter(*this, code);
+  return !decision.suppressed && decision.promoted;
 }
 
 std::optional<DiagnosticFormat> ParseDiagnosticFormat(std::string_view text) noexcept {
@@ -444,13 +854,83 @@ std::optional<DiagnosticFormat> ParseDiagnosticFormat(std::string_view text) noe
   return std::nullopt;
 }
 
+void DiagnosticBag::SuppressGroup(std::string_view group) {
+  if (!group.empty()) {
+    filter_.AddSuppress(std::string(group));
+  }
+}
+
+void DiagnosticBag::PromoteGroupToError(std::string_view group) {
+  if (!group.empty()) {
+    filter_.AddPromoteToError(std::string(group));
+  }
+}
+
+void DiagnosticBag::PromoteCodeToError(std::string_view code_or_slug) {
+  if (!code_or_slug.empty()) {
+    filter_.AddPromoteToError(std::string(code_or_slug));
+  }
+}
+
+bool DiagnosticBag::ApplyWarningFlag(std::string_view flag) {
+  if (!flag.starts_with("-W") || flag.size() <= 2u) {
+    return false;
+  }
+  const std::string_view body = flag.substr(2u);
+  if (body == "error") {
+    filter_.warnings_as_errors = true;
+    filter_.AddPromoteToError("all");
+    return true;
+  }
+  if (body == "no-error") {
+    filter_.warnings_as_errors = false;
+    filter_.AddDemoteFromError("all");
+    return true;
+  }
+  if (body.starts_with("error=")) {
+    const std::string_view target = body.substr(6u);
+    if (!IsKnownDiagnosticTarget(target)) {
+      return false;
+    }
+    if (EqualsIgnoreCase(target, "all")) {
+      filter_.warnings_as_errors = true;
+    }
+    filter_.AddPromoteToError(std::string(target));
+    return true;
+  }
+  if (body.starts_with("no-error=")) {
+    const std::string_view target = body.substr(9u);
+    if (!IsKnownDiagnosticTarget(target)) {
+      return false;
+    }
+    if (EqualsIgnoreCase(target, "all")) {
+      filter_.warnings_as_errors = false;
+    }
+    filter_.AddDemoteFromError(std::string(target));
+    return true;
+  }
+  if (body.starts_with("no-")) {
+    const std::string_view target = body.substr(3u);
+    if (!IsKnownDiagnosticTarget(target)) {
+      return false;
+    }
+    filter_.AddSuppress(std::string(target));
+    return true;
+  }
+  if (!IsKnownDiagnosticTarget(body)) {
+    return false;
+  }
+  filter_.AddEnable(std::string(body));
+  return true;
+}
+
 void DiagnosticBag::Emit(Diagnostic diag) {
   if (diag.severity == DiagnosticSeverity::kWarning) {
     if (filter_.IsSuppressed(diag.code)) {
       ++suppressed_count_;
       return;
     }
-    if (filter_.warnings_as_errors) {
+    if (filter_.IsPromotedToError(diag.code)) {
       diag.severity = DiagnosticSeverity::kError;
       diag.promoted_from_warning = true;
     }

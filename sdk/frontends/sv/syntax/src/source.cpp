@@ -60,6 +60,7 @@ bool SourceManager::CandidateExists(const std::filesystem::path& candidate) {
 
 std::vector<uint32_t> SourceManager::BuildLineOffsets(std::string_view text) {
   std::vector<uint32_t> offsets;
+  offsets.reserve(text.size() / 40u + 16u);
   offsets.push_back(0u);
   for (size_t i = 0; i < text.size(); ++i) {
     if (text[i] == '\n') {
@@ -93,14 +94,29 @@ Result<uint32_t> SourceManager::LoadFile(const std::filesystem::path& path) {
       return fid;
     }
   }
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in.is_open()) {
     return std::unexpected(Error::Make(
         ErrorCode::kIo, sv::Format("failed to open SystemVerilog file '{}'", path.string())));
   }
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  const uint32_t fid = AddBuffer(path.string(), ss.str());
+  const std::streampos end_pos = in.tellg();
+  std::string content;
+  if (end_pos > 0) {
+    content.resize(static_cast<size_t>(end_pos));
+    in.seekg(0, std::ios::beg);
+    in.read(content.data(), static_cast<std::streamsize>(content.size()));
+    const std::streamsize bytes_read = in.gcount();
+    if (bytes_read >= 0 && static_cast<size_t>(bytes_read) < content.size()) {
+      content.resize(static_cast<size_t>(bytes_read));
+    }
+  } else if (end_pos < 0) {
+    in.clear();
+    in.seekg(0, std::ios::beg);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    content = ss.str();
+  }
+  const uint32_t fid = AddBuffer(path.string(), std::move(content));
   path_to_file_id_.emplace(key, fid);
   return fid;
 }

@@ -10,21 +10,13 @@ set(_SV_C_API_HEADERS
 )
 
 set(_SV_C_API_PRIVATE_LIBS
-  sv::base
-  sv::query
-  sv::syntax
-  sv::sema
-  sv::ir_rtl
-  sv::ir_power
+  sv::analysis
   sv::ir_sc
   sv::ir_sdc
   sv::ir_rdl
-  sv::spine
-  sv::refactor
-  sv::plugin
   sv::kdb
   sv::db
-  sv::lint
+  sv::refactor
 )
 
 # Static archive target (`sv::c_api`) with zero internal `sv::*` headers exposed.

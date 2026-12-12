@@ -111,10 +111,10 @@ StmtPtr CloneStmtForRs(const Stmt* s) {
         Stmt{.node = ExprStmt{.expr = CloneExprForRs(es->expr.get())}, .loc = s->loc});
   }
   if (const auto* as = std::get_if<AssignStmt>(&s->node); as != nullptr) {
-    return std::make_unique<Stmt>(Stmt{.node = AssignStmt{.kind = as->kind,
-                                                          .compound_op = as->compound_op,
-                                                          .lhs = CloneExprForRs(as->lhs.get()),
-                                                          .rhs = CloneExprForRs(as->rhs.get())},
+    return std::make_unique<Stmt>(Stmt{.node = AssignStmt{.lhs = CloneExprForRs(as->lhs.get()),
+                                                          .rhs = CloneExprForRs(as->rhs.get()),
+                                                          .kind = as->kind,
+                                                          .compound_op = as->compound_op},
                                        .loc = s->loc});
   }
   if (const auto* blk = std::get_if<BlockStmt>(&s->node); blk != nullptr) {
@@ -151,21 +151,21 @@ StmtPtr RewriteRsControlFlow(StmtPtr stmt, const std::string& abort_var,
   if (std::holds_alternative<BreakStmt>(stmt->node)) {
     BlockStmt blk;
     blk.stmts.push_back(
-        std::make_unique<Stmt>(Stmt{.node = AssignStmt{.kind = AssignKind::kBlocking,
-                                                       .lhs = MakeIdentExpr(abort_var, loc),
-                                                       .rhs = MakeIntLit(1u, loc)},
+        std::make_unique<Stmt>(Stmt{.node = AssignStmt{.lhs = MakeIdentExpr(abort_var, loc),
+                                                       .rhs = MakeIntLit(1u, loc),
+                                                       .kind = AssignKind::kBlocking},
                                     .loc = loc}));
     blk.stmts.push_back(
-        std::make_unique<Stmt>(Stmt{.node = AssignStmt{.kind = AssignKind::kBlocking,
-                                                       .lhs = MakeIdentExpr(prod_ret_var, loc),
-                                                       .rhs = MakeIntLit(1u, loc)},
+        std::make_unique<Stmt>(Stmt{.node = AssignStmt{.lhs = MakeIdentExpr(prod_ret_var, loc),
+                                                       .rhs = MakeIntLit(1u, loc),
+                                                       .kind = AssignKind::kBlocking},
                                     .loc = loc}));
     return std::make_unique<Stmt>(Stmt{.node = std::move(blk), .loc = loc});
   }
   if (std::holds_alternative<ReturnStmt>(stmt->node)) {
-    return std::make_unique<Stmt>(Stmt{.node = AssignStmt{.kind = AssignKind::kBlocking,
-                                                          .lhs = MakeIdentExpr(prod_ret_var, loc),
-                                                          .rhs = MakeIntLit(1u, loc)},
+    return std::make_unique<Stmt>(Stmt{.node = AssignStmt{.lhs = MakeIdentExpr(prod_ret_var, loc),
+                                                          .rhs = MakeIntLit(1u, loc),
+                                                          .kind = AssignKind::kBlocking},
                                        .loc = loc});
   }
   if (auto* blk = std::get_if<BlockStmt>(&stmt->node); blk != nullptr) {
@@ -223,6 +223,8 @@ struct RsProduction {
 }  // namespace
 
 Status Parser::ParseNettypeDecl(std::vector<ModuleItem>& items) {
+  SV_RETURN_IF_ERROR(
+      RequireFeature(LrmFeature::kSv2012NettypeInterconnect, "'nettype' declaration", Peek().loc));
   const SourceLoc loc = Advance().loc;  // 'nettype'
   SV_ASSIGN_OR_RETURN(DataType dt, ParseDataType());
   SV_ASSIGN_OR_RETURN(std::string name, ExpectIdent("nettype name"));
@@ -251,6 +253,7 @@ Status Parser::ParseNettypeDecl(std::vector<ModuleItem>& items) {
 }
 
 Status Parser::ParseLetDecl(std::vector<ModuleItem>& items) {
+  SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2009Let, "'let' declaration", Peek().loc));
   const SpanAnchor start = MarkSpan();
   const SourceLoc loc = Advance().loc;  // 'let'
   SV_ASSIGN_OR_RETURN(std::string name, ExpectIdent("let identifier"));
@@ -320,6 +323,12 @@ Result<DataType> Parser::ParseTypeOpDataType() {
   } else if (Match(TokenKind::kKwThis)) {
     dt.kind = BaseTypeKind::kNamed;
     dt.type_name = "this";
+  } else if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kDoubleColon) &&
+             Peek(2).Is(TokenKind::kIdent) && Peek(3).Is(TokenKind::kRParen)) {
+    dt.kind = BaseTypeKind::kNamed;
+    dt.package_name = Advance().text;
+    Advance();  // '::'
+    dt.type_name = Advance().text;
   } else if (Check(TokenKind::kIdent)) {
     size_t la = 1;
     while (Peek(la).Is(TokenKind::kDot) && Peek(la + 1).Is(TokenKind::kIdent)) {
@@ -333,14 +342,14 @@ Result<DataType> Parser::ParseTypeOpDataType() {
         dt.type_name += Advance().text;
       }
     } else {
-      SV_ASSIGN_OR_RETURN(ExprPtr ignored_expr, ParseExpr());
-      (void)ignored_expr;
+      SV_ASSIGN_OR_RETURN(ExprPtr op_expr, ParseExpr());
       dt.kind = BaseTypeKind::kLogic;
+      dt.type_op_expr = std::move(op_expr);
     }
   } else {
-    SV_ASSIGN_OR_RETURN(ExprPtr ignored_expr, ParseExpr());
-    (void)ignored_expr;
+    SV_ASSIGN_OR_RETURN(ExprPtr op_expr, ParseExpr());
     dt.kind = BaseTypeKind::kLogic;
+    dt.type_op_expr = std::move(op_expr);
   }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')' after type(...)"));
   return dt;
@@ -349,26 +358,24 @@ Result<DataType> Parser::ParseTypeOpDataType() {
 Result<ExprPtr> Parser::ParseTypeOpExpr(SpanAnchor start) {
   Advance();  // 'type'
   SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'type'"));
-  // Collect canonical signature inside `type(...)` for type-equality checks (§6.23).
-  std::string sig;
-  int depth = 1;
-  while (!AtEof() && depth > 0) {
-    if (Check(TokenKind::kLParen)) {
-      ++depth;
-    } else if (Check(TokenKind::kRParen)) {
-      --depth;
-      if (depth == 0) {
-        Advance();
-        break;
-      }
+  TypeOpExpr top;
+  if (IsBuiltinTypeStart(Peek().kind) && !Peek(1).Is(TokenKind::kTick)) {
+    SV_ASSIGN_OR_RETURN(DataType dt, ParseDataType());
+    top.data_type = std::make_unique<DataType>(std::move(dt));
+  } else if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kHash)) {
+    const size_t saved = pos_;
+    auto dt_res = ParseDataType();
+    if (dt_res.has_value() && Check(TokenKind::kRParen)) {
+      top.data_type = std::make_unique<DataType>(std::move(*dt_res));
+    } else {
+      pos_ = saved;
+      SV_ASSIGN_OR_RETURN(top.expr, ParseExpr());
     }
-    sig += Advance().text;
+  } else {
+    SV_ASSIGN_OR_RETURN(top.expr, ParseExpr());
   }
-  if (depth != 0) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kCompile, "unterminated 'type(...)' expression", start.loc));
-  }
-  return MakeExpr(StringLiteralExpr{.value = "__svpp_type__:" + std::move(sig)}, start);
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')' after type(...)"));
+  return MakeExpr(std::move(top), start);
 }
 
 Result<StmtPtr> Parser::ParseRandcaseStmt(SpanAnchor start) {
@@ -518,7 +525,11 @@ Result<StmtPtr> Parser::ParseRandsequenceStmt(SpanAnchor start) {
     SV_ASSIGN_OR_RETURN(prod.name, ExpectIdent("randsequence production name"));
     if (Match(TokenKind::kLParen)) {
       if (!Check(TokenKind::kRParen)) {
-        SV_RETURN_IF_ERROR(ParseSubprogramArgs(prod.formals));
+        CompactVector<SubprogramArg> formal_args;
+        SV_RETURN_IF_ERROR(ParseSubprogramArgs(formal_args));
+        for (SubprogramArg& fa : formal_args) {
+          prod.formals.push_back(std::move(fa));
+        }
       }
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     }
@@ -912,20 +923,236 @@ Status Parser::ParseGenerateCase(std::vector<ModuleItem>& items) {
   return OkStatus();
 }
 
-Status Parser::ParseConfigDecl() {
-  Advance();  // 'config'
-  SV_ASSIGN_OR_RETURN(std::string cname, ExpectIdent("config name"));
-  (void)cname;
+namespace {
+
+bool FormatDefparamPath(const Expr* e, std::string& out) {
+  if (e == nullptr) {
+    return false;
+  }
+  if (const auto* id = std::get_if<IdentExpr>(&e->node); id != nullptr) {
+    if (!id->package_scope.empty()) {
+      out.append(id->package_scope.c_str(), id->package_scope.size());
+      out.append("::");
+    }
+    out.append(id->name);
+    return !id->name.empty();
+  }
+  if (const auto* mem = std::get_if<MemberExpr>(&e->node); mem != nullptr) {
+    if (!FormatDefparamPath(mem->base.get(), out)) {
+      return false;
+    }
+    out.push_back('.');
+    out.append(mem->member);
+    return !mem->member.empty();
+  }
+  if (const auto* idx = std::get_if<IndexExpr>(&e->node); idx != nullptr) {
+    if (!FormatDefparamPath(idx->base.get(), out)) {
+      return false;
+    }
+    out.push_back('[');
+    if (idx->index != nullptr) {
+      if (const auto* lit = std::get_if<IntLiteralExpr>(&idx->index->node); lit != nullptr) {
+        out.append(lit->raw);
+      } else if (const auto* sub_id = std::get_if<IdentExpr>(&idx->index->node);
+                 sub_id != nullptr) {
+        out.append(sub_id->name);
+      } else {
+        out.push_back('?');
+      }
+    }
+    out.push_back(']');
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+Status Parser::ParseDefparamDecl(std::vector<ModuleItem>& items) {
+  SV_RETURN_IF_ERROR(
+      RequireFeature(LrmFeature::kSv2005Defparam, "'defparam' statement", Peek().loc));
+  const SourceLoc kw_loc = Advance().loc;  // 'defparam'
+  DefparamDecl decl;
+  decl.loc = kw_loc;
+  do {
+    const SourceLoc ov_loc = Peek().loc;
+    SV_ASSIGN_OR_RETURN(ExprPtr lhs, ParsePrimaryAndPostfix());
+    std::string target_path;
+    if (!FormatDefparamPath(lhs.get(), target_path)) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kCompile, "expected hierarchical parameter path in defparam", ov_loc));
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kAssign, "'=' in defparam"));
+    SV_ASSIGN_OR_RETURN(ExprPtr rhs, ParseExpr());
+    decl.overrides.push_back(DefparamOverride{
+        .target_path = std::move(target_path),
+        .value = std::move(rhs),
+        .loc = ov_loc,
+    });
+  } while (Match(TokenKind::kComma));
   SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+  items.push_back(ModuleItem{.node = std::move(decl), .loc = kw_loc});
+  return OkStatus();
+}
+
+Result<ConfigDecl> Parser::ParseConfigDecl() {
+  const SourceLoc kw_loc = Advance().loc;  // 'config'
+  SV_ASSIGN_OR_RETURN(std::string cname, ExpectIdent("config name"));
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+
+  ConfigDecl cfg;
+  cfg.name = std::move(cname);
+  cfg.loc = kw_loc;
+
+  auto parse_liblist_clause = [&](std::vector<std::string>& out_libs) -> Status {
+    Advance();  // 'liblist'
+    while (!AtEof() && !Check(TokenKind::kSemicolon)) {
+      SV_ASSIGN_OR_RETURN(std::string lib, ExpectIdent("library name in liblist"));
+      out_libs.push_back(std::move(lib));
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';' after liblist clause"));
+    return OkStatus();
+  };
+
+  auto parse_use_clause = [&](ConfigRuleDecl& rule) -> Status {
+    Advance();  // 'use'
+    if (Check(TokenKind::kIdent)) {
+      std::string first = Advance().text;
+      if (Match(TokenKind::kDot)) {
+        SV_ASSIGN_OR_RETURN(std::string cell, ExpectIdent("cell name in use clause"));
+        rule.use_lib = std::move(first);
+        rule.use_cell = std::move(cell);
+      } else {
+        rule.use_cell = std::move(first);
+      }
+    }
+    if (Match(TokenKind::kHash)) {
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+      std::vector<NamedConn> ignored_overrides;
+      if (!Check(TokenKind::kRParen)) {
+        SV_RETURN_IF_ERROR(ParseConnList(ignored_overrides));
+      }
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    }
+    if (Match(TokenKind::kColon)) {
+      if (CheckIdentKw("config")) {
+        Advance();
+      }
+    }
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';' after use clause"));
+    return OkStatus();
+  };
+
   while (!AtEof() && !CheckIdentKw("endconfig")) {
-    Advance();
+    if (Match(TokenKind::kSemicolon)) {
+      continue;
+    }
+    if (Check(TokenKind::kKwLocalparam)) {
+      std::vector<ModuleItem> ignored_params;
+      SV_RETURN_IF_ERROR(ParseParamStmt(ignored_params));
+      continue;
+    }
+    if (CheckIdentKw("design")) {
+      Advance();  // 'design'
+      while (!AtEof() && !Check(TokenKind::kSemicolon)) {
+        SV_ASSIGN_OR_RETURN(std::string first, ExpectIdent("design cell or library name"));
+        if (Match(TokenKind::kDot)) {
+          SV_ASSIGN_OR_RETURN(std::string cell, ExpectIdent("design cell name"));
+          cfg.design_cells.emplace_back(std::move(first), std::move(cell));
+        } else {
+          cfg.design_cells.emplace_back(std::string{}, std::move(first));
+        }
+      }
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';' after design statement"));
+      continue;
+    }
+    if (Check(TokenKind::kKwDefault)) {
+      const SourceLoc rloc = Advance().loc;
+      if (!CheckIdentKw("liblist")) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kCompile, "expected 'liblist' after 'default' in config", Peek().loc));
+      }
+      ConfigRuleDecl rule;
+      rule.kind = ConfigRuleDecl::Kind::kDefaultLiblist;
+      rule.loc = rloc;
+      SV_RETURN_IF_ERROR(parse_liblist_clause(rule.liblist));
+      cfg.rules.push_back(std::move(rule));
+      continue;
+    }
+    if (CheckIdentKw("instance")) {
+      const SourceLoc rloc = Advance().loc;
+      SV_ASSIGN_OR_RETURN(std::string target, ExpectIdent("instance name in config rule"));
+      while (true) {
+        if (Match(TokenKind::kLBracket)) {
+          target.push_back('[');
+          while (!AtEof() && !Check(TokenKind::kRBracket)) {
+            target += Advance().text;
+          }
+          SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']' in instance path"));
+          target.push_back(']');
+        } else if (Match(TokenKind::kDot)) {
+          SV_ASSIGN_OR_RETURN(std::string seg, ExpectIdent("instance path segment"));
+          target.push_back('.');
+          target += seg;
+        } else {
+          break;
+        }
+      }
+      ConfigRuleDecl rule;
+      rule.target = std::move(target);
+      rule.loc = rloc;
+      if (CheckIdentKw("liblist")) {
+        rule.kind = ConfigRuleDecl::Kind::kInstanceLiblist;
+        SV_RETURN_IF_ERROR(parse_liblist_clause(rule.liblist));
+      } else if (CheckIdentKw("use")) {
+        rule.kind = ConfigRuleDecl::Kind::kInstanceUse;
+        SV_RETURN_IF_ERROR(parse_use_clause(rule));
+      } else {
+        return std::unexpected(
+            Error::Make(ErrorCode::kCompile,
+                        sv::Format("expected 'liblist' or 'use' in config instance rule, got '{}'",
+                                   Peek().text),
+                        Peek().loc));
+      }
+      cfg.rules.push_back(std::move(rule));
+      continue;
+    }
+    if (CheckIdentKw("cell")) {
+      const SourceLoc rloc = Advance().loc;
+      SV_ASSIGN_OR_RETURN(std::string target, ExpectIdent("cell or library name in config rule"));
+      if (Match(TokenKind::kDot)) {
+        SV_ASSIGN_OR_RETURN(std::string cell, ExpectIdent("cell name in config rule"));
+        target.push_back('.');
+        target += cell;
+      }
+      ConfigRuleDecl rule;
+      rule.target = std::move(target);
+      rule.loc = rloc;
+      if (CheckIdentKw("liblist")) {
+        rule.kind = ConfigRuleDecl::Kind::kCellLiblist;
+        SV_RETURN_IF_ERROR(parse_liblist_clause(rule.liblist));
+      } else if (CheckIdentKw("use")) {
+        rule.kind = ConfigRuleDecl::Kind::kCellUse;
+        SV_RETURN_IF_ERROR(parse_use_clause(rule));
+      } else {
+        return std::unexpected(Error::Make(
+            ErrorCode::kCompile,
+            sv::Format("expected 'liblist' or 'use' in config cell rule, got '{}'", Peek().text),
+            Peek().loc));
+      }
+      cfg.rules.push_back(std::move(rule));
+      continue;
+    }
+    return std::unexpected(Error::Make(
+        ErrorCode::kCompile, sv::Format("unexpected token '{}' in config declaration", Peek().text),
+        Peek().loc));
   }
   if (!CheckIdentKw("endconfig")) {
     return std::unexpected(Error::Make(ErrorCode::kCompile, "expected 'endconfig'", Peek().loc));
   }
   Advance();  // 'endconfig'
   ConsumeOptionalEndLabel();
-  return OkStatus();
+  return cfg;
 }
 
 }  // namespace sv::syntax::detail

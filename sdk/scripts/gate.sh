@@ -3,6 +3,17 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+DIFF_ONLY=0
+for arg in "$@"; do
+    case "${arg}" in
+        --diff) DIFF_ONLY=1 ;;
+        *)
+            echo "Usage: $0 [--diff]" >&2
+            exit 2
+            ;;
+    esac
+done
+
 find_llvm_tool() {
     local tool="$1"
     if command -v "$tool" >/dev/null 2>&1; then
@@ -25,7 +36,7 @@ echo "==> [1/7] Checking C++23 formatting (clang-format) & acyclic #include DAG"
 CPP_FILES=()
 while IFS= read -r -d '' f; do
     CPP_FILES+=("$f")
-done < <(find core frontends ir tools abi bindings apps tests examples -type f \( -name '*.hpp' -o -name '*.cpp' -o -name '*.h' -o -name '*.c' \) -print0 2>/dev/null)
+done < <(find core frontends analysis ir tools abi bindings apps tests examples -type f \( -name '*.hpp' -o -name '*.cpp' -o -name '*.h' -o -name '*.c' \) -print0 2>/dev/null)
 
 if [[ ${#CPP_FILES[@]} -gt 0 && -n "${CLANG_FORMAT}" ]]; then
     "${CLANG_FORMAT}" --dry-run --Werror "${CPP_FILES[@]}"
@@ -45,6 +56,10 @@ if grep -rnE '#include[[:space:]]*[<"]sv/(sema|ir_rtl|ir_power|spine|kdb|lint|re
 fi
 if grep -rnE '#include[[:space:]]*[<"]sv/(ir_rtl|ir_power|spine|kdb|lint|refactor|plugin|lsp)/' frontends/sv/sema/ ; then
     echo "ERROR: frontends/sv/sema violates acyclic include DAG!"
+    exit 1
+fi
+if grep -rnE '#include[[:space:]]*[<"]sv/(ir_rtl|ir_power|ir_sc|ir_sdc|ir_rdl|spine|kdb|db|views|lint|refactor|plugin|lsp|mcp|dap_wcp)/' analysis/ ; then
+    echo "ERROR: analysis violates acyclic include DAG!"
     exit 1
 fi
 if grep -rnE '#include[[:space:]]*[<"]sv/(ir_power|spine|kdb|lint|refactor|plugin|lsp)/' ir/rtl/ ; then
@@ -99,7 +114,7 @@ if grep -rnE '#include[[:space:]]*[<"]sv/(lsp|kdb|db|views|dap_wcp|ir_sc|ir_sdc|
     echo "ERROR: tools/mcp violates acyclic include DAG!"
     exit 1
 fi
-if grep -rnE '\b(system|popen|fork|vfork|execl|execlp|execle|execv|execvp|execve|posix_spawn|dlopen)\s*\(' core/ frontends/ ir/ tools/ abi/ ; then
+if grep -rnE '\b(system|popen|fork|vfork|execl|execlp|execle|execv|execvp|execve|posix_spawn|dlopen)\s*\(' core/ frontends/ analysis/ ir/ tools/ abi/ ; then
     echo "ERROR: svlang/sdk core libraries must not call forbidden process/dlopen APIs!"
     exit 1
 fi
@@ -110,19 +125,54 @@ cmake --build --preset dev
 cmake --build --preset dev --target all_verify_interface_header_sets
 ctest --preset dev --output-on-failure
 
-echo "==> [3/7] Running clang-tidy static analysis"
+echo "==> [3/7] Running parallel clang-tidy static analysis (--quiet, WarningsAsErrors='*')"
 if [[ -n "${CLANG_TIDY}" && -f build/dev/compile_commands.json ]]; then
     LIB_SRCS=()
-    while IFS= read -r -d '' f; do
-        LIB_SRCS+=("$f")
-    done < <(find core frontends ir tools abi -type f -name '*.cpp' -print0 2>/dev/null)
+    if [[ "${DIFF_ONLY}" -eq 1 ]] && command -v git >/dev/null 2>&1; then
+        CHANGED_FILES=()
+        while IFS= read -r rel; do
+            [[ -n "${rel}" && -f "${rel}" ]] && CHANGED_FILES+=("${rel}")
+        done < <(
+            {
+                git diff --name-only --relative -- core frontends analysis ir tools abi
+                git ls-files --others --exclude-standard -- core frontends analysis ir tools abi
+            } | grep -E '\.(cpp|hpp|h)$' | sort -u
+        )
+        if [[ ${#CHANGED_FILES[@]} -gt 0 ]]; then
+            while IFS= read -r rel; do
+                [[ -n "${rel}" && -f "${rel}" ]] && LIB_SRCS+=("${rel}")
+            done < <(
+                {
+                    for f in "${CHANGED_FILES[@]}"; do
+                        if [[ "${f}" == *.cpp ]]; then
+                            echo "${f}"
+                        else
+                            hdr_base="$(basename "${f}")"
+                            grep -rlF --include='*.cpp' "${hdr_base}" core frontends analysis ir tools abi 2>/dev/null || true
+                        fi
+                    done
+                } | sort -u
+            )
+        fi
+    else
+        while IFS= read -r -d '' f; do
+            LIB_SRCS+=("$f")
+        done < <(find core frontends analysis ir tools abi -type f -name '*.cpp' -print0 2>/dev/null)
+    fi
     if [[ ${#LIB_SRCS[@]} -gt 0 ]]; then
-        EXTRA_ARGS=(--extra-arg="-Wno-missing-designated-field-initializers")
+        EXTRA_ARGS=(--quiet --extra-arg="-Wno-missing-designated-field-initializers")
         if [[ "$(uname -s)" == "Darwin" ]]; then
             SDK_PATH="$(xcrun --show-sdk-path)"
             EXTRA_ARGS+=(--extra-arg="-isysroot${SDK_PATH}")
         fi
-        "${CLANG_TIDY}" -p build/dev "${EXTRA_ARGS[@]}" "${LIB_SRCS[@]}"
+        NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+        TIDY_JOBS=$(( NCPU > 10 ? 10 : NCPU ))
+        echo "  Checking ${#LIB_SRCS[@]} translation unit(s) across ${TIDY_JOBS} worker(s)..."
+        printf '%s\0' "${LIB_SRCS[@]}" | xargs -0 -P "${TIDY_JOBS}" -n 1 \
+            "${CLANG_TIDY}" -p build/dev "${EXTRA_ARGS[@]}"
+        echo "  OK: ${#LIB_SRCS[@]}/${#LIB_SRCS[@]} translation units clean (0 user warnings)"
+    else
+        echo "  OK: 0 modified library translation units in --diff mode"
     fi
 fi
 

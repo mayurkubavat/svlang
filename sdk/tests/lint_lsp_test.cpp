@@ -1,3 +1,4 @@
+#include <array>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -65,12 +66,12 @@ void TestRealTestdataRuleFixtures() {
     const char* rel_dir;
     const char* rule_id;
   };
-  const FixtureCase cases[] = {
-      {"testdata/rules/style/SVL-STY-001", "SVL-STY-001"},
-      {"testdata/rules/concurrency/SVL-CON-001", "SVL-CON-001"},
-      {"testdata/rules/concurrency/SVL-CON-002", "SVL-CON-002"},
-      {"testdata/rules/concurrency/RTL-SYN-007", "RTL-SYN-007"},
-  };
+  const std::array<FixtureCase, 4> cases = {{
+      {.rel_dir = "testdata/rules/style/SVL-STY-001", .rule_id = "SVL-STY-001"},
+      {.rel_dir = "testdata/rules/concurrency/SVL-CON-001", .rule_id = "SVL-CON-001"},
+      {.rel_dir = "testdata/rules/concurrency/SVL-CON-002", .rule_id = "SVL-CON-002"},
+      {.rel_dir = "testdata/rules/concurrency/RTL-SYN-007", .rule_id = "RTL-SYN-007"},
+  }};
   for (const auto& c : cases) {
     const std::filesystem::path dir = repo / c.rel_dir;
     if (!std::filesystem::exists(dir / "bad.sv")) {

@@ -18,89 +18,15 @@ using pp_detail::Trim;
 
 namespace {
 
-bool IsSvOnlyKeyword(TokenKind k) noexcept {
-  switch (k) {
-    case TokenKind::kKwInterface:
-    case TokenKind::kKwEndinterface:
-    case TokenKind::kKwModport:
-    case TokenKind::kKwClocking:
-    case TokenKind::kKwEndclocking:
-    case TokenKind::kKwPackage:
-    case TokenKind::kKwEndpackage:
-    case TokenKind::kKwProgram:
-    case TokenKind::kKwEndprogram:
-    case TokenKind::kKwClass:
-    case TokenKind::kKwEndclass:
-    case TokenKind::kKwExtends:
-    case TokenKind::kKwVirtual:
-    case TokenKind::kKwPure:
-    case TokenKind::kKwExtern:
-    case TokenKind::kKwNew:
-    case TokenKind::kKwSuper:
-    case TokenKind::kKwThis:
-    case TokenKind::kKwNull:
-    case TokenKind::kKwImport:
-    case TokenKind::kKwExport:
-    case TokenKind::kKwContext:
-    case TokenKind::kKwTypedef:
-    case TokenKind::kKwStruct:
-    case TokenKind::kKwUnion:
-    case TokenKind::kKwEnum:
-    case TokenKind::kKwPacked:
-    case TokenKind::kKwTagged:
-    case TokenKind::kKwMatches:
-    case TokenKind::kKwRef:
-    case TokenKind::kKwConst:
-    case TokenKind::kKwStatic:
-    case TokenKind::kKwLocal:
-    case TokenKind::kKwProtected:
-    case TokenKind::kKwLogic:
-    case TokenKind::kKwBit:
-    case TokenKind::kKwInt:
-    case TokenKind::kKwShortint:
-    case TokenKind::kKwLongint:
-    case TokenKind::kKwByte:
-    case TokenKind::kKwShortreal:
-    case TokenKind::kKwString:
-    case TokenKind::kKwChandle:
-    case TokenKind::kKwVoid:
-    case TokenKind::kKwVar:
-    case TokenKind::kKwType:
-    case TokenKind::kKwFinal:
-    case TokenKind::kKwAlwaysComb:
-    case TokenKind::kKwAlwaysFf:
-    case TokenKind::kKwAlwaysLatch:
-    case TokenKind::kKwJoinAny:
-    case TokenKind::kKwJoinNone:
-    case TokenKind::kKwUnique:
-    case TokenKind::kKwUnique0:
-    case TokenKind::kKwPriority:
-    case TokenKind::kKwInside:
-    case TokenKind::kKwForeach:
-    case TokenKind::kKwDo:
-    case TokenKind::kKwReturn:
-    case TokenKind::kKwBreak:
-    case TokenKind::kKwContinue:
-    case TokenKind::kKwIff:
-    case TokenKind::kKwWith:
-    case TokenKind::kKwAssert:
-    case TokenKind::kKwAssume:
-    case TokenKind::kKwCover:
-    case TokenKind::kKwProperty:
-    case TokenKind::kKwEndproperty:
-    case TokenKind::kKwSequence:
-    case TokenKind::kKwEndsequence:
-    case TokenKind::kKwRand:
-    case TokenKind::kKwRandc:
-    case TokenKind::kKwConstraint:
-    case TokenKind::kKwCovergroup:
-    case TokenKind::kKwEndgroup:
-    case TokenKind::kKwCoverpoint:
-    case TokenKind::kKwCross:
-      return true;
-    default:
-      return false;
-  }
+inline Token MakePpToken(TokenKind kind, std::string text, SourceLoc loc, uint32_t expansion_id = 0,
+                         bool at_line_start = false) noexcept {
+  Token tok;
+  tok.text = std::move(text);
+  tok.loc = loc;
+  tok.expansion_id = expansion_id;
+  tok.kind = kind;
+  tok.at_line_start = at_line_start;
+  return tok;
 }
 
 bool ValidateLineDirective(std::string_view raw) noexcept {
@@ -326,7 +252,10 @@ Preprocessor::Preprocessor(SourceManager& sources, PreprocessOptions options)
 }
 
 void Preprocessor::Define(std::string name, std::string body) {
-  MacroDef def{
+  auto compiled = std::make_shared<CompiledMacro>();
+  compiled->has_backtick = (body.find('`') != std::string::npos);
+  compiled->self_referencing = true;
+  compiled->def = MacroDef{
       .name = name,
       .function_like = false,
       .params = {},
@@ -334,11 +263,11 @@ void Preprocessor::Define(std::string name, std::string body) {
       .body = std::move(body),
       .def_loc = SourceLoc::Unknown(),
   };
-  macros_.insert_or_assign(std::move(name), std::move(def));
+  macros_.insert_or_assign(std::move(name), std::move(compiled));
 }
 
 bool Preprocessor::IsDefined(std::string_view name) const noexcept {
-  return macros_.contains(std::string(name));
+  return macros_.contains(name);
 }
 
 Status Preprocessor::EmitOrFail(DiagnosticCode code, std::string message, SourceLoc loc,
@@ -376,13 +305,14 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
   cond_stack_.clear();
   current_expansion_id_ = 0;
   active_macros_.clear();
-  legacy_verilog_kw_stack_.clear();
+  keyword_edition_stack_.clear();
   macro_expansion_count_ = 0;
   macro_limit_reported_ = false;
   ResetMetadata();
 
+  pp_detail::TokenChunkBuffer chunk_buf;
   for (uint32_t fid : file_ids) {
-    SV_RETURN_IF_ERROR(ProcessFile(fid, 0, out.tokens));
+    SV_RETURN_IF_ERROR(ProcessFile(fid, 0, chunk_buf));
   }
 
   if (!cond_stack_.empty()) {
@@ -391,12 +321,8 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
                                   cond_stack_.back().loc, 6));
   }
 
-  out.tokens.push_back(Token{
-      .kind = TokenKind::kEof,
-      .text = {},
-      .loc = SourceLoc::Unknown(),
-      .at_line_start = true,
-  });
+  chunk_buf.push_back(MakePpToken(TokenKind::kEof, {}, SourceLoc::Unknown(), 0, true));
+  chunk_buf.MaterializeInto(out.tokens);
   out.timescale = timescale_;
   out.default_nettype = default_nettype_;
   FinalizeMetadata(out);
@@ -404,7 +330,7 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
 }
 
 Status Preprocessor::ProcessFile(uint32_t file_id, uint32_t include_depth,
-                                 std::vector<Token>& out) {
+                                 pp_detail::TokenChunkBuffer& out) {
   if (include_depth > options_.max_include_depth) {
     return EmitOrFail(DiagnosticCode::kPpIncludeDepth,
                       "`include nesting depth exceeded (possible include cycle)",
@@ -424,7 +350,7 @@ Status Preprocessor::ProcessFile(uint32_t file_id, uint32_t include_depth,
 Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_t base_offset,
                                 uint32_t include_depth, uint32_t macro_depth, uint32_t exp_file,
                                 uint32_t exp_line, SourceLoc macro_def_loc,
-                                std::vector<Token>& out) {
+                                pp_detail::TokenChunkBuffer& out) {
   size_t pos = 0;
   size_t chunk_start = 0;
   if (base_offset == 0 && macro_depth == 0 && text.size() >= 3 &&
@@ -441,222 +367,25 @@ Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_
     }
     const std::string_view slice = text.substr(chunk_start, end - chunk_start);
     const bool in_macro = (macro_depth > 0);
+    const uint32_t chunk_byte_offset =
+        (!in_macro && file_id != 0) ? (base_offset + static_cast<uint32_t>(chunk_start)) : 0u;
     const SourceLoc loc =
         (!in_macro && file_id != 0)
-            ? sources_.LookupLoc(file_id, base_offset + static_cast<uint32_t>(chunk_start),
-                                 exp_file, exp_line)
+            ? sources_.LookupLoc(file_id, chunk_byte_offset, exp_file, exp_line)
             : SourceLoc{.file = macro_def_loc.file != 0 ? macro_def_loc.file : exp_file,
                         .line = macro_def_loc.line != 0 ? macro_def_loc.line : exp_line,
                         .column = macro_def_loc.column != 0 ? macro_def_loc.column : 1u,
                         .expansion_file = exp_file,
                         .expansion_line = exp_line};
 
-    // When lexing directly from a registered source file with base_offset == 0 and no macro
-    // expansion, preserve exact per-token line/col via LexSnippet only for sub-slices or
-    // compute exact offsets per token.
     LexOptions lex_opts{};
     lex_opts.vcs_compat_ops = options_.vcs_compat_ops;
-    SV_ASSIGN_OR_RETURN(
-        std::vector<Token> toks,
-        LexSnippet(slice, loc, options_.diagnostics, &sources_, current_expansion_id_, lex_opts));
-    if (!legacy_verilog_kw_stack_.empty() && legacy_verilog_kw_stack_.back()) {
-      for (Token& t : toks) {
-        if (IsSvOnlyKeyword(t.kind)) {
-          t.kind = TokenKind::kIdent;
-        }
-      }
-    }
-    if (!in_macro && file_id != 0) {
-      // Refine per-token line/col by counting newlines inside `slice` if needed; for exact
-      // fidelity on multi-line chunks, scan line starts inside `slice` relative to `loc`.
-      uint32_t cur_line = loc.line;
-      uint32_t cur_col = loc.column;
-      size_t scan = 0;
-      for (Token& t : toks) {
-        if (t.IsEof()) {
-          continue;
-        }
-        // Advance scan to token text start (skipping whitespace/comments) for accurate line/col.
-        while (scan < slice.size()) {
-          if (slice[scan] == '/' && scan + 1 < slice.size() && slice[scan + 1] == '/') {
-            while (scan < slice.size() && slice[scan] != '\n') {
-              ++scan;
-              ++cur_col;
-            }
-            continue;
-          }
-          if (slice[scan] == '/' && scan + 1 < slice.size() && slice[scan + 1] == '*') {
-            scan += 2;
-            cur_col += 2;
-            while (scan + 1 < slice.size() && (slice[scan] != '*' || slice[scan + 1] != '/')) {
-              if (slice[scan] == '\n') {
-                ++cur_line;
-                cur_col = 1;
-              } else {
-                ++cur_col;
-              }
-              ++scan;
-            }
-            if (scan + 1 < slice.size()) {
-              scan += 2;
-              cur_col += 2;
-            }
-            continue;
-          }
-          if (slice[scan] == '(' && scan + 1 < slice.size() && slice[scan + 1] == '*') {
-            size_t look = scan + 2;
-            while (look < slice.size() &&
-                   std::isspace(static_cast<unsigned char>(slice[look])) != 0) {
-              ++look;
-            }
-            if (look < slice.size() && slice[look] != ')') {
-              scan += 2;
-              cur_col += 2;
-              bool in_str = false;
-              while (scan + 1 < slice.size()) {
-                if (in_str) {
-                  if (slice[scan] == '\\' && scan + 1 < slice.size()) {
-                    scan += 2;
-                    cur_col += 2;
-                    continue;
-                  }
-                  if (slice[scan] == '"') {
-                    in_str = false;
-                  }
-                  if (slice[scan] == '\n') {
-                    ++cur_line;
-                    cur_col = 1;
-                  } else {
-                    ++cur_col;
-                  }
-                  ++scan;
-                  continue;
-                }
-                if (slice[scan] == '"') {
-                  in_str = true;
-                  ++scan;
-                  ++cur_col;
-                  continue;
-                }
-                if (slice[scan] == '*' && slice[scan + 1] == ')') {
-                  scan += 2;
-                  cur_col += 2;
-                  break;
-                }
-                if (slice[scan] == '\n') {
-                  ++cur_line;
-                  cur_col = 1;
-                } else {
-                  ++cur_col;
-                }
-                ++scan;
-              }
-              continue;
-            }
-          }
-          if (slice[scan] == '\n') {
-            ++scan;
-            ++cur_line;
-            cur_col = 1;
-            continue;
-          }
-          if (std::isspace(static_cast<unsigned char>(slice[scan])) != 0) {
-            ++scan;
-            ++cur_col;
-            continue;
-          }
-          break;
-        }
-        t.loc = SourceLoc{
-            .file = file_id,
-            .line = cur_line,
-            .column = cur_col,
-            .expansion_file = exp_file,
-            .expansion_line = exp_line,
-        };
-        // Advance past token bytes (approximately token text length, handling quotes).
-        size_t adv = t.text.size();
-        if (t.kind == TokenKind::kStringLiteral) {
-          if (scan + 2 < slice.size() && slice[scan] == '"' && slice[scan + 1] == '"' &&
-              slice[scan + 2] == '"') {
-            scan += 3;
-            cur_col += 3;
-            while (scan < slice.size()) {
-              if (scan + 2 < slice.size() && slice[scan] == '"' && slice[scan + 1] == '"' &&
-                  slice[scan + 2] == '"') {
-                scan += 3;
-                cur_col += 3;
-                break;
-              }
-              if (slice[scan] == '\\' && scan + 1 < slice.size()) {
-                if (slice[scan + 1] == '\n') {
-                  ++cur_line;
-                  cur_col = 1;
-                } else {
-                  cur_col += 2;
-                }
-                scan += 2;
-              } else {
-                if (slice[scan] == '\n') {
-                  ++cur_line;
-                  cur_col = 1;
-                } else {
-                  ++cur_col;
-                }
-                ++scan;
-              }
-            }
-          } else if (scan < slice.size() && slice[scan] == '"') {
-            ++scan;
-            ++cur_col;
-            while (scan < slice.size() && slice[scan] != '"') {
-              if (slice[scan] == '\\' && scan + 1 < slice.size()) {
-                if (slice[scan + 1] == '\n') {
-                  ++cur_line;
-                  cur_col = 1;
-                } else {
-                  cur_col += 2;
-                }
-                scan += 2;
-              } else {
-                if (slice[scan] == '\n') {
-                  ++cur_line;
-                  cur_col = 1;
-                } else {
-                  ++cur_col;
-                }
-                ++scan;
-              }
-            }
-            if (scan < slice.size()) {
-              ++scan;
-              ++cur_col;
-            }
-          }
-        } else {
-          const size_t step = std::min(adv, slice.size() - scan);
-          for (size_t k = 0; k < step; ++k) {
-            if (slice[scan + k] == '\n') {
-              ++cur_line;
-              cur_col = 1;
-            } else {
-              ++cur_col;
-            }
-          }
-          scan += step;
-        }
-        t.expansion_id = current_expansion_id_;
-        out.push_back(std::move(t));
-      }
-    } else {
-      for (Token& t : toks) {
-        if (!t.IsEof()) {
-          t.expansion_id = current_expansion_id_;
-          out.push_back(std::move(t));
-        }
-      }
-    }
-    return OkStatus();
+    const LrmEdition kw_edition = keyword_edition_stack_.empty()
+                                      ? options_.edition_policy.default_edition
+                                      : keyword_edition_stack_.back();
+    return pp_detail::LexSnippetInto(slice, loc, chunk_byte_offset, kw_edition,
+                                     options_.diagnostics, &sources_, current_expansion_id_,
+                                     lex_opts, out);
   };
 
   while (pos < text.size()) {
@@ -718,10 +447,12 @@ Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_
                 ? sources_.LookupLoc(file_id, base_offset + static_cast<uint32_t>(prefix_start),
                                      exp_file, exp_line)
                 : macro_def_loc;
-        std::vector<Token> macro_toks;
+        pp_detail::TokenChunkBuffer macro_buf(16);
         SV_RETURN_IF_ERROR(HandleDirective(text, pos, file_id, base_offset, include_depth,
                                            macro_depth, exp_file, exp_line, macro_def_loc,
-                                           macro_toks));
+                                           macro_buf));
+        std::vector<Token> macro_toks;
+        macro_buf.MaterializeInto(macro_toks);
         size_t consumed = 0;
         std::string digits;
         while (consumed < macro_toks.size() &&
@@ -740,12 +471,8 @@ Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_
             }
           }
           combined += digits;
-          out.push_back(Token{
-              .kind = TokenKind::kIntLiteral,
-              .text = std::move(combined),
-              .loc = prefix_loc,
-              .expansion_id = current_expansion_id_,
-          });
+          out.push_back(MakePpToken(TokenKind::kIntLiteral, std::move(combined), prefix_loc,
+                                    current_expansion_id_));
           for (size_t k = consumed; k < macro_toks.size(); ++k) {
             out.push_back(std::move(macro_toks[k]));
           }
@@ -774,7 +501,7 @@ Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_
 Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_t file_id,
                                      uint32_t base_offset, uint32_t include_depth,
                                      uint32_t macro_depth, uint32_t exp_file, uint32_t exp_line,
-                                     SourceLoc macro_def_loc, std::vector<Token>& out) {
+                                     SourceLoc macro_def_loc, pp_detail::TokenChunkBuffer& out) {
   const bool in_macro = (macro_depth > 0);
   const SourceLoc loc =
       (!in_macro && file_id != 0)
@@ -976,7 +703,9 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
     while (pos < text.size() && IsIdentCont(text[pos])) {
       ++pos;
     }
-    macros_.erase(std::string(text.substr(id_start, pos - id_start)));
+    if (const auto it = macros_.find(text.substr(id_start, pos - id_start)); it != macros_.end()) {
+      macros_.erase(it);
+    }
     return OkStatus();
   }
   if (name == "undefineall") {
@@ -1067,24 +796,29 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
                         "expected quoted version string after `begin_keywords", loc, 15);
     }
     const std::string_view ver = trimmed.substr(1, trimmed.size() - 2);
-    const bool is_legacy = (ver == "1364-1995" || ver == "1364-2001" ||
-                            ver == "1364-2001-noconfig" || ver == "1364-2005");
-    const bool is_sv = (ver == "1800-2005" || ver == "1800-2009" || ver == "1800-2012" ||
-                        ver == "1800-2017" || ver == "1800-2023");
-    if (!is_legacy && !is_sv) {
+    const std::optional<LrmEdition> parsed_ed = ParseLrmEdition(ver);
+    if (!parsed_ed.has_value() || LrmEditionSpecifier(*parsed_ed) != ver) {
       return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
                         sv::Format("unsupported `begin_keywords version \"{}\"", ver), loc, 15);
     }
-    legacy_verilog_kw_stack_.push_back(is_legacy);
+    if (!options_.edition_policy.IsEditionEnabled(*parsed_ed)) {
+      return EmitOrFail(
+          DiagnosticCode::kElabDisabledEdition,
+          sv::Format("{} is disabled by the active EditionPolicy (minimum enabled: {})",
+                     LrmEditionName(*parsed_ed),
+                     LrmEditionName(EditionPolicy::CompileTimeMinEdition())),
+          loc, 15);
+    }
+    keyword_edition_stack_.push_back(*parsed_ed);
     return OkStatus();
   }
   if (name == "end_keywords") {
     (void)ReadLogicalLine(text, pos);
-    if (legacy_verilog_kw_stack_.empty()) {
+    if (keyword_edition_stack_.empty()) {
       return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
                         "misplaced `end_keywords without matching `begin_keywords", loc, 13);
     }
-    legacy_verilog_kw_stack_.pop_back();
+    keyword_edition_stack_.pop_back();
     return OkStatus();
   }
   if (name == "include") {
@@ -1092,9 +826,11 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
     std::string fname_owned;
     if (pos < text.size() && text[pos] == '`') {
       // IEEE 1800-2023 §22.4 / §22.5.1: `include `MACRO(...) expands macro to string filename.
-      std::vector<Token> inc_toks;
+      pp_detail::TokenChunkBuffer inc_buf(16);
       SV_RETURN_IF_ERROR(HandleDirective(text, pos, file_id, base_offset, include_depth,
-                                         macro_depth, exp_file, exp_line, macro_def_loc, inc_toks));
+                                         macro_depth, exp_file, exp_line, macro_def_loc, inc_buf));
+      std::vector<Token> inc_toks;
+      inc_buf.MaterializeInto(inc_toks);
       if (inc_toks.size() == 1 && inc_toks[0].Is(TokenKind::kStringLiteral)) {
         fname_owned = inc_toks[0].text;
       } else {
@@ -1130,27 +866,19 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
     if (const SourceFile* sf = sources_.GetFile(eff_fid); sf != nullptr) {
       fpath = sf->path;
     }
-    out.push_back(Token{
-        .kind = TokenKind::kStringLiteral,
-        .text = std::move(fpath),
-        .loc = loc,
-        .expansion_id = current_expansion_id_,
-    });
+    out.push_back(
+        MakePpToken(TokenKind::kStringLiteral, std::move(fpath), loc, current_expansion_id_));
     return OkStatus();
   }
   if (name == "__LINE__") {
     const uint32_t eff_line = (exp_line != 0) ? exp_line : loc.line;
-    out.push_back(Token{
-        .kind = TokenKind::kIntLiteral,
-        .text = std::to_string(eff_line),
-        .loc = loc,
-        .expansion_id = current_expansion_id_,
-    });
+    out.push_back(
+        MakePpToken(TokenKind::kIntLiteral, std::to_string(eff_line), loc, current_expansion_id_));
     return OkStatus();
   }
 
   // Macro invocation (`NAME or `NAME(arg1, arg2)).
-  const auto it = macros_.find(std::string(name));
+  const auto it = macros_.find(name);
   if (it == macros_.end()) {
     std::vector<std::string_view> defined;
     defined.reserve(macros_.size());
@@ -1161,13 +889,13 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
                       sv::Format("undefined preprocessor macro or directive '`{}'", name), loc,
                       static_cast<uint32_t>(1 + name.size()), DidYouMean(name, defined));
   }
-  const MacroDef def = it->second;  // Copy so recursive macros cannot invalidate references.
+  const std::shared_ptr<const CompiledMacro> compiled = it->second;
+  const MacroDef& def = compiled->def;
   // IEEE 1800-2023 §22.5.1: A function-like macro invoked inside its own argument
   // (`MAX_OF(3, `MAX_OF(5, 4))) is NOT recursive when its body does not reference itself;
   // direct/indirect recursion is guarded by `active_macros_` (for self-referencing bodies
   // and object-like macros) plus `max_macro_depth`.
-  const bool self_ref_body =
-      !def.function_like || (def.body.find("`" + def.name) != std::string::npos);
+  const bool self_ref_body = compiled->self_referencing;
   if (self_ref_body && std::ranges::find(active_macros_, name) != active_macros_.end()) {
     return EmitOrFail(DiagnosticCode::kPpMacroDepth,
                       sv::Format("recursive macro expansion detected for '`{}'", name), loc,
@@ -1303,7 +1031,7 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
     RecordMacroRef(def.name, loc, call_end_loc, def.def_loc, args);
   }
 
-  auto expanded = SubstituteMacro(def, args, loc);
+  auto expanded = SubstituteMacro(*compiled, args, loc);
   if (!expanded.has_value()) {
     return EmitOrFail(DiagnosticCode::kPpMacroArgs, expanded.error().message, loc,
                       static_cast<uint32_t>(1 + name.size()));

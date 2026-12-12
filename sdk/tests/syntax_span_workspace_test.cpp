@@ -9,7 +9,9 @@
 #include <variant>
 #include <vector>
 
+#include "sv/base/cancel.hpp"
 #include "sv/base/diagnostic.hpp"
+#include "sv/base/error.hpp"
 #include "sv/base/vfs.hpp"
 #include "sv/query/filelist.hpp"
 #include "sv/query/host.hpp"
@@ -550,6 +552,542 @@ void TestWorkspaceDriver() {
   EXPECT_TRUE(driver.Graph().UnitCount() == 2u);
 }
 
+// =============================================================================
+// 5. Phase 1D — Stratum-Parallel WorkspaceDriver Determinism
+// =============================================================================
+
+void PopulateParallelFixture(sv::query::AnalysisHost& host, sv::query::FilelistResult& fl) {
+  host.SetFile("par/inc/common.svh",
+               "`define DATA_W 16\n"
+               "`define ADDR_W 8\n",
+               sv::Durability::kMedium);
+  host.SetFile("par/rtl/pkg_a.sv",
+               "`include \"common.svh\"\n"
+               "package pkg_a;\n"
+               "  typedef logic [`DATA_W-1:0] data_t;\n"
+               "  typedef logic [`ADDR_W-1:0] addr_t;\n"
+               "  localparam int LANE_COUNT = 4;\n"
+               "  function automatic data_t inc_data(input data_t v);\n"
+               "    return v + 1;\n"
+               "  endfunction\n"
+               "endpackage\n",
+               sv::Durability::kMedium);
+  host.SetFile("par/rtl/pkg_b.sv",
+               "package pkg_b;\n"
+               "  import pkg_a::*;\n"
+               "  typedef struct packed {\n"
+               "    addr_t addr;\n"
+               "    data_t data;\n"
+               "  } req_t;\n"
+               "  function automatic data_t mask_data(input req_t r);\n"
+               "    return r.data;\n"
+               "  endfunction\n"
+               "endpackage\n",
+               sv::Durability::kMedium);
+  host.SetFile("par/rtl/pkg_c.sv",
+               "package pkg_c;\n"
+               "  typedef enum logic [1:0] {\n"
+               "    ST_IDLE = 2'd0,\n"
+               "    ST_RUN  = 2'd1,\n"
+               "    ST_DONE = 2'd2\n"
+               "  } state_e;\n"
+               "endpackage\n",
+               sv::Durability::kMedium);
+  host.SetFile("par/rtl/mod_ok1.sv",
+               "module mod_ok1(input logic clk, input logic rst_n, output logic [15:0] y);\n"
+               "  import pkg_b::*;\n"
+               "  req_t r;\n"
+               "  always_ff @(posedge clk or negedge rst_n) begin\n"
+               "    if (!rst_n) y <= '0;\n"
+               "    else y <= r.data;\n"
+               "  end\n"
+               "endmodule\n",
+               sv::Durability::kLow);
+  host.SetFile("par/rtl/mod_ok2.sv",
+               "module mod_ok2(input logic clk, output logic busy);\n"
+               "  import pkg_c::*;\n"
+               "  state_e st;\n"
+               "  always_comb begin\n"
+               "    busy = (st == ST_RUN);\n"
+               "  end\n"
+               "endmodule\n",
+               sv::Durability::kLow);
+  host.SetFile("par/rtl/mod_ok3.sv",
+               "module mod_ok3(input logic [7:0] a, input logic [7:0] b, output logic [7:0] s);\n"
+               "  assign s = a + b;\n"
+               "endmodule\n",
+               sv::Durability::kLow);
+  host.SetFile("par/rtl/mod_err1.sv",
+               "module mod_err1(input logic a, output logic b);\n"
+               "  assign b = ;\n"
+               "endmodule\n",
+               sv::Durability::kLow);
+  host.SetFile("par/rtl/mod_err2.sv",
+               "module mod_err2(input logic x);\n"
+               "  logic [3:0] bad = ;\n"
+               "  assign x = ;\n"
+               "endmodule\n",
+               sv::Durability::kLow);
+
+  fl.include_dirs = {"par/inc"};
+  fl.files = {
+      "par/rtl/mod_err2.sv", "par/rtl/mod_ok1.sv",  "par/rtl/pkg_b.sv", "par/rtl/mod_ok3.sv",
+      "par/rtl/pkg_a.sv",    "par/rtl/mod_err1.sv", "par/rtl/pkg_c.sv", "par/rtl/mod_ok2.sv",
+  };
+}
+
+void ExpectArtifactsIdentical(
+    const std::vector<std::shared_ptr<const sv::syntax::ParsedUnitArtifact>>& lhs,
+    const std::vector<std::shared_ptr<const sv::syntax::ParsedUnitArtifact>>& rhs) {
+  EXPECT_TRUE(lhs.size() == rhs.size());
+  if (lhs.size() != rhs.size()) {
+    return;
+  }
+  for (size_t i = 0u; i < lhs.size(); ++i) {
+    const auto& a = *lhs[i];
+    const auto& b = *rhs[i];
+    EXPECT_TRUE(a.path == b.path);
+    EXPECT_TRUE(a.interface_hash == b.interface_hash);
+    EXPECT_TRUE(a.had_errors == b.had_errors);
+    EXPECT_TRUE(a.included_files == b.included_files);
+    EXPECT_TRUE(a.unit.modules.size() == b.unit.modules.size());
+    EXPECT_TRUE(a.unit.packages.size() == b.unit.packages.size());
+    EXPECT_TRUE(a.unit.unit_items.size() == b.unit.unit_items.size());
+    EXPECT_TRUE(a.macro_defs.size() == b.macro_defs.size());
+    EXPECT_TRUE(a.macro_refs.size() == b.macro_refs.size());
+    EXPECT_TRUE(a.inactive_ranges.size() == b.inactive_ranges.size());
+    EXPECT_TRUE(a.diagnostics.size() == b.diagnostics.size());
+    if (a.diagnostics.size() == b.diagnostics.size()) {
+      for (size_t d = 0u; d < a.diagnostics.size(); ++d) {
+        EXPECT_TRUE(a.diagnostics[d].severity == b.diagnostics[d].severity);
+        EXPECT_TRUE(a.diagnostics[d].code == b.diagnostics[d].code);
+        EXPECT_TRUE(a.diagnostics[d].message == b.diagnostics[d].message);
+        EXPECT_TRUE(a.diagnostics[d].span.file_path == b.diagnostics[d].span.file_path);
+        EXPECT_TRUE(a.diagnostics[d].span.line == b.diagnostics[d].span.line);
+        EXPECT_TRUE(a.diagnostics[d].span.column == b.diagnostics[d].span.column);
+        EXPECT_TRUE(a.diagnostics[d].span.length == b.diagnostics[d].span.length);
+      }
+    }
+  }
+}
+
+void TestWorkspaceDriverParallelDeterminism() {
+  sv::query::AnalysisHost serial_host;
+  sv::query::FilelistResult serial_fl;
+  PopulateParallelFixture(serial_host, serial_fl);
+
+  sv::query::AnalysisHost parallel_host;
+  sv::query::FilelistResult parallel_fl;
+  PopulateParallelFixture(parallel_host, parallel_fl);
+
+  sv::query::AnalysisHost default_host;
+  sv::query::FilelistResult default_fl;
+  PopulateParallelFixture(default_host, default_fl);
+
+  sv::syntax::WorkspaceDriver serial_driver(serial_host);
+  sv::syntax::WorkspaceDriver parallel_driver(parallel_host);
+  sv::syntax::WorkspaceDriver default_driver(default_host);
+
+  EXPECT_TRUE(serial_driver.LoadFromFilelist(serial_fl).has_value());
+  EXPECT_TRUE(parallel_driver.LoadFromFilelist(parallel_fl).has_value());
+  EXPECT_TRUE(default_driver.LoadFromFilelist(default_fl).has_value());
+
+  auto serial_res = serial_driver.ParseAll(sv::syntax::WorkspaceParseOptions{.worker_count = 1u});
+  auto parallel_res =
+      parallel_driver.ParseAll(sv::syntax::WorkspaceParseOptions{.worker_count = 4u});
+  auto default_res = default_driver.ParseAll();
+
+  EXPECT_TRUE(serial_res.has_value());
+  EXPECT_TRUE(parallel_res.has_value());
+  EXPECT_TRUE(default_res.has_value());
+  if (!serial_res.has_value() || !parallel_res.has_value() || !default_res.has_value()) {
+    return;
+  }
+
+  EXPECT_TRUE(serial_res->size() == 8u);
+  ExpectArtifactsIdentical(*serial_res, *parallel_res);
+  ExpectArtifactsIdentical(*serial_res, *default_res);
+
+  // Confirm error-bearing units actually produced deterministic diagnostics.
+  bool saw_error_diags = false;
+  for (const auto& art : *parallel_res) {
+    if (art->path == "par/rtl/mod_err1.sv" || art->path == "par/rtl/mod_err2.sv") {
+      EXPECT_TRUE(art->had_errors);
+      EXPECT_TRUE(!art->diagnostics.empty());
+      saw_error_diags = true;
+    }
+  }
+  EXPECT_TRUE(saw_error_diags);
+
+  // Warm second ParseAll must be 100% cache hits with zero recomputations.
+  const uint64_t serial_recomp_before = serial_host.Stats().recomputations;
+  const uint64_t parallel_recomp_before = parallel_host.Stats().recomputations;
+  auto serial_warm = serial_driver.ParseAll(sv::syntax::WorkspaceParseOptions{.worker_count = 1u});
+  auto parallel_warm =
+      parallel_driver.ParseAll(sv::syntax::WorkspaceParseOptions{.worker_count = 4u});
+  EXPECT_TRUE(serial_warm.has_value() && parallel_warm.has_value());
+  EXPECT_TRUE(serial_host.Stats().recomputations == serial_recomp_before);
+  EXPECT_TRUE(parallel_host.Stats().recomputations == parallel_recomp_before);
+  if (serial_warm.has_value() && parallel_warm.has_value()) {
+    ExpectArtifactsIdentical(*serial_warm, *parallel_warm);
+  }
+
+  // Incremental header edit produces bit-identical results across serial and parallel runs.
+  const std::string updated_hdr =
+      "`define DATA_W 32\n"
+      "`define ADDR_W 12\n";
+  (void)serial_driver.ApplyFileEdit("par/inc/common.svh", updated_hdr, sv::Durability::kMedium);
+  (void)parallel_driver.ApplyFileEdit("par/inc/common.svh", updated_hdr, sv::Durability::kMedium);
+
+  auto serial_edit = serial_driver.ParseAll(sv::syntax::WorkspaceParseOptions{.worker_count = 1u});
+  auto parallel_edit =
+      parallel_driver.ParseAll(sv::syntax::WorkspaceParseOptions{.worker_count = 4u});
+  EXPECT_TRUE(serial_edit.has_value() && parallel_edit.has_value());
+  if (serial_edit.has_value() && parallel_edit.has_value()) {
+    ExpectArtifactsIdentical(*serial_edit, *parallel_edit);
+  }
+}
+
+// =============================================================================
+// 6. Phase 1D — Cooperative Cancellation
+// =============================================================================
+
+void TestWorkspaceDriverCancellation() {
+  sv::query::AnalysisHost host;
+  sv::query::FilelistResult fl;
+  PopulateParallelFixture(host, fl);
+
+  sv::syntax::WorkspaceDriver driver(host);
+  EXPECT_TRUE(driver.LoadFromFilelist(fl).has_value());
+
+  sv::CancellationSource cancel_src;
+  const sv::CancellationToken tok = cancel_src.Token();
+  cancel_src.Cancel(sv::CancelReason::kUserRequested);
+
+  // Both parallel and single-threaded paths must cleanly unwind with kCancelled.
+  auto par_cancelled =
+      driver.ParseAll(sv::syntax::WorkspaceParseOptions{.worker_count = 4u, .cancel = &tok});
+  EXPECT_TRUE(!par_cancelled.has_value());
+  if (!par_cancelled.has_value()) {
+    EXPECT_TRUE(par_cancelled.error().code == sv::ErrorCode::kCancelled);
+  }
+
+  auto ser_cancelled =
+      driver.ParseAll(sv::syntax::WorkspaceParseOptions{.worker_count = 1u, .cancel = &tok});
+  EXPECT_TRUE(!ser_cancelled.has_value());
+  if (!ser_cancelled.has_value()) {
+    EXPECT_TRUE(ser_cancelled.error().code == sv::ErrorCode::kCancelled);
+  }
+
+  // Driver remains clean and usable after cancellation.
+  sv::CancellationSource active_src;
+  const sv::CancellationToken active_tok = active_src.Token();
+  auto ok_res =
+      driver.ParseAll(sv::syntax::WorkspaceParseOptions{.worker_count = 4u, .cancel = &active_tok});
+  EXPECT_TRUE(ok_res.has_value());
+  if (ok_res.has_value()) {
+    EXPECT_TRUE(ok_res->size() == 8u);
+  }
+}
+
+// =============================================================================
+// 7. Phase 1D — Multi-Stratum Package Dependency Ordering (pkg_a -> pkg_b -> top)
+// =============================================================================
+
+void TestWorkspaceDriverDependencyStrata() {
+  sv::query::AnalysisHost host;
+  // Deliberately name files in reverse lexicographical order relative to their
+  // dependency chain (z_pkg_a -> m_pkg_b -> a_top) to verify true stratum &
+  // topological resolution independent of filename or filelist ordering.
+  host.SetFile("strata/rtl/z_pkg_a.sv",
+               "package pkg_a;\n"
+               "  typedef logic [7:0] a_word_t;\n"
+               "endpackage\n",
+               sv::Durability::kMedium);
+  host.SetFile("strata/rtl/m_pkg_b.sv",
+               "package pkg_b;\n"
+               "  import pkg_a::*;\n"
+               "  typedef struct packed {\n"
+               "    a_word_t lo;\n"
+               "    a_word_t hi;\n"
+               "  } b_pair_t;\n"
+               "endpackage\n",
+               sv::Durability::kMedium);
+  host.SetFile("strata/rtl/a_top.sv",
+               "module top(input logic clk);\n"
+               "  import pkg_b::*;\n"
+               "  b_pair_t reg_val;\n"
+               "endmodule\n",
+               sv::Durability::kLow);
+  host.SetFile("strata/rtl/b_leaf.sv",
+               "module leaf(input logic x, output logic y);\n"
+               "  assign y = x;\n"
+               "endmodule\n",
+               sv::Durability::kLow);
+
+  sv::query::FilelistResult fl;
+  fl.files = {
+      "strata/rtl/a_top.sv",
+      "strata/rtl/m_pkg_b.sv",
+      "strata/rtl/z_pkg_a.sv",
+      "strata/rtl/b_leaf.sv",
+  };
+
+  sv::syntax::WorkspaceDriver driver(host);
+  EXPECT_TRUE(driver.LoadFromFilelist(fl).has_value());
+
+  auto res = driver.ParseAll(sv::syntax::WorkspaceParseOptions{.worker_count = 4u});
+  EXPECT_TRUE(res.has_value());
+  if (!res.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(res->size() == 4u);
+
+  auto index_in = [](const std::vector<std::shared_ptr<const sv::syntax::ParsedUnitArtifact>>& arts,
+                     std::string_view path) -> size_t {
+    for (size_t i = 0u; i < arts.size(); ++i) {
+      if (arts[i]->path == path) {
+        return i;
+      }
+    }
+    return arts.size();
+  };
+
+  const size_t idx_a = index_in(*res, "strata/rtl/z_pkg_a.sv");
+  const size_t idx_b = index_in(*res, "strata/rtl/m_pkg_b.sv");
+  const size_t idx_top = index_in(*res, "strata/rtl/a_top.sv");
+  EXPECT_TRUE(idx_a < idx_b);
+  EXPECT_TRUE(idx_b < idx_top);
+
+  // Settled memo check: immediate ParseUnit on a_top.sv must be a cache hit.
+  const uint64_t recomp_before_hit = host.Stats().recomputations;
+  const uint64_t hits_before = host.Stats().cache_hits;
+  auto top_hit = driver.ParseUnit("strata/rtl/a_top.sv");
+  EXPECT_TRUE(top_hit.has_value());
+  EXPECT_TRUE(host.Stats().recomputations == recomp_before_hit);
+  EXPECT_TRUE(host.Stats().cache_hits > hits_before);
+
+  // Interface change in stratum 0 (z_pkg_a.sv) propagates through stratum 1
+  // (m_pkg_b.sv) to stratum 2 (a_top.sv), while b_leaf.sv stays cached.
+  const uint64_t pkg_a_hash_before = (*res)[idx_a]->interface_hash;
+  (void)driver.ApplyFileEdit("strata/rtl/z_pkg_a.sv",
+                             "package pkg_a;\n"
+                             "  typedef logic [15:0] a_word_t;\n"
+                             "endpackage\n",
+                             sv::Durability::kMedium);
+
+  const uint64_t recomp_before_edit = host.Stats().recomputations;
+  auto res2 = driver.ParseAll(sv::syntax::WorkspaceParseOptions{.worker_count = 4u});
+  EXPECT_TRUE(res2.has_value());
+  if (!res2.has_value()) {
+    return;
+  }
+
+  const size_t idx_a2 = index_in(*res2, "strata/rtl/z_pkg_a.sv");
+  const size_t idx_b2 = index_in(*res2, "strata/rtl/m_pkg_b.sv");
+  const size_t idx_top2 = index_in(*res2, "strata/rtl/a_top.sv");
+  EXPECT_TRUE(idx_a2 < idx_b2);
+  EXPECT_TRUE(idx_b2 < idx_top2);
+  EXPECT_TRUE((*res2)[idx_a2]->interface_hash != pkg_a_hash_before);
+  // Only z_pkg_a, m_pkg_b (pkg_a interface changed), and potentially a_top recompute;
+  // b_leaf.sv must hit early cutoff so recomputations <= 3 (never all 4).
+  EXPECT_TRUE(host.Stats().recomputations - recomp_before_edit <= 3u);
+  EXPECT_TRUE(host.Stats().recomputations - recomp_before_edit >= 2u);
+}
+
+void TestWave3bLrmEditionCaseQualifierDefparamAndConfig() {
+  using sv::DiagnosticBag;
+  using sv::DiagnosticCode;
+  using sv::syntax::CaseQualifier;
+  using sv::syntax::CaseStmt;
+  using sv::syntax::ConfigRuleDecl;
+  using sv::syntax::DefparamDecl;
+  using sv::syntax::FeatureFlags;
+  using sv::syntax::IntLiteralExpr;
+  using sv::syntax::LrmEdition;
+  using sv::syntax::ProcessDecl;
+
+  // 1. LrmEdition strategy gating.
+  {
+    sv::syntax::SourceManager sm;
+    DiagnosticBag diags;
+    auto res = sv::syntax::ParseSourceString(sm, "ed_nettype.sv",
+                                             "module m; nettype real rnet; endmodule\n", {},
+                                             FeatureFlags{.edition = LrmEdition::kSv2005}, &diags);
+    EXPECT_TRUE(!res.has_value());
+    EXPECT_TRUE(diags.HasErrors());
+    if (!diags.Diagnostics().empty()) {
+      EXPECT_TRUE(diags.Diagnostics()[0].code == DiagnosticCode::kParseUnsupportedConstruct);
+      EXPECT_TRUE(diags.Diagnostics()[0].message.find("IEEE 1800-2012") != std::string::npos);
+    }
+  }
+  {
+    sv::syntax::SourceManager sm;
+    DiagnosticBag diags;
+    auto res = sv::syntax::ParseSourceString(sm, "ed_interconnect.sv",
+                                             "module m; interconnect w; endmodule\n", {},
+                                             FeatureFlags{.edition = LrmEdition::kSv2005}, &diags);
+    EXPECT_TRUE(!res.has_value());
+    EXPECT_TRUE(diags.HasErrors());
+    if (!diags.Diagnostics().empty()) {
+      EXPECT_TRUE(diags.Diagnostics()[0].code == DiagnosticCode::kParseUnsupportedConstruct);
+      EXPECT_TRUE(diags.Diagnostics()[0].message.find("IEEE 1800-2012") != std::string::npos);
+    }
+  }
+  {
+    sv::syntax::SourceManager sm;
+    DiagnosticBag diags;
+    auto res = sv::syntax::ParseSourceString(sm, "ed_icls.sv", "interface class ic; endclass\n", {},
+                                             FeatureFlags{.edition = LrmEdition::kSv2005}, &diags);
+    EXPECT_TRUE(!res.has_value());
+    EXPECT_TRUE(diags.HasErrors());
+    if (!diags.Diagnostics().empty()) {
+      EXPECT_TRUE(diags.Diagnostics()[0].code == DiagnosticCode::kParseUnsupportedConstruct);
+      EXPECT_TRUE(diags.Diagnostics()[0].message.find("IEEE 1800-2012") != std::string::npos);
+    }
+  }
+  {
+    sv::syntax::SourceManager sm;
+    DiagnosticBag diags;
+    auto res =
+        sv::syntax::ParseSourceString(sm, "ed_2012_ok.sv",
+                                      "interface class ic; endclass\n"
+                                      "module m; nettype real rnet; interconnect w; endmodule\n",
+                                      {}, FeatureFlags{.edition = LrmEdition::kSv2012}, &diags);
+    EXPECT_TRUE(res.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+  }
+  {
+    sv::syntax::SourceManager sm;
+    DiagnosticBag diags17;
+    constexpr std::string_view kTriple =
+        "module m; initial begin string s = \"\"\"hello\nworld\"\"\"; end endmodule\n";
+    auto res17 =
+        sv::syntax::ParseSourceString(sm, "ed_triple17.sv", std::string(kTriple), {},
+                                      FeatureFlags{.edition = LrmEdition::kSv2017}, &diags17);
+    EXPECT_TRUE(!res17.has_value());
+    EXPECT_TRUE(diags17.HasErrors());
+    if (!diags17.Diagnostics().empty()) {
+      EXPECT_TRUE(diags17.Diagnostics()[0].code == DiagnosticCode::kParseUnsupportedConstruct);
+      EXPECT_TRUE(diags17.Diagnostics()[0].message.find("IEEE 1800-2023") != std::string::npos);
+    }
+    DiagnosticBag diags23;
+    auto res23 =
+        sv::syntax::ParseSourceString(sm, "ed_triple23.sv", std::string(kTriple), {},
+                                      FeatureFlags{.edition = LrmEdition::kSv2023}, &diags23);
+    EXPECT_TRUE(res23.has_value());
+    EXPECT_TRUE(!diags23.HasErrors());
+  }
+
+  // 2. Structured CaseQualifier, DefparamDecl, and ConfigDecl AST verification.
+  {
+    constexpr std::string_view kSrc = R"sv(
+module top(input logic [1:0] sel, output logic [3:0] y);
+  defparam u_a.u_b.W = 16, u_c.D = 4;
+  always_comb begin
+    unique casez (sel)
+      2'b1?: y[0] = 1'b1;
+      default: y[0] = 1'b0;
+    endcase
+    unique0 case (sel)
+      2'b00: y[1] = 1'b1;
+    endcase
+    priority casex (sel)
+      2'b0?: y[2] = 1'b1;
+      default: y[2] = 1'b0;
+    endcase
+    case (sel)
+      2'b00: y[3] = 1'b1;
+      default: y[3] = 1'b0;
+    endcase
+  end
+endmodule
+
+config cfg_top;
+  design top;
+  default liblist work;
+  instance top.u0 use alt_lib.fast_alu;
+  instance top.u1 liblist gate_lib std_lib;
+  cell alu use fast_alu;
+  cell rtl_lib.fifo liblist sram_lib;
+endconfig
+)sv";
+    sv::syntax::SourceManager sm;
+    DiagnosticBag diags;
+    auto cu = sv::syntax::ParseSourceString(sm, "wave3b.sv", std::string(kSrc), {}, {}, &diags);
+    EXPECT_TRUE(cu.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (!cu.has_value()) {
+      return;
+    }
+
+    EXPECT_TRUE(cu->modules.size() == 1u);
+    if (!cu->modules.empty()) {
+      const DefparamDecl* dp = nullptr;
+      std::vector<CaseQualifier> quals;
+      for (const auto& item : cu->modules[0].items) {
+        if (const auto* d = std::get_if<DefparamDecl>(&item.node); d != nullptr) {
+          dp = d;
+        } else if (const auto* proc = std::get_if<ProcessDecl>(&item.node);
+                   proc != nullptr && proc->body != nullptr) {
+          if (const auto* blk = std::get_if<sv::syntax::BlockStmt>(&proc->body->node);
+              blk != nullptr) {
+            for (const auto& st : blk->stmts) {
+              if (const auto* cs = std::get_if<CaseStmt>(&st->node); cs != nullptr) {
+                quals.push_back(cs->qualifier);
+              }
+            }
+          }
+        }
+      }
+      EXPECT_TRUE(quals.size() == 4u);
+      if (quals.size() == 4u) {
+        EXPECT_TRUE(quals[0] == CaseQualifier::kUnique);
+        EXPECT_TRUE(quals[1] == CaseQualifier::kUnique0);
+        EXPECT_TRUE(quals[2] == CaseQualifier::kPriority);
+        EXPECT_TRUE(quals[3] == CaseQualifier::kNone);
+      }
+      EXPECT_TRUE(dp != nullptr);
+      if (dp != nullptr && dp->overrides.size() == 2u) {
+        EXPECT_TRUE(dp->overrides[0].target_path == "u_a.u_b.W");
+        const auto* lit0 = std::get_if<IntLiteralExpr>(&dp->overrides[0].value->node);
+        EXPECT_TRUE(lit0 != nullptr && lit0->raw == "16");
+        EXPECT_TRUE(dp->overrides[1].target_path == "u_c.D");
+        const auto* lit1 = std::get_if<IntLiteralExpr>(&dp->overrides[1].value->node);
+        EXPECT_TRUE(lit1 != nullptr && lit1->raw == "4");
+      } else {
+        EXPECT_TRUE(false);
+      }
+    }
+
+    EXPECT_TRUE(cu->configs.size() == 1u);
+    if (cu->configs.size() == 1u) {
+      const auto& cfg = cu->configs[0];
+      EXPECT_TRUE(cfg.name == "cfg_top");
+      EXPECT_TRUE(cfg.design_cells.size() == 1u && cfg.design_cells[0].first.empty() &&
+                  cfg.design_cells[0].second == "top");
+      EXPECT_TRUE(cfg.rules.size() == 5u);
+      if (cfg.rules.size() == 5u) {
+        EXPECT_TRUE(cfg.rules[0].kind == ConfigRuleDecl::Kind::kDefaultLiblist);
+        EXPECT_TRUE(cfg.rules[0].liblist.size() == 1u && cfg.rules[0].liblist[0] == "work");
+        EXPECT_TRUE(cfg.rules[1].kind == ConfigRuleDecl::Kind::kInstanceUse);
+        EXPECT_TRUE(cfg.rules[1].target == "top.u0");
+        EXPECT_TRUE(cfg.rules[1].use_lib == "alt_lib");
+        EXPECT_TRUE(cfg.rules[1].use_cell == "fast_alu");
+        EXPECT_TRUE(cfg.rules[2].kind == ConfigRuleDecl::Kind::kInstanceLiblist);
+        EXPECT_TRUE(cfg.rules[2].target == "top.u1");
+        EXPECT_TRUE(cfg.rules[2].liblist.size() == 2u);
+        EXPECT_TRUE(cfg.rules[3].kind == ConfigRuleDecl::Kind::kCellUse);
+        EXPECT_TRUE(cfg.rules[3].target == "alu");
+        EXPECT_TRUE(cfg.rules[3].use_lib.empty() && cfg.rules[3].use_cell == "fast_alu");
+        EXPECT_TRUE(cfg.rules[4].kind == ConfigRuleDecl::Kind::kCellLiblist);
+        EXPECT_TRUE(cfg.rules[4].target == "rtl_lib.fifo");
+        EXPECT_TRUE(cfg.rules[4].liblist.size() == 1u && cfg.rules[4].liblist[0] == "sram_lib");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -557,6 +1095,10 @@ int main() {
   TestFilelistParser();
   TestCompilationGraph();
   TestWorkspaceDriver();
+  TestWorkspaceDriverParallelDeterminism();
+  TestWorkspaceDriverCancellation();
+  TestWorkspaceDriverDependencyStrata();
+  TestWave3bLrmEditionCaseQualifierDefparamAndConfig();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d check(s)\n", g_failures);

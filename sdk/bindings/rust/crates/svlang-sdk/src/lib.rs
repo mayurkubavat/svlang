@@ -1,9 +1,10 @@
-//! Safe, zero-dependency Rust bindings over the frozen `svlang-sdk` C11 ABI v1.1.
+//! Safe, zero-dependency Rust bindings over the frozen `svlang-sdk` C11 ABI v1.2.
 //!
 //! Covers:
-//! - Incremental VFS [`Host`] and immutable cancellable [`Snapshot`]s
-//! - Multi-domain [`Graph`] (SystemVerilog + RTL netlist + UPF + SystemC `.sc.h`)
-//! - Overlays, fan-in cones, power crossings, and `.svdb` snapshot persistence
+//! - Incremental VFS [`Host`] (with include dirs, defines, and `-f`/`-F` filelist ingestion) and immutable cancellable [`Snapshot`]s
+//! - IEEE 1800-2023 static analysis ([`Snapshot::run_analysis_json`], [`analysis_flags`])
+//! - Multi-domain [`Graph`] (SystemVerilog + RTL netlist + IEEE 1801 UPF/CPF + SDC + SystemRDL 2.0 / IEEE 1685 IP-XACT + IEEE 1666 SystemC)
+//! - Overlays, fan-in cones, power crossings, unified multi-domain validation, and `.svdb` snapshot persistence
 //! - Static linting and macro-aware transactional [`AtomicChange`]
 //! - Microkernel plugin [`Registry`] with C11 ABI v1 [`PluginDescriptor`] and safe Rust pass registration
 //! - Zero-copy Apache Arrow C Data Interface [`ArrowEntityTable`] with safe readback and [`ArrowEntityTable::into_raw`]
@@ -62,6 +63,19 @@ pub mod capabilities {
     pub const BACKEND: u32 = sys::SVSDK_CAP_BACKEND;
     pub const SIDECAR: u32 = sys::SVSDK_CAP_SIDECAR;
     pub const PROJECTION: u32 = sys::SVSDK_CAP_PROJECTION;
+}
+
+/// IEEE 1800-2023 static analysis pass bitmask constants mirroring `enum svsdk_analysis_flag`.
+pub mod analysis_flags {
+    use svlang_sdk_sys as sys;
+
+    pub const ALL: u32 = sys::SVSDK_ANALYSIS_ALL;
+    pub const DRIVER_TRACKING: u32 = sys::SVSDK_ANALYSIS_DRIVER_TRACKING;
+    pub const LATCH_AND_DATAFLOW: u32 = sys::SVSDK_ANALYSIS_LATCH_AND_DATAFLOW;
+    pub const CASE_DECISION: u32 = sys::SVSDK_ANALYSIS_CASE_DECISION;
+    pub const ASSERTION_AND_COMPARE: u32 = sys::SVSDK_ANALYSIS_ASSERTION_AND_COMPARE;
+    pub const FOUR_STATE_CASE_COVERAGE: u32 = sys::SVSDK_ANALYSIS_FOUR_STATE_CASE_COVERAGE;
+    pub const ALLOW_INITIAL_OVERLAY: u32 = sys::SVSDK_ANALYSIS_ALLOW_INITIAL_OVERLAY;
 }
 
 /// Structured error returned by all fallible `svlang-sdk` operations.
@@ -303,6 +317,55 @@ impl Host {
         Ok(())
     }
 
+    /// Adds an include search directory to the host compilation context.
+    pub fn add_include_dir(&mut self, dir_path: impl AsRef<Path>) -> Result<()> {
+        let c_dir = path_to_cstring("dir_path", dir_path.as_ref())?;
+        let mut raw_err: *mut sys::svsdk_error_t = ptr::null_mut();
+
+        // SAFETY: `self.raw` is exclusively borrowed (`&mut self`) and `c_dir` is NUL-terminated.
+        let st = unsafe { sys::svsdk_host_add_include_dir(self.raw.as_ptr(), c_dir.as_ptr(), &mut raw_err) };
+        if st != sys::SVSDK_OK {
+            return Err(SdkError::take_raw(st, raw_err));
+        }
+        let _err_guard = OwnedError(raw_err);
+        Ok(())
+    }
+
+    /// Defines a preprocessor macro `name` with an optional `value`.
+    pub fn add_define(&mut self, name: &str, value: Option<&str>) -> Result<()> {
+        let c_name = to_cstring("name", name)?;
+        let c_val = match value {
+            Some(v) => Some(to_cstring("value", v)?),
+            None => None,
+        };
+        let val_ptr = c_val.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+        let mut raw_err: *mut sys::svsdk_error_t = ptr::null_mut();
+
+        // SAFETY: `self.raw` is exclusively borrowed (`&mut self`); `c_name` and `c_val` outlive the call.
+        let st = unsafe { sys::svsdk_host_add_define(self.raw.as_ptr(), c_name.as_ptr(), val_ptr, &mut raw_err) };
+        if st != sys::SVSDK_OK {
+            return Err(SdkError::take_raw(st, raw_err));
+        }
+        let _err_guard = OwnedError(raw_err);
+        Ok(())
+    }
+
+    /// Ingests a `-f` / `-F` filelist (source files, `+incdir+`, `+define+`) into the host.
+    pub fn load_filelist(&mut self, filelist_path: impl AsRef<Path>, relative_to_filelist: bool) -> Result<()> {
+        let c_path = path_to_cstring("filelist_path", filelist_path.as_ref())?;
+        let mut raw_err: *mut sys::svsdk_error_t = ptr::null_mut();
+
+        // SAFETY: `self.raw` is exclusively borrowed (`&mut self`) and `c_path` is NUL-terminated.
+        let st = unsafe {
+            sys::svsdk_host_load_filelist(self.raw.as_ptr(), c_path.as_ptr(), relative_to_filelist, &mut raw_err)
+        };
+        if st != sys::SVSDK_OK {
+            return Err(SdkError::take_raw(st, raw_err));
+        }
+        let _err_guard = OwnedError(raw_err);
+        Ok(())
+    }
+
     /// Returns the host's monotonically increasing revision counter.
     pub fn revision(&self) -> u64 {
         // SAFETY: `self.raw` is a valid live `svsdk_host_t`.
@@ -407,6 +470,40 @@ impl Snapshot {
         // SAFETY: `self.raw` is valid; `c_path` outlives the call; out-pointers do not alias.
         let st = unsafe {
             sys::svsdk_snapshot_lint_file_json(self.raw.as_ptr(), c_path.as_ptr(), &mut raw_json, &mut raw_err)
+        };
+        let json_guard = OwnedCString(raw_json);
+        if st != sys::SVSDK_OK {
+            return Err(SdkError::take_raw(st, raw_err));
+        }
+        let _err_guard = OwnedError(raw_err);
+        Ok(json_guard.into_string())
+    }
+
+    /// Runs IEEE 1800-2023 static analysis on this snapshot and returns findings as JSON.
+    pub fn run_analysis_json(
+        &self,
+        top_module: Option<&str>,
+        analysis_flags: u32,
+        worker_count: u32,
+    ) -> Result<String> {
+        let top_c = match top_module {
+            Some(name) => Some(to_cstring("top_module", name)?),
+            None => None,
+        };
+        let top_ptr = top_c.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+        let mut raw_json: *mut c_char = ptr::null_mut();
+        let mut raw_err: *mut sys::svsdk_error_t = ptr::null_mut();
+
+        // SAFETY: `self.raw` is valid; `top_c` outlives the call; out-pointers do not alias.
+        let st = unsafe {
+            sys::svsdk_snapshot_run_analysis_json(
+                self.raw.as_ptr(),
+                top_ptr,
+                analysis_flags,
+                worker_count,
+                &mut raw_json,
+                &mut raw_err,
+            )
         };
         let json_guard = OwnedCString(raw_json);
         if st != sys::SVSDK_OK {
@@ -558,6 +655,97 @@ impl Graph {
 
         // SAFETY: `self.raw` is valid; out-pointers are valid and non-aliasing.
         let st = unsafe { sys::svsdk_graph_power_crossings_json(self.raw.as_ptr(), &mut raw_json, &mut raw_err) };
+        let json_guard = OwnedCString(raw_json);
+        if st != sys::SVSDK_OK {
+            return Err(SdkError::take_raw(st, raw_err));
+        }
+        let _err_guard = OwnedError(raw_err);
+        Ok(json_guard.into_string())
+    }
+
+    /// Parses IEEE 1801 UPF power intent text and applies it as an overlay onto this graph.
+    pub fn load_upf(&mut self, upf_text: &str) -> Result<()> {
+        let c_text = to_cstring("upf_text", upf_text)?;
+        let mut raw_err: *mut sys::svsdk_error_t = ptr::null_mut();
+
+        // SAFETY: `self.raw` is exclusively borrowed (`&mut self`) and `c_text` is NUL-terminated.
+        let st = unsafe { sys::svsdk_graph_load_upf(self.raw.as_ptr(), c_text.as_ptr(), &mut raw_err) };
+        if st != sys::SVSDK_OK {
+            return Err(SdkError::take_raw(st, raw_err));
+        }
+        let _err_guard = OwnedError(raw_err);
+        Ok(())
+    }
+
+    /// Parses CPF power intent text and applies it as an overlay onto this graph.
+    pub fn load_cpf(&mut self, cpf_text: &str) -> Result<()> {
+        let c_text = to_cstring("cpf_text", cpf_text)?;
+        let mut raw_err: *mut sys::svsdk_error_t = ptr::null_mut();
+
+        // SAFETY: `self.raw` is exclusively borrowed (`&mut self`) and `c_text` is NUL-terminated.
+        let st = unsafe { sys::svsdk_graph_load_cpf(self.raw.as_ptr(), c_text.as_ptr(), &mut raw_err) };
+        if st != sys::SVSDK_OK {
+            return Err(SdkError::take_raw(st, raw_err));
+        }
+        let _err_guard = OwnedError(raw_err);
+        Ok(())
+    }
+
+    /// Parses SDC timing constraint text and applies it under an optional `mode_name`.
+    pub fn load_sdc(&mut self, sdc_text: &str, mode_name: Option<&str>) -> Result<()> {
+        let c_text = to_cstring("sdc_text", sdc_text)?;
+        let c_mode = match mode_name {
+            Some(m) => Some(to_cstring("mode_name", m)?),
+            None => None,
+        };
+        let mode_ptr = c_mode.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+        let mut raw_err: *mut sys::svsdk_error_t = ptr::null_mut();
+
+        // SAFETY: `self.raw` is exclusively borrowed (`&mut self`); `c_text` and `c_mode` outlive the call.
+        let st = unsafe { sys::svsdk_graph_load_sdc(self.raw.as_ptr(), c_text.as_ptr(), mode_ptr, &mut raw_err) };
+        if st != sys::SVSDK_OK {
+            return Err(SdkError::take_raw(st, raw_err));
+        }
+        let _err_guard = OwnedError(raw_err);
+        Ok(())
+    }
+
+    /// Parses SystemRDL 2.0 register description text and ingests it into this graph.
+    pub fn load_rdl(&mut self, rdl_text: &str) -> Result<()> {
+        let c_text = to_cstring("rdl_text", rdl_text)?;
+        let mut raw_err: *mut sys::svsdk_error_t = ptr::null_mut();
+
+        // SAFETY: `self.raw` is exclusively borrowed (`&mut self`) and `c_text` is NUL-terminated.
+        let st = unsafe { sys::svsdk_graph_load_rdl(self.raw.as_ptr(), c_text.as_ptr(), &mut raw_err) };
+        if st != sys::SVSDK_OK {
+            return Err(SdkError::take_raw(st, raw_err));
+        }
+        let _err_guard = OwnedError(raw_err);
+        Ok(())
+    }
+
+    /// Parses IEEE 1685 IP-XACT XML register description text and ingests it into this graph.
+    pub fn load_ipxact(&mut self, xml_text: &str) -> Result<()> {
+        let c_text = to_cstring("xml_text", xml_text)?;
+        let mut raw_err: *mut sys::svsdk_error_t = ptr::null_mut();
+
+        // SAFETY: `self.raw` is exclusively borrowed (`&mut self`) and `c_text` is NUL-terminated.
+        let st = unsafe { sys::svsdk_graph_load_ipxact(self.raw.as_ptr(), c_text.as_ptr(), &mut raw_err) };
+        if st != sys::SVSDK_OK {
+            return Err(SdkError::take_raw(st, raw_err));
+        }
+        let _err_guard = OwnedError(raw_err);
+        Ok(())
+    }
+
+    /// Runs unified multi-domain validation across RTL, UPF/CPF, SDC, and RDL/IP-XACT and returns JSON.
+    pub fn validate_multi_domain_json(&self) -> Result<String> {
+        let mut raw_json: *mut c_char = ptr::null_mut();
+        let mut raw_err: *mut sys::svsdk_error_t = ptr::null_mut();
+
+        // SAFETY: `self.raw` is valid; out-pointers are valid and non-aliasing.
+        let st =
+            unsafe { sys::svsdk_graph_validate_multi_domain_json(self.raw.as_ptr(), &mut raw_json, &mut raw_err) };
         let json_guard = OwnedCString(raw_json);
         if st != sys::SVSDK_OK {
             return Err(SdkError::take_raw(st, raw_err));

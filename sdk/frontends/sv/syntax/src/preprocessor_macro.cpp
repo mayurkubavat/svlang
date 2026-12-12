@@ -2,10 +2,11 @@
 // libs/svpp_lang/src/preprocessor_macro.cpp — Macro Definition & Substitution
 // =============================================================================
 
+#include <array>
 #include <cctype>
+#include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -339,22 +340,35 @@ Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc l
   def.body = std::string(Trim(ReadLogicalLine(text, pos)));
   if (options_.diagnostics != nullptr) {
     if (const auto prev = macros_.find(def.name);
-        prev != macros_.end() && prev->second.body != def.body) {
+        prev != macros_.end() && prev->second->def.body != def.body) {
       Diagnostic w = Diagnostic::MakeWarning(
           DiagnosticCode::kPpRedefinedMacro, sv::Format("macro '{}' redefined", def.name),
           sources_.MakeSpan(loc, static_cast<uint32_t>(7 + def.name.size())));
-      if (prev->second.def_loc.IsKnown()) {
+      if (prev->second->def.def_loc.IsKnown()) {
         w.notes.push_back(DiagnosticNote{
             .message = sv::Format("previous definition of '{}' was here", def.name),
-            .span =
-                sources_.MakeSpan(prev->second.def_loc, static_cast<uint32_t>(7 + def.name.size())),
+            .span = sources_.MakeSpan(prev->second->def.def_loc,
+                                      static_cast<uint32_t>(7 + def.name.size())),
         });
       }
       options_.diagnostics->Emit(std::move(w));
     }
   }
   RecordMacroDef(def);
-  macros_.insert_or_assign(def.name, std::move(def));
+  auto compiled = std::make_shared<CompiledMacro>();
+  compiled->has_backtick = (def.body.find('`') != std::string::npos);
+  if (!def.function_like) {
+    compiled->self_referencing = true;
+  } else if (compiled->has_backtick) {
+    std::string needle;
+    needle.reserve(1 + def.name.size());
+    needle.push_back('`');
+    needle.append(def.name);
+    compiled->self_referencing = (def.body.find(needle) != std::string::npos);
+  }
+  std::string key = def.name;
+  compiled->def = std::move(def);
+  macros_.insert_or_assign(std::move(key), std::move(compiled));
   return OkStatus();
 }
 
@@ -381,10 +395,43 @@ Status Preprocessor::ParseTimescale(std::string_view text, size_t& pos, SourceLo
   return OkStatus();
 }
 
-Result<std::string> Preprocessor::SubstituteMacro(const MacroDef& def,
+Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
                                                   const std::vector<std::string>& args,
                                                   SourceLoc call_loc) const {
-  std::unordered_map<std::string_view, std::string> bindings;
+  const MacroDef& def = compiled.def;
+  using Binding = std::pair<std::string_view, std::string_view>;
+  std::array<Binding, 16> small_bindings{};
+  std::vector<Binding> heap_bindings;
+  size_t binding_count = 0;
+
+  auto add_binding = [&](std::string_view param, std::string_view val) {
+    if (binding_count < small_bindings.size()) {
+      small_bindings[binding_count++] = {param, val};
+    } else {
+      if (heap_bindings.empty()) {
+        heap_bindings.assign(small_bindings.begin(), small_bindings.end());
+      }
+      heap_bindings.emplace_back(param, val);
+      ++binding_count;
+    }
+  };
+  auto find_binding = [&](std::string_view word) noexcept -> std::optional<std::string_view> {
+    if (heap_bindings.empty()) {
+      for (size_t k = 0; k < binding_count; ++k) {
+        if (small_bindings[k].first == word) {
+          return small_bindings[k].second;
+        }
+      }
+    } else {
+      for (const auto& [param, val] : heap_bindings) {
+        if (param == word) {
+          return val;
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
   if (def.function_like) {
     if (args.size() > def.params.size()) {
       return std::unexpected(
@@ -395,14 +442,14 @@ Result<std::string> Preprocessor::SubstituteMacro(const MacroDef& def,
     }
     for (size_t i = 0; i < def.params.size(); ++i) {
       if (i < args.size() && !args[i].empty()) {
-        bindings.emplace(def.params[i], args[i]);
+        add_binding(def.params[i], args[i]);
       } else if (i < def.defaults.size() && def.defaults[i].has_value()) {
         const std::optional<std::string>& dflt = def.defaults[i];
         if (dflt.has_value()) {
-          bindings.emplace(def.params[i], *dflt);
+          add_binding(def.params[i], *dflt);
         }
       } else if (i < args.size()) {
-        bindings.emplace(def.params[i], "");
+        add_binding(def.params[i], std::string_view{});
       } else {
         return std::unexpected(Error::Make(ErrorCode::kCompile,
                                            sv::Format("macro '`{}' expects {} arguments, got {}",
@@ -410,7 +457,7 @@ Result<std::string> Preprocessor::SubstituteMacro(const MacroDef& def,
                                            call_loc));
       }
     }
-  } else if (def.body.find('`') == std::string::npos) {
+  } else if (!compiled.has_backtick) {
     return def.body;
   }
 
@@ -457,9 +504,10 @@ Result<std::string> Preprocessor::SubstituteMacro(const MacroDef& def,
         ++mpos;
       }
       const std::string_view mname = body.substr(i + 1, mpos - (i + 1));
-      if (const auto mit = macros_.find(std::string(mname));
-          mit != macros_.end() && !mit->second.function_like && mit->second.name != def.name) {
-        auto sub = SubstituteMacro(mit->second, {}, call_loc);
+      if (const auto mit = macros_.find(mname); mit != macros_.end() &&
+                                                !mit->second->def.function_like &&
+                                                mit->second->def.name != def.name) {
+        auto sub = SubstituteMacro(*mit->second, {}, call_loc);
         if (sub.has_value()) {
           out += *sub;
           i = mpos;
@@ -479,8 +527,8 @@ Result<std::string> Preprocessor::SubstituteMacro(const MacroDef& def,
         ++i;
       }
       const std::string_view word = body.substr(start, i - start);
-      if (const auto bit = bindings.find(word); bit != bindings.end()) {
-        out += bit->second;
+      if (const auto bound = find_binding(word); bound.has_value()) {
+        out.append(*bound);
       } else {
         out.append(word);
       }

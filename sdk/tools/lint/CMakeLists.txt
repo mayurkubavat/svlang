@@ -23,12 +23,6 @@ target_sources(sv_lint
       include/sv/lint/linter.hpp
 )
 
-target_link_libraries(sv_lint
-  PUBLIC
-    sv::ir_rtl
-    sv::sema
-    sv::syntax
-    sv::base
-)
+target_link_libraries(sv_lint PUBLIC sv::ir_rtl)
 
 svlang_apply_strict_cxx(sv_lint)

@@ -353,6 +353,21 @@ TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataT
     return info;
   }
 
+  if (dt.is_type_op && dt.type_op_expr != nullptr) {
+    ExprTypeResult er = TypeOf(*dt.type_op_expr, ctx);
+    if (er.is_valid) {
+      info.type = std::move(er.type);
+      if (dt.net_kind != syntax::NetKind::kNone) {
+        info.type.net_kind = dt.net_kind;
+      }
+      info.unpacked_dims = std::move(er.unpacked_dims);
+      info.type_name = std::move(er.type_name);
+      info.class_sym = er.class_sym;
+      info.ast_type = er.ast_type;
+      return info;
+    }
+  }
+
   switch (dt.kind) {
     case syntax::BaseTypeKind::kLogic:
       rt.width = 1;

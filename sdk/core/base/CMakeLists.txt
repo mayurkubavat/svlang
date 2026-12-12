@@ -6,7 +6,8 @@ add_library(
   src/diagnostic_render.cpp
   src/error.cpp
   src/logic4.cpp
-  src/vfs.cpp)
+  src/vfs.cpp
+  src/work_pool.cpp)
 
 add_library(sv::base ALIAS sv_base)
 set_target_properties(sv_base PROPERTIES EXPORT_NAME base)
@@ -19,6 +20,7 @@ target_sources(
            include/sv/base/arena.hpp
            include/sv/base/cancel.hpp
            include/sv/base/context.hpp
+           include/sv/base/diag_pragma.hpp
            include/sv/base/diagnostic.hpp
            include/sv/base/epoch_arena.hpp
            include/sv/base/error.hpp
@@ -26,6 +28,8 @@ target_sources(
            include/sv/base/ids.hpp
            include/sv/base/logic4.hpp
            include/sv/base/side_table.hpp
-           include/sv/base/vfs.hpp)
+           include/sv/base/vfs.hpp
+           include/sv/base/work_pool.hpp)
 
+target_compile_definitions(sv_base PUBLIC SV_MIN_IEEE_EDITION=${SVLANG_MIN_IEEE_EDITION})
 svlang_apply_strict_cxx(sv_base)

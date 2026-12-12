@@ -10,5 +10,13 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = ["edition-1364", "edition-2005", "edition-2009", "edition-2012", "edition-2017"]
+edition-1364 = ["sv-lexer/edition-1364"]
+edition-2005 = ["sv-lexer/edition-2005"]
+edition-2009 = ["sv-lexer/edition-2009"]
+edition-2012 = ["sv-lexer/edition-2012"]
+edition-2017 = ["sv-lexer/edition-2017"]
+
 [dependencies]
 sv-lexer.workspace = true

@@ -13,13 +13,6 @@ target_sources(sv_ir_sc
       include/sv/ir_sc/systemc.hpp
 )
 
-target_link_libraries(sv_ir_sc
-  PUBLIC
-    sv::base
-    sv::syntax
-    sv::ir_rtl
-    sv::spine
-    sv::plugin
-)
+target_link_libraries(sv_ir_sc PUBLIC sv::plugin)
 
 svlang_apply_strict_cxx(sv_ir_sc)

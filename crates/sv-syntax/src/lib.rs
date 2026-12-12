@@ -46,7 +46,7 @@ use std::path::Path;
 pub use exprs::canonical_exprs;
 pub use kinds::SyntaxKind;
 pub use outline::{outline, OutlineEntry};
-pub use sv_lexer::Kind as TokenKind;
+pub use sv_lexer::{EditionDescriptor, EditionPolicy, KeywordVersion, Kind as TokenKind, LrmFeature};
 pub use sv_preprocessor::{overlay, CondEvent, CondKind, IncludeEdge, MacroArg, MacroDef, MacroUse, Options, Origin};
 /// A built-in data type keyword (`int`, `bit`, `string`, ...).
 pub fn is_builtin_type(s: &str) -> bool {

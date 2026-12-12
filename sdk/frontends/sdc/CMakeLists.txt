@@ -12,11 +12,6 @@ target_sources(sv_ir_sdc
       include/sv/ir_sdc/sdc.hpp
 )
 
-target_link_libraries(sv_ir_sdc
-  PUBLIC
-    sv::base
-    sv::spine
-    sv::plugin
-)
+target_link_libraries(sv_ir_sdc PUBLIC sv::plugin)
 
 svlang_apply_strict_cxx(sv_ir_sdc)

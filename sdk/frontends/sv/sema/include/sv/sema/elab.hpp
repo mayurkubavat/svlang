@@ -24,23 +24,27 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
 #include "sv/base/logic4.hpp"
+#include "sv/sema/elab_const_value.hpp"
 #include "sv/syntax/ast.hpp"
 #include "sv/syntax/source.hpp"
 
 namespace sv::sema {
 
+using syntax::AliasDecl;
 using syntax::BaseTypeKind;
 using syntax::BindDecl;
 using syntax::ClassDecl;
@@ -50,7 +54,9 @@ using syntax::ConcurrentAssertDecl;
 using syntax::ConstraintDecl;
 using syntax::ContinuousAssignDecl;
 using syntax::CovergroupDecl;
+using syntax::DefaultDisableIffDecl;
 using syntax::DpiImportDecl;
+using syntax::ElabSeverityDecl;
 using syntax::Expr;
 using syntax::GateInstDecl;
 using syntax::ImportDecl;
@@ -66,21 +72,25 @@ using syntax::SubprogramDecl;
 using syntax::SvaNamedDecl;
 using syntax::Timescale;
 
-/// Sentinel compile-time constant representing unbounded `$` (`parameter int P = $;`, §6.20.2.1).
-struct UnboundedConst {};
-
-/// Compile-time parameter value (`Logic4`, `std::string`, IEEE-754 `double`, or unbounded `$`).
-using ConstValue = std::variant<Logic4, std::string, double, UnboundedConst>;
-
 /// Lexical scope bindings captured for items elaborated inside a `generate` block
 /// (enclosing generate block prefix + active `genvar` / generate-local parameter values).
 struct GenerateContext {
   std::string prefix;
   std::unordered_map<std::string, ConstValue> params;
   std::unordered_map<std::string, std::vector<ConstValue>> array_params;
+  std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> aggregate_params;
 };
 
-/// Resolved bit layout of a single packed struct or union field (LSB-zero bit offset).
+/// Resolved unpacked dimension (`[left:right]`, dynamic `[]`, queue `[$]`, or associative).
+struct ResolvedUnpackedDim {
+  RangeDim::Kind kind = RangeDim::Kind::kRange;
+  int32_t left = 0;
+  int32_t right = 0;
+  uint32_t count = 0;  ///< `|left - right| + 1` for fixed-size unpacked arrays.
+  std::string assoc_key_type;
+};
+
+/// Resolved bit layout of a single packed or unpacked struct/union field (LSB-zero bit offset).
 struct ResolvedStructField {
   std::string name;
   uint32_t lsb_offset = 0;  ///< Bit offset from LSB of enclosing packed struct/union.
@@ -90,10 +100,14 @@ struct ResolvedStructField {
   bool four_state = true;
   bool is_real = false;
   bool is_shortreal = false;
+  bool is_string = false;
   bool is_void = false;
+  bool is_union = false;
   uint32_t tag_index = 0;          ///< Member tag index for `union tagged`.
   uint32_t packed_elem_width = 0;  ///< Non-zero for multi-dim packed arrays (`[3:0][7:0]`).
-  std::vector<ResolvedStructField> sub_fields;  ///< Non-empty for nested packed structs/unions.
+  std::vector<ResolvedStructField> sub_fields;     ///< Non-empty for nested structs/unions.
+  std::vector<ResolvedUnpackedDim> unpacked_dims;  ///< Non-empty for unpacked array fields.
+  const Expr* default_init = nullptr;              ///< Optional unpacked struct field default.
 };
 
 /// Resolved SystemVerilog signal/variable data type with concrete bit widths & bounds.
@@ -146,15 +160,6 @@ struct ClassSpecialization {
   std::vector<ClassSpecArg> args;
 };
 
-/// Resolved unpacked dimension (`[left:right]`, dynamic `[]`, queue `[$]`, or associative).
-struct ResolvedUnpackedDim {
-  RangeDim::Kind kind = RangeDim::Kind::kRange;
-  int32_t left = 0;
-  int32_t right = 0;
-  uint32_t count = 0;  ///< `|left - right| + 1` for fixed-size unpacked arrays.
-  std::string assoc_key_type;
-};
-
 /// Concrete variable or net declared inside an elaborated scope.
 struct ElaboratedSignal {
   std::string name;
@@ -177,6 +182,125 @@ struct InstanceArrayInfo {
   std::vector<std::string> elem_inst_names;  ///< Elaborated child `inst_name`s in `[left..right]`.
 };
 
+/// Evaluated `defparam` hierarchical override collected inside a `CanonicalInstanceBody`
+/// (IEEE 1800-2023 §23.10.1).
+struct CanonicalDefparam {
+  std::string target_path;  ///< Raw hierarchical path from AST (e.g. `"u_sub.W"`, `"top.u_sub.W"`).
+  std::string gen_prefix;   ///< Enclosing generate block prefix (empty at module scope).
+  ConstValue value;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// Unrolled child instantiation specification cached inside a `CanonicalInstanceBody`.
+struct CanonicalChildSpec {
+  const ModuleDecl* child_mod = nullptr;
+  std::string inst_name;  ///< Module-relative name (e.g. `"u_sub"`, `"g[0].u_sub"`, `"a[2]"`).
+  const ModuleInstDecl* inst_ast = nullptr;
+  std::shared_ptr<const GenerateContext> gen_ctx;
+  std::optional<int32_t> array_elem_index;
+  uint32_t array_total_elems = 0;
+  std::unordered_map<std::string, ConstValue> overrides;
+  std::unordered_map<std::string, std::vector<ConstValue>> array_overrides;
+  std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> aggregate_overrides;
+  std::unordered_map<std::string, ResolvedType> type_overrides;
+};
+
+/// Immutable Flyweight holding module-local elaborated metadata shared across
+/// identically parameterized instantiations of the same `ModuleDecl`.
+struct CanonicalInstanceBody {
+  std::string module_name;
+  bool is_interface = false;
+  bool is_program = false;
+  bool is_checker = false;
+  const ModuleDecl* decl = nullptr;
+  SourceLoc loc = SourceLoc::Unknown();
+
+  std::unordered_map<std::string, ConstValue> params;
+  std::unordered_map<std::string, std::vector<ConstValue>> array_params;
+  std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> aggregate_params;
+  std::unordered_map<std::string, ResolvedType> param_types;
+  std::unordered_map<std::string, ResolvedType> typedefs;
+  std::unordered_map<std::string, Logic4> enum_constants;
+
+  std::vector<ElaboratedSignal> ports;
+  std::vector<ElaboratedSignal> signals;
+  std::vector<const ContinuousAssignDecl*> assigns;
+  std::vector<std::shared_ptr<const GenerateContext>> assign_gen_ctxs;
+  std::vector<const AliasDecl*> aliases;
+  const DefaultDisableIffDecl* default_disable_iff = nullptr;
+  std::vector<const ProcessDecl*> processes;
+  std::vector<std::shared_ptr<const GenerateContext>> process_gen_ctxs;
+  std::vector<const GateInstDecl*> gates;
+  std::vector<std::shared_ptr<const GenerateContext>> gate_gen_ctxs;
+  std::vector<const SubprogramDecl*> subprograms;
+  std::vector<const DpiImportDecl*> dpi_decls;
+  std::vector<const ModportDecl*> modports;
+  std::vector<const ClockingDecl*> clockings;
+  std::vector<const BindDecl*> binds;
+  std::vector<InstanceArrayInfo> instance_arrays;
+  std::vector<const ClassDecl*> classes;
+  std::vector<const ConstraintDecl*> out_of_block_constraints;
+  std::vector<const CovergroupDecl*> covergroups;
+  std::vector<const SvaNamedDecl*> sva_decls;
+  std::vector<const ConcurrentAssertDecl*> concurrent_asserts;
+  std::vector<std::shared_ptr<GenerateContext>> concurrent_assert_gen_ctxs;
+
+  /// Unrolled child instantiation specifications (generate blocks & instance arrays expanded).
+  std::vector<CanonicalChildSpec> child_specs;
+  /// Evaluated `defparam` overrides declared in this module body (including active generate
+  /// blocks).
+  std::vector<CanonicalDefparam> defparams;
+};
+
+using CanonicalBody = CanonicalInstanceBody;
+
+/// Deterministic Flyweight lookup key for a canonical elaborated module/interface body.
+struct BodyCacheKey {
+  const ModuleDecl* decl = nullptr;
+  Timescale timescale{};
+  std::vector<std::pair<std::string, ConstValue>> params;
+  std::vector<std::pair<std::string, ResolvedType>> type_params;
+  std::vector<std::pair<std::string, std::vector<ConstValue>>> array_params;
+  std::vector<std::pair<std::string, std::shared_ptr<const AggregateConstValue>>> aggregate_params;
+  size_t hash = 0;
+
+  [[nodiscard]] static BodyCacheKey Make(
+      const ModuleDecl* decl, Timescale timescale,
+      const std::unordered_map<std::string, ConstValue>& overrides,
+      const std::unordered_map<std::string, ResolvedType>* type_overrides = nullptr,
+      const std::unordered_map<std::string, std::vector<ConstValue>>* array_overrides = nullptr,
+      const std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>*
+          aggregate_overrides = nullptr);
+
+  [[nodiscard]] bool operator==(const BodyCacheKey& rhs) const noexcept;
+};
+
+/// Flyweight cache deduplicating immutable `CanonicalInstanceBody` elaboration results.
+class InstanceBodyCache {
+ public:
+  /// Pure read-only lookup without updating telemetry counters.
+  [[nodiscard]] std::shared_ptr<const CanonicalInstanceBody> Find(const BodyCacheKey& key) const;
+
+  /// Looks up `key` and updates `Hits()` / `Misses()` telemetry counters.
+  [[nodiscard]] std::shared_ptr<const CanonicalInstanceBody> Lookup(const BodyCacheKey& key);
+
+  /// Inserts an immutable elaborated body for `key`.
+  void Insert(BodyCacheKey key, std::shared_ptr<const CanonicalInstanceBody> body);
+
+  [[nodiscard]] size_t Size() const noexcept { return entries_.size(); }
+  [[nodiscard]] size_t Hits() const noexcept { return hits_; }
+  [[nodiscard]] size_t Misses() const noexcept { return misses_; }
+
+ private:
+  struct KeyHash {
+    [[nodiscard]] size_t operator()(const BodyCacheKey& key) const noexcept { return key.hash; }
+  };
+
+  std::unordered_map<BodyCacheKey, std::shared_ptr<const CanonicalInstanceBody>, KeyHash> entries_;
+  size_t hits_ = 0;
+  size_t misses_ = 0;
+};
+
 /// Concrete elaborated module or interface instance node.
 struct ElaboratedInstance {
   std::string inst_name;
@@ -189,6 +313,7 @@ struct ElaboratedInstance {
 
   std::unordered_map<std::string, ConstValue> params;
   std::unordered_map<std::string, std::vector<ConstValue>> array_params;
+  std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> aggregate_params;
   std::unordered_map<std::string, ResolvedType> param_types;
   std::unordered_map<std::string, ResolvedType> typedefs;
   std::unordered_map<std::string, Logic4> enum_constants;
@@ -197,6 +322,8 @@ struct ElaboratedInstance {
   std::vector<ElaboratedSignal> signals;
   std::vector<const ContinuousAssignDecl*> assigns;
   std::vector<std::shared_ptr<const GenerateContext>> assign_gen_ctxs;
+  std::vector<const AliasDecl*> aliases;
+  const DefaultDisableIffDecl* default_disable_iff = nullptr;
   std::vector<const ProcessDecl*> processes;
   std::vector<std::shared_ptr<const GenerateContext>> process_gen_ctxs;
   std::vector<const GateInstDecl*> gates;
@@ -224,11 +351,14 @@ struct ElaboratedInstance {
   /// Generate block context in the parent scope where this instance was elaborated.
   std::shared_ptr<const GenerateContext> gen_ctx;
   SourceLoc loc = SourceLoc::Unknown();
+  /// Shared immutable Flyweight body for identically parameterized instances.
+  std::shared_ptr<const CanonicalInstanceBody> canonical_body;
 };
 
-/// Top-level elaboration options (mirrors CLI `--top` and `-G NAME=VAL`).
+/// Top-level elaboration options (mirrors CLI `--top`, `--config`, and `-G NAME=VAL`).
 struct ElaborateOptions {
   std::optional<std::string> top_module;
+  std::optional<std::string> config_name;  ///< Optional Clause 33 `config` declaration name.
   std::unordered_map<std::string, std::string> param_overrides;
   uint32_t max_hierarchy_depth = 64;
   uint32_t max_generate_iters = 4096;
@@ -243,6 +373,9 @@ struct ElaboratedDesign {
   std::vector<ElaboratedInstance> roots;
   std::unordered_map<std::string, const PackageDecl*> packages;
   std::unordered_map<std::string, std::unordered_map<std::string, ConstValue>> package_params;
+  std::unordered_map<std::string,
+                     std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>>
+      package_aggregate_params;
   std::unordered_map<std::string, std::unordered_map<std::string, Logic4>> package_enums;
   std::unordered_map<std::string, std::unordered_map<std::string, ResolvedType>> package_typedefs;
   std::unordered_map<std::string, const ModuleDecl*> module_decls;
@@ -256,6 +389,10 @@ struct ElaboratedDesign {
   std::vector<ImportDecl> unit_imports;
   std::unordered_map<std::string, ClassSpecialization> class_specializations;
 
+  /// Flyweight canonical module-body cache telemetry.
+  size_t canonical_body_hits = 0;
+  size_t canonical_body_misses = 0;
+
   /// Returns the total elaborated instance count across all roots.
   [[nodiscard]] size_t TotalInstances() const noexcept;
   /// Returns the total elaborated signal count across all roots.
@@ -268,6 +405,10 @@ struct ElaboratedDesign {
 /// must outlive the returned `ElaboratedDesign`.
 [[nodiscard]] Result<ElaboratedDesign> Elaborate(const CompilationUnit& unit,
                                                  const ElaborateOptions& options = {});
+
+/// Evaluates a compile-time constant expression (scalar or aggregate) in `inst`'s scope.
+[[nodiscard]] Result<AggregateConstValue> EvalAggregateConstExpr(
+    const Expr& expr, const ElaboratedInstance& inst, const ElaboratedDesign* design = nullptr);
 
 /// Checks IEEE 1800-2023 §6.21 across `unit`: variable declarations with inline initializers
 /// inside a static procedural block, task, or function must explicitly specify `static` or

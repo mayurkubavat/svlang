@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.0
+
+- **Bundles `svlang 0.10.0` (IEEE 1800-2005..2023 `EditionPolicy` & Conformance Upgrade):**
+  - Bundles `svlang` 0.10.0 with table-driven IEEE 1364 / 1800-2005..2023 `EditionPolicy`, fixed `` `begin_keywords `` keyword isolation across the parser, and IEEE 1800-2012 §8.26 `interface class` member/inheritance legality diagnostics.
+
 ## 0.9.2
 
 - **Bundles `svlang 0.9.2` (Unified `.svlang/` Multi-Target Engine, SystemRDL / IP-XACT / SDC / UPF LSP, Inline SVG Register Hovers & Full Macro Expansion):**

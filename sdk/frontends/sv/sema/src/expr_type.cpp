@@ -533,6 +533,50 @@ ExprTypeResult TypeResolver::TypeOf(const syntax::Expr& expr, const ScopeContext
           }
           return MakeExprResult(MakeSimpleExprType(syntax::BaseTypeKind::kVoid, 0, false, false),
                                 "void");
+        } else if constexpr (std::is_same_v<T, syntax::TypeOpExpr>) {
+          if (node.data_type != nullptr) {
+            FullTypeInfo fti = ResolveDataTypeImpl(*node.data_type, ctx, 0u);
+            ExprTypeResult out;
+            out.type = std::move(fti.type);
+            out.unpacked_dims = std::move(fti.unpacked_dims);
+            out.type_name = std::move(fti.type_name);
+            out.class_sym = fti.class_sym;
+            out.ast_type = fti.ast_type;
+            out.is_valid = true;
+            out.is_type_ref = true;
+            return out;
+          }
+          if (node.expr != nullptr) {
+            if (const auto* id = std::get_if<syntax::IdentExpr>(&node.expr->node); id != nullptr) {
+              const ScopedSymbolResult sym =
+                  !id->package_scope.empty()
+                      ? index_.LookupScopedSymbol(id->package_scope, id->name)
+                      : index_.LookupVisibleSymbol(id->name, ctx);
+              if (sym.kind == ScopedSymbolResult::Kind::kTypedef ||
+                  sym.kind == ScopedSymbolResult::Kind::kClass ||
+                  (sym.kind == ScopedSymbolResult::Kind::kParam && sym.param_sym != nullptr &&
+                   sym.param_sym->is_type_param)) {
+                syntax::DataType dt;
+                dt.kind = syntax::BaseTypeKind::kNamed;
+                dt.type_name = id->name;
+                dt.package_name = id->package_scope;
+                FullTypeInfo fti = ResolveDataTypeImpl(dt, ctx, 0u);
+                ExprTypeResult out;
+                out.type = std::move(fti.type);
+                out.unpacked_dims = std::move(fti.unpacked_dims);
+                out.type_name = std::move(fti.type_name);
+                out.class_sym = fti.class_sym;
+                out.ast_type = fti.ast_type;
+                out.is_valid = true;
+                out.is_type_ref = true;
+                return out;
+              }
+            }
+            ExprTypeResult er = TypeOf(*node.expr, ctx);
+            er.is_type_ref = true;
+            return er;
+          }
+          return {};
         } else if constexpr (std::is_same_v<T, syntax::CallExpr>) {
           const CallBinding cb = BindCall(node, ctx);
           if (!cb.is_bound) {

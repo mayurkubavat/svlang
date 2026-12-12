@@ -22,6 +22,7 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub use sv_lexer::{EditionDescriptor, EditionPolicy, KeywordVersion, LrmFeature};
 use sv_lexer::{Kind, LexOptions};
 
 /// How to preprocess: what `+incdir+` and `+define+` would give.
@@ -41,6 +42,9 @@ pub struct Options {
     /// raw call-site `args`), e.g. for scanning `` `uvm_field_* `` without
     /// expanding UVM headers. Disabled by default.
     pub record_unknown_macro_uses: bool,
+    /// Active IEEE 1364 / IEEE 1800 edition policy governing `` `begin_keywords ``
+    /// and the default keyword set. Defaults to [`EditionPolicy::all`].
+    pub edition_policy: sv_lexer::EditionPolicy,
 }
 
 /// Where a token came from: a file (index into `Output::files`) and a byte offset.
@@ -598,11 +602,11 @@ impl Preprocessor {
             let mut t = self.raw_next()?;
             if t.kind != Kind::Directive {
                 if t.kind == Kind::Keyword {
-                    if let Some(&v) = self.keyword_versions.last() {
-                        if !sv_lexer::is_keyword_in(v, &t.text) {
-                            // Not reserved under the `begin_keywords in force.
-                            t.kind = Kind::Identifier;
-                        }
+                    let active_ver =
+                        self.keyword_versions.last().copied().unwrap_or(self.opts.edition_policy.default_edition);
+                    if !self.opts.edition_policy.is_keyword(active_ver, &t.text) {
+                        // Not reserved under the active keyword edition.
+                        t.kind = Kind::Identifier;
                     }
                     self.track_design_element(&t);
                 }
@@ -684,7 +688,15 @@ impl Preprocessor {
                     let v =
                         spec.as_ref().and_then(|s| sv_lexer::KeywordVersion::from_specifier(s.text.trim_matches('"')));
                     match v {
-                        Some(v) => self.keyword_versions.push(v),
+                        Some(v) if self.opts.edition_policy.is_edition_enabled(v) => {
+                            self.keyword_versions.push(v);
+                        }
+                        Some(v) => {
+                            self.diag(
+                                t.origin,
+                                format!("{} is disabled by the active EditionPolicy", v.specifier()),
+                            );
+                        }
                         None => self.diag(t.origin, "unknown `begin_keywords version".into()),
                     }
                     self.rest_of_line();
@@ -1970,5 +1982,44 @@ mod tests {
         assert!(eof_out.diagnostics.iter().any(|d| d.message.contains("missing `endif")));
         let eof_slices: Vec<&str> = eof_out.skipped.iter().map(|&(_, a, b)| &eof_src[a as usize..b as usize]).collect();
         assert_eq!(eof_slices, ["`ifdef MISSING\n  int dead;\n", "`elsif ALSO_MISSING\n  int dead2;\n"]);
+    }
+
+    #[test]
+    fn edition_policy_controls_begin_keywords_and_default_edition() {
+        let src_2005 = "`begin_keywords \"1800-2005\"\nmodule m; logic checker; endmodule\n`end_keywords\n";
+        let out_disabled = Preprocessor::new(Options {
+            edition_policy: EditionPolicy::min_edition(KeywordVersion::V1800_2012),
+            ..Default::default()
+        })
+        .run_source(src_2005, "d.sv");
+        assert!(
+            out_disabled
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("1800-2005 is disabled by the active EditionPolicy")),
+            "expected disabled edition diagnostic, got {:?}",
+            out_disabled.diagnostics
+        );
+
+        let src_2023 = "`begin_keywords \"1800-2023\"\nmodule m; logic x; endmodule\n`end_keywords\n";
+        let out_2023 = Preprocessor::new(Options {
+            edition_policy: EditionPolicy::sv2023_only(),
+            ..Default::default()
+        })
+        .run_source(src_2023, "k.sv");
+        assert!(out_2023.diagnostics.is_empty(), "{:?}", out_2023.diagnostics);
+
+        if cfg!(feature = "edition-2005") {
+            let out_default_2005 = Preprocessor::new(Options {
+                edition_policy: EditionPolicy::only(KeywordVersion::V1800_2005),
+                ..Default::default()
+            })
+            .run_source("module m; logic checker, nettype; endmodule\n", "def2005.sv");
+            assert!(out_default_2005.diagnostics.is_empty(), "{:?}", out_default_2005.diagnostics);
+            let checker_tok = out_default_2005.tokens.iter().find(|t| &*t.text == "checker").unwrap();
+            let nettype_tok = out_default_2005.tokens.iter().find(|t| &*t.text == "nettype").unwrap();
+            assert_eq!(checker_tok.kind, Kind::Identifier);
+            assert_eq!(nettype_tok.kind, Kind::Identifier);
+        }
     }
 }

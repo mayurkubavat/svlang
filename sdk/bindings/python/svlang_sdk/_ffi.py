@@ -1,7 +1,7 @@
-"""Low-level ctypes bindings for the frozen svlang C11 ABI v1.1 (`libsvlang_sdk_c`).
+"""Low-level ctypes bindings for the frozen svlang C11 ABI v1.2 (`libsvlang_sdk_c`).
 
 This module discovers the compiled shared library with zero build dependencies
-and binds exact ``argtypes`` / ``restype`` signatures for all 39 ``svsdk_*``
+and binds exact ``argtypes`` / ``restype`` signatures for all 49 ``svsdk_*``
 entry points declared in ``svsdk/c_api.h``, plus byte-exact ``ctypes.Structure``
 definitions for ``ArrowSchema``, ``ArrowArray``, and ``svsdk_plugin_descriptor_v1``.
 """
@@ -20,7 +20,7 @@ from typing import Optional
 # ---------------------------------------------------------------------------
 
 SVSDK_ABI_VERSION_MAJOR = 1
-SVSDK_ABI_VERSION_MINOR = 1
+SVSDK_ABI_VERSION_MINOR = 2
 SVSDK_PLUGIN_ABI_VERSION = 1
 
 SVSDK_OK = 0
@@ -35,6 +35,14 @@ SVSDK_ERR_INTERNAL = 7
 SVSDK_DURABILITY_LOW = 0
 SVSDK_DURABILITY_MEDIUM = 1
 SVSDK_DURABILITY_HIGH = 2
+
+SVSDK_ANALYSIS_ALL = 0
+SVSDK_ANALYSIS_DRIVER_TRACKING = 0x01
+SVSDK_ANALYSIS_LATCH_AND_DATAFLOW = 0x02
+SVSDK_ANALYSIS_CASE_DECISION = 0x04
+SVSDK_ANALYSIS_ASSERTION_AND_COMPARE = 0x08
+SVSDK_ANALYSIS_FOUR_STATE_CASE_COVERAGE = 0x10
+SVSDK_ANALYSIS_ALLOW_INITIAL_OVERLAY = 0x20
 
 SVSDK_CAP_NONE = 0x00
 SVSDK_CAP_FRONTEND = 0x01
@@ -116,7 +124,7 @@ class SvsdkPluginDescriptorV1(ctypes.Structure):
 
 
 # ---------------------------------------------------------------------------
-# All 39 Frozen C ABI v1.1 Symbols
+# All 49 Frozen C ABI v1.2 Symbols
 # ---------------------------------------------------------------------------
 
 BOUND_SYMBOLS: tuple[str, ...] = (
@@ -126,17 +134,22 @@ BOUND_SYMBOLS: tuple[str, ...] = (
     "svsdk_error_message",
     "svsdk_error_destroy",
     "svsdk_string_destroy",
-    # Incremental Analysis Host & Immutable Snapshots (9)
+    # Incremental Analysis Host & Immutable Snapshots (12)
     "svsdk_host_create",
     "svsdk_host_destroy",
     "svsdk_host_set_file",
     "svsdk_host_remove_file",
+    "svsdk_host_add_include_dir",
+    "svsdk_host_add_define",
+    "svsdk_host_load_filelist",
     "svsdk_host_revision",
     "svsdk_host_snapshot_take",
     "svsdk_snapshot_destroy",
     "svsdk_snapshot_revision",
     "svsdk_snapshot_is_cancelled",
-    # Multi-Domain Design Graph, Overlays & Arrow Export (10)
+    # IEEE 1800-2023 Static Analysis — ABI v1.2 Additive (1)
+    "svsdk_snapshot_run_analysis_json",
+    # Multi-Domain Design Graph, Overlays & Arrow Export (16)
     "svsdk_snapshot_build_graph",
     "svsdk_graph_destroy",
     "svsdk_graph_entity_count",
@@ -146,6 +159,12 @@ BOUND_SYMBOLS: tuple[str, ...] = (
     "svsdk_graph_explain_overlay_json",
     "svsdk_graph_apply_overlay_str",
     "svsdk_graph_power_crossings_json",
+    "svsdk_graph_load_upf",
+    "svsdk_graph_load_cpf",
+    "svsdk_graph_load_sdc",
+    "svsdk_graph_load_rdl",
+    "svsdk_graph_load_ipxact",
+    "svsdk_graph_validate_multi_domain_json",
     "svsdk_graph_export_entities_arrow",
     # Opt-In Immutable .svdb Snapshot Persistence — ABI v1.1 Additive (3)
     "svsdk_graph_save_svdb",
@@ -261,6 +280,16 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.svsdk_host_remove_file.argtypes = [c_void_p, c_char_p, p_void]
     lib.svsdk_host_remove_file.restype = c_int32
 
+    # Compilation Context & Filelist Ingestion (ABI v1.2 Additive)
+    lib.svsdk_host_add_include_dir.argtypes = [c_void_p, c_char_p, p_void]
+    lib.svsdk_host_add_include_dir.restype = c_int32
+
+    lib.svsdk_host_add_define.argtypes = [c_void_p, c_char_p, c_char_p, p_void]
+    lib.svsdk_host_add_define.restype = c_int32
+
+    lib.svsdk_host_load_filelist.argtypes = [c_void_p, c_char_p, c_bool, p_void]
+    lib.svsdk_host_load_filelist.restype = c_int32
+
     lib.svsdk_host_revision.argtypes = [c_void_p]
     lib.svsdk_host_revision.restype = c_uint64
 
@@ -275,6 +304,17 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
 
     lib.svsdk_snapshot_is_cancelled.argtypes = [c_void_p]
     lib.svsdk_snapshot_is_cancelled.restype = c_bool
+
+    # IEEE 1800-2023 Static Analysis (ABI v1.2 Additive)
+    lib.svsdk_snapshot_run_analysis_json.argtypes = [
+        c_void_p,
+        c_char_p,
+        c_uint32,
+        c_uint32,
+        p_void,
+        p_void,
+    ]
+    lib.svsdk_snapshot_run_analysis_json.restype = c_int32
 
     # Multi-Domain Design Graph, Overlays & Arrow Export
     lib.svsdk_snapshot_build_graph.argtypes = [c_void_p, c_char_p, p_void, p_void]
@@ -332,6 +372,25 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
 
     lib.svsdk_graph_power_crossings_json.argtypes = [c_void_p, p_void, p_void]
     lib.svsdk_graph_power_crossings_json.restype = c_int32
+
+    # First-Class Multi-Domain Collateral Loaders & Validation (ABI v1.2 Additive)
+    lib.svsdk_graph_load_upf.argtypes = [c_void_p, c_char_p, p_void]
+    lib.svsdk_graph_load_upf.restype = c_int32
+
+    lib.svsdk_graph_load_cpf.argtypes = [c_void_p, c_char_p, p_void]
+    lib.svsdk_graph_load_cpf.restype = c_int32
+
+    lib.svsdk_graph_load_sdc.argtypes = [c_void_p, c_char_p, c_char_p, p_void]
+    lib.svsdk_graph_load_sdc.restype = c_int32
+
+    lib.svsdk_graph_load_rdl.argtypes = [c_void_p, c_char_p, p_void]
+    lib.svsdk_graph_load_rdl.restype = c_int32
+
+    lib.svsdk_graph_load_ipxact.argtypes = [c_void_p, c_char_p, p_void]
+    lib.svsdk_graph_load_ipxact.restype = c_int32
+
+    lib.svsdk_graph_validate_multi_domain_json.argtypes = [c_void_p, p_void, p_void]
+    lib.svsdk_graph_validate_multi_domain_json.restype = c_int32
 
     lib.svsdk_graph_export_entities_arrow.argtypes = [
         c_void_p,

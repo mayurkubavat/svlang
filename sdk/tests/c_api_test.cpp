@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -90,6 +92,8 @@ void TestVersionAndNullSafety() {
   uint32_t major = 99;
   uint32_t minor = 99;
   svsdk_abi_version(&major, &minor);
+  TEST_CHECK(major == 1u);
+  TEST_CHECK(minor == 2u);
   TEST_CHECK(major == SVSDK_ABI_VERSION_MAJOR);
   TEST_CHECK(minor == SVSDK_ABI_VERSION_MINOR);
   svsdk_abi_version(nullptr, nullptr);
@@ -242,7 +246,7 @@ void TestGraphOverlaysErrorsAndArrowCDataInterface() {
   TEST_CHECK(svsdk_graph_export_entities_arrow(graph, &schema, &array, &err) == SVSDK_OK);
   TEST_CHECK(std::string_view(schema.format) == "+s");
   TEST_CHECK(schema.n_children == 6);
-  TEST_CHECK(array.length == static_cast<int64_t>(count));
+  TEST_CHECK(std::cmp_equal(array.length, count));
   TEST_CHECK(array.null_count == 0);
   TEST_CHECK(array.n_buffers == 1);
   TEST_CHECK(array.n_children == 6);
@@ -555,7 +559,7 @@ void TestCpp23RaiiSessionFacade() {
   // Move-assign ArrowTable to exercise RAII transfer.
   svsdk::ArrowTable moved_table;
   moved_table = std::move(table);
-  TEST_CHECK(!table.Valid());
+  TEST_CHECK(!table.Valid());  // NOLINT(bugprone-use-after-move)
   TEST_CHECK(moved_table.Valid());
 
   bool found_z = false;
@@ -564,7 +568,7 @@ void TestCpp23RaiiSessionFacade() {
       found_z = true;
       TEST_CHECK(moved_table.NameAt(i) == "z");
       TEST_CHECK(moved_table.WidthAt(i) == 16u);
-      TEST_CHECK(moved_table.EntityIdAt(i) == *z_id);
+      TEST_CHECK(z_id.has_value() && moved_table.EntityIdAt(i) == *z_id);
       TEST_CHECK(moved_table.ParentIdAt(i).has_value());
       TEST_CHECK(moved_table.KindAt(i).has_value());
     }
@@ -636,7 +640,7 @@ void TestCAbiSdcMbistAndRdlOverlapValidation() {
   TEST_CHECK(svsdk_graph_explain_overlay_json(graph, clk_id, "sdc.clock:func", "period_ns",
                                               &func_json, &err) == SVSDK_OK);
   TEST_CHECK(func_json != nullptr &&
-             std::string_view(func_json).find("5") != std::string_view::npos);
+             std::string_view(func_json).find('5') != std::string_view::npos);
   svsdk_string_destroy(func_json);
 
   char* scan_json = nullptr;
@@ -697,6 +701,382 @@ void TestCAbiSdcMbistAndRdlOverlapValidation() {
   svsdk_host_destroy(host);
 }
 
+void TestV12IncludeDirDefineAndFilelist() {
+  // 1. In-memory VFS AddIncludeDir + AddDefine via C11 ABI.
+  svsdk_error_t* err = nullptr;
+  svsdk_host_t* host = svsdk_host_create();
+  TEST_CHECK(host != nullptr);
+
+  // Null/empty argument checks.
+  TEST_CHECK(svsdk_host_add_include_dir(nullptr, "inc", &err) == SVSDK_ERR_INVALID_ARG);
+  TEST_CHECK(err != nullptr);
+  svsdk_error_destroy(err);
+  TEST_CHECK(svsdk_host_add_define(host, "", "1", &err) == SVSDK_ERR_INVALID_ARG);
+  TEST_CHECK(err != nullptr);
+  svsdk_error_destroy(err);
+  TEST_CHECK(svsdk_host_load_filelist(host, "", false, &err) == SVSDK_ERR_INVALID_ARG);
+  TEST_CHECK(err != nullptr);
+  svsdk_error_destroy(err);
+
+  const std::string hdr = "`define DATA_W 12\n";
+  const std::string rtl =
+      "`include \"defs.svh\"\n"
+      "module inc_top(\n"
+      "  input  logic [`DATA_W-1:0] a,\n"
+      "  output logic [`DATA_W-1:0] y\n"
+      ");\n"
+      "`ifdef INVERT_OUT\n"
+      "  assign y = ~a;\n"
+      "`else\n"
+      "  assign y = a;\n"
+      "`endif\n"
+      "endmodule\n";
+
+  TEST_CHECK(svsdk_host_set_file(host, "inc/defs.svh", hdr.data(), hdr.size(),
+                                 SVSDK_DURABILITY_HIGH, &err) == SVSDK_OK);
+  TEST_CHECK(svsdk_host_set_file(host, "rtl/inc_top.sv", rtl.data(), rtl.size(),
+                                 SVSDK_DURABILITY_LOW, &err) == SVSDK_OK);
+  TEST_CHECK(svsdk_host_add_include_dir(host, "inc", &err) == SVSDK_OK);
+  TEST_CHECK(svsdk_host_add_define(host, "INVERT_OUT", nullptr, &err) == SVSDK_OK);
+
+  svsdk_snapshot_t* snap = nullptr;
+  TEST_CHECK(svsdk_host_snapshot_take(host, &snap, &err) == SVSDK_OK);
+  svsdk_graph_t* graph = nullptr;
+  TEST_CHECK(svsdk_snapshot_build_graph(snap, "inc_top", &graph, &err) == SVSDK_OK);
+  TEST_CHECK(graph != nullptr);
+
+  // Verify `DATA_W = 12` took effect via Arrow export width check on `/inc_top/y`.
+  ArrowSchema schema{};
+  ArrowArray array{};
+  TEST_CHECK(svsdk_graph_export_entities_arrow(graph, &schema, &array, &err) == SVSDK_OK);
+  const auto* path_offsets = static_cast<const int32_t*>(array.children[4]->buffers[1]);
+  const auto* path_data = static_cast<const char*>(array.children[4]->buffers[2]);
+  const auto* width_col = static_cast<const uint32_t*>(array.children[5]->buffers[1]);
+  bool saw_y_w12 = false;
+  for (int64_t i = 0; i < array.length; ++i) {
+    const std::string_view p(path_data + path_offsets[i],
+                             static_cast<size_t>(path_offsets[i + 1] - path_offsets[i]));
+    if (p == "/inc_top/y") {
+      saw_y_w12 = (width_col[i] == 12u);
+    }
+  }
+  TEST_CHECK(saw_y_w12);
+  array.release(&array);
+  schema.release(&schema);
+  svsdk_graph_destroy(graph);
+  svsdk_snapshot_destroy(snap);
+  svsdk_host_destroy(host);
+
+  // 2. Multi-file on-disk `-F` filelist (`relative_to_filelist = true`) with `+incdir+`,
+  //    `+define+`, package ordering, and header include via C++23 RAII facade.
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "svsdk_c_api_v12_fl_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir / "inc", ec);
+  std::filesystem::create_directories(tmp_dir / "rtl", ec);
+
+  {
+    std::ofstream out(tmp_dir / "inc" / "bus_cfg.svh");
+    out << "`define BUS_BITS 16\n";
+  }
+  {
+    std::ofstream out(tmp_dir / "rtl" / "z_types_pkg.sv");
+    out << "`include \"bus_cfg.svh\"\n"
+           "package z_types_pkg;\n"
+           "  typedef logic [`BUS_BITS-1:0] word_t;\n"
+           "endpackage\n";
+  }
+  {
+    std::ofstream out(tmp_dir / "rtl" / "a_top.sv");
+    out << "module a_top(\n"
+           "  input  z_types_pkg::word_t din,\n"
+           "  output z_types_pkg::word_t dout\n"
+           ");\n"
+           "`ifdef ENABLE_ADD\n"
+           "  assign dout = din + 16'd1;\n"
+           "`else\n"
+           "  assign dout = din;\n"
+           "`endif\n"
+           "endmodule\n";
+  }
+  {
+    std::ofstream out(tmp_dir / "design.f");
+    out << "+incdir+inc\n"
+           "+define+ENABLE_ADD=1\n"
+           "rtl/z_types_pkg.sv\n"
+           "rtl/a_top.sv\n";
+  }
+
+  svsdk::Host fl_host;
+  TEST_CHECK(fl_host.Valid());
+  auto fl_st = fl_host.LoadFilelist((tmp_dir / "design.f").string(), /*relative_to_filelist=*/true);
+  TEST_CHECK(fl_st.has_value());
+
+  auto fl_snap = fl_host.TakeSnapshot();
+  TEST_CHECK(fl_snap.has_value());
+
+  auto fl_graph = fl_snap->BuildGraph("a_top");
+  TEST_CHECK(fl_graph.has_value());
+  TEST_CHECK(fl_graph->FindEntity("/a_top/dout").has_value());
+
+  auto fl_table = fl_graph->ExportEntitiesArrow();
+  TEST_CHECK(fl_table.has_value());
+  bool saw_dout_w16 = false;
+  for (size_t i = 0; i < fl_table->RowCount(); ++i) {
+    if (fl_table->PathAt(i) == "/a_top/dout") {
+      saw_dout_w16 = (fl_table->WidthAt(i) == 16u);
+    }
+  }
+  TEST_CHECK(saw_dout_w16);
+
+  // Verify `RunAnalysisJson` also uses the loaded filelist include dirs and defines.
+  auto fl_anl = fl_snap->RunAnalysisJson("a_top", SVSDK_ANALYSIS_ALL, 1u);
+  TEST_CHECK(fl_anl.has_value());
+  TEST_CHECK(fl_anl->find("\"instances_analyzed\":1") != std::string::npos);
+
+  // Missing filelist path returns SVSDK_ERR_NOT_FOUND.
+  auto missing_fl = fl_host.LoadFilelist((tmp_dir / "does_not_exist.f").string(), true);
+  TEST_CHECK(!missing_fl.has_value());
+  TEST_CHECK(missing_fl.error().code == SVSDK_ERR_NOT_FOUND);
+
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
+void TestV12RunAnalysisJson() {
+  constexpr const char* kAnalysisSv = R"sv(
+module anl_top(
+  input  logic        clk,
+  input  logic        sel,
+  input  logic [1:0]  mode,
+  input  logic [15:0] a,
+  output logic [15:0] conflict_bus,
+  output logic        latched_y,
+  output logic        case_y
+);
+  // Overlapping bit-slice drivers on same variable -> ANL-DRV-001.
+  always_comb conflict_bus[11:0] = a[11:0];
+  always_comb conflict_bus[15:8] = a[15:8];
+
+  // Missing else branch in always_comb -> ANL-LAT-001.
+  always_comb begin
+    if (sel) latched_y = a[0];
+  end
+
+  // Overlapping & incomplete unique casez -> ANL-CAS-001 & ANL-CAS-002.
+  always_comb begin
+    unique casez (mode)
+      2'b1?: case_y = 1'b1;
+      2'b10: case_y = 1'b0;
+    endcase
+  end
+
+  assert property (@(posedge clk) sel == sel);
+endmodule
+)sv";
+
+  svsdk_error_t* err = nullptr;
+  svsdk_host_t* host = svsdk_host_create();
+  TEST_CHECK(host != nullptr);
+  TEST_CHECK(svsdk_host_set_file(host, "rtl/anl_top.sv", kAnalysisSv, std::strlen(kAnalysisSv),
+                                 SVSDK_DURABILITY_LOW, &err) == SVSDK_OK);
+
+  svsdk_snapshot_t* snap = nullptr;
+  TEST_CHECK(svsdk_host_snapshot_take(host, &snap, &err) == SVSDK_OK);
+
+  char* anl_json = nullptr;
+  TEST_CHECK(svsdk_snapshot_run_analysis_json(snap, "anl_top", 0u, 2u, &anl_json, &err) ==
+             SVSDK_OK);
+  TEST_CHECK(anl_json != nullptr);
+  const std::string_view json(anl_json);
+  TEST_CHECK(json.find("\"instances_analyzed\":1") != std::string_view::npos);
+  TEST_CHECK(json.find("\"procedures_analyzed\":") != std::string_view::npos);
+  TEST_CHECK(json.find("\"driver_records\":") != std::string_view::npos);
+  TEST_CHECK(json.find("\"case_statements_analyzed\":1") != std::string_view::npos);
+  TEST_CHECK(json.find("\"assertions_analyzed\":1") != std::string_view::npos);
+  TEST_CHECK(json.find("\"ANL-DRV-001\"") != std::string_view::npos);
+  TEST_CHECK(json.find("\"ANL-LAT-001\"") != std::string_view::npos);
+  TEST_CHECK(json.find("\"ANL-CAS-001\"") != std::string_view::npos);
+  TEST_CHECK(json.find("\"ANL-CAS-002\"") != std::string_view::npos);
+  TEST_CHECK(json.find("IEEE 1800-2023") != std::string_view::npos);
+  TEST_CHECK(json.find("\"instance_path\":") != std::string_view::npos);
+  TEST_CHECK(json.find("\"symbol_name\":") != std::string_view::npos);
+  TEST_CHECK(json.find("\"line\":") != std::string_view::npos);
+  TEST_CHECK(json.find("\"column\":") != std::string_view::npos);
+  svsdk_string_destroy(anl_json);
+
+  // Flag-selective execution: driver tracking only excludes ANL-LAT-001 and ANL-CAS-001.
+  char* drv_only_json = nullptr;
+  TEST_CHECK(svsdk_snapshot_run_analysis_json(snap, "anl_top", SVSDK_ANALYSIS_DRIVER_TRACKING, 1u,
+                                              &drv_only_json, &err) == SVSDK_OK);
+  TEST_CHECK(drv_only_json != nullptr);
+  const std::string_view drv_view(drv_only_json);
+  TEST_CHECK(drv_view.find("\"ANL-DRV-001\"") != std::string_view::npos);
+  TEST_CHECK(drv_view.find("\"ANL-LAT-001\"") == std::string_view::npos);
+  TEST_CHECK(drv_view.find("\"ANL-CAS-001\"") == std::string_view::npos);
+  svsdk_string_destroy(drv_only_json);
+
+  // Mutating host cancels snapshot; `svsdk_snapshot_run_analysis_json` returns SVSDK_ERR_CANCELLED.
+  const std::string_view updated = "module anl_top(input logic a); endmodule\n";
+  TEST_CHECK(svsdk_host_set_file(host, "rtl/anl_top.sv", updated.data(), updated.size(),
+                                 SVSDK_DURABILITY_LOW, &err) == SVSDK_OK);
+  char* cancelled_json = nullptr;
+  TEST_CHECK(svsdk_snapshot_run_analysis_json(snap, "anl_top", 0u, 0u, &cancelled_json, &err) ==
+             SVSDK_ERR_CANCELLED);
+  TEST_CHECK(cancelled_json == nullptr && err != nullptr &&
+             svsdk_error_code(err) == SVSDK_ERR_CANCELLED);
+  svsdk_error_destroy(err);
+
+  svsdk_snapshot_destroy(snap);
+  svsdk_host_destroy(host);
+}
+
+void TestV12MultiDomainLoadersAndValidation() {
+  constexpr const char* kSocSv = R"sv(
+module blk_a(
+  input  logic [7:0] in_a,
+  output logic [7:0] out_a
+);
+  assign out_a = in_a;
+endmodule
+
+module blk_b(
+  input  logic [7:0] in_b,
+  output logic [7:0] out_b
+);
+  assign out_b = ~in_b;
+endmodule
+
+module md_top(
+  input  logic       clk,
+  input  logic [7:0] din,
+  output logic [7:0] dout
+);
+  logic [7:0] mid;
+  blk_a u_a(.in_a(din), .out_a(mid));
+  blk_b u_b(.in_b(mid), .out_b(dout));
+endmodule
+)sv";
+
+  // 1. Clean multi-domain load via C11 ABI (UPF + SDC + RDL + IP-XACT with disjoint addresses).
+  svsdk_error_t* err = nullptr;
+  svsdk_host_t* host = svsdk_host_create();
+  TEST_CHECK(svsdk_host_set_file(host, "rtl/md_top.sv", kSocSv, std::strlen(kSocSv),
+                                 SVSDK_DURABILITY_LOW, &err) == SVSDK_OK);
+
+  svsdk_snapshot_t* snap = nullptr;
+  TEST_CHECK(svsdk_host_snapshot_take(host, &snap, &err) == SVSDK_OK);
+  svsdk_graph_t* graph = nullptr;
+  TEST_CHECK(svsdk_snapshot_build_graph(snap, "md_top", &graph, &err) == SVSDK_OK);
+
+  constexpr const char* kCleanUpf = R"upf(
+upf_version 3.1
+create_supply_net VDD
+create_supply_net VSS
+create_power_domain PD_TOP -include_scope
+set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
+create_power_domain PD_A -elements {u_a}
+set_domain_supply_net PD_A -primary_power_net VDD -primary_ground_net VSS
+create_power_domain PD_B -elements {u_b}
+set_domain_supply_net PD_B -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso_top -domain PD_TOP -applies_to both -clamp_value 0 -isolation_signal iso_en
+set_isolation iso_a -domain PD_A -applies_to both -clamp_value 0 -isolation_signal iso_en
+set_isolation iso_b -domain PD_B -applies_to both -clamp_value 0 -isolation_signal iso_en
+)upf";
+  constexpr const char* kCleanSdc = "create_clock -name sys_clk -period 4.0 [get_ports clk]\n";
+  constexpr const char* kCleanRdl =
+      "addrmap csr_a { reg { field { sw = rw; } en[0]; } CTRL @ 0x0; };\n";
+  constexpr const char* kCleanIpXact =
+      "<ipxact:memoryMap><ipxact:name>csr_b</ipxact:name>"
+      "<ipxact:addressBlock><ipxact:name>blk</ipxact:name>"
+      "<ipxact:baseAddress>0x100</ipxact:baseAddress><ipxact:width>32</ipxact:width>"
+      "<ipxact:register><ipxact:name>STAT</ipxact:name>"
+      "<ipxact:addressOffset>0x0</ipxact:addressOffset>"
+      "<ipxact:field><ipxact:name>busy</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset>"
+      "<ipxact:bitWidth>1</ipxact:bitWidth></ipxact:field>"
+      "</ipxact:register></ipxact:addressBlock></ipxact:memoryMap>";
+
+  TEST_CHECK(svsdk_graph_load_upf(graph, kCleanUpf, &err) == SVSDK_OK);
+  TEST_CHECK(svsdk_graph_load_sdc(graph, kCleanSdc, "func", &err) == SVSDK_OK);
+  TEST_CHECK(svsdk_graph_load_rdl(graph, kCleanRdl, &err) == SVSDK_OK);
+  TEST_CHECK(svsdk_graph_load_ipxact(graph, kCleanIpXact, &err) == SVSDK_OK);
+
+  uint32_t clk_id = 0;
+  TEST_CHECK(svsdk_graph_find_entity(graph, "/md_top/clk", &clk_id) == SVSDK_OK);
+  char* sdc_explain = nullptr;
+  TEST_CHECK(svsdk_graph_explain_overlay_json(graph, clk_id, "sdc.clock:func", "period_ns",
+                                              &sdc_explain, &err) == SVSDK_OK);
+  TEST_CHECK(sdc_explain != nullptr &&
+             std::string_view(sdc_explain).find('4') != std::string_view::npos);
+  svsdk_string_destroy(sdc_explain);
+
+  char* clean_val_json = nullptr;
+  TEST_CHECK(svsdk_graph_validate_multi_domain_json(graph, &clean_val_json, &err) == SVSDK_OK);
+  TEST_CHECK(clean_val_json != nullptr);
+  const std::string_view clean_view(clean_val_json);
+  TEST_CHECK(clean_view.find("\"ok\":true") != std::string_view::npos);
+  TEST_CHECK(clean_view.find("\"error_count\":0") != std::string_view::npos);
+  TEST_CHECK(clean_view.find("\"power_intents_loaded\":1") != std::string_view::npos);
+  TEST_CHECK(clean_view.find("\"sdc_modes_loaded\":1") != std::string_view::npos);
+  TEST_CHECK(clean_view.find("\"rdl_maps_loaded\":2") != std::string_view::npos);
+  svsdk_string_destroy(clean_val_json);
+  svsdk_graph_destroy(graph);
+
+  // 2. Cross-domain violations via C++23 RAII facade:
+  //    - UPF switchable domain missing isolation (LP-ISO-001) + PST error (LP-PST-*)
+  //      + unisolated power crossing (MD-PWR-ISO-001)
+  //    - CPF power intent load (`LoadCpf`)
+  //    - Unresolved SDC target (`MD-SDC-TGT-001`)
+  //    - Cross-map RDL/IP-XACT register address collision (`MD-RDL-OVL-002`)
+  svsdk::Host cpp_host;
+  TEST_CHECK(cpp_host.SetFile("rtl/md_top.sv", kSocSv).has_value());
+  auto cpp_snap = cpp_host.TakeSnapshot();
+  TEST_CHECK(cpp_snap.has_value());
+  auto cpp_graph = cpp_snap->BuildGraph("md_top");
+  TEST_CHECK(cpp_graph.has_value());
+
+  const std::string bad_upf = R"upf(
+upf_version 3.1
+create_supply_net VDD
+create_supply_net VDD_SW
+create_supply_net VSS
+create_power_domain PD_TOP -include_scope
+set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
+create_power_domain PD_A -elements {u_a}
+set_domain_supply_net PD_A -primary_power_net VDD_SW -primary_ground_net VSS
+create_power_domain PD_B -elements {u_b}
+set_domain_supply_net PD_B -primary_power_net VDD -primary_ground_net VSS
+create_power_switch sw_a -domain PD_A -input_supply_port {in VDD} -output_supply_port {out VDD_SW} -control_port {ctrl pwr_en}
+add_pst_state S_ORPHAN -pst NO_SUCH_PST -state {ON}
+)upf";
+  const std::string sample_cpf = R"cpf(
+set_cpf_version 2.0
+create_power_domain -name PD_CPF_AUX -default
+)cpf";
+  const std::string bad_sdc =
+      "create_clock -name ghost_clk -period 10.0 [get_ports no_such_port]\n";
+  const std::string rdl_map1 = "addrmap m1 { reg { field { sw = rw; } f0[0]; } R0 @ 0x0; };\n";
+  const std::string rdl_map2 = "addrmap m2 { reg { field { sw = rw; } f1[0]; } R1 @ 0x0; };\n";
+
+  TEST_CHECK(cpp_graph->LoadUpf(bad_upf).has_value());
+  TEST_CHECK(cpp_graph->LoadCpf(sample_cpf).has_value());
+  TEST_CHECK(cpp_graph->LoadSdc(bad_sdc, "scan").has_value());
+  TEST_CHECK(cpp_graph->LoadRdl(rdl_map1).has_value());
+  TEST_CHECK(cpp_graph->LoadRdl(rdl_map2).has_value());
+
+  auto bad_val = cpp_graph->ValidateMultiDomainJson();
+  TEST_CHECK(bad_val.has_value());
+  TEST_CHECK(bad_val->find("\"ok\":false") != std::string::npos);
+  TEST_CHECK(bad_val->find("\"LP-ISO-001\"") != std::string::npos);
+  TEST_CHECK(bad_val->find("\"LP-PST-004\"") != std::string::npos);
+  TEST_CHECK(bad_val->find("\"MD-PWR-ISO-001\"") != std::string::npos);
+  TEST_CHECK(bad_val->find("\"MD-SDC-TGT-001\"") != std::string::npos);
+  TEST_CHECK(bad_val->find("\"MD-RDL-OVL-002\"") != std::string::npos);
+
+  svsdk_snapshot_destroy(snap);
+  svsdk_host_destroy(host);
+}
+
 }  // namespace
 
 int main() {
@@ -707,6 +1087,9 @@ int main() {
   TestCPluginRegistryAndPasses();
   TestCpp23RaiiSessionFacade();
   TestCAbiSdcMbistAndRdlOverlapValidation();
+  TestV12IncludeDirDefineAndFilelist();
+  TestV12RunAnalysisJson();
+  TestV12MultiDomainLoadersAndValidation();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "test_c_api FAILED with %d failure(s)\n", g_failures);

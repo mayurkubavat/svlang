@@ -16,11 +16,6 @@ target_sources(sv_views
       include/sv/views/artifact_cache.hpp
 )
 
-target_link_libraries(sv_views
-  PUBLIC
-    sv::base
-    sv::spine
-    sv::db
-)
+target_link_libraries(sv_views PUBLIC sv::db)
 
 svlang_apply_strict_cxx(sv_views)

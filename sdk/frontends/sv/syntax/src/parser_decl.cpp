@@ -12,13 +12,29 @@ Status Parser::ParseParamStmt(std::vector<ModuleItem>& items) {
 
   if (Check(TokenKind::kKwType) && !Peek(1).Is(TokenKind::kLParen)) {
     Advance();  // 'type'
+    TypeParamRestriction restriction = TypeParamRestriction::kNone;
     // IEEE 1800-2023 §6.20.3 restricted type parameter (`parameter type enum|struct|union|class`).
     if (Check(TokenKind::kKwInterface) && Peek(1).Is(TokenKind::kKwClass)) {
+      SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2023RestrictedTypeParams,
+                                        "restricted type parameter 'type interface class'",
+                                        Peek().loc));
       Advance();
       Advance();
+      restriction = TypeParamRestriction::kInterfaceClass;
     } else if (Check(TokenKind::kKwEnum) || Check(TokenKind::kKwStruct) ||
                Check(TokenKind::kKwUnion) || Check(TokenKind::kKwClass)) {
-      Advance();
+      SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2023RestrictedTypeParams,
+                                        "restricted type parameter", Peek().loc));
+      const Token rtok = Advance();
+      if (rtok.Is(TokenKind::kKwEnum)) {
+        restriction = TypeParamRestriction::kEnum;
+      } else if (rtok.Is(TokenKind::kKwStruct)) {
+        restriction = TypeParamRestriction::kStruct;
+      } else if (rtok.Is(TokenKind::kKwUnion)) {
+        restriction = TypeParamRestriction::kUnion;
+      } else {
+        restriction = TypeParamRestriction::kClass;
+      }
     }
     do {
       const SourceLoc loc = Peek().loc;
@@ -26,10 +42,12 @@ Status Parser::ParseParamStmt(std::vector<ModuleItem>& items) {
       ParamDecl p;
       p.is_localparam = is_local;
       p.is_type_param = true;
+      p.type_restriction = restriction;
       p.name = std::move(name);
       p.loc = loc;
       if (Match(TokenKind::kAssign)) {
         SV_ASSIGN_OR_RETURN(p.type, ParseDataType());
+        p.has_default_type = true;
       }
       items.push_back(ModuleItem{.node = std::move(p), .loc = loc});
     } while (Match(TokenKind::kComma));
@@ -68,6 +86,8 @@ Status Parser::ParseTypedefDecl(std::vector<ModuleItem>& items) {
   // Forward typedef: `typedef class Foo;`, `typedef interface class Foo;`, `typedef struct Foo;`
   if (Check(TokenKind::kKwInterface) && Peek(1).Is(TokenKind::kKwClass) &&
       Peek(2).Is(TokenKind::kIdent) && Peek(3).Is(TokenKind::kSemicolon)) {
+    SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2012InterfaceClass,
+                                      "'typedef interface class' declaration", Peek().loc));
     Advance();
     Advance();
     Advance();
@@ -113,6 +133,58 @@ Status Parser::ParseImportDecl(std::vector<ModuleItem>& items) {
     });
   } while (Match(TokenKind::kComma));
   SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+  return OkStatus();
+}
+
+Status Parser::ParsePackageExportDecl(std::vector<ModuleItem>& items) {
+  SV_RETURN_IF_ERROR(
+      RequireFeature(LrmFeature::kSv2009PackageExport, "package 'export' declaration", Peek().loc));
+  const Token kw = Advance();  // 'export'
+  do {
+    const SourceLoc item_loc = Peek().loc;
+    if (Match(TokenKind::kStar)) {
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kDoubleColon, "'::'"));
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kStar, "'*'"));
+      items.push_back(ModuleItem{
+          .node = PackageExportDecl{.package_name = "*", .symbol_name = "*", .loc = item_loc},
+          .loc = kw.loc,
+      });
+    } else {
+      SV_ASSIGN_OR_RETURN(std::string pkg, ExpectIdent("exported package name"));
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kDoubleColon, "'::'"));
+      std::string sym;
+      if (Match(TokenKind::kStar)) {
+        sym = "*";
+      } else {
+        SV_ASSIGN_OR_RETURN(sym, ExpectIdent("exported symbol name"));
+      }
+      items.push_back(ModuleItem{
+          .node =
+              PackageExportDecl{
+                  .package_name = std::move(pkg), .symbol_name = std::move(sym), .loc = item_loc},
+          .loc = kw.loc,
+      });
+    }
+  } while (Match(TokenKind::kComma));
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+  return OkStatus();
+}
+
+Status Parser::ParseAliasDecl(std::vector<ModuleItem>& items) {
+  SV_RETURN_IF_ERROR(
+      RequireFeature(LrmFeature::kSv2005NetAlias, "net 'alias' declaration", Peek().loc));
+  const Token kw = Advance();  // 'alias'
+  AliasDecl ad;
+  ad.loc = kw.loc;
+  SV_ASSIGN_OR_RETURN(ExprPtr first, ParseExpr());
+  ad.nets.push_back(std::move(first));
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kAssign, "'=' in net alias declaration"));
+  do {
+    SV_ASSIGN_OR_RETURN(ExprPtr net, ParseExpr());
+    ad.nets.push_back(std::move(net));
+  } while (Match(TokenKind::kAssign));
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+  items.push_back(ModuleItem{.node = std::move(ad), .loc = kw.loc});
   return OkStatus();
 }
 
@@ -497,6 +569,10 @@ Status Parser::ParseVarDeclListInto(std::vector<ModuleItem>& items) {
   return OkStatus();
 }
 
+Status Parser::ParseLocalVarDeclList(CompactVector<VarDecl>& out) {
+  return ParseLocalVarDeclList(out.MutableVec());
+}
+
 Status Parser::ParseLocalVarDeclList(std::vector<VarDecl>& out) {
   bool is_static = false;
   bool is_automatic = false;
@@ -605,6 +681,8 @@ Result<DataType> Parser::ParseDataType() {
     return dt;
   }
   if (CheckIdentKw("interconnect")) {
+    SV_RETURN_IF_ERROR(
+        RequireFeature(LrmFeature::kSv2012NettypeInterconnect, "'interconnect' net", Peek().loc));
     const SourceLoc iloc = Advance().loc;
     dt.kind = BaseTypeKind::kLogic;
     dt.net_kind = NetKind::kInterconnect;
@@ -867,6 +945,12 @@ Result<DataType> Parser::ParseDataType() {
         break;
       }
       dt.type_name = std::move(cur);
+      if ((dt.package_name == "std" && dt.type_name == "weak_reference") ||
+          (dt.package_name.empty() && dt.type_name == "weak_reference" &&
+           !dt.class_param_args.empty())) {
+        SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2023WeakReference,
+                                          "'weak_reference' built-in class", dt.loc));
+      }
       // Optional interface modport `bus_if.master`.
       if (Match(TokenKind::kDot)) {
         SV_ASSIGN_OR_RETURN(dt.modport_name, ExpectIdent("modport name"));
@@ -893,9 +977,17 @@ void Parser::ParseOptionalSigning(DataType& dt) noexcept {
   }
 }
 
-Status Parser::ParsePackedDims(std::vector<RangeDim>& dims) {
+Status Parser::ParsePackedDims(CompactVector<RangeDim>& dims) {
   while (Check(TokenKind::kLBracket)) {
     SV_ASSIGN_OR_RETURN(RangeDim d, ParseSingleDim(/*allow_assoc=*/false));
+    dims.push_back(std::move(d));
+  }
+  return OkStatus();
+}
+
+Status Parser::ParseUnpackedDims(CompactVector<RangeDim>& dims) {
+  while (Check(TokenKind::kLBracket)) {
+    SV_ASSIGN_OR_RETURN(RangeDim d, ParseSingleDim(/*allow_assoc=*/true));
     dims.push_back(std::move(d));
   }
   return OkStatus();

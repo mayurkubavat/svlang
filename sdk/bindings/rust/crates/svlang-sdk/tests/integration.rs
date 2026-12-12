@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use svlang_sdk::{
-    abi_version, capabilities, inspect_svdb_json, sys, AtomicChange, Durability, Graph, GraphView, Host,
-    PluginDescriptor, Registry, SdkError,
+    abi_version, analysis_flags, capabilities, inspect_svdb_json, sys, AtomicChange, Durability, Graph, GraphView,
+    Host, PluginDescriptor, Registry, SdkError,
 };
 
 const MULTI_DOMAIN_SV: &str = r#"
@@ -52,8 +52,8 @@ SC_MODULE(DmaEngine) {
 "#;
 
 #[test]
-fn abi_version_is_1_1() {
-    assert_eq!(abi_version(), (1, 1));
+fn abi_version_is_1_2() {
+    assert_eq!(abi_version(), (1, 2));
     assert_eq!(abi_version(), (sys::SVSDK_ABI_VERSION_MAJOR, sys::SVSDK_ABI_VERSION_MINOR));
 }
 
@@ -484,4 +484,254 @@ fn parse_elab_plugin_abi_validation_and_panic_containment() {
         reg.run_passes(&mut graph).expect_err("panicking pass must map to SdkError::Internal instead of unwinding");
     assert!(matches!(pass_err, SdkError::Internal(_)));
     assert_eq!(pass_err.code(), sys::SVSDK_ERR_INTERNAL);
+}
+
+#[test]
+fn v12_include_dir_define_and_filelist() {
+    // 1. In-memory VFS add_include_dir + add_define.
+    let mut host = Host::new().expect("create host");
+    host.set_file("inc/defs.svh", "`define DATA_W 12\n", Durability::High).expect("set header");
+    host.set_file(
+        "rtl/inc_top.sv",
+        "`include \"defs.svh\"\n\
+         module inc_top(\n\
+           input  logic [`DATA_W-1:0] a,\n\
+           output logic [`DATA_W-1:0] y\n\
+         );\n\
+         `ifdef INVERT_OUT\n\
+           assign y = ~a;\n\
+         `else\n\
+           assign y = a;\n\
+         `endif\n\
+         endmodule\n",
+        Durability::Low,
+    )
+    .expect("set rtl");
+    host.add_include_dir("inc").expect("add_include_dir");
+    host.add_define("INVERT_OUT", None).expect("add_define bare");
+    host.add_define("EXTRA_DEF", Some("1")).expect("add_define value");
+
+    let snap = host.take_snapshot().expect("take snapshot");
+    let graph = snap.build_graph(Some("inc_top")).expect("build graph with include + define");
+    let table = graph.export_entities_arrow().expect("arrow export");
+    let y_row = table.rows().find(|r| r.path == "/inc_top/y").expect("find /inc_top/y");
+    assert_eq!(y_row.width, 12);
+
+    // 2. On-disk -F filelist with +incdir+, +define+, and package ordering.
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).expect("system time").as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!("svlang_rust_v12_fl_{}_{}", std::process::id(), nonce));
+    let inc_dir = tmp_dir.join("inc");
+    let rtl_dir = tmp_dir.join("rtl");
+    fs::create_dir_all(&inc_dir).expect("mkdir inc");
+    fs::create_dir_all(&rtl_dir).expect("mkdir rtl");
+
+    fs::write(inc_dir.join("bus_cfg.svh"), "`define BUS_BITS 16\n").expect("write hdr");
+    fs::write(
+        rtl_dir.join("z_types_pkg.sv"),
+        "`include \"bus_cfg.svh\"\n\
+         package z_types_pkg;\n\
+           typedef logic [`BUS_BITS-1:0] word_t;\n\
+         endpackage\n",
+    )
+    .expect("write pkg");
+    fs::write(
+        rtl_dir.join("a_top.sv"),
+        "module a_top(\n\
+           input  z_types_pkg::word_t din,\n\
+           output z_types_pkg::word_t dout\n\
+         );\n\
+         `ifdef ENABLE_ADD\n\
+           assign dout = din + 16'd1;\n\
+         `else\n\
+           assign dout = din;\n\
+         `endif\n\
+         endmodule\n",
+    )
+    .expect("write top");
+    let fl_path = tmp_dir.join("design.f");
+    fs::write(&fl_path, "+incdir+inc\n+define+ENABLE_ADD=1\nrtl/z_types_pkg.sv\nrtl/a_top.sv\n").expect("write .f");
+
+    let mut fl_host = Host::new().expect("create fl_host");
+    fl_host.load_filelist(&fl_path, true).expect("load_filelist");
+    let fl_snap = fl_host.take_snapshot().expect("fl_snap");
+    let fl_graph = fl_snap.build_graph(Some("a_top")).expect("build fl_graph");
+    let fl_table = fl_graph.export_entities_arrow().expect("fl arrow");
+    let dout_row = fl_table.rows().find(|r| r.path == "/a_top/dout").expect("find /a_top/dout");
+    assert_eq!(dout_row.width, 16);
+
+    let missing_err =
+        fl_host.load_filelist(tmp_dir.join("no_such.f"), true).expect_err("missing filelist must fail");
+    assert!(matches!(missing_err, SdkError::NotFound(_)));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v12_run_analysis_json_flags_and_cancellation() {
+    const ANALYSIS_SV: &str = r#"
+module anl_top(
+  input  logic        clk,
+  input  logic        sel,
+  input  logic [1:0]  mode,
+  input  logic [15:0] a,
+  output logic [15:0] conflict_bus,
+  output logic        latched_y,
+  output logic        case_y
+);
+  always_comb conflict_bus[11:0] = a[11:0];
+  always_comb conflict_bus[15:8] = a[15:8];
+
+  always_comb begin
+    if (sel) latched_y = a[0];
+  end
+
+  always_comb begin
+    unique casez (mode)
+      2'b1?: case_y = 1'b1;
+      2'b10: case_y = 1'b0;
+    endcase
+  end
+
+  assert property (@(posedge clk) sel == sel);
+endmodule
+"#;
+
+    let mut host = Host::new().expect("create host");
+    host.set_file("rtl/anl_top.sv", ANALYSIS_SV, Durability::Low).expect("set analysis sv");
+    let snap = host.take_snapshot().expect("take snapshot");
+
+    let full_json = snap.run_analysis_json(Some("anl_top"), analysis_flags::ALL, 2).expect("run_analysis_json");
+    assert!(full_json.contains("\"instances_analyzed\":1"), "unexpected analysis JSON: {full_json}");
+    assert!(full_json.contains("\"ANL-DRV-001\""), "missing ANL-DRV-001: {full_json}");
+    assert!(full_json.contains("\"ANL-LAT-001\""), "missing ANL-LAT-001: {full_json}");
+    assert!(full_json.contains("\"ANL-CAS-001\""), "missing ANL-CAS-001: {full_json}");
+    assert!(full_json.contains("\"ANL-CAS-002\""), "missing ANL-CAS-002: {full_json}");
+    assert!(full_json.contains("IEEE 1800-2023"), "missing IEEE 1800-2023 clause: {full_json}");
+
+    let drv_only = snap
+        .run_analysis_json(Some("anl_top"), analysis_flags::DRIVER_TRACKING, 1)
+        .expect("run driver-only analysis");
+    assert!(drv_only.contains("\"ANL-DRV-001\""));
+    assert!(!drv_only.contains("\"ANL-LAT-001\""));
+    assert!(!drv_only.contains("\"ANL-CAS-001\""));
+
+    // Mutating host cancels snapshot and makes run_analysis_json return Cancelled.
+    host.set_file("rtl/anl_top.sv", "module anl_top(input logic a); endmodule\n", Durability::Low)
+        .expect("supersede snapshot");
+    let cancel_err = snap
+        .run_analysis_json(Some("anl_top"), analysis_flags::ALL, 0)
+        .expect_err("cancelled snapshot must fail");
+    assert!(cancel_err.is_cancelled());
+    assert_eq!(cancel_err.code(), sys::SVSDK_ERR_CANCELLED);
+}
+
+#[test]
+fn v12_multi_domain_loaders_and_validation_json() {
+    const SOC_SV: &str = r#"
+module blk_a(
+  input  logic [7:0] in_a,
+  output logic [7:0] out_a
+);
+  assign out_a = in_a;
+endmodule
+
+module blk_b(
+  input  logic [7:0] in_b,
+  output logic [7:0] out_b
+);
+  assign out_b = ~in_b;
+endmodule
+
+module md_top(
+  input  logic       clk,
+  input  logic [7:0] din,
+  output logic [7:0] dout
+);
+  logic [7:0] mid;
+  blk_a u_a(.in_a(din), .out_a(mid));
+  blk_b u_b(.in_b(mid), .out_b(dout));
+endmodule
+"#;
+
+    const CLEAN_UPF: &str = r#"
+upf_version 3.1
+create_supply_net VDD
+create_supply_net VSS
+create_power_domain PD_TOP -include_scope
+set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
+create_power_domain PD_A -elements {u_a}
+set_domain_supply_net PD_A -primary_power_net VDD -primary_ground_net VSS
+create_power_domain PD_B -elements {u_b}
+set_domain_supply_net PD_B -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso_top -domain PD_TOP -applies_to both -clamp_value 0 -isolation_signal iso_en
+set_isolation iso_a -domain PD_A -applies_to both -clamp_value 0 -isolation_signal iso_en
+set_isolation iso_b -domain PD_B -applies_to both -clamp_value 0 -isolation_signal iso_en
+"#;
+    const CLEAN_SDC: &str = "create_clock -name sys_clk -period 4.0 [get_ports clk]\n";
+    const CLEAN_RDL: &str = "addrmap csr_a { reg { field { sw = rw; } en[0]; } CTRL @ 0x0; };\n";
+    const CLEAN_IPXACT: &str = "<ipxact:memoryMap><ipxact:name>csr_b</ipxact:name>\
+        <ipxact:addressBlock><ipxact:name>blk</ipxact:name>\
+        <ipxact:baseAddress>0x100</ipxact:baseAddress><ipxact:width>32</ipxact:width>\
+        <ipxact:register><ipxact:name>STAT</ipxact:name>\
+        <ipxact:addressOffset>0x0</ipxact:addressOffset>\
+        <ipxact:field><ipxact:name>busy</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset>\
+        <ipxact:bitWidth>1</ipxact:bitWidth></ipxact:field>\
+        </ipxact:register></ipxact:addressBlock></ipxact:memoryMap>";
+
+    // 1. Clean multi-domain load & validation.
+    let mut host = Host::new().expect("create host");
+    host.set_file("rtl/md_top.sv", SOC_SV, Durability::Low).expect("set sv");
+    let snap = host.take_snapshot().expect("take snap");
+    let mut graph = snap.build_graph(Some("md_top")).expect("build graph");
+
+    graph.load_upf(CLEAN_UPF).expect("load_upf");
+    graph.load_sdc(CLEAN_SDC, Some("func")).expect("load_sdc");
+    graph.load_rdl(CLEAN_RDL).expect("load_rdl");
+    graph.load_ipxact(CLEAN_IPXACT).expect("load_ipxact");
+
+    let clk_id = graph.find_entity("/md_top/clk").expect("find clk").expect("/md_top/clk exists");
+    let sdc_explain = graph.explain_overlay_json(clk_id, "sdc.clock:func", "period_ns").expect("explain sdc");
+    assert!(sdc_explain.contains('4'), "expected period 4 in SDC overlay: {sdc_explain}");
+
+    let clean_val = graph.validate_multi_domain_json().expect("validate_multi_domain_json clean");
+    assert!(clean_val.contains("\"ok\":true"), "expected ok:true in clean validation: {clean_val}");
+    assert!(clean_val.contains("\"error_count\":0"));
+    assert!(clean_val.contains("\"power_intents_loaded\":1"));
+    assert!(clean_val.contains("\"sdc_modes_loaded\":1"));
+    assert!(clean_val.contains("\"rdl_maps_loaded\":2"));
+
+    // 2. Multi-domain violations across UPF, CPF, SDC, and colliding RDL maps.
+    let mut bad_graph = snap.build_graph(Some("md_top")).expect("build bad_graph");
+    const BAD_UPF: &str = r#"
+upf_version 3.1
+create_supply_net VDD
+create_supply_net VDD_SW
+create_supply_net VSS
+create_power_domain PD_TOP -include_scope
+set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
+create_power_domain PD_A -elements {u_a}
+set_domain_supply_net PD_A -primary_power_net VDD_SW -primary_ground_net VSS
+create_power_domain PD_B -elements {u_b}
+set_domain_supply_net PD_B -primary_power_net VDD -primary_ground_net VSS
+create_power_switch sw_a -domain PD_A -input_supply_port {in VDD} -output_supply_port {out VDD_SW} -control_port {ctrl pwr_en}
+add_pst_state S_ORPHAN -pst NO_SUCH_PST -state {ON}
+"#;
+    const SAMPLE_CPF: &str = "set_cpf_version 2.0\ncreate_power_domain -name PD_CPF_AUX -default\n";
+    const BAD_SDC: &str = "create_clock -name ghost_clk -period 10.0 [get_ports no_such_port]\n";
+    const RDL_1: &str = "addrmap m1 { reg { field { sw = rw; } f0[0]; } R0 @ 0x0; };\n";
+    const RDL_2: &str = "addrmap m2 { reg { field { sw = rw; } f1[0]; } R1 @ 0x0; };\n";
+
+    bad_graph.load_upf(BAD_UPF).expect("load bad UPF");
+    bad_graph.load_cpf(SAMPLE_CPF).expect("load CPF");
+    bad_graph.load_sdc(BAD_SDC, Some("scan")).expect("load bad SDC");
+    bad_graph.load_rdl(RDL_1).expect("load RDL 1");
+    bad_graph.load_rdl(RDL_2).expect("load RDL 2");
+
+    let bad_val = bad_graph.validate_multi_domain_json().expect("validate_multi_domain_json bad");
+    assert!(bad_val.contains("\"ok\":false"), "expected ok:false: {bad_val}");
+    assert!(bad_val.contains("\"LP-ISO-001\""), "missing LP-ISO-001: {bad_val}");
+    assert!(bad_val.contains("\"LP-PST-004\""), "missing LP-PST-004: {bad_val}");
+    assert!(bad_val.contains("\"MD-PWR-ISO-001\""), "missing MD-PWR-ISO-001: {bad_val}");
+    assert!(bad_val.contains("\"MD-SDC-TGT-001\""), "missing MD-SDC-TGT-001: {bad_val}");
+    assert!(bad_val.contains("\"MD-RDL-OVL-002\""), "missing MD-RDL-OVL-002: {bad_val}");
 }

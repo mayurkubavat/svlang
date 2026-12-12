@@ -99,14 +99,9 @@ endmodule
   TEST_CHECK(rt_nl->ports.size() == nl->ports.size());
   TEST_CHECK(rt_nl->states.size() == nl->states.size());
   if (!rt_nl->states.empty()) {
-    TEST_CHECK(rt_nl->states[0].clock.has_value());
-    if (rt_nl->states[0].clock.has_value()) {
-      TEST_CHECK(rt_nl->states[0].clock->edge == sv::ir_rtl::Edge::kPosedge);
-    }
-    TEST_CHECK(rt_nl->states[0].async_reset.has_value());
-    if (rt_nl->states[0].async_reset.has_value()) {
-      TEST_CHECK(!rt_nl->states[0].async_reset->active_high);
-    }
+    const auto& st0 = rt_nl->states[0];
+    TEST_CHECK(st0.clock.has_value() && st0.clock->edge == sv::ir_rtl::Edge::kPosedge);
+    TEST_CHECK(st0.async_reset.has_value() && !st0.async_reset->active_high);
   }
 
   // Emit SystemVerilog from the round-tripped Netlist and verify it re-parses cleanly!

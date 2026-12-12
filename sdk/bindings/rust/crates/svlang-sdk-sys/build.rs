@@ -63,6 +63,9 @@ fn resolve_lib_dir(manifest_dir: &Path, target_os: &str) -> PathBuf {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SVLANG_SDK_LIB_DIR");
+    if env::var_os("DOCS_RS").is_some() {
+        return;
+    }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set by Cargo"));
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

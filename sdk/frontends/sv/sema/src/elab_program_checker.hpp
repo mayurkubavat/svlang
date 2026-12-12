@@ -14,4 +14,8 @@ using sv::syntax::NetKind;
 /// - Defaults directionless `checker` formal ports to `PortDir::kInput`.
 Status NormalizeProgramAndCheckerInstance(const ModuleDecl& mod, ElaboratedInstance& out);
 
+/// Normalizes elaborated `program` (§24) and `checker` (§17) metadata on a
+/// `CanonicalInstanceBody` Flyweight before caching.
+Status NormalizeProgramAndCheckerBody(const ModuleDecl& mod, CanonicalInstanceBody& body);
+
 }  // namespace sv::sema::detail

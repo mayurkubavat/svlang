@@ -2,10 +2,11 @@
 // sv/base/epoch_arena.hpp — Snapshot-Scoped Epoch Arena (Zero Immortal Leaks)
 // =============================================================================
 //
-// Unlike immortal compiler contexts (e.g. MLIRContext) that retain interned
-// nodes for the lifetime of an LSP/MCP daemon, `EpochArena` binds an `Arena`
-// to a refcounted snapshot epoch. Once the last reader referencing an epoch
-// finishes, its slabs are reclaimed immediately in O(1).
+// `EpochArena` implements snapshot-scoped epoch reclamation by binding a
+// region/arena allocator to a refcounted generation-tagged snapshot epoch.
+// Long-lived interactive daemons (LSP/MCP) never retain stale interned nodes
+// across edits: once the last reader referencing an epoch finishes, its memory
+// slabs are reclaimed immediately in O(1).
 // =============================================================================
 
 #pragma once

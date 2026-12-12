@@ -18,5 +18,5 @@ target_sources(
            include/sv/ir_rtl/netlist.hpp
            include/sv/ir_rtl/pass_manager.hpp)
 
-target_link_libraries(sv_ir_rtl PUBLIC sv::sema sv::syntax sv::base)
+target_link_libraries(sv_ir_rtl PUBLIC sv::sema)
 svlang_apply_strict_cxx(sv_ir_rtl)

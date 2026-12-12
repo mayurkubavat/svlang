@@ -51,6 +51,109 @@ std::optional<int64_t> TryEvalSimpleIntLiteral(const syntax::Expr& expr) noexcep
   return std::nullopt;
 }
 
+/// Builds the IEEE 1800-2023 built-in `std` package AST (§6.16/§8.31/§9.7/§15.3/§15.4/§18.12).
+[[nodiscard]] const syntax::PackageDecl& GetBuiltinStdPackageDecl() {
+  static const syntax::PackageDecl kStdPkg = [] {
+    using namespace syntax;
+    auto make_dt = [](BaseTypeKind kind, std::string tname = {}) {
+      DataType dt;
+      dt.kind = kind;
+      dt.is_signed = (kind == BaseTypeKind::kInt || kind == BaseTypeKind::kLongint ||
+                      kind == BaseTypeKind::kShortint || kind == BaseTypeKind::kByte);
+      if (!tname.empty()) {
+        dt.type_name = std::move(tname);
+      }
+      return dt;
+    };
+    auto make_method = [&](std::string name, DataType ret, bool is_task = false,
+                           bool is_static = false) {
+      SubprogramDecl sub;
+      sub.name = std::move(name);
+      sub.return_type = std::move(ret);
+      sub.is_task = is_task;
+      sub.is_static = is_static;
+      return sub;
+    };
+
+    PackageDecl pkg;
+    pkg.name = "std";
+
+    // `std::randomize(...)` (§18.12)
+    pkg.items.push_back(ModuleItem{
+        .node = make_method("randomize", make_dt(BaseTypeKind::kInt)),
+    });
+
+    // `std::process` (§9.7)
+    {
+      ClassDecl proc;
+      proc.name = "process";
+      proc.methods.push_back(
+          make_method("self", make_dt(BaseTypeKind::kNamed, "process"), false, true));
+      proc.methods.push_back(make_method("status", make_dt(BaseTypeKind::kInt)));
+      proc.methods.push_back(make_method("kill", make_dt(BaseTypeKind::kVoid)));
+      proc.methods.push_back(make_method("await", make_dt(BaseTypeKind::kVoid), true));
+      proc.methods.push_back(make_method("suspend", make_dt(BaseTypeKind::kVoid)));
+      proc.methods.push_back(make_method("resume", make_dt(BaseTypeKind::kVoid)));
+      proc.methods.push_back(make_method("srandom", make_dt(BaseTypeKind::kVoid)));
+      proc.methods.push_back(make_method("get_randstate", make_dt(BaseTypeKind::kString)));
+      proc.methods.push_back(make_method("set_randstate", make_dt(BaseTypeKind::kVoid)));
+      pkg.items.push_back(ModuleItem{.node = std::move(proc)});
+    }
+
+    // `std::semaphore` (§15.3)
+    {
+      ClassDecl sem;
+      sem.name = "semaphore";
+      sem.methods.push_back(make_method("new", make_dt(BaseTypeKind::kVoid)));
+      sem.methods.push_back(make_method("put", make_dt(BaseTypeKind::kVoid)));
+      sem.methods.push_back(make_method("get", make_dt(BaseTypeKind::kVoid), true));
+      sem.methods.push_back(make_method("try_get", make_dt(BaseTypeKind::kInt)));
+      pkg.items.push_back(ModuleItem{.node = std::move(sem)});
+    }
+
+    // `std::mailbox #(type T = int)` (§15.4)
+    {
+      ClassDecl mb;
+      mb.name = "mailbox";
+      ParamDecl tp;
+      tp.is_type_param = true;
+      tp.has_default_type = true;
+      tp.name = "T";
+      tp.type = make_dt(BaseTypeKind::kInt);
+      mb.params.push_back(std::move(tp));
+      mb.methods.push_back(make_method("new", make_dt(BaseTypeKind::kVoid)));
+      mb.methods.push_back(make_method("num", make_dt(BaseTypeKind::kInt)));
+      mb.methods.push_back(make_method("put", make_dt(BaseTypeKind::kVoid), true));
+      mb.methods.push_back(make_method("try_put", make_dt(BaseTypeKind::kInt)));
+      mb.methods.push_back(make_method("get", make_dt(BaseTypeKind::kVoid), true));
+      mb.methods.push_back(make_method("try_get", make_dt(BaseTypeKind::kInt)));
+      mb.methods.push_back(make_method("peek", make_dt(BaseTypeKind::kVoid), true));
+      mb.methods.push_back(make_method("try_peek", make_dt(BaseTypeKind::kInt)));
+      pkg.items.push_back(ModuleItem{.node = std::move(mb)});
+    }
+
+    // `std::weak_reference #(type T = int)` (IEEE 1800-2023 §8.31)
+    {
+      ClassDecl wr;
+      wr.name = "weak_reference";
+      ParamDecl tp;
+      tp.is_type_param = true;
+      tp.has_default_type = true;
+      tp.name = "T";
+      tp.type = make_dt(BaseTypeKind::kInt);
+      wr.params.push_back(std::move(tp));
+      wr.methods.push_back(make_method("new", make_dt(BaseTypeKind::kVoid)));
+      wr.methods.push_back(make_method("get", make_dt(BaseTypeKind::kNamed, "T")));
+      wr.methods.push_back(make_method("clear", make_dt(BaseTypeKind::kVoid)));
+      wr.methods.push_back(make_method("get_id", make_dt(BaseTypeKind::kLongint)));
+      pkg.items.push_back(ModuleItem{.node = std::move(wr)});
+    }
+
+    return pkg;
+  }();
+  return kStdPkg;
+}
+
 }  // namespace
 
 DesignIndex DesignIndex::Build(std::span<const syntax::CompilationUnit* const> units) {
@@ -67,6 +170,9 @@ DesignIndex DesignIndex::Build(std::span<const syntax::CompilationUnit* const> u
       idx.IndexModule(mod);
     }
     idx.IndexUnitItems(unit->unit_items);
+  }
+  if (!idx.packages_by_name_.contains("std")) {
+    idx.IndexPackage(GetBuiltinStdPackageDecl());
   }
 
   for (const syntax::CompilationUnit* unit : units) {
@@ -112,6 +218,11 @@ void DesignIndex::IndexPackage(const syntax::PackageDecl& pkg) {
 }
 
 void DesignIndex::IndexModule(const syntax::ModuleDecl& mod) {
+  if (mod.is_extern) {
+    if (const auto existing = modules_by_name_.find(mod.name); existing != modules_by_name_.end()) {
+      return;
+    }
+  }
   const auto mid = static_cast<uint32_t>(modules_.size());
   ModuleSymbol sym;
   sym.id = mid;
@@ -154,6 +265,11 @@ void DesignIndex::IndexItemListPass1(std::span<const syntax::ModuleItem> items,
               modules_[owner_id].imports.push_back(node);
             } else if (owner_kind == ScopeKind::kUnit) {
               unit_imports_.push_back(node);
+            }
+          } else if constexpr (std::is_same_v<T, syntax::PackageExportDecl>) {
+            if (owner_kind == ScopeKind::kPackage && owner_id < packages_.size()) {
+              packages_[owner_id].export_decls.push_back(node);
+              packages_[owner_id].exports.push_back(node.package_name + "::" + node.symbol_name);
             }
           } else if constexpr (std::is_same_v<T, syntax::TypedefDecl>) {
             (void)AddTypedef(node, owner_kind, owner_id, scope_prefix);

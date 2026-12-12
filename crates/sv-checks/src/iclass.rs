@@ -245,7 +245,74 @@ fn class_rules(cx: &Classes, ix: usize, t: &Tree, n: NodeId, out: &mut Vec<Diag>
     let interface = own.contains(&"interface");
     let cname = name_of(t, n);
     let my_params = params(t, n);
+    let extends_list = header_lists(t, n, "extends");
     let implements = header_lists(t, n, "implements");
+
+    if interface {
+        for m in t.children(n) {
+            match t.kind(m) {
+                DataDecl => out.push(Diag {
+                    tree: ix,
+                    node: m,
+                    message: format!("interface class '{cname}' cannot contain data members"),
+                }),
+                FunctionDecl | TaskDecl => out.push(Diag {
+                    tree: ix,
+                    node: m,
+                    message: format!("interface class '{cname}' methods must be pure virtual"),
+                }),
+                ConstraintDecl => out.push(Diag {
+                    tree: ix,
+                    node: m,
+                    message: format!("interface class '{cname}' cannot contain constraints"),
+                }),
+                CovergroupDecl => out.push(Diag {
+                    tree: ix,
+                    node: m,
+                    message: format!("interface class '{cname}' cannot contain covergroups"),
+                }),
+                MethodPrototype if !own_toks(t, m).contains(&"pure") => out.push(Diag {
+                    tree: ix,
+                    node: m,
+                    message: format!("interface class '{cname}' methods must be pure virtual"),
+                }),
+                _ => {}
+            }
+        }
+        if let Some(&d) = implements.first() {
+            out.push(Diag {
+                tree: ix,
+                node: d,
+                message: format!("interface class '{cname}' cannot use 'implements'"),
+            });
+        }
+        for &d in &extends_list {
+            let (name, _) = item(t, d);
+            if let Some(c) = cx.unique(&name) {
+                if !own_toks(&cx.trees[c.tree], c.node).contains(&"interface") {
+                    out.push(Diag {
+                        tree: ix,
+                        node: d,
+                        message: format!("interface class '{cname}' can only extend an interface class"),
+                    });
+                }
+            }
+        }
+    } else {
+        for &d in &extends_list {
+            let (name, _) = item(t, d);
+            if let Some(c) = cx.unique(&name) {
+                if own_toks(&cx.trees[c.tree], c.node).contains(&"interface") {
+                    out.push(Diag {
+                        tree: ix,
+                        node: d,
+                        message: format!("class '{cname}' cannot extend interface class '{name}'; use 'implements'"),
+                    });
+                }
+            }
+        }
+    }
+
     for &d in &implements {
         let (name, _) = item(t, d);
         if my_params.iter().any(|(p, ty, _)| *ty && *p == name) {
@@ -258,6 +325,13 @@ fn class_rules(cx: &Classes, ix: usize, t: &Tree, n: NodeId, out: &mut Vec<Diag>
         }
         // Defined after this class, with only a forward typedef before it.
         if let Some(c) = cx.unique(&name) {
+            if !interface && !own_toks(&cx.trees[c.tree], c.node).contains(&"interface") {
+                out.push(Diag {
+                    tree: ix,
+                    node: d,
+                    message: format!("class '{cname}' can only implement an interface class, not '{name}'"),
+                });
+            }
             if c.tree == ix && t.token_bounds(c.node).map(|b| b.0) > t.token_bounds(n).map(|b| b.0) {
                 out.push(Diag {
                     tree: ix,
@@ -268,7 +342,7 @@ fn class_rules(cx: &Classes, ix: usize, t: &Tree, n: NodeId, out: &mut Vec<Diag>
         }
     }
     // What the implemented (or, for an interface class, extended) classes bring.
-    let bases = if interface { header_lists(t, n, "extends") } else { implements };
+    let bases = if interface { extends_list } else { implements };
     if bases.len() < 2 {
         return;
     }

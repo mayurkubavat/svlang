@@ -372,10 +372,49 @@ const SubprogramSymbol* DesignIndex::FindMethodOverrideBase(uint32_t class_id,
   return nullptr;
 }
 
+ScopedSymbolResult DesignIndex::LookupDirectInPackageRec(uint32_t package_id, std::string_view name,
+                                                         std::vector<uint32_t>& visited) const {
+  const PackageSymbol* pkg = GetPackage(package_id);
+  if (pkg == nullptr) {
+    return {};
+  }
+  for (const uint32_t seen_id : visited) {
+    if (seen_id == package_id) {
+      return {};
+    }
+  }
+  visited.push_back(package_id);
+  if (ScopedSymbolResult direct = LookupInScopeLike(*this, *pkg, name); direct) {
+    return direct;
+  }
+  // IEEE 1800-2009 §26.6 package export resolution (`export pkg::sym;`, `export pkg::*;`,
+  // `export *::*;`).
+  for (const syntax::PackageExportDecl& exp : pkg->export_decls) {
+    if (exp.package_name == "*" && exp.symbol_name == "*") {
+      for (const syntax::ImportDecl& imp : pkg->imports) {
+        if (imp.symbol_name == "*" || imp.symbol_name == name) {
+          if (const PackageSymbol* imp_pkg = FindPackage(imp.package_name); imp_pkg != nullptr) {
+            if (ScopedSymbolResult r = LookupDirectInPackageRec(imp_pkg->id, name, visited); r) {
+              return r;
+            }
+          }
+        }
+      }
+    } else if (exp.symbol_name == "*" || exp.symbol_name == name) {
+      if (const PackageSymbol* exp_pkg = FindPackage(exp.package_name); exp_pkg != nullptr) {
+        if (ScopedSymbolResult r = LookupDirectInPackageRec(exp_pkg->id, name, visited); r) {
+          return r;
+        }
+      }
+    }
+  }
+  return {};
+}
+
 ScopedSymbolResult DesignIndex::LookupDirectInPackage(uint32_t package_id,
                                                       std::string_view name) const {
-  const PackageSymbol* pkg = GetPackage(package_id);
-  return pkg != nullptr ? LookupInScopeLike(*this, *pkg, name) : ScopedSymbolResult{};
+  std::vector<uint32_t> visited;
+  return LookupDirectInPackageRec(package_id, name, visited);
 }
 
 ScopedSymbolResult DesignIndex::LookupDirectInModule(uint32_t module_id,
@@ -496,6 +535,14 @@ ScopedSymbolResult DesignIndex::LookupVisibleSymbol(std::string_view name,
   }
   if (const ModuleSymbol* mod = FindModule(name); mod != nullptr) {
     return {.kind = ScopedSymbolResult::Kind::kModule, .symbol_id = mod->id, .module_sym = mod};
+  }
+  // IEEE 1800-2023 §26.7: built-in `std` package classes are implicitly visible unless shadowed.
+  if (name == "process" || name == "semaphore" || name == "mailbox" || name == "weak_reference") {
+    if (const PackageSymbol* std_pkg = FindPackage("std"); std_pkg != nullptr) {
+      if (ScopedSymbolResult r = LookupDirectInPackage(std_pkg->id, name); r) {
+        return r;
+      }
+    }
   }
   return {};
 }

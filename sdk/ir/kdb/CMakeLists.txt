@@ -12,11 +12,6 @@ target_sources(sv_kdb
       include/sv/kdb/kdb.hpp
 )
 
-target_link_libraries(sv_kdb
-  PUBLIC
-    sv::ir_power
-    sv::ir_rtl
-    sv::base
-)
+target_link_libraries(sv_kdb PUBLIC sv::ir_power)
 
 svlang_apply_strict_cxx(sv_kdb)

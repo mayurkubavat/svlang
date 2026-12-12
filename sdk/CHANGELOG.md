@@ -4,6 +4,12 @@ All notable changes to `svlang-sdk` (`sdk/`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `svlang-sdk` adheres to semantic versioning for CMake packages (`svlang-sdk`, `svlang`) and the frozen C11 ABI (`SVSDK_ABI_VERSION_MAJOR.MINOR`).
 
+## [0.10.0] — 2026-12-12
+
+- **Table-Driven `EditionPolicy` & Compile-Time Retirement (`sv::syntax`, `sv::sema`):** Added `sv/syntax/edition.hpp` (`EditionDescriptor`, `LrmFeature`, `EditionPolicy`, `-DSVLANG_MIN_IEEE_EDITION=1364..2023`), per-edition `` `begin_keywords `` keyword delta tables, and clause-indexed diagnostics `E3017`–`E3022`.
+- **IEEE 1800-2005 through 1800-2023 Completeness (`sv::syntax`, `sv::sema`):** Added net `alias`, `extern module/interface/program`, `local`/`protected` access control (`E3020`), built-in `std` package, `` `default_nettype none `` (`E3018`), transitive `package export`, `unique0 if`, `default disable iff`, SVA `sequence`/`property`/`local`/default formals, `$inferred_clock`/`$inferred_disable`, full `interface class`/`implements` conformance (`E3019`), `weak_reference#(T)`, `array::map` + `*_index`, semantic `type(x)==type(y)` & `type(expr)`, restricted type parameters (`E3021`), active-branch elaboration severity tasks (`E3022`), `$typename`, and bit-query const-eval (`$countones`/`$countbits`/`$onehot`/`$onehot0`/`$isunknown`).
+- **Concurrency, Memory, `sv::analysis`, Rewriter & C11 ABI v1.2:** Added `sv::WorkPool`, AST compaction, Flyweight `CanonicalInstanceBody`, Layer 1.5 `sv::analysis`, lossless `Rewriter`, 33-mutation differential incremental soundness verification, 10 new C11 ABI v1.2 functions with C++/Python/Rust/TypeScript bindings, and strict zero-warning hygiene (`LINKER:-fatal_warnings`, `clang-tidy` `WarningsAsErrors='*'`).
+
 ## [0.9.2] — 2026-12-11
 
 - Version sync with `svlang` `0.9.2` ecosystem release (zero C++23 SDK / C11 ABI v1.1 changes).

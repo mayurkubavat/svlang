@@ -1,14 +1,21 @@
-"""High-level context-managed Python facade over the frozen svlang C11 ABI v1.1."""
+"""High-level context-managed Python facade over the frozen svlang C11 ABI v1.2."""
 
 from __future__ import annotations
 
 import ctypes
 import json
 import os
-from enum import IntEnum
+from enum import IntEnum, IntFlag
 from typing import Any, Optional, Union
 
 from ._ffi import (
+    SVSDK_ANALYSIS_ALL,
+    SVSDK_ANALYSIS_ALLOW_INITIAL_OVERLAY,
+    SVSDK_ANALYSIS_ASSERTION_AND_COMPARE,
+    SVSDK_ANALYSIS_CASE_DECISION,
+    SVSDK_ANALYSIS_DRIVER_TRACKING,
+    SVSDK_ANALYSIS_FOUR_STATE_CASE_COVERAGE,
+    SVSDK_ANALYSIS_LATCH_AND_DATAFLOW,
     SVSDK_DURABILITY_HIGH,
     SVSDK_DURABILITY_LOW,
     SVSDK_DURABILITY_MEDIUM,
@@ -48,6 +55,18 @@ class Durability(IntEnum):
     LOW = SVSDK_DURABILITY_LOW
     MEDIUM = SVSDK_DURABILITY_MEDIUM
     HIGH = SVSDK_DURABILITY_HIGH
+
+
+class AnalysisFlags(IntFlag):
+    """IEEE 1800-2023 static analysis pass bitmask (``enum svsdk_analysis_flag``)."""
+
+    ALL = SVSDK_ANALYSIS_ALL
+    DRIVER_TRACKING = SVSDK_ANALYSIS_DRIVER_TRACKING
+    LATCH_AND_DATAFLOW = SVSDK_ANALYSIS_LATCH_AND_DATAFLOW
+    CASE_DECISION = SVSDK_ANALYSIS_CASE_DECISION
+    ASSERTION_AND_COMPARE = SVSDK_ANALYSIS_ASSERTION_AND_COMPARE
+    FOUR_STATE_CASE_COVERAGE = SVSDK_ANALYSIS_FOUR_STATE_CASE_COVERAGE
+    ALLOW_INITIAL_OVERLAY = SVSDK_ANALYSIS_ALLOW_INITIAL_OVERLAY
 
 
 class SdkError(RuntimeError):
@@ -302,6 +321,65 @@ class Graph(_ManagedHandle):
             _check_status(self._lib, st, out_err)
         return _take_json(self._lib, out_json)
 
+    def load_upf(self, upf_text: str) -> None:
+        """Parse IEEE 1801 UPF power intent text and apply it as a graph overlay."""
+        out_err = ctypes.c_void_p()
+        st = self._lib.svsdk_graph_load_upf(
+            self._require_handle(), _encode_utf8(upf_text), ctypes.byref(out_err)
+        )
+        _check_status(self._lib, st, out_err)
+
+    def load_cpf(self, cpf_text: str) -> None:
+        """Parse CPF power intent text and apply it as a graph overlay."""
+        out_err = ctypes.c_void_p()
+        st = self._lib.svsdk_graph_load_cpf(
+            self._require_handle(), _encode_utf8(cpf_text), ctypes.byref(out_err)
+        )
+        _check_status(self._lib, st, out_err)
+
+    def load_sdc(
+        self, sdc_text: str, mode_name: Optional[str] = None
+    ) -> None:
+        """Parse SDC timing constraint text and apply it under ``mode_name``."""
+        out_err = ctypes.c_void_p()
+        mode_arg = _encode_utf8(mode_name) if mode_name is not None else None
+        st = self._lib.svsdk_graph_load_sdc(
+            self._require_handle(),
+            _encode_utf8(sdc_text),
+            mode_arg,
+            ctypes.byref(out_err),
+        )
+        _check_status(self._lib, st, out_err)
+
+    def load_rdl(self, rdl_text: str) -> None:
+        """Parse SystemRDL 2.0 register description text and ingest into the graph."""
+        out_err = ctypes.c_void_p()
+        st = self._lib.svsdk_graph_load_rdl(
+            self._require_handle(), _encode_utf8(rdl_text), ctypes.byref(out_err)
+        )
+        _check_status(self._lib, st, out_err)
+
+    def load_ipxact(self, xml_text: str) -> None:
+        """Parse IEEE 1685 IP-XACT XML register description and ingest into the graph."""
+        out_err = ctypes.c_void_p()
+        st = self._lib.svsdk_graph_load_ipxact(
+            self._require_handle(), _encode_utf8(xml_text), ctypes.byref(out_err)
+        )
+        _check_status(self._lib, st, out_err)
+
+    def validate_multi_domain(self) -> dict[str, Any]:
+        """Run unified multi-domain validation across RTL, UPF/CPF, SDC, and RDL/IP-XACT."""
+        out_json = ctypes.c_void_p()
+        out_err = ctypes.c_void_p()
+        st = self._lib.svsdk_graph_validate_multi_domain_json(
+            self._require_handle(), ctypes.byref(out_json), ctypes.byref(out_err)
+        )
+        if st != SVSDK_OK:
+            if out_json.value:
+                self._lib.svsdk_string_destroy(out_json.value)
+            _check_status(self._lib, st, out_err)
+        return _take_json(self._lib, out_json)
+
     def entities_arrow(self) -> ArrowEntityTable:
         """Export the entity table via the zero-copy Apache Arrow C Data Interface.
 
@@ -411,6 +489,30 @@ class Snapshot(_ManagedHandle):
             _check_status(self._lib, st, out_err)
         return _take_json(self._lib, out_json)
 
+    def run_analysis(
+        self,
+        top_module: Optional[str] = None,
+        flags: Union[AnalysisFlags, int] = AnalysisFlags.ALL,
+        worker_count: int = 0,
+    ) -> dict[str, Any]:
+        """Run IEEE 1800-2023 static analysis on this snapshot and return parsed findings."""
+        out_json = ctypes.c_void_p()
+        out_err = ctypes.c_void_p()
+        top_arg = _encode_utf8(top_module) if top_module is not None else None
+        st = self._lib.svsdk_snapshot_run_analysis_json(
+            self._require_handle(),
+            top_arg,
+            int(flags),
+            int(worker_count),
+            ctypes.byref(out_json),
+            ctypes.byref(out_err),
+        )
+        if st != SVSDK_OK:
+            if out_json.value:
+                self._lib.svsdk_string_destroy(out_json.value)
+            _check_status(self._lib, st, out_err)
+        return _take_json(self._lib, out_json)
+
 
 # ---------------------------------------------------------------------------
 # Incremental Analysis Host
@@ -455,6 +557,39 @@ class Host(_ManagedHandle):
         out_err = ctypes.c_void_p()
         st = self._lib.svsdk_host_remove_file(
             self._require_handle(), _encode_utf8(path), ctypes.byref(out_err)
+        )
+        _check_status(self._lib, st, out_err)
+
+    def add_include_dir(self, dir_path: PathLike) -> None:
+        """Add an include search directory to the host compilation context."""
+        out_err = ctypes.c_void_p()
+        st = self._lib.svsdk_host_add_include_dir(
+            self._require_handle(), _encode_path(dir_path), ctypes.byref(out_err)
+        )
+        _check_status(self._lib, st, out_err)
+
+    def add_define(self, name: str, value: Optional[str] = None) -> None:
+        """Define a preprocessor macro ``name`` (optionally with ``value``)."""
+        out_err = ctypes.c_void_p()
+        val_arg = _encode_utf8(value) if value is not None else None
+        st = self._lib.svsdk_host_add_define(
+            self._require_handle(),
+            _encode_utf8(name),
+            val_arg,
+            ctypes.byref(out_err),
+        )
+        _check_status(self._lib, st, out_err)
+
+    def load_filelist(
+        self, filelist_path: PathLike, relative_to_filelist: bool = False
+    ) -> None:
+        """Ingest a ``-f`` / ``-F`` filelist (files, ``+incdir+``, ``+define+``) into the host."""
+        out_err = ctypes.c_void_p()
+        st = self._lib.svsdk_host_load_filelist(
+            self._require_handle(),
+            _encode_path(filelist_path),
+            bool(relative_to_filelist),
+            ctypes.byref(out_err),
         )
         _check_status(self._lib, st, out_err)
 

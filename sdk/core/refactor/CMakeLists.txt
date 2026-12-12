@@ -12,11 +12,6 @@ target_sources(sv_refactor
       include/sv/refactor/atomic_change.hpp
 )
 
-target_link_libraries(sv_refactor
-  PUBLIC
-    sv::base
-    sv::syntax
-    sv::lint
-)
+target_link_libraries(sv_refactor PUBLIC sv::lint)
 
 svlang_apply_strict_cxx(sv_refactor)

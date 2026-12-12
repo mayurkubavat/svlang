@@ -30,6 +30,16 @@
       }
     },
     {
+      "name": "dev-tidy",
+      "displayName": "Debug + Incremental clang-tidy",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "SVLANG_ENABLE_CLANG_TIDY": "ON",
+        "SVLANG_VERIFY_INTERFACE_HEADER_SETS": "OFF"
+      }
+    },
+    {
       "name": "release",
       "displayName": "Release (-O3)",
       "inherits": "base",
@@ -58,6 +68,7 @@
   ],
   "buildPresets": [
     { "name": "dev", "configurePreset": "dev" },
+    { "name": "dev-tidy", "configurePreset": "dev-tidy" },
     { "name": "release", "configurePreset": "release" },
     { "name": "asan-ubsan", "configurePreset": "asan-ubsan" },
     { "name": "tsan", "configurePreset": "tsan" }
@@ -66,6 +77,11 @@
     {
       "name": "dev",
       "configurePreset": "dev",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "dev-tidy",
+      "configurePreset": "dev-tidy",
       "output": { "outputOnFailure": true }
     },
     {

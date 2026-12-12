@@ -6,7 +6,7 @@
 
 namespace sv::syntax::detail {
 
-Status Parser::ParseSvaSeqSteps(std::vector<SvaSeqStep>& out) {
+Status Parser::ParseSvaSeqSteps(CompactVector<SvaSeqStep>& out) {
   auto parse_one_step = [&](uint32_t min_d, uint32_t max_d, ExprPtr min_e,
                             ExprPtr max_e) -> Status {
     SV_ASSIGN_OR_RETURN(ExprPtr e, ParseExpr());
@@ -89,13 +89,34 @@ Status Parser::ParseSvaNamedDecl(std::vector<ModuleItem>& items) {
   if (Match(TokenKind::kLParen)) {
     if (!Check(TokenKind::kRParen)) {
       do {
+        // IEEE 1800-2009 §16.7 / §16.12: optional `local [input|inout|output]`, formal type
+        // (`untyped`, `sequence`, `property`, `event`, or data type), optional dims, and `=
+        // default`.
+        if (Match(TokenKind::kKwLocal)) {
+          if (IsDirectionToken(Peek().kind)) {
+            Advance();
+          }
+        }
         if (CheckIdentKw("untyped")) {
           Advance();
-        } else if (IsBuiltinTypeStart(Peek().kind)) {
+        } else if (Match(TokenKind::kKwSequence) || Match(TokenKind::kKwProperty) ||
+                   Match(TokenKind::kKwEvent)) {
+          // Typed SVA sequence/property/event formal argument.
+        } else if (IsBuiltinTypeStart(Peek().kind) || IsNamedTypeBeforeIdent()) {
           SV_ASSIGN_OR_RETURN(DataType ignored_dt, ParseDataType());
           (void)ignored_dt;
         }
         SV_ASSIGN_OR_RETURN(std::string arg_name, ExpectIdent("formal arg name"));
+        std::vector<RangeDim> ignored_udims;
+        SV_RETURN_IF_ERROR(ParseUnpackedDims(ignored_udims));
+        if (Match(TokenKind::kAssign)) {
+          if (Match(TokenKind::kKwPosedge) || Match(TokenKind::kKwNegedge) ||
+              Match(TokenKind::kKwEdge)) {
+            // Optional edge specifier in default event expression (e.g. `= posedge clk`).
+          }
+          SV_ASSIGN_OR_RETURN(ExprPtr ignored_def, ParseExpr());
+          (void)ignored_def;
+        }
         decl.formal_args.push_back(std::move(arg_name));
       } while (Match(TokenKind::kComma));
     }
@@ -177,7 +198,10 @@ Status Parser::ParseConcurrentAssertDecl(std::vector<ModuleItem>& items, std::st
     if (Match(TokenKind::kHash)) {
       SV_RETURN_IF_ERROR(Expect(TokenKind::kIntLiteral, "'0' after '#'"));
       ia.defer_kind = ImmediateAssertStmt::DeferKind::kObserved;
-    } else if (Match(TokenKind::kKwFinal)) {
+    } else if (Check(TokenKind::kKwFinal)) {
+      SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2012DeferredFinalAssert,
+                                        "deferred 'final' assertion", Peek().loc));
+      Advance();
       ia.defer_kind = ImmediateAssertStmt::DeferKind::kFinal;
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));

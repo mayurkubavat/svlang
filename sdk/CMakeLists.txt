@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.28)
 
 project(
   svlang
-  VERSION 0.9.2
+  VERSION 0.10.0
   DESCRIPTION "svlang-sdk: Pure C++23 & C ABI Hardware/EDA SDK (SV/RTL/UPF/Plugins/Arrow)"
   HOMEPAGE_URL "https://github.com/mayurkubavat/svlang"
   LANGUAGES C CXX)
@@ -31,7 +31,33 @@ option(SVLANG_INSTALL "Generate CMake install and find_package(svlang CONFIG) ru
 option(SVLANG_ENABLE_ASAN_UBSAN "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 option(SVLANG_ENABLE_TSAN "Enable ThreadSanitizer (mutually exclusive with ASan)" OFF)
 option(SVLANG_ENABLE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors (-Werror)" ${PROJECT_IS_TOP_LEVEL})
+option(SVLANG_ENABLE_CLANG_TIDY "Run clang-tidy incrementally during compilation via Ninja" OFF)
 option(SVLANG_VERIFY_INTERFACE_HEADER_SETS "Verify every public header is self-contained" ${PROJECT_IS_TOP_LEVEL})
+set(SVLANG_MIN_IEEE_EDITION "1364" CACHE STRING
+    "Compile-time minimum IEEE Verilog/SystemVerilog edition (1364, 2005, 2009, 2012, 2017, 2023)")
+set_property(CACHE SVLANG_MIN_IEEE_EDITION PROPERTY STRINGS 1364 2005 2009 2012 2017 2023)
+if(NOT SVLANG_MIN_IEEE_EDITION MATCHES "^(1364|2005|2009|2012|2017|2023)$")
+  message(FATAL_ERROR
+      "SVLANG_MIN_IEEE_EDITION must be one of 1364, 2005, 2009, 2012, 2017, 2023 (got '${SVLANG_MIN_IEEE_EDITION}')")
+endif()
+
+if(SVLANG_ENABLE_CLANG_TIDY)
+  find_program(
+    SVLANG_CLANG_TIDY_BIN
+    NAMES clang-tidy
+    HINTS /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin)
+  if(NOT SVLANG_CLANG_TIDY_BIN)
+    message(FATAL_ERROR "SVLANG_ENABLE_CLANG_TIDY=ON but clang-tidy was not found on PATH.")
+  endif()
+  set(_sv_tidy_cmd
+      "${SVLANG_CLANG_TIDY_BIN}"
+      "--quiet"
+      "--extra-arg=-Wno-missing-designated-field-initializers")
+  if(APPLE AND CMAKE_OSX_SYSROOT)
+    list(APPEND _sv_tidy_cmd "--extra-arg=-isysroot${CMAKE_OSX_SYSROOT}")
+  endif()
+  set(CMAKE_CXX_CLANG_TIDY ${_sv_tidy_cmd})
+endif()
 
 if(SVLANG_VERIFY_INTERFACE_HEADER_SETS)
   set(CMAKE_VERIFY_INTERFACE_HEADER_SETS ON)
@@ -53,6 +79,7 @@ add_subdirectory(core/base)
 add_subdirectory(core/query)
 add_subdirectory(frontends/sv/syntax)
 add_subdirectory(frontends/sv/sema)
+add_subdirectory(analysis)
 add_subdirectory(ir/rtl)
 add_subdirectory(frontends/upf)
 add_subdirectory(core/spine)
@@ -88,26 +115,15 @@ add_library(sv::sdk ALIAS sv_sdk)
 set_target_properties(sv_sdk PROPERTIES EXPORT_NAME sdk)
 target_link_libraries(
   sv_sdk
-  INTERFACE sv::base
-            sv::query
-            sv::syntax
-            sv::sema
-            sv::ir_rtl
-            sv::ir_power
+  INTERFACE sv::c_api
+            sv::dap_wcp
+            sv::mcp
+            sv::lsp
+            sv::kdb
             sv::ir_sc
             sv::ir_sdc
             sv::ir_rdl
-            sv::spine
-            sv::kdb
-            sv::db
-            sv::views
-            sv::lint
-            sv::refactor
-            sv::plugin
-            sv::lsp
-            sv::mcp
-            sv::dap_wcp
-            sv::c_api)
+            sv::analysis)
 target_compile_features(sv_sdk INTERFACE cxx_std_23)
 
 if(SVLANG_BUILD_CLI)
@@ -128,6 +144,7 @@ if(SVLANG_INSTALL)
             sv_query
             sv_syntax
             sv_sema
+            sv_analysis
             sv_ir_rtl
             sv_ir_power
             sv_ir_sc

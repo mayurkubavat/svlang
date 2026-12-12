@@ -2,7 +2,7 @@
   "name": "svlang",
   "displayName": "svlang — SystemVerilog & UVM",
   "description": "IEEE 1800-2023 SystemVerilog, UVM, SystemRDL, IP-XACT, SDC & UPF/CPF language support, SVG register hovers, macro expansion, RTL/signal tracing, and 475-rule linter.",
-  "version": "0.9.2",
+  "version": "0.10.0",
   "publisher": "svlang",
   "license": "Apache-2.0",
   "engines": {
