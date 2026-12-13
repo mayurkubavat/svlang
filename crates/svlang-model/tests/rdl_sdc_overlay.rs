@@ -835,3 +835,50 @@ endmodule
     assert!(exp_json1.contains("\"overrides/turbo.sdc\""));
     assert!(exp_json1.contains("\"sdc/soc_func.sdc\""));
 }
+
+#[test]
+fn ipxact_xml_utf8_comments_pi_cdata_no_panic() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright © 2026 — Timing budget 5µs (日本語コメント) -->
+<?vendor-tool note="© 10µs — metadata" ?>
+<!DOCTYPE component [ <!-- © doctype µs --> ]>
+<ipxact:component xmlns:ipxact="http://www.accellera.org/XMLSchema/IPXACT/1685-2014" note="© 2026 µs">
+  <ipxact:memoryMaps>
+    <ipxact:memoryMap>
+      <ipxact:name>utf8_csr</ipxact:name>
+      <ipxact:addressBlock>
+        <ipxact:name>regs</ipxact:name>
+        <ipxact:baseAddress>0x0</ipxact:baseAddress>
+        <ipxact:width>32</ipxact:width>
+        <!-- Inner register comment © µs -->
+        <?inner-pi © µs ?>
+        <ipxact:register>
+          <ipxact:name>CTRL</ipxact:name>
+          <ipxact:description><![CDATA[Copyright © 2026 — 5µs timeout & <raw>]]></ipxact:description>
+          <ipxact:addressOffset>0x0</ipxact:addressOffset>
+          <ipxact:size>32</ipxact:size>
+          <ipxact:field>
+            <ipxact:name>EN</ipxact:name>
+            <ipxact:description>Enable © 1µs</ipxact:description>
+            <ipxact:bitOffset>0</ipxact:bitOffset>
+            <ipxact:bitWidth>1</ipxact:bitWidth>
+            <ipxact:access>read-write</ipxact:access>
+          </ipxact:field>
+        </ipxact:register>
+      </ipxact:addressBlock>
+    </ipxact:memoryMap>
+  </ipxact:memoryMaps>
+</ipxact:component>
+<!-- Trailing © µs comment -->
+<?trailing-pi © µs ?>
+"#;
+
+    let map = parse_ipxact_xml(xml).expect("IP-XACT XML with multi-byte UTF-8 must parse without panicking");
+    assert_eq!(map.name, "utf8_csr");
+    assert_eq!(map.registers.len(), 1);
+    assert_eq!(map.registers[0].name, "CTRL");
+    assert_eq!(map.registers[0].desc, "Copyright © 2026 — 5µs timeout & <raw>");
+    assert_eq!(map.registers[0].fields.len(), 1);
+    assert_eq!(map.registers[0].fields[0].name, "EN");
+    assert_eq!(map.registers[0].fields[0].desc, "Enable © 1µs");
+}

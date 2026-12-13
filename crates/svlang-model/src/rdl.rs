@@ -1385,12 +1385,8 @@ impl<'a> XmlParser<'a> {
         Self { src, pos: 0, line: 1 }
     }
 
-    fn rest(&self) -> &'a str {
-        &self.src[self.pos..]
-    }
-
     fn starts_with(&self, prefix: &str) -> bool {
-        self.rest().starts_with(prefix)
+        self.src.as_bytes()[self.pos..].starts_with(prefix.as_bytes())
     }
 
     fn fail(&self, msg: impl Into<String>) -> RdlDiag {

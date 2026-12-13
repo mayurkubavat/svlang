@@ -264,6 +264,50 @@ Result<std::string> EmitBtor2(const Netlist& nl) {
             cur_lid = cid;
           }
           val_lid[vi] = cur_lid;
+        } else if (n.op == NetOp::kShl || n.op == NetOp::kLShr || n.op == NetOp::kAShr) {
+          const std::string_view bop = BtorOpName(n.op);
+          const uint32_t aw = nl.values[n.args[0].Index()].width;
+          const uint32_t bw = nl.values[n.args[1].Index()].width;
+          const uint32_t a_lid = val_lid[n.args[0].Index()];
+          const uint32_t b_lid = val_lid[n.args[1].Index()];
+          if (bw == aw) {
+            const uint32_t lid = next_lid++;
+            val_lid[vi] = lid;
+            out += sv::Format("{} {} {} {} {}\n", lid, bop, sid, a_lid, b_lid);
+          } else if (bw < aw) {
+            const uint32_t b_ext = next_lid++;
+            out += sv::Format("{} uext {} {} {}\n", b_ext, sid, b_lid, aw - bw);
+            const uint32_t lid = next_lid++;
+            val_lid[vi] = lid;
+            out += sv::Format("{} {} {} {} {}\n", lid, bop, sid, a_lid, b_ext);
+          } else {
+            const uint32_t low = next_lid++;
+            out += sv::Format("{} slice {} {} {} 0\n", low, sid, b_lid, aw - 1u);
+            const uint32_t shifted = next_lid++;
+            out += sv::Format("{} {} {} {} {}\n", shifted, bop, sid, a_lid, low);
+            const uint32_t b_sid = get_bv_sort(bw);
+            const uint32_t s1_sort = get_bv_sort(1);
+            const uint32_t lim = next_lid++;
+            out += sv::Format("{} const {} {}\n", lim, b_sid,
+                              Logic4ToBinaryMsb(Logic4::FromU64(bw, aw - 1u)));
+            const uint32_t over = next_lid++;
+            out += sv::Format("{} ugt {} {} {}\n", over, s1_sort, b_lid, lim);
+            uint32_t over_val = 0;
+            if (n.op == NetOp::kAShr) {
+              const uint32_t max_c = next_lid++;
+              out += sv::Format("{} const {} {}\n", max_c, sid,
+                                Logic4ToBinaryMsb(Logic4::FromU64(aw, aw - 1u)));
+              over_val = next_lid++;
+              out += sv::Format("{} sra {} {} {}\n", over_val, sid, a_lid, max_c);
+            } else {
+              over_val = next_lid++;
+              out += sv::Format("{} const {} {}\n", over_val, sid,
+                                Logic4ToBinaryMsb(Logic4::Zero(aw)));
+            }
+            const uint32_t lid = next_lid++;
+            val_lid[vi] = lid;
+            out += sv::Format("{} ite {} {} {} {}\n", lid, sid, over, over_val, shifted);
+          }
         } else {
           const std::string_view bop = BtorOpName(n.op);
           if (bop.empty()) {

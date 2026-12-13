@@ -444,11 +444,26 @@ class RtlLowerer {
       out[id->name].emplace_back(hi, 0u);
     } else if (const auto* sl = std::get_if<SliceExpr>(&e->node); sl != nullptr) {
       if (const auto* bid = std::get_if<IdentExpr>(&sl->base->node); bid != nullptr) {
-        auto hi_v = TryEvalConstI64(inst, sl->lhs.get());
-        auto lo_v = TryEvalConstI64(inst, sl->rhs.get());
-        if (hi_v.has_value() && lo_v.has_value() && *hi_v >= *lo_v && *lo_v >= 0) {
-          out[bid->name].emplace_back(static_cast<uint32_t>(*hi_v), static_cast<uint32_t>(*lo_v));
-          return;
+        if (sl->kind == SliceKind::kConstRange) {
+          auto hi_v = TryEvalConstI64(inst, sl->lhs.get());
+          auto lo_v = TryEvalConstI64(inst, sl->rhs.get());
+          if (hi_v.has_value() && lo_v.has_value() && *hi_v >= *lo_v && *lo_v >= 0) {
+            out[bid->name].emplace_back(static_cast<uint32_t>(*hi_v), static_cast<uint32_t>(*lo_v));
+            return;
+          }
+        } else if (sl->kind == SliceKind::kIndexedPlus || sl->kind == SliceKind::kIndexedMinus) {
+          auto base_v = TryEvalConstI64(inst, sl->lhs.get());
+          auto w_v = TryEvalConstI64(inst, sl->rhs.get());
+          if (base_v.has_value() && w_v.has_value() && *w_v > 0) {
+            const int64_t lo =
+                (sl->kind == SliceKind::kIndexedPlus) ? *base_v : (*base_v - *w_v + 1);
+            const int64_t hi =
+                (sl->kind == SliceKind::kIndexedPlus) ? (*base_v + *w_v - 1) : *base_v;
+            if (lo >= 0 && hi >= lo) {
+              out[bid->name].emplace_back(static_cast<uint32_t>(hi), static_cast<uint32_t>(lo));
+              return;
+            }
+          }
         }
       }
       CollectLhsExprRanges(inst, sl->base.get(), out);
@@ -467,7 +482,7 @@ class RtlLowerer {
       CollectLhsExprRanges(inst, idx->base.get(), out);
     } else if (const auto* mem = std::get_if<MemberExpr>(&e->node); mem != nullptr) {
       if (const auto* bid = std::get_if<IdentExpr>(&mem->base->node); bid != nullptr) {
-        const std::string key = QualKey(inst, bid->name);
+        const std::string key = ResolveScopedKey(inst, bid->name);
         if (auto it = signals_.find(key); it != signals_.end()) {
           for (const auto& f : it->second.struct_fields) {
             if (f.name == mem->member && f.width > 0) {
@@ -1334,9 +1349,11 @@ class RtlLowerer {
             return OkStatus();
           } else if constexpr (std::is_same_v<T, BlockStmt>) {
             for (const VarDecl& lv : node.local_vars) {
-              ValueId init_v = nl_.AddConstU64(32, 0, true, lv.loc);
+              const auto [lw, lsg] = ResolveDataTypeWidthAndSign(inst, lv.type);
+              ValueId init_v = nl_.AddConstU64(lw, 0, lsg, lv.loc);
               if (lv.init != nullptr) {
-                SV_ASSIGN_OR_RETURN(init_v, LowerExpr(inst, lv.init.get(), env));
+                SV_ASSIGN_OR_RETURN(ValueId raw_init, LowerExpr(inst, lv.init.get(), env));
+                init_v = nl_.Resize(raw_init, lw, lsg, lv.loc);
               }
               env[lv.name] = init_v;
             }
@@ -1426,24 +1443,27 @@ class RtlLowerer {
               branches.emplace_back(active_i, std::move(b_env));
             }
 
-            auto merged = env;
+            auto def_env = env;
             if (default_body != nullptr) {
               const ValueId def_cond =
                   nl_.AddOp(NetOp::kLogNot, 1u, false, {any_matched}, stmt->loc);
               const ValueId def_pc =
                   nl_.AddOp(NetOp::kLogAnd, 1u, false, {path_cond, def_cond}, stmt->loc);
-              SV_RETURN_IF_ERROR(ExecStmt(inst, default_body, def_pc, merged, is_seq, clk));
+              SV_RETURN_IF_ERROR(ExecStmt(inst, default_body, def_pc, def_env, is_seq, clk));
             }
-            for (size_t bi = branches.size(); bi > 0; --bi) {
-              const auto& [bcond, benv] = branches[bi - 1];
-              for (auto& [k, cur_v] : merged) {
-                const ValueId bv = benv.at(k);
-                if (bv != cur_v) {
-                  cur_v = nl_.AddMux(bcond, bv, cur_v, stmt->loc);
+            for (auto& [k, cur_v] : env) {
+              ValueId merged_v = cur_v;
+              if (const auto dit = def_env.find(k); dit != def_env.end()) {
+                merged_v = dit->second;
+              }
+              for (size_t bi = branches.size(); bi > 0; --bi) {
+                const auto& [bcond, benv] = branches[bi - 1];
+                if (const auto bit = benv.find(k); bit != benv.end() && bit->second != merged_v) {
+                  merged_v = nl_.AddMux(bcond, bit->second, merged_v, stmt->loc);
                 }
               }
+              cur_v = merged_v;
             }
-            env = std::move(merged);
             return OkStatus();
           } else if constexpr (std::is_same_v<T, ForStmt>) {
             // Static constant-bounded `for` unrolling.
@@ -1640,9 +1660,372 @@ class RtlLowerer {
     }
   }
 
+  struct PackedTarget {
+    std::string env_key;
+    uint32_t total_width = 1;
+    bool total_signed = false;
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+    const std::vector<sema::ResolvedStructField>* fields = nullptr;
+    int32_t logical_msb = 0;
+    int32_t logical_lsb = 0;
+    bool out_of_bounds = false;
+  };
+
+  Result<std::optional<PackedTarget>> ResolvePackedTarget(
+      const sema::ElaboratedInstance& inst, const Expr* e,
+      const std::unordered_map<std::string, ValueId>& env, SourceLoc loc) const {
+    if (e == nullptr) {
+      return std::optional<PackedTarget>{std::nullopt};
+    }
+    if (const auto* id = std::get_if<IdentExpr>(&e->node); id != nullptr) {
+      const std::string key = ResolveScopedKey(inst, id->name);
+      if (const auto sit = signals_.find(key); sit != signals_.end()) {
+        const SignalInfo& si = sit->second;
+        if (si.mem_id.has_value()) {
+          return std::optional<PackedTarget>{std::nullopt};
+        }
+        const uint32_t w = si.width == 0 ? 1u : si.width;
+        return std::optional<PackedTarget>{PackedTarget{
+            .env_key = key,
+            .total_width = w,
+            .total_signed = si.is_signed,
+            .lo = 0u,
+            .hi = w - 1u,
+            .fields = &si.struct_fields,
+            .logical_msb = si.msb,
+            .logical_lsb = si.lsb,
+            .out_of_bounds = false,
+        }};
+      }
+      if (const auto eit = env.find(id->name); eit != env.end()) {
+        const ValueNode& vn = nl_.values[eit->second.Index()];
+        const uint32_t w = vn.width == 0 ? 1u : vn.width;
+        return std::optional<PackedTarget>{PackedTarget{
+            .env_key = id->name,
+            .total_width = w,
+            .total_signed = vn.is_signed,
+            .lo = 0u,
+            .hi = w - 1u,
+            .fields = nullptr,
+            .logical_msb = static_cast<int32_t>(w) - 1,
+            .logical_lsb = 0,
+            .out_of_bounds = false,
+        }};
+      }
+      return std::optional<PackedTarget>{std::nullopt};
+    }
+    if (const auto* mem = std::get_if<MemberExpr>(&e->node); mem != nullptr) {
+      SV_ASSIGN_OR_RETURN(auto base_opt, ResolvePackedTarget(inst, mem->base.get(), env, loc));
+      if (!base_opt.has_value()) {
+        return std::optional<PackedTarget>{std::nullopt};
+      }
+      if (base_opt->fields == nullptr) {
+        return Fail(sv::Format("cannot select member '{}' on non-struct target", mem->member), loc);
+      }
+      for (const sema::ResolvedStructField& f : *base_opt->fields) {
+        if (f.name == mem->member && f.width > 0) {
+          PackedTarget out = *base_opt;
+          out.lo = base_opt->lo + f.lsb_offset;
+          out.hi = out.lo + f.width - 1u;
+          out.fields = &f.sub_fields;
+          out.logical_msb = static_cast<int32_t>(f.width) - 1;
+          out.logical_lsb = 0;
+          return std::optional<PackedTarget>{std::move(out)};
+        }
+      }
+      return Fail(sv::Format("unknown packed struct member '{}'", mem->member), loc);
+    }
+    if (const auto* sl = std::get_if<SliceExpr>(&e->node); sl != nullptr) {
+      SV_ASSIGN_OR_RETURN(auto base_opt, ResolvePackedTarget(inst, sl->base.get(), env, loc));
+      if (!base_opt.has_value()) {
+        return std::optional<PackedTarget>{std::nullopt};
+      }
+      const bool descending = (base_opt->logical_msb >= base_opt->logical_lsb);
+      std::optional<int64_t> hi_v;
+      std::optional<int64_t> lo_v;
+      if (sl->kind == SliceKind::kConstRange) {
+        hi_v = TryEvalConstI64(inst, sl->lhs.get());
+        lo_v = TryEvalConstI64(inst, sl->rhs.get());
+        if (!hi_v.has_value() || !lo_v.has_value()) {
+          return Fail("non-constant part-select range on assignment LHS", loc);
+        }
+      } else if (sl->kind == SliceKind::kIndexedPlus || sl->kind == SliceKind::kIndexedMinus) {
+        const auto w_v = TryEvalConstI64(inst, sl->rhs.get());
+        if (!w_v.has_value() || *w_v <= 0) {
+          return Fail("non-constant or non-positive indexed part-select width", loc);
+        }
+        const auto base_v = TryEvalConstI64(inst, sl->lhs.get());
+        if (!base_v.has_value()) {
+          // Dynamic indexed part-select handled separately by WriteDynamicPackedSlice.
+          return std::optional<PackedTarget>{std::nullopt};
+        }
+        const bool is_plus = (sl->kind == SliceKind::kIndexedPlus);
+        if (descending) {
+          lo_v = is_plus ? *base_v : (*base_v - *w_v + 1);
+          hi_v = is_plus ? (*base_v + *w_v - 1) : *base_v;
+        } else {
+          hi_v = is_plus ? *base_v : (*base_v - *w_v + 1);
+          lo_v = is_plus ? (*base_v + *w_v - 1) : *base_v;
+        }
+      }
+      if (!hi_v.has_value() || !lo_v.has_value()) {
+        return Fail("unsupported part-select form on assignment LHS", loc);
+      }
+      const uint32_t parent_w = base_opt->hi - base_opt->lo + 1u;
+      int64_t rel_lo = 0;
+      int64_t rel_hi = 0;
+      if (descending) {
+        if (*hi_v < *lo_v) {
+          return Fail(sv::Format("part-select [{}:{}] is reversed", *hi_v, *lo_v), loc);
+        }
+        rel_lo = *lo_v - base_opt->logical_lsb;
+        rel_hi = *hi_v - base_opt->logical_lsb;
+      } else {
+        if (*hi_v > *lo_v) {
+          return Fail(sv::Format("part-select [{}:{}] is reversed", *hi_v, *lo_v), loc);
+        }
+        rel_hi = base_opt->logical_lsb - *hi_v;
+        rel_lo = base_opt->logical_lsb - *lo_v;
+      }
+      if (rel_lo < 0 || rel_hi < 0 || std::cmp_greater_equal(rel_hi, parent_w)) {
+        if (rel_hi < 0 || std::cmp_greater_equal(rel_lo, parent_w)) {
+          PackedTarget out = *base_opt;
+          out.out_of_bounds = true;
+          return std::optional<PackedTarget>{std::move(out)};
+        }
+        return Fail(sv::Format("part-select [{}:{}] is out of range for target width {}", *hi_v,
+                               *lo_v, parent_w),
+                    loc);
+      }
+      PackedTarget out = *base_opt;
+      out.lo = base_opt->lo + static_cast<uint32_t>(rel_lo);
+      out.hi = base_opt->lo + static_cast<uint32_t>(rel_hi);
+      out.fields = nullptr;
+      out.logical_msb = static_cast<int32_t>(out.hi - out.lo);
+      out.logical_lsb = 0;
+      return std::optional<PackedTarget>{std::move(out)};
+    }
+    if (const auto* idx = std::get_if<IndexExpr>(&e->node); idx != nullptr) {
+      if (auto pr = ResolvePackedIndexRange(inst, e); pr.has_value()) {
+        const SignalInfo& si = signals_.at(pr->key);
+        const uint32_t w = si.width == 0 ? 1u : si.width;
+        return std::optional<PackedTarget>{PackedTarget{
+            .env_key = pr->key,
+            .total_width = w,
+            .total_signed = si.is_signed,
+            .lo = pr->lo,
+            .hi = pr->hi,
+            .fields = nullptr,
+            .logical_msb = static_cast<int32_t>(pr->hi - pr->lo),
+            .logical_lsb = 0,
+            .out_of_bounds = false,
+        }};
+      }
+      SV_ASSIGN_OR_RETURN(auto base_opt, ResolvePackedTarget(inst, idx->base.get(), env, loc));
+      if (!base_opt.has_value()) {
+        return std::optional<PackedTarget>{std::nullopt};
+      }
+      if (const auto cv = TryEvalConstI64(inst, idx->index.get()); cv.has_value()) {
+        const uint32_t parent_w = base_opt->hi - base_opt->lo + 1u;
+        const int64_t norm = (base_opt->logical_msb >= base_opt->logical_lsb)
+                                 ? (*cv - base_opt->logical_lsb)
+                                 : (base_opt->logical_lsb - *cv);
+        if (norm < 0 || std::cmp_greater_equal(norm, parent_w)) {
+          PackedTarget out = *base_opt;
+          out.out_of_bounds = true;
+          return std::optional<PackedTarget>{std::move(out)};
+        }
+        PackedTarget out = *base_opt;
+        out.lo = base_opt->lo + static_cast<uint32_t>(norm);
+        out.hi = out.lo;
+        out.fields = nullptr;
+        out.logical_msb = 0;
+        out.logical_lsb = 0;
+        return std::optional<PackedTarget>{std::move(out)};
+      }
+      return std::optional<PackedTarget>{std::nullopt};
+    }
+    return std::optional<PackedTarget>{std::nullopt};
+  }
+
+  Result<uint32_t> ResolveLhsWidth(const sema::ElaboratedInstance& inst, const Expr* e,
+                                   const std::unordered_map<std::string, ValueId>& env,
+                                   SourceLoc loc) const {
+    if (e == nullptr) {
+      return Fail("null expression in assignment LHS", loc);
+    }
+    if (const auto* cat = std::get_if<ConcatExpr>(&e->node); cat != nullptr) {
+      if (cat->elements.empty()) {
+        return Fail("empty concatenation on assignment LHS", loc);
+      }
+      uint32_t total = 0u;
+      for (const ExprPtr& el : cat->elements) {
+        SV_ASSIGN_OR_RETURN(uint32_t ew, ResolveLhsWidth(inst, el.get(), env, loc));
+        total += ew;
+      }
+      if (total == 0u) {
+        return Fail("zero-width concatenation on assignment LHS", loc);
+      }
+      return total;
+    }
+    if (const auto* idx = std::get_if<IndexExpr>(&e->node); idx != nullptr) {
+      const Expr* cur = e;
+      while (cur != nullptr) {
+        if (const auto* ix = std::get_if<IndexExpr>(&cur->node); ix != nullptr) {
+          cur = ix->base.get();
+        } else {
+          break;
+        }
+      }
+      if (cur != nullptr) {
+        if (const auto* bid = std::get_if<IdentExpr>(&cur->node); bid != nullptr) {
+          const std::string key = ResolveScopedKey(inst, bid->name);
+          if (const auto sit = signals_.find(key); sit != signals_.end()) {
+            if (const auto mid = sit->second.mem_id; mid.has_value()) {
+              return nl_.memories[mid->Index()].data_width;
+            }
+          }
+        }
+      }
+      SV_ASSIGN_OR_RETURN(auto pt, ResolvePackedTarget(inst, e, env, loc));
+      if (pt.has_value()) {
+        return pt->out_of_bounds ? 1u : (pt->hi - pt->lo + 1u);
+      }
+      return 1u;
+    }
+    if (const auto* sl = std::get_if<SliceExpr>(&e->node); sl != nullptr) {
+      SV_ASSIGN_OR_RETURN(auto pt, ResolvePackedTarget(inst, e, env, loc));
+      if (pt.has_value()) {
+        return pt->hi - pt->lo + 1u;
+      }
+      if (sl->kind == SliceKind::kIndexedPlus || sl->kind == SliceKind::kIndexedMinus) {
+        if (const auto w_v = TryEvalConstI64(inst, sl->rhs.get()); w_v.has_value() && *w_v > 0) {
+          return static_cast<uint32_t>(*w_v);
+        }
+      }
+      return Fail("cannot determine width of part-select on assignment LHS", loc);
+    }
+    SV_ASSIGN_OR_RETURN(auto pt, ResolvePackedTarget(inst, e, env, loc));
+    if (pt.has_value()) {
+      return pt->hi - pt->lo + 1u;
+    }
+    return Fail("unsupported expression in assignment LHS", loc);
+  }
+
+  Status WritePackedTarget(const PackedTarget& pt, ValueId rhs_v,
+                           std::optional<BinaryOp> compound_op,
+                           std::unordered_map<std::string, ValueId>& env, SourceLoc loc) {
+    if (pt.out_of_bounds) {
+      return OkStatus();
+    }
+    const uint32_t w = pt.total_width == 0 ? 1u : pt.total_width;
+    ValueId cur_val = ValueId::Invalid();
+    if (const auto eit = env.find(pt.env_key); eit != env.end()) {
+      cur_val = eit->second;
+    } else if (const auto sit = signals_.find(pt.env_key);
+               sit != signals_.end() && sit->second.value.IsValid()) {
+      cur_val = sit->second.value;
+    } else {
+      cur_val = nl_.AddConstU64(w, 0, pt.total_signed, loc);
+    }
+    cur_val = nl_.Resize(cur_val, w, pt.total_signed, loc);
+    const uint32_t sw = pt.hi - pt.lo + 1u;
+    ValueId final_rhs = rhs_v;
+    if (compound_op.has_value()) {
+      const ValueId old_slice = nl_.AddSlice(cur_val, pt.hi, pt.lo, loc);
+      SV_ASSIGN_OR_RETURN(final_rhs, LowerBinaryOp(*compound_op, old_slice, rhs_v, loc));
+    }
+    if (pt.lo == 0u && pt.hi + 1u == w) {
+      env[pt.env_key] = nl_.Resize(final_rhs, w, pt.total_signed, loc);
+      return OkStatus();
+    }
+    const ValueId piece = nl_.Resize(final_rhs, sw, false, loc);
+    std::vector<ValueId> parts;
+    if (pt.hi + 1u < w) {
+      parts.push_back(nl_.AddSlice(cur_val, w - 1u, pt.hi + 1u, loc));
+    }
+    parts.push_back(piece);
+    if (pt.lo > 0u) {
+      parts.push_back(nl_.AddSlice(cur_val, pt.lo - 1u, 0u, loc));
+    }
+    env[pt.env_key] = (parts.size() == 1u) ? parts[0] : nl_.AddConcat(std::move(parts), loc);
+    return OkStatus();
+  }
+
+  Status WriteDynamicPackedSlice(const PackedTarget& base_pt, ValueId idx_v, uint32_t slice_w,
+                                 bool minus_dir, ValueId rhs_v, std::optional<BinaryOp> compound_op,
+                                 std::unordered_map<std::string, ValueId>& env, SourceLoc loc) {
+    const uint32_t w = base_pt.total_width == 0 ? 1u : base_pt.total_width;
+    const uint32_t base_w = base_pt.hi - base_pt.lo + 1u;
+    ValueId cur_val = ValueId::Invalid();
+    if (const auto eit = env.find(base_pt.env_key); eit != env.end()) {
+      cur_val = eit->second;
+    } else if (const auto sit = signals_.find(base_pt.env_key);
+               sit != signals_.end() && sit->second.value.IsValid()) {
+      cur_val = sit->second.value;
+    } else {
+      cur_val = nl_.AddConstU64(w, 0, base_pt.total_signed, loc);
+    }
+    cur_val = nl_.Resize(cur_val, w, base_pt.total_signed, loc);
+
+    const uint32_t iw = std::max<uint32_t>(nl_.values[idx_v.Index()].width, 32u);
+    const ValueId idx_ext = nl_.Resize(idx_v, iw, nl_.values[idx_v.Index()].is_signed, loc);
+    const ValueId lsb_c = nl_.AddConstU64(
+        iw, static_cast<uint64_t>(static_cast<int64_t>(base_pt.logical_lsb)), true, loc);
+    const bool descending = (base_pt.logical_msb >= base_pt.logical_lsb);
+    ValueId base_off = descending ? nl_.AddOp(NetOp::kSub, iw, false, {idx_ext, lsb_c}, loc)
+                                  : nl_.AddOp(NetOp::kSub, iw, false, {lsb_c, idx_ext}, loc);
+    ValueId norm = base_off;
+    if (slice_w > 1u && ((descending && minus_dir) || (!descending && !minus_dir))) {
+      const ValueId delta = nl_.AddConstU64(iw, slice_w - 1u, false, loc);
+      norm = nl_.AddOp(NetOp::kSub, iw, false, {base_off, delta}, loc);
+    }
+    const ValueId phys_lo =
+        (base_pt.lo == 0u) ? norm
+                           : nl_.AddOp(NetOp::kAdd, iw, false,
+                                       {norm, nl_.AddConstU64(iw, base_pt.lo, false, loc)}, loc);
+    const ValueId in_bounds =
+        nl_.AddOp(NetOp::kULt, 1u, false, {norm, nl_.AddConstU64(iw, base_w, false, loc)}, loc);
+
+    Logic4 ones_w(w, false);
+    const uint32_t eff_sw = std::min(slice_w, w);
+    for (uint32_t b = 0; b < eff_sw; ++b) {
+      ones_w.SetBit(b, Bit4::kOne);
+    }
+    ValueId raw_mask =
+        nl_.AddOp(NetOp::kShl, w, false, {nl_.AddConst(std::move(ones_w), loc), phys_lo}, loc);
+    if (base_pt.lo > 0u || base_pt.hi + 1u < w) {
+      Logic4 field_mask(w, false);
+      for (uint32_t b = base_pt.lo; b <= base_pt.hi && b < w; ++b) {
+        field_mask.SetBit(b, Bit4::kOne);
+      }
+      raw_mask = nl_.AddOp(NetOp::kBitAnd, w, false,
+                           {raw_mask, nl_.AddConst(std::move(field_mask), loc)}, loc);
+    }
+    const ValueId eff_mask =
+        nl_.AddMux(in_bounds, raw_mask, nl_.AddConstU64(w, 0, false, loc), loc);
+
+    ValueId final_rhs = rhs_v;
+    if (compound_op.has_value()) {
+      const ValueId shifted_cur = nl_.AddOp(NetOp::kLShr, w, false, {cur_val, phys_lo}, loc);
+      const ValueId old_slice = nl_.AddSlice(shifted_cur, eff_sw - 1u, 0u, loc);
+      SV_ASSIGN_OR_RETURN(final_rhs, LowerBinaryOp(*compound_op, old_slice, rhs_v, loc));
+    }
+    const ValueId piece = nl_.Resize(final_rhs, eff_sw, false, loc);
+    const ValueId shifted_val =
+        nl_.AddOp(NetOp::kShl, w, false, {nl_.Resize(piece, w, false, loc), phys_lo}, loc);
+    const ValueId inv_mask = nl_.AddOp(NetOp::kBitNot, w, false, {eff_mask}, loc);
+    const ValueId keep_bits = nl_.AddOp(NetOp::kBitAnd, w, false, {cur_val, inv_mask}, loc);
+    const ValueId new_bits = nl_.AddOp(NetOp::kBitAnd, w, false, {shifted_val, eff_mask}, loc);
+    env[base_pt.env_key] =
+        nl_.AddOp(NetOp::kBitOr, w, base_pt.total_signed, {keep_bits, new_bits}, loc);
+    return OkStatus();
+  }
+
   Status AssignLhs(const sema::ElaboratedInstance& inst, const Expr* lhs, ValueId rhs_v,
                    std::optional<BinaryOp> compound_op, ValueId path_cond,
-                   std::unordered_map<std::string, ValueId>& env, bool /*is_seq*/,
+                   std::unordered_map<std::string, ValueId>& env, bool is_seq,
                    std::optional<ClockSpec> clk, SourceLoc loc) {
     if (lhs == nullptr) {
       return OkStatus();
@@ -1653,13 +2036,41 @@ class RtlLowerer {
       const std::string env_key = is_sig ? key : id->name;
       ValueId final_rhs = rhs_v;
       if (compound_op.has_value() && env.contains(env_key)) {
-        final_rhs = LowerBinaryOp(*compound_op, env.at(env_key), rhs_v, loc);
+        SV_ASSIGN_OR_RETURN(final_rhs, LowerBinaryOp(*compound_op, env.at(env_key), rhs_v, loc));
       }
       if (is_sig) {
         const SignalInfo& si = signals_.at(key);
         env[key] = nl_.Resize(final_rhs, si.width, si.is_signed, loc);
       } else {
         env[env_key] = final_rhs;
+      }
+      return OkStatus();
+    }
+    if (const auto* cat = std::get_if<ConcatExpr>(&lhs->node); cat != nullptr) {
+      if (cat->elements.empty()) {
+        return Fail("empty concatenation on procedural assignment LHS", loc);
+      }
+      std::vector<uint32_t> elem_widths;
+      elem_widths.reserve(cat->elements.size());
+      uint32_t total_w = 0u;
+      for (const ExprPtr& el : cat->elements) {
+        SV_ASSIGN_OR_RETURN(uint32_t ew, ResolveLhsWidth(inst, el.get(), env, loc));
+        elem_widths.push_back(ew);
+        total_w += ew;
+      }
+      ValueId final_rhs = rhs_v;
+      if (compound_op.has_value()) {
+        SV_ASSIGN_OR_RETURN(ValueId cur_cat, LowerExpr(inst, lhs, env));
+        SV_ASSIGN_OR_RETURN(final_rhs, LowerBinaryOp(*compound_op, cur_cat, rhs_v, loc));
+      }
+      const ValueId sized_rhs = nl_.Resize(final_rhs, total_w, false, loc);
+      uint32_t bit_off = 0u;
+      for (size_t i = cat->elements.size(); i > 0; --i) {
+        const uint32_t ew = elem_widths[i - 1u];
+        const ValueId slice_v = nl_.AddSlice(sized_rhs, bit_off + ew - 1u, bit_off, loc);
+        SV_RETURN_IF_ERROR(AssignLhs(inst, cat->elements[i - 1u].get(), slice_v, std::nullopt,
+                                     path_cond, env, is_seq, clk, loc));
+        bit_off += ew;
       }
       return OkStatus();
     }
@@ -1723,28 +2134,48 @@ class RtlLowerer {
           }
         }
       }
-      if (auto pr = ResolvePackedIndexRange(inst, lhs); pr.has_value()) {
-        const SignalInfo& si = signals_.at(pr->key);
-        const uint32_t w = si.width == 0 ? 1u : si.width;
-        const ValueId cur_val =
-            env.contains(pr->key)
-                ? env.at(pr->key)
-                : (si.value.IsValid() ? si.value : nl_.AddConstU64(w, 0, si.is_signed, loc));
-        const uint32_t sw = pr->hi - pr->lo + 1u;
-        const ValueId piece = nl_.Resize(rhs_v, sw, false, loc);
-        std::vector<ValueId> parts;
-        if (pr->hi + 1u < w) {
-          parts.push_back(nl_.AddSlice(cur_val, w - 1u, pr->hi + 1u, loc));
-        }
-        parts.push_back(piece);
-        if (pr->lo > 0u) {
-          parts.push_back(nl_.AddSlice(cur_val, pr->lo - 1u, 0u, loc));
-        }
-        env[pr->key] = (parts.size() == 1) ? parts[0] : nl_.AddConcat(std::move(parts), loc);
-        return OkStatus();
+      SV_ASSIGN_OR_RETURN(auto pt, ResolvePackedTarget(inst, lhs, env, loc));
+      if (pt.has_value()) {
+        return WritePackedTarget(*pt, rhs_v, compound_op, env, loc);
       }
+      // Dynamic packed bit-select write (`q[idx] = val`).
+      SV_ASSIGN_OR_RETURN(auto base_pt, ResolvePackedTarget(inst, idx->base.get(), env, loc));
+      if (base_pt.has_value()) {
+        SV_ASSIGN_OR_RETURN(ValueId iv, LowerExpr(inst, idx->index.get(), env));
+        return WriteDynamicPackedSlice(*base_pt, iv, 1u, /*minus_dir=*/false, rhs_v, compound_op,
+                                       env, loc);
+      }
+      return Fail("unsupported indexed assignment LHS expression", loc);
     }
-    return OkStatus();
+    if (const auto* sl = std::get_if<SliceExpr>(&lhs->node); sl != nullptr) {
+      SV_ASSIGN_OR_RETURN(auto pt, ResolvePackedTarget(inst, lhs, env, loc));
+      if (pt.has_value()) {
+        return WritePackedTarget(*pt, rhs_v, compound_op, env, loc);
+      }
+      if (sl->kind == SliceKind::kIndexedPlus || sl->kind == SliceKind::kIndexedMinus) {
+        const auto w_v = TryEvalConstI64(inst, sl->rhs.get());
+        if (!w_v.has_value() || *w_v <= 0) {
+          return Fail("non-constant or non-positive indexed part-select width on assignment LHS",
+                      loc);
+        }
+        SV_ASSIGN_OR_RETURN(auto base_pt, ResolvePackedTarget(inst, sl->base.get(), env, loc));
+        if (base_pt.has_value()) {
+          SV_ASSIGN_OR_RETURN(ValueId iv, LowerExpr(inst, sl->lhs.get(), env));
+          return WriteDynamicPackedSlice(*base_pt, iv, static_cast<uint32_t>(*w_v),
+                                         sl->kind == SliceKind::kIndexedMinus, rhs_v, compound_op,
+                                         env, loc);
+        }
+      }
+      return Fail("unsupported part-select assignment LHS expression", loc);
+    }
+    if (std::holds_alternative<MemberExpr>(lhs->node)) {
+      SV_ASSIGN_OR_RETURN(auto pt, ResolvePackedTarget(inst, lhs, env, loc));
+      if (pt.has_value()) {
+        return WritePackedTarget(*pt, rhs_v, compound_op, env, loc);
+      }
+      return Fail("unsupported struct member assignment LHS expression", loc);
+    }
+    return Fail("unsupported procedural assignment LHS expression", loc);
   }
 
   Status LowerConcurrentChecksRec(const sema::ElaboratedInstance& inst) {
@@ -2038,7 +2469,7 @@ class RtlLowerer {
                   return Fail(sv::Format("part-select [{}:{}] is reversed", *hi, *lo), e->loc);
                 }
                 if (const auto* bid = std::get_if<IdentExpr>(&node.base->node); bid != nullptr) {
-                  const std::string key = QualKey(inst, bid->name);
+                  const std::string key = ResolveScopedKey(inst, bid->name);
                   if (!env.contains(key)) {
                     auto dit = drivers_by_target_.find(key);
                     if (dit != drivers_by_target_.end() && !dit->second.empty() &&
@@ -2052,17 +2483,64 @@ class RtlLowerer {
                 return nl_.AddSlice(bv, static_cast<uint32_t>(*hi), static_cast<uint32_t>(*lo),
                                     e->loc);
               }
+            } else if (node.kind == SliceKind::kIndexedPlus ||
+                       node.kind == SliceKind::kIndexedMinus) {
+              const auto w_v = TryEvalConstI64(inst, node.rhs.get());
+              const auto base_v = TryEvalConstI64(inst, node.lhs.get());
+              if (w_v.has_value() && *w_v > 0 && base_v.has_value()) {
+                const int64_t lo =
+                    (node.kind == SliceKind::kIndexedPlus) ? *base_v : (*base_v - *w_v + 1);
+                const int64_t hi =
+                    (node.kind == SliceKind::kIndexedPlus) ? (*base_v + *w_v - 1) : *base_v;
+                if (lo >= 0 && hi >= lo) {
+                  SV_ASSIGN_OR_RETURN(ValueId bv, LowerExpr(inst, node.base.get(), env));
+                  return nl_.AddSlice(bv, static_cast<uint32_t>(hi), static_cast<uint32_t>(lo),
+                                      e->loc);
+                }
+              }
             }
             SV_ASSIGN_OR_RETURN(ValueId bv, LowerExpr(inst, node.base.get(), env));
             return bv;
           } else if constexpr (std::is_same_v<T, MemberExpr>) {
-            SV_ASSIGN_OR_RETURN(ValueId bv, LowerExpr(inst, node.base.get(), env));
-            if (const auto* bid = std::get_if<IdentExpr>(&node.base->node); bid != nullptr) {
-              const std::string key = QualKey(inst, bid->name);
-              if (auto it = signals_.find(key); it != signals_.end()) {
-                for (const auto& f : it->second.struct_fields) {
-                  if (f.name == node.member && f.width > 0) {
-                    return nl_.AddSlice(bv, f.lsb_offset + f.width - 1u, f.lsb_offset, e->loc);
+            // Walk arbitrarily nested packed struct member chains (`s.inner.field`).
+            std::vector<std::string_view> chain;
+            const Expr* root_e = e;
+            while (root_e != nullptr) {
+              if (const auto* me = std::get_if<MemberExpr>(&root_e->node); me != nullptr) {
+                chain.push_back(me->member);
+                root_e = me->base.get();
+              } else {
+                break;
+              }
+            }
+            SV_ASSIGN_OR_RETURN(ValueId bv, LowerExpr(inst, root_e, env));
+            if (root_e != nullptr) {
+              if (const auto* bid = std::get_if<IdentExpr>(&root_e->node); bid != nullptr) {
+                const std::string key = ResolveScopedKey(inst, bid->name);
+                if (const auto it = signals_.find(key); it != signals_.end()) {
+                  std::ranges::reverse(chain);
+                  const std::vector<sema::ResolvedStructField>* fields = &it->second.struct_fields;
+                  uint32_t total_lsb = 0u;
+                  uint32_t field_w = 0u;
+                  bool matched = true;
+                  for (std::string_view mname : chain) {
+                    const sema::ResolvedStructField* found = nullptr;
+                    for (const auto& f : *fields) {
+                      if (f.name == mname && f.width > 0) {
+                        found = &f;
+                        break;
+                      }
+                    }
+                    if (found == nullptr) {
+                      matched = false;
+                      break;
+                    }
+                    total_lsb += found->lsb_offset;
+                    field_w = found->width;
+                    fields = &found->sub_fields;
+                  }
+                  if (matched && field_w > 0u) {
+                    return nl_.AddSlice(bv, total_lsb + field_w - 1u, total_lsb, e->loc);
                   }
                 }
               }
@@ -2446,11 +2924,9 @@ class RtlLowerer {
     return cat;
   }
 
-  ValueId LowerBinaryOp(BinaryOp op, ValueId lv, ValueId rv, SourceLoc loc) {
+  Result<ValueId> LowerBinaryOp(BinaryOp op, ValueId lv, ValueId rv, SourceLoc loc) {
     const uint32_t lw = nl_.values[lv.Index()].width;
     const uint32_t rw = nl_.values[rv.Index()].width;
-    const uint32_t w = std::max(lw, rw);
-    const bool is_s = nl_.values[lv.Index()].is_signed && nl_.values[rv.Index()].is_signed;
 
     if (op == BinaryOp::kLogAnd) {
       return nl_.AddOp(NetOp::kLogAnd, 1u, false, {nl_.ToBool(lv, loc), nl_.ToBool(rv, loc)}, loc);
@@ -2459,6 +2935,22 @@ class RtlLowerer {
       return nl_.AddOp(NetOp::kLogOr, 1u, false, {nl_.ToBool(lv, loc), nl_.ToBool(rv, loc)}, loc);
     }
 
+    // IEEE 1800-2023 §11.4.10 & §11.6.1: shift result takes the LHS width and signedness,
+    // while the RHS shift amount is self-determined and treated as unsigned.
+    if (op == BinaryOp::kShl || op == BinaryOp::kAShl || op == BinaryOp::kShr ||
+        op == BinaryOp::kAShr) {
+      const bool lhs_signed = nl_.values[lv.Index()].is_signed;
+      NetOp nop = NetOp::kShl;
+      if (op == BinaryOp::kShr) {
+        nop = NetOp::kLShr;
+      } else if (op == BinaryOp::kAShr) {
+        nop = lhs_signed ? NetOp::kAShr : NetOp::kLShr;
+      }
+      return nl_.AddOp(nop, lw, lhs_signed, {lv, rv}, loc);
+    }
+
+    const uint32_t w = std::max(lw, rw);
+    const bool is_s = nl_.values[lv.Index()].is_signed && nl_.values[rv.Index()].is_signed;
     const ValueId a = nl_.Resize(lv, w, is_s, loc);
     const ValueId b = nl_.Resize(rv, w, is_s, loc);
     switch (op) {
@@ -2481,19 +2973,49 @@ class RtlLowerer {
       case BinaryOp::kBitXnor:
         return nl_.AddOp(NetOp::kBitNot, w, is_s, {nl_.AddOp(NetOp::kBitXor, w, is_s, {a, b}, loc)},
                          loc);
-      case BinaryOp::kShl:
-      case BinaryOp::kAShl:
-        return nl_.AddOp(NetOp::kShl, w, is_s, {a, b}, loc);
-      case BinaryOp::kShr:
-        return nl_.AddOp(NetOp::kLShr, w, is_s, {a, b}, loc);
-      case BinaryOp::kAShr:
-        return nl_.AddOp(is_s ? NetOp::kAShr : NetOp::kLShr, w, is_s, {a, b}, loc);
       case BinaryOp::kEq:
-      case BinaryOp::kWildEq:
         return nl_.AddOp(NetOp::kEq, 1u, false, {a, b}, loc);
       case BinaryOp::kNeq:
-      case BinaryOp::kWildNeq:
         return nl_.AddOp(NetOp::kNeq, 1u, false, {a, b}, loc);
+      case BinaryOp::kWildEq:
+      case BinaryOp::kWildNeq: {
+        // IEEE 1800-2023 §11.4.6: mask out x/z/? don't-care bit positions from a constant RHS,
+        // and fail closed on non-constant RHS where runtime wildcards cannot be represented.
+        const ValueNode& b_node = nl_.values[b.Index()];
+        if (b_node.kind != ValueKind::kConst) {
+          return Fail("wildcard equality ('==?' / '!=?') requires a constant right-hand pattern",
+                      loc);
+        }
+        const Logic4& pat = b_node.const_val;
+        Logic4 care_mask(w, false);
+        Logic4 expected_val(w, false);
+        bool any_care = false;
+        bool any_wild = false;
+        for (uint32_t bit = 0; bit < w; ++bit) {
+          const Bit4 pb = pat.Bit(bit);
+          if (pb == Bit4::kX || pb == Bit4::kZ) {
+            any_wild = true;
+            care_mask.SetBit(bit, Bit4::kZero);
+            expected_val.SetBit(bit, Bit4::kZero);
+          } else {
+            any_care = true;
+            care_mask.SetBit(bit, Bit4::kOne);
+            expected_val.SetBit(bit, pb);
+          }
+        }
+        if (!any_care) {
+          return nl_.AddConstU64(1u, (op == BinaryOp::kWildEq) ? 1u : 0u, false, loc);
+        }
+        if (!any_wild) {
+          return nl_.AddOp(op == BinaryOp::kWildEq ? NetOp::kEq : NetOp::kNeq, 1u, false, {a, b},
+                           loc);
+        }
+        const ValueId mask_v = nl_.AddConst(std::move(care_mask), loc);
+        const ValueId exp_v = nl_.AddConst(std::move(expected_val), loc);
+        const ValueId masked_a = nl_.AddOp(NetOp::kBitAnd, w, false, {a, mask_v}, loc);
+        return nl_.AddOp(op == BinaryOp::kWildEq ? NetOp::kEq : NetOp::kNeq, 1u, false,
+                         {masked_a, exp_v}, loc);
+      }
       case BinaryOp::kCaseEq:
         return nl_.AddOp(NetOp::kCaseEq, 1u, false, {a, b}, loc);
       case BinaryOp::kCaseNeq:

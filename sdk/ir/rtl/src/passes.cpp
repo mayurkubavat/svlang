@@ -68,9 +68,37 @@ std::optional<Logic4> TryFoldOp(const Netlist& nl, const ValueNode& n) {
           return Logic4::FromU64(1, a != b ? 1u : 0u);
         }
         return std::nullopt;
+      case NetOp::kLogAnd:
+        if (a.IsKnown() && b.IsKnown()) {
+          return Logic4::FromU64(1, (a.IsTrue() && b.IsTrue()) ? 1u : 0u);
+        }
+        return std::nullopt;
+      case NetOp::kLogOr:
+        if (a.IsKnown() && b.IsKnown()) {
+          return Logic4::FromU64(1, (a.IsTrue() || b.IsTrue()) ? 1u : 0u);
+        }
+        return std::nullopt;
+      case NetOp::kConcat:
+        break;
       default:
         return std::nullopt;
     }
+  }
+  if (n.op == NetOp::kConcat) {
+    Logic4 out(n.width, false);
+    uint32_t dst = n.width;
+    for (ValueId pid : n.args) {
+      const Logic4& pv = nl.values[pid.Index()].const_val;
+      const uint32_t pw = pv.Width();
+      if (pw > dst) {
+        return std::nullopt;
+      }
+      dst -= pw;
+      for (uint32_t b = 0; b < pw; ++b) {
+        out.SetBit(dst + b, pv.Bit(b));
+      }
+    }
+    return out;
   }
   if (n.op == NetOp::kMux && n.args.size() == 3 && a.IsKnown()) {
     return a.IsTrue() ? nl.values[n.args[1].Index()].const_val

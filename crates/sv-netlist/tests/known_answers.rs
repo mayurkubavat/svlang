@@ -465,3 +465,173 @@ endmodule
     sim.tick_posedge("clk_i");
     assert_eq!(sim.out_i("stalls"), 0);
 }
+
+#[test]
+fn mixed_sign_bitwise_zero_extends_ieee_11_8_2() {
+    let src = r#"
+module m (
+    input  logic signed [3:0] s4,
+    input  logic [7:0]        u8,
+    output logic [7:0]        and_out,
+    output logic [7:0]        or_out,
+    output logic [7:0]        xor_out,
+    output logic [7:0]        c_and,
+    output logic [7:0]        c_or,
+    output logic [7:0]        c_xor
+);
+    assign and_out = s4 & u8;
+    assign or_out  = s4 | u8;
+    assign xor_out = s4 ^ u8;
+    assign c_and   = 4'sb1111 & 8'hff;
+    assign c_or    = 4'sb1111 | 8'h00;
+    assign c_xor   = 4'sb1111 ^ 8'h00;
+endmodule
+"#;
+    let nl = lower_src(src).unwrap_netlist();
+    let mut sim = NetlistSim::new(&nl);
+    sim.set_u("s4", 0b1111);
+    sim.set_u("u8", 0xff);
+    assert_eq!(sim.out_i("and_out"), 0x0f);
+    assert_eq!(sim.out_i("c_and"), 0x0f);
+    assert_eq!(sim.out_i("c_or"), 0x0f);
+    assert_eq!(sim.out_i("c_xor"), 0x0f);
+
+    sim.set_u("u8", 0x00);
+    assert_eq!(sim.out_i("or_out"), 0x0f);
+    assert_eq!(sim.out_i("xor_out"), 0x0f);
+}
+
+#[test]
+fn shift_width_and_signed_ashr_ieee_11_4_10() {
+    let src = r#"
+module m (
+    input  logic [7:0]        a,
+    input  logic signed [7:0] s,
+    input  logic [2:0]        shamt,
+    input  logic signed [3:0] ssh,
+    output logic [7:0]        shl_shr,
+    output logic signed [7:0] ashr_s,
+    output logic [7:0]        ashr_u
+);
+    assign shl_shr = (a << 1) >> 1;
+    assign ashr_s  = s >>> shamt;
+    assign ashr_u  = a >>> ssh;
+endmodule
+"#;
+    let nl = lower_src(src).unwrap_netlist();
+    let mut sim = NetlistSim::new(&nl);
+    // `(8'h81 << 1) >> 1` must truncate bit 7 inside 8-bit shift, yielding `8'h01` (not `8'h81`).
+    sim.set_u("a", 0x81);
+    // `-16` (`8'hF0`) arithmetically right-shifted by unsigned `2` -> `-4` (`8'hFC`).
+    sim.set_u("s", -16);
+    sim.set_u("shamt", 2);
+    sim.set_u("ssh", 2);
+    assert_eq!(sim.out_i("shl_shr"), 0x01);
+    assert_eq!(sim.out_i("ashr_s"), -4);
+    assert_eq!(sim.out_i("ashr_u"), 0x20);
+}
+
+#[test]
+fn wildcard_eq_and_inside_ieee_11_4_6() {
+    let src = r#"
+module m (
+    input  logic [3:0] a,
+    output logic       eq_wild,
+    output logic       neq_wild,
+    output logic       in_wild
+);
+    assign eq_wild  = (a ==? 4'b10??);
+    assign neq_wild = (a !=? 4'b10??);
+    assign in_wild  = (a inside {4'b01??, 4'b1111});
+endmodule
+"#;
+    let nl = lower_src(src).unwrap_netlist();
+    let mut sim = NetlistSim::new(&nl);
+    sim.set_u("a", 0b1001);
+    assert_eq!(sim.out_i("eq_wild"), 1);
+    assert_eq!(sim.out_i("neq_wild"), 0);
+    assert_eq!(sim.out_i("in_wild"), 0);
+
+    sim.set_u("a", 0b0110);
+    assert_eq!(sim.out_i("eq_wild"), 0);
+    assert_eq!(sim.out_i("neq_wild"), 1);
+    assert_eq!(sim.out_i("in_wild"), 1);
+}
+
+#[test]
+fn proc_slice_struct_concat_lhs_ieee_10_6() {
+    let src = r#"
+typedef struct packed {
+    logic [3:0] hi;
+    logic [3:0] lo;
+} pair_t;
+
+module m (
+    input  logic       clk,
+    input  logic [7:0] din,
+    output logic [7:0] slice_out,
+    output pair_t      struct_out,
+    output logic [3:0] cat_hi,
+    output logic [3:0] cat_lo,
+    output logic [7:0] q_slice
+);
+    always_comb begin
+        slice_out = 8'h00;
+        slice_out[7:4] = din[3:0];
+        slice_out[3:0] = din[7:4];
+        struct_out = 8'h00;
+        struct_out.hi = din[7:4];
+        struct_out.lo = din[3:0];
+        {cat_hi, cat_lo} = din;
+    end
+
+    always_ff @(posedge clk) begin
+        q_slice[7:4] <= din[7:4];
+        q_slice[3:0] <= din[3:0];
+    end
+endmodule
+"#;
+    let nl = lower_src(src).unwrap_netlist();
+    let mut sim = NetlistSim::new(&nl);
+    sim.set_u("din", 0xA5);
+    assert_eq!(sim.out_i("slice_out"), 0x5A);
+    assert_eq!(sim.out_i("struct_out"), 0xA5);
+    assert_eq!(sim.out_i("cat_hi"), 0xA);
+    assert_eq!(sim.out_i("cat_lo"), 0x5);
+    sim.tick_posedge("clk");
+    assert_eq!(sim.out_i("q_slice"), 0xA5);
+}
+
+#[test]
+fn case_default_local_var_ieee_12_5() {
+    let src = r#"
+module m (
+    input  logic [1:0] sel,
+    input  logic [7:0] a,
+    output logic [7:0] y
+);
+    always_comb begin
+        case (sel)
+            2'd0: begin
+                automatic logic [7:0] b0 = a + 8'd1;
+                y = b0;
+            end
+            2'd1: y = a ^ 8'h0f;
+            default: begin
+                automatic logic [7:0] tmp = a ^ 8'h5a;
+                y = tmp;
+            end
+        endcase
+    end
+endmodule
+"#;
+    let nl = lower_src(src).unwrap_netlist();
+    let mut sim = NetlistSim::new(&nl);
+    sim.set_u("a", 0xAA);
+    sim.set_u("sel", 0);
+    assert_eq!(sim.out_i("y"), 0xAB);
+    sim.set_u("sel", 1);
+    assert_eq!(sim.out_i("y"), 0xA5);
+    sim.set_u("sel", 3);
+    assert_eq!(sim.out_i("y"), 0xF0);
+}

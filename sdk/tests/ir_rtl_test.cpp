@@ -411,6 +411,361 @@ endmodule
   }
 }
 
+void TestRtlShiftWidthSignAndWildcardEq() {
+  // 1. Shift width (LHS width, not max(LHS, RHS)) and signed >>> vs unsigned >>>.
+  const auto nl_sh = CompileToNetlist(R"sv(
+module shift_ops (
+  input  logic [7:0]        a,
+  input  logic signed [7:0] s,
+  input  logic [2:0]        shamt,
+  input  logic signed [3:0] ssh,
+  output logic [7:0]        shl_const1,
+  output logic [7:0]        shl_then_shr,
+  output logic signed [7:0] ashr_signed,
+  output logic [7:0]        ashr_unsigned
+);
+  assign shl_const1    = a << 1;
+  assign shl_then_shr  = (a << 1) >> 1;
+  assign ashr_signed   = s >>> shamt;
+  assign ashr_unsigned = a >>> ssh;
+endmodule
+)sv",
+                                      {.run_opt_passes = false});
+  EXPECT_TRUE(nl_sh.has_value());
+  if (nl_sh.has_value()) {
+    bool saw_8bit_shl = false;
+    bool saw_32bit_shl = false;
+    bool saw_8bit_ashr_signed = false;
+    bool saw_8bit_lshr_unsigned = false;
+    for (const auto& v : nl_sh->values) {
+      if (v.kind != sv::ir_rtl::ValueKind::kOp) {
+        continue;
+      }
+      if (v.op == sv::ir_rtl::NetOp::kShl) {
+        if (v.width == 8u) {
+          saw_8bit_shl = true;
+        }
+        if (v.width == 32u) {
+          saw_32bit_shl = true;
+        }
+      }
+      if (v.op == sv::ir_rtl::NetOp::kAShr && v.width == 8u && v.is_signed) {
+        saw_8bit_ashr_signed = true;
+      }
+      if (v.op == sv::ir_rtl::NetOp::kLShr && v.width == 8u && !v.is_signed) {
+        saw_8bit_lshr_unsigned = true;
+      }
+    }
+    EXPECT_TRUE(saw_8bit_shl);
+    EXPECT_TRUE(!saw_32bit_shl);
+    EXPECT_TRUE(saw_8bit_ashr_signed);
+    EXPECT_TRUE(saw_8bit_lshr_unsigned);
+
+    // Check `ashr_signed` port directly points to an 8-bit signed `kAShr` node.
+    for (const auto& p : nl_sh->ports) {
+      if (p.name == "ashr_signed") {
+        const auto& vn = nl_sh->values[p.value.Index()];
+        EXPECT_TRUE(vn.kind == sv::ir_rtl::ValueKind::kOp && vn.op == sv::ir_rtl::NetOp::kAShr &&
+                    vn.width == 8u && vn.is_signed);
+      }
+      if (p.name == "ashr_unsigned") {
+        const auto& vn = nl_sh->values[p.value.Index()];
+        EXPECT_TRUE(vn.kind == sv::ir_rtl::ValueKind::kOp && vn.op == sv::ir_rtl::NetOp::kLShr &&
+                    vn.width == 8u && !vn.is_signed);
+      }
+      if (p.name == "shl_const1") {
+        const auto& vn = nl_sh->values[p.value.Index()];
+        EXPECT_TRUE(vn.kind == sv::ir_rtl::ValueKind::kOp && vn.op == sv::ir_rtl::NetOp::kShl &&
+                    vn.width == 8u);
+      }
+    }
+
+    const auto btor = sv::ir_rtl::EmitBtor2(*nl_sh);
+    EXPECT_TRUE(btor.has_value());
+    if (btor.has_value()) {
+      EXPECT_TRUE(btor->find(" sra ") != std::string::npos);
+      EXPECT_TRUE(btor->find(" sll ") != std::string::npos);
+      EXPECT_TRUE(btor->find(" srl ") != std::string::npos);
+    }
+  }
+
+  // 2. Wildcard equality `==?` / `!=?` constant folding and dynamic LHS masking.
+  const auto nl_wild = CompileToNetlist(R"sv(
+module wild_ops (
+  input  logic [3:0] a,
+  output logic       c_eq_hit,
+  output logic       c_eq_miss,
+  output logic       c_neq_hit,
+  output logic       c_neq_miss,
+  output logic       c_all_wild_eq,
+  output logic       c_all_wild_neq,
+  output logic       dyn_eq,
+  output logic       dyn_neq
+);
+  assign c_eq_hit       = (4'b1001 ==? 4'b10??);
+  assign c_eq_miss      = (4'b1101 ==? 4'b10??);
+  assign c_neq_hit      = (4'b1101 !=? 4'b10??);
+  assign c_neq_miss     = (4'b1001 !=? 4'b10??);
+  assign c_all_wild_eq  = (4'b0101 ==? 4'b????);
+  assign c_all_wild_neq = (4'b0101 !=? 4'b????);
+  assign dyn_eq         = (a ==? 4'b1x0z);
+  assign dyn_neq        = (a !=? 4'b01?1);
+endmodule
+)sv");
+  EXPECT_TRUE(nl_wild.has_value());
+  if (nl_wild.has_value()) {
+    auto get_port_const = [&](std::string_view name) -> std::optional<uint64_t> {
+      for (const auto& p : nl_wild->ports) {
+        if (p.name == name) {
+          const auto& vn = nl_wild->values[p.value.Index()];
+          if (vn.kind == sv::ir_rtl::ValueKind::kConst) {
+            return vn.const_val.ToU64();
+          }
+        }
+      }
+      return std::nullopt;
+    };
+    EXPECT_TRUE(get_port_const("c_eq_hit") == 1u);
+    EXPECT_TRUE(get_port_const("c_eq_miss") == 0u);
+    EXPECT_TRUE(get_port_const("c_neq_hit") == 1u);
+    EXPECT_TRUE(get_port_const("c_neq_miss") == 0u);
+    EXPECT_TRUE(get_port_const("c_all_wild_eq") == 1u);
+    EXPECT_TRUE(get_port_const("c_all_wild_neq") == 0u);
+
+    // Dynamic `dyn_eq` (`a ==? 4'b1x0z`) must mask care bits (`4'b1010`) before `kEq`.
+    for (const auto& p : nl_wild->ports) {
+      if (p.name == "dyn_eq") {
+        const auto& eq_n = nl_wild->values[p.value.Index()];
+        EXPECT_TRUE(eq_n.kind == sv::ir_rtl::ValueKind::kOp && eq_n.op == sv::ir_rtl::NetOp::kEq &&
+                    eq_n.args.size() == 2u);
+        const auto& masked = nl_wild->values[eq_n.args[0].Index()];
+        EXPECT_TRUE(masked.kind == sv::ir_rtl::ValueKind::kOp &&
+                    masked.op == sv::ir_rtl::NetOp::kBitAnd);
+        const auto& mask_c = nl_wild->values[masked.args[1].Index()];
+        const auto& exp_c = nl_wild->values[eq_n.args[1].Index()];
+        EXPECT_TRUE(mask_c.kind == sv::ir_rtl::ValueKind::kConst &&
+                    mask_c.const_val.ToU64() == 0b1010u);
+        EXPECT_TRUE(exp_c.kind == sv::ir_rtl::ValueKind::kConst &&
+                    exp_c.const_val.ToU64() == 0b1000u);
+      }
+    }
+    EXPECT_TRUE(sv::ir_rtl::EmitBtor2(*nl_wild).has_value());
+    EXPECT_TRUE(sv::ir_rtl::EmitAigerAscii(*nl_wild).has_value());
+  }
+
+  // 3. Non-constant RHS on `==?` / `!=?` must fail closed cleanly.
+  const auto bad_weq = CompileToNetlist(R"sv(
+module wild_dyn_rhs (
+  input  logic [3:0] a,
+  input  logic [3:0] b,
+  output logic       y
+);
+  assign y = (a ==? b);
+endmodule
+)sv");
+  EXPECT_TRUE(!bad_weq.has_value());
+  EXPECT_TRUE(bad_weq.error().message.find("wildcard equality") != std::string::npos);
+
+  const auto bad_wneq = CompileToNetlist(R"sv(
+module wild_dyn_rhs_neq (
+  input  logic [3:0] a,
+  input  logic [3:0] b,
+  output logic       y
+);
+  assign y = (a !=? b);
+endmodule
+)sv");
+  EXPECT_TRUE(!bad_wneq.has_value());
+}
+
+void TestRtlProcSliceStructConcatLhs() {
+  // 1. Procedural part-select, indexed part-select, struct member, and concat LHS in
+  //    both combinational and sequential processes, verifying constant-folded exact values
+  //    and non-const dynamic propagation.
+  const auto nl_const = CompileToNetlist(R"sv(
+typedef struct packed {
+  logic [3:0] hi;
+  logic [3:0] lo;
+} byte_pair_t;
+
+module proc_lhs_const (
+  output logic [7:0] slice_out,
+  output logic [7:0] idx_slice_out,
+  output byte_pair_t struct_out,
+  output logic [3:0] cat_hi,
+  output logic [3:0] cat_lo,
+  output logic [7:0] mixed_out
+);
+  always_comb begin
+    slice_out = 8'h00;
+    slice_out[7:4] = 4'hA;
+    slice_out[3:0] = 4'h5;
+  end
+
+  always_comb begin
+    idx_slice_out = 8'h00;
+    idx_slice_out[4 +: 4] = 4'hC;
+    idx_slice_out[3 -: 4] = 4'h3;
+  end
+
+  always_comb begin
+    struct_out = 8'h00;
+    struct_out.hi = 4'h7;
+    struct_out.lo = 4'hE;
+  end
+
+  always_comb begin
+    {cat_hi, cat_lo} = 8'h96;
+  end
+
+  byte_pair_t tmp_p;
+  always_comb begin
+    tmp_p = 8'h00;
+    mixed_out = 8'h00;
+    {mixed_out[7:4], tmp_p.lo} = 8'hD4;
+    mixed_out[3:0] = tmp_p.lo;
+  end
+endmodule
+)sv");
+  EXPECT_TRUE(nl_const.has_value());
+  if (nl_const.has_value()) {
+    auto port_u64 = [&](std::string_view name) -> std::optional<uint64_t> {
+      for (const auto& p : nl_const->ports) {
+        if (p.name == name) {
+          const auto& vn = nl_const->values[p.value.Index()];
+          if (vn.kind == sv::ir_rtl::ValueKind::kConst) {
+            return vn.const_val.ToU64();
+          }
+        }
+      }
+      return std::nullopt;
+    };
+    EXPECT_TRUE(port_u64("slice_out") == 0xA5u);
+    EXPECT_TRUE(port_u64("idx_slice_out") == 0xC3u);
+    EXPECT_TRUE(port_u64("struct_out") == 0x7Eu);
+    EXPECT_TRUE(port_u64("cat_hi") == 0x9u);
+    EXPECT_TRUE(port_u64("cat_lo") == 0x6u);
+    EXPECT_TRUE(port_u64("mixed_out") == 0xD4u);
+  }
+
+  // 2. Dynamic inputs across `always_ff` with slice, struct member, and concat LHS.
+  const auto nl_seq = CompileToNetlist(R"sv(
+typedef struct packed {
+  logic [3:0] hi;
+  logic [3:0] lo;
+} pair_t;
+
+module proc_lhs_seq (
+  input  logic       clk,
+  input  logic [7:0] din,
+  output logic [7:0] q_slice,
+  output pair_t      q_struct,
+  output logic [3:0] q_hi,
+  output logic [3:0] q_lo
+);
+  always_ff @(posedge clk) begin
+    q_slice[7:4] <= din[3:0];
+    q_slice[3:0] <= din[7:4];
+    q_struct.hi  <= din[7:4];
+    q_struct.lo  <= din[3:0];
+    {q_hi, q_lo} <= din;
+  end
+endmodule
+)sv");
+  EXPECT_TRUE(nl_seq.has_value());
+  if (nl_seq.has_value()) {
+    EXPECT_TRUE(nl_seq->states.size() == 4u);
+    for (const auto& st : nl_seq->states) {
+      // Every state must have a real next-state expression (not silently dropped hold-self).
+      EXPECT_TRUE(st.next != st.value_id);
+    }
+    EXPECT_TRUE(sv::ir_rtl::EmitBtor2(*nl_seq).has_value());
+  }
+
+  // 3. Unknown struct member on procedural LHS must fail closed rather than silently drop.
+  const auto bad_mem = CompileToNetlist(R"sv(
+typedef struct packed {
+  logic [3:0] hi;
+  logic [3:0] lo;
+} pair_t;
+
+module bad_struct_lhs (
+  input  logic [3:0] x,
+  output pair_t      p
+);
+  always_comb begin
+    p = 8'h00;
+    p.missing = x;
+  end
+endmodule
+)sv");
+  EXPECT_TRUE(!bad_mem.has_value());
+}
+
+void TestRtlCaseDefaultLocalVar() {
+  const auto nl = CompileToNetlist(R"sv(
+module case_default_local (
+  input  logic [1:0] sel,
+  input  logic [7:0] a,
+  output logic [7:0] y,
+  output logic [7:0] y_const_def,
+  output logic [7:0] y_const_hit
+);
+  always_comb begin
+    case (sel)
+      2'd0: begin
+        automatic logic [7:0] b0 = a + 8'd1;
+        y = b0;
+      end
+      2'd1: y = a ^ 8'h0f;
+      default: begin
+        automatic logic [7:0] tmp = a ^ 8'h5a;
+        y = tmp;
+      end
+    endcase
+  end
+
+  always_comb begin
+    case (2'd3)
+      2'd0: y_const_def = 8'h11;
+      default: begin
+        automatic logic [7:0] dtmp = 8'hAA ^ 8'h0F;
+        y_const_def = dtmp;
+      end
+    endcase
+  end
+
+  always_comb begin
+    case (2'd0)
+      2'd0: y_const_hit = 8'h33;
+      default: begin
+        automatic logic [7:0] dtmp = 8'hFF;
+        y_const_hit = dtmp;
+      end
+    endcase
+  end
+endmodule
+)sv");
+  EXPECT_TRUE(nl.has_value());
+  if (nl.has_value()) {
+    for (const auto& p : nl->ports) {
+      if (p.name == "y") {
+        EXPECT_TRUE(p.width == 8u);
+        EXPECT_TRUE(nl->values[p.value.Index()].kind != sv::ir_rtl::ValueKind::kConst);
+      }
+      if (p.name == "y_const_def") {
+        const auto& vn = nl->values[p.value.Index()];
+        EXPECT_TRUE(vn.kind == sv::ir_rtl::ValueKind::kConst && vn.const_val.ToU64() == 0xA5u);
+      }
+      if (p.name == "y_const_hit") {
+        const auto& vn = nl->values[p.value.Index()];
+        EXPECT_TRUE(vn.kind == sv::ir_rtl::ValueKind::kConst && vn.const_val.ToU64() == 0x33u);
+      }
+    }
+    EXPECT_TRUE(sv::ir_rtl::EmitBtor2(*nl).has_value());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -419,6 +774,9 @@ int main() {
   TestFailClosedChecks();
   TestForeachCastAndTypedPatternLowering();
   TestAsyncResetCondPolaritySoundness();
+  TestRtlShiftWidthSignAndWildcardEq();
+  TestRtlProcSliceStructConcatLhs();
+  TestRtlCaseDefaultLocalVar();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_ir_rtl_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

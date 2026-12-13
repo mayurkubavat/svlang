@@ -327,8 +327,8 @@ Logic4 Logic4::BitAnd(const Logic4& rhs) const {
   if (width_ == rhs.width_) {
     run_loop(ValData(), XzData(), rhs.ValData(), rhs.XzData());
   } else {
-    const Logic4 a = (width_ == w) ? *this : Resize(w, signed_);
-    const Logic4 b = (rhs.width_ == w) ? rhs : rhs.Resize(w, rhs.signed_);
+    const Logic4 a = (width_ == w) ? *this : Resize(w, s);
+    const Logic4 b = (rhs.width_ == w) ? rhs : rhs.Resize(w, s);
     run_loop(a.ValData(), a.XzData(), b.ValData(), b.XzData());
   }
   out.MaskTop();
@@ -360,8 +360,8 @@ Logic4 Logic4::BitOr(const Logic4& rhs) const {
   if (width_ == rhs.width_) {
     run_loop(ValData(), XzData(), rhs.ValData(), rhs.XzData());
   } else {
-    const Logic4 a = (width_ == w) ? *this : Resize(w, signed_);
-    const Logic4 b = (rhs.width_ == w) ? rhs : rhs.Resize(w, rhs.signed_);
+    const Logic4 a = (width_ == w) ? *this : Resize(w, s);
+    const Logic4 b = (rhs.width_ == w) ? rhs : rhs.Resize(w, s);
     run_loop(a.ValData(), a.XzData(), b.ValData(), b.XzData());
   }
   out.MaskTop();
@@ -388,8 +388,8 @@ Logic4 Logic4::BitXor(const Logic4& rhs) const {
   if (width_ == rhs.width_) {
     run_loop(ValData(), XzData(), rhs.ValData(), rhs.XzData());
   } else {
-    const Logic4 a = (width_ == w) ? *this : Resize(w, signed_);
-    const Logic4 b = (rhs.width_ == w) ? rhs : rhs.Resize(w, rhs.signed_);
+    const Logic4 a = (width_ == w) ? *this : Resize(w, s);
+    const Logic4 b = (rhs.width_ == w) ? rhs : rhs.Resize(w, s);
     run_loop(a.ValData(), a.XzData(), b.ValData(), b.XzData());
   }
   out.MaskTop();

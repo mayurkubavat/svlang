@@ -374,6 +374,47 @@ void TestLogic4() {
   EXPECT_TRUE(sv::Logic4::ResolveTri(conflict, 1, sv::NetKind::kWire).HasX());
 }
 
+void TestLogic4MixedSignBitwiseExtension() {
+  // IEEE 1800-2023 §11.8.2: when a narrow signed operand is paired with a wider unsigned
+  // operand in a bitwise op, the combined context is unsigned so the narrow signed operand
+  // must zero-extend rather than sign-extend.
+  const auto s4_neg1 = sv::Logic4::ParseSvLiteral("4'sb1111");
+  const auto u8_ff = sv::Logic4::ParseSvLiteral("8'hff");
+  const auto u8_00 = sv::Logic4::ParseSvLiteral("8'h00");
+  const auto s8_ff = sv::Logic4::ParseSvLiteral("8'shff");
+  const auto s8_00 = sv::Logic4::ParseSvLiteral("8'sh00");
+  EXPECT_TRUE(s4_neg1.has_value() && u8_ff.has_value() && u8_00.has_value() && s8_ff.has_value() &&
+              s8_00.has_value());
+  if (!s4_neg1.has_value() || !u8_ff.has_value() || !u8_00.has_value() || !s8_ff.has_value() ||
+      !s8_00.has_value()) {
+    return;
+  }
+
+  // Mixed signed/unsigned: zero-extend 4'sb1111 to 8'h0f, result unsigned.
+  const sv::Logic4 and_lr = s4_neg1->BitAnd(*u8_ff);
+  const sv::Logic4 and_rl = u8_ff->BitAnd(*s4_neg1);
+  EXPECT_TRUE(and_lr.Width() == 8u && !and_lr.IsSigned() && and_lr.ToU64() == 0x0fu);
+  EXPECT_TRUE(and_rl.Width() == 8u && !and_rl.IsSigned() && and_rl.ToU64() == 0x0fu);
+
+  const sv::Logic4 or_lr = s4_neg1->BitOr(*u8_00);
+  const sv::Logic4 or_rl = u8_00->BitOr(*s4_neg1);
+  EXPECT_TRUE(or_lr.Width() == 8u && !or_lr.IsSigned() && or_lr.ToU64() == 0x0fu);
+  EXPECT_TRUE(or_rl.Width() == 8u && !or_rl.IsSigned() && or_rl.ToU64() == 0x0fu);
+
+  const sv::Logic4 xor_lr = s4_neg1->BitXor(*u8_00);
+  const sv::Logic4 xor_rl = u8_00->BitXor(*s4_neg1);
+  EXPECT_TRUE(xor_lr.Width() == 8u && !xor_lr.IsSigned() && xor_lr.ToU64() == 0x0fu);
+  EXPECT_TRUE(xor_rl.Width() == 8u && !xor_rl.IsSigned() && xor_rl.ToU64() == 0x0fu);
+
+  // Both signed: sign-extend 4'sb1111 to 8'hff, result signed.
+  const sv::Logic4 s_and = s4_neg1->BitAnd(*s8_ff);
+  const sv::Logic4 s_or = s4_neg1->BitOr(*s8_00);
+  const sv::Logic4 s_xor = s4_neg1->BitXor(*s8_00);
+  EXPECT_TRUE(s_and.Width() == 8u && s_and.IsSigned() && s_and.ToU64() == 0xffu);
+  EXPECT_TRUE(s_or.Width() == 8u && s_or.IsSigned() && s_or.ToU64() == 0xffu);
+  EXPECT_TRUE(s_xor.Width() == 8u && s_xor.IsSigned() && s_xor.ToU64() == 0xffu);
+}
+
 void TestWorkPoolInlineSingleThread() {
   EXPECT_TRUE(sv::WorkPool::DefaultWorkerCount() >= 1u);
 
@@ -640,6 +681,7 @@ int main() {
   TestDiagnosticsAndRenderers();
   TestDiagnosticTaxonomyAndWarningGroups();
   TestLogic4();
+  TestLogic4MixedSignBitwiseExtension();
   TestWorkPoolInlineSingleThread();
   TestWorkPoolMultiThreadOrdering();
   TestWorkPoolCancellationUnwind();
