@@ -145,6 +145,7 @@ python3 python/tests/test_python_rules.py          # Python rule SDK tests
 
 - **Documentation Index**: [docs/README.md](docs/README.md) ([Architecture](docs/architecture/rust.md), [Linter Guide](docs/guide/svlang-lint.md), [Project Config](docs/guide/project_config.md), [Python Rule SDK](docs/guide/python_rule_sdk.md), [VS Code Extension](editors/vscode/README.md)).
 - **GitHub Action & pre-commit**: Use [`action.yml`](action.yml) for PR changed-line gating + SARIF upload and [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml) for local commit hooks; see [CI, pre-commit and editor](docs/guide/svlang-lint.md#ci-pre-commit-and-editor).
+- **Design Walkthrough**: [Building svlang: A Pure-Rust SystemVerilog Front End for DV, Formal and AI Tools](https://dvhandbook.blogspot.com/2026/11/building-svlang-pure-rust-systemverilog.html) on [Architecture & Design Verification](https://dvhandbook.blogspot.com/).
 
 ---
 
