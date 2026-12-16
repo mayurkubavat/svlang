@@ -2,6 +2,7 @@
 .vscode/**
 .vscode-test/**
 src/**
+test/**
 scripts/**
 stage/**
 node_modules/**

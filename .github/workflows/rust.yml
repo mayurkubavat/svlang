@@ -51,6 +51,21 @@ jobs:
       - name: Netlist gate
         run: SVLANG=target/debug/svlang python3 tools/gates/netlist_gate.py
 
+  editor:
+    name: VS Code extension
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
   integration:
     name: end-to-end suites
     runs-on: ubuntu-24.04
@@ -74,7 +89,7 @@ jobs:
 
       - name: End-to-end CLI, fix-invariant, and Python SDK suites
         run: |
-          for t in baseline catalog changed explain fix_invariants guidelines history init map precision waivers; do
+          for t in baseline catalog changed explain fix_invariants guidelines history init lsp_usability map precision waivers; do
             echo "== tests/test_$t.py"
             python3 "tests/test_$t.py" --binary target/release/svlang
           done

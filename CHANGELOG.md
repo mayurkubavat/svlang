@@ -4,6 +4,13 @@ What changed in each release of the svlang crates (`svlang`, `sv-*`,
 `svlang-model`, `svlang-lint`, `svlang-lsp`, `svlang-cli`), `pysvlang`, and the
 `svlang.svlang` VS Code / Open VSX extension. They share one version number.
 
+## 0.10.2 (2026-12-16)
+
+- **VS Code and Open VSX** — [Trace a signal across two RTL files](examples/try-svlang/README.md), find a UVM configuration mismatch and check formal assumptions with the [editor examples](editors/vscode/README.md). The status bar shows when lint runs. Quick Fix offers a rule explanation before waiver actions.
+- **Project diagnostics** — Resolve closed child modules in small inferred RTL projects without a filelist. Keep sibling testbenches separate and report missing filelists and unavailable targets. Lint Triage counts all checked files, identifies stale results and offers a rerun.
+- **Setup and baselines** — Try a preset once without saving settings. Review existing destinations before replacing project files. Baseline refresh covers all targets and asks for confirmation in VS Code. For these actions, use the bundled server or update your custom server.
+- **Packages** — The Rust crates, CLI, Python distributions and editor packages share version `0.10.2`. The Python bindings and C++ SDK APIs are unchanged.
+
 ## 0.10.0 (2026-12-12)
 
 ### Pluggable IEEE 1800-2005..2023 `EditionPolicy`, C++23 SDK `sv::analysis` & C11 ABI v1.2

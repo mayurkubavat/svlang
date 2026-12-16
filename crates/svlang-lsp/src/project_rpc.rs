@@ -357,12 +357,67 @@ pub fn project_info(
     ])
 }
 
+/// Check the full set of outputs before creating even the first directory. In particular,
+/// importing a simulator command and writing its manifest are one user decision.
+fn init_conflicts(
+    root: &Path,
+    disc: &svlang_lint::init::Discovery,
+    format: &str,
+    import: bool,
+    write_baseline: bool,
+) -> Result<Option<Json>, String> {
+    let dot = root.join(".svlang");
+    let generated = dot.join("generated");
+    let mut outputs = Vec::new();
+    let write_project = !matches!(format, "filelist" | "py");
+    if write_project {
+        outputs.push(dot.join("project.json"));
+    } else if format == "py" {
+        outputs.push(dot.join("config.py"));
+    }
+    if import {
+        outputs.push(generated.join("imported.f"));
+    } else {
+        // Mirror Discovery::materialize_svlang_dir when saving the JSON project.
+        if write_project {
+            outputs.push(generated.join("scan.json"));
+        }
+        if format == "filelist" || (write_project && disc.filelists_rel.is_empty()) {
+            if disc.targets.is_empty() {
+                outputs.push(generated.join("project.f"));
+            } else {
+                outputs.extend(disc.targets.iter().map(|t| generated.join(format!("{}.f", t.slug))));
+            }
+        }
+    }
+    if write_baseline && format != "filelist" {
+        outputs.push(svlang_lint::project::resolve_collateral_file(root, "baseline.json"));
+    }
+    let mut conflicts = Vec::new();
+    for path in outputs {
+        // A dangling symlink is an occupied destination too.
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => conflicts.push(path.to_string_lossy().into_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    let Some(first) = conflicts.first() else { return Ok(None) };
+    Ok(Some(obj(vec![
+        ("ok", false.into()),
+        ("error", format!("{first} already exists").into()),
+        ("conflicts", Json::Arr(conflicts.into_iter().map(Into::into).collect())),
+    ])))
+}
+
 /// `svlang/initProject`: pure-Rust `.svlang/` project & multi-target collateral materializer!
 /// Supports:
 /// - `format: "json"` (default): writes `.svlang/project.json` (`"auto_discover": false`),
 ///   `.svlang/generated/<target>.f` per discovered RTL/DV/FPV target, and `.svlang/generated/scan.json`
 /// - `format: "filelist"`: writes `.svlang/generated/<target>.f` filelist(s) only
 /// - `format: "py"`: writes `.svlang/config.py`
+/// - By default a conflict returns `{ok:false,error,conflicts}` with all existing output paths
+///   before any writes. Only an explicit `overwrite: true` replaces those files.
 /// - `writeBaseline: true`: also generates `.svlang/baseline.json` across all targets in 1 step!
 /// - `rawArgs`: optional simulator command string (`vcs -sverilog +incdir+...`) to import into `.svlang/generated/imported.f`!
 pub fn init_project(
@@ -376,6 +431,7 @@ pub fn init_project(
     if !root.is_dir() {
         return Err(format!("workspace root '{}' does not exist", root.display()));
     }
+    let root = std::path::absolute(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     let format = p.get("format").as_str().unwrap_or("json").trim();
     let overwrite = p.get("overwrite").as_bool().unwrap_or(false);
     let write_baseline = p.get("writeBaseline").as_bool().unwrap_or(false);
@@ -386,13 +442,23 @@ pub fn init_project(
         .filter(|s| !s.is_empty())
         .or(editor.preset.as_deref().filter(|s| !s.is_empty()));
 
+    let raw_args = p.get("rawArgs").as_str().map(str::trim).filter(|s| !s.is_empty());
+    let disc = svlang_lint::init::discover(&root, &[]);
+    if !overwrite {
+        if let Some(conflict) = init_conflicts(&root, &disc, format, raw_args.is_some(), write_baseline)? {
+            return Ok(conflict);
+        }
+    }
+    if raw_args.is_none() && disc.sv_files == 0 && disc.filelists_rel.is_empty() {
+        return Err(format!("no SystemVerilog sources found under {}", root.display()));
+    }
     let dot_dir = root.join(".svlang");
     let gen_dir = dot_dir.join("generated");
     let mut created: Vec<PathBuf> = Vec::new();
     let mut imported_rel_fl: Option<String> = None;
 
     // Optional: import raw simulator command (`vcs` / `xrun`) directly into `.svlang/generated/imported.f`.
-    if let Some(raw_cmd) = p.get("rawArgs").as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw_cmd) = raw_args {
         let mut tokens: Vec<String> = raw_cmd.split_whitespace().map(String::from).collect();
         if matches!(
             tokens.first().map(String::as_str),
@@ -432,19 +498,11 @@ pub fn init_project(
         imported_rel_fl = Some(".svlang/generated/imported.f".to_string());
     }
 
-    let disc = svlang_lint::init::discover(&root, &[]);
-    if created.is_empty() && disc.sv_files == 0 && disc.filelists_rel.is_empty() {
-        return Err(format!("no SystemVerilog sources found under {}", root.display()));
-    }
-
     if format == "filelist" {
         if created.is_empty() {
             std::fs::create_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
             if disc.targets.is_empty() {
                 let fl_path = gen_dir.join("project.f");
-                if fl_path.exists() && !overwrite {
-                    return Err(format!("{} already exists", fl_path.display()));
-                }
                 let fallback = svlang_lint::init::ProjectTarget {
                     name: "default".into(),
                     slug: "project".into(),
@@ -463,9 +521,6 @@ pub fn init_project(
             } else {
                 for t in &disc.targets {
                     let fl_path = gen_dir.join(format!("{}.f", t.slug));
-                    if fl_path.exists() && !overwrite {
-                        return Err(format!("{} already exists", fl_path.display()));
-                    }
                     let content = disc.render_target_filelist(t, &editor.defines, "../../");
                     std::fs::write(&fl_path, content).map_err(|e| format!("{}: {e}", fl_path.display()))?;
                     created.push(fl_path);
@@ -488,17 +543,11 @@ pub fn init_project(
 
     if format == "py" {
         let py_path = dot_dir.join("config.py");
-        if py_path.exists() && !overwrite {
-            return Err(format!("{} already exists", py_path.display()));
-        }
         let text = svlang_lint::init::render_config(&disc, &naming);
         std::fs::write(&py_path, text).map_err(|e| format!("{}: {e}", py_path.display()))?;
         created.push(py_path);
     } else {
         let cfg_path = dot_dir.join("project.json");
-        if cfg_path.exists() && !overwrite {
-            return Err(format!("{} already exists", cfg_path.display()));
-        }
         if let Some(imp_fl) = imported_rel_fl {
             let cfg_text =
                 svlang_lint::init::render_config_json(&disc, &naming, preset, Some(std::slice::from_ref(&imp_fl)));
@@ -517,17 +566,10 @@ pub fn init_project(
 
     let mut baselined = 0usize;
     if write_baseline {
-        let mut ed_for_base = editor.clone();
-        if let Some(pr) = preset {
-            ed_for_base.preset = Some(pr.to_string());
-        }
-        if let Ok(lint_ws) = svlang_lint::Workspace::open_with_editor(&root, &ed_for_base) {
-            let base_path = svlang_lint::project::resolve_collateral_file(&root, "baseline.json");
-            if let Ok(n) = lint_ws.write_baseline(&base_path) {
-                baselined = n;
-                created.push(base_path);
-            }
-        }
+        let (base_path, count) = write_project_baseline(&root, editor, preset)
+            .map_err(|e| format!("Project saved in '{}', but baseline creation failed. {e}", dot_dir.display()))?;
+        baselined = count;
+        created.push(base_path);
     }
 
     let uris: Vec<Json> = created.iter().map(|c| path_to_uri(c).into()).collect();
@@ -567,6 +609,24 @@ pub fn waive_finding(ws: &Workspace, default_root: &Path, p: &Json) -> Result<Js
     ]))
 }
 
+/// Both setup and refresh replace one shared baseline. A target pinned for editor diagnostics
+/// must not drop findings from the other targets.
+fn write_project_baseline(
+    root: &Path,
+    editor: &svlang_lint::EditorOptions,
+    preset: Option<&str>,
+) -> Result<(PathBuf, usize), String> {
+    let mut options = editor.clone();
+    options.target = None;
+    if let Some(preset) = preset {
+        options.preset = Some(preset.to_string());
+    }
+    let lint_ws = svlang_lint::Workspace::open_with_editor(root, &options)?;
+    let path = svlang_lint::project::resolve_collateral_file(root, "baseline.json");
+    let count = lint_ws.write_baseline(&path)?;
+    Ok((path, count))
+}
+
 /// `svlang/updateBaseline`: snapshots all current project lint findings into `.svlang/baseline.json`.
 pub fn update_baseline(
     ws: &Workspace,
@@ -576,12 +636,7 @@ pub fn update_baseline(
 ) -> Result<Json, String> {
     let active_uri = p.get("activeUri").as_str();
     let root = active_project_root(ws, default_root, active_uri);
-    let lint_ws = svlang_lint::Workspace::open_with_editor(&root, editor)?;
-    let baseline_path = svlang_lint::project::resolve_collateral_file(&root, "baseline.json");
-    if let Some(parent) = baseline_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    let count = lint_ws.write_baseline(&baseline_path)?;
+    let (baseline_path, count) = write_project_baseline(&root, editor, None)?;
     Ok(obj(vec![
         ("ok", true.into()),
         ("baselineFile", baseline_path.to_string_lossy().into_owned().into()),
@@ -601,7 +656,8 @@ pub fn explain_rule(p: &Json) -> Result<Json, String> {
 }
 
 /// `svlang/lintProject`: runs a full project check and groups findings by Domain -> Rule -> Hits
-/// for the VS Code **Lint Triage** Explorer tree view.
+/// for the VS Code **Lint Triage** Explorer tree view. An optional `auditPreset` applies
+/// to this request only, without reconfiguring diagnostics or saving project files.
 pub fn lint_project(
     ws: &Workspace,
     default_root: &Path,
@@ -611,7 +667,18 @@ pub fn lint_project(
     let active_uri = p.get("activeUri").as_str();
     let root = active_project_root(ws, default_root, active_uri);
     let lint_ws = svlang_lint::Workspace::open_with_editor(&root, editor)?;
-    let checked = lint_ws.check_all_project()?;
+    // A removed target can resolve to the project's default. Never label those results with the stale pin.
+    let target = editor.target.as_deref().unwrap_or_default().trim();
+    if !target.is_empty() && lint_ws.active_target_name().as_deref() != Some(target) {
+        return Err(format!(
+            "Target '{target}' is unavailable in this project. Use 'svlang: Switch Active Target' to select another target."
+        ));
+    }
+    let checked = match p.get("auditPreset") {
+        Json::Null => lint_ws.check_all_project()?,
+        Json::Str(preset) => lint_ws.check_all_project_with_preset(preset.trim())?,
+        _ => return Err("'auditPreset' must be a string".into()),
+    };
 
     struct RuleBucket {
         id: &'static str,
@@ -622,7 +689,7 @@ pub fn lint_project(
         hits: Vec<Json>,
     }
 
-    let mut line_cache: HashMap<String, (String, LineIndex)> = HashMap::new();
+    let mut line_cache: HashMap<PathBuf, (String, LineIndex)> = HashMap::new();
     let mut domains: BTreeMap<String, BTreeMap<&'static str, RuleBucket>> = BTreeMap::new();
     let (mut errors, mut warnings, mut infos) = (0u32, 0u32, 0u32);
 
@@ -638,7 +705,7 @@ pub fn lint_project(
         let fname = canon.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
         let (l0, c0, l1, c1) = {
-            let entry = line_cache.entry(file.to_string()).or_insert_with(|| {
+            let entry = line_cache.entry(canon.clone()).or_insert_with(|| {
                 let txt = svlang::syntax::overlay::read(Path::new(file)).unwrap_or_default();
                 let idx = LineIndex::new(&txt);
                 (txt, idx)
@@ -724,7 +791,12 @@ pub fn lint_project(
         ("warnings", warnings.into()),
         ("infos", infos.into()),
         ("waived", (checked.waived as u32).into()),
+        // Match projectInfo even when the opened folder inherits a parent manifest.
+        ("root", root.to_string_lossy().into_owned().into()),
+        ("target", target.into()),
         ("filesChecked", (checked.files.iter().filter(|f| !f.is_empty()).count() as u32).into()),
+        // The cache covers every canonical finding location, including hits beyond the display cap.
+        ("filesWithFindings", (line_cache.keys().filter(|p| !p.as_os_str().is_empty()).count() as u32).into()),
         ("domains", Json::Arr(domains_json)),
     ]))
 }
@@ -919,4 +991,276 @@ pub fn uvm_hierarchy(ws: &Workspace, libraries: &[PathBuf], p: &Json) -> Json {
         .collect();
 
     obj(vec![("roots", Json::Arr(root_nodes)), ("componentCount", (user_components.len() as u32).into())])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use svlang_lint::EditorOptions;
+
+    struct Project(PathBuf);
+
+    impl Project {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("svlang-lsp-rpc-{name}-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            fs::create_dir(dir.join(".svlang")).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn lint_scope_matches_project_info_when_opening_a_subfolder() {
+        let project = Project::new("subfolder");
+        let rtl = project.0.join("rtl");
+        fs::create_dir(&rtl).unwrap();
+        fs::write(rtl.join("gate.sv"), "module gate; endmodule\n").unwrap();
+        fs::write(project.0.join(".svlang/project.json"), r#"{"sources":["rtl/gate.sv"]}"#).unwrap();
+        let ws = Workspace::default();
+        let editor = EditorOptions::default();
+        let info = project_info(&ws, &[], &rtl, &editor, &Json::Null);
+        let report = lint_project(&ws, &rtl, &editor, &Json::Null).unwrap();
+        assert_eq!(info.get("root").as_str(), rtl.to_str());
+        assert_eq!(report.get("root").as_str(), info.get("root").as_str());
+    }
+
+    #[test]
+    fn audit_preset_is_request_local_and_preserves_target() {
+        let project = Project::new("audit");
+        let root = &project.0;
+        let manifest = root.join(".svlang/project.json");
+        let config = r#"{"targets":{"rtl":{"kind":"rtl","preset":"security","sources":["gate.sv"]}}}"#;
+        fs::write(&manifest, config).unwrap();
+        fs::write(
+            root.join("gate.sv"),
+            "module gate(input logic en, d, output logic q); always_comb if (en) q = d; endmodule\n",
+        )
+        .unwrap();
+        let ws = Workspace::default();
+        let editor = EditorOptions { target: Some("rtl".into()), preset: Some("default".into()), ..Default::default() };
+        let saved = editor.clone();
+        let normal = lint_project(&ws, root, &editor, &Json::Null).unwrap();
+        assert_eq!(normal.get("filesChecked").as_u32(), Some(1));
+        assert_eq!(normal.get("filesWithFindings").as_u32(), Some(0));
+        let audit = lint_project(&ws, root, &editor, &obj(vec![("auditPreset", "soundness".into())])).unwrap();
+        assert_eq!(audit.get("root").as_str(), root.to_str());
+        assert_eq!(audit.get("target").as_str(), Some("rtl"));
+        assert_eq!(audit.get("filesWithFindings").as_u32(), Some(1));
+        assert!(audit.to_string().contains("RTL-SYN-005"));
+        assert_eq!(lint_project(&ws, root, &editor, &Json::Null).unwrap(), normal);
+        assert_eq!(editor, saved);
+        assert_eq!(fs::read_to_string(manifest).unwrap(), config);
+        assert_eq!(fs::read_dir(root.join(".svlang")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn lint_rejects_stale_pin_instead_of_reporting_default_as_requested_target() {
+        let project = Project::new("stale-pin");
+        let root = &project.0;
+        fs::write(root.join("gate.sv"), "module gate; endmodule\n").unwrap();
+        fs::write(
+            root.join(".svlang/project.json"),
+            r#"{"default_target":"rtl","targets":{"rtl":{"kind":"rtl","sources":["gate.sv"]}}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::default();
+        let editor = EditorOptions { target: Some("dv:old".into()), ..Default::default() };
+        for params in [Json::Null, obj(vec![("auditPreset", "soundness".into())])] {
+            let error = lint_project(&ws, root, &editor, &params).unwrap_err();
+            assert!(error.contains("dv:old") && error.contains("Switch Active Target"), "{error}");
+        }
+        let unpinned = lint_project(&ws, root, &EditorOptions::default(), &Json::Null).unwrap();
+        assert_eq!(unpinned.get("target").as_str(), Some(""));
+        assert_eq!(unpinned.get("filesChecked").as_u32(), Some(1));
+    }
+
+    #[test]
+    fn audit_rejects_unknown_preset() {
+        let project = Project::new("unknown");
+        let params = obj(vec![("auditPreset", "bogus".into())]);
+        let err = lint_project(&Workspace::default(), &project.0, &EditorOptions::default(), &params).unwrap_err();
+        assert_eq!(err, "unknown preset 'bogus'");
+    }
+
+    #[test]
+    fn file_counts_include_clean_files_and_findings_beyond_hit_cap() {
+        let project = Project::new("counts");
+        let root = &project.0;
+        fs::write(
+            root.join(".svlang/project.json"),
+            r#"{"preset":"soundness","sources":["first.sv","second.sv","clean.sv"]}"#,
+        )
+        .unwrap();
+        for (name, n) in [("first", 200), ("second", 1)] {
+            let mut source = format!("module {name}(input logic a);\n");
+            for i in 0..n {
+                source.push_str(&format!("wire x{i} = a == a;\n"));
+            }
+            source.push_str("endmodule\n");
+            fs::write(root.join(format!("{name}.sv")), source).unwrap();
+        }
+        fs::write(root.join("clean.sv"), "module clean; endmodule\n").unwrap();
+        let report = lint_project(&Workspace::default(), root, &EditorOptions::default(), &Json::Null).unwrap();
+        assert_eq!(report.get("target").as_str(), Some(""));
+        assert_eq!(report.get("filesChecked").as_u32(), Some(3));
+        assert_eq!(report.get("filesWithFindings").as_u32(), Some(2));
+        let bucket = report
+            .get("domains")
+            .as_arr()
+            .iter()
+            .flat_map(|domain| domain.get("rules").as_arr())
+            .find(|rule| rule.get("rule").as_str() == Some("SVL-COR-004"))
+            .unwrap();
+        assert_eq!(bucket.get("count").as_u32(), Some(201));
+        assert_eq!(bucket.get("hits").as_arr().len(), 200);
+    }
+
+    #[test]
+    fn import_checks_all_destinations_before_writing() {
+        let project = Project::new("import");
+        let root = &project.0;
+        let manifest = root.join(".svlang/project.json");
+        let imported = root.join(".svlang/generated/imported.f");
+        let params = obj(vec![("rawArgs", "vcs top.sv".into()), ("overwrite", false.into())]);
+        let init = || init_project(&Workspace::default(), root, &EditorOptions::default(), &params);
+        fs::write(&manifest, "{}").unwrap();
+        let conflict = init().unwrap();
+        assert_eq!(conflict.get("ok").as_bool(), Some(false));
+        assert_eq!(conflict.get("error"), &Json::Str(format!("{} already exists", manifest.display())));
+        assert_eq!(conflict.get("conflicts").as_arr(), &[Json::from(manifest.to_str().unwrap())]);
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), "{}");
+        assert!(!root.join(".svlang/generated").exists());
+        fs::create_dir(root.join(".svlang/generated")).unwrap();
+        fs::write(&imported, "original").unwrap();
+        assert_eq!(
+            init().unwrap().get("conflicts").as_arr(),
+            &[Json::from(manifest.to_str().unwrap()), Json::from(imported.to_str().unwrap())]
+        );
+        fs::remove_file(&manifest).unwrap();
+        let conflict = init().unwrap();
+        assert_eq!(conflict.get("ok").as_bool(), Some(false));
+        assert_eq!(conflict.get("conflicts").as_arr(), &[Json::from(imported.to_str().unwrap())]);
+        assert_eq!(fs::read_to_string(&imported).unwrap(), "original");
+        assert!(!manifest.exists());
+    }
+
+    #[test]
+    fn filelist_import_can_be_retried_with_explicit_overwrite() {
+        let project = Project::new("filelist-import");
+        let root = &project.0;
+        let manifest = root.join(".svlang/project.json");
+        let imported = root.join(".svlang/generated/imported.f");
+        fs::write(&manifest, "{}").unwrap();
+        fs::create_dir(root.join(".svlang/generated")).unwrap();
+        fs::write(&imported, "original").unwrap();
+        fs::write(root.join("top.sv"), "module top; endmodule\n").unwrap();
+        let import = |overwrite: bool| {
+            let params = obj(vec![
+                ("format", "filelist".into()),
+                ("rawArgs", "vcs top.sv".into()),
+                ("overwrite", overwrite.into()),
+            ]);
+            init_project(&Workspace::default(), root, &EditorOptions::default(), &params).unwrap()
+        };
+        let conflict = import(false);
+        assert_eq!(conflict.get("ok").as_bool(), Some(false));
+        assert_eq!(conflict.get("conflicts").as_arr(), &[Json::from(imported.to_str().unwrap())]);
+        assert_eq!(fs::read_to_string(&imported).unwrap(), "original");
+        let retried = import(true);
+        assert_eq!(retried.get("ok").as_bool(), Some(true));
+        assert_eq!(retried.get("created").as_arr(), conflict.get("conflicts").as_arr());
+        assert!(fs::read_to_string(&imported).unwrap().contains("../../top.sv"));
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), "{}");
+    }
+
+    #[test]
+    fn setup_and_refresh_baseline_all_targets_even_with_editor_pinned() {
+        let project = Project::new("all-targets");
+        let root = &project.0;
+        fs::create_dir(root.join("rtl")).unwrap();
+        fs::create_dir_all(root.join("dv/dma_tb")).unwrap();
+        fs::write(root.join("rtl/dut.sv"), "module dut(input logic a); wire x = a == a; endmodule\n").unwrap();
+        fs::write(root.join("dv/dma_tb/tb_top.sv"), "module tb_top; logic b; wire y = b == b; endmodule\n").unwrap();
+        let ws = Workspace::default();
+        let editor = EditorOptions { target: Some("rtl".into()), ..Default::default() };
+        let params = obj(vec![("writeBaseline", true.into()), ("preset", "soundness".into())]);
+        let baseline = root.join(".svlang/baseline.json");
+        let check_baseline = |result: Json| {
+            assert_eq!(result.get("ok").as_bool(), Some(true));
+            let saved = crate::json::parse(&fs::read_to_string(&baseline).unwrap()).unwrap();
+            let entries = saved.get("baseline").as_arr();
+            assert_eq!(result.get("baselined").as_u32(), Some(entries.len() as u32));
+            for file in ["dut.sv", "tb_top.sv"] {
+                assert!(
+                    entries.iter().any(|entry| {
+                        entry.get("rule").as_str() == Some("SVL-COR-004")
+                            && entry.get("file").as_str().is_some_and(|path| path.ends_with(file))
+                    }),
+                    "Missing {file} in {saved}"
+                );
+            }
+        };
+        check_baseline(init_project(&ws, root, &editor, &params).unwrap());
+        check_baseline(update_baseline(&ws, root, &editor, &Json::Null).unwrap());
+        let pinned = lint_project(&ws, root, &editor, &Json::Null).unwrap();
+        assert_eq!(pinned.get("target").as_str(), Some("rtl"));
+        assert_eq!(pinned.get("filesChecked").as_u32(), Some(1));
+    }
+
+    #[test]
+    fn init_reports_saved_project_when_baseline_workspace_cannot_open() {
+        let project = Project::new("baseline-open");
+        let root = &project.0;
+        fs::write(root.join("top.sv"), "module top; endmodule\n").unwrap();
+        let config = root.join("custom.json");
+        fs::write(&config, r#"{"preset":"unrecognized"}"#).unwrap();
+        let editor =
+            EditorOptions { config_preference: "editorFirst".into(), config_path: Some(config), ..Default::default() };
+        let params = obj(vec![("writeBaseline", true.into())]);
+        let error = init_project(&Workspace::default(), root, &editor, &params).unwrap_err();
+        assert!(
+            error.contains("Project saved") && error.contains("baseline") && error.contains("unknown preset"),
+            "{error}"
+        );
+        assert!(root.join(".svlang/project.json").is_file());
+        assert!(!root.join(".svlang/baseline.json").exists());
+    }
+
+    #[test]
+    fn init_reports_saved_project_when_baseline_write_fails() {
+        let project = Project::new("baseline-write");
+        let root = &project.0;
+        fs::write(root.join("top.sv"), "module top; endmodule\n").unwrap();
+        fs::create_dir(root.join(".svlang/baseline.json")).unwrap();
+        let params = obj(vec![("writeBaseline", true.into()), ("overwrite", true.into())]);
+        let error = init_project(&Workspace::default(), root, &EditorOptions::default(), &params).unwrap_err();
+        assert!(error.contains("Project saved") && error.contains("baseline.json"), "{error}");
+        assert!(root.join(".svlang/project.json").is_file());
+        assert!(root.join(".svlang/baseline.json").is_dir());
+    }
+
+    #[test]
+    fn init_checks_scan_and_baseline_before_saving_any_targets() {
+        let project = Project::new("preflight");
+        let root = &project.0;
+        let dot = root.join(".svlang");
+        let generated = dot.join("generated");
+        fs::create_dir(&generated).unwrap();
+        fs::write(root.join("top.sv"), "module top; endmodule\n").unwrap();
+        fs::write(generated.join("scan.json"), "{}").unwrap();
+        fs::write(dot.join("baseline.json"), "{}").unwrap();
+        let params = obj(vec![("writeBaseline", true.into())]);
+        let response = init_project(&Workspace::default(), root, &EditorOptions::default(), &params).unwrap();
+        assert_eq!(response.get("ok").as_bool(), Some(false));
+        assert_eq!(response.get("conflicts").as_arr().len(), 2);
+        assert!(!dot.join("project.json").exists());
+        assert_eq!(fs::read_dir(&generated).unwrap().count(), 1);
+    }
 }

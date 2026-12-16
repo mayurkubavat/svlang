@@ -425,6 +425,8 @@ impl Server {
                     crate::project_rpc::init_project(&ws, &root, &ed, p)
                 };
                 match res {
+                    // Preflight conflicts do not change the workspace or trigger lint.
+                    Ok(json_res) if json_res.get("ok").as_bool() == Some(false) => Some(json_res),
                     Ok(json_res) => {
                         self.configure_workspace_preprocessor(&root, &ed);
                         if let Some(l) = &self.linter {
@@ -587,6 +589,14 @@ impl Server {
                 caps.push(("semanticTokensProvider", crate::semantic_tokens::capabilities()));
             }
         }
+        caps.push((
+            "experimental",
+            obj(vec![
+                ("svlangProjectPreflight", true.into()),
+                ("svlangAuditPreset", true.into()),
+                ("svlangAllTargetBaseline", true.into()),
+            ]),
+        ));
         caps.push((
             "codeActionProvider",
             obj(vec![(

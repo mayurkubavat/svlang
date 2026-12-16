@@ -132,6 +132,7 @@ interface InitProjectResult {
     ok: boolean;
     error?: string;
     created?: string[];
+    conflicts?: string[];
     uris?: string[];
     baselined?: number;
     svFiles?: number;
@@ -233,6 +234,9 @@ interface LintProjectResult {
     infos: number;
     waived: number;
     filesChecked: number;
+    filesWithFindings?: number;
+    root?: string;
+    target?: string;
     domains: TriageDomain[];
 }
 
@@ -245,6 +249,7 @@ let inactiveDecoration: vscode.TextEditorDecorationType | undefined;
 let currentOpacity = -1;
 let latestStatus: ServerStatus = { state: 'syntax', trigger: 'off', preset: 'default' };
 let latestProject: ProjectInfo | undefined;
+let projectInfoRequest = 0;
 const watchers: vscode.Disposable[] = [];
 const warned = new Set<string>();
 
@@ -330,7 +335,7 @@ export async function activate(context: vscode.ExtensionContext) {
         showCollapseAll: true
     });
 
-    if (vscode.window.activeTextEditor && isSvSourceDocument(vscode.window.activeTextEditor.document)) {
+    if (vscode.window.activeTextEditor && isSvDocument(vscode.window.activeTextEditor.document)) {
         lastActiveSvUri = vscode.window.activeTextEditor.document.uri.toString();
     }
 
@@ -358,15 +363,7 @@ export async function activate(context: vscode.ExtensionContext) {
         vscode.workspace.registerTextDocumentContentProvider(MACRO_SCHEME, {
             onDidChange: macroDocEmitter.event,
             provideTextDocumentContent: (uri: vscode.Uri) => macroVirtualDocs.get(uri.toString()) ?? ''
-        }),
-        vscode.languages.registerCodeActionsProvider(
-            [
-                { scheme: 'file', language: 'systemverilog' },
-                { scheme: 'file', language: 'verilog' }
-            ],
-            new SvlangQuickFixProvider(),
-            { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }
-        )
+        })
     );
 
     registerCommands(context);
@@ -382,7 +379,7 @@ export async function activate(context: vscode.ExtensionContext) {
         vscode.window.onDidChangeActiveTextEditor(ed => {
             updateStatusBarVisibility();
             if (ed) {
-                if (isSvSourceDocument(ed.document)) {
+                if (isSvDocument(ed.document)) {
                     const nextUri = ed.document.uri.toString();
                     const prevDir = lastActiveSvUri ? path.dirname(vscode.Uri.parse(lastActiveSvUri).fsPath) : '';
                     const nextDir = path.dirname(ed.document.uri.fsPath);
@@ -401,6 +398,9 @@ export async function activate(context: vscode.ExtensionContext) {
             }
         }),
         vscode.workspace.onDidChangeTextDocument(ev => {
+            if (ev.contentChanges.length && isSvDocument(ev.document)) {
+                triageProvider?.markStale();
+            }
             const ed = vscode.window.activeTextEditor;
             if (ed && ed.document === ev.document && isSvSourceDocument(ed.document)) {
                 void refreshInactiveRegions(ed);
@@ -408,6 +408,7 @@ export async function activate(context: vscode.ExtensionContext) {
         }),
         vscode.workspace.onDidSaveTextDocument(doc => {
             if (isSvDocument(doc)) {
+                triageProvider?.markStale();
                 if (projectTreeView?.visible) {
                     void refreshProjectInfo(true);
                 }
@@ -423,6 +424,7 @@ export async function activate(context: vscode.ExtensionContext) {
             if (!e.affectsConfiguration('svlang') && !e.affectsConfiguration('svlang-lint')) {
                 return;
             }
+            triageProvider?.markStale();
             if (e.affectsConfiguration('svlang.files.extraExtensions')) {
                 await syncExtraExtensions();
             }
@@ -477,6 +479,9 @@ function registerCommands(context: vscode.ExtensionContext) {
             }
         }),
         vscode.commands.registerCommand('svlang.lintProject', () => runProjectLint(context)),
+        vscode.commands.registerCommand('svlang.rerunProjectLint', () =>
+            runProjectLint(context, triageProvider?.auditPreset)
+        ),
         vscode.commands.registerCommand('svlang.updateBaseline', () => runUpdateBaseline(context)),
         vscode.commands.registerCommand('svlang.selectTarget', async (targetName?: string) => {
             await selectActiveTarget(targetName);
@@ -746,19 +751,19 @@ async function showControlMenu(context: vscode.ExtensionContext) {
 
     const items: ActionItem[] = [
         {
-            label: '$(sparkle) Quick Linter Setup (2-Step Ruleset & Legacy Baseline)',
-            description: 'Pick RTL/UVM/Formal ruleset and optionally baseline existing warnings',
-            run: () => vscode.commands.executeCommand('svlang.quickSetupLinter')
-        },
-        {
             label: '$(play) Lint Current File / Open Files Now',
-            description: 'Run immediate check on open editors',
+            description: 'Check open files and show results in Problems',
             run: () => vscode.commands.executeCommand('svlang.lintNow')
         },
         {
             label: '$(checklist) Lint Entire Project (Populate Lint Triage)',
-            description: 'Check all project files and group findings by Domain -> Rule',
+            description: 'Refresh Lint Triage for the project or pinned target',
             run: () => vscode.commands.executeCommand('svlang.lintProject')
+        },
+        {
+            label: '$(sparkle) Quick Linter Setup',
+            description: 'Try a ruleset once or save project settings',
+            run: () => vscode.commands.executeCommand('svlang.quickSetupLinter')
         },
         {
             label: '$(shield) Baseline Existing Project Findings (.svlang/baseline.json)',
@@ -880,19 +885,19 @@ async function runQuickLinterSetup(context: vscode.ExtensionContext) {
     const pickedMode = await vscode.window.showQuickPick(
         [
             {
-                label: '$(shield) Save Project Config + Baseline Existing Warnings (Recommended for Legacy Repos)',
-                mode: 'saveAndBaseline',
-                description: 'Writes .svlang/project.json + baseline.json (+ generated/*.f) and enables On-Save linting'
+                label: '$(play) Run In-Memory Audit Only',
+                mode: 'inMemory',
+                description: 'Check this project once. No files or settings will change.'
             },
             {
                 label: '$(save) Save Project Config & Audit All Existing Findings',
                 mode: 'saveAndAudit',
-                description: 'Writes .svlang/project.json (+ generated/*.f), enables On-Save linting, and opens Lint Triage'
+                description: 'Save project.json, reuse or generate filelists and enable lint on save'
             },
             {
-                label: '$(zap) Run In-Memory Audit Only (Write Zero Files to Repo)',
-                mode: 'inMemory',
-                description: 'Updates workspace settings and runs project lint without creating .svlang/'
+                label: '$(shield) Save Project Config + Baseline Existing Warnings',
+                mode: 'saveAndBaseline',
+                description: 'Also write baseline.json to suppress existing warnings on future runs'
             }
         ],
         {
@@ -904,19 +909,62 @@ async function runQuickLinterSetup(context: vscode.ExtensionContext) {
         return;
     }
 
+    if (pickedMode.mode === 'inMemory') {
+        await runProjectLint(context, pickedPreset.value);
+        return;
+    }
+    const baseline = pickedMode.mode === 'saveAndBaseline';
+    if (!(await runMaterializeProject(context, 'json', baseline, pickedPreset.value))) {
+        return;
+    }
     const cfg = vscode.workspace.getConfiguration('svlang');
-    await cfg.update('preset', pickedPreset.value, configTarget());
-    await cfg.update('lint.trigger', 'onSave', configTarget());
-
-    if (pickedMode.mode === 'saveAndBaseline') {
-        await runMaterializeProject(context, 'json', true, pickedPreset.value);
-    } else if (pickedMode.mode === 'saveAndAudit') {
-        await runMaterializeProject(context, 'json', false, pickedPreset.value);
-        await runProjectLint(context);
-    } else {
-        await pushLiveLintOptions();
+    await cfg.update('preset', pickedPreset.value, vscode.ConfigurationTarget.Workspace);
+    await cfg.update('lint.trigger', 'onSave', vscode.ConfigurationTarget.Workspace);
+    if (!baseline) {
         await runProjectLint(context);
     }
+}
+
+// Older external servers silently ignore unknown request fields.
+function supportsProjectOption(
+    server: LanguageClient,
+    feature: 'svlangProjectPreflight' | 'svlangAuditPreset' | 'svlangAllTargetBaseline'
+): boolean {
+    const flags = server.initializeResult?.capabilities.experimental as Record<string, unknown> | undefined;
+    if (flags?.[feature] === true) {
+        return true;
+    }
+    void vscode.window.showWarningMessage(
+        'This action needs a newer svlang server. Update svlang.serverPath or switch to the bundled server.'
+    );
+    return false;
+}
+
+// The server knows all generated destinations, including per-target filelists.
+// A declined replacement must leave both project files and editor settings alone.
+async function createProjectFiles(params: {
+    format: 'json' | 'filelist' | 'py';
+    activeUri: string;
+    rawArgs?: string;
+    writeBaseline?: boolean;
+    preset?: string;
+}): Promise<InitProjectResult | undefined> {
+    const server = client!;
+    if (!supportsProjectOption(server, 'svlangProjectPreflight')) {
+        return;
+    }
+    const request = (overwrite: boolean) =>
+        server.sendRequest<InitProjectResult>('svlang/initProject', { ...params, overwrite });
+    const result = await request(false);
+    if (!result.conflicts?.length) {
+        return result;
+    }
+    const confirm = await vscode.window.showWarningMessage(
+        'Replace existing svlang project files?',
+        { modal: true, detail: result.conflicts.join('\n') },
+        'Replace Files'
+    );
+    return confirm === 'Replace Files' ? request(true) : undefined;
 }
 
 async function runMaterializeProject(
@@ -945,15 +993,17 @@ async function runMaterializeProject(
                     : 'svlang: Materializing .svlang/project.json & per-target filelists...'
         },
         () =>
-            client!.sendRequest<InitProjectResult>('svlang/initProject', {
+            createProjectFiles({
                 format,
-                overwrite: true,
                 writeBaseline,
                 preset: presetOverride ?? getSetting<string>('preset', 'preset', ''),
                 activeUri
             })
     );
-    if (!res?.ok) {
+    if (!res) {
+        return;
+    }
+    if (!res.ok) {
         vscode.window.showWarningMessage(`svlang project setup: ${res?.error ?? 'unknown error'}`);
         return;
     }
@@ -969,6 +1019,7 @@ async function runMaterializeProject(
     vscode.window.showInformationMessage(
         `svlang: Created ${(res.created ?? []).map(p => path.basename(p)).join(', ')}${baseMsg}.`
     );
+    return true;
 }
 
 async function selectActiveTarget(directTarget?: string) {
@@ -1065,7 +1116,7 @@ async function importSimulatorCommand(context: vscode.ExtensionContext) {
     const rawArgs = await vscode.window.showInputBox({
         title: 'svlang: Import VCS / Xcelium / Verilator Compile Command',
         placeHolder: 'e.g. vcs -sverilog -ntb_opts uvm +incdir+rtl/inc -f sim/rtl.f tb/top_tb.sv',
-        prompt: 'Paste your simulator compile command; svlang will normalize paths into svlang.f'
+        prompt: 'Paste a simulator command to import its paths into .svlang/generated/imported.f'
     });
     if (!rawArgs?.trim()) {
         return;
@@ -1076,13 +1127,15 @@ async function importSimulatorCommand(context: vscode.ExtensionContext) {
     if (!client) {
         return;
     }
-    const res = await client.sendRequest<InitProjectResult>('svlang/initProject', {
+    const res = await createProjectFiles({
         format: 'filelist',
-        overwrite: true,
         rawArgs: rawArgs.trim(),
         activeUri: activeSvUriString()
     });
-    if (!res?.ok) {
+    if (!res) {
+        return;
+    }
+    if (!res.ok) {
         vscode.window.showWarningMessage(`svlang import failed: ${res?.error ?? 'unknown error'}`);
         return;
     }
@@ -1130,15 +1183,26 @@ async function runUpdateBaseline(context: vscode.ExtensionContext) {
     if (!client) {
         return;
     }
+    const server = client;
+    if (!supportsProjectOption(server, 'svlangAllTargetBaseline')) {
+        return;
+    }
+    const activeUri = activeSvUriString();
+    const confirm = await vscode.window.showWarningMessage(
+        'Write a new baseline across all targets?',
+        { modal: true, detail: 'This replaces any existing project baseline and suppresses current findings on future runs.' },
+        'Write Baseline'
+    );
+    if (confirm !== 'Write Baseline') {
+        return;
+    }
     const res = await vscode.window.withProgress(
         {
             location: vscode.ProgressLocation.Notification,
             title: 'svlang: Baselining existing project findings into .svlang/baseline.json...'
         },
         () =>
-            client!.sendRequest<BaselineResult>('svlang/updateBaseline', {
-                activeUri: activeSvUriString()
-            })
+            server.sendRequest<BaselineResult>('svlang/updateBaseline', { activeUri })
     );
     if (!res?.ok) {
         vscode.window.showWarningMessage(`svlang baseline failed: ${res?.error ?? 'unknown error'}`);
@@ -1158,13 +1222,17 @@ async function runUpdateBaseline(context: vscode.ExtensionContext) {
     }
 }
 
-async function runProjectLint(context: vscode.ExtensionContext) {
+async function runProjectLint(context: vscode.ExtensionContext, auditPreset?: string) {
     if (!client) {
         await startServer(context);
     }
     if (!client) {
         return;
     }
+    if (auditPreset && !supportsProjectOption(client, 'svlangAuditPreset')) {
+        return;
+    }
+    const revision = triageProvider?.revision;
     const res = await vscode.window.withProgress(
         {
             location: vscode.ProgressLocation.Notification,
@@ -1172,14 +1240,16 @@ async function runProjectLint(context: vscode.ExtensionContext) {
         },
         () =>
             client!.sendRequest<LintProjectResult>('svlang/lintProject', {
-                activeUri: activeSvUriString()
+                activeUri: activeSvUriString(),
+                auditPreset
             })
     );
     if (res?.ok === false) {
+        triageProvider?.markStale();
         vscode.window.showWarningMessage(`svlang project lint: ${res.error ?? 'failed'}`);
         return;
     }
-    triageProvider?.setResult(res);
+    triageProvider?.setResult(res, auditPreset, revision);
     await vscode.commands.executeCommand('svlang.lintTriage.focus');
 }
 
@@ -1322,6 +1392,10 @@ async function startServer(context: vscode.ExtensionContext) {
         '**/{.svlang/*,.svlang/generated/*,svlang.json,.svlang-lint/*,svlang_lint_config.py,.svlang-lint.py,.svlang-lint.json,svlang-lint.json}'
     );
     watchers.push(watcher, configWatcher);
+    for (const source of [watcher, configWatcher]) {
+        const invalidate = () => triageProvider?.markStale();
+        watchers.push(source.onDidCreate(invalidate), source.onDidDelete(invalidate), source.onDidChange(invalidate));
+    }
 
     const rawServerPath = getSetting<string>('serverPath', 'navigation.serverPath', 'svlang').trim();
     const serverPath = rawServerPath === 'dv-lsp' || rawServerPath === 'dv-lsp.exe' ? 'svlang' : rawServerPath;
@@ -1355,6 +1429,13 @@ async function startServer(context: vscode.ExtensionContext) {
         synchronize: { fileEvents: [watcher, configWatcher] },
         initializationOptions,
         middleware: {
+            provideCodeActions: async (document, range, context, token, next) => {
+                const actions = await next(document, range, context, token);
+                if (token.isCancellationRequested || !isSvSourceDocument(document)) {
+                    return actions;
+                }
+                return mergeQuickFixes(actions ?? [], document, context);
+            },
             provideHover: async (document, position, token, next) => {
                 const hover = await next(document, position, token);
                 if (!hover) {
@@ -1447,10 +1528,12 @@ async function refreshProjectInfo(refreshTree: boolean) {
         return;
     }
     try {
+        const request = ++projectInfoRequest;
         const info = await client.sendRequest<ProjectInfo>('svlang/projectInfo', {
             activeUri: activeSvUriString()
         });
-        if (info) {
+        if (info && request === projectInfoRequest) {
+            triageProvider?.selectProject(info.root);
             latestProject = info;
             updateProjectStatusBar();
             if (refreshTree) {
@@ -1670,6 +1753,8 @@ function updateStatusBar() {
             ? ` · ${latestStatus.preset}`
             : '';
 
+    const trigger = effectiveTrigger();
+    const mode = trigger === 'off' ? 'Lint on demand' : trigger === 'onSave' ? 'Lint on save' : 'Lint on type';
     if (st === 'indexing' || st === 'linting') {
         statusBar.text = `$(sync~spin) svlang`;
         statusBar.backgroundColor = undefined;
@@ -1692,6 +1777,9 @@ function updateStatusBar() {
         statusBar.text = `$(svlang-logo) svlang${preset}`;
         statusBar.backgroundColor = undefined;
     }
+    if (st === 'syntax' || st === 'ready') {
+        statusBar.text += ` · ${mode}`;
+    }
 
     const tip = new vscode.MarkdownString(undefined, true);
     tip.isTrusted = true;
@@ -1711,7 +1799,7 @@ function updateStatusBar() {
         }\n`
     );
     tip.appendMarkdown(
-        `\n[Quick Setup](command:svlang.quickSetupLinter) · [Lint Project](command:svlang.lintProject) · [Baseline Legacy](command:svlang.updateBaseline) · [Menu](command:svlang.openMenu)`
+        `\n[Lint Open Files → Problems](command:svlang.lintNow) · [Lint Project → Triage](command:svlang.lintProject) · [Menu](command:svlang.openMenu)`
     );
     statusBar.tooltip = tip;
 }
@@ -1770,100 +1858,106 @@ async function refreshAllVisibleInactiveRegions() {
 
 // ---- Verissimo-Style External Waivers, Rule Docs & Settings Quick-Fixes ----
 
-class SvlangQuickFixProvider implements vscode.CodeActionProvider {
-    provideCodeActions(
-        document: vscode.TextDocument,
-        _range: vscode.Range | vscode.Selection,
-        context: vscode.CodeActionContext
-    ): vscode.CodeAction[] {
-        const out: vscode.CodeAction[] = [];
-        const seenLineKey = new Set<string>();
-        const seenRule = new Set<string>();
-        const fileName = path.basename(document.uri.fsPath);
-
-        for (const diag of context.diagnostics) {
-            if (diag.source !== 'svlang-lint') {
-                continue;
-            }
-            const code = typeof diag.code === 'object' ? String(diag.code.value) : String(diag.code ?? '');
-            if (!code || code === 'CMP-ERR-001' || code === 'CMP-ERR-002' || code === 'SVL-WVR-002') {
-                continue;
-            }
-            const line1 = diag.range.start.line + 1;
-            const lineKey = `${code}:${line1}`;
-
-            if (vscode.workspace.workspaceFolders?.length && !seenLineKey.has(lineKey)) {
-                seenLineKey.add(lineKey);
-                const waiveLine = new vscode.CodeAction(
-                    `Waive ${code} on line ${line1} in .svlang/waivers.json`,
-                    vscode.CodeActionKind.QuickFix
-                );
-                waiveLine.command = {
-                    command: 'svlang.waiveFindingLine',
-                    title: waiveLine.title,
-                    arguments: [code, document.uri.toString(), line1]
-                };
-                waiveLine.diagnostics = [diag];
-                out.push(waiveLine);
-            }
-
-            if (seenRule.has(code)) {
-                continue;
-            }
-            seenRule.add(code);
-
-            if (vscode.workspace.workspaceFolders?.length) {
-                const waiveFile = new vscode.CodeAction(
-                    `Waive ${code} for ${fileName} in .svlang/waivers.json`,
-                    vscode.CodeActionKind.QuickFix
-                );
-                waiveFile.command = {
-                    command: 'svlang.waiveRuleFile',
-                    title: waiveFile.title,
-                    arguments: [code, document.uri.toString()]
-                };
-                waiveFile.diagnostics = [diag];
-                out.push(waiveFile);
-
-                const wsAction = new vscode.CodeAction(
-                    `Ignore ${code} in Workspace Settings`,
-                    vscode.CodeActionKind.QuickFix
-                );
-                wsAction.command = {
-                    command: 'svlang.ignoreRuleWorkspace',
-                    title: wsAction.title,
-                    arguments: [code]
-                };
-                wsAction.diagnostics = [diag];
-                out.push(wsAction);
-            }
-
-            const explainAction = new vscode.CodeAction(
-                `Explain ${code} (Open Rule Documentation)`,
-                vscode.CodeActionKind.QuickFix
-            );
-            explainAction.command = {
-                command: 'svlang.explainRule',
-                title: explainAction.title,
-                arguments: [code]
-            };
-            explainAction.diagnostics = [diag];
-            out.push(explainAction);
-
-            const userAction = new vscode.CodeAction(
-                `Ignore ${code} in User Settings`,
-                vscode.CodeActionKind.QuickFix
-            );
-            userAction.command = {
-                command: 'svlang.ignoreRuleUser',
-                title: userAction.title,
-                arguments: [code]
-            };
-            userAction.diagnostics = [diag];
-            out.push(userAction);
-        }
-        return out;
+// A single provider keeps the server's inline waiver behind Explain. Never add
+// UI commands to automatic source.fixAll requests.
+function mergeQuickFixes(
+    serverActions: (vscode.CodeAction | vscode.Command)[],
+    document: vscode.TextDocument,
+    context: vscode.CodeActionContext
+) {
+    if (context.only && !context.only.contains(vscode.CodeActionKind.QuickFix)) {
+        return serverActions;
     }
+    const explanations: vscode.CodeAction[] = [];
+    const suppressions: vscode.CodeAction[] = [];
+    const seenLineKey = new Set<string>();
+    const seenRule = new Set<string>();
+    const fileName = path.basename(document.uri.fsPath);
+
+    for (const diag of context.diagnostics) {
+        if (diag.source !== 'svlang-lint') {
+            continue;
+        }
+        const code = typeof diag.code === 'object' ? String(diag.code.value) : String(diag.code ?? '');
+        if (!code || code === 'CMP-ERR-001' || code === 'CMP-ERR-002' || code === 'SVL-WVR-002') {
+            continue;
+        }
+        const line1 = diag.range.start.line + 1;
+        const lineKey = `${code}:${line1}`;
+
+        if (vscode.workspace.workspaceFolders?.length && !seenLineKey.has(lineKey)) {
+            seenLineKey.add(lineKey);
+            const waiveLine = new vscode.CodeAction(
+                `Waive ${code} on line ${line1} in .svlang/waivers.json`,
+                vscode.CodeActionKind.QuickFix
+            );
+            waiveLine.command = {
+                command: 'svlang.waiveFindingLine',
+                title: waiveLine.title,
+                arguments: [code, document.uri.toString(), line1]
+            };
+            waiveLine.diagnostics = [diag];
+            suppressions.push(waiveLine);
+        }
+
+        if (seenRule.has(code)) {
+            continue;
+        }
+        seenRule.add(code);
+
+        if (vscode.workspace.workspaceFolders?.length) {
+            const waiveFile = new vscode.CodeAction(
+                `Waive ${code} for ${fileName} in .svlang/waivers.json`,
+                vscode.CodeActionKind.QuickFix
+            );
+            waiveFile.command = {
+                command: 'svlang.waiveRuleFile',
+                title: waiveFile.title,
+                arguments: [code, document.uri.toString()]
+            };
+            waiveFile.diagnostics = [diag];
+            suppressions.push(waiveFile);
+
+            const wsAction = new vscode.CodeAction(
+                `Ignore ${code} in Workspace Settings`,
+                vscode.CodeActionKind.QuickFix
+            );
+            wsAction.command = {
+                command: 'svlang.ignoreRuleWorkspace',
+                title: wsAction.title,
+                arguments: [code]
+            };
+            wsAction.diagnostics = [diag];
+            suppressions.push(wsAction);
+        }
+
+        const explainAction = new vscode.CodeAction(
+            `Explain ${code} (Open Rule Documentation)`,
+            vscode.CodeActionKind.QuickFix
+        );
+        explainAction.command = {
+            command: 'svlang.explainRule',
+            title: explainAction.title,
+            arguments: [code]
+        };
+        explainAction.diagnostics = [diag];
+        explanations.push(explainAction);
+
+        const userAction = new vscode.CodeAction(
+            `Ignore ${code} in User Settings`,
+            vscode.CodeActionKind.QuickFix
+        );
+        userAction.command = {
+            command: 'svlang.ignoreRuleUser',
+            title: userAction.title,
+            arguments: [code]
+        };
+        userAction.diagnostics = [diag];
+        suppressions.push(userAction);
+    }
+    const repairs = serverActions.filter(action => !action.title.startsWith('Waive '));
+    const inlineWaivers = serverActions.filter(action => action.title.startsWith('Waive '));
+    return [...repairs, ...explanations, ...inlineWaivers, ...suppressions];
 }
 
 async function addIgnoredRule(ruleId: string | undefined, target: vscode.ConfigurationTarget) {
@@ -2434,9 +2528,8 @@ class TriageRuleItem extends vscode.TreeItem {
     constructor(public readonly rule: TriageRule) {
         super(`${rule.rule} · ${rule.name}`, vscode.TreeItemCollapsibleState.Collapsed);
         this.description = `${rule.count}${rule.fixable ? ` (${rule.fixable} auto-fixable)` : ''}`;
-        this.iconPath = new vscode.ThemeIcon(
-            rule.severity === 'error' ? 'error' : rule.severity === 'info' ? 'info' : 'warning'
-        );
+        const severity = rule.severity.toLowerCase();
+        this.iconPath = new vscode.ThemeIcon(severity === 'error' ? 'error' : severity === 'info' ? 'info' : 'warning');
         this.tooltip = `${rule.rule} (${rule.name}) — ${rule.count} finding(s)`;
     }
 }
@@ -2458,9 +2551,48 @@ class LintTriageProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
     private readonly emitter = new vscode.EventEmitter<vscode.TreeItem | undefined | void>();
     readonly onDidChangeTreeData = this.emitter.event;
     private current?: LintProjectResult;
+    private completedAt = '';
+    private stale = false;
+    private unsaved = false;
+    revision = 0;
+    auditPreset?: string;
+    private activeRoot?: string;
 
-    setResult(res: LintProjectResult | undefined) {
+    selectProject(root?: string) {
+        if (this.current && (this.current.root ?? this.activeRoot) !== root) {
+            this.current = undefined;
+            this.auditPreset = undefined;
+            this.emitter.fire();
+        }
+        this.activeRoot = root;
+    }
+
+    markStale() {
+        this.revision++;
+        if (this.current && (!this.stale || this.unsaved)) {
+            this.stale = true;
+            this.unsaved = false;
+            this.emitter.fire();
+        }
+    }
+
+    setResult(res: LintProjectResult, auditPreset?: string, revision = this.revision) {
+        // Discard late replies after switching projects in an umbrella workspace.
+        if (res.root && this.activeRoot && res.root !== this.activeRoot) {
+            return;
+        }
         this.current = res;
+        this.auditPreset = auditPreset;
+        this.completedAt = new Date().toLocaleTimeString();
+        // An editor overlay may differ from what teammates and CI read on disk.
+        this.unsaved = vscode.workspace.textDocuments.some(doc => {
+            if (!doc.isDirty || doc.uri.scheme !== 'file' || !isSvDocument(doc)) {
+                return false;
+            }
+            const rel = path.relative(res.root ?? this.activeRoot ?? '', doc.uri.fsPath);
+            return !res.root && !this.activeRoot || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep));
+        });
+        this.stale = this.unsaved || revision !== this.revision;
         this.emitter.fire();
     }
 
@@ -2473,7 +2605,12 @@ class LintTriageProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
             return element.dom.rules.map(r => new TriageRuleItem(r));
         }
         if (element instanceof TriageRuleItem) {
-            return element.rule.hits.map(h => new TriageHitItem(element.rule.rule, h));
+            const { rule, hits, count } = element.rule;
+            const rows: vscode.TreeItem[] = hits.map(h => new TriageHitItem(rule, h));
+            if (hits.length < count) {
+                rows.push(new vscode.TreeItem(`Showing ${hits.length} of ${count} findings`));
+            }
+            return rows;
         }
         if (!this.current) {
             const runItem = new vscode.TreeItem('Click ▶ to audit entire project by Domain & Rule');
@@ -2481,18 +2618,29 @@ class LintTriageProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
             runItem.command = { command: 'svlang.lintProject', title: 'Lint Entire Project' };
             return [runItem];
         }
+        const { errors, warnings, infos, filesChecked, filesWithFindings, waived, target, domains } = this.current;
+        const scope = target || (this.current.root && path.basename(this.current.root)) || 'Project';
+        const staleLabel = this.unsaved ? 'Unsaved edits · Save and rerun' : 'Changed since scan · Rerun';
+        const run = new vscode.TreeItem(this.stale ? staleLabel : `${scope} · Rerun`);
+        run.iconPath = new vscode.ThemeIcon(this.stale ? 'history' : 'refresh');
+        run.description = [this.stale ? scope : '', this.auditPreset, this.completedAt].filter(Boolean).join(' · ');
+        run.command = { command: 'svlang.rerunProjectLint', title: 'Rerun project lint' };
+        run.tooltip = this.current.root;
+        const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? '' : 's'}`;
         const summary = new vscode.TreeItem(
-            `${this.current.errors} error(s), ${this.current.warnings} warning(s) across ${this.current.filesChecked} file(s)`,
-            vscode.TreeItemCollapsibleState.None
+            `${count(errors, 'error')} · ${count(warnings, 'warning')}${infos ? ` · ${infos} info` : ''}`
         );
-        summary.description = this.current.waived ? `${this.current.waived} waived/baselined` : undefined;
+        summary.description = waived ? `${waived} waived/baselined` : undefined;
         summary.iconPath = new vscode.ThemeIcon(
-            this.current.errors > 0 ? 'error' : this.current.warnings > 0 ? 'warning' : 'pass'
+            errors ? 'error' : warnings ? 'warning' : infos || this.stale || !filesChecked ? 'info' : 'pass'
         );
-        if (!this.current.domains.length) {
-            return [summary];
-        }
-        return [summary, ...this.current.domains.map(d => new TriageDomainItem(d))];
+        // Older external servers only count files that have findings.
+        const coverage = new vscode.TreeItem(
+            filesWithFindings === undefined
+                ? `${count(filesChecked, 'file')} with findings`
+                : !filesChecked ? 'No files checked' : `${count(filesChecked, 'file')} checked · ${filesWithFindings} with findings`
+        );
+        return [run, coverage, summary, ...domains.map(d => new TriageDomainItem(d))];
     }
 }
 

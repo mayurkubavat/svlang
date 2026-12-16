@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.10.2 (2026-12-16)
+
+- Added a [two-file RTL walkthrough](https://github.com/mayurkubavat/svlang/tree/main/examples/try-svlang) with signal tracing, an intentional latch and a one-line repair. The store listing also shows how to trace a UVM configuration mismatch and spot overly restrictive formal assumptions.
+- Fixed an unknown-module diagnostic when opening a parent module before its child in a small RTL workspace without a filelist.
+- Lint Triage distinguishes files checked from files with findings. It flags stale results and offers a way to rerun project lint.
+- The in-memory audit uses the selected preset for one run without saving editor settings, a project manifest or a baseline.
+- Saving generated project files prompts before replacing existing files. Baseline refresh asks for confirmation and covers every target even when one target is selected.
+- The status bar identifies the automatic lint mode. Diagnostic actions offer rule explanations before suppression options.
+
+## 0.10.1
+
+- Fixed a crash in the bundled analyzer when reading multibyte UTF-8 text in IP-XACT XML. No editor settings changed.
+
 ## 0.10.0
 
 - **Bundles `svlang 0.10.0` (IEEE 1800-2005..2023 `EditionPolicy` & Conformance Upgrade):**
@@ -15,15 +28,15 @@
 
 ## 0.9.1
 
-- **Bundles `svlang 0.9.1` (DVT / Verissimo-Class Zero-Step `AutoProject`, Click-Everything Navigation & Surgical Waivers):**
+- **Bundles `svlang 0.9.1` (project discovery, navigation and waivers)**
   - **Zero-Step `AutoProject` & `.svh` Owner Context:** Automatically infers `+incdir+` roots, topological `package` compile order, `.f` / `.dvt/default.build` / `.slang/server.json` settings, and owning-`package` imports/linting for opened `.svh` headers with zero manual setup.
   - **Pure-Rust 1-Click Project Materialization:** Dual Status Bar (`Project` pill + `Linter` pill) exports pure-Rust `.svlang-lint/config.json` + portable `svlang.f` (or imports VCS/Xcelium commands) with zero Python runtime dependency.
-  - **Click-Everything Hyperlinks & `.f` Filelist LSP:** Clickable `DocumentLink`s on `` `include "..." `` and `.f`/`.vc` filelists (`FL-PATH-001` missing-file checks & `$ENV_VAR` hover), named `.port(sig)` / `#(.PARAM(val))` jumps, `type_id::create` -> `new()`, `uvm_config_db::set` <-> `get` key jumps, factory/`run_test` strings, and `CodeLens` pills (`N instances`, `M subclasses`, `Included in package ...`).
-  - **5 Explorer Views & 2-Step Verissimo-Class Linter Onboarding:** Added `Project & Compile Order`, `UVM Hierarchy`, and `Lint Triage` (Domain -> Rule -> File) alongside `RTL Hierarchy` and `Signal Trace`, plus 1-click `.svlang-lint/waivers.json` Quick Fixes, 1-click `.svlang-lint/baseline.json` legacy baselining, and `Explain <RULE>`.
+  - **Source links and filelist navigation** Clickable `DocumentLink`s on `` `include "..." `` and `.f`/`.vc` filelists (`FL-PATH-001` missing-file checks & `$ENV_VAR` hover), named `.port(sig)` / `#(.PARAM(val))` jumps, `type_id::create` -> `new()`, `uvm_config_db::set` <-> `get` key jumps, factory/`run_test` strings, and `CodeLens` pills (`N instances`, `M subclasses`, `Included in package ...`).
+  - **Explorer views and linter setup** Added `Project & Compile Order`, `UVM Hierarchy`, and `Lint Triage` (Domain -> Rule -> File) alongside `RTL Hierarchy` and `Signal Trace`, plus 1-click `.svlang-lint/waivers.json` Quick Fixes, 1-click `.svlang-lint/baseline.json` legacy baselining, and `Explain <RULE>`.
 
 ## 0.9.0
 
-- **Bundles `svlang 0.9.0` (100% IEEE 1800-2023 Conformance, Pure-Rust RDL/SDC/Overlay & Formal Fixes):**
+- **Bundles `svlang 0.9.0` (IEEE 1800-2023 diagnostics, Pure-Rust RDL/SDC/Overlay & Formal Fixes):**
   - Added IEEE 1800-2023 §6.21 implicitly static procedural variable initializer diagnostics (`CMP-ERR-001`), §20.9 `$countbits` constant folding & netlist lowering, persistent explicit `static` procedural locals in `sv-netlist`, and computed-clock/multi-clock `async_reset` fixes in `sv-btor2`.
   - Added pure-Rust SystemRDL 2.0, IEEE 1685 IP-XACT XML, multi-mode (`func`/`scan`/`mbist`) SDC 2.1, and unified `DesignGraph` overlay provenance in `svlang-model`.
 
@@ -88,7 +101,7 @@
 
 ## 0.4.1
 
-- **Custom Monochrome `$(svlang-logo)` Status Bar Icon**: Added a dedicated die-corner `SV` WOFF icon font (`contributes.icons`) matching VS Code's monochrome status bar conventions (`rust-analyzer` / `Copilot` / `Biome` style), paired with `$(error)` / `$(warning)` on findings and `$(circle-slash)` when linting is off.
+- Added a monochrome svlang status bar icon and indicators for errors, warnings and disabled lint.
 
 ## 0.4.0
 

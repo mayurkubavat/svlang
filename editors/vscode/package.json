@@ -1,8 +1,8 @@
 {
   "name": "svlang",
   "displayName": "svlang — SystemVerilog & UVM",
-  "description": "IEEE 1800-2023 SystemVerilog, UVM, SystemRDL, IP-XACT, SDC & UPF/CPF language support, SVG register hovers, macro expansion, RTL/signal tracing, and 475-rule linter.",
-  "version": "0.10.1",
+  "description": "Trace RTL drivers and loads, find UVM configuration mismatches and lint SystemVerilog assertions. Includes a language server and linter.",
+  "version": "0.10.2",
   "publisher": "svlang",
   "license": "Apache-2.0",
   "engines": {
@@ -81,7 +81,7 @@
             "enumDescriptions": [
               "Lint automatically after typing pauses (250 ms debounce) and on save.",
               "Lint automatically only when files are opened or saved.",
-              "Default (Mode 1): code browsing and IEEE 1800-2023 syntax/semantic checks stay active; static lint rules run on demand via the Status Bar or `svlang: Lint Current File / Project Now`."
+              "Lint on demand. Use `svlang: Lint Current File / Open Files Now` for Problems or `svlang: Lint Entire Project (Populate Lint Triage)` for a project scan."
             ],
             "markdownDescription": "Controls when automatic static lint rules run (code browsing and `svlang.diagnostics.syntaxAndSemantics` stay active when `off`)."
           },
@@ -89,7 +89,7 @@
             "type": "boolean",
             "default": false,
             "scope": "resource",
-            "markdownDescription": "When `true`, automatic linting only runs in workspaces that have a `.svlang/project.json` (or `.svlang-lint/config.py`, or `svlang.lint.configPath`). Unconfigured folders stay in quiet navigation-only mode until `Lint Now` or `Initialize Project Config` is invoked."
+            "markdownDescription": "When `true`, automatic linting only runs in workspaces that have a `.svlang/project.json` (or `.svlang-lint/config.py`, or `svlang.lint.configPath`). You can still run lint manually. Compiler checks follow `svlang.diagnostics.syntaxAndSemantics`."
           },
           "svlang.lint.configPath": {
             "type": "string",
@@ -106,10 +106,10 @@
               "editorFirst"
             ],
             "enumDescriptions": [
-              "Repository `.svlang-lint/config.py` takes precedence over VS Code rule/preset settings so Editor and CI match (editor settings act as fallback when no repo config exists).",
-              "VS Code settings (`preset`, `select`, `ignore`, `configPath`) override repository `.svlang-lint/config.py`."
+              "Repository `.svlang/project.json` takes precedence over VS Code rule/preset settings so Editor and CI match (editor settings act as fallback when no repo config exists).",
+              "VS Code settings (`preset`, `select`, `ignore`, `configPath`) override repository `.svlang/project.json`."
             ],
-            "markdownDescription": "Precedence between repository `.svlang-lint/config.py` and VS Code settings."
+            "markdownDescription": "Precedence between repository `.svlang/project.json` and VS Code settings."
           },
           "svlang.preset": {
             "type": "string",
@@ -129,10 +129,10 @@
               "advisory",
               "uvm-1800.2",
               "reuse",
-              "guidelines"
+              "guide"
             ],
             "enumDescriptions": [
-              "Use `.svlang-lint/config.py` preset (or `default` when unset).",
+              "Use the project preset (or `default` when unset).",
               "Soundness, methodology, performance, and security rules.",
               "All non-experimental lint rules (including style, smells, and advisory).",
               "Pre-FPV formal-readiness rule pack (`SVA-FPV-001..005`) and SVA checks.",
@@ -195,7 +195,7 @@
             },
             "default": [],
             "scope": "resource",
-            "markdownDescription": "Simulator `.f` command files to compile when no `.svlang-lint/config.py` is present (for example `[\"sim/top.f\"]`). Relative paths resolve from the workspace root."
+            "markdownDescription": "Simulator `.f` command files to compile when no project filelist is configured (for example `[\"sim/top.f\"]`). Relative paths resolve from the workspace root."
           },
           "svlang.compile.defines": {
             "type": "array",
@@ -728,6 +728,7 @@
   "scripts": {
     "vscode:prepublish": "npm run typecheck && npm run bundle:prod",
     "typecheck": "tsc --noEmit -p ./",
+    "test": "node --test test/usability.test.cjs",
     "compile": "npm run typecheck && npm run bundle",
     "bundle": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --target=node18 --sourcemap",
     "bundle:prod": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --target=node18 --minify",

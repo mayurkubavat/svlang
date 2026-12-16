@@ -2,13 +2,14 @@
 
 ## Editor & IDE Integration
 
-- [VS Code, Cursor & Antigravity Extension (`svlang.svlang`)](../editors/vscode/README.md): Mode 1 live syntax/semantic checks, on-demand/on-save 475-rule linting, Status Bar Control Center, RTL Hierarchy, Signal Driver/Load Trace, and `.vscode/settings.json` recipes.
+- [Get started with svlang for VS Code and compatible editors](../editors/vscode/README.md) and [trace a signal through two RTL files](../examples/try-svlang/README.md).
+- [Editor guide](guide/vscode.md) covers project targets, navigation, lint modes, waivers, troubleshooting and settings.
 
 ## Linter & CLI (`svlang`)
 
 - [`svlang` CLI Overview](../crates/svlang-cli/README.md): unified `check`, `lint`, `lsp`, `filelist`, `map`, `hier`, `cst`, `netlist`, `btor2`, `aiger`, and `yosys` subcommands.
 - [svlang-lint User Guide](guide/svlang-lint.md): presets, `DOM-GRP-NNN` prefix wildcards, safe/unsafe `--fix`, SARIF/JSON/HTML reports, baselines, inline/block waivers, LSP, pre-commit, and GitHub Actions.
-- [Project Configuration](guide/project_config.md): `.svlang-lint/config.py`, layered configs, library paths, per-rule options, and expiring/re-grading waivers.
+- [Shared project targets](guide/vscode.md#share-a-project) use `.svlang/project.json`. See [Python configuration](guide/project_config.md) for existing `.svlang-lint/config.py` projects.
 - [Python Rule SDK](guide/python_rule_sdk.md): authoring custom corporate or project rules in Python.
 - [Incremental Result Cache](guide/result_cache.md): how `.svlang_lint_cache/` tracks compilation units, includes, and rule options.
 
