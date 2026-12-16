@@ -8,7 +8,7 @@ from .context import (Context, ClassInfo, MemberInfo, MethodInfo, PropertyInfo, 
                       Argument, ConfigDbAccess, TlmPort, TlmConnection)
 from .config import ProjectConfig, RuleConfig, Waiver, ConfigError
 
-__version__ = "0.10.0"
+__version__ = "0.10.2.post1"
 __all__ = [
     "Rule",
     "Severity",

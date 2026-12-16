@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "svlang-sdk"
-version = "0.10.2"
-description = "Zero-build-dependency Python bindings for the svlang EDA Compiler SDK (ctypes + Apache Arrow PyCapsule Interface)"
+version = "0.10.2.post1"
+description = "Build SystemVerilog design graphs and export data to Apache Arrow using the native svlang SDK."
 readme = "README.md"
 authors = [{ name = "Mayur Kubavat", email = "mkubavat01@gmail.com" }]
 requires-python = ">=3.10"
@@ -15,6 +15,7 @@ dependencies = []
 [project.urls]
 Homepage = "https://github.com/mayurkubavat/svlang"
 Repository = "https://github.com/mayurkubavat/svlang"
+Documentation = "https://github.com/mayurkubavat/svlang/tree/main/sdk/bindings/python"
 
 [project.optional-dependencies]
 arrow = ["pyarrow>=14.0"]

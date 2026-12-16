@@ -1,19 +1,21 @@
-# `svlang-sdk` — Zero-Build-Dependency Python SDK
+# svlang-sdk for Python
 
-Pure-Python (`ctypes`) bindings over the svlang C11 ABI v1.2 (`libsvlang_sdk_c`), with zero required third-party dependencies and native **Apache Arrow PyCapsule Interface** zero-copy export (`__arrow_c_schema__` / `__arrow_c_array__`).
+Use Python to inspect a SystemVerilog design, save a snapshot or export entities to Apache Arrow. Install the bindings with `python3 -m pip install svlang-sdk`. The wheel uses `ctypes` and needs a separate native library (`libsvlang_sdk_c`).
 
-## Library Discovery
+## Set up the native library
 
-`svlang_sdk` locates `libsvlang_sdk_c.{dylib,so,dll}` automatically in priority order:
+If you already have the library, set `SVLANG_SDK_LIB` to its full path. Otherwise, on macOS or Linux, start at the root of the [svlang 0.10.2 source tree](https://github.com/mayurkubavat/svlang/tree/v0.10.2). You need CMake 3.28 or later, Ninja and a C++23 compiler.
 
-1. `SVLANG_SDK_LIB` — exact shared library file path
-2. `SVLANG_SDK_LIB_DIR` — directory containing the shared library
-3. Sibling repository build directories (`sdk/build/release/abi/c/`, `sdk/build/dev/abi/c/`)
-4. Standard OS library search (`ctypes.util.find_library("svlang_sdk_c")` / dynamic linker paths)
+```sh
+cd sdk
+cmake --preset release
+cmake --build --preset release --target svlang_sdk_c -j 4
+export SVLANG_SDK_LIB_DIR="$PWD/build/release/abi/c"
+```
+
+Run the examples in the same shell. The bindings check `SVLANG_SDK_LIB` first, then `SVLANG_SDK_LIB_DIR`, nearby SDK builds and the system library path.
 
 ## Build a design graph
-
-Install `svlang-sdk` with pip. The Python wheel needs a separately built [native SDK](https://github.com/mayurkubavat/svlang/tree/main/sdk). Set `SVLANG_SDK_LIB` to the shared library path if automatic discovery cannot find it.
 
 ```python
 from svlang_sdk import Host, abi_version
@@ -23,17 +25,20 @@ with Host() as host:
     host.set_file("top.sv", "module top(input logic a, output logic y); assign y = ~a; endmodule\n")
     with host.take_snapshot() as snapshot, snapshot.build_graph("top") as graph:
         print(graph.entity_count)
+        with graph.entities_arrow() as table:
+            print(table.row_count, table.column_names)
+            rows = table.to_pylist()
 ```
 
-Expect ABI `(1, 2)` with the 0.10.2 SDK and a nonempty graph. The example above requires no Python dependencies beyond `svlang-sdk`.
+Expect ABI `(1, 2)` with the 0.10.2 SDK and a nonempty graph. You can inspect the entity table as Python dictionaries without installing `pyarrow`.
 
 ## Export to Apache Arrow
 
-Install `pyarrow` for this example.
+Install `pyarrow` with `python3 -m pip install "svlang-sdk[arrow]"`. Run this example in a scratch folder because it writes `top.svdb`.
 
 ```python
 import pyarrow as pa
-from svlang_sdk import AtomicChange, Durability, Graph, Host, Registry, abi_version
+from svlang_sdk import Durability, Graph, Host, abi_version
 
 print("C ABI:", abi_version())  # (1, 2) with the 0.10.2 SDK
 
@@ -60,14 +65,6 @@ with Host() as host:
         summary = Graph.inspect_svdb("top.svdb")
         with Graph.load_svdb("top.svdb") as loaded:
             assert loaded.entity_count == summary["entity_count"]
-```
-
-Without `pyarrow` installed, `ArrowEntityTable` still supports pure-Python inspection:
-
-```python
-with graph.entities_arrow() as table:
-    print(table.row_count, table.column_names)
-    rows = table.to_pylist()
 ```
 
 ## Public API

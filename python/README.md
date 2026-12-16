@@ -43,7 +43,7 @@ For rule options, UVM checks and tests, see the [Python rule guide](https://gith
 ## CLI entry points
 
 - `svlang-lint-plugins` runs custom Python lint rules against a svlang design model.
-- `svlang-lint-report` generates formatted reports from `svlang lint --json findings.json` output.
+- `svlang-lint-report` merges, compares and charts the JSON reports you generate with `svlang lint --json findings.json`.
 
 ## License
 

@@ -4,13 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "svlang-lint"
-version = "0.10.2"
-description = "Python Plugin SDK for svlang-lint Static Linter"
+version = "0.10.2.post1"
+description = "Write custom SystemVerilog and UVM lint rules in Python and run them with the svlang CLI."
 readme = "README.md"
 authors = [{ name = "Mayur Kubavat", email = "mkubavat01@gmail.com" }]
 license = { text = "Apache-2.0" }
 requires-python = ">=3.9"
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/mayurkubavat/svlang"
+Documentation = "https://github.com/mayurkubavat/svlang/blob/main/docs/guide/python_rule_sdk.md"
 
 [project.scripts]
 svlang-lint-plugins = "svlang_lint.plugin_runner:main"
