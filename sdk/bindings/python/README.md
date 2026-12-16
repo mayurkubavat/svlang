@@ -1,6 +1,6 @@
 # `svlang-sdk` — Zero-Build-Dependency Python SDK
 
-Pure-Python (`ctypes`) bindings over the frozen svlang C11 ABI v1.1 (`libsvlang_sdk_c`), with zero required third-party dependencies and native **Apache Arrow PyCapsule Interface** zero-copy export (`__arrow_c_schema__` / `__arrow_c_array__`).
+Pure-Python (`ctypes`) bindings over the svlang C11 ABI v1.2 (`libsvlang_sdk_c`), with zero required third-party dependencies and native **Apache Arrow PyCapsule Interface** zero-copy export (`__arrow_c_schema__` / `__arrow_c_array__`).
 
 ## Library Discovery
 
@@ -11,13 +11,31 @@ Pure-Python (`ctypes`) bindings over the frozen svlang C11 ABI v1.1 (`libsvlang_
 3. Sibling repository build directories (`sdk/build/release/abi/c/`, `sdk/build/dev/abi/c/`)
 4. Standard OS library search (`ctypes.util.find_library("svlang_sdk_c")` / dynamic linker paths)
 
-## Quick Start
+## Build a design graph
+
+Install `svlang-sdk` with pip. The Python wheel needs a separately built [native SDK](https://github.com/mayurkubavat/svlang/tree/main/sdk). Set `SVLANG_SDK_LIB` to the shared library path if automatic discovery cannot find it.
+
+```python
+from svlang_sdk import Host, abi_version
+
+print(abi_version())
+with Host() as host:
+    host.set_file("top.sv", "module top(input logic a, output logic y); assign y = ~a; endmodule\n")
+    with host.take_snapshot() as snapshot, snapshot.build_graph("top") as graph:
+        print(graph.entity_count)
+```
+
+Expect ABI `(1, 2)` with the 0.10.2 SDK and a nonempty graph. The example above requires no Python dependencies beyond `svlang-sdk`.
+
+## Export to Apache Arrow
+
+Install `pyarrow` for this example.
 
 ```python
 import pyarrow as pa
 from svlang_sdk import AtomicChange, Durability, Graph, Host, Registry, abi_version
 
-print("C ABI:", abi_version())  # (1, 1)
+print("C ABI:", abi_version())  # (1, 2) with the 0.10.2 SDK
 
 with Host() as host:
     host.set_file(

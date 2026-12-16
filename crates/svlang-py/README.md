@@ -14,9 +14,23 @@ every Python from 3.9 on.
 pip install pysvlang
 ```
 
-> Status: active Python bindings tracking `svlang` 0.8.x (CST/spans, preprocessor provenance, SemanticModel OOP hierarchy, elaboration, and word-level formal netlists). For C++23 SDK C-ABI bindings see [`svlang-sdk`](https://pypi.org/project/svlang-sdk/); for the linter CLI see [`svlang-lint`](https://pypi.org/project/svlang-lint/).
+For the native C ABI, install [svlang-sdk](https://pypi.org/project/svlang-sdk/). To write Python lint rules, use [svlang-lint](https://pypi.org/project/svlang-lint/). The [svlang CLI](https://github.com/mayurkubavat/svlang/releases) is a separate executable.
 
-## Use
+## Inspect a two-file design
+
+Open the [RTL walkthrough](https://github.com/mayurkubavat/svlang/tree/main/examples/try-svlang) and run this example from the folder containing `files.f`. The `-f` paths start at the working directory.
+
+```python
+import pysvlang
+
+comp = pysvlang.Compilation.from_args(["-f", "files.f", "-top", "top"])
+for instance in comp.hierarchy():
+    print(instance)
+```
+
+Look for `top` and its `u_select` instance of `select_byte`. The design compiles even though it contains an unintended latch. Run `svlang lint -f files.f` to find it.
+
+## Inspect your own design
 
 ```python
 import pysvlang
