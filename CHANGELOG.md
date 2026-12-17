@@ -4,6 +4,13 @@ What changed in each release of the svlang crates (`svlang`, `sv-*`,
 `svlang-model`, `svlang-lint`, `svlang-lsp`, `svlang-cli`), `pysvlang`, and the
 `svlang.svlang` VS Code / Open VSX extension. They share one version number.
 
+## 0.10.3 (2026-12-17)
+
+- **Static X-optimism lint rules (`svlang-lint`)** — Added `RTL-DAT-007` (4-state to 2-state assignment masking unknown values in RTL), `RTL-DAT-008` (non-constant `casez`/`casex` item expressions allowing runtime `X`/`Z` wildcards), and `RTL-DAT-009` (2-state port types on RTL modules), bringing the catalog to 478 rules with paired `bad.sv`/`good.sv` test fixtures.
+- **Word-level 4-state netlist & dual-rail lowering (`sv-netlist`, `sv-btor2`)** — Added `DecisionModifier`, `BranchXMode`, `BranchMux`, `XSourceManifest`, and opt-in `lower_dual_rail` `(val, xz)` netlist transformation with Btor2 emission support for formal X-propagation workflows.
+- **C++23 SDK 4-state X-propagation & edge primitives (`sv::base`, `sv::syntax`)** — Added `Logic4::TMerge`, `UnknownBitCount`, `MatchesKnownBits`, unified `sv::EdgeKind`, `MatchesEdge`, and `IsAmbiguousEdge` following IEEE 1800-2023 §9.4.2.
+- **Packages** — The Rust crates, CLI, Python distributions (`pysvlang`, `svlang-lint`, `svlang-sdk`), C++23 SDK, and VS Code / Open VSX extension share version `0.10.3`.
+
 ## 0.10.2 (2026-12-16)
 
 - **VS Code and Open VSX** — [Trace a signal across two RTL files](examples/try-svlang/README.md), find a UVM configuration mismatch and check formal assumptions with the [editor examples](editors/vscode/README.md). The status bar shows when lint runs. Quick Fix offers a rule explanation before waiver actions.

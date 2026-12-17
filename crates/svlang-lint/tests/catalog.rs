@@ -44,7 +44,7 @@ const ALLOWED_PREFIXES: &[(&str, &str)] = &[
 #[test]
 fn every_rule_is_fully_declared_and_follows_3_3_3_taxonomy() {
     let all = catalog::entries();
-    assert_eq!(all.len(), 475, "expected 475 catalog entries (446 rules + 29 sub-rules)");
+    assert_eq!(all.len(), 478, "expected 478 catalog entries (449 rules + 29 sub-rules)");
     let guide: Vec<&str> = catalog::guidelines().iter().map(|g| g.id).collect();
     for pair in all.windows(2) {
         assert_ne!(pair[0].id, pair[1].id, "two entries share an id");

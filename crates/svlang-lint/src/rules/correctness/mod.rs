@@ -8,8 +8,10 @@ mod assignment_in_expression;
 mod bit_select_out_of_bounds;
 mod case_without_default;
 mod casex_prohibited;
+mod casez_variable_item;
 mod combinational_clock_gate;
 mod equality_with_xz;
+mod four_state_to_two_state_assign;
 mod fsm_deadlock_state;
 mod fsm_unreachable_state;
 mod identical_branches;
@@ -37,6 +39,7 @@ mod streaming_concatenation_size_mismatch;
 mod suspicious_argument_order;
 mod tautological_check_compare;
 mod timescale_precision_mismatch;
+mod two_state_rtl_port;
 mod uninitialized_local_read;
 mod unsized_literal_in_concat;
 mod unsynchronized_cdc_crossing;
@@ -103,5 +106,8 @@ pub(crate) fn rules() -> Vec<Rule> {
         Rule { id: "RTL-SYN-003", name: "CombinationalClockOrResetGate", category: "RTL", severity: Severity::Warning, profiles: SOUNDNESS, guidelines: &[], experimental: false, native: true, about: "Flags always_ff blocks clocked by a locally driven combinational expression rather than a primary clock or integrated clock-gating cell.", check: Check::Syntax(combinational_clock_gate::combinational_clock_gate) },
         Rule { id: "RTL-SYN-004", name: "PortWidthMismatch", category: "RTL", severity: Severity::Warning, profiles: SOUNDNESS, guidelines: &[], experimental: false, native: true, about: "Flags module and interface instance port connections whose elaborated packed bit-width differs from the formal port's bit-width.", check: Check::Syntax(port_width_mismatch::port_width_mismatch) },
         Rule { id: "RTL-SYN-005", name: "InferredLatchInComb", category: "RTL", severity: Severity::Warning, profiles: SOUNDNESS, guidelines: &[], experimental: false, native: true, about: "Flags signals or bit-slices driven inside always_comb that are not assigned on every symbolic execution path, inferring unintended level-sensitive latches.", check: Check::Syntax(inferred_latch_in_comb::inferred_latch_in_comb) },
+        Rule { id: "RTL-DAT-007", name: "FourStateToTwoStateAssign", category: "RTL", severity: Severity::Warning, profiles: SOUNDNESS, guidelines: &[], experimental: false, native: true, about: "Flags synthesizable RTL assignments and module port connections that assign a 4-state signal or expression to a 2-state target (`bit`, `int`, `byte`, `shortint`, `longint`), silently converting unknown `X`/`Z` bits to `0`.", check: Check::Syntax(four_state_to_two_state_assign::four_state_to_two_state_assign) },
+        Rule { id: "RTL-DAT-008", name: "CasezVariableItem", category: "RTL", severity: Severity::Warning, profiles: SOUNDNESS, guidelines: &[], experimental: false, native: true, about: "Flags 'casez' statements with non-constant case-item expressions, where any 'z' bit in a dynamic case item acts as a don't-care wildcard and silently matches unintended branches (IEEE 1800 § 12.5.1).", check: Check::Syntax(casez_variable_item::casez_variable_item) },
+        Rule { id: "RTL-DAT-009", name: "TwoStateRtlPort", category: "RTL", severity: Severity::Warning, profiles: SOUNDNESS, guidelines: &[], experimental: false, native: true, about: "Flags synthesizable RTL module ports declared with 2-state integral types (`bit`, `int`, `byte`, `shortint`, `longint`), which silently coerce unknown `X`/`Z` values to `0` at module boundaries.", check: Check::Syntax(two_state_rtl_port::two_state_rtl_port) },
     ]
 }

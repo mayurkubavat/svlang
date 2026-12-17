@@ -976,3 +976,152 @@ fn computed_clock_and_multiclock_async_reset_semantics() {
         sim.step();
     }
 }
+
+#[test]
+fn dual_rail_four_state_design_emits_valid_btor2_and_simulates_exact() {
+    let src = "\
+module dr_btor(
+    input  logic       clk,
+    input  logic       rst,
+    input  logic       cond,
+    input  logic [3:0] a, b,
+    output logic [3:0] y_tern,
+    output logic [3:0] y_if,
+    output logic [3:0] q,
+    output bit         is_x,
+    output bit         ceq_x
+);
+    assign y_tern = cond ? a : b;
+    always_comb begin
+        if (cond) y_if = a;
+        else      y_if = b;
+    end
+    always_ff @(posedge clk) begin
+        if (rst) q <= 4'd0;
+        else     q <= y_if;
+    end
+    assign is_x  = $isunknown(q);
+    assign ceq_x = (q === 4'bxxxx);
+    always @(posedge clk) chk_no_x: assert (rst || !$isunknown(q));
+endmodule
+";
+    let tree = sv_syntax::parse_source(src, "dr_btor.sv", Default::default());
+    let nl = sv_netlist::lower_trees(
+        &[tree],
+        &[],
+        &[],
+        &sv_netlist::LowerConfig { allow_four_state_ops: true, ..Default::default() },
+    )
+    .unwrap_netlist();
+
+    // Direct 2-state write rejects `$isunknown`.
+    assert!(write(&nl, &Options::default()).is_err());
+
+    // Dual-rail lowering turns the 4-state netlist into pure 2-state Btor2 across all 3 branch modes.
+    for mode in
+        [sv_netlist::BranchXMode::IeeeOptimistic, sv_netlist::BranchXMode::TMerge, sv_netlist::BranchXMode::XMerge]
+    {
+        let dr = sv_netlist::lower_dual_rail(
+            &nl,
+            &sv_netlist::DualRailConfig { branch_mode: mode, preserve_two_state: true },
+        );
+        let mut opts = Options::default();
+        opts.trace_outputs = true;
+        let m = write(&dr, &opts).unwrap();
+        well_formed(&m.btor2);
+        assert!(m.btor2.lines().any(|l| l.ends_with(" dr_btor.chk_no_x")));
+
+        let mut sim = BtorSim::new(&m.btor2);
+        // Step 0: uninitialized 4-state FF `q` starts at X (q$v=0, q$u=0xF) -> `is_x==1, ceq_x==1`.
+        // cond = X (0,1), a = 4'b1010, b = 4'b1100.
+        sim.eval(&[
+            ("dr_btor.clk$v", 0),
+            ("dr_btor.clk$u", 0),
+            ("dr_btor.rst$v", 0),
+            ("dr_btor.rst$u", 0),
+            ("dr_btor.cond$v", 0),
+            ("dr_btor.cond$u", 1),
+            ("dr_btor.a$v", 0b1010),
+            ("dr_btor.a$u", 0),
+            ("dr_btor.b$v", 0b1100),
+            ("dr_btor.b$u", 0),
+        ]);
+        assert_eq!(sim.out("dr_btor.is_x"), 1);
+        assert_eq!(sim.out("dr_btor.ceq_x"), 1);
+        match mode {
+            sv_netlist::BranchXMode::IeeeOptimistic => {
+                assert_eq!((sim.out("dr_btor.y_tern$v"), sim.out("dr_btor.y_tern$u")), (0b1000, 0b0110));
+                assert_eq!((sim.out("dr_btor.y_if$v"), sim.out("dr_btor.y_if$u")), (0b1100, 0b0000));
+            }
+            sv_netlist::BranchXMode::TMerge => {
+                assert_eq!((sim.out("dr_btor.y_tern$v"), sim.out("dr_btor.y_tern$u")), (0b1000, 0b0110));
+                assert_eq!((sim.out("dr_btor.y_if$v"), sim.out("dr_btor.y_if$u")), (0b1000, 0b0110));
+            }
+            sv_netlist::BranchXMode::XMerge => {
+                assert_eq!((sim.out("dr_btor.y_tern$v"), sim.out("dr_btor.y_tern$u")), (0b0000, 0b1111));
+                assert_eq!((sim.out("dr_btor.y_if$v"), sim.out("dr_btor.y_if$u")), (0b0000, 0b1111));
+            }
+        }
+    }
+}
+
+#[test]
+fn btor2_x_source_manifest_lists_uninit_states_x_consts_and_undriven() {
+    let nl = netlist(
+        "module xm(\n\
+           input  logic       clk,\n\
+           input  logic [3:0] d,\n\
+           output logic [3:0] q_uninit,\n\
+           output logic [3:0] q_init,\n\
+           output logic [3:0] y_c,\n\
+           output logic [3:0] y_u\n\
+         );\n\
+           logic [3:0] r_uninit;\n\
+           logic [3:0] r_init = 4'd3;\n\
+           logic [3:0] w_undrv;\n\
+           always_ff @(posedge clk) begin\n\
+             r_uninit <= d;\n\
+             r_init   <= d;\n\
+           end\n\
+           assign q_uninit = r_uninit;\n\
+           assign q_init   = r_init;\n\
+           assign y_c      = d | 4'b01xx;\n\
+           assign y_u      = w_undrv;\n\
+         endmodule\n",
+    );
+    let mut opts = Options::default();
+    opts.name_prefix = "custom".into();
+    let m = write(&nl, &opts).unwrap();
+    well_formed(&m.btor2);
+
+    let xs = m.x_source_manifest();
+    assert!(!xs.is_empty());
+    assert_eq!(xs.uninit_states.len(), 1);
+    assert_eq!(xs.uninit_states[0].symbol, "xm.r_uninit");
+    assert_eq!(xs.uninit_states[0].width, 4);
+    assert!(m.btor2.lines().any(|l| {
+        let p: Vec<&str> = l.split_whitespace().collect();
+        p.len() >= 4 && p[0] == xs.uninit_states[0].node.to_string() && p[1] == "state" && p[3] == "xm.r_uninit"
+    }));
+
+    assert_eq!(xs.x_const_inputs.len(), 1);
+    assert_eq!(xs.x_const_inputs[0].symbol, "custom_x_0");
+    assert_eq!(xs.x_const_inputs[0].width, 4);
+    assert!(m.btor2.lines().any(|l| {
+        let p: Vec<&str> = l.split_whitespace().collect();
+        p.len() >= 4 && p[0] == xs.x_const_inputs[0].node.to_string() && p[1] == "input" && p[3] == "custom_x_0"
+    }));
+
+    assert_eq!(xs.undriven_inputs.len(), 1);
+    assert_eq!(xs.undriven_inputs[0].symbol, "xm.w_undrv_undriven");
+    assert_eq!(xs.undriven_inputs[0].width, 4);
+
+    // With `zero_init` and `x_is_zero`, uninit states and x-const inputs disappear from manifest.
+    let mut zopts = Options::default();
+    zopts.zero_init = true;
+    zopts.x_is_zero = true;
+    let zm = write(&nl, &zopts).unwrap();
+    assert!(zm.x_sources.uninit_states.is_empty());
+    assert!(zm.x_sources.x_const_inputs.is_empty());
+    assert_eq!(zm.x_sources.undriven_inputs.len(), 1);
+}

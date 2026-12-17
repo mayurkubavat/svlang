@@ -9,7 +9,10 @@ use sv_semantic::{
 use sv_syntax::NodeId;
 
 use crate::builder::{BuildKind, NetBuilder};
-use crate::ir::{ClockSpec, Edge, FreeKind, LowerConfig, MemId, NetOp, SampledNode, UndrivenSlice, ValueId};
+use crate::ir::{
+    BranchOrigin, ClockSpec, DecisionModifier, Edge, FreeKind, LowerConfig, MemId, NetOp, SampledNode, UndrivenSlice,
+    ValueId,
+};
 
 /// Static storage shape allocated for an elaborated [`SymbolId`].
 #[derive(Clone, Debug)]
@@ -340,7 +343,7 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
                 let cv = builder.alloc_bool(raw_c, loc);
                 let tv = self.lower_any(builder, *then_val)?;
                 let ev = self.lower_any(builder, *else_val)?;
-                Some(mux_obj_val(builder, cv, tv, ev, &expr.ty, loc))
+                Some(mux_obj_val(builder, cv, tv, ev, &expr.ty, None, loc))
             }
             ExprKind::Inside { expr: target, items } => {
                 let tv = self.lower_packed(builder, *target)?;
@@ -936,7 +939,7 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
                     let kc = builder.alloc_const(CVal::new(addr_w, false, k as i128), false, loc);
                     let eq = builder.alloc_op(NetOp::Eq, vec![norm_addr, kc], 1, false, addr_four, loc);
                     let hit = builder.alloc_and1(in_bounds, eq, loc);
-                    acc = mux_obj_val(builder, hit, el, acc, elem_ty, loc);
+                    acc = mux_obj_val(builder, hit, el, acc, elem_ty, None, loc);
                 }
                 Some(acc)
             }
@@ -1268,6 +1271,7 @@ pub(crate) fn mux_obj_val(
     then_v: ObjVal,
     else_v: ObjVal,
     ty: &RtlType,
+    branch: Option<(BranchOrigin, DecisionModifier)>,
     loc: Loc,
 ) -> ObjVal {
     match (then_v, else_v) {
@@ -1279,7 +1283,11 @@ pub(crate) fn mux_obj_val(
             let four = ty.is_four_state() || tf || ef;
             let t_res = builder.resize_val(tv, w, ts, s, loc);
             let e_res = builder.resize_val(ev, w, es, s, loc);
-            ObjVal::Packed(builder.alloc_op(NetOp::Mux, vec![cond, t_res, e_res], w, s, four, loc))
+            let mv = builder.alloc_op(NetOp::Mux, vec![cond, t_res, e_res], w, s, four, loc);
+            if let Some((origin, modifier)) = branch {
+                builder.record_branch_mux(mv, origin, modifier, loc);
+            }
+            ObjVal::Packed(mv)
         }
         (ObjVal::Struct(tf), ObjVal::Struct(ef)) => {
             let ftypes: Vec<RtlType> = match ty {
@@ -1288,7 +1296,7 @@ pub(crate) fn mux_obj_val(
             };
             let mut out = Vec::with_capacity(tf.len());
             for (((name, tv), (_, ev)), fty) in tf.into_iter().zip(ef).zip(ftypes) {
-                out.push((name, mux_obj_val(builder, cond, tv, ev, &fty, loc)));
+                out.push((name, mux_obj_val(builder, cond, tv, ev, &fty, branch, loc)));
             }
             ObjVal::Struct(out)
         }
@@ -1300,7 +1308,8 @@ pub(crate) fn mux_obj_val(
                 RtlType::UnpackedArray { elem, .. } => (**elem).clone(),
                 _ => RtlType::Void,
             };
-            let elems = te.into_iter().zip(ee).map(|(a, b)| mux_obj_val(builder, cond, a, b, &sub_ty, loc)).collect();
+            let elems =
+                te.into_iter().zip(ee).map(|(a, b)| mux_obj_val(builder, cond, a, b, &sub_ty, branch, loc)).collect();
             ObjVal::Elems { left, right, elems }
         }
         (t, _) => t,

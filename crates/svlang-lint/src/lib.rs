@@ -162,6 +162,9 @@ pub const FORMAL_READY_RULES: &[&str] = &[
     "RTL-SYN-003",
     "RTL-SYN-004",
     "RTL-SYN-005",
+    "RTL-DAT-007",
+    "RTL-DAT-008",
+    "RTL-DAT-009",
 ];
 
 /// Returns `true` when `id` belongs to the `formal-ready` pre-FPV rule pack.

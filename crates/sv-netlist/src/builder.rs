@@ -5,8 +5,9 @@
 use sv_semantic::{BoundProperty, CVal, ExprArena, Loc, SampledKind};
 
 use crate::ir::{
-    Check, MemId, Memory, NetOp, Netlist, NetlistDiag, PortInput, PortOutput, SampledNode, State, StateId, TraceSignal,
-    TristateBus, UndrivenSlice, ValueId, ValueKind, ValueNode,
+    BranchMux, BranchOrigin, Check, DecisionModifier, MemId, Memory, NetOp, Netlist, NetlistDiag, PortInput,
+    PortOutput, SampledNode, State, StateId, TraceSignal, TristateBus, UndrivenSlice, ValueId, ValueKind, ValueNode,
+    XSourceManifest,
 };
 
 #[derive(Clone, Debug)]
@@ -45,6 +46,7 @@ pub(crate) struct NetBuilder {
     pub undriven: Vec<UndrivenSlice>,
     pub traces: Vec<TraceSignal>,
     pub tristate_buses: Vec<TristateBus>,
+    pub branch_muxes: Vec<BranchMux>,
     pub diags: Vec<NetlistDiag>,
     /// Slices made while splitting reads on a cycle, by `(source, hi, lo)`: the same
     /// bits of the same value are one node however many reads come down to them.
@@ -66,6 +68,7 @@ impl NetBuilder {
             undriven: Vec::new(),
             traces: Vec::new(),
             tristate_buses: Vec::new(),
+            branch_muxes: Vec::new(),
             diags: Vec::new(),
             split_slices: Default::default(),
         }
@@ -108,6 +111,7 @@ impl NetBuilder {
             undriven: nl.undriven.clone(),
             traces: nl.traces.clone(),
             tristate_buses: nl.tristate_buses.clone(),
+            branch_muxes: nl.branch_muxes.clone(),
             diags: Vec::new(),
             split_slices: Default::default(),
         }
@@ -129,6 +133,12 @@ impl NetBuilder {
     pub fn unsup(&mut self, loc: Loc, msg: impl Into<String>) {
         let file = self.file_of(loc);
         self.diags.push(NetlistDiag { loc, file, message: msg.into(), unsupported: true });
+    }
+
+    pub fn record_branch_mux(&mut self, value: ValueId, origin: BranchOrigin, modifier: DecisionModifier, loc: Loc) {
+        if matches!(self.nodes[value.0 as usize].kind, BuildKind::Op { op: NetOp::Mux, .. }) {
+            self.branch_muxes.push(BranchMux { value, origin, modifier, loc });
+        }
     }
 
     pub fn alloc_raw(
@@ -676,6 +686,9 @@ impl NetBuilder {
                 map_r(conf);
             }
         }
+        for bm in &mut self.branch_muxes {
+            map_r(&mut bm.value);
+        }
 
         let mut netlist = Netlist {
             top: self.top,
@@ -700,6 +713,8 @@ impl NetBuilder {
             properties,
             prop_expr_values,
             symbol_values,
+            branch_muxes: self.branch_muxes,
+            x_sources: XSourceManifest::default(),
         };
         netlist.toposort();
         Ok(netlist)
@@ -844,6 +859,9 @@ impl NetBuilder {
                 let arm = |this: &mut Self, v: ValueId| this.split_slice(v, hi, lo, four, loc);
                 let (sa, sb) = (arm(self, a), arm(self, b));
                 self.nodes[i].kind = BuildKind::Op { op: NetOp::Mux, args: vec![sel, sa, sb] };
+                if let Some(src_bm) = self.branch_muxes.iter().find(|bm| bm.value == src).copied() {
+                    self.branch_muxes.push(BranchMux { value: ValueId(i as u32), ..src_bm });
+                }
                 return;
             }
             // Bits of a bitwise operation are that operation on the same bits of its

@@ -54,6 +54,7 @@
 mod builder;
 mod comb_loop;
 mod drivers;
+pub mod dual_rail;
 pub mod dump;
 mod expr_lower;
 pub mod ir;
@@ -64,6 +65,7 @@ pub mod sva;
 mod sva_locals;
 mod sva_nfa;
 
+pub use dual_rail::{lower_dual_rail, DualRailConfig};
 pub use ir::*;
 pub use lower::lower_design;
 pub use sva::{

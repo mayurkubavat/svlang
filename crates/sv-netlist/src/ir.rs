@@ -53,6 +53,145 @@ pub enum Edge {
     Negedge,
 }
 
+/// IEEE 1800-2023 §12.4.2 / §12.5.3 decision modifier on an `if` or `case` statement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DecisionModifier {
+    /// No explicit decision modifier.
+    #[default]
+    None,
+    /// `unique if` or `unique case` (exactly one branch must match).
+    Unique,
+    /// `unique0 if` or `unique0 case` (at most one branch may match).
+    Unique0,
+    /// `priority if` or `priority case` (at least one branch must match).
+    Priority,
+}
+
+impl DecisionModifier {
+    /// Returns the SystemVerilog keyword (`"unique"`, `"unique0"`, `"priority"`), or `""` for [`Self::None`].
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DecisionModifier::None => "",
+            DecisionModifier::Unique => "unique",
+            DecisionModifier::Unique0 => "unique0",
+            DecisionModifier::Priority => "priority",
+        }
+    }
+}
+
+/// Source construct that produced a procedural [`BranchMux`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BranchOrigin {
+    /// Procedural `if (...) ... [else ...]` statement.
+    If,
+    /// Procedural `case` / `casez` / `casex` / `case inside` statement.
+    Case,
+}
+
+impl BranchOrigin {
+    /// Returns `"if"` or `"case"`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BranchOrigin::If => "if",
+            BranchOrigin::Case => "case",
+        }
+    }
+}
+
+/// How procedural branch merges (`if` / `case`) and conditional muxes treat unknown (`X`/`Z`) selectors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BranchXMode {
+    /// IEEE 1800-2023 optimistic procedural execution: `X`/`Z` condition takes the `else` branch.
+    #[default]
+    IeeeOptimistic,
+    /// Exact bitwise 4-state T-merge: `0/0 -> 0`, `1/1 -> 1`, else `X` when the selector is `X`/`Z`.
+    TMerge,
+    /// Conservative X-merge: any unknown selector produces all-`X` on the target bits.
+    XMerge,
+}
+
+/// Metadata distinguishing a procedural branch [`NetOp::Mux`] (`if` / `case`) from a
+/// ternary expression [`NetOp::Mux`] (`c ? a : b`), preserving its IEEE 1800 [`DecisionModifier`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BranchMux {
+    /// The [`ValueId`] of the `NetOp::Mux` node in [`Netlist::values`].
+    pub value: ValueId,
+    /// Whether this mux originated from an `if` or `case` statement.
+    pub origin: BranchOrigin,
+    /// IEEE 1800 decision modifier (`unique`, `unique0`, `priority`, or `None`).
+    pub modifier: DecisionModifier,
+    /// Source location of the branch condition or case selector.
+    pub loc: Loc,
+}
+
+/// An uninitialized sequential state element in [`XSourceManifest::uninit_states`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UninitStateSource {
+    /// Index into [`Netlist::states`].
+    pub state: StateId,
+    /// Hierarchical register or latch name.
+    pub name: String,
+    /// Bit width (`>= 1`).
+    pub width: u32,
+    /// `true` when declared with a 4-state type.
+    pub four_state: bool,
+    /// `true` for a level-sensitive latch (`State::latch_enable.is_some()`).
+    pub is_latch: bool,
+    /// Source location of the sequential driver.
+    pub loc: Loc,
+}
+
+/// A constant value carrying `x` or `z` bits in [`XSourceManifest::x_const_inputs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XConstSource {
+    /// Index into [`Netlist::values`] (`ValueKind::Const`).
+    pub value: ValueId,
+    /// Bit width (`>= 1`).
+    pub width: u32,
+    /// Number of `x` bits in the constant.
+    pub x_bits: u32,
+    /// Number of `z` bits in the constant.
+    pub z_bits: u32,
+    /// Source location of the constant expression.
+    pub loc: Loc,
+}
+
+/// A plain undriven signal bit-slice in [`XSourceManifest::undriven_inputs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndrivenXSource {
+    /// Index into [`Netlist::undriven`].
+    pub undriven_idx: usize,
+    /// Index into [`Netlist::values`] (`ValueKind::Undriven`).
+    pub value: ValueId,
+    /// Hierarchical signal path (`"top.w"`).
+    pub signal: String,
+    /// Inclusive physical MSB bit offset (`0`-based).
+    pub hi: u32,
+    /// Inclusive physical LSB bit offset (`0`-based).
+    pub lo: u32,
+    /// Source location of the undriven signal declaration.
+    pub loc: Loc,
+}
+
+/// Structured manifest of all X/Z sources in a [`Netlist`], eliminating fragile name-pattern matching
+/// in downstream formal and X-propagation tools.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XSourceManifest {
+    /// Sequential flip-flops and latches with no known initial value (`init.is_none()` or unknown bits).
+    pub uninit_states: Vec<UninitStateSource>,
+    /// Reachable [`ValueKind::Const`] nodes containing one or more `x` or `z` bits.
+    pub x_const_inputs: Vec<XConstSource>,
+    /// Plain undriven slices (`FreeKind::Undriven`) in [`Netlist::undriven`].
+    pub undriven_inputs: Vec<UndrivenXSource>,
+}
+
+impl XSourceManifest {
+    /// Returns `true` when there are no uninitialized states, X/Z constants, or plain undriven slices.
+    pub fn is_empty(&self) -> bool {
+        self.uninit_states.is_empty() && self.x_const_inputs.is_empty() && self.undriven_inputs.is_empty()
+    }
+}
+
 impl Edge {
     /// Returns the SystemVerilog keyword (`"posedge"` or `"negedge"`).
     pub const fn as_str(self) -> &'static str {
@@ -686,6 +825,11 @@ pub struct Netlist {
     pub property_liveness: Vec<Option<usize>>,
     /// Sorted `(SymbolId, ValueId)` map for every elaborated packed/scalar symbol in the design.
     pub symbol_values: Vec<(SymbolId, ValueId)>,
+    /// Sorted-by-`value` metadata for procedural `if` / `case` [`NetOp::Mux`] nodes (with
+    /// [`BranchOrigin`] and [`DecisionModifier`]), distinguishing them from ternary `Mux` nodes.
+    pub branch_muxes: Vec<BranchMux>,
+    /// Structured manifest of uninitialized states, X/Z constants, and plain undriven slices.
+    pub x_sources: XSourceManifest,
 }
 
 /// Configuration controlling RTL netlist lowering.
@@ -745,6 +889,9 @@ pub struct LowerConfig {
     /// When `true`, synthesizes immediate safety assertions (`<net>._tri_floating`) checking that
     /// every non-pulled internal tri-state bus slice has at least one active driver (`&any_enable`).
     pub tristate_floating_checks: bool,
+    /// How procedural `if` / `case` branch merges handle unknown (`X`/`Z`) selectors
+    /// (default: [`BranchXMode::IeeeOptimistic`]).
+    pub branch_x_mode: BranchXMode,
 }
 
 impl Default for LowerConfig {
@@ -763,6 +910,7 @@ impl Default for LowerConfig {
             bbox_array_words: None,
             tristate_contention_checks: false,
             tristate_floating_checks: false,
+            branch_x_mode: BranchXMode::IeeeOptimistic,
         }
     }
 }
@@ -846,6 +994,70 @@ impl Netlist {
     #[inline]
     pub fn symbol_value(&self, sym: SymbolId) -> Option<ValueId> {
         self.symbol_values.binary_search_by_key(&sym.0, |(s, _)| s.0).ok().map(|idx| self.symbol_values[idx].1)
+    }
+
+    /// Looks up procedural [`BranchMux`] metadata for `id` (`None` for ternary `Mux` or non-mux nodes).
+    #[inline]
+    pub fn branch_mux(&self, id: ValueId) -> Option<&BranchMux> {
+        self.branch_muxes.binary_search_by_key(&id.0, |b| b.value.0).ok().map(|idx| &self.branch_muxes[idx])
+    }
+
+    /// Returns the structured [`XSourceManifest`] for this netlist.
+    #[inline]
+    pub fn x_source_manifest(&self) -> &XSourceManifest {
+        &self.x_sources
+    }
+
+    /// Recomputes [`Self::x_sources`] from [`Self::states`], [`Self::values`], and [`Self::undriven`].
+    pub fn refresh_x_sources(&mut self) {
+        let mut manifest = XSourceManifest::default();
+        for st in &self.states {
+            if st.init.as_ref().is_none_or(|c| !c.known()) {
+                manifest.uninit_states.push(UninitStateSource {
+                    state: st.id,
+                    name: st.name.clone(),
+                    width: st.width,
+                    four_state: st.four_state,
+                    is_latch: st.latch_enable.is_some(),
+                    loc: st.loc,
+                });
+            }
+        }
+        for v in &self.values {
+            if let ValueKind::Const(cv) = &v.kind {
+                if !cv.known() {
+                    let mut x_bits = 0u32;
+                    let mut z_bits = 0u32;
+                    for i in 0..v.width {
+                        match cv.bit_state(i) {
+                            sv_semantic::BitState::X => x_bits += 1,
+                            sv_semantic::BitState::Z => z_bits += 1,
+                            _ => {}
+                        }
+                    }
+                    manifest.x_const_inputs.push(XConstSource {
+                        value: v.id,
+                        width: v.width,
+                        x_bits,
+                        z_bits,
+                        loc: v.loc,
+                    });
+                }
+            }
+        }
+        for (idx, u) in self.undriven.iter().enumerate() {
+            if u.free == FreeKind::Undriven {
+                manifest.undriven_inputs.push(UndrivenXSource {
+                    undriven_idx: idx,
+                    value: u.value,
+                    signal: u.signal.clone(),
+                    hi: u.hi,
+                    lo: u.lo,
+                    loc: u.loc,
+                });
+            }
+        }
+        self.x_sources = manifest;
     }
 
     /// Lowers all boolean, clock, and reset [`ExprId`]s referenced by an externally bound
@@ -1964,5 +2176,20 @@ impl Netlist {
                 map_v(conf);
             }
         }
+        let mut live_branches: Vec<BranchMux> = Vec::with_capacity(self.branch_muxes.len());
+        for mut bm in std::mem::take(&mut self.branch_muxes) {
+            let old_idx = bm.value.0 as usize;
+            if old_idx < state.len() && state[old_idx] == 2 {
+                let new_id = remap[old_idx];
+                if matches!(self.values[new_id.0 as usize].kind, ValueKind::Op { op: NetOp::Mux, .. }) {
+                    bm.value = new_id;
+                    live_branches.push(bm);
+                }
+            }
+        }
+        live_branches.sort_by_key(|b| b.value.0);
+        live_branches.dedup_by_key(|b| b.value.0);
+        self.branch_muxes = live_branches;
+        self.refresh_x_sources();
     }
 }

@@ -415,6 +415,170 @@ void TestLogic4MixedSignBitwiseExtension() {
   EXPECT_TRUE(s_xor.Width() == 8u && s_xor.IsSigned() && s_xor.ToU64() == 0xffu);
 }
 
+void TestLogic4XPropAndEdgePrimitives() {
+  // 1. Exhaustive 16-entry truth table for Logic4::TMerge (0/0->0, 1/1->1, else canonical X).
+  constexpr std::array<sv::Bit4, 4> kBits = {sv::Bit4::kZero, sv::Bit4::kOne, sv::Bit4::kX,
+                                             sv::Bit4::kZ};
+  for (sv::Bit4 a : kBits) {
+    for (sv::Bit4 b : kBits) {
+      sv::Logic4 la(1u, false);
+      sv::Logic4 lb(1u, false);
+      la.SetBit(0u, a);
+      lb.SetBit(0u, b);
+      const sv::Logic4 m = sv::Logic4::TMerge(la, lb);
+      EXPECT_TRUE(m.Width() == 1u && !m.IsSigned());
+      if (a == sv::Bit4::kZero && b == sv::Bit4::kZero) {
+        EXPECT_TRUE(m.Bit(0u) == sv::Bit4::kZero);
+      } else if (a == sv::Bit4::kOne && b == sv::Bit4::kOne) {
+        EXPECT_TRUE(m.Bit(0u) == sv::Bit4::kOne);
+      } else {
+        EXPECT_TRUE(m.Bit(0u) == sv::Bit4::kX && m.HasX() && !m.HasZ());
+      }
+    }
+  }
+
+  // TMerge width resizing and combined signedness (`lhs.IsSigned() && rhs.IsSigned()`).
+  {
+    // Both signed: 4'sb1101 (-3) sign-extends to 8'b1111_1101; merged with 8'sb1111_0101 ->
+    // 8'b1111_x101.
+    const auto a = sv::Logic4::ParseSvLiteral("4'sb1101");
+    const auto b = sv::Logic4::ParseSvLiteral("8'sb11110101");
+    EXPECT_TRUE(a.has_value() && b.has_value());
+    if (a.has_value() && b.has_value()) {
+      const sv::Logic4 m = sv::Logic4::TMerge(*a, *b);
+      EXPECT_TRUE(m.Width() == 8u && m.IsSigned());
+      EXPECT_TRUE(m.UnknownBitCount() == 1u);
+      EXPECT_TRUE(m.Bit(3u) == sv::Bit4::kX);
+      EXPECT_TRUE(m.Bit(7u) == sv::Bit4::kOne && m.Bit(4u) == sv::Bit4::kOne);
+      EXPECT_TRUE(m.Bit(2u) == sv::Bit4::kOne && m.Bit(1u) == sv::Bit4::kZero &&
+                  m.Bit(0u) == sv::Bit4::kOne);
+    }
+
+    // Mixed signed/unsigned: result is unsigned, so narrow signed 4'sb1101 zero-extends to
+    // 8'b0000_1101.
+    const auto c = sv::Logic4::ParseSvLiteral("8'b00001101");
+    EXPECT_TRUE(a.has_value() && c.has_value());
+    if (a.has_value() && c.has_value()) {
+      const sv::Logic4 m = sv::Logic4::TMerge(*a, *c);
+      EXPECT_TRUE(m.Width() == 8u && !m.IsSigned());
+      EXPECT_TRUE(m.IsKnown() && m.ToU64() == 0x0du);
+    }
+
+    // Multi-word (>128 bits, heap-backed) TMerge.
+    sv::Logic4 wide_a = sv::Logic4::Zero(160u, false);
+    sv::Logic4 wide_b = sv::Logic4::Zero(160u, false);
+    wide_a.SetBit(159u, sv::Bit4::kOne);
+    wide_b.SetBit(159u, sv::Bit4::kOne);
+    wide_a.SetBit(130u, sv::Bit4::kZ);
+    wide_b.SetBit(130u, sv::Bit4::kZ);
+    wide_a.SetBit(65u, sv::Bit4::kOne);
+    wide_b.SetBit(65u, sv::Bit4::kZero);
+    const sv::Logic4 wide_m = sv::Logic4::TMerge(wide_a, wide_b);
+    EXPECT_TRUE(wide_m.Width() == 160u);
+    EXPECT_TRUE(wide_m.Bit(159u) == sv::Bit4::kOne);
+    EXPECT_TRUE(wide_m.Bit(130u) == sv::Bit4::kX);
+    EXPECT_TRUE(wide_m.Bit(65u) == sv::Bit4::kX);
+    EXPECT_TRUE(wide_m.UnknownBitCount() == 2u);
+  }
+
+  // 2. UnknownBitCount across inline and multi-word widths.
+  {
+    EXPECT_TRUE(sv::Logic4::Zero(1u).UnknownBitCount() == 0u);
+    EXPECT_TRUE(sv::Logic4::AllX(1u).UnknownBitCount() == 1u);
+    EXPECT_TRUE(sv::Logic4::AllZ(5u).UnknownBitCount() == 5u);
+    EXPECT_TRUE(sv::Logic4::AllX(33u).UnknownBitCount() == 33u);
+    EXPECT_TRUE(sv::Logic4::AllZ(130u).UnknownBitCount() == 130u);
+    const auto mixed = sv::Logic4::ParseSvLiteral("8'b10xz_01x0");
+    EXPECT_TRUE(mixed.has_value() && mixed->UnknownBitCount() == 3u);
+  }
+
+  // 3. MatchesKnownBits: known match/mismatch, wildcard X/Z, signed vs unsigned extension (>64b).
+  {
+    const auto pat = sv::Logic4::ParseSvLiteral("8'b1x0z_01x1");
+    EXPECT_TRUE(pat.has_value());
+    if (pat.has_value()) {
+      // Known bits: b7=1, b5=0, b3=0, b2=1, b0=1 -> 0b1?0?_01?1
+      EXPECT_TRUE(pat->MatchesKnownBits(0b1000'0101));
+      EXPECT_TRUE(pat->MatchesKnownBits(0b1101'0111));
+      EXPECT_TRUE(!pat->MatchesKnownBits(0b0000'0101));  // b7 differs
+      EXPECT_TRUE(!pat->MatchesKnownBits(0b1010'0101));  // b5 differs
+      EXPECT_TRUE(!pat->MatchesKnownBits(0b1000'0100));  // b0 differs
+    }
+
+    // All-X matches any int64_t.
+    EXPECT_TRUE(sv::Logic4::AllX(12u, false).MatchesKnownBits(0));
+    EXPECT_TRUE(sv::Logic4::AllX(12u, true).MatchesKnownBits(-1));
+
+    // Signed 100-bit vector: negative int64_t sign-extends 1s into bits 64..99.
+    sv::Logic4 s100 = sv::Logic4::FromI64(100u, -5, true);
+    s100.SetBit(2u, sv::Bit4::kX);
+    s100.SetBit(90u, sv::Bit4::kZ);
+    EXPECT_TRUE(s100.MatchesKnownBits(-5));
+    EXPECT_TRUE(s100.MatchesKnownBits(-1));  // bit 2 is X, bits 0..1=1, bit 3..99=1
+    EXPECT_TRUE(!s100.MatchesKnownBits(5));  // upper bits are 1 vs 0
+
+    // Unsigned 100-bit vector: negative int64_t zero-extends 0s into bits 64..99.
+    sv::Logic4 u100 = sv::Logic4::FromU64(100u, ~uint64_t{0}, false);
+    EXPECT_TRUE(u100.MatchesKnownBits(-1));
+    u100.SetBit(70u, sv::Bit4::kOne);
+    EXPECT_TRUE(!u100.MatchesKnownBits(-1));
+    u100.SetBit(70u, sv::Bit4::kX);
+    EXPECT_TRUE(u100.MatchesKnownBits(-1));
+  }
+
+  // 4. MatchesEdge & IsAmbiguousEdge (IEEE 1800-2023 §9.4.2 Table 9-2, constexpr verified).
+  static_assert(sv::MatchesEdge(sv::EdgeKind::kPosedge, sv::Bit4::kZero, sv::Bit4::kOne));
+  static_assert(sv::MatchesEdge(sv::EdgeKind::kPosedge, sv::Bit4::kZero, sv::Bit4::kX));
+  static_assert(sv::MatchesEdge(sv::EdgeKind::kPosedge, sv::Bit4::kZero, sv::Bit4::kZ));
+  static_assert(sv::MatchesEdge(sv::EdgeKind::kPosedge, sv::Bit4::kX, sv::Bit4::kOne));
+  static_assert(sv::MatchesEdge(sv::EdgeKind::kPosedge, sv::Bit4::kZ, sv::Bit4::kOne));
+  static_assert(!sv::MatchesEdge(sv::EdgeKind::kPosedge, sv::Bit4::kX, sv::Bit4::kZ));
+  static_assert(!sv::MatchesEdge(sv::EdgeKind::kPosedge, sv::Bit4::kZ, sv::Bit4::kX));
+  static_assert(!sv::MatchesEdge(sv::EdgeKind::kPosedge, sv::Bit4::kOne, sv::Bit4::kZero));
+
+  static_assert(sv::MatchesEdge(sv::EdgeKind::kNegedge, sv::Bit4::kOne, sv::Bit4::kZero));
+  static_assert(sv::MatchesEdge(sv::EdgeKind::kNegedge, sv::Bit4::kOne, sv::Bit4::kX));
+  static_assert(sv::MatchesEdge(sv::EdgeKind::kNegedge, sv::Bit4::kOne, sv::Bit4::kZ));
+  static_assert(sv::MatchesEdge(sv::EdgeKind::kNegedge, sv::Bit4::kX, sv::Bit4::kZero));
+  static_assert(sv::MatchesEdge(sv::EdgeKind::kNegedge, sv::Bit4::kZ, sv::Bit4::kZero));
+  static_assert(!sv::MatchesEdge(sv::EdgeKind::kNegedge, sv::Bit4::kX, sv::Bit4::kZ));
+  static_assert(!sv::MatchesEdge(sv::EdgeKind::kNegedge, sv::Bit4::kZ, sv::Bit4::kX));
+
+  // kEdge must NOT fire on X->Z or Z->X!
+  static_assert(!sv::MatchesEdge(sv::EdgeKind::kEdge, sv::Bit4::kX, sv::Bit4::kZ));
+  static_assert(!sv::MatchesEdge(sv::EdgeKind::kEdge, sv::Bit4::kZ, sv::Bit4::kX));
+  static_assert(sv::MatchesEdge(sv::EdgeKind::kEdge, sv::Bit4::kZero, sv::Bit4::kOne));
+  static_assert(sv::MatchesEdge(sv::EdgeKind::kEdge, sv::Bit4::kOne, sv::Bit4::kZero));
+
+  // IsAmbiguousEdge checks.
+  static_assert(!sv::IsAmbiguousEdge(sv::EdgeKind::kPosedge, sv::Bit4::kZero, sv::Bit4::kOne));
+  static_assert(sv::IsAmbiguousEdge(sv::EdgeKind::kPosedge, sv::Bit4::kZero, sv::Bit4::kX));
+  static_assert(sv::IsAmbiguousEdge(sv::EdgeKind::kPosedge, sv::Bit4::kZ, sv::Bit4::kOne));
+  static_assert(!sv::IsAmbiguousEdge(sv::EdgeKind::kPosedge, sv::Bit4::kX, sv::Bit4::kZ));
+  static_assert(!sv::IsAmbiguousEdge(sv::EdgeKind::kNegedge, sv::Bit4::kOne, sv::Bit4::kZero));
+  static_assert(sv::IsAmbiguousEdge(sv::EdgeKind::kNegedge, sv::Bit4::kOne, sv::Bit4::kZ));
+  static_assert(sv::IsAmbiguousEdge(sv::EdgeKind::kNegedge, sv::Bit4::kX, sv::Bit4::kZero));
+  static_assert(!sv::IsAmbiguousEdge(sv::EdgeKind::kEdge, sv::Bit4::kX, sv::Bit4::kZ));
+  static_assert(!sv::IsAmbiguousEdge(sv::EdgeKind::kEdge, sv::Bit4::kZ, sv::Bit4::kX));
+
+  for (sv::Bit4 old_b : kBits) {
+    for (sv::Bit4 new_b : kBits) {
+      const bool pos = sv::MatchesEdge(sv::EdgeKind::kPosedge, old_b, new_b);
+      const bool neg = sv::MatchesEdge(sv::EdgeKind::kNegedge, old_b, new_b);
+      const bool edg = sv::MatchesEdge(sv::EdgeKind::kEdge, old_b, new_b);
+      const bool lvl = sv::MatchesEdge(sv::EdgeKind::kLevel, old_b, new_b);
+      EXPECT_TRUE(edg == (pos || neg));
+      EXPECT_TRUE(lvl == (old_b != new_b));
+      const bool any_xz = (old_b == sv::Bit4::kX || old_b == sv::Bit4::kZ ||
+                           new_b == sv::Bit4::kX || new_b == sv::Bit4::kZ);
+      EXPECT_TRUE(sv::IsAmbiguousEdge(sv::EdgeKind::kPosedge, old_b, new_b) == (pos && any_xz));
+      EXPECT_TRUE(sv::IsAmbiguousEdge(sv::EdgeKind::kNegedge, old_b, new_b) == (neg && any_xz));
+      EXPECT_TRUE(sv::IsAmbiguousEdge(sv::EdgeKind::kEdge, old_b, new_b) == (edg && any_xz));
+      EXPECT_TRUE(sv::IsAmbiguousEdge(sv::EdgeKind::kLevel, old_b, new_b) == (lvl && any_xz));
+    }
+  }
+}
+
 void TestWorkPoolInlineSingleThread() {
   EXPECT_TRUE(sv::WorkPool::DefaultWorkerCount() >= 1u);
 
@@ -682,6 +846,7 @@ int main() {
   TestDiagnosticTaxonomyAndWarningGroups();
   TestLogic4();
   TestLogic4MixedSignBitwiseExtension();
+  TestLogic4XPropAndEdgePrimitives();
   TestWorkPoolInlineSingleThread();
   TestWorkPoolMultiThreadOrdering();
   TestWorkPoolCancellationUnwind();

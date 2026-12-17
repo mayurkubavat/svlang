@@ -1,0 +1,1536 @@
+//! Opt-in pure `Netlist -> Netlist` dual-rail `(v, u)` 4-state lowering pass.
+//!
+//! [`lower_dual_rail`] transforms any [`Netlist`] (including one lowered with
+//! [`crate::LowerConfig::allow_four_state_ops`] = `true` containing `$isunknown`,
+//! `===`, `!==`, `==?`, `!=?`, and `'x`/`'z` constants) into a pure **2-state**
+//! [`Netlist`] whose values all have `four_state == false` and use only 2-state
+//! [`NetOp`]s, so downstream 2-state backends such as `sv-btor2::write` can emit
+//! sound 4-state / X-propagation models directly.
+//!
+//! # Dual-Rail Encoding
+//!
+//! Every 4-state value `x` of width `W` is encoded as a pair `(x$v, x$u)` of
+//! `W`-bit 2-state vectors matching [`sv_semantic::CVal`]'s `(v, u)` planes:
+//!
+//! | Bit4 | `v` | `u` | Meaning |
+//! |------|-----|-----|---------|
+//! | `0`  | `0` | `0` | Known logic `0` |
+//! | `1`  | `1` | `0` | Known logic `1` |
+//! | `X`  | `0` | `1` | Unknown / contention |
+//! | `Z`  | `1` | `1` | High-impedance |
+//!
+//! When [`DualRailConfig::preserve_two_state`] is `true` (default), values with
+//! `four_state == false` remain single-rail with an implicit zero unknown plane
+//! (`u == 0`).
+
+use sv_semantic::fx::FxMap;
+use sv_semantic::{CVal, Int, Loc, SampledKind};
+
+use crate::ir::{
+    AsyncReset, BranchMux, BranchOrigin, BranchXMode, Check, ClockSpec, FreeKind, Liveness, MemId, MemWritePort,
+    Memory, NetOp, Netlist, PortInput, PortOutput, SampledNode, State, StateId, TraceSignal, TristateBus,
+    UndrivenSlice, ValueId, ValueKind, ValueNode, XSourceManifest,
+};
+
+/// Configuration controlling [`lower_dual_rail`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DualRailConfig {
+    /// How procedural `if` / `case` branch merges (and ternary `Mux` under [`BranchXMode::XMerge`])
+    /// handle unknown (`X`/`Z`) selectors.
+    pub branch_mode: BranchXMode,
+    /// When `true` (default), signals and values declared 2-state (`four_state == false`)
+    /// stay single-rail with an implicit zero unknown plane (`u == 0`).
+    /// When `false`, every signal gets an explicit `(v, u)` rail pair.
+    pub preserve_two_state: bool,
+}
+
+impl Default for DualRailConfig {
+    fn default() -> Self {
+        Self { branch_mode: BranchXMode::IeeeOptimistic, preserve_two_state: true }
+    }
+}
+
+/// Pair of 2-state [`ValueId`]s representing a `(v, u)` dual-rail value in the output netlist.
+/// `u == None` means the unknown mask is statically all-zero (`0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rail {
+    v: ValueId,
+    u: Option<ValueId>,
+}
+
+/// Lowers `nl` into an equivalent pure 2-state [`Netlist`] using dual-rail `(v, u)` encoding.
+pub fn lower_dual_rail(nl: &Netlist, cfg: &DualRailConfig) -> Netlist {
+    let ctx = Lowerer::new(nl, *cfg);
+    ctx.run()
+}
+
+struct Lowerer<'a> {
+    src: &'a Netlist,
+    cfg: DualRailConfig,
+    out: Netlist,
+    /// Map from original `ValueId.0` to lowered `Rail`.
+    rails: Vec<Option<Rail>>,
+    /// Map from original `StateId.0` to `(state_v, Option<state_u>)`.
+    state_map: Vec<(StateId, Option<StateId>)>,
+    /// Map from original `MemId.0` to `(mem_v, Option<mem_u>)`.
+    mem_map: Vec<(MemId, Option<MemId>)>,
+    /// Pre-allocated `SampledKind::Past` (depth > 0) entries: `(orig_sampled_idx, out_v_idx, Option<out_u_idx>)`.
+    deferred_past: Vec<(usize, usize, Option<usize>)>,
+    /// Fast lookup of procedural [`BranchMux`] metadata by original `ValueId`.
+    branch_map: FxMap<u32, BranchMux>,
+    /// Cached zero constants by `(width, signed)`.
+    zero_cache: FxMap<(u32, bool), ValueId>,
+    /// Cached all-ones constants by `width`.
+    ones_cache: FxMap<u32, ValueId>,
+}
+
+impl<'a> Lowerer<'a> {
+    fn new(src: &'a Netlist, cfg: DualRailConfig) -> Self {
+        let mut branch_map = FxMap::default();
+        for &bm in &src.branch_muxes {
+            branch_map.insert(bm.value.0, bm);
+        }
+        let out = Netlist {
+            top: src.top.clone(),
+            files: src.files.clone(),
+            values: Vec::with_capacity(src.values.len() * 2),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            states: Vec::new(),
+            memories: Vec::new(),
+            sampled: Vec::new(),
+            checks: Vec::new(),
+            undriven: Vec::new(),
+            traces: Vec::new(),
+            tristate_buses: Vec::new(),
+            sva_arena: src.sva_arena.clone(),
+            properties: src.properties.clone(),
+            prop_expr_values: vec![None; src.prop_expr_values.len()],
+            property_enables: vec![None; src.property_enables.len()],
+            table_words: Vec::new(),
+            property_names: src.property_names.clone(),
+            property_checks: src.property_checks.clone(),
+            liveness: Vec::new(),
+            property_liveness: src.property_liveness.clone(),
+            symbol_values: Vec::with_capacity(src.symbol_values.len()),
+            branch_muxes: Vec::new(),
+            x_sources: XSourceManifest::default(),
+        };
+        Self {
+            src,
+            cfg,
+            out,
+            rails: vec![None; src.values.len()],
+            state_map: Vec::with_capacity(src.states.len()),
+            mem_map: Vec::with_capacity(src.memories.len()),
+            deferred_past: Vec::new(),
+            branch_map,
+            zero_cache: FxMap::default(),
+            ones_cache: FxMap::default(),
+        }
+    }
+
+    fn needs_dual(&self, four_state: bool) -> bool {
+        four_state || !self.cfg.preserve_two_state
+    }
+
+    fn run(mut self) -> Netlist {
+        // Pass 0: pre-allocate states, memories, and sequential `$past(depth > 0)` boundaries.
+        self.prealloc_states();
+        self.prealloc_memories();
+        self.prealloc_past_sampled();
+
+        // Pass 1: lower every value in source topological order.
+        for i in 0..self.src.values.len() {
+            if self.rails[i].is_some() {
+                continue;
+            }
+            let r = self.lower_value(ValueId(i as u32));
+            self.rails[i] = Some(r);
+        }
+
+        // Pass 2: wire up deferred sequential edges (states, memories, `$past`).
+        self.finish_states();
+        self.finish_memories();
+        self.finish_past_sampled();
+
+        // Pass 3: lower outputs, checks, liveness, traces, table_words, tristates, SVA refs, symbols.
+        self.lower_outputs();
+        self.lower_checks();
+        self.lower_liveness();
+        self.lower_traces();
+        self.lower_tristates();
+        self.lower_sva_and_symbols();
+
+        // Pass 4: topologically sort, compact dead temporaries, and refresh `x_sources`.
+        self.out.toposort();
+        self.out
+    }
+
+    // ---- output graph helpers (pure 2-state)
+
+    fn push_value(&mut self, width: u32, signed: bool, kind: ValueKind, name: Option<String>, loc: Loc) -> ValueId {
+        let id = ValueId(self.out.values.len() as u32);
+        self.out.values.push(ValueNode { id, width, signed, four_state: false, kind, name, loc });
+        id
+    }
+
+    fn const_cval(&self, id: ValueId) -> Option<&CVal> {
+        match &self.out.values[id.0 as usize].kind {
+            ValueKind::Const(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn val_width(&self, id: ValueId) -> u32 {
+        self.out.values[id.0 as usize].width
+    }
+
+    fn push_const(&mut self, cv: CVal, loc: Loc) -> ValueId {
+        let w = cv.w.max(1);
+        let s = cv.s;
+        let clean = CVal::new(w, s, cv.bits_v());
+        self.push_value(w, s, ValueKind::Const(clean), None, loc)
+    }
+
+    fn zero(&mut self, w: u32, signed: bool, loc: Loc) -> ValueId {
+        if let Some(&id) = self.zero_cache.get(&(w, signed)) {
+            return id;
+        }
+        let id = self.push_const(CVal::new(w, signed, 0), loc);
+        self.zero_cache.insert((w, signed), id);
+        id
+    }
+
+    fn ones(&mut self, w: u32, loc: Loc) -> ValueId {
+        if let Some(&id) = self.ones_cache.get(&w) {
+            return id;
+        }
+        let id = self.push_const(CVal::new(w, false, Int::from(-1)), loc);
+        self.ones_cache.insert(w, id);
+        id
+    }
+
+    fn is_const_zero(&self, id: ValueId) -> bool {
+        self.const_cval(id).is_some_and(|c| c.bits_v().is_zero())
+    }
+
+    fn is_const_ones(&self, id: ValueId) -> bool {
+        let w = self.val_width(id);
+        self.const_cval(id).is_some_and(|c| c.bits_v() == Int::from(-1).trunc(w, false))
+    }
+
+    fn u_val(&mut self, r: Rail, w: u32, loc: Loc) -> ValueId {
+        r.u.unwrap_or_else(|| self.zero(w, false, loc))
+    }
+
+    fn norm_u(&self, u: ValueId) -> Option<ValueId> {
+        if self.is_const_zero(u) {
+            None
+        } else {
+            Some(u)
+        }
+    }
+
+    fn op(&mut self, op: NetOp, args: Vec<ValueId>, w: u32, signed: bool, loc: Loc) -> ValueId {
+        self.push_value(w, signed, ValueKind::Op { op, args }, None, loc)
+    }
+
+    fn not(&mut self, a: ValueId, loc: Loc) -> ValueId {
+        let w = self.val_width(a);
+        if let Some(c) = self.const_cval(a).cloned() {
+            return self.push_const(CVal::new(w, false, c.bits_v().not()), loc);
+        }
+        self.op(NetOp::Not, vec![a], w, false, loc)
+    }
+
+    fn and(&mut self, a: ValueId, b: ValueId, loc: Loc) -> ValueId {
+        let w = self.val_width(a);
+        if a == b {
+            return a;
+        }
+        if self.is_const_zero(a) || self.is_const_zero(b) {
+            return self.zero(w, false, loc);
+        }
+        if self.is_const_ones(a) {
+            return b;
+        }
+        if self.is_const_ones(b) {
+            return a;
+        }
+        if let (Some(ca), Some(cb)) = (self.const_cval(a).cloned(), self.const_cval(b).cloned()) {
+            return self.push_const(CVal::new(w, false, ca.bits_v().and(&cb.bits_v())), loc);
+        }
+        self.op(NetOp::And, vec![a, b], w, false, loc)
+    }
+
+    fn or(&mut self, a: ValueId, b: ValueId, loc: Loc) -> ValueId {
+        let w = self.val_width(a);
+        if a == b {
+            return a;
+        }
+        if self.is_const_ones(a) || self.is_const_ones(b) {
+            return self.ones(w, loc);
+        }
+        if self.is_const_zero(a) {
+            return b;
+        }
+        if self.is_const_zero(b) {
+            return a;
+        }
+        if let (Some(ca), Some(cb)) = (self.const_cval(a).cloned(), self.const_cval(b).cloned()) {
+            return self.push_const(CVal::new(w, false, ca.bits_v().or(&cb.bits_v())), loc);
+        }
+        self.op(NetOp::Or, vec![a, b], w, false, loc)
+    }
+
+    fn xor(&mut self, a: ValueId, b: ValueId, loc: Loc) -> ValueId {
+        let w = self.val_width(a);
+        if a == b {
+            return self.zero(w, false, loc);
+        }
+        if self.is_const_zero(a) {
+            return b;
+        }
+        if self.is_const_zero(b) {
+            return a;
+        }
+        if let (Some(ca), Some(cb)) = (self.const_cval(a).cloned(), self.const_cval(b).cloned()) {
+            return self.push_const(CVal::new(w, false, ca.bits_v().xor(&cb.bits_v())), loc);
+        }
+        self.op(NetOp::Xor, vec![a, b], w, false, loc)
+    }
+
+    fn eq2(&mut self, a: ValueId, b: ValueId, loc: Loc) -> ValueId {
+        if a == b {
+            return self.ones(1, loc);
+        }
+        if let (Some(ca), Some(cb)) = (self.const_cval(a).cloned(), self.const_cval(b).cloned()) {
+            return self.push_const(CVal::new(1, false, i128::from(ca.bits_v() == cb.bits_v())), loc);
+        }
+        self.op(NetOp::Eq, vec![a, b], 1, false, loc)
+    }
+
+    fn red_or(&mut self, a: ValueId, loc: Loc) -> ValueId {
+        if self.val_width(a) == 1 {
+            return a;
+        }
+        if let Some(c) = self.const_cval(a).cloned() {
+            return self.push_const(CVal::new(1, false, i128::from(!c.bits_v().is_zero())), loc);
+        }
+        self.op(NetOp::RedOr, vec![a], 1, false, loc)
+    }
+
+    fn mux2(&mut self, c: ValueId, t: ValueId, e: ValueId, w: u32, signed: bool, loc: Loc) -> ValueId {
+        if t == e {
+            return t;
+        }
+        if self.is_const_ones(c) {
+            return t;
+        }
+        if self.is_const_zero(c) {
+            return e;
+        }
+        self.op(NetOp::Mux, vec![c, t, e], w, signed, loc)
+    }
+
+    fn slice2(&mut self, a: ValueId, hi: u32, lo: u32, signed: bool, loc: Loc) -> ValueId {
+        let aw = self.val_width(a);
+        let rw = hi - lo + 1;
+        if lo == 0 && hi + 1 == aw && self.out.values[a.0 as usize].signed == signed {
+            return a;
+        }
+        self.op(NetOp::Slice { hi, lo }, vec![a], rw, signed, loc)
+    }
+
+    fn rail(&self, id: ValueId) -> Rail {
+        self.rails[id.0 as usize].expect("topological order guarantees operand lowered")
+    }
+
+    fn any_unk(&mut self, r: Rail, loc: Loc) -> Option<ValueId> {
+        let u = r.u?;
+        let any = self.red_or(u, loc);
+        self.norm_u(any)
+    }
+
+    /// 1-bit 4-state booleanization (`|x`):
+    /// - `v = 1, u = 0` when any bit is a known `1`
+    /// - `v = 0, u = 1` when no bit is a known `1` and at least one bit is `X`/`Z`
+    /// - `v = 0, u = 0` when all bits are known `0`
+    fn bool4(&mut self, r: Rail, loc: Loc) -> Rail {
+        let w = self.val_width(r.v);
+        match r.u {
+            None => Rail { v: self.red_or(r.v, loc), u: None },
+            Some(u) => {
+                let not_u = self.not(u, loc);
+                let known_ones = self.and(r.v, not_u, loc);
+                let any_one = self.red_or(known_ones, loc);
+                let any_u = self.red_or(u, loc);
+                let not_one = self.not(any_one, loc);
+                let res_u = self.and(not_one, any_u, loc);
+                let _ = w;
+                Rail { v: any_one, u: self.norm_u(res_u) }
+            }
+        }
+    }
+
+    /// 1-bit 2-state condition that is `1` iff `r` is known truthy (at least one known `1` bit).
+    fn known_true_1b(&mut self, r: Rail, loc: Loc) -> ValueId {
+        self.bool4(r, loc).v
+    }
+
+    // ---- Pass 0: pre-allocation
+
+    fn prealloc_states(&mut self) {
+        for st in &self.src.states {
+            let w = st.width;
+            let dual = self.needs_dual(st.four_state);
+            let dummy = ValueId(0);
+            let sv_id = StateId(self.out.states.len() as u32);
+            let v_name = if dual { format!("{}$v", st.name) } else { st.name.clone() };
+            let out_v = self.push_value(w, st.signed, ValueKind::StateOut(sv_id), Some(v_name.clone()), st.loc);
+            let init_v = match (&st.init, dual) {
+                (Some(cv), _) => Some(CVal::new(w, st.signed, cv.bits_v())),
+                (None, true) => Some(CVal::new(w, st.signed, 0)),
+                (None, false) => None,
+            };
+            self.out.states.push(State {
+                id: sv_id,
+                name: v_name,
+                width: w,
+                signed: st.signed,
+                four_state: false,
+                clock: None,
+                async_reset: None,
+                latch_enable: None,
+                init: init_v,
+                next: dummy,
+                out: out_v,
+                loc: st.loc,
+            });
+            let (su_opt, out_u_opt) = if dual {
+                let su_id = StateId(self.out.states.len() as u32);
+                let u_name = format!("{}$u", st.name);
+                let out_u = self.push_value(w, false, ValueKind::StateOut(su_id), Some(u_name.clone()), st.loc);
+                let init_u = match &st.init {
+                    Some(cv) => Some(CVal::new(w, false, cv.u.trunc(w, false))),
+                    None => Some(CVal::new(w, false, Int::from(-1))),
+                };
+                self.out.states.push(State {
+                    id: su_id,
+                    name: u_name,
+                    width: w,
+                    signed: false,
+                    four_state: false,
+                    clock: None,
+                    async_reset: None,
+                    latch_enable: None,
+                    init: init_u,
+                    next: dummy,
+                    out: out_u,
+                    loc: st.loc,
+                });
+                (Some(su_id), Some(out_u))
+            } else {
+                (None, None)
+            };
+            self.state_map.push((sv_id, su_opt));
+            self.rails[st.out.0 as usize] = Some(Rail { v: out_v, u: out_u_opt });
+        }
+    }
+
+    fn prealloc_memories(&mut self) {
+        for mem in &self.src.memories {
+            let dual = self.needs_dual(mem.four_state);
+            let mv_id = MemId(self.out.memories.len() as u32);
+            let v_name = if dual { format!("{}$v", mem.name) } else { mem.name.clone() };
+            let init_v = mem.init.iter().map(|(i, c)| (*i, CVal::new(mem.width, mem.signed, c.bits_v()))).collect();
+            self.out.memories.push(Memory {
+                id: mv_id,
+                name: v_name,
+                width: mem.width,
+                depth: mem.depth,
+                lo_idx: mem.lo_idx,
+                hi_idx: mem.hi_idx,
+                signed: mem.signed,
+                four_state: false,
+                init: init_v,
+                writes: Vec::new(),
+                loc: mem.loc,
+            });
+            let mu_opt = if dual {
+                let mu_id = MemId(self.out.memories.len() as u32);
+                let u_name = format!("{}$u", mem.name);
+                let init_u = mem
+                    .init
+                    .iter()
+                    .map(|(i, c)| (*i, CVal::new(mem.width, false, c.u.trunc(mem.width, false))))
+                    .collect();
+                self.out.memories.push(Memory {
+                    id: mu_id,
+                    name: u_name,
+                    width: mem.width,
+                    depth: mem.depth,
+                    lo_idx: mem.lo_idx,
+                    hi_idx: mem.hi_idx,
+                    signed: false,
+                    four_state: false,
+                    init: init_u,
+                    writes: Vec::new(),
+                    loc: mem.loc,
+                });
+                Some(mu_id)
+            } else {
+                None
+            };
+            self.mem_map.push((mv_id, mu_opt));
+        }
+    }
+
+    fn prealloc_past_sampled(&mut self) {
+        for (si, sn) in self.src.sampled.iter().enumerate() {
+            if sn.kind != SampledKind::Past || sn.depth == 0 {
+                continue;
+            }
+            let vn = self.src.value(sn.out);
+            let w = vn.width;
+            let dual = self.needs_dual(vn.four_state);
+            let dummy = ValueId(0);
+
+            let sv_idx = self.out.sampled.len();
+            let out_v = self.push_value(w, vn.signed, ValueKind::Sampled(sv_idx), vn.name.clone(), sn.loc);
+            self.out.sampled.push(SampledNode {
+                kind: SampledKind::Past,
+                expr: dummy,
+                depth: sn.depth,
+                clock: None,
+                gate: None,
+                out: out_v,
+                loc: sn.loc,
+            });
+
+            let (su_opt, out_u_opt) = if dual {
+                let su_idx = self.out.sampled.len();
+                let u_name = vn.name.as_ref().map(|n| format!("{n}$u"));
+                let out_u = self.push_value(w, false, ValueKind::Sampled(su_idx), u_name, sn.loc);
+                self.out.sampled.push(SampledNode {
+                    kind: SampledKind::Past,
+                    expr: dummy,
+                    depth: sn.depth,
+                    clock: None,
+                    gate: None,
+                    out: out_u,
+                    loc: sn.loc,
+                });
+                (Some(su_idx), Some(out_u))
+            } else {
+                (None, None)
+            };
+            self.deferred_past.push((si, sv_idx, su_opt));
+            self.rails[sn.out.0 as usize] = Some(Rail { v: out_v, u: out_u_opt });
+        }
+    }
+
+    // ---- Pass 1: value lowering
+
+    fn lower_value(&mut self, orig_id: ValueId) -> Rail {
+        let vn = self.src.value(orig_id);
+        let (w, s, four, loc) = (vn.width, vn.signed, vn.four_state, vn.loc);
+        match &vn.kind {
+            ValueKind::Input(pi) => {
+                let inp = &self.src.inputs[*pi];
+                let dual = self.needs_dual(inp.four_state);
+                let v_idx = self.out.inputs.len();
+                let v_name = if dual { format!("{}$v", inp.name) } else { inp.name.clone() };
+                let v_val = self.push_value(w, s, ValueKind::Input(v_idx), Some(v_name.clone()), loc);
+                self.out.inputs.push(PortInput {
+                    name: v_name,
+                    width: w,
+                    signed: s,
+                    four_state: false,
+                    value: v_val,
+                    loc: inp.loc,
+                });
+                let u_opt = if dual {
+                    let u_idx = self.out.inputs.len();
+                    let u_name = format!("{}$u", inp.name);
+                    let u_val = self.push_value(w, false, ValueKind::Input(u_idx), Some(u_name.clone()), loc);
+                    self.out.inputs.push(PortInput {
+                        name: u_name,
+                        width: w,
+                        signed: false,
+                        four_state: false,
+                        value: u_val,
+                        loc: inp.loc,
+                    });
+                    Some(u_val)
+                } else {
+                    None
+                };
+                Rail { v: v_val, u: u_opt }
+            }
+            ValueKind::Const(cv) => {
+                let v_cv = CVal::new(w, s, cv.bits_v());
+                let v_val = self.push_const(v_cv, loc);
+                let u_int = cv.u.trunc(w, false);
+                let u_opt = if u_int.is_zero() { None } else { Some(self.push_const(CVal::new(w, false, u_int), loc)) };
+                Rail { v: v_val, u: u_opt }
+            }
+            ValueKind::StateOut(_) => unreachable!("pre-allocated in Pass 0"),
+            ValueKind::Undriven(ui) => {
+                let u_slice = &self.src.undriven[*ui];
+                let dual = self.needs_dual(four);
+                let v_idx = self.out.undriven.len();
+                let v_sig = if dual { format!("{}$v", u_slice.signal) } else { u_slice.signal.clone() };
+                let v_val = self.push_value(w, s, ValueKind::Undriven(v_idx), vn.name.clone(), loc);
+                self.out.undriven.push(UndrivenSlice {
+                    signal: v_sig,
+                    hi: u_slice.hi,
+                    lo: u_slice.lo,
+                    value: v_val,
+                    loc: u_slice.loc,
+                    free: u_slice.free,
+                });
+                let u_opt = if !dual {
+                    None
+                } else if u_slice.free == FreeKind::Undriven {
+                    // Plain undriven 4-state signal is guaranteed unknown (`X` or `Z`: `u == all_1`).
+                    Some(self.ones(w, loc))
+                } else {
+                    let u_idx = self.out.undriven.len();
+                    let u_sig = format!("{}$u", u_slice.signal);
+                    let u_val = self.push_value(w, false, ValueKind::Undriven(u_idx), None, loc);
+                    self.out.undriven.push(UndrivenSlice {
+                        signal: u_sig,
+                        hi: u_slice.hi,
+                        lo: u_slice.lo,
+                        value: u_val,
+                        loc: u_slice.loc,
+                        free: u_slice.free,
+                    });
+                    Some(u_val)
+                };
+                Rail { v: v_val, u: u_opt }
+            }
+            ValueKind::MemRead { mem, addr } => {
+                let (mv, mu_opt) = self.mem_map[mem.0 as usize];
+                let ar = self.rail(*addr);
+                let rd_v = self.push_value(w, s, ValueKind::MemRead { mem: mv, addr: ar.v }, None, loc);
+                let rd_u =
+                    mu_opt.map(|mu| self.push_value(w, false, ValueKind::MemRead { mem: mu, addr: ar.v }, None, loc));
+                if let Some(au) = self.any_unk(ar, loc) {
+                    let z = self.zero(w, s, loc);
+                    let ones = self.ones(w, loc);
+                    let out_v = self.mux2(au, z, rd_v, w, s, loc);
+                    let base_u = rd_u.unwrap_or_else(|| self.zero(w, false, loc));
+                    let out_u = self.mux2(au, ones, base_u, w, false, loc);
+                    Rail { v: out_v, u: self.norm_u(out_u) }
+                } else {
+                    Rail { v: rd_v, u: rd_u }
+                }
+            }
+            ValueKind::Sampled(si) => self.lower_sampled(*si, orig_id),
+            ValueKind::Op { op, args } => self.lower_op(orig_id, op, args, w, s, four, loc),
+        }
+    }
+
+    fn lower_sampled(&mut self, si: usize, _orig_id: ValueId) -> Rail {
+        let sn = &self.src.sampled[si];
+        let er = self.rail(sn.expr);
+        let clk = sn.clock.map(|c| ClockSpec { signal: self.rail(c.signal).v, edge: c.edge });
+        let gate = sn.gate.map(|g| self.known_true_1b(self.rail(g), sn.loc));
+        let loc = sn.loc;
+        let ew = self.val_width(er.v);
+        match sn.kind {
+            SampledKind::Sampled => er,
+            SampledKind::Past => {
+                // Only `depth == 0` reaches here (`depth > 0` was pre-allocated).
+                er
+            }
+            SampledKind::Rose | SampledKind::Fell => {
+                if er.u.is_none() {
+                    let idx = self.out.sampled.len();
+                    let out = self.push_value(1, false, ValueKind::Sampled(idx), None, loc);
+                    self.out.sampled.push(SampledNode {
+                        kind: sn.kind,
+                        expr: er.v,
+                        depth: 1,
+                        clock: clk,
+                        gate,
+                        out,
+                        loc,
+                    });
+                    return Rail { v: out, u: None };
+                }
+                let eu = er.u.expect("checked Some");
+                let lsb_v = self.slice2(er.v, 0, 0, false, loc);
+                let lsb_u = self.slice2(eu, 0, 0, false, loc);
+                let pv_idx = self.out.sampled.len();
+                let pv = self.push_value(1, false, ValueKind::Sampled(pv_idx), None, loc);
+                self.out.sampled.push(SampledNode {
+                    kind: SampledKind::Past,
+                    expr: lsb_v,
+                    depth: 1,
+                    clock: clk,
+                    gate,
+                    out: pv,
+                    loc,
+                });
+                let pu_idx = self.out.sampled.len();
+                let pu = self.push_value(1, false, ValueKind::Sampled(pu_idx), None, loc);
+                self.out.sampled.push(SampledNode {
+                    kind: SampledKind::Past,
+                    expr: lsb_u,
+                    depth: 1,
+                    clock: clk,
+                    gate,
+                    out: pu,
+                    loc,
+                });
+                let not_lu = self.not(lsb_u, loc);
+                let not_pu = self.not(pu, loc);
+                let res = if sn.kind == SampledKind::Rose {
+                    let now_is_1 = self.and(lsb_v, not_lu, loc);
+                    let past_is_1 = self.and(pv, not_pu, loc);
+                    let not_past_1 = self.not(past_is_1, loc);
+                    self.and(not_past_1, now_is_1, loc)
+                } else {
+                    let not_lv = self.not(lsb_v, loc);
+                    let not_pv = self.not(pv, loc);
+                    let now_is_0 = self.and(not_lv, not_lu, loc);
+                    let past_is_0 = self.and(not_pv, not_pu, loc);
+                    let not_past_0 = self.not(past_is_0, loc);
+                    self.and(not_past_0, now_is_0, loc)
+                };
+                Rail { v: res, u: None }
+            }
+            SampledKind::Stable | SampledKind::Changed => {
+                if er.u.is_none() {
+                    let idx = self.out.sampled.len();
+                    let out = self.push_value(1, false, ValueKind::Sampled(idx), None, loc);
+                    self.out.sampled.push(SampledNode {
+                        kind: sn.kind,
+                        expr: er.v,
+                        depth: 1,
+                        clock: clk,
+                        gate,
+                        out,
+                        loc,
+                    });
+                    return Rail { v: out, u: None };
+                }
+                let eu = er.u.expect("checked Some");
+                let pv_idx = self.out.sampled.len();
+                let pv = self.push_value(ew, false, ValueKind::Sampled(pv_idx), None, loc);
+                self.out.sampled.push(SampledNode {
+                    kind: SampledKind::Past,
+                    expr: er.v,
+                    depth: 1,
+                    clock: clk,
+                    gate,
+                    out: pv,
+                    loc,
+                });
+                let pu_idx = self.out.sampled.len();
+                let pu = self.push_value(ew, false, ValueKind::Sampled(pu_idx), None, loc);
+                self.out.sampled.push(SampledNode {
+                    kind: SampledKind::Past,
+                    expr: eu,
+                    depth: 1,
+                    clock: clk,
+                    gate,
+                    out: pu,
+                    loc,
+                });
+                let eq_v = self.eq2(er.v, pv, loc);
+                let eq_u = self.eq2(eu, pu, loc);
+                let stable = self.and(eq_v, eq_u, loc);
+                let res = if sn.kind == SampledKind::Stable { stable } else { self.not(stable, loc) };
+                Rail { v: res, u: None }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_op(
+        &mut self,
+        orig_id: ValueId,
+        op: &NetOp,
+        args: &[ValueId],
+        w: u32,
+        s: bool,
+        four: bool,
+        loc: Loc,
+    ) -> Rail {
+        match op {
+            // ---- Explicit 4-state operators (always lowered to pure 2-state NetOps)
+            NetOp::IsUnknown => {
+                let a = self.rail(args[0]);
+                let res = self.any_unk(a, loc).unwrap_or_else(|| self.zero(1, false, loc));
+                Rail { v: res, u: None }
+            }
+            NetOp::CaseEq | NetOp::CaseNeq => {
+                let a = self.rail(args[0]);
+                let b = self.rail(args[1]);
+                let aw = self.val_width(a.v);
+                let eq_v = self.eq2(a.v, b.v, loc);
+                let eq_u = match (a.u, b.u) {
+                    (None, None) => self.ones(1, loc),
+                    (Some(au), None) => {
+                        let any = self.red_or(au, loc);
+                        self.not(any, loc)
+                    }
+                    (None, Some(bu)) => {
+                        let any = self.red_or(bu, loc);
+                        self.not(any, loc)
+                    }
+                    (Some(au), Some(bu)) => self.eq2(au, bu, loc),
+                };
+                let _ = aw;
+                let same = self.and(eq_v, eq_u, loc);
+                let res = if matches!(op, NetOp::CaseEq) { same } else { self.not(same, loc) };
+                Rail { v: res, u: None }
+            }
+            NetOp::WildEq { rhs } | NetOp::WildNeq { rhs } => {
+                let a = self.rail(args[0]);
+                let aw = self.val_width(a.v);
+                let mask_int = rhs.u.not().trunc(aw, false);
+                let is_eq = matches!(op, NetOp::WildEq { .. });
+                if mask_int.is_zero() {
+                    return Rail { v: if is_eq { self.ones(1, loc) } else { self.zero(1, false, loc) }, u: None };
+                }
+                let rhs_v_int = rhs.bits_v().and(&mask_int);
+                let mask_c = self.push_const(CVal::new(aw, false, mask_int), loc);
+                let rhs_vc = self.push_const(CVal::new(aw, false, rhs_v_int), loc);
+                match a.u {
+                    None => {
+                        let masked = self.and(a.v, mask_c, loc);
+                        let eq = self.eq2(masked, rhs_vc, loc);
+                        let res = if is_eq { eq } else { self.not(eq, loc) };
+                        Rail { v: res, u: None }
+                    }
+                    Some(au) => {
+                        let not_au = self.not(au, loc);
+                        let nonwild_known = self.and(mask_c, not_au, loc);
+                        let diff_bits = self.xor(a.v, rhs_vc, loc);
+                        let diff_known = self.and(diff_bits, nonwild_known, loc);
+                        let any_diff = self.red_or(diff_known, loc);
+                        let unk_nonwild_bits = self.and(au, mask_c, loc);
+                        let lhs_unk = self.red_or(unk_nonwild_bits, loc);
+                        let not_diff = self.not(any_diff, loc);
+                        let res_u = self.and(not_diff, lhs_unk, loc);
+                        let res_v = if is_eq {
+                            let not_unk = self.not(lhs_unk, loc);
+                            self.and(not_diff, not_unk, loc)
+                        } else {
+                            any_diff
+                        };
+                        Rail { v: res_v, u: self.norm_u(res_u) }
+                    }
+                }
+            }
+            NetOp::CastFourState { four_state } => {
+                let a = self.rail(args[0]);
+                if *four_state {
+                    a
+                } else {
+                    match a.u {
+                        None => Rail { v: a.v, u: None },
+                        Some(au) => {
+                            let not_u = self.not(au, loc);
+                            let clean_v = self.and(a.v, not_u, loc);
+                            Rail { v: clean_v, u: None }
+                        }
+                    }
+                }
+            }
+
+            // ---- Bitwise operators (exact IEEE 1800-2023 §11.4.10 word-parallel)
+            NetOp::Not => {
+                let a = self.rail(args[0]);
+                match a.u {
+                    None => Rail { v: self.not(a.v, loc), u: None },
+                    Some(au) => {
+                        let nv = self.not(a.v, loc);
+                        let nu = self.not(au, loc);
+                        let rv = self.and(nv, nu, loc);
+                        Rail { v: rv, u: Some(au) }
+                    }
+                }
+            }
+            NetOp::And => {
+                let a = self.rail(args[0]);
+                let b = self.rail(args[1]);
+                self.bitwise_and4(a, b, w, loc)
+            }
+            NetOp::Or => {
+                let a = self.rail(args[0]);
+                let b = self.rail(args[1]);
+                self.bitwise_or4(a, b, w, loc)
+            }
+            NetOp::Xor | NetOp::Xnor => {
+                let a = self.rail(args[0]);
+                let b = self.rail(args[1]);
+                let raw = if matches!(op, NetOp::Xor) {
+                    self.xor(a.v, b.v, loc)
+                } else {
+                    self.op(NetOp::Xnor, vec![a.v, b.v], w, s, loc)
+                };
+                match (a.u, b.u) {
+                    (None, None) => Rail { v: raw, u: None },
+                    _ => {
+                        let au = self.u_val(a, w, loc);
+                        let bu = self.u_val(b, w, loc);
+                        let ru = self.or(au, bu, loc);
+                        let not_ru = self.not(ru, loc);
+                        let rv = self.and(raw, not_ru, loc);
+                        Rail { v: rv, u: self.norm_u(ru) }
+                    }
+                }
+            }
+
+            // ---- Reduction operators
+            NetOp::RedAnd => {
+                let a = self.rail(args[0]);
+                match a.u {
+                    None => Rail { v: self.op(NetOp::RedAnd, vec![a.v], 1, false, loc), u: None },
+                    Some(au) => {
+                        let nav = self.not(a.v, loc);
+                        let nau = self.not(au, loc);
+                        let known_zeros = self.and(nav, nau, loc);
+                        let any_zero = self.red_or(known_zeros, loc);
+                        let any_u = self.red_or(au, loc);
+                        let not_zero = self.not(any_zero, loc);
+                        let not_u = self.not(any_u, loc);
+                        let rv = self.and(not_zero, not_u, loc);
+                        let ru = self.and(not_zero, any_u, loc);
+                        Rail { v: rv, u: self.norm_u(ru) }
+                    }
+                }
+            }
+            NetOp::RedOr => {
+                let a = self.rail(args[0]);
+                self.bool4(a, loc)
+            }
+            NetOp::RedXor => {
+                let a = self.rail(args[0]);
+                let parity = self.op(NetOp::RedXor, vec![a.v], 1, false, loc);
+                match self.any_unk(a, loc) {
+                    None => Rail { v: parity, u: None },
+                    Some(any_u) => {
+                        let not_u = self.not(any_u, loc);
+                        let rv = self.and(parity, not_u, loc);
+                        Rail { v: rv, u: Some(any_u) }
+                    }
+                }
+            }
+
+            // ---- Logical operators (1-bit)
+            NetOp::LogNot => {
+                let a = self.bool4(self.rail(args[0]), loc);
+                match a.u {
+                    None => Rail { v: self.not(a.v, loc), u: None },
+                    Some(au) => {
+                        let nv = self.not(a.v, loc);
+                        let nu = self.not(au, loc);
+                        let rv = self.and(nv, nu, loc);
+                        Rail { v: rv, u: Some(au) }
+                    }
+                }
+            }
+            NetOp::LogAnd => {
+                let a = self.bool4(self.rail(args[0]), loc);
+                let b = self.bool4(self.rail(args[1]), loc);
+                self.bitwise_and4(a, b, 1, loc)
+            }
+            NetOp::LogOr => {
+                let a = self.bool4(self.rail(args[0]), loc);
+                let b = self.bool4(self.rail(args[1]), loc);
+                self.bitwise_or4(a, b, 1, loc)
+            }
+
+            // ---- Arithmetic operators (any X/Z bit -> all_x)
+            NetOp::Neg => {
+                let a = self.rail(args[0]);
+                let raw = self.op(NetOp::Neg, vec![a.v], w, s, loc);
+                match self.any_unk(a, loc) {
+                    None => Rail { v: raw, u: None },
+                    Some(any_u) => self.gate_all_x(any_u, raw, w, s, loc),
+                }
+            }
+            NetOp::Add | NetOp::Sub | NetOp::Mul => {
+                let a = self.rail(args[0]);
+                let b = self.rail(args[1]);
+                let raw = self.op(op.clone(), vec![a.v, b.v], w, s, loc);
+                match self.either_unk(a, b, loc) {
+                    None => Rail { v: raw, u: None },
+                    Some(any_u) => self.gate_all_x(any_u, raw, w, s, loc),
+                }
+            }
+            NetOp::Pow => {
+                let a = self.rail(args[0]);
+                let b = self.rail(args[1]);
+                match self.either_unk(a, b, loc) {
+                    None => Rail { v: self.op(NetOp::Pow, vec![a.v, b.v], w, s, loc), u: None },
+                    Some(any_u) if self.is_const_ones(any_u) => {
+                        Rail { v: self.zero(w, s, loc), u: Some(self.ones(w, loc)) }
+                    }
+                    Some(any_u) => {
+                        let raw = self.op(NetOp::Pow, vec![a.v, b.v], w, s, loc);
+                        self.gate_all_x(any_u, raw, w, s, loc)
+                    }
+                }
+            }
+            NetOp::UDiv | NetOp::SDiv | NetOp::UMod | NetOp::SMod => {
+                let a = self.rail(args[0]);
+                let b = self.rail(args[1]);
+                let raw = self.op(op.clone(), vec![a.v, b.v], w, s, loc);
+                let any_u = self.either_unk(a, b, loc);
+                if !four && self.cfg.preserve_two_state && any_u.is_none() {
+                    return Rail { v: raw, u: None };
+                }
+                let z = self.zero(w, false, loc);
+                let div_zero = self.eq2(b.v, z, loc);
+                let fail_x = match any_u {
+                    None => div_zero,
+                    Some(u) => self.or(u, div_zero, loc),
+                };
+                self.gate_all_x(fail_x, raw, w, s, loc)
+            }
+
+            // ---- Shifts (unknown shift amount -> all_x; known shift amount shifts both planes)
+            NetOp::Shl | NetOp::LShr | NetOp::AShr => {
+                let a = self.rail(args[0]);
+                let b = self.rail(args[1]);
+                let sh_v = self.op(op.clone(), vec![a.v, b.v], w, s, loc);
+                let sh_u = a.u.map(|au| self.op(op.clone(), vec![au, b.v], w, false, loc));
+                match self.any_unk(b, loc) {
+                    None => Rail { v: sh_v, u: sh_u.and_then(|u| self.norm_u(u)) },
+                    Some(b_unk) => {
+                        let z = self.zero(w, s, loc);
+                        let ones = self.ones(w, loc);
+                        let rv = self.mux2(b_unk, z, sh_v, w, s, loc);
+                        let base_u = sh_u.unwrap_or_else(|| self.zero(w, false, loc));
+                        let ru = self.mux2(b_unk, ones, base_u, w, false, loc);
+                        Rail { v: rv, u: self.norm_u(ru) }
+                    }
+                }
+            }
+
+            // ---- Comparisons (IEEE 1800 §11.4.4 / §11.4.5: any X/Z bit -> 1'bx)
+            NetOp::Eq | NetOp::Neq | NetOp::ULt | NetOp::SLt | NetOp::ULe | NetOp::SLe => {
+                let a = self.rail(args[0]);
+                let b = self.rail(args[1]);
+                let cmp = self.op(op.clone(), vec![a.v, b.v], 1, false, loc);
+                match self.either_unk(a, b, loc) {
+                    None => Rail { v: cmp, u: None },
+                    Some(any_u) => {
+                        let not_u = self.not(any_u, loc);
+                        let rv = self.and(cmp, not_u, loc);
+                        Rail { v: rv, u: Some(any_u) }
+                    }
+                }
+            }
+
+            // ---- Mux (distinguishing ternary `Mux` vs procedural `BranchMux`)
+            NetOp::Mux => self.lower_mux(orig_id, args[0], args[1], args[2], w, s, loc),
+
+            // ---- Structural vector ops (preserve `(v, u)` bit-for-bit, including `Z`)
+            NetOp::Concat => {
+                let parts: Vec<Rail> = args.iter().map(|&id| self.rail(id)).collect();
+                let v_args: Vec<ValueId> = parts.iter().map(|r| r.v).collect();
+                let rv = self.op(NetOp::Concat, v_args, w, s, loc);
+                let any_u = parts.iter().any(|r| r.u.is_some());
+                let ru = if any_u {
+                    let u_args: Vec<ValueId> = parts
+                        .iter()
+                        .map(|&r| {
+                            let pw = self.val_width(r.v);
+                            self.u_val(r, pw, loc)
+                        })
+                        .collect();
+                    Some(self.op(NetOp::Concat, u_args, w, false, loc))
+                } else {
+                    None
+                };
+                Rail { v: rv, u: ru.and_then(|u| self.norm_u(u)) }
+            }
+            NetOp::Slice { hi, lo } => {
+                let a = self.rail(args[0]);
+                let rv = self.slice2(a.v, *hi, *lo, s, loc);
+                let ru = a.u.map(|au| self.slice2(au, *hi, *lo, false, loc)).and_then(|u| self.norm_u(u));
+                Rail { v: rv, u: ru }
+            }
+            NetOp::ZeroExt { width } => {
+                let a = self.rail(args[0]);
+                let rv = self.op(NetOp::ZeroExt { width: *width }, vec![a.v], *width, s, loc);
+                let ru =
+                    a.u.map(|au| self.op(NetOp::ZeroExt { width: *width }, vec![au], *width, false, loc))
+                        .and_then(|u| self.norm_u(u));
+                Rail { v: rv, u: ru }
+            }
+            NetOp::SignExt { width } => {
+                let a = self.rail(args[0]);
+                let rv = self.op(NetOp::SignExt { width: *width }, vec![a.v], *width, s, loc);
+                let ru =
+                    a.u.map(|au| self.op(NetOp::SignExt { width: *width }, vec![au], *width, false, loc))
+                        .and_then(|u| self.norm_u(u));
+                Rail { v: rv, u: ru }
+            }
+
+            // ---- Bit-counting system functions (2-state outputs; only known `1` bits count)
+            NetOp::CountOnes | NetOp::OneHot | NetOp::OneHot0 => {
+                let a = self.rail(args[0]);
+                let known_ones = match a.u {
+                    None => a.v,
+                    Some(au) => {
+                        let nu = self.not(au, loc);
+                        self.and(a.v, nu, loc)
+                    }
+                };
+                let rv = self.op(op.clone(), vec![known_ones], w, s, loc);
+                Rail { v: rv, u: None }
+            }
+        }
+    }
+
+    fn bitwise_and4(&mut self, a: Rail, b: Rail, w: u32, loc: Loc) -> Rail {
+        if a.u.is_none() && b.u.is_none() {
+            return Rail { v: self.and(a.v, b.v, loc), u: None };
+        }
+        let au = self.u_val(a, w, loc);
+        let bu = self.u_val(b, w, loc);
+        let nau = self.not(au, loc);
+        let nbu = self.not(bu, loc);
+        let nav = self.not(a.v, loc);
+        let nbv = self.not(b.v, loc);
+        let a0 = self.and(nav, nau, loc);
+        let b0 = self.and(nbv, nbu, loc);
+        let a1 = self.and(a.v, nau, loc);
+        let b1 = self.and(b.v, nbu, loc);
+        let known_zero = self.or(a0, b0, loc);
+        let known_one = self.and(a1, b1, loc);
+        let known_any = self.or(known_zero, known_one, loc);
+        let ru = self.not(known_any, loc);
+        Rail { v: known_one, u: self.norm_u(ru) }
+    }
+
+    fn bitwise_or4(&mut self, a: Rail, b: Rail, w: u32, loc: Loc) -> Rail {
+        if a.u.is_none() && b.u.is_none() {
+            return Rail { v: self.or(a.v, b.v, loc), u: None };
+        }
+        let au = self.u_val(a, w, loc);
+        let bu = self.u_val(b, w, loc);
+        let nau = self.not(au, loc);
+        let nbu = self.not(bu, loc);
+        let nav = self.not(a.v, loc);
+        let nbv = self.not(b.v, loc);
+        let a0 = self.and(nav, nau, loc);
+        let b0 = self.and(nbv, nbu, loc);
+        let a1 = self.and(a.v, nau, loc);
+        let b1 = self.and(b.v, nbu, loc);
+        let known_one = self.or(a1, b1, loc);
+        let known_zero = self.and(a0, b0, loc);
+        let known_any = self.or(known_one, known_zero, loc);
+        let ru = self.not(known_any, loc);
+        Rail { v: known_one, u: self.norm_u(ru) }
+    }
+
+    fn either_unk(&mut self, a: Rail, b: Rail, loc: Loc) -> Option<ValueId> {
+        match (self.any_unk(a, loc), self.any_unk(b, loc)) {
+            (None, None) => None,
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (Some(x), Some(y)) => {
+                let both = self.or(x, y, loc);
+                self.norm_u(both)
+            }
+        }
+    }
+
+    fn gate_all_x(&mut self, is_x: ValueId, raw_v: ValueId, w: u32, s: bool, loc: Loc) -> Rail {
+        let z = self.zero(w, s, loc);
+        let ones = self.ones(w, loc);
+        let zu = self.zero(w, false, loc);
+        let rv = self.mux2(is_x, z, raw_v, w, s, loc);
+        let ru = self.mux2(is_x, ones, zu, w, false, loc);
+        Rail { v: rv, u: self.norm_u(ru) }
+    }
+
+    /// Evaluates a `case` arm match condition under `TMerge` / `XMerge` X-propagation,
+    /// re-interpreting exact `CaseEq` (emitted by `proc.rs` under default `allow_four_state_ops`)
+    /// using partial-known-bit matching (definite `0` when any known bit disagrees, `X` when
+    /// compatible on all known bits with at least one unknown bit, `1` when all bits known equal).
+    fn lower_case_branch_cond(&mut self, orig_cond: ValueId, loc: Loc) -> Rail {
+        match &self.src.value(orig_cond).kind {
+            ValueKind::Op { op: NetOp::CaseEq, args } if args.len() == 2 => {
+                let a = self.rail(args[0]);
+                let b = self.rail(args[1]);
+                self.case_partial_eq(a, b, loc)
+            }
+            ValueKind::Op { op: NetOp::LogOr | NetOp::Or, args } if args.len() == 2 => {
+                let l = self.lower_case_branch_cond(args[0], loc);
+                let r = self.lower_case_branch_cond(args[1], loc);
+                self.bitwise_or4(l, r, 1, loc)
+            }
+            _ => self.bool4(self.rail(orig_cond), loc),
+        }
+    }
+
+    fn case_partial_eq(&mut self, a: Rail, b: Rail, loc: Loc) -> Rail {
+        let w = self.val_width(a.v);
+        if a.u.is_none() && b.u.is_none() {
+            return Rail { v: self.eq2(a.v, b.v, loc), u: None };
+        }
+        let au = self.u_val(a, w, loc);
+        let bu = self.u_val(b, w, loc);
+        let any_unk_bits = self.or(au, bu, loc);
+        let known_both = self.not(any_unk_bits, loc);
+        let diff = self.xor(a.v, b.v, loc);
+        let diff_known = self.and(diff, known_both, loc);
+        let any_diff = self.red_or(diff_known, loc);
+        let any_unk = self.red_or(any_unk_bits, loc);
+        let not_diff = self.not(any_diff, loc);
+        let not_unk = self.not(any_unk, loc);
+        let rv = self.and(not_diff, not_unk, loc);
+        let ru = self.and(not_diff, any_unk, loc);
+        Rail { v: rv, u: self.norm_u(ru) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_mux(
+        &mut self,
+        orig_id: ValueId,
+        c_orig: ValueId,
+        t_orig: ValueId,
+        e_orig: ValueId,
+        w: u32,
+        s: bool,
+        loc: Loc,
+    ) -> Rail {
+        let branch_info = self.branch_map.get(&orig_id.0).copied();
+        let c = match branch_info {
+            Some(bm) if bm.origin == BranchOrigin::Case && self.cfg.branch_mode != BranchXMode::IeeeOptimistic => {
+                self.lower_case_branch_cond(c_orig, loc)
+            }
+            _ => self.bool4(self.rail(c_orig), loc),
+        };
+        let t = self.rail(t_orig);
+        let e = self.rail(e_orig);
+
+        let eff_mode = match branch_info {
+            Some(_) => self.cfg.branch_mode,
+            // Ternary `c ? t : e`: IEEE 1800-2023 §11.4.11 bitwise T-merge under
+            // `IeeeOptimistic` / `TMerge`, conservative X-merge under `XMerge`.
+            None => match self.cfg.branch_mode {
+                BranchXMode::XMerge => BranchXMode::XMerge,
+                BranchXMode::IeeeOptimistic | BranchXMode::TMerge => BranchXMode::TMerge,
+            },
+        };
+
+        let sel_v = self.mux2(c.v, t.v, e.v, w, s, loc);
+        let sel_u = if t.u.is_none() && e.u.is_none() {
+            None
+        } else {
+            let tu = self.u_val(t, w, loc);
+            let eu = self.u_val(e, w, loc);
+            let mu = self.mux2(c.v, tu, eu, w, false, loc);
+            self.norm_u(mu)
+        };
+
+        let Some(cu) = c.u else {
+            return Rail { v: sel_v, u: sel_u };
+        };
+
+        match eff_mode {
+            BranchXMode::IeeeOptimistic => {
+                // `c.v` is already `known_one`: unknown selector evaluates as false (`else` branch).
+                Rail { v: sel_v, u: sel_u }
+            }
+            BranchXMode::TMerge => {
+                // Bitwise T-merge: `0/0 -> 0`, `1/1 -> 1`, else canonical `X = (0, 1)`.
+                let tu = self.u_val(t, w, loc);
+                let eu = self.u_val(e, w, loc);
+                let u_or = self.or(tu, eu, loc);
+                let diff = self.xor(t.v, e.v, loc);
+                let tm_u = self.or(u_or, diff, loc);
+                let not_tmu = self.not(tm_u, loc);
+                let tm_v = self.and(t.v, not_tmu, loc);
+                let rv = self.mux2(cu, tm_v, sel_v, w, s, loc);
+                let base_u = sel_u.unwrap_or_else(|| self.zero(w, false, loc));
+                let ru = self.mux2(cu, tm_u, base_u, w, false, loc);
+                Rail { v: rv, u: self.norm_u(ru) }
+            }
+            BranchXMode::XMerge => {
+                let z = self.zero(w, s, loc);
+                let ones = self.ones(w, loc);
+                let rv = self.mux2(cu, z, sel_v, w, s, loc);
+                let base_u = sel_u.unwrap_or_else(|| self.zero(w, false, loc));
+                let ru = self.mux2(cu, ones, base_u, w, false, loc);
+                Rail { v: rv, u: self.norm_u(ru) }
+            }
+        }
+    }
+
+    // ---- Pass 2: finish deferred sequential links
+
+    fn finish_states(&mut self) {
+        for (idx, st) in self.src.states.iter().enumerate() {
+            let (sv_id, su_opt) = self.state_map[idx];
+            let clk = st.clock.map(|c| ClockSpec { signal: self.rail(c.signal).v, edge: c.edge });
+            let le = st.latch_enable.map(|e| self.known_true_1b(self.rail(e), st.loc));
+            let next_r = self.rail(st.next);
+            let next_u = self.u_val(next_r, st.width, st.loc);
+
+            let (ar_v, ar_u) = match st.async_reset {
+                None => (None, None),
+                Some(ar) => {
+                    let sig_r = self.rail(ar.signal);
+                    let val_r = self.rail(ar.value);
+                    let (rst_sig, active_high) = match sig_r.u {
+                        None => (sig_r.v, ar.active_high),
+                        Some(su) => {
+                            let not_su = self.not(su, st.loc);
+                            let active = if ar.active_high {
+                                self.and(sig_r.v, not_su, st.loc)
+                            } else {
+                                let nv = self.not(sig_r.v, st.loc);
+                                self.and(nv, not_su, st.loc)
+                            };
+                            (active, true)
+                        }
+                    };
+                    let val_u = self.u_val(val_r, st.width, st.loc);
+                    (
+                        Some(AsyncReset { signal: rst_sig, active_high, value: val_r.v }),
+                        Some(AsyncReset { signal: rst_sig, active_high, value: val_u }),
+                    )
+                }
+            };
+
+            {
+                let sv = &mut self.out.states[sv_id.0 as usize];
+                sv.clock = clk;
+                sv.async_reset = ar_v;
+                sv.latch_enable = le;
+                sv.next = next_r.v;
+            }
+            if let Some(su_id) = su_opt {
+                let su = &mut self.out.states[su_id.0 as usize];
+                su.clock = clk;
+                su.async_reset = ar_u;
+                su.latch_enable = le;
+                su.next = next_u;
+            }
+        }
+    }
+
+    fn finish_memories(&mut self) {
+        for (idx, mem) in self.src.memories.iter().enumerate() {
+            let (mv_id, mu_opt) = self.mem_map[idx];
+            let mut v_writes = Vec::with_capacity(mem.writes.len());
+            let mut u_writes = Vec::with_capacity(mem.writes.len());
+            for wp in &mem.writes {
+                let clk = wp.clock.map(|c| ClockSpec { signal: self.rail(c.signal).v, edge: c.edge });
+                let ar = self.rail(wp.addr);
+                let dr = self.rail(wp.data);
+                let en_known = self.known_true_1b(self.rail(wp.enable), wp.loc);
+                let eff_en = match self.any_unk(ar, wp.loc) {
+                    None => en_known,
+                    Some(au) => {
+                        let not_au = self.not(au, wp.loc);
+                        self.and(en_known, not_au, wp.loc)
+                    }
+                };
+                v_writes.push(MemWritePort { clock: clk, addr: ar.v, data: dr.v, enable: eff_en, loc: wp.loc });
+                if mu_opt.is_some() {
+                    let du = self.u_val(dr, mem.width, wp.loc);
+                    u_writes.push(MemWritePort { clock: clk, addr: ar.v, data: du, enable: eff_en, loc: wp.loc });
+                }
+            }
+            self.out.memories[mv_id.0 as usize].writes = v_writes;
+            if let Some(mu_id) = mu_opt {
+                self.out.memories[mu_id.0 as usize].writes = u_writes;
+            }
+        }
+    }
+
+    fn finish_past_sampled(&mut self) {
+        let items = std::mem::take(&mut self.deferred_past);
+        for (orig_si, sv_idx, su_opt) in items {
+            let sn = &self.src.sampled[orig_si];
+            let er = self.rail(sn.expr);
+            let ew = self.val_width(er.v);
+            let clk = sn.clock.map(|c| ClockSpec { signal: self.rail(c.signal).v, edge: c.edge });
+            let gate = sn.gate.map(|g| self.known_true_1b(self.rail(g), sn.loc));
+            self.out.sampled[sv_idx].expr = er.v;
+            self.out.sampled[sv_idx].clock = clk;
+            self.out.sampled[sv_idx].gate = gate;
+            if let Some(su_idx) = su_opt {
+                let eu = self.u_val(er, ew, sn.loc);
+                self.out.sampled[su_idx].expr = eu;
+                self.out.sampled[su_idx].clock = clk;
+                self.out.sampled[su_idx].gate = gate;
+            }
+        }
+    }
+
+    // ---- Pass 3: top-level tables
+
+    fn lower_outputs(&mut self) {
+        for o in &self.src.outputs {
+            let r = self.rail(o.value);
+            if !self.needs_dual(o.four_state) {
+                self.out.outputs.push(PortOutput {
+                    name: o.name.clone(),
+                    width: o.width,
+                    signed: o.signed,
+                    four_state: false,
+                    value: r.v,
+                    loc: o.loc,
+                });
+            } else {
+                let uv = self.u_val(r, o.width, o.loc);
+                self.out.outputs.push(PortOutput {
+                    name: format!("{}$v", o.name),
+                    width: o.width,
+                    signed: o.signed,
+                    four_state: false,
+                    value: r.v,
+                    loc: o.loc,
+                });
+                self.out.outputs.push(PortOutput {
+                    name: format!("{}$u", o.name),
+                    width: o.width,
+                    signed: false,
+                    four_state: false,
+                    value: uv,
+                    loc: o.loc,
+                });
+            }
+        }
+    }
+
+    fn lower_checks(&mut self) {
+        for c in &self.src.checks {
+            let en = self.known_true_1b(self.rail(c.enable), c.loc);
+            let ex = self.known_true_1b(self.rail(c.expr), c.loc);
+            let clk = c.clock.map(|k| ClockSpec { signal: self.rail(k.signal).v, edge: k.edge });
+            self.out.checks.push(Check {
+                kind: c.kind,
+                label: c.label.clone(),
+                immediate: c.immediate,
+                enable: en,
+                expr: ex,
+                clock: clk,
+                loc: c.loc,
+            });
+        }
+    }
+
+    fn lower_liveness(&mut self) {
+        for l in &self.src.liveness {
+            let sig = self.known_true_1b(self.rail(l.signal), l.loc);
+            let clk = ClockSpec { signal: self.rail(l.clock.signal).v, edge: l.clock.edge };
+            self.out.liveness.push(Liveness {
+                label: l.label.clone(),
+                assume: l.assume,
+                signal: sig,
+                clock: clk,
+                loc: l.loc,
+            });
+        }
+    }
+
+    fn lower_traces(&mut self) {
+        for tr in &self.src.traces {
+            let r = self.rail(tr.value);
+            if !self.needs_dual(tr.four_state) {
+                self.out.traces.push(TraceSignal {
+                    name: tr.name.clone(),
+                    width: tr.width,
+                    signed: tr.signed,
+                    four_state: false,
+                    value: r.v,
+                    loc: tr.loc,
+                });
+            } else {
+                let uv = self.u_val(r, tr.width, tr.loc);
+                self.out.traces.push(TraceSignal {
+                    name: format!("{}$v", tr.name),
+                    width: tr.width,
+                    signed: tr.signed,
+                    four_state: false,
+                    value: r.v,
+                    loc: tr.loc,
+                });
+                self.out.traces.push(TraceSignal {
+                    name: format!("{}$u", tr.name),
+                    width: tr.width,
+                    signed: false,
+                    four_state: false,
+                    value: uv,
+                    loc: tr.loc,
+                });
+            }
+        }
+        for tw in &self.src.table_words {
+            let r = self.rail(tw.value);
+            if !self.needs_dual(tw.four_state) {
+                self.out.table_words.push(TraceSignal {
+                    name: tw.name.clone(),
+                    width: tw.width,
+                    signed: tw.signed,
+                    four_state: false,
+                    value: r.v,
+                    loc: tw.loc,
+                });
+            } else {
+                let uv = self.u_val(r, tw.width, tw.loc);
+                self.out.table_words.push(TraceSignal {
+                    name: format!("{}$v", tw.name),
+                    width: tw.width,
+                    signed: tw.signed,
+                    four_state: false,
+                    value: r.v,
+                    loc: tw.loc,
+                });
+                self.out.table_words.push(TraceSignal {
+                    name: format!("{}$u", tw.name),
+                    width: tw.width,
+                    signed: false,
+                    four_state: false,
+                    value: uv,
+                    loc: tw.loc,
+                });
+            }
+        }
+    }
+
+    fn lower_tristates(&mut self) {
+        for tb in &self.src.tristate_buses {
+            self.out.tristate_buses.push(TristateBus {
+                signal: tb.signal.clone(),
+                full_width: tb.full_width,
+                hi: tb.hi,
+                lo: tb.lo,
+                any_enable: self.rail(tb.any_enable).v,
+                conflict: tb.conflict.map(|c| self.rail(c).v),
+                has_pull: tb.has_pull,
+                is_top_inout: tb.is_top_inout,
+                loc: tb.loc,
+            });
+        }
+    }
+
+    fn lower_sva_and_symbols(&mut self) {
+        for (i, pv) in self.src.prop_expr_values.iter().enumerate() {
+            self.out.prop_expr_values[i] = pv.map(|v| self.rail(v).v);
+        }
+        for (i, pe) in self.src.property_enables.iter().enumerate() {
+            self.out.property_enables[i] = pe.map(|v| self.known_true_1b(self.rail(v), Loc::default()));
+        }
+        for &(sym, val) in &self.src.symbol_values {
+            self.out.symbol_values.push((sym, self.rail(val).v));
+        }
+    }
+}

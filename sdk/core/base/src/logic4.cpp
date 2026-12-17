@@ -1,9 +1,11 @@
 #include "sv/base/logic4.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cstring>
+#include <optional>
 
 namespace sv {
 
@@ -209,6 +211,37 @@ bool Logic4::HasZ() const noexcept {
     }
   }
   return false;
+}
+
+uint32_t Logic4::UnknownBitCount() const noexcept {
+  const uint32_t* xz = XzData();
+  uint32_t count = 0u;
+  for (uint32_t i = 0; i < word_count_; ++i) {
+    const uint32_t mask = (i + 1u == word_count_) ? TopWordMask(width_) : 0xFFFF'FFFFu;
+    count += static_cast<uint32_t>(std::popcount(xz[i] & mask));
+  }
+  return count;
+}
+
+bool Logic4::MatchesKnownBits(int64_t val) const noexcept {
+  const auto uval = static_cast<uint64_t>(val);
+  const uint32_t hi_fill = (signed_ && val < 0) ? 0xFFFF'FFFFu : 0u;
+  const uint32_t* v = ValData();
+  const uint32_t* x = XzData();
+  for (uint32_t i = 0; i < word_count_; ++i) {
+    uint32_t expected = hi_fill;
+    if (i == 0u) {
+      expected = static_cast<uint32_t>(uval & 0xFFFF'FFFFu);
+    } else if (i == 1u) {
+      expected = static_cast<uint32_t>(uval >> 32u);
+    }
+    const uint32_t mask = (i + 1u == word_count_) ? TopWordMask(width_) : 0xFFFF'FFFFu;
+    const uint32_t known = (~x[i]) & mask;
+    if (((v[i] ^ expected) & known) != 0u) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::optional<uint64_t> Logic4::ToU64() const noexcept {
@@ -611,6 +644,44 @@ Logic4 Logic4::ResolveTri(std::span<const Logic4> drivers, uint32_t width, NetKi
 
     out_val[i] = pure_one | undriven_val;
     out_xz[i] = conflict | undriven_xz;
+  }
+  out.MaskTop();
+  return out;
+}
+
+Logic4 Logic4::TMerge(const Logic4& lhs, const Logic4& rhs) {
+  const uint32_t w = std::max(lhs.width_, rhs.width_);
+  const bool s = lhs.signed_ && rhs.signed_;
+  Logic4 out(w, s);
+  const uint32_t wc = out.word_count_;
+  uint32_t* dst_v = out.ValDataMut();
+  uint32_t* dst_x = out.XzDataMut();
+
+  auto run_loop = [&](const uint32_t* av, const uint32_t* ax, const uint32_t* bv,
+                      const uint32_t* bx) {
+    for (uint32_t i = 0; i < wc; ++i) {
+      const uint32_t unk = ax[i] | bx[i] | (av[i] ^ bv[i]);
+      dst_v[i] = av[i] & bv[i] & ~unk;
+      dst_x[i] = unk;
+    }
+  };
+
+  if (lhs.width_ == rhs.width_) {
+    run_loop(lhs.ValData(), lhs.XzData(), rhs.ValData(), rhs.XzData());
+  } else {
+    std::optional<Logic4> a_owned;
+    std::optional<Logic4> b_owned;
+    const Logic4* a = &lhs;
+    const Logic4* b = &rhs;
+    if (lhs.width_ != w) {
+      a_owned = lhs.Resize(w, s);
+      a = &*a_owned;
+    }
+    if (rhs.width_ != w) {
+      b_owned = rhs.Resize(w, s);
+      b = &*b_owned;
+    }
+    run_loop(a->ValData(), a->XzData(), b->ValData(), b->XzData());
   }
   out.MaskTop();
   return out;

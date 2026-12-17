@@ -94,6 +94,38 @@ pub enum Fail {
     Rejected(String),
 }
 
+/// One emitted Btor2 node representing an X source in [`XSourceManifest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Btor2XSource {
+    /// Emitted Btor2 node ID (`1`-based).
+    pub node: u32,
+    /// Exact emitted Btor2 symbol name.
+    pub symbol: String,
+    /// Bit width of the Btor2 node.
+    pub width: u32,
+}
+
+/// Structured manifest of X sources emitted into [`Model::btor2`], letting downstream tools
+/// identify uninitialized states, free constant-X inputs, and plain undriven inputs without
+/// fragile name-pattern matching.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct XSourceManifest {
+    /// Uninitialized Btor2 `state` nodes (registers and latches with no known `init`).
+    pub uninit_states: Vec<Btor2XSource>,
+    /// Free Btor2 `input` nodes synthesized for `x`/`z` bits in constants (`<prefix>_x_<n>`).
+    pub x_const_inputs: Vec<Btor2XSource>,
+    /// Free Btor2 `input` nodes synthesized for plain undriven slices (`<sig>_undriven`).
+    pub undriven_inputs: Vec<Btor2XSource>,
+}
+
+impl XSourceManifest {
+    /// Returns `true` when the emitted Btor2 model has no uninitialized states, X-constant inputs,
+    /// or plain undriven inputs.
+    pub fn is_empty(&self) -> bool {
+        self.uninit_states.is_empty() && self.x_const_inputs.is_empty() && self.undriven_inputs.is_empty()
+    }
+}
+
 /// The written model, and notes for the log.
 #[derive(Debug, Clone)]
 pub struct Model {
@@ -106,6 +138,15 @@ pub struct Model {
     /// [`Options::both_edges`] alone) for a design on both edges or on several clocks. A
     /// depth an engine reports is in model steps.
     pub steps_per_cycle: u32,
+    /// Structured manifest of uninitialized states, X-constant inputs, and undriven inputs emitted in [`Self::btor2`].
+    pub x_sources: XSourceManifest,
+}
+
+impl Model {
+    /// Returns the structured [`XSourceManifest`] for this Btor2 model.
+    pub fn x_source_manifest(&self) -> &XSourceManifest {
+        &self.x_sources
+    }
 }
 
 /// How to write the model.
@@ -221,7 +262,7 @@ pub fn write(nl: &Netlist, options: &Options) -> Result<Model, Fail> {
     w.computed = computed.into_iter().collect();
     w.run(options.trace_outputs)?;
     let steps_per_cycle = w.waves.iter().map(|c| 2 * c.half_period).min().unwrap_or(1);
-    Ok(Model { btor2: w.text, notes: w.notes, steps_per_cycle })
+    Ok(Model { btor2: w.text, notes: w.notes, steps_per_cycle, x_sources: w.x_sources })
 }
 
 /// Longest run of model steps after which the declared clocks' waves may repeat.
@@ -285,6 +326,10 @@ struct Writer<'n> {
     names: HashMap<String, u32>,
     /// Free inputs made for X and Z constant bits so far.
     unknowns: u32,
+    /// Emitted symbol name per Btor2 node ID (for states and inputs).
+    node_symbols: HashMap<u32, String>,
+    /// Structured manifest of emitted X sources.
+    x_sources: XSourceManifest,
 }
 
 fn unsupported<T>(s: impl Into<String>) -> Result<T, Fail> {
@@ -348,6 +393,8 @@ impl<'n> Writer<'n> {
             latches: 0,
             names: HashMap::new(),
             unknowns: 0,
+            node_symbols: HashMap::new(),
+            x_sources: XSourceManifest::default(),
         }
     }
 
@@ -616,11 +663,13 @@ impl<'n> Writer<'n> {
             return rejected(format!("register {name}: its clock is computed from its own value within a step"));
         }
         let n = self.computed_regs.len();
-        let before = self.state(w, &format!("{}_reg_{n}", self.opts.name_prefix));
+        let (before, before_sym) = self.state_named(w, &format!("{}_reg_{n}", self.opts.name_prefix));
         if let Some(init) = self.init_bits(st) {
             let c = self.konst(init);
             let srt = self.sort(w);
             self.line(format!("init {srt} {before} {c}"));
+        } else {
+            self.x_sources.uninit_states.push(Btor2XSource { node: before, symbol: before_sym, width: w });
         }
         let data = self.state(w, &format!("{}_data_{n}", self.opts.name_prefix));
         let edge = self.computed_edge(clock)?;
@@ -771,14 +820,26 @@ impl<'n> Writer<'n> {
         id
     }
 
-    fn input(&mut self, w: u32, name: &str) -> u32 {
+    fn input_named(&mut self, w: u32, name: &str) -> (u32, String) {
         let name = self.unique(name);
-        self.op("input", w, &[], &name)
+        let id = self.op("input", w, &[], &name);
+        self.node_symbols.insert(id, name.clone());
+        (id, name)
+    }
+
+    fn input(&mut self, w: u32, name: &str) -> u32 {
+        self.input_named(w, name).0
+    }
+
+    fn state_named(&mut self, w: u32, name: &str) -> (u32, String) {
+        let name = self.unique(name);
+        let id = self.op("state", w, &[], &name);
+        self.node_symbols.insert(id, name.clone());
+        (id, name)
     }
 
     fn state(&mut self, w: u32, name: &str) -> u32 {
-        let name = self.unique(name);
-        self.op("state", w, &[], &name)
+        self.state_named(w, name).0
     }
 
     fn konst(&mut self, bits: String) -> u32 {
@@ -849,7 +910,8 @@ impl<'n> Writer<'n> {
         }
         let k = self.unknowns;
         self.unknowns += 1;
-        let free = self.input(w, &format!("{}_x_{k}", self.opts.name_prefix));
+        let (free, free_sym) = self.input_named(w, &format!("{}_x_{k}", self.opts.name_prefix));
+        self.x_sources.x_const_inputs.push(Btor2XSource { node: free, symbol: free_sym, width: w });
         if !mask.contains('0') {
             return free;
         }
@@ -903,7 +965,11 @@ impl<'n> Writer<'n> {
                     // A cut point (`stopat`): free on every step, under
                     // the signal's own name.
                     FreeKind::AnySeq | FreeKind::Cut => self.input(w, &base),
-                    FreeKind::Undriven => self.input(w, &format!("{base}_undriven")),
+                    FreeKind::Undriven => {
+                        let (id, sym) = self.input_named(w, &format!("{base}_undriven"));
+                        self.x_sources.undriven_inputs.push(Btor2XSource { node: id, symbol: sym, width: w });
+                        id
+                    }
                 }
             }
             ValueKind::Const(c) => self.constant(c, w),
@@ -1108,12 +1174,14 @@ impl<'n> Writer<'n> {
                 "latch {name}: its value depends on itself within a step (a loop through the open latch, or latches that feed each other)"
             ));
         }
-        let held = self.state(w, &format!("{}_latch_{}", self.opts.name_prefix, self.latches));
+        let (held, held_sym) = self.state_named(w, &format!("{}_latch_{}", self.opts.name_prefix, self.latches));
         self.latches += 1;
         if let Some(init) = self.init_bits(st) {
             let c = self.konst(init);
             let srt = self.sort(w);
             self.line(format!("init {srt} {held} {c}"));
+        } else {
+            self.x_sources.uninit_states.push(Btor2XSource { node: held, symbol: held_sym, width: w });
         }
         let mut keeps = HashMap::new();
         // The data's logic first, operands before users, so that writing it does not recurse
@@ -1407,6 +1475,9 @@ impl<'n> Writer<'n> {
                 let c = self.konst(init);
                 let srt = self.sort(st.width);
                 self.line(format!("init {srt} {s} {c}"));
+            } else {
+                let sym = self.node_symbols.get(&s).cloned().unwrap_or_else(|| symbol(&st.name));
+                self.x_sources.uninit_states.push(Btor2XSource { node: s, symbol: sym, width: st.width });
             }
             let mut n = self.value(st.next)?;
             if let Some(f) = self.fire(st.clock) {

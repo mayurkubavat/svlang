@@ -20,10 +20,10 @@ const MOCK: &str = "class uvm_object; function new(string name = \"\"); endfunct
 #[test]
 fn rules_have_unique_ids() {
     let r = rules();
-    assert_eq!(r.len(), 446);
+    assert_eq!(r.len(), 449);
     let mut ids: Vec<_> = r.iter().map(|r| r.id).collect();
     ids.dedup();
-    assert_eq!(ids.len(), 446);
+    assert_eq!(ids.len(), 449);
 }
 
 #[test]
@@ -1227,8 +1227,18 @@ fn all_native_rule_fixtures_pass() {
 #[test]
 fn formal_ready_preset_and_guideline_selector_work() {
     let keep = svlang_lint::rule_selection(Some("formal-ready"), false).unwrap();
-    for id in ["SVA-FPV-001", "SVA-FPV-002", "SVA-FPV-003", "SVA-FPV-004", "SVA-FPV-005", "SVA-PRP-007", "RTL-CDC-001"]
-    {
+    for id in [
+        "SVA-FPV-001",
+        "SVA-FPV-002",
+        "SVA-FPV-003",
+        "SVA-FPV-004",
+        "SVA-FPV-005",
+        "SVA-PRP-007",
+        "RTL-CDC-001",
+        "RTL-DAT-007",
+        "RTL-DAT-008",
+        "RTL-DAT-009",
+    ] {
         assert!(keep(id), "expected {id} in formal-ready preset");
     }
     assert!(!keep("UVM-NAM-003"));
@@ -1459,4 +1469,61 @@ endclass : derived_obj
         matches!(r, "SVL-STY-104" | "SVL-OOP-001" | "SVL-OOP-004" | "RTL-DAT-001")
     });
     assert!(found.is_empty(), "macro expansions should not fire style/OOP/case FPs: {found:?}");
+}
+
+#[test]
+fn rtl_x_optimism_rules_edge_cases() {
+    // RTL-DAT-007: 4-state literal with 'x -> 2-state flags, while 2-state / 2-state and class code do not.
+    let src7 = "\
+module m_x (input logic [3:0] a, output logic [3:0] y);
+  bit [3:0] b, c;
+  int       p, q, r;
+  assign b = 4'b10xx;
+  always_comb begin
+    c = a;
+    r = p / q;
+    q = p + 1;
+  end
+  assign y = b ^ c ^ r[3:0];
+endmodule
+class helper;
+  bit [3:0] x;
+  function void set(logic [3:0] v); x = v; endfunction
+endclass
+";
+    assert_eq!(rule_lines(src7, "RTL-DAT-007"), vec![4, 6]);
+
+    // RTL-DAT-008: package localparam wildcard is constant; bit-select on a signal is variable.
+    let src8 = "\
+package dec_pkg;
+  localparam logic [3:0] P_MASK = 4'b10??;
+endpackage
+module m_casez (input logic [3:0] sel, input logic [1:0] req, output logic y);
+  always_comb begin
+    casez (sel)
+      dec_pkg::P_MASK: y = 1'b1;
+      {2'b00, req}:    y = 1'b0;
+      default:         y = 1'b0;
+    endcase
+  end
+endmodule
+";
+    assert_eq!(rule_lines(src8, "RTL-DAT-008"), vec![8]);
+
+    // RTL-DAT-009: ANSI inherited port type (`input bit a, b`) and non-ANSI port (`output int z;`).
+    let src9 = "\
+module m_ansi (
+  input  bit a, b,
+  input  logic c,
+  output logic y
+);
+  assign y = a ^ b ^ c;
+endmodule
+module m_non_ansi (x, z);
+  input  logic x;
+  output int   z;
+  assign z = {31'b0, bit'(x)};
+endmodule
+";
+    assert_eq!(rule_lines(src9, "RTL-DAT-009"), vec![2, 2, 10]);
 }

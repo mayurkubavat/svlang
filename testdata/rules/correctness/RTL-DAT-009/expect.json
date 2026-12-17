@@ -1,0 +1,20 @@
+{
+  "bad.sv": [
+    {
+      "rule": "RTL-DAT-009",
+      "line": 9
+    },
+    {
+      "rule": "RTL-DAT-009",
+      "line": 10
+    },
+    {
+      "rule": "RTL-DAT-009",
+      "line": 11
+    },
+    {
+      "rule": "RTL-DAT-009",
+      "line": 12
+    }
+  ]
+}

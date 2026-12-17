@@ -17,7 +17,10 @@ use crate::expr_lower::{
     make_oob_obj_val, mux_obj_val, prepare_streaming_unpack_rhs, replace_const_packed_slice, rmw_dynamic_packed_slice,
     ExprLowerer, ObjSlot, ObjVal,
 };
-use crate::ir::{AsyncReset, Check, CheckKind, ClockSpec, Edge, MemWritePort, NetOp, State, StateId, ValueId};
+use crate::ir::{
+    AsyncReset, BranchOrigin, BranchXMode, Check, CheckKind, ClockSpec, DecisionModifier, Edge, MemWritePort, NetOp,
+    State, StateId, ValueId,
+};
 use crate::lower::{own_first_tok, subtree_preorder, DesignLowerer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -762,7 +765,15 @@ impl<'a> DesignLowerer<'a> {
                 }
             };
             let saved_path_cond = sync_ctx.path_cond;
-            let mut merged = self.merge_branch_ctxs(sync_cond, then_ctx, else_ctx, has_else, cond_loc);
+            let mut merged = self.merge_branch_ctxs(
+                sync_cond,
+                then_ctx,
+                else_ctx,
+                has_else,
+                BranchOrigin::If,
+                DecisionModifier::None,
+                cond_loc,
+            );
             merged.path_cond = saved_path_cond;
             sync_ctx = merged;
         }
@@ -1097,12 +1108,25 @@ impl<'a> DesignLowerer<'a> {
     }
 
     fn exec_if_stmt(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx) {
+        self.exec_if_stmt_with_mod(tree_idx, stmt, DecisionModifier::None, ctx);
+    }
+
+    fn exec_if_stmt_with_mod(
+        &mut self,
+        tree_idx: usize,
+        stmt: NodeId,
+        inherited_mod: DecisionModifier,
+        ctx: &mut ProcCtx,
+    ) {
         let t = &self.trees[tree_idx];
+        let own_mod = extract_decision_modifier(t, stmt);
+        let modifier = if own_mod != DecisionModifier::None { own_mod } else { inherited_mod };
         let kids: Vec<NodeId> =
             t.children(stmt).filter(|&c| !matches!(t.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel)).collect();
         let Some(&cond_node) = kids.first() else { return };
         let Some(&then_stmt) = kids.get(1) else { return };
         let else_stmt = top_if_else_stmt(t, stmt, &kids);
+        let else_is_chained_if = else_stmt.is_some_and(|es| t.kind(es) == SyntaxKind::IfStmt);
 
         let loc = self.stmt_loc(tree_idx, cond_node, ctx);
         let Some(cond_val) = self.eval_proc_cond(tree_idx, cond_node, ctx) else { return };
@@ -1113,7 +1137,11 @@ impl<'a> DesignLowerer<'a> {
                 if cc.is_true() {
                     self.exec_stmt(tree_idx, then_stmt, ctx);
                 } else if let Some(es) = else_stmt {
-                    self.exec_stmt(tree_idx, es, ctx);
+                    if else_is_chained_if {
+                        self.exec_if_stmt_with_mod(tree_idx, es, modifier, ctx);
+                    } else {
+                        self.exec_stmt(tree_idx, es, ctx);
+                    }
                 }
                 return;
             }
@@ -1135,11 +1163,16 @@ impl<'a> DesignLowerer<'a> {
         let mut else_ctx = ctx.clone();
         else_ctx.path_cond = else_path;
         if let Some(es) = else_stmt {
-            self.exec_stmt(tree_idx, es, &mut else_ctx);
+            if else_is_chained_if {
+                self.exec_if_stmt_with_mod(tree_idx, es, modifier, &mut else_ctx);
+            } else {
+                self.exec_stmt(tree_idx, es, &mut else_ctx);
+            }
         }
 
         let saved_path_cond = ctx.path_cond;
-        let mut merged = self.merge_branch_ctxs(cond_val, then_ctx, else_ctx, else_stmt.is_some(), loc);
+        let mut merged =
+            self.merge_branch_ctxs(cond_val, then_ctx, else_ctx, else_stmt.is_some(), BranchOrigin::If, modifier, loc);
         merged.path_cond = saved_path_cond;
         *ctx = merged;
     }
@@ -1147,6 +1180,7 @@ impl<'a> DesignLowerer<'a> {
     fn exec_case_stmt(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx) {
         let t = &self.trees[tree_idx];
         let own = own_toks(t, stmt);
+        let modifier = extract_decision_modifier_from_toks(&own);
         if own.contains(&"randcase") || own.contains(&"matches") {
             let loc = self.stmt_loc(tree_idx, stmt, ctx);
             self.builder.unsup(loc, "randcase / pattern-matching case statement is not supported in RTL");
@@ -1286,19 +1320,19 @@ impl<'a> DesignLowerer<'a> {
         let mut accum_ctx = if let Some(def_ctx) = def_ctx_opt {
             let mut acc = def_ctx;
             for (arm_hit, arm_ctx) in evaluated_arms.into_iter().rev() {
-                acc = self.merge_branch_ctxs(arm_hit, arm_ctx, acc, true, loc);
+                acc = self.merge_branch_ctxs(arm_hit, arm_ctx, acc, true, BranchOrigin::Case, modifier, loc);
             }
             acc
         } else if (default_stmt.is_some() || any_constant_exhaustive) && !evaluated_arms.is_empty() {
             let (_, mut acc) = evaluated_arms.pop().expect("non-empty");
             for (arm_hit, arm_ctx) in evaluated_arms.into_iter().rev() {
-                acc = self.merge_branch_ctxs(arm_hit, arm_ctx, acc, true, loc);
+                acc = self.merge_branch_ctxs(arm_hit, arm_ctx, acc, true, BranchOrigin::Case, modifier, loc);
             }
             acc
         } else {
             let mut acc = base_ctx.clone();
             for (arm_hit, arm_ctx) in evaluated_arms.into_iter().rev() {
-                acc = self.merge_branch_ctxs(arm_hit, arm_ctx, acc, false, loc);
+                acc = self.merge_branch_ctxs(arm_hit, arm_ctx, acc, false, BranchOrigin::Case, modifier, loc);
             }
             acc
         };
@@ -1537,7 +1571,8 @@ impl<'a> DesignLowerer<'a> {
         }
 
         // Plain `case` (or `casez`/`casex` in 2-state mode with zero wildcards/unknowns).
-        if !self.config.allow_four_state_ops {
+        let xprop_case = self.config.branch_x_mode != BranchXMode::IeeeOptimistic;
+        if !self.config.allow_four_state_ops && !xprop_case {
             let pat_has_unk = pat_cval.as_ref().is_some_and(|p| !p.known());
             let sel_has_unk = sel_cval_ext.as_ref().is_some_and(|s| !s.known());
             if pat_has_unk || sel_has_unk {
@@ -1553,19 +1588,23 @@ impl<'a> DesignLowerer<'a> {
         let pat_v = self.lower_in_proc(&arena, pat_e, ctx)?.as_packed()?;
         let s_ext = self.builder.resize_val(sel_val, cw, eff_cs, eff_cs, loc);
         let p_ext = self.builder.resize_val(pat_v, cw, eff_cs, eff_cs, loc);
-        let cmp_op = if self.config.allow_four_state_ops { NetOp::CaseEq } else { NetOp::Eq };
-        let out_four = if self.config.allow_four_state_ops { false } else { sf || pf };
+        let use_case_eq = self.config.allow_four_state_ops && !xprop_case;
+        let cmp_op = if use_case_eq { NetOp::CaseEq } else { NetOp::Eq };
+        let out_four = if use_case_eq { false } else { sf || pf };
         let hit = self.builder.alloc_op(cmp_op, vec![s_ext, p_ext], 1, false, out_four, loc);
         let cp = pat_cval.filter(|c| c.known()).map(|val| ConstCasePat::Exact { val, cw, cs: eff_cs });
         Some((hit, cp))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn merge_branch_ctxs(
         &mut self,
         cond: ValueId,
         then_ctx: ProcCtx,
         else_ctx: ProcCtx,
         has_explicit_else: bool,
+        origin: BranchOrigin,
+        modifier: DecisionModifier,
         loc: Loc,
     ) -> ProcCtx {
         let mut merged = else_ctx.clone();
@@ -1611,7 +1650,7 @@ impl<'a> DesignLowerer<'a> {
                     .find(|lb| lb.id == lid)
                     .map(|lb| lb.ty.clone())
                     .unwrap_or(RtlType::Void);
-                let mv = mux_obj_val(&mut self.builder, cond, t_ov, e_ov, &ty, loc);
+                let mv = mux_obj_val(&mut self.builder, cond, t_ov, e_ov, &ty, Some((origin, modifier)), loc);
                 let new_cval = mv.as_packed().and_then(|v| self.builder.const_cval(v).cloned());
                 for lb in merged.local_decls.values_mut() {
                     if lb.id == lid {
@@ -1637,7 +1676,7 @@ impl<'a> DesignLowerer<'a> {
             };
             let t_ov = then_ctx.cur_syms.get(&sid).cloned().unwrap_or_else(|| self.read_slot_obj(&slot, loc));
             let e_ov = else_ctx.cur_syms.get(&sid).cloned().unwrap_or_else(|| self.read_slot_obj(&slot, loc));
-            let mv = mux_obj_val(&mut self.builder, cond, t_ov, e_ov, &ty, loc);
+            let mv = mux_obj_val(&mut self.builder, cond, t_ov, e_ov, &ty, Some((origin, modifier)), loc);
             merged.cur_syms.insert(sid, mv);
         }
 
@@ -1664,10 +1703,12 @@ impl<'a> DesignLowerer<'a> {
             let t_cur = t_sw.map_or(def_v, |x| x.cur_val);
             let e_cur = e_sw.map_or(def_v, |x| x.cur_val);
             let m_cur = self.builder.alloc_op(NetOp::Mux, vec![cond, t_cur, e_cur], w, s, four, loc);
+            self.builder.record_branch_mux(m_cur, origin, modifier, loc);
 
             let t_nxt = t_sw.map_or(def_v, |x| x.next_val);
             let e_nxt = e_sw.map_or(def_v, |x| x.next_val);
             let m_nxt = self.builder.alloc_op(NetOp::Mux, vec![cond, t_nxt, e_nxt], w, s, four, loc);
+            self.builder.record_branch_mux(m_nxt, origin, modifier, loc);
 
             let mut ever = vec![false; w as usize];
             let mut def = vec![false; w as usize];
@@ -1821,7 +1862,7 @@ impl<'a> DesignLowerer<'a> {
                         .get(&ret_lid)
                         .cloned()
                         .unwrap_or_else(|| make_oob_obj_val(&mut self.builder, &ret_ty, loc));
-                    let updated = mux_obj_val(&mut self.builder, reach, val, prev, &ret_ty, loc);
+                    let updated = mux_obj_val(&mut self.builder, reach, val, prev, &ret_ty, None, loc);
                     ctx.cur_locals.insert(ret_lid, updated);
                 }
             }
@@ -2413,7 +2454,7 @@ impl<'a> DesignLowerer<'a> {
                             let kc = self.builder.alloc_const(CVal::new(addr_w, false, k as i128), false, loc);
                             let eq = self.builder.alloc_op(NetOp::Eq, vec![addr, kc], 1, false, false, loc);
                             let hit = self.builder.alloc_and1(in_b, eq, loc);
-                            acc = mux_obj_val(&mut self.builder, hit, el, acc, elem_ty, loc);
+                            acc = mux_obj_val(&mut self.builder, hit, el, acc, elem_ty, None, loc);
                         }
                         cur = acc;
                     }
@@ -2917,7 +2958,7 @@ impl<'a> DesignLowerer<'a> {
         loc: Loc,
     ) -> ObjVal {
         let Some(first) = steps.first() else {
-            return mux_obj_val(&mut self.builder, reach, rhs_val, old_obj, cur_ty, loc);
+            return mux_obj_val(&mut self.builder, reach, rhs_val, old_obj, cur_ty, None, loc);
         };
         match (old_obj, first) {
             (ObjVal::Struct(mut fields), LhsStep::StructField(fname)) => {
@@ -3203,6 +3244,22 @@ pub(crate) fn own_toks(t: &Tree, node: NodeId) -> Vec<&str> {
             _ => None,
         })
         .collect()
+}
+
+fn extract_decision_modifier(t: &Tree, stmt: NodeId) -> DecisionModifier {
+    extract_decision_modifier_from_toks(&own_toks(t, stmt))
+}
+
+fn extract_decision_modifier_from_toks(toks: &[&str]) -> DecisionModifier {
+    for &tok in toks {
+        match tok {
+            "unique" => return DecisionModifier::Unique,
+            "unique0" => return DecisionModifier::Unique0,
+            "priority" => return DecisionModifier::Priority,
+            _ => {}
+        }
+    }
+    DecisionModifier::None
 }
 
 fn has_edge_kw(t: &Tree, ev: NodeId) -> bool {

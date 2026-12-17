@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.3 (2026-12-17)
+
+- Bundles `svlang 0.10.3` with static X-optimism lint rules (`RTL-DAT-007` 4-state to 2-state RTL assignments, `RTL-DAT-008` non-constant `casez`/`casex` items, and `RTL-DAT-009` 2-state RTL module ports), plus word-level dual-rail netlist lowering in `sv-netlist` and `sv-btor2`.
+
 ## 0.10.2 (2026-12-16)
 
 - Added a [two-file RTL walkthrough](https://github.com/mayurkubavat/svlang/tree/main/examples/try-svlang) with signal tracing, an intentional latch and a one-line repair. The store listing also shows how to trace a UVM configuration mismatch and spot overly restrictive formal assumptions.

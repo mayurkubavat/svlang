@@ -42,6 +42,45 @@ enum class NetKind : uint8_t {
   kTri1,  ///< Resistive pullup net (`tri1`) — undriven resolves to `1`.
 };
 
+/// Sensitivity edge polarity for IEEE 1800-2023 §9.4.2 event controls.
+enum class EdgeKind : uint8_t {
+  kLevel = 0,
+  kPosedge,
+  kNegedge,
+  kEdge,
+};
+
+/// Evaluates IEEE 1800-2023 §9.4.2 Table 9-2 edge transition semantics on LSB bits.
+///
+/// - `kPosedge`: `0 -> {1, X, Z}` or `{X, Z} -> 1`.
+/// - `kNegedge`: `1 -> {0, X, Z}` or `{X, Z} -> 0`.
+/// - `kEdge`: `kPosedge || kNegedge` (`X -> Z` and `Z -> X` do NOT fire).
+/// - `kLevel`: any value change (`old_lsb != new_lsb`).
+[[nodiscard]] constexpr bool MatchesEdge(EdgeKind edge, Bit4 old_lsb, Bit4 new_lsb) noexcept {
+  const bool is_posedge = (old_lsb == Bit4::kZero && new_lsb != Bit4::kZero) ||
+                          ((old_lsb == Bit4::kX || old_lsb == Bit4::kZ) && new_lsb == Bit4::kOne);
+  const bool is_negedge = (old_lsb == Bit4::kOne && new_lsb != Bit4::kOne) ||
+                          ((old_lsb == Bit4::kX || old_lsb == Bit4::kZ) && new_lsb == Bit4::kZero);
+  switch (edge) {
+    case EdgeKind::kLevel:
+      return old_lsb != new_lsb;
+    case EdgeKind::kPosedge:
+      return is_posedge;
+    case EdgeKind::kNegedge:
+      return is_negedge;
+    case EdgeKind::kEdge:
+      return is_posedge || is_negedge;
+  }
+  return false;
+}
+
+/// True iff `MatchesEdge(edge, old_lsb, new_lsb)` holds and either endpoint is `X` or `Z`.
+[[nodiscard]] constexpr bool IsAmbiguousEdge(EdgeKind edge, Bit4 old_lsb, Bit4 new_lsb) noexcept {
+  const bool has_xz =
+      (old_lsb == Bit4::kX || old_lsb == Bit4::kZ || new_lsb == Bit4::kX || new_lsb == Bit4::kZ);
+  return has_xz && MatchesEdge(edge, old_lsb, new_lsb);
+}
+
 /// Number of 32-bit planar words required to represent `width` bits (minimum 1).
 [[nodiscard]] constexpr size_t WordCount(uint32_t width) noexcept {
   const uint64_t w = width == 0 ? 1ULL : static_cast<uint64_t>(width);
@@ -149,6 +188,11 @@ class Logic4 {
   [[nodiscard]] bool HasZ() const noexcept;
   /// True when any bit is `X` or `Z`.
   [[nodiscard]] bool HasUnknown() const noexcept { return !IsKnown(); }
+  /// Number of unknown (`X` or `Z`) bits where the `xz` plane bit is `1`.
+  [[nodiscard]] uint32_t UnknownBitCount() const noexcept;
+  /// True iff every known (`xz == 0`) bit equals the corresponding bit of `val`
+  /// (sign-extended if `IsSigned()`, zero-extended otherwise, matching `Width()`).
+  [[nodiscard]] bool MatchesKnownBits(int64_t val) const noexcept;
 
   /// Returns `u64` value if fully known and `width <= 64`, otherwise `std::nullopt`.
   [[nodiscard]] std::optional<uint64_t> ToU64() const noexcept;
@@ -172,6 +216,10 @@ class Logic4 {
   /// IEEE 1800-2023 §6.6 word-parallel multi-driver net resolution.
   [[nodiscard]] static Logic4 ResolveTri(std::span<const Logic4> drivers, uint32_t width,
                                          NetKind net_kind);
+  /// Word-parallel bitwise 4-state T-merge: `0/0 -> 0`, `1/1 -> 1`, all other pairs
+  /// (including `Z/Z`, `0/1`, `X/*`) -> `X`. Resizes to `max(lhs.Width(), rhs.Width())`
+  /// with `is_signed = lhs.IsSigned() && rhs.IsSigned()`.
+  [[nodiscard]] static Logic4 TMerge(const Logic4& lhs, const Logic4& rhs);
 
   /// Formats compact SV notation (e.g. `"8'ha5"`, `"4'b101x"`, `"1'bz"`).
   [[nodiscard]] std::string FormatCompactSv() const;

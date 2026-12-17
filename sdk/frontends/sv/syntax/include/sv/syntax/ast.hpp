@@ -28,6 +28,7 @@
 
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
+#include "sv/base/logic4.hpp"
 #include "sv/syntax/preprocessor.hpp"
 
 namespace sv::syntax {
@@ -420,12 +421,7 @@ static_assert(sizeof(Expr) <= 144 + (4 * kExtraStdStringBytes) + (4 * kExtraStdV
 // 3. Event Controls & Statements (IEEE 1800-2023 §9, §10, §12)
 // =============================================================================
 
-enum class EdgeKind : uint8_t {
-  kLevel,
-  kPosedge,
-  kNegedge,
-  kEdge,
-};
+using sv::EdgeKind;
 
 struct EventTerm {
   EdgeKind edge = EdgeKind::kLevel;
