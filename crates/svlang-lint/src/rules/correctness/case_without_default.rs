@@ -6,6 +6,9 @@ use crate::{Severity, Sink};
 
 pub(crate) fn case_without_default(c: &Cst, s: &mut Sink) {
     for (n, kw) in case_statements(c) {
+        if c.tree.tokens[kw as usize].from_macro {
+            continue;
+        }
         if c.tok(n, "default").is_none() {
             s.add(
                 "RTL-DAT-001",

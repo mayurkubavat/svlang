@@ -1396,3 +1396,67 @@ fn svlang_bug_04_unread_class_property_unary_select_and_external() {
         .collect();
     assert_eq!(flagged, vec!["m_dead_local", "m_dead_pub"], "unexpected SVL-DED-005 findings: {found:?}");
 }
+
+#[test]
+fn unwritten_property_skips_event_handles() {
+    let src = "\
+class hb_mock;
+  int fired = 0;
+  int bad_uninit;
+  event ev;
+  static event s_ev;
+  function void start_bg();
+    fork
+      begin
+        @(ev);
+        @(s_ev);
+        fired = fired + bad_uninit;
+      end
+    join_none
+  endfunction : start_bg
+endclass : hb_mock
+";
+    let tree = svlang::syntax::parse_source(src, "ev.sv", Default::default());
+    let d = svlang_model::build(std::slice::from_ref(&tree));
+    let (_, found) = svlang_lint::lint_all(&d, std::slice::from_ref(&tree), |r| r == "SVL-DED-006");
+    let flagged: Vec<&str> = found
+        .iter()
+        .map(|f| f.message.strip_prefix("Class property '").and_then(|s| s.split('\'').next()).unwrap_or(""))
+        .collect();
+    assert_eq!(flagged, vec!["bad_uninit"], "unexpected SVL-DED-006 findings: {found:?}");
+}
+
+#[test]
+fn uvm_macro_expansions_skip_style_oop_and_case_false_positives() {
+    let src = "\
+`define mock_obj_utils(T) \\
+  typedef int type_id; \\
+  static function type_id get_type(); return 0; endfunction \\
+  virtual function string get_type_name(); return `\"T`\"; endfunction \\
+  const static string type_name = `\"T`\";
+`define mock_field_int(F) \\
+  function void __m_uvm_field_automation(int what__); \\
+    case (what__) \\
+      1: void'(F); \\
+    endcase \\
+  endfunction
+
+class base_obj;
+  `mock_obj_utils(base_obj)
+  function void non_virt(); endfunction : non_virt
+endclass : base_obj
+
+class derived_obj extends base_obj;
+  bit [7:0] a;
+  `mock_obj_utils(derived_obj)
+  `mock_field_int(a)
+  function new(); endfunction : new
+endclass : derived_obj
+";
+    let tree = svlang::syntax::parse_source(src, "uvm_macro_fp.sv", Default::default());
+    let d = svlang_model::build(std::slice::from_ref(&tree));
+    let (_, found) = svlang_lint::lint_all(&d, std::slice::from_ref(&tree), |r| {
+        matches!(r, "SVL-STY-104" | "SVL-OOP-001" | "SVL-OOP-004" | "RTL-DAT-001")
+    });
+    assert!(found.is_empty(), "macro expansions should not fire style/OOP/case FPs: {found:?}");
+}

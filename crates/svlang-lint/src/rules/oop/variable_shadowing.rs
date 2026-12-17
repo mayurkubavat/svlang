@@ -41,6 +41,9 @@ pub(crate) fn variable_shadowing(d: &Design, out: &mut Sink) {
         }
         let chain = ancestors(d, cls);
         for p in &cls.properties {
+            if p.loc.expansion.is_some() {
+                continue;
+            }
             for &b in &chain {
                 let base = d.class(b);
                 let Some(shadow) = find_property(base, &p.name) else {
@@ -61,11 +64,14 @@ pub(crate) fn variable_shadowing(d: &Design, out: &mut Sink) {
             }
         }
         for sub in &cls.methods {
-            if sub.is_extern || sub.is_builtin {
+            if sub.is_extern || sub.is_builtin || sub.loc.expansion.is_some() {
                 continue;
             }
             if sub.name != "new" {
                 for a in &sub.arguments {
+                    if a.loc.expansion.is_some() {
+                        continue;
+                    }
                     let Some((cp, owner)) = member(d, cls, &a.name).filter(|m| !sub.is_static || m.0.is_static) else {
                         continue;
                     };
@@ -86,6 +92,9 @@ pub(crate) fn variable_shadowing(d: &Design, out: &mut Sink) {
                 }
             }
             for v in &sub.locals {
+                if v.loc.expansion.is_some() {
+                    continue;
+                }
                 let Some((cp, owner)) = member(d, cls, &v.name).filter(|m| !sub.is_static || m.0.is_static) else {
                     continue;
                 };

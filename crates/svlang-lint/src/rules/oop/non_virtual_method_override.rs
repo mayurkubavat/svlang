@@ -11,7 +11,7 @@ pub(crate) fn non_virtual_method_override(d: &Design, out: &mut Sink) {
         }
         let chain = ancestors(d, cls);
         for sub in &cls.methods {
-            if sub.is_extern || sub.name == "new" || sub.is_builtin {
+            if sub.is_extern || sub.name == "new" || sub.is_builtin || sub.loc.expansion.is_some() {
                 continue;
             }
             for &a in &chain {
@@ -19,7 +19,7 @@ pub(crate) fn non_virtual_method_override(d: &Design, out: &mut Sink) {
                 let Some(bm) = find_method(anc, &sub.name) else {
                     continue;
                 };
-                if bm.is_builtin {
+                if bm.is_builtin || (sub.is_static && bm.is_static) {
                     break;
                 }
                 if !bm.is_virtual {

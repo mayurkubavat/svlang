@@ -190,7 +190,14 @@ Status ValidateNewStmt(const Stmt* s, const EmitConformanceErrorFn& emit_error) 
         } else if constexpr (std::is_same_v<T, WaitStmt>) {
           SV_RETURN_IF_ERROR(ValidateNewExpr(node.cond.get(), false, emit_error));
           SV_RETURN_IF_ERROR(ValidateNewStmt(node.body.get(), emit_error));
+        } else if constexpr (std::is_same_v<T, WaitOrderStmt>) {
+          for (const ExprPtr& ev : node.events) {
+            SV_RETURN_IF_ERROR(ValidateNewExpr(ev.get(), false, emit_error));
+          }
+          SV_RETURN_IF_ERROR(ValidateNewStmt(node.pass_stmt.get(), emit_error));
+          SV_RETURN_IF_ERROR(ValidateNewStmt(node.fail_stmt.get(), emit_error));
         } else if constexpr (std::is_same_v<T, TriggerStmt>) {
+          SV_RETURN_IF_ERROR(ValidateNewExpr(node.delay.get(), false, emit_error));
           SV_RETURN_IF_ERROR(ValidateNewExpr(node.event_expr.get(), false, emit_error));
         } else if constexpr (std::is_same_v<T, CycleDelayStmt>) {
           SV_RETURN_IF_ERROR(ValidateNewExpr(node.cycles.get(), false, emit_error));
@@ -941,6 +948,16 @@ Status ValidateScopeStmt(const Stmt* s, const ScopeCheckCtx& ctx,
         } else if constexpr (std::is_same_v<T, WaitStmt>) {
           SV_RETURN_IF_ERROR(ValidateScopeExpr(node.cond.get(), true, ctx, shadowed, emit_error));
           SV_RETURN_IF_ERROR(ValidateScopeStmt(node.body.get(), ctx, shadowed, emit_error));
+        } else if constexpr (std::is_same_v<T, WaitOrderStmt>) {
+          for (const ExprPtr& ev : node.events) {
+            SV_RETURN_IF_ERROR(ValidateScopeExpr(ev.get(), true, ctx, shadowed, emit_error));
+          }
+          SV_RETURN_IF_ERROR(ValidateScopeStmt(node.pass_stmt.get(), ctx, shadowed, emit_error));
+          SV_RETURN_IF_ERROR(ValidateScopeStmt(node.fail_stmt.get(), ctx, shadowed, emit_error));
+        } else if constexpr (std::is_same_v<T, TriggerStmt>) {
+          SV_RETURN_IF_ERROR(ValidateScopeExpr(node.delay.get(), true, ctx, shadowed, emit_error));
+          SV_RETURN_IF_ERROR(
+              ValidateScopeExpr(node.event_expr.get(), true, ctx, shadowed, emit_error));
         } else if constexpr (std::is_same_v<T, ReturnStmt>) {
           SV_RETURN_IF_ERROR(ValidateScopeExpr(node.value.get(), true, ctx, shadowed, emit_error));
         } else if constexpr (std::is_same_v<T, ImmediateAssertStmt>) {
@@ -1330,7 +1347,8 @@ Status ValidateImplicitStaticStmt(const Stmt* s, bool scope_is_automatic,
                              std::is_same_v<T, WaitStmt> || std::is_same_v<T, CycleDelayStmt>) {
           SV_RETURN_IF_ERROR(
               ValidateImplicitStaticStmt(node.body.get(), scope_is_automatic, emit_error));
-        } else if constexpr (std::is_same_v<T, ImmediateAssertStmt>) {
+        } else if constexpr (std::is_same_v<T, ImmediateAssertStmt> ||
+                             std::is_same_v<T, WaitOrderStmt>) {
           SV_RETURN_IF_ERROR(
               ValidateImplicitStaticStmt(node.pass_stmt.get(), scope_is_automatic, emit_error));
           SV_RETURN_IF_ERROR(
@@ -1802,6 +1820,15 @@ Status ValidateClassMemberAccess(const CompilationUnit& unit, const DesignIndex&
             SV_RETURN_IF_ERROR(self(node.body.get(), ctx, self));
           } else if constexpr (std::is_same_v<T, ReturnStmt>) {
             SV_RETURN_IF_ERROR(walk_expr(node.value.get(), ctx, walk_expr));
+          } else if constexpr (std::is_same_v<T, WaitOrderStmt>) {
+            for (const ExprPtr& ev : node.events) {
+              SV_RETURN_IF_ERROR(walk_expr(ev.get(), ctx, walk_expr));
+            }
+            SV_RETURN_IF_ERROR(self(node.pass_stmt.get(), ctx, self));
+            SV_RETURN_IF_ERROR(self(node.fail_stmt.get(), ctx, self));
+          } else if constexpr (std::is_same_v<T, TriggerStmt>) {
+            SV_RETURN_IF_ERROR(walk_expr(node.delay.get(), ctx, walk_expr));
+            SV_RETURN_IF_ERROR(walk_expr(node.event_expr.get(), ctx, walk_expr));
           } else if constexpr (std::is_same_v<T, ImmediateAssertStmt>) {
             SV_RETURN_IF_ERROR(walk_expr(node.cond.get(), ctx, walk_expr));
             SV_RETURN_IF_ERROR(self(node.pass_stmt.get(), ctx, self));
@@ -2218,7 +2245,8 @@ void CheckShadowedStmtDecls(const Stmt* s, const std::unordered_set<std::string>
                              std::is_same_v<T, DelayStmt> || std::is_same_v<T, EventCtrlStmt> ||
                              std::is_same_v<T, WaitStmt> || std::is_same_v<T, CycleDelayStmt>) {
           CheckShadowedStmtDecls(node.body.get(), mod_sig_names, module_name, emit_warning);
-        } else if constexpr (std::is_same_v<T, ImmediateAssertStmt>) {
+        } else if constexpr (std::is_same_v<T, ImmediateAssertStmt> ||
+                             std::is_same_v<T, WaitOrderStmt>) {
           CheckShadowedStmtDecls(node.pass_stmt.get(), mod_sig_names, module_name, emit_warning);
           CheckShadowedStmtDecls(node.fail_stmt.get(), mod_sig_names, module_name, emit_warning);
         }
@@ -2721,6 +2749,10 @@ Status ValidateInstanceConformanceSemanticsRec(
                                    std::is_same_v<T, WaitStmt> ||
                                    std::is_same_v<T, CycleDelayStmt>) {
                 SV_RETURN_IF_ERROR(self(node.body.get(), shadowed, self));
+              } else if constexpr (std::is_same_v<T, WaitOrderStmt> ||
+                                   std::is_same_v<T, ImmediateAssertStmt>) {
+                SV_RETURN_IF_ERROR(self(node.pass_stmt.get(), shadowed, self));
+                SV_RETURN_IF_ERROR(self(node.fail_stmt.get(), shadowed, self));
               }
               return OkStatus();
             },

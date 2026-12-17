@@ -828,7 +828,8 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
                      static_cast<uint32_t>(f.name.size()),
                      sv::Format("class property '{}' is written but never read", f.name));
           }
-          if (ctx.Enabled("SVL-DED-006") && has_read && !has_write && f.init == nullptr) {
+          if (ctx.Enabled("SVL-DED-006") && has_read && !has_write && f.init == nullptr &&
+              f.type.kind != syntax::BaseTypeKind::kEvent) {
             ctx.Emit("SVL-DED-006", LintSeverity::kWarning, f.loc.line, f.loc.column,
                      static_cast<uint32_t>(f.name.size()),
                      sv::Format("class property '{}' is read but never written", f.name));

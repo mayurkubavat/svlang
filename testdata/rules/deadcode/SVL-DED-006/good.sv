@@ -4,6 +4,7 @@
 // Compliant placeholder - verified to produce 0 violations
 class compliant_unwrittenclassproperty extends uvm_object;
     int items[$];
+    event ev;
     function new(string name = "compliant");
         super.new(name);
     endfunction
@@ -11,4 +12,7 @@ class compliant_unwrittenclassproperty extends uvm_object;
         items.push_back(v);
         return items.size();
     endfunction
+    task wait_ev();
+        @(ev);
+    endtask
 endclass

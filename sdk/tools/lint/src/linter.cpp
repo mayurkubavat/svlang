@@ -255,6 +255,9 @@ void WalkStmtForRules(const Stmt* stmt, ProcessKind proc_kind, bool in_uvm_class
             }
           }
           WalkStmtForRules(node.body.get(), proc_kind, in_uvm_class, filename, opts, out);
+        } else if constexpr (std::is_same_v<T, WaitOrderStmt>) {
+          WalkStmtForRules(node.pass_stmt.get(), proc_kind, in_uvm_class, filename, opts, out);
+          WalkStmtForRules(node.fail_stmt.get(), proc_kind, in_uvm_class, filename, opts, out);
         } else if constexpr (std::is_same_v<T, AssignStmt>) {
           const bool is_nb = (node.kind == AssignKind::kNonBlocking);
           if (proc_kind == ProcessKind::kAlwaysFf && !is_nb && IsRuleEnabled(opts, "RTL-BLK-001")) {

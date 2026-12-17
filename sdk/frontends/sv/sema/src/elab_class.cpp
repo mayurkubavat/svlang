@@ -515,6 +515,15 @@ class SpecDiscoverer {
           } else if constexpr (std::is_same_v<T, WaitStmt>) {
             ScanExpr(node.cond.get(), senv);
             ScanStmt(node.body.get(), senv);
+          } else if constexpr (std::is_same_v<T, WaitOrderStmt>) {
+            for (const ExprPtr& ev : node.events) {
+              ScanExpr(ev.get(), senv);
+            }
+            ScanStmt(node.pass_stmt.get(), senv);
+            ScanStmt(node.fail_stmt.get(), senv);
+          } else if constexpr (std::is_same_v<T, TriggerStmt>) {
+            ScanExpr(node.delay.get(), senv);
+            ScanExpr(node.event_expr.get(), senv);
           } else if constexpr (std::is_same_v<T, ReturnStmt>) {
             ScanExpr(node.value.get(), senv);
           } else if constexpr (std::is_same_v<T, ImmediateAssertStmt>) {

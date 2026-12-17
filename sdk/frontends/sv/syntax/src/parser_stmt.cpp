@@ -48,24 +48,23 @@ Result<StmtPtr> Parser::ParseStmt() {
   if (CheckIdentKw("wait_order") && Peek(1).Is(TokenKind::kLParen)) {
     Advance();  // 'wait_order'
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'wait_order'"));
+    WaitOrderStmt wo;
     if (!Check(TokenKind::kRParen)) {
       do {
         SV_ASSIGN_OR_RETURN(ExprPtr ev, ParseExpr());
-        (void)ev;
+        wo.events.push_back(std::move(ev));
       } while (Match(TokenKind::kComma));
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     if (!Check(TokenKind::kSemicolon) && !Check(TokenKind::kKwElse)) {
-      SV_ASSIGN_OR_RETURN(StmtPtr pass_s, ParseStmt());
-      (void)pass_s;
+      SV_ASSIGN_OR_RETURN(wo.pass_stmt, ParseStmt());
     } else {
       (void)Match(TokenKind::kSemicolon);
     }
     if (Match(TokenKind::kKwElse)) {
-      SV_ASSIGN_OR_RETURN(StmtPtr fail_s, ParseStmt());
-      (void)fail_s;
+      SV_ASSIGN_OR_RETURN(wo.fail_stmt, ParseStmt());
     }
-    return MakeStmt(EmptyStmt{}, start);
+    return MakeStmt(std::move(wo), start);
   }
 
   // IEEE 1800-2023 §16.17 procedural `expect (property_spec) [pass_stmt] [else fail_stmt]`.
@@ -441,12 +440,18 @@ Result<StmtPtr> Parser::ParseStmt() {
                     start);
   }
 
-  // `-> ev;` or `->> ev;`
+  // `-> ev;` or `->> [#delay] ev;` (IEEE 1800-2023 §15.5.1)
   if (Check(TokenKind::kArrow) || Check(TokenKind::kDoubleArrow)) {
     const bool nb = Advance().Is(TokenKind::kDoubleArrow);
+    ExprPtr delay;
+    if (nb && Match(TokenKind::kHash)) {
+      SV_ASSIGN_OR_RETURN(delay, ParseDelayExpr());
+    }
     SV_ASSIGN_OR_RETURN(ExprPtr ev, ParseExpr());
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-    return MakeStmt(TriggerStmt{.non_blocking = nb, .event_expr = std::move(ev)}, start);
+    return MakeStmt(
+        TriggerStmt{.non_blocking = nb, .delay = std::move(delay), .event_expr = std::move(ev)},
+        start);
   }
 
   // `force` / `release` / procedural `assign` / `deassign`

@@ -243,6 +243,15 @@ pub(crate) fn class_properties(c: &Cst, cls: NodeId, unwritten: bool) -> (Vec<(S
                 if c.toks(item).any(|t| matches!(c.text_of(t), "rand" | "randc")) {
                     continue;
                 }
+                if unwritten
+                    && (c.toks(item).any(|t| c.text_of(t) == "event")
+                        || c.tree
+                            .child(item, DataType)
+                            .and_then(|d| c.first_tok(d))
+                            .is_some_and(|t| c.text_of(t) == "event"))
+                {
+                    continue;
+                }
                 for d in kids(c, item) {
                     if c.kind(d) != Declarator {
                         continue;

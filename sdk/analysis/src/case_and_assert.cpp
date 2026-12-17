@@ -110,6 +110,7 @@ using syntax::TypeArgExpr;
 using syntax::UnaryExpr;
 using syntax::UnaryOp;
 using syntax::VarDecl;
+using syntax::WaitOrderStmt;
 using syntax::WaitStmt;
 using syntax::WhileStmt;
 
@@ -1908,8 +1909,17 @@ void WalkStmt(const Stmt* stmt, InstanceContext& ctx) {
             WalkExprForCompare(node.cond.get(), ctx);
           }
           WalkStmt(node.body.get(), ctx);
+        } else if constexpr (std::is_same_v<T, WaitOrderStmt>) {
+          if (run_cmp) {
+            for (const syntax::ExprPtr& ev : node.events) {
+              WalkExprForCompare(ev.get(), ctx);
+            }
+          }
+          WalkStmt(node.pass_stmt.get(), ctx);
+          WalkStmt(node.fail_stmt.get(), ctx);
         } else if constexpr (std::is_same_v<T, TriggerStmt>) {
           if (run_cmp) {
+            WalkExprForCompare(node.delay.get(), ctx);
             WalkExprForCompare(node.event_expr.get(), ctx);
           }
         } else if constexpr (std::is_same_v<T, CycleDelayStmt>) {

@@ -765,6 +765,15 @@ void DefiniteAssignAnalyzer::OnWait(const syntax::WaitStmt& stmt, SourceLoc, Ass
   }
 }
 
+void DefiniteAssignAnalyzer::OnWaitOrder(const syntax::WaitOrderStmt& stmt, SourceLoc,
+                                         AssignState& state) {
+  for (const syntax::ExprPtr& ev : stmt.events) {
+    if (ev != nullptr) {
+      OnExprRead(*ev, state);
+    }
+  }
+}
+
 void DefiniteAssignAnalyzer::OnEventCtrl(const syntax::EventCtrlStmt& stmt, SourceLoc,
                                          AssignState& state) {
   if (!stmt.control.is_star) {
@@ -791,6 +800,9 @@ void DefiniteAssignAnalyzer::OnCycleDelay(const syntax::CycleDelayStmt& stmt, So
 
 void DefiniteAssignAnalyzer::OnTrigger(const syntax::TriggerStmt& stmt, SourceLoc,
                                        AssignState& state) {
+  if (stmt.delay != nullptr) {
+    OnExprRead(*stmt.delay, state);
+  }
   if (stmt.event_expr != nullptr) {
     OnExprRead(*stmt.event_expr, state);
   }

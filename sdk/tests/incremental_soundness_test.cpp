@@ -707,9 +707,21 @@ using namespace sv::syntax;
               .cond = CloneExpr(n.cond.get()),
               .body = CloneStmt(n.body.get()),
           };
+        } else if constexpr (std::is_same_v<T, WaitOrderStmt>) {
+          std::vector<ExprPtr> events;
+          events.reserve(n.events.size());
+          for (const ExprPtr& ev : n.events) {
+            events.push_back(CloneExpr(ev.get()));
+          }
+          return WaitOrderStmt{
+              .events = std::move(events),
+              .pass_stmt = CloneStmt(n.pass_stmt.get()),
+              .fail_stmt = CloneStmt(n.fail_stmt.get()),
+          };
         } else if constexpr (std::is_same_v<T, TriggerStmt>) {
           return TriggerStmt{
               .non_blocking = n.non_blocking,
+              .delay = CloneExpr(n.delay.get()),
               .event_expr = CloneExpr(n.event_expr.get()),
           };
         } else if constexpr (std::is_same_v<T, CycleDelayStmt>) {

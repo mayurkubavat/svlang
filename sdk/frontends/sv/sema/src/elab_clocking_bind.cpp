@@ -455,6 +455,15 @@ class VifSpecScanner {
                                std::is_same_v<T, EventCtrlStmt> ||
                                std::is_same_v<T, CycleDelayStmt> || std::is_same_v<T, WaitStmt>) {
             ScanStmt(node.body.get(), env);
+          } else if constexpr (std::is_same_v<T, WaitOrderStmt>) {
+            for (const ExprPtr& ev : node.events) {
+              ScanExpr(ev.get(), env);
+            }
+            ScanStmt(node.pass_stmt.get(), env);
+            ScanStmt(node.fail_stmt.get(), env);
+          } else if constexpr (std::is_same_v<T, TriggerStmt>) {
+            ScanExpr(node.delay.get(), env);
+            ScanExpr(node.event_expr.get(), env);
           } else if constexpr (std::is_same_v<T, ReturnStmt>) {
             ScanExpr(node.value.get(), env);
           }

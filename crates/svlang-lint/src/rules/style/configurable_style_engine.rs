@@ -159,19 +159,27 @@ fn structural(c: &Cst, s: &mut Sink, style: &Style) {
     }
     for n in c.nodes(ClassDecl) {
         let Some((end, None)) = end_and_label(c, n, &["endclass"]) else { continue };
+        let loc = end_loc(c, end);
+        if loc.expansion.is_some() {
+            continue;
+        }
         let name = c.tree.child(n, Name).map(|x| c.tree.bare_text(x)).unwrap_or_default();
         s.add(
             "SVL-STY-104",
             "MandatoryMatchingEndLabel",
             Severity::Warning,
             format!("Class '{name}' definition lacks matching end label (expected 'endclass : {name}')."),
-            end_loc(c, end),
+            loc,
         )
         .fixes
         .extend(end_label_fix(c, end, &name));
     }
     for (n, _) in routines(c) {
         let Some((end, None)) = end_and_label(c, n, &["endfunction", "endtask"]) else { continue };
+        let loc = end_loc(c, end);
+        if loc.expansion.is_some() {
+            continue;
+        }
         let full = routine_name(c, n);
         let name = full.rsplit("::").next().unwrap_or("").to_string();
         if name.is_empty() {
@@ -183,13 +191,17 @@ fn structural(c: &Cst, s: &mut Sink, style: &Style) {
             "MandatoryMatchingEndLabel",
             Severity::Warning,
             format!("{kind} '{name}' lacks matching end label (expected '{kw} : {name}')."),
-            end_loc(c, end),
+            loc,
         )
         .fixes
         .extend(end_label_fix(c, end, &name));
     }
     for n in c.nodes(InterfaceDecl) {
         let Some((end, None)) = end_and_label(c, n, &["endinterface"]) else { continue };
+        let loc = end_loc(c, end);
+        if loc.expansion.is_some() {
+            continue;
+        }
         let name = c.tree.child(n, Name).map(|x| c.tree.bare_text(x)).unwrap_or_default();
         if name.is_empty() {
             continue;
@@ -199,7 +211,7 @@ fn structural(c: &Cst, s: &mut Sink, style: &Style) {
             "MandatoryMatchingEndLabel",
             Severity::Warning,
             format!("Interface '{name}' lacks matching end label (expected 'endinterface : {name}')."),
-            end_loc(c, end),
+            loc,
         )
         .fixes
         .extend(end_label_fix(c, end, &name));

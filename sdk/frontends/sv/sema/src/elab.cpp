@@ -1835,9 +1835,16 @@ class Elaborator {
           } else if constexpr (std::is_same_v<T, ForStmt> || std::is_same_v<T, ForeachStmt> ||
                                std::is_same_v<T, WhileStmt> || std::is_same_v<T, RepeatStmt> ||
                                std::is_same_v<T, ForeverStmt> || std::is_same_v<T, DelayStmt> ||
-                               std::is_same_v<T, EventCtrlStmt>) {
+                               std::is_same_v<T, EventCtrlStmt> || std::is_same_v<T, WaitStmt> ||
+                               std::is_same_v<T, CycleDelayStmt>) {
             if (node.body != nullptr)
               ScanStmtClassSpecs(*node.body, env);
+          } else if constexpr (std::is_same_v<T, WaitOrderStmt> ||
+                               std::is_same_v<T, ImmediateAssertStmt>) {
+            if (node.pass_stmt != nullptr)
+              ScanStmtClassSpecs(*node.pass_stmt, env);
+            if (node.fail_stmt != nullptr)
+              ScanStmtClassSpecs(*node.fail_stmt, env);
           }
         },
         s.node);
@@ -2254,7 +2261,8 @@ class Elaborator {
                                std::is_same_v<T, EventCtrlStmt> ||
                                std::is_same_v<T, CycleDelayStmt> || std::is_same_v<T, WaitStmt>) {
             SV_RETURN_IF_ERROR(ValidateStmtSemantics(node.body.get(), const_vars, ro_loop_vars));
-          } else if constexpr (std::is_same_v<T, ImmediateAssertStmt>) {
+          } else if constexpr (std::is_same_v<T, ImmediateAssertStmt> ||
+                               std::is_same_v<T, WaitOrderStmt>) {
             SV_RETURN_IF_ERROR(
                 ValidateStmtSemantics(node.pass_stmt.get(), const_vars, ro_loop_vars));
             SV_RETURN_IF_ERROR(

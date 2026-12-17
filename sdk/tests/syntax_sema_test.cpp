@@ -3045,6 +3045,128 @@ endmodule
   }
 }
 
+void TestWaitOrderAndDelayedTriggerAst() {
+  // 1. wait_order with pass & fail action statements, wait_order with null action,
+  //    and non-blocking event triggers with and without #delay (IEEE 1800-2023 §15.5.1, §15.5.4).
+  {
+    const std::string src = R"sv(
+module m;
+  event a, b, c, ev;
+  int ok, bad;
+  initial begin
+    wait_order(a, b, c) ok = 1; else bad = 1;
+    wait_order(a, b);
+    ->> #5 ev;
+    ->> ev;
+    -> ev;
+  end
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto unit = sv::syntax::ParseSourceString(sm, "wait_order_trigger.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      const sv::syntax::BlockStmt* blk = nullptr;
+      for (const sv::syntax::ModuleDecl& mod : unit->modules) {
+        for (const sv::syntax::ModuleItem& item : mod.items) {
+          if (const auto* proc = std::get_if<sv::syntax::ProcessDecl>(&item.node);
+              proc != nullptr && proc->body != nullptr) {
+            blk = std::get_if<sv::syntax::BlockStmt>(&proc->body->node);
+          }
+        }
+      }
+      EXPECT_TRUE(blk != nullptr);
+      if (blk != nullptr) {
+        EXPECT_TRUE(blk->stmts.size() == 5u);
+        if (blk->stmts.size() == 5u) {
+          // wait_order(a, b, c) ok = 1; else bad = 1;
+          const auto* wo1 = std::get_if<sv::syntax::WaitOrderStmt>(&blk->stmts[0]->node);
+          EXPECT_TRUE(wo1 != nullptr);
+          if (wo1 != nullptr) {
+            EXPECT_TRUE(wo1->events.size() == 3u);
+            if (wo1->events.size() == 3u) {
+              const auto* e0 = std::get_if<sv::syntax::IdentExpr>(&wo1->events[0]->node);
+              const auto* e1 = std::get_if<sv::syntax::IdentExpr>(&wo1->events[1]->node);
+              const auto* e2 = std::get_if<sv::syntax::IdentExpr>(&wo1->events[2]->node);
+              EXPECT_TRUE(e0 != nullptr && e0->name == "a");
+              EXPECT_TRUE(e1 != nullptr && e1->name == "b");
+              EXPECT_TRUE(e2 != nullptr && e2->name == "c");
+            }
+            EXPECT_TRUE(wo1->pass_stmt != nullptr);
+            EXPECT_TRUE(wo1->fail_stmt != nullptr);
+            if (wo1->pass_stmt != nullptr) {
+              EXPECT_TRUE(std::holds_alternative<sv::syntax::AssignStmt>(wo1->pass_stmt->node));
+            }
+            if (wo1->fail_stmt != nullptr) {
+              EXPECT_TRUE(std::holds_alternative<sv::syntax::AssignStmt>(wo1->fail_stmt->node));
+            }
+          }
+
+          // wait_order(a, b);
+          const auto* wo2 = std::get_if<sv::syntax::WaitOrderStmt>(&blk->stmts[1]->node);
+          EXPECT_TRUE(wo2 != nullptr);
+          if (wo2 != nullptr) {
+            EXPECT_TRUE(wo2->events.size() == 2u);
+            EXPECT_TRUE(wo2->pass_stmt == nullptr);
+            EXPECT_TRUE(wo2->fail_stmt == nullptr);
+          }
+
+          // ->> #5 ev;
+          const auto* tr1 = std::get_if<sv::syntax::TriggerStmt>(&blk->stmts[2]->node);
+          EXPECT_TRUE(tr1 != nullptr);
+          if (tr1 != nullptr) {
+            EXPECT_TRUE(tr1->non_blocking);
+            EXPECT_TRUE(tr1->delay != nullptr);
+            if (tr1->delay != nullptr) {
+              const auto* dl = std::get_if<sv::syntax::IntLiteralExpr>(&tr1->delay->node);
+              EXPECT_TRUE(dl != nullptr && dl->raw == "5");
+            }
+            EXPECT_TRUE(tr1->event_expr != nullptr);
+            if (tr1->event_expr != nullptr) {
+              const auto* ev = std::get_if<sv::syntax::IdentExpr>(&tr1->event_expr->node);
+              EXPECT_TRUE(ev != nullptr && ev->name == "ev");
+            }
+          }
+
+          // ->> ev;
+          const auto* tr2 = std::get_if<sv::syntax::TriggerStmt>(&blk->stmts[3]->node);
+          EXPECT_TRUE(tr2 != nullptr);
+          if (tr2 != nullptr) {
+            EXPECT_TRUE(tr2->non_blocking);
+            EXPECT_TRUE(tr2->delay == nullptr);
+            EXPECT_TRUE(tr2->event_expr != nullptr);
+          }
+
+          // -> ev;
+          const auto* tr3 = std::get_if<sv::syntax::TriggerStmt>(&blk->stmts[4]->node);
+          EXPECT_TRUE(tr3 != nullptr);
+          if (tr3 != nullptr) {
+            EXPECT_TRUE(!tr3->non_blocking);
+            EXPECT_TRUE(tr3->delay == nullptr);
+            EXPECT_TRUE(tr3->event_expr != nullptr);
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Blocking trigger with delay (`-> #5 ev;`) is illegal per IEEE 1800-2023 §15.5.1.
+  {
+    const std::string bad_src = R"sv(
+module m;
+  event ev;
+  initial -> #5 ev;
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto unit = sv::syntax::ParseSourceString(sm, "bad_trigger_delay.sv", bad_src, {}, {}, &diags);
+    EXPECT_TRUE(!unit.has_value() || diags.HasErrors());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3072,6 +3194,7 @@ int main() {
   TestCanonicalBodyCacheFlyweight();
   TestAggregateConstEval();
   TestConfigDefparamAndSemanticWarnings();
+  TestWaitOrderAndDelayedTriggerAst();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

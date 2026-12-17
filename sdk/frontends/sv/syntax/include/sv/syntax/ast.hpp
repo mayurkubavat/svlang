@@ -585,6 +585,13 @@ struct WaitStmt {
   StmtPtr body;
 };
 
+/// IEEE 1800-2023 §15.5.4 `wait_order (e1, e2, ...) [pass_stmt] [else fail_stmt]`.
+struct WaitOrderStmt {
+  std::vector<ExprPtr> events;
+  StmtPtr pass_stmt;
+  StmtPtr fail_stmt;
+};
+
 struct DisableStmt {
   bool is_disable_fork = false;
   std::string target_block;
@@ -592,6 +599,7 @@ struct DisableStmt {
 
 struct TriggerStmt {
   bool non_blocking = false;  ///< `->` vs `->>`
+  ExprPtr delay;              ///< Optional `#delay` for `->> #delay ev;` (IEEE §15.5.1).
   ExprPtr event_expr;
 };
 
@@ -620,8 +628,8 @@ struct ImmediateAssertStmt {
 using StmtVariant =
     std::variant<EmptyStmt, BlockStmt, ForkStmt, AssignStmt, ForceReleaseStmt, ExprStmt, IfStmt,
                  CaseStmt, ForStmt, ForeachStmt, WhileStmt, RepeatStmt, ForeverStmt, DelayStmt,
-                 EventCtrlStmt, WaitStmt, DisableStmt, TriggerStmt, CycleDelayStmt, ReturnStmt,
-                 BreakStmt, ContinueStmt, ImmediateAssertStmt>;
+                 EventCtrlStmt, WaitStmt, WaitOrderStmt, DisableStmt, TriggerStmt, CycleDelayStmt,
+                 ReturnStmt, BreakStmt, ContinueStmt, ImmediateAssertStmt>;
 
 struct Stmt {
   StmtVariant node;

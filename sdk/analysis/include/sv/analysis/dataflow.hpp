@@ -107,6 +107,7 @@ class ProceduralFlowWalker {
   void OnExprStmt(const syntax::ExprStmt&, SourceLoc, State&) {}
   void OnReturn(const syntax::ReturnStmt&, SourceLoc, State&) {}
   void OnWait(const syntax::WaitStmt&, SourceLoc, State&) {}
+  void OnWaitOrder(const syntax::WaitOrderStmt&, SourceLoc, State&) {}
   void OnEventCtrl(const syntax::EventCtrlStmt&, SourceLoc, State&) {}
   void OnDelay(const syntax::DelayStmt&, SourceLoc, State&) {}
   void OnCycleDelay(const syntax::CycleDelayStmt&, SourceLoc, State&) {}
@@ -531,6 +532,22 @@ class ProceduralFlowWalker {
     return FlowExit::kNormal;
   }
 
+  FlowExit WalkNode(const syntax::WaitOrderStmt& stmt, SourceLoc loc, State& state) {
+    Self().OnWaitOrder(stmt, loc, state);
+    if (stmt.pass_stmt != nullptr || stmt.fail_stmt != nullptr) {
+      State pass_state = state;
+      if (stmt.pass_stmt != nullptr) {
+        (void)WalkStmt(stmt.pass_stmt.get(), pass_state);
+      }
+      State fail_state = state;
+      if (stmt.fail_stmt != nullptr) {
+        (void)WalkStmt(stmt.fail_stmt.get(), fail_state);
+      }
+      state = Self().Join(pass_state, fail_state);
+    }
+    return FlowExit::kNormal;
+  }
+
   FlowExit WalkNode(const syntax::DisableStmt& stmt, SourceLoc loc, State& state) {
     Self().OnDisable(stmt, loc, state);
     return FlowExit::kNormal;
@@ -653,6 +670,7 @@ class DefiniteAssignAnalyzer : public ProceduralFlowWalker<DefiniteAssignAnalyze
   void OnExprStmt(const syntax::ExprStmt& stmt, SourceLoc loc, AssignState& state);
   void OnReturn(const syntax::ReturnStmt& stmt, SourceLoc loc, AssignState& state);
   void OnWait(const syntax::WaitStmt& stmt, SourceLoc loc, AssignState& state);
+  void OnWaitOrder(const syntax::WaitOrderStmt& stmt, SourceLoc loc, AssignState& state);
   void OnEventCtrl(const syntax::EventCtrlStmt& stmt, SourceLoc loc, AssignState& state);
   void OnDelay(const syntax::DelayStmt& stmt, SourceLoc loc, AssignState& state);
   void OnCycleDelay(const syntax::CycleDelayStmt& stmt, SourceLoc loc, AssignState& state);
