@@ -828,6 +828,48 @@ endmodule
   auto e_inst = ParseAndElab(bad_inst, "top");
   EXPECT_TRUE(!e_inst.has_value());
 
+  // Good 2: parameterized class with abstract default type parameter instantiating `T`
+  // (e.g., UVM `uvm_object_registry` / `uvm_pool` pattern) is legal per IEEE §8.25.
+  const std::string good_param_default_abs = R"(
+virtual class AbsItem;
+  function new(string name = "");
+  endfunction
+endclass
+
+class ItemPool #(type K = string, type T = AbsItem);
+  protected T pool[K];
+endclass
+
+class NamedItemPool #(type T = AbsItem) extends ItemPool #(string, T);
+  function T get_or_create(string key);
+    if (!pool.exists(key))
+      pool[key] = new(key);
+    return pool[key];
+  endfunction
+endclass
+
+class FactoryProxy #(type T = AbsItem);
+  function AbsItem create_obj(string name);
+    T obj;
+    obj = new(name);
+    return obj;
+  endfunction
+endclass
+
+class ConcreteItem extends AbsItem;
+  function new(string name = "");
+    super.new(name);
+  endfunction
+endclass
+
+module top;
+  FactoryProxy #(ConcreteItem) proxy;
+  NamedItemPool #(ConcreteItem) pool;
+endmodule
+)";
+  auto ok_param_abs = ParseAndElab(good_param_default_abs, "top");
+  EXPECT_TRUE(ok_param_abs.has_value());
+
   // Bad 4: out-of-block `extern` method signature mismatch.
   const std::string bad_ext = R"(
 class Svc;

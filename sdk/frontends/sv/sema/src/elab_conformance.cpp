@@ -2254,14 +2254,132 @@ Status ValidateAbstractConstAndExternClasses(const CompilationUnit& unit, const 
     return ne;
   };
 
-  auto check_abstract_new = [&](const ExprTypeResult& target_ty, const NewExpr* ne,
-                                const ScopeContext& ctx, SourceLoc loc) -> Status {
+  auto make_owner_scope = [&](ScopeKind kind, uint32_t id) -> ScopeContext {
+    switch (kind) {
+      case ScopeKind::kPackage:
+        return resolver.MakePackageScope(id);
+      case ScopeKind::kModule:
+        return resolver.MakeModuleScope(id);
+      case ScopeKind::kClass:
+        return resolver.MakeClassScope(id);
+      default:
+        return ScopeContext{};
+    }
+  };
+
+  auto type_is_class_type_param = [&](const DataType& dt, const ScopeContext& ctx, uint32_t depth,
+                                      auto& self) -> bool {
+    if (depth > 8u || dt.kind != BaseTypeKind::kNamed || dt.type_name.empty()) {
+      return false;
+    }
+    const ScopedSymbolResult sym = dt.package_name.empty()
+                                       ? index.LookupVisibleSymbol(dt.type_name, ctx)
+                                       : index.LookupScopedSymbol(dt.package_name, dt.type_name);
+    if (sym.kind == ScopedSymbolResult::Kind::kParam && sym.param_sym != nullptr &&
+        sym.param_sym->is_type_param) {
+      return true;
+    }
+    if (sym.kind == ScopedSymbolResult::Kind::kTypedef && sym.typedef_sym != nullptr &&
+        sym.typedef_sym->decl != nullptr) {
+      const ScopeContext oc =
+          make_owner_scope(sym.typedef_sym->owner_kind, sym.typedef_sym->owner_id);
+      return self(sym.typedef_sym->decl->type, oc, depth + 1u, self);
+    }
+    return false;
+  };
+
+  auto lhs_is_class_type_param = [&](const Expr* lhs, const ScopeContext& ctx) -> bool {
+    while (lhs != nullptr) {
+      if (const auto* idx = std::get_if<IndexExpr>(&lhs->node); idx != nullptr) {
+        lhs = idx->base.get();
+        continue;
+      }
+      if (const auto* sl = std::get_if<SliceExpr>(&lhs->node); sl != nullptr) {
+        lhs = sl->base.get();
+        continue;
+      }
+      break;
+    }
+    if (lhs == nullptr) {
+      return false;
+    }
+    if (const auto* id = std::get_if<IdentExpr>(&lhs->node); id != nullptr) {
+      if (id->package_scope.empty() && id->scope_chain.empty()) {
+        if (const auto it = ctx.local_vars.find(id->name);
+            it != ctx.local_vars.end() && it->second != nullptr) {
+          return type_is_class_type_param(it->second->type, ctx, 0u, type_is_class_type_param);
+        }
+        if (ctx.subprogram_decl != nullptr) {
+          for (const SubprogramArg& arg : ctx.subprogram_decl->args) {
+            if (arg.name == id->name) {
+              return type_is_class_type_param(arg.type, ctx, 0u, type_is_class_type_param);
+            }
+          }
+          if (ctx.subprogram_decl->name == id->name) {
+            return type_is_class_type_param(ctx.subprogram_decl->return_type, ctx, 0u,
+                                            type_is_class_type_param);
+          }
+        }
+        if (ctx.class_id != kInvalidSymbolId) {
+          const ClassMemberResult mr = index.FindMember(ctx.class_id, id->name);
+          if (mr.kind == ClassMemberResult::Kind::kField && mr.field != nullptr &&
+              mr.field->decl != nullptr) {
+            return type_is_class_type_param(mr.field->decl->type,
+                                            resolver.MakeClassScope(mr.owner_class_id), 0u,
+                                            type_is_class_type_param);
+          }
+        }
+      }
+      const ScopedSymbolResult sym = id->package_scope.empty()
+                                         ? index.LookupVisibleSymbol(id->name, ctx)
+                                         : index.LookupScopedSymbol(id->package_scope, id->name);
+      if (sym.kind == ScopedSymbolResult::Kind::kVar && sym.var_sym != nullptr &&
+          sym.var_sym->decl != nullptr) {
+        const ScopeContext oc = make_owner_scope(sym.var_sym->owner_kind, sym.var_sym->owner_id);
+        return type_is_class_type_param(sym.var_sym->decl->type, oc, 0u, type_is_class_type_param);
+      }
+      return false;
+    }
+    if (const auto* me = std::get_if<MemberExpr>(&lhs->node);
+        me != nullptr && me->base != nullptr) {
+      const ClassSymbol* base_cls = nullptr;
+      if (std::holds_alternative<ThisExpr>(me->base->node) && ctx.class_id != kInvalidSymbolId) {
+        base_cls = index.GetClass(ctx.class_id);
+      } else {
+        base_cls = resolver.TypeOf(*me->base, ctx).class_sym;
+      }
+      if (base_cls != nullptr) {
+        const ClassMemberResult mr = index.FindMember(base_cls->id, me->member);
+        if (mr.kind == ClassMemberResult::Kind::kField && mr.field != nullptr &&
+            mr.field->decl != nullptr) {
+          return type_is_class_type_param(mr.field->decl->type,
+                                          resolver.MakeClassScope(mr.owner_class_id), 0u,
+                                          type_is_class_type_param);
+        }
+      }
+    }
+    return false;
+  };
+
+  auto check_abstract_new = [&](const ExprTypeResult& target_ty, bool target_is_type_param,
+                                const NewExpr* ne, const ScopeContext& ctx,
+                                SourceLoc loc) -> Status {
     if (ne == nullptr) {
       return OkStatus();
     }
-    const ClassSymbol* cls = target_ty.class_sym;
+    const ClassSymbol* cls = nullptr;
     if (!ne->class_scope.empty()) {
+      const ScopedSymbolResult scoped = index.LookupVisibleSymbol(ne->class_scope.Str(), ctx);
+      if (scoped.kind == ScopedSymbolResult::Kind::kParam && scoped.param_sym != nullptr &&
+          scoped.param_sym->is_type_param) {
+        return OkStatus();
+      }
       cls = index.FindClass(ne->class_scope.Str(), ctx);
+    } else {
+      if (target_is_type_param) {
+        return OkStatus();
+      }
+      cls = target_ty.class_sym;
     }
     if (cls != nullptr && (cls->is_virtual || cls->is_interface_class)) {
       return emit_error(sv::Format("cannot instantiate abstract class '{}'", cls->name), loc);
@@ -2346,7 +2464,9 @@ Status ValidateAbstractConstAndExternClasses(const CompilationUnit& unit, const 
                 if (rt.kind == BaseTypeKind::kNamed) {
                   lt.class_sym = index.FindClass(rt.type_name, inner);
                 }
-                SV_RETURN_IF_ERROR(check_abstract_new(lt, ne, inner, lv.loc));
+                const bool is_tp =
+                    type_is_class_type_param(lv.type, inner, 0u, type_is_class_type_param);
+                SV_RETURN_IF_ERROR(check_abstract_new(lt, is_tp, ne, inner, lv.loc));
               }
             }
             for (const StmtPtr& st : node.stmts) {
@@ -2357,7 +2477,8 @@ Status ValidateAbstractConstAndExternClasses(const CompilationUnit& unit, const 
               SV_RETURN_IF_ERROR(check_const_prop_lhs(node.lhs.get(), ctx, ctor_cls_id, s->loc));
               if (const NewExpr* ne = is_direct_ctor_new(node.rhs.get()); ne != nullptr) {
                 const ExprTypeResult lt = resolver.TypeOf(*node.lhs, ctx);
-                SV_RETURN_IF_ERROR(check_abstract_new(lt, ne, ctx, s->loc));
+                const bool is_tp = lhs_is_class_type_param(node.lhs.get(), ctx);
+                SV_RETURN_IF_ERROR(check_abstract_new(lt, is_tp, ne, ctx, s->loc));
               }
             }
           } else if constexpr (std::is_same_v<T, IfStmt>) {
@@ -2410,6 +2531,7 @@ Status ValidateAbstractConstAndExternClasses(const CompilationUnit& unit, const 
         }
       }
     }
+    sctx.subprogram_decl = &sub;
     for (const VarDecl& lv : sub.local_vars) {
       sctx.local_vars.insert_or_assign(lv.name, &lv);
       if (const NewExpr* ne = is_direct_ctor_new(lv.init.get()); ne != nullptr) {
@@ -2418,7 +2540,8 @@ Status ValidateAbstractConstAndExternClasses(const CompilationUnit& unit, const 
         if (rt.kind == BaseTypeKind::kNamed) {
           lt.class_sym = index.FindClass(rt.type_name, sctx);
         }
-        SV_RETURN_IF_ERROR(check_abstract_new(lt, ne, sctx, lv.loc));
+        const bool is_tp = type_is_class_type_param(lv.type, sctx, 0u, type_is_class_type_param);
+        SV_RETURN_IF_ERROR(check_abstract_new(lt, is_tp, ne, sctx, lv.loc));
       }
     }
     for (const StmtPtr& st : sub.body) {
@@ -2456,7 +2579,9 @@ Status ValidateAbstractConstAndExternClasses(const CompilationUnit& unit, const 
                 if (rt.kind == BaseTypeKind::kNamed) {
                   lt.class_sym = index.FindClass(rt.type_name, ctx);
                 }
-                return check_abstract_new(lt, ne, ctx, node.loc);
+                const bool is_tp =
+                    type_is_class_type_param(node.type, ctx, 0u, type_is_class_type_param);
+                return check_abstract_new(lt, is_tp, ne, ctx, node.loc);
               }
             } else if constexpr (std::is_same_v<T, ClassDecl>) {
               return walk_cls(node, ctx, walk_cls);
