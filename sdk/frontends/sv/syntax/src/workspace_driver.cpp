@@ -1177,4 +1177,514 @@ std::vector<std::string> WorkspaceDriver::ApplyFileEdit(std::string_view path,
   return affected;
 }
 
+namespace {
+
+std::string StripLibMapComments(std::string_view src) {
+  std::string out;
+  out.reserve(src.size());
+  size_t i = 0;
+  while (i < src.size()) {
+    const bool prev_delim = (i == 0) || src[i - 1] == ' ' || src[i - 1] == '\t' ||
+                            src[i - 1] == '\r' || src[i - 1] == '\n' || src[i - 1] == ';' ||
+                            src[i - 1] == ',';
+    if (prev_delim && i + 1 < src.size() && src[i] == '/' && src[i + 1] == '/') {
+      i += 2;
+      while (i < src.size() && src[i] != '\n') {
+        ++i;
+      }
+    } else if (prev_delim && i + 1 < src.size() && src[i] == '/' && src[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) {
+        ++i;
+      }
+      if (i + 1 < src.size()) {
+        i += 2;
+      }
+    } else {
+      out.push_back(src[i]);
+      ++i;
+    }
+  }
+  return out;
+}
+
+std::vector<std::string> TokenizeLibMap(std::string_view src) {
+  const std::string clean = StripLibMapComments(src);
+  std::vector<std::string> toks;
+  std::string cur;
+  for (size_t i = 0; i < clean.size(); ++i) {
+    const char c = clean[i];
+    if (c == ';' || c == ',') {
+      if (!cur.empty()) {
+        toks.push_back(std::move(cur));
+        cur.clear();
+      }
+      toks.emplace_back(1, c);
+    } else if (c == '"') {
+      if (!cur.empty()) {
+        toks.push_back(std::move(cur));
+        cur.clear();
+      }
+      std::string q;
+      ++i;
+      while (i < clean.size() && clean[i] != '"') {
+        q.push_back(clean[i]);
+        ++i;
+      }
+      toks.push_back(std::move(q));
+    } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      if (!cur.empty()) {
+        toks.push_back(std::move(cur));
+        cur.clear();
+      }
+    } else {
+      cur.push_back(c);
+    }
+  }
+  if (!cur.empty()) {
+    toks.push_back(std::move(cur));
+  }
+  return toks;
+}
+
+bool GlobMatchLibSpec(std::string_view pattern, std::string_view text) {
+  std::string norm;
+  norm.reserve(pattern.size());
+  for (size_t i = 0; i < pattern.size();) {
+    if (i + 2 < pattern.size() && pattern[i] == '.' && pattern[i + 1] == '.' &&
+        pattern[i + 2] == '.') {
+      norm.push_back('*');
+      i += 3;
+    } else {
+      norm.push_back(pattern[i]);
+      ++i;
+    }
+  }
+  size_t pi = 0;
+  size_t ti = 0;
+  size_t star_p = std::string::npos;
+  size_t star_t = 0;
+  while (ti < text.size()) {
+    if (pi < norm.size() && (norm[pi] == '?' || norm[pi] == text[ti])) {
+      ++pi;
+      ++ti;
+    } else if (pi < norm.size() && norm[pi] == '*') {
+      star_p = pi++;
+      star_t = ti;
+    } else if (star_p != std::string::npos) {
+      ti = ++star_t;
+      pi = star_p + 1;
+    } else {
+      return false;
+    }
+  }
+  while (pi < norm.size() && norm[pi] == '*') {
+    ++pi;
+  }
+  return pi == norm.size();
+}
+
+std::string ResolveLibSpecPath(std::string_view spec, std::string_view base_dir) {
+  std::filesystem::path p(spec);
+  if (p.is_absolute()) {
+    return p.lexically_normal().string();
+  }
+  return (std::filesystem::path(base_dir) / p).lexically_normal().string();
+}
+
+std::string CanonicalOrLexical(const std::filesystem::path& p) {
+  std::error_code ec;
+  auto c = std::filesystem::weakly_canonical(p, ec);
+  if (!ec) {
+    return c.string();
+  }
+  return p.lexically_normal().string();
+}
+
+std::vector<std::string> ExpandLibSpecFiles(std::string_view spec) {
+  std::vector<std::string> out;
+  const bool has_wc = (spec.find('*') != std::string_view::npos) ||
+                      (spec.find('?') != std::string_view::npos) ||
+                      (spec.find("...") != std::string_view::npos);
+  if (!has_wc) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(std::filesystem::path(spec), ec)) {
+      out.emplace_back(spec);
+    }
+    return out;
+  }
+  size_t first_wc = spec.size();
+  for (const std::string_view pat : {"*", "?", "..."}) {
+    if (const size_t pos = spec.find(pat); pos != std::string_view::npos && pos < first_wc) {
+      first_wc = pos;
+    }
+  }
+  const std::string_view prefix = spec.substr(0, first_wc);
+  const size_t slash = prefix.find_last_of("/\\");
+  std::filesystem::path root = (slash == std::string_view::npos)
+                                   ? std::filesystem::path(".")
+                                   : (slash == 0 ? std::filesystem::path("/")
+                                                 : std::filesystem::path(prefix.substr(0, slash)));
+  std::error_code ec;
+  if (!std::filesystem::exists(root, ec)) {
+    return out;
+  }
+  const bool recursive = (spec.find("...") != std::string_view::npos);
+  if (recursive) {
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root, ec)) {
+      if (entry.is_regular_file(ec)) {
+        const std::string ps = entry.path().lexically_normal().string();
+        if (GlobMatchLibSpec(spec, ps)) {
+          out.push_back(ps);
+        }
+      }
+    }
+  } else {
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+      if (entry.is_regular_file(ec)) {
+        const std::string ps = entry.path().lexically_normal().string();
+        if (GlobMatchLibSpec(spec, ps)) {
+          out.push_back(ps);
+        }
+      }
+    }
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+void ParseLibMapInner(std::string_view src, std::string_view base_dir, LibMap& out,
+                      std::unordered_set<std::string>& visited) {
+  const std::vector<std::string> toks = TokenizeLibMap(src);
+  size_t i = 0;
+  while (i < toks.size()) {
+    if (toks[i] == "library") {
+      ++i;
+      if (i >= toks.size()) {
+        break;
+      }
+      LibMapDecl decl;
+      decl.name = toks[i++];
+      bool in_incdir = false;
+      while (i < toks.size() && toks[i] != ";") {
+        if (toks[i] == ",") {
+          ++i;
+          continue;
+        }
+        if (toks[i] == "-incdir") {
+          in_incdir = true;
+          ++i;
+          continue;
+        }
+        const std::string resolved = ResolveLibSpecPath(toks[i++], base_dir);
+        if (in_incdir) {
+          decl.incdirs.push_back(resolved);
+        } else {
+          decl.file_specs.push_back(resolved);
+        }
+      }
+      if (i < toks.size() && toks[i] == ";") {
+        ++i;
+      }
+      out.decls.push_back(std::move(decl));
+    } else if (toks[i] == "include") {
+      ++i;
+      std::vector<std::string> inc_specs;
+      while (i < toks.size() && toks[i] != ";") {
+        if (toks[i] != ",") {
+          inc_specs.push_back(ResolveLibSpecPath(toks[i], base_dir));
+        }
+        ++i;
+      }
+      if (i < toks.size() && toks[i] == ";") {
+        ++i;
+      }
+      for (const std::string& spec : inc_specs) {
+        for (const std::string& p : ExpandLibSpecFiles(spec)) {
+          const std::string key = CanonicalOrLexical(p);
+          if (!visited.insert(key).second) {
+            continue;
+          }
+          std::ifstream ifs(p, std::ios::binary);
+          if (!ifs) {
+            continue;
+          }
+          std::string inc_src((std::istreambuf_iterator<char>(ifs)),
+                              std::istreambuf_iterator<char>());
+          const std::string inc_base = std::filesystem::path(p).parent_path().string();
+          ParseLibMapInner(inc_src, inc_base.empty() ? "." : inc_base, out, visited);
+        }
+      }
+    } else {
+      ++i;
+    }
+  }
+}
+
+void CollectInstantiatedModules(const std::vector<ModuleItem>& items,
+                                std::unordered_set<std::string>& out) {
+  for (const ModuleItem& item : items) {
+    if (const auto* inst = std::get_if<ModuleInstDecl>(&item.node); inst != nullptr) {
+      if (!inst->module_type.empty()) {
+        out.insert(inst->module_type);
+      }
+    } else if (const auto* bd = std::get_if<BindDecl>(&item.node); bd != nullptr) {
+      if (!bd->inst.module_type.empty()) {
+        out.insert(bd->inst.module_type);
+      }
+    } else if (const auto* gif = std::get_if<GenerateIfDecl>(&item.node); gif != nullptr) {
+      CollectInstantiatedModules(gif->then_items, out);
+      CollectInstantiatedModules(gif->else_items, out);
+    } else if (const auto* gfor = std::get_if<GenerateForDecl>(&item.node); gfor != nullptr) {
+      CollectInstantiatedModules(gfor->body_items, out);
+    }
+  }
+}
+
+void MergeCompilationUnit(CompilationUnit& dst, CompilationUnit&& src,
+                          const std::string& lib_name) {
+  for (PackageDecl& p : src.packages) {
+    dst.packages.push_back(std::move(p));
+  }
+  for (ModuleDecl& m : src.modules) {
+    if (!lib_name.empty()) {
+      m.library_name = lib_name;
+    }
+    dst.modules.push_back(std::move(m));
+  }
+  for (ModuleItem& it : src.unit_items) {
+    dst.unit_items.push_back(std::move(it));
+  }
+  for (ConfigDecl& c : src.configs) {
+    dst.configs.push_back(std::move(c));
+  }
+}
+
+Result<CompilationUnit> ParseDiskFileUnit(SourceManager& sources, const std::string& path,
+                                          const PreprocessOptions& pp_opts, FeatureFlags features,
+                                          DiagnosticBag* diags) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, sv::Format("cannot open source file '{}'", path)));
+  }
+  std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  return ParseSourceString(sources, path, std::move(content), pp_opts, features, diags);
+}
+
+}  // namespace
+
+LibMap ParseLibMap(std::string_view src, std::string_view base_dir) {
+  LibMap map;
+  std::unordered_set<std::string> visited;
+  ParseLibMapInner(src, base_dir, map, visited);
+  return map;
+}
+
+Result<LibMap> ParseLibMapFile(std::string_view path) {
+  std::ifstream ifs{std::string(path), std::ios::binary};
+  if (!ifs) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, sv::Format("cannot open library map '{}'", path)));
+  }
+  std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  const std::filesystem::path p(path);
+  const std::string base = p.parent_path().empty() ? "." : p.parent_path().string();
+  LibMap map;
+  std::unordered_set<std::string> visited;
+  visited.insert(CanonicalOrLexical(p));
+  ParseLibMapInner(src, base, map, visited);
+  return map;
+}
+
+std::optional<std::string> LibMap::MatchLibrary(std::string_view path) const {
+  const std::filesystem::path p(path);
+  const std::string p_str = p.lexically_normal().string();
+  const std::string c_str = CanonicalOrLexical(p);
+  const std::string fname = p.filename().string();
+  std::optional<std::string> matched;
+  for (const LibMapDecl& d : decls) {
+    for (const std::string& spec : d.file_specs) {
+      const std::string c_spec = CanonicalOrLexical(spec);
+      const bool bare_spec =
+          (spec.find('/') == std::string::npos && spec.find('\\') == std::string::npos);
+      if (GlobMatchLibSpec(spec, p_str) || GlobMatchLibSpec(spec, c_str) ||
+          GlobMatchLibSpec(c_spec, c_str) || (bare_spec && GlobMatchLibSpec(spec, fname))) {
+        matched = d.name;
+      }
+    }
+  }
+  return matched;
+}
+
+std::vector<LibMap::ExpandedFile> LibMap::ExpandFiles() const {
+  std::vector<ExpandedFile> out;
+  for (const LibMapDecl& d : decls) {
+    for (const std::string& spec : d.file_specs) {
+      for (const std::string& p : ExpandLibSpecFiles(spec)) {
+        out.push_back(ExpandedFile{.library = d.name, .path = p, .incdirs = d.incdirs});
+      }
+    }
+  }
+  return out;
+}
+
+Result<CompilationUnit> LoadCompilationUnitFromFilelist(const sv::query::FilelistResult& filelist,
+                                                        SourceManager& sources,
+                                                        PreprocessOptions pp_opts,
+                                                        FeatureFlags features,
+                                                        DiagnosticBag* diags) {
+  for (const std::string& inc : filelist.include_dirs) {
+    sources.AddIncludeDir(inc);
+  }
+  for (const auto& [k, v] : filelist.defines) {
+    pp_opts.initial_defines.insert_or_assign(k, v);
+  }
+
+  LibMap combined_map;
+  for (const std::string& lm_path : filelist.lib_maps) {
+    SV_ASSIGN_OR_RETURN(LibMap m, ParseLibMapFile(lm_path));
+    for (LibMapDecl& d : m.decls) {
+      combined_map.decls.push_back(std::move(d));
+    }
+  }
+
+  CompilationUnit merged;
+  std::unordered_set<std::string> loaded_lib_files;
+  std::unordered_set<std::string> have_work_defs;
+  std::unordered_set<std::string> wanted_defs;
+
+  auto record_unit = [&](const CompilationUnit& u, const std::string& lib_name) {
+    const bool is_work = lib_name.empty() || lib_name == "work";
+    for (const ModuleDecl& m : u.modules) {
+      if (is_work) {
+        have_work_defs.insert(m.name);
+      }
+      CollectInstantiatedModules(m.items, wanted_defs);
+    }
+    CollectInstantiatedModules(u.unit_items, wanted_defs);
+  };
+
+  // 1. Parse primary source files (tagging logical library if matched by `-libmap`).
+  for (const std::string& f : filelist.files) {
+    SV_ASSIGN_OR_RETURN(CompilationUnit cu,
+                        ParseDiskFileUnit(sources, f, pp_opts, features, diags));
+    const std::string lib = combined_map.MatchLibrary(f).value_or("");
+    loaded_lib_files.insert((lib.empty() ? "work" : lib) + ":" + CanonicalOrLexical(f));
+    record_unit(cu, lib);
+    MergeCompilationUnit(merged, std::move(cu), lib);
+  }
+
+  // 2. Parse additional files declared by `-libmap` into their logical libraries.
+  for (const LibMap::ExpandedFile& ef : combined_map.ExpandFiles()) {
+    const std::string key = ef.library + ":" + CanonicalOrLexical(ef.path);
+    if (!loaded_lib_files.insert(key).second) {
+      continue;
+    }
+    for (const std::string& inc : ef.incdirs) {
+      sources.AddIncludeDir(inc);
+    }
+    SV_ASSIGN_OR_RETURN(CompilationUnit cu,
+                        ParseDiskFileUnit(sources, ef.path, pp_opts, features, diags));
+    record_unit(cu, ef.library);
+    MergeCompilationUnit(merged, std::move(cu), ef.library);
+  }
+
+  // 3. Iteratively resolve missing default ("work") instances via `-v` files and `-y` dirs +
+  // `+libext+`.
+  if (!filelist.lib_files.empty() || !filelist.lib_dirs.empty()) {
+    std::unordered_set<std::string> read_lib_paths;
+    std::vector<std::pair<std::string, std::optional<CompilationUnit>>> pending_v;
+    pending_v.reserve(filelist.lib_files.size());
+    for (const std::string& lf : filelist.lib_files) {
+      pending_v.emplace_back(lf, std::nullopt);
+    }
+    const std::vector<std::string> exts =
+        filelist.lib_exts.empty() ? std::vector<std::string>{""} : filelist.lib_exts;
+
+    for (;;) {
+      std::vector<std::string> missing;
+      for (const std::string& w : wanted_defs) {
+        if (!have_work_defs.contains(w)) {
+          missing.push_back(w);
+        }
+      }
+      if (missing.empty()) {
+        break;
+      }
+      std::sort(missing.begin(), missing.end());
+      bool added_any = false;
+
+      // 3a. Search `-v` library files first.
+      for (auto& [lf_path, cached_cu] : pending_v) {
+        const std::string cpath = CanonicalOrLexical(lf_path);
+        if (read_lib_paths.contains(cpath)) {
+          continue;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(lf_path, ec)) {
+          continue;
+        }
+        if (!cached_cu.has_value()) {
+          SV_ASSIGN_OR_RETURN(CompilationUnit cu,
+                              ParseDiskFileUnit(sources, lf_path, pp_opts, features, diags));
+          cached_cu = std::move(cu);
+        }
+        bool defines_missing = false;
+        for (const ModuleDecl& m : cached_cu->modules) {
+          if (std::find(missing.begin(), missing.end(), m.name) != missing.end()) {
+            defines_missing = true;
+            break;
+          }
+        }
+        if (defines_missing) {
+          read_lib_paths.insert(cpath);
+          record_unit(*cached_cu, "");
+          MergeCompilationUnit(merged, std::move(*cached_cu), "");
+          cached_cu.reset();
+          added_any = true;
+        }
+      }
+
+      // 3b. Search `-y` library directories with `+libext+` extensions.
+      for (const std::string& name : missing) {
+        if (have_work_defs.contains(name)) {
+          continue;
+        }
+        for (const std::string& dir : filelist.lib_dirs) {
+          bool found_file = false;
+          for (const std::string& ext : exts) {
+            const std::filesystem::path cand = std::filesystem::path(dir) / (name + ext);
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(cand, ec)) {
+              continue;
+            }
+            const std::string cpath = CanonicalOrLexical(cand);
+            if (!read_lib_paths.insert(cpath).second) {
+              found_file = true;
+              break;
+            }
+            SV_ASSIGN_OR_RETURN(CompilationUnit cu, ParseDiskFileUnit(sources, cand.string(),
+                                                                      pp_opts, features, diags));
+            record_unit(cu, "");
+            MergeCompilationUnit(merged, std::move(cu), "");
+            added_any = true;
+            found_file = true;
+            break;
+          }
+          if (found_file) {
+            break;
+          }
+        }
+      }
+
+      if (!added_any) {
+        break;
+      }
+    }
+  }
+
+  return merged;
+}
+
 }  // namespace sv::syntax

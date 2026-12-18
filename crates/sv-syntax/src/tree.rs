@@ -99,12 +99,16 @@ pub struct Tree {
     pub skipped: Vec<(u32, u32, u32)>,
     /// `timescale units by token index (see `sv_preprocessor::Output`).
     pub timescales: Vec<(u32, i32)>,
+    /// `` `celldefine `` / `` `endcelldefine `` state transitions by token index.
+    pub celldefines: Vec<(u32, bool)>,
     /// The files read as compilation inputs (not included), in order.
     pub mains: Vec<u32>,
     /// Read from a library (`-v` file or `-y` directory) to resolve an
     /// instance, not given as a source: its modules are never tops and
     /// linters report nothing in it.
     pub library: bool,
+    /// Optional IEEE 1800-2023 §33 logical library name (`None` means default `"work"`).
+    pub library_name: Option<String>,
     /// Per node: its first token and token count when its tokens are one
     /// contiguous run (always, for trees the parser builds); `None` makes
     /// `token_range` walk the node instead.
@@ -131,6 +135,22 @@ impl Tree {
                 .collect()
         });
         all.get(file).map_or(&[0][..], Vec::as_slice)
+    }
+
+    /// Whether `node` begins inside an active `` `celldefine `` region (IEEE 1800-2023 §22.10).
+    pub fn is_in_celldefine(&self, node: NodeId) -> bool {
+        let Some((lo, _)) = self.token_bounds(node) else {
+            return false;
+        };
+        let mut active = false;
+        for &(tok_idx, state) in &self.celldefines {
+            if tok_idx <= lo {
+                active = state;
+            } else {
+                break;
+            }
+        }
+        active
     }
 
     /// The node `id`.

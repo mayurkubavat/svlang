@@ -445,11 +445,13 @@ Result<PackageDecl> Parser::ParsePackageDecl() {
 }
 
 Result<ModuleDecl> Parser::ParseModuleDecl() {
+  const size_t start_tok_idx = pos_;
   const SpanAnchor start = MarkSpan();
   const Token kw = Advance();  // 'module' | 'interface' | 'program'
   ModuleDecl mod;
   mod.is_interface = kw.Is(TokenKind::kKwInterface);
   mod.is_program = kw.Is(TokenKind::kKwProgram);
+  mod.is_cell = IsInCelldefine(start_tok_idx);
   mod.loc = kw.loc;
 
   if (Match(TokenKind::kKwAutomatic)) {
@@ -1108,7 +1110,7 @@ Result<CompilationUnit> ParseTokens(const PreprocessOutput& preprocessed, Featur
     }
     return std::unexpected(Error::Make(ErrorCode::kUnsupportedConstruct, msg));
   }
-  detail::Parser parser(preprocessed.tokens, features, sources, diags);
+  detail::Parser parser(preprocessed.tokens, features, sources, diags, preprocessed.celldefines);
   SV_ASSIGN_OR_RETURN(CompilationUnit cu, parser.ParseCompilationUnit(preprocessed.timescale));
   cu.default_nettype = preprocessed.default_nettype;
   return cu;
@@ -1126,7 +1128,7 @@ RecoveringParseResult ParseTokensRecovering(const PreprocessOutput& preprocessed
         DiagnosticSpan{});
     return RecoveringParseResult{.unit = CompilationUnit{}, .had_errors = true};
   }
-  detail::Parser parser(preprocessed.tokens, features, sources, &diags);
+  detail::Parser parser(preprocessed.tokens, features, sources, &diags, preprocessed.celldefines);
   auto res = parser.ParseCompilationUnitRecovering(preprocessed.timescale);
   res.unit.default_nettype = preprocessed.default_nettype;
   return res;

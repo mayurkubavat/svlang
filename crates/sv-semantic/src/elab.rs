@@ -16,9 +16,9 @@ use super::packed::Ty;
 use super::types::CVal;
 use super::*;
 use crate::elab_ir::{
-    CheckerEventBinding, CheckerUntypedBinding, ElabItem, ElabItemKind, ElaboratedDesign, Instance as DesignInstance,
-    InstanceId, PackageScope, PortConn, PortDir, RtlType, Symbol as DesignSymbol, SymbolId, SymbolKind, UdpDef,
-    UdpInputSym, UdpOutSym, UdpRow,
+    ArrayPortMode, ArrayPortSlice, CheckerEventBinding, CheckerUntypedBinding, ElabItem, ElabItemKind,
+    ElaboratedDesign, Instance as DesignInstance, InstanceId, PackageScope, PortBinding, PortConn, PortDir, RtlType,
+    Symbol as DesignSymbol, SymbolId, SymbolKind, UdpDef, UdpInputSym, UdpOutSym, UdpRow,
 };
 
 /// Instances deeper than this are not elaborated (recursive designs).
@@ -126,25 +126,45 @@ type Overrides = HashMap<String, Over>;
 
 /// A `bind`: its target (a definition or instance path), the instances
 /// listed after `:` (if any), the directive, the definition holding it,
-/// and optional active constant values (`genvar` / parameter values) from
-/// the elaborated scope where the `bind` sat.
-type Bind = (String, Option<Vec<String>>, NodeRef, Option<NodeRef>, Option<Vals>);
+/// the generate-block prefix where it sits, and optional active constant
+/// values (`genvar` / parameter values) from the elaborated scope where
+/// the `bind` sat.
+#[derive(Clone)]
+struct BindEntry {
+    target: String,
+    list: Option<Vec<String>>,
+    node: NodeRef,
+    container: Option<NodeRef>,
+    gen_prefix: String,
+    vals: Option<Vals>,
+}
 
+#[derive(Clone)]
 struct Def {
     decl: NodeRef,
     scope: usize,
+    library: String,
 }
+
+type LibCellKey = (Option<String>, String);
+type ConfigUseTarget = (Option<String>, String, NodeRef);
 
 #[derive(Clone, Debug)]
 struct ConfigSpec {
     name: String,
     decl: NodeRef,
     /// `(lib_opt, cell_name, rule_node)` from `design [lib.]cell ...;`
-    design_tops: Vec<(Option<String>, String, NodeRef)>,
-    /// `instance <path> use [lib.]<cell>` -> `(bound_cell, rule_node)`
-    inst_uses: HashMap<String, (String, NodeRef)>,
-    /// `cell [lib.]<src> use [lib.]<cell>` -> `(bound_cell, rule_node)`
-    cell_uses: HashMap<String, (String, NodeRef)>,
+    design_tops: Vec<ConfigUseTarget>,
+    /// `default liblist lib1 lib2 ...;`
+    default_liblist: Vec<String>,
+    /// `instance <path> use [lib.]<cell>` -> `(lib_opt, bound_cell, rule_node)`
+    inst_uses: HashMap<String, ConfigUseTarget>,
+    /// `instance <path> liblist lib1 lib2 ...;`
+    inst_liblists: HashMap<String, (Vec<String>, NodeRef)>,
+    /// `cell [lib.]<src> use [lib.]<cell>` -> `(lib_opt, bound_cell, rule_node)`
+    cell_uses: HashMap<LibCellKey, ConfigUseTarget>,
+    /// `cell [lib.]<src> liblist lib1 lib2 ...;`
+    cell_liblists: HashMap<LibCellKey, (Vec<String>, NodeRef)>,
 }
 
 struct NonAnsiPortEntry {
@@ -183,14 +203,18 @@ struct NonAnsiPorts {
 pub(crate) struct Elab<'b, 't> {
     b: &'b Builder<'t>,
     defs: HashMap<String, Def>,
+    /// Definitions keyed by `(library_name, cell_name)` for IEEE §33 multi-library view resolution.
+    lib_defs: HashMap<(String, String), Def>,
     checkers: HashMap<String, Def>,
     configs: HashMap<String, ConfigSpec>,
+    /// Stack of active IEEE §33 `liblist` search orders inherited down the instance tree.
+    liblist_stack: Vec<Vec<String>>,
     covergroups: HashSet<String>,
     nettypes: HashSet<String>,
     proc_clock_ctx: Option<(usize, NodeId)>,
-    orig_binds: Vec<Bind>,
-    binds: Vec<Bind>,
-    discovered_binds: Vec<Bind>,
+    orig_binds: Vec<BindEntry>,
+    binds: Vec<BindEntry>,
+    discovered_binds: Vec<BindEntry>,
     upward_defparams: HashMap<(String, String), Over>,
     defparams: Vec<Vec<(Vec<String>, Over)>>,
     envs: Vec<Env>,
@@ -238,11 +262,13 @@ pub(crate) struct InstLog {
 impl<'b, 't> Elab<'b, 't> {
     pub fn new(b: &'b Builder<'t>) -> Self {
         let mut defs = HashMap::default();
+        let mut lib_defs = HashMap::default();
         let mut checkers = HashMap::default();
         let mut configs = HashMap::default();
         let mut covergroups = HashSet::default();
         let mut nettypes = HashSet::default();
         for (ti, t) in b.trees.iter().enumerate() {
+            let tree_lib = t.library_name.clone().unwrap_or_else(|| "work".to_string());
             let mut cur_pkg: Option<(String, u32)> = None;
             for n in t.preorder() {
                 if let Some((_, hi)) = cur_pkg {
@@ -261,16 +287,19 @@ impl<'b, 't> Elab<'b, 't> {
                         let r = NodeRef { tree: ti, node: n };
                         let Some((name, _)) = b.name_of(r) else { continue };
                         let Some(&scope) = b.node_scope.get(&r) else { continue };
-                        defs.entry(name).or_insert(Def { decl: r, scope });
+                        let def_entry = Def { decl: r, scope, library: tree_lib.clone() };
+                        lib_defs.entry((tree_lib.clone(), name.clone())).or_insert_with(|| def_entry.clone());
+                        defs.entry(name).or_insert(def_entry);
                     }
                     CheckerDecl => {
                         let r = NodeRef { tree: ti, node: n };
                         let Some((name, _)) = b.name_of(r) else { continue };
                         let Some(&scope) = b.node_scope.get(&r) else { continue };
+                        let def_entry = Def { decl: r, scope, library: tree_lib.clone() };
                         if let Some((pkg, _)) = &cur_pkg {
-                            checkers.entry(format!("{pkg}::{name}")).or_insert(Def { decl: r, scope });
+                            checkers.entry(format!("{pkg}::{name}")).or_insert(def_entry);
                         } else {
-                            checkers.entry(name).or_insert(Def { decl: r, scope });
+                            checkers.entry(name).or_insert(def_entry);
                         }
                     }
                     CovergroupDecl => {
@@ -327,15 +356,17 @@ impl<'b, 't> Elab<'b, 't> {
                         .map(|k| b.toks_of(*k).concat())
                         .collect()
                 });
-                binds.push((target, list, r, container, None));
+                binds.push(BindEntry { target, list, node: r, container, gen_prefix: String::new(), vals: None });
             }
         }
         let orig_binds = binds.clone();
         Elab {
             b,
             defs,
+            lib_defs,
             checkers,
             configs,
+            liblist_stack: Vec::new(),
             covergroups,
             nettypes,
             proc_clock_ctx: None,
@@ -948,20 +979,23 @@ impl<'b, 't> Elab<'b, 't> {
 
     #[allow(clippy::type_complexity)]
     pub fn run(&mut self) {
-        let mut prev_sig: Option<(Vec<(String, Option<Vec<String>>, NodeRef)>, Vec<(String, String, Option<CVal>)>)> =
-            None;
+        let mut prev_sig: Option<(
+            Vec<(String, Option<Vec<String>>, NodeRef, String)>,
+            Vec<(String, String, Option<CVal>)>,
+        )> = None;
         for _ in 0..8 {
             self.run_once();
-            let mut next_binds: Vec<Bind> = self.orig_binds.iter().filter(|bd| bd.3.is_none()).cloned().collect();
+            let mut next_binds: Vec<BindEntry> =
+                self.orig_binds.iter().filter(|bd| bd.container.is_none()).cloned().collect();
             next_binds.extend(self.discovered_binds.iter().cloned());
-            let bind_sig: Vec<(String, Option<Vec<String>>, NodeRef)> =
-                next_binds.iter().map(|b| (b.0.clone(), b.1.clone(), b.2)).collect();
+            let bind_sig: Vec<(String, Option<Vec<String>>, NodeRef, String)> =
+                next_binds.iter().map(|b| (b.target.clone(), b.list.clone(), b.node, b.gen_prefix.clone())).collect();
             let mut dp_sig: Vec<(String, String, Option<CVal>)> =
                 self.upward_defparams.iter().map(|((p, k), o)| (p.clone(), k.clone(), o.val.clone())).collect();
             dp_sig.sort_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
             let cur_sig = (bind_sig, dp_sig);
-            let cur_active_sig: Vec<(String, Option<Vec<String>>, NodeRef)> =
-                self.binds.iter().map(|b| (b.0.clone(), b.1.clone(), b.2)).collect();
+            let cur_active_sig: Vec<(String, Option<Vec<String>>, NodeRef, String)> =
+                self.binds.iter().map(|b| (b.target.clone(), b.list.clone(), b.node, b.gen_prefix.clone())).collect();
             if cur_active_sig == cur_sig.0 && prev_sig.as_ref().is_some_and(|ps| ps.1 == cur_sig.1) {
                 break;
             }
@@ -971,7 +1005,8 @@ impl<'b, 't> Elab<'b, 't> {
         }
         if !self.design.tops.is_empty() {
             let inst_defs: HashSet<&str> = self.design.instances.iter().map(|i| i.definition.as_str()).collect();
-            for (target, list, bd, _, _) in &self.binds {
+            for be in &self.binds {
+                let (target, list, bd) = (&be.target, &be.list, &be.node);
                 let target_exists =
                     self.defs.contains_key(target.as_str()) || self.checkers.contains_key(target.as_str());
                 match list {
@@ -1050,6 +1085,7 @@ impl<'b, 't> Elab<'b, 't> {
         self.locator = crate::Locator::default();
         self.design_stack.clear();
         self.gen_stack.clear();
+        self.liblist_stack.clear();
         self.non_ansi_stack.clear();
         self.matched_cli_params.clear();
         self.active_binds.clear();
@@ -1066,10 +1102,32 @@ impl<'b, 't> Elab<'b, 't> {
         for top in &tops {
             self.interface_ports(top);
             self.out.push(format!("$root instance {top} : {top}"));
-            let decl = self.defs.get(top).map(|d| d.decl).unwrap_or(NodeRef { tree: 0, node: NodeId(0) });
+            let cfg_top_def = self.active_config_for(top).and_then(|cfg| {
+                cfg.design_tops
+                    .iter()
+                    .find(|(_, c, _)| c == top)
+                    .and_then(|(lib_opt, c, _)| self.lookup_def(lib_opt.as_deref(), c))
+                    .cloned()
+            });
+            let top_liblist = self.active_config_for(top).map(|cfg| cfg.default_liblist.clone()).unwrap_or_default();
+            let resolved_top = cfg_top_def.or_else(|| self.defs.get(top).cloned());
+            let decl = resolved_top.as_ref().map(|d| d.decl).unwrap_or(NodeRef { tree: 0, node: NodeId(0) });
             let (over, pend) = self.cli_overrides_for_top(top, decl);
             let loc = self.loc_of(decl);
-            self.instance(top, top, top, &over, pend, Rc::new(HashMap::default()), Vec::new(), loc, 0);
+            self.liblist_stack.push(top_liblist);
+            self.instance_with_def(
+                top,
+                resolved_top,
+                top,
+                top,
+                &over,
+                pend,
+                Rc::new(HashMap::default()),
+                Vec::new(),
+                loc,
+                0,
+            );
+            self.liblist_stack.pop();
         }
         // Check that every `-G` parameter override matched at least one elaborated parameter.
         let diag_anchor = tops
@@ -1193,9 +1251,10 @@ impl<'b, 't> Elab<'b, 't> {
 
     /// One instance of definition `def` at `path`.
     #[allow(clippy::too_many_arguments)]
-    fn instance(
+    fn instance_with_def(
         &mut self,
         def: &str,
+        resolved_def: Option<Def>,
         leaf_name: &str,
         path: &str,
         over: &Overrides,
@@ -1205,21 +1264,20 @@ impl<'b, 't> Elab<'b, 't> {
         loc: crate::Loc,
         depth: usize,
     ) {
+        let Some(d) = resolved_def.or_else(|| self.defs.get(def).cloned()) else { return };
         if depth > MAX_DEPTH {
-            if let Some(d) = self.defs.get(def) {
-                if self.checked.insert(d.decl) {
-                    self.diags.push(crate::names::Diag {
-                        tree: d.decl.tree,
-                        node: d.decl.node,
-                        message: format!("maximum instance elaboration depth ({MAX_DEPTH}) exceeded in '{def}'"),
-                    });
-                }
+            if self.checked.insert(d.decl) {
+                self.diags.push(crate::names::Diag {
+                    tree: d.decl.tree,
+                    node: d.decl.node,
+                    message: format!("maximum instance elaboration depth ({MAX_DEPTH}) exceeded in '{def}'"),
+                });
             }
             return;
         }
         self.defparams.push(pend);
         self.envs.push(env);
-        self.instance_body(def, leaf_name, path, over, port_conns, loc, depth);
+        self.instance_body(def, d, leaf_name, path, over, port_conns, loc, depth);
         self.envs.pop();
         self.defparams.pop();
     }
@@ -1232,6 +1290,7 @@ impl<'b, 't> Elab<'b, 't> {
     fn instance_body(
         &mut self,
         def: &str,
+        d: Def,
         leaf_name: &str,
         path: &str,
         over: &Overrides,
@@ -1239,8 +1298,8 @@ impl<'b, 't> Elab<'b, 't> {
         loc: crate::Loc,
         depth: usize,
     ) {
-        let Some(d) = self.defs.get(def) else { return };
         let (decl, scope) = (d.decl, d.scope);
+        let is_cell = self.b.trees[decl.tree].is_in_celldefine(decl.node);
         self.reached.insert(decl);
         let logged = self.bound == 0;
         if logged {
@@ -1272,6 +1331,8 @@ impl<'b, 't> Elab<'b, 't> {
                 rel_path,
                 path: path.to_string(),
                 definition: def.to_string(),
+                library: d.library,
+                is_cell,
                 is_interface,
                 is_checker: false,
                 is_bound: self.bound > 0,
@@ -1370,31 +1431,66 @@ impl<'b, 't> Elab<'b, 't> {
             None
         };
         // Instances bound into this one: keep `design_stack` active so bound children attach under `inst_id`!
-        let matches_inst_path =
-            |rel: &str, container: Option<NodeRef>, stack: &[InstanceId], insts: &[DesignInstance]| {
-                if let Some(c_decl) = container {
-                    if path == rel {
-                        return true;
-                    }
-                    stack.iter().any(|&anc_id| {
-                        let anc = &insts[anc_id.0 as usize];
-                        anc.def_node == (c_decl.tree, c_decl.node) && format!("{}.{rel}", anc.path) == path
-                    })
-                } else {
-                    path == rel || path.ends_with(&format!(".{rel}"))
+        let matches_inst_path = |rel: &str,
+                                 container: Option<NodeRef>,
+                                 gen_prefix: &str,
+                                 stack: &[InstanceId],
+                                 insts: &[DesignInstance]| {
+            if let Some(c_decl) = container {
+                if path == rel {
+                    return true;
                 }
-            };
+                stack.iter().any(|&anc_id| {
+                    let anc = &insts[anc_id.0 as usize];
+                    if anc.def_node != (c_decl.tree, c_decl.node) {
+                        return false;
+                    }
+                    // Walk from the bind's enclosing generate prefix outward to the module scope.
+                    let mut gp = gen_prefix;
+                    loop {
+                        let cand = if gp.is_empty() {
+                            format!("{}.{rel}", anc.path)
+                        } else {
+                            format!("{}.{gp}.{rel}", anc.path)
+                        };
+                        if cand == path {
+                            return true;
+                        }
+                        if gp.is_empty() {
+                            break;
+                        }
+                        gp = match gp.rfind('.') {
+                            Some(i) => &gp[..i],
+                            None => "",
+                        };
+                    }
+                    false
+                })
+            } else {
+                path == rel || path.ends_with(&format!(".{rel}"))
+            }
+        };
         let mut binds = Vec::new();
         if self.uninst == 0 {
-            for (target, list, bd, container, bd_vals) in &self.binds {
+            for be in &self.binds {
+                let (target, list, bd, container, gen_prefix, bd_vals) =
+                    (&be.target, &be.list, be.node, be.container, be.gen_prefix.as_str(), &be.vals);
                 let matched = match list {
                     None if target == def => true,
-                    None => matches_inst_path(target, *container, &self.design_stack, &self.design.instances),
+                    None => {
+                        matches_inst_path(target, container, gen_prefix, &self.design_stack, &self.design.instances)
+                    }
                     Some(l) if target == def => {
                         let mut any_item = false;
                         for (idx, item) in l.iter().enumerate() {
-                            if matches_inst_path(item, *container, &self.design_stack, &self.design.instances) {
-                                self.matched_bind_items.insert((*bd, idx));
+                            if matches_inst_path(
+                                item,
+                                container,
+                                gen_prefix,
+                                &self.design_stack,
+                                &self.design.instances,
+                            ) {
+                                self.matched_bind_items.insert((bd, idx));
                                 any_item = true;
                             }
                         }
@@ -1403,15 +1499,26 @@ impl<'b, 't> Elab<'b, 't> {
                     Some(_) => false,
                 };
                 if matched {
-                    self.matched_binds.insert(*bd);
-                    binds.push((*bd, bd_vals.clone()));
+                    self.matched_binds.insert(bd);
+                    binds.push((bd, bd_vals.clone()));
                 }
             }
         }
         for (bd, bd_vals) in binds {
             self.bound += 1;
-            let use_vals = bd_vals.as_ref().unwrap_or(&vals);
-            self.instantiation(bd, path, scope, use_vals, depth);
+            // Merge target instance parameters with enclosing bind-site constants (genvars / localparams).
+            let merged_vals = if let Some(bv) = bd_vals {
+                let mut m = vals.child();
+                for (k, cv) in bv.active_consts() {
+                    if vals.get(&k).is_none() {
+                        m.insert(k, Some(cv));
+                    }
+                }
+                m
+            } else {
+                vals.clone()
+            };
+            self.instantiation(bd, path, scope, &merged_vals, depth);
             self.bound -= 1;
         }
         if pushed_design {
@@ -2640,8 +2747,8 @@ impl<'b, 't> Elab<'b, 't> {
             self.instantiate_checker(c, &chk_key, chk_decl, chk_scope, path, scope, vals, depth);
             return;
         }
-        let def = self.resolve_configured_cell(path, &def_lookup);
-        let Some(d) = self.defs.get(&def) else {
+        let (def, cell_def_opt, _) = self.resolve_configured_def(path, "", &def_lookup);
+        let Some(d) = cell_def_opt.or_else(|| self.defs.get(&def).cloned()) else {
             if self.black_box_modules.contains(&def_lookup) || self.black_box_modules.contains(&def) {
                 self.instantiate_blackbox_stub(c, dt, &def, path, scope, vals);
                 return;
@@ -2738,7 +2845,7 @@ impl<'b, 't> Elab<'b, 't> {
             }
             let Some((name, _)) = b.name_of(inst) else { continue };
             let dims: Vec<NodeRef> = b.children(inst).into_iter().filter(|k| b.kind(*k) == Dim).collect();
-            let mut names = vec![name.clone()];
+            let mut entries: Vec<(String, u32)> = vec![(name.clone(), 0)];
             for dim in dims {
                 *b.inst.borrow_mut() = vals.clone();
                 let Some((l, r)) = b.dim_range(dim, scope, &self.env()) else { return };
@@ -2752,13 +2859,24 @@ impl<'b, 't> Elab<'b, 't> {
                     }
                     return;
                 }
+                let dim_len = (l.abs_diff(r) + 1) as u32;
                 let idx: Vec<i128> = if l >= r { (r..=l).collect() } else { (l..=r).collect() };
-                names = names.iter().flat_map(|n| idx.iter().map(move |i| format!("{n}[{i}]"))).collect();
+                entries = entries
+                    .iter()
+                    .flat_map(|(n, prev_pos)| {
+                        idx.iter().map(move |&i| {
+                            // IEEE §23.3.3.5: rightmost index `r` gets LSB slice (pos_from_right = 0).
+                            let pos_in_dim = if l >= r { (i - r) as u32 } else { (r - i) as u32 };
+                            (format!("{n}[{i}]"), prev_pos * dim_len + pos_in_dim)
+                        })
+                    })
+                    .collect();
             }
+            let array_len = entries.len();
             let port_conns = self.extract_port_conns(inst, vals);
             let loc = self.loc_of(inst);
             let cur_gen = self.cur_gen_prefix();
-            for n in names {
+            for (n, pos_from_right) in entries {
                 if self.bound > 0 {
                     if let Some(&pid) = self.design_stack.last() {
                         let pinst = &self.design.instances[pid.0 as usize];
@@ -2776,7 +2894,8 @@ impl<'b, 't> Elab<'b, 't> {
                 }
                 let env = Rc::new(types.clone());
                 let child_path = format!("{path}.{n}");
-                let actual_def = self.resolve_configured_instance(&child_path, &def);
+                let (actual_def, resolved_def, child_liblist) =
+                    self.resolve_configured_def(path, &child_path, &def_lookup);
                 self.out.push(format!("{path} instance {n} : {actual_def}"));
                 let mut over = over.clone();
                 let mut pend = Vec::new();
@@ -2810,8 +2929,27 @@ impl<'b, 't> Elab<'b, 't> {
                         }
                     }
                 }
-                self.instance(&actual_def, &n, &child_path, &over, pend, env, port_conns.clone(), loc, depth + 1);
+                if let Some(ll) = child_liblist.as_ref() {
+                    self.liblist_stack.push(ll.clone());
+                }
+                self.instance_with_def(
+                    &actual_def,
+                    resolved_def,
+                    &n,
+                    &child_path,
+                    &over,
+                    pend,
+                    env,
+                    port_conns.clone(),
+                    loc,
+                    depth + 1,
+                );
+                if child_liblist.is_some() {
+                    self.liblist_stack.pop();
+                }
                 self.check_port_names(inst, &actual_def, &child_path, &port_conns);
+                let arr_meta = (array_len > 1).then_some((pos_from_right, array_len));
+                self.validate_port_connections(inst, &child_path, &port_conns, arr_meta);
             }
         }
     }
@@ -2864,6 +3002,8 @@ impl<'b, 't> Elab<'b, 't> {
                         rel_path,
                         path: child_path.clone(),
                         definition: actual_def,
+                        library: "work".to_string(),
+                        is_cell: false,
                         is_interface: false,
                         is_checker: false,
                         is_bound: self.bound > 0,
@@ -2919,6 +3059,202 @@ impl<'b, 't> Elab<'b, 't> {
         }
         for (arg, message) in found {
             self.diags.push(crate::names::Diag { tree: arg.tree, node: arg.node, message });
+        }
+    }
+
+    /// Validates IEEE 1800-2023 §23.3 port connection rules (`inout` collapsing, `ref` aliasing,
+    /// `.name`/`.*` implicit bindings, and §23.3.3.5 instance-array port slicing/fanout) and
+    /// records [`PortBinding`] metadata on [`ElaboratedDesign::port_bindings`].
+    fn validate_port_connections(
+        &mut self,
+        inst_node: NodeRef,
+        child_path: &str,
+        conns: &[PortConn],
+        array_meta: Option<(u32, usize)>,
+    ) {
+        if self.uninst > 0 {
+            return;
+        }
+        let Some(&cid) = self.design.inst_by_path.get(child_path) else { return };
+        let Some(pid) = self.design.instances[cid.0 as usize].parent else { return };
+        let child_ports: Vec<SymbolId> = self.design.instances[cid.0 as usize].ports.clone();
+        if child_ports.is_empty() {
+            return;
+        }
+        let b = self.b;
+        let args: Vec<NodeRef> = b
+            .child(inst_node, ArgList)
+            .map(|al| b.children(al).into_iter().filter(|a| b.kind(*a) == Arg).collect())
+            .unwrap_or_default();
+        let mut bindings = Vec::with_capacity(child_ports.len());
+        let mut new_diags: Vec<(NodeRef, String)> = Vec::new();
+        for (port_idx, port_sid) in child_ports.into_iter().enumerate() {
+            let psym = &self.design.symbols[port_sid.0 as usize];
+            let SymbolKind::Port { dir, .. } = psym.kind else { continue };
+            let port_name = psym.name.clone();
+            let port_ty = psym.ty.clone();
+            let conn_opt = conns
+                .iter()
+                .find(|c| c.port_name.as_deref() == Some(port_name.as_str()))
+                .or_else(|| conns.iter().find(|c| c.port_name.is_none() && !c.wildcard && c.arg_index == port_idx))
+                .or_else(|| conns.iter().find(|c| c.wildcard));
+            let Some(conn) = conn_opt else { continue };
+            let diag_node = args.get(conn.arg_index).copied().unwrap_or(inst_node);
+            let is_implicit = conn.implicit_named || conn.wildcard;
+            let parent_inst = &self.design.instances[pid.0 as usize];
+            let mut parent_sym: Option<SymbolId> = None;
+            let mut expr_node: Option<NodeRef> = None;
+            if is_implicit {
+                parent_sym = parent_inst.resolve_lexical(&conn.scope_prefix, &port_name);
+                if conn.implicit_named && parent_sym.is_none() {
+                    // Check if it is an interface instance in parent before diagnosing.
+                    let is_iface_child = parent_inst.children.iter().any(|&ch| {
+                        let ch_i = &self.design.instances[ch.0 as usize];
+                        ch_i.is_interface && (ch_i.name == port_name || ch_i.rel_path == port_name)
+                    });
+                    if !is_iface_child && self.checked.insert(diag_node) {
+                        new_diags.push((
+                            diag_node,
+                            format!("undeclared identifier '{port_name}' in implicit port connection"),
+                        ));
+                    }
+                }
+            } else if let Some((tr, nd)) = conn.expr {
+                let nr = NodeRef { tree: tr, node: nd };
+                expr_node = Some(nr);
+                if b.kind(nr) == NameExpr {
+                    let raw = b.tree(nr).bare_text(nr.node);
+                    let clean = raw.trim().strip_prefix('\\').unwrap_or(raw.trim());
+                    parent_sym = parent_inst.resolve_lexical(&conn.scope_prefix, clean);
+                }
+            }
+            let is_non_lvalue_expr = expr_node.is_some_and(|nr| {
+                matches!(
+                    b.kind(nr),
+                    Literal | BinaryExpr | PrefixExpr | PostfixExpr | CondExpr | CallExpr | AssignPattern
+                )
+            });
+            let mut is_collapsed_inout = false;
+            let mut is_ref_alias = false;
+            match dir {
+                PortDir::Inout => {
+                    if is_non_lvalue_expr {
+                        if self.checked.insert(diag_node) {
+                            new_diags.push((
+                                diag_node,
+                                format!("inout port '{port_name}' cannot be connected to a non-lvalue expression"),
+                            ));
+                        }
+                    } else if let Some(psid) = parent_sym {
+                        let p = &self.design.symbols[psid.0 as usize];
+                        let p_is_net = matches!(p.kind, SymbolKind::Net { .. } | SymbolKind::Port { is_net: true, .. });
+                        if p_is_net {
+                            is_collapsed_inout = true;
+                        } else if matches!(
+                            p.kind,
+                            SymbolKind::Var | SymbolKind::Port { is_net: false, dir: PortDir::Input | PortDir::Output }
+                        ) && p.ty.is_packed()
+                            && self.checked.insert(diag_node)
+                        {
+                            new_diags.push((
+                                diag_node,
+                                format!("inout port '{port_name}' must connect to a net, not variable '{}'", p.name),
+                            ));
+                        }
+                    }
+                }
+                PortDir::Ref => {
+                    if is_non_lvalue_expr {
+                        if self.checked.insert(diag_node) {
+                            new_diags.push((
+                                diag_node,
+                                format!("ref port '{port_name}' must connect to a variable, not an expression"),
+                            ));
+                        }
+                    } else if let Some(psid) = parent_sym {
+                        let p = &self.design.symbols[psid.0 as usize];
+                        let p_is_net = matches!(p.kind, SymbolKind::Net { .. } | SymbolKind::Port { is_net: true, .. });
+                        if p_is_net {
+                            if self.checked.insert(diag_node) {
+                                new_diags.push((
+                                    diag_node,
+                                    format!("ref port '{port_name}' cannot connect to net '{}'", p.name),
+                                ));
+                            }
+                        } else {
+                            is_ref_alias = true;
+                            if array_meta.is_none() {
+                                if let (Some((pw, ps, _)), Some((aw, a_s, _))) =
+                                    (port_ty.integral_shape(), p.ty.integral_shape())
+                                {
+                                    if (pw != aw || ps != a_s) && self.checked.insert(diag_node) {
+                                        new_diags.push((
+                                            diag_node,
+                                            format!(
+                                                "ref port '{port_name}' requires an equivalent data type to actual '{}'",
+                                                p.name
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut array_slice = None;
+            if let (Some((pos_from_right, array_len)), Some(psid)) = (array_meta, parent_sym) {
+                let p = &self.design.symbols[psid.0 as usize];
+                let elem_index = array_len.saturating_sub(1).saturating_sub(pos_from_right as usize);
+                if let RtlType::UnpackedArray { dims, .. } = &p.ty {
+                    if let Some(&(l, r)) = dims.first() {
+                        let ulen = (l.abs_diff(r) + 1) as usize;
+                        if ulen == array_len {
+                            array_slice = Some(ArrayPortSlice {
+                                elem_index,
+                                array_len,
+                                mode: ArrayPortMode::UnpackedElement { index: elem_index },
+                            });
+                        }
+                    }
+                } else if let (Some(pw), Some(aw)) = (port_ty.bit_width(), p.ty.bit_width()) {
+                    if pw > 0 && aw > 0 {
+                        if aw == pw {
+                            array_slice =
+                                Some(ArrayPortSlice { elem_index, array_len, mode: ArrayPortMode::ScalarFanout });
+                        } else if aw == (array_len as u32).saturating_mul(pw) {
+                            array_slice = Some(ArrayPortSlice {
+                                elem_index,
+                                array_len,
+                                mode: ArrayPortMode::Slice { lsb: pos_from_right * pw, width: pw },
+                            });
+                        } else if self.checked.insert(diag_node) {
+                            new_diags.push((
+                                diag_node,
+                                format!(
+                                    "port '{port_name}' width ({pw}) is incompatible with connection width ({aw}) on {array_len}-element instance array"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            bindings.push(PortBinding {
+                child_port: port_sid,
+                parent_sym,
+                dir,
+                is_collapsed_inout,
+                is_ref_alias,
+                is_implicit,
+                array_slice,
+            });
+        }
+        if !bindings.is_empty() {
+            self.design.port_bindings.insert(cid, bindings);
+        }
+        for (node, message) in new_diags {
+            self.diags.push(crate::names::Diag { tree: node.tree, node: node.node, message });
         }
     }
 
@@ -3002,7 +3338,14 @@ impl<'b, 't> Elab<'b, 't> {
                 .map(|k| self.eval_bind_path(*k, scope, vals))
                 .collect()
         });
-        self.discovered_binds.push((target, list, c, container, Some(vals.clone())));
+        self.discovered_binds.push(BindEntry {
+            target,
+            list,
+            node: c,
+            container,
+            gen_prefix: self.cur_gen_prefix(),
+            vals: Some(vals.clone()),
+        });
     }
 
     fn defparams_of(
@@ -3051,7 +3394,7 @@ impl<'b, 't> Elab<'b, 't> {
         for pair in kids.chunks_exact(2) {
             let (target, e) = (pair[0], pair[1]);
             let eval_target = self.eval_bind_path(target, scope, vals);
-            let mut segs: Vec<String> = eval_target.split('.').map(str::to_string).collect();
+            let segs: Vec<String> = eval_target.split('.').map(str::to_string).collect();
             if segs.len() < 2 {
                 continue;
             }
@@ -3085,15 +3428,68 @@ impl<'b, 't> Elab<'b, 't> {
             if matched_upward {
                 continue;
             }
-            // If written inside a generate block (`if (1) begin : blk r r1(); defparam r1.p = 1; end`),
-            // prepend `cur_gen` if `segs` is relative to the block!
+            // Search from `cur_gen` outward through enclosing generate scopes to module scope
+            // for an already-elaborated target instance (handling `defparam u_lane.BASE = 7`
+            // placed inside a nested child generate block after `u_lane` in an enclosing block).
+            let inst_target = segs[..segs.len() - 1].join(".");
+            let pname = segs[segs.len() - 1].clone();
+            let mut resolved_existing = false;
+            if let Some(&pid) = self.design_stack.last() {
+                let ppath = self.design.instances[pid.0 as usize].path.clone();
+                let mut gp = cur_gen.as_str();
+                loop {
+                    let cand = if gp.is_empty() {
+                        format!("{ppath}.{inst_target}")
+                    } else {
+                        format!("{ppath}.{gp}.{inst_target}")
+                    };
+                    if self.design.inst_by_path.contains_key(&cand) {
+                        self.upward_defparams.insert((cand, pname.clone()), o.clone());
+                        resolved_existing = true;
+                        break;
+                    }
+                    if gp.is_empty() {
+                        break;
+                    }
+                    gp = match gp.rfind('.') {
+                        Some(i) => &gp[..i],
+                        None => "",
+                    };
+                }
+            }
+            if !resolved_existing && self.design.inst_by_path.contains_key(&inst_target) {
+                self.upward_defparams.insert((inst_target.clone(), pname.clone()), o.clone());
+                resolved_existing = true;
+            }
+            if resolved_existing {
+                continue;
+            }
+            // For targets elaborated later, enqueue relative to enclosing generate scopes
+            // (outermost first, innermost last so the nearest scope wins).
+            let mut candidates: Vec<Vec<String>> = Vec::new();
             if !cur_gen.is_empty() && !eval_target.starts_with(&format!("{cur_gen}.")) {
-                let mut prefixed: Vec<String> = cur_gen.split('.').map(str::to_string).collect();
-                prefixed.extend(segs);
-                segs = prefixed;
+                let mut gp = cur_gen.as_str();
+                loop {
+                    if gp.is_empty() {
+                        candidates.push(segs.clone());
+                        break;
+                    }
+                    let mut prefixed: Vec<String> = gp.split('.').map(str::to_string).collect();
+                    prefixed.extend(segs.iter().cloned());
+                    candidates.push(prefixed);
+                    gp = match gp.rfind('.') {
+                        Some(i) => &gp[..i],
+                        None => "",
+                    };
+                }
+                candidates.reverse();
+            } else {
+                candidates.push(segs);
             }
             if let Some(d) = self.defparams.last_mut() {
-                d.push((segs, o));
+                for cand in candidates {
+                    d.push((cand, o.clone()));
+                }
             }
         }
     }
@@ -3165,8 +3561,11 @@ impl<'b, 't> Elab<'b, 't> {
             name,
             decl: cfg_node,
             design_tops: Vec::new(),
+            default_liblist: Vec::new(),
             inst_uses: HashMap::default(),
+            inst_liblists: HashMap::default(),
             cell_uses: HashMap::default(),
+            cell_liblists: HashMap::default(),
         };
         for r in b.children(cfg_node) {
             if b.kind(r) != ConfigRule {
@@ -3186,22 +3585,36 @@ impl<'b, 't> Elab<'b, 't> {
                         }
                     }
                 }
+                Some("default") => {
+                    if let Some(ll_pos) = toks.iter().position(|&t| t == "liblist") {
+                        spec.default_liblist = toks[ll_pos + 1..].iter().map(|s| (*s).to_string()).collect();
+                    }
+                }
                 Some("instance") => {
                     if let Some(use_pos) = toks.iter().position(|&t| t == "use") {
                         let inst_path = toks[1..use_pos].concat();
-                        if let Some(bound_cell) = Self::extract_config_use_cell(&toks[use_pos + 1..]) {
-                            spec.inst_uses.insert(inst_path, (bound_cell, r));
+                        if let Some((lib_opt, bound_cell)) = Self::extract_config_use_target(&toks[use_pos + 1..]) {
+                            spec.inst_uses.insert(inst_path, (lib_opt, bound_cell, r));
                         }
+                    } else if let Some(ll_pos) = toks.iter().position(|&t| t == "liblist") {
+                        let inst_path = toks[1..ll_pos].concat();
+                        let libs: Vec<String> = toks[ll_pos + 1..].iter().map(|s| (*s).to_string()).collect();
+                        spec.inst_liblists.insert(inst_path, (libs, r));
                     }
                 }
                 Some("cell") => {
                     if let Some(use_pos) = toks.iter().position(|&t| t == "use") {
                         let cell_toks = &toks[1..use_pos];
-                        let src_cell = cell_toks.last().copied().unwrap_or("");
-                        if !src_cell.is_empty() {
-                            if let Some(bound_cell) = Self::extract_config_use_cell(&toks[use_pos + 1..]) {
-                                spec.cell_uses.insert(src_cell.to_string(), (bound_cell, r));
+                        if let Some((src_lib, src_cell)) = Self::extract_config_lib_cell(cell_toks) {
+                            if let Some((lib_opt, bound_cell)) = Self::extract_config_use_target(&toks[use_pos + 1..]) {
+                                spec.cell_uses.insert((src_lib, src_cell), (lib_opt, bound_cell, r));
                             }
+                        }
+                    } else if let Some(ll_pos) = toks.iter().position(|&t| t == "liblist") {
+                        let cell_toks = &toks[1..ll_pos];
+                        if let Some((src_lib, src_cell)) = Self::extract_config_lib_cell(cell_toks) {
+                            let libs: Vec<String> = toks[ll_pos + 1..].iter().map(|s| (*s).to_string()).collect();
+                            spec.cell_liblists.insert((src_lib, src_cell), (libs, r));
                         }
                     }
                 }
@@ -3211,14 +3624,37 @@ impl<'b, 't> Elab<'b, 't> {
         Some(spec)
     }
 
-    fn extract_config_use_cell(after_use: &[&str]) -> Option<String> {
-        let end = after_use.iter().position(|&t| matches!(t, ":" | "#")).unwrap_or(after_use.len());
-        let slice = &after_use[..end];
+    fn extract_config_lib_cell(slice: &[&str]) -> Option<(Option<String>, String)> {
         match slice {
-            [cell] => Some((*cell).to_string()),
-            [_lib, ".", cell] => Some((*cell).to_string()),
+            [cell] => Some((None, (*cell).to_string())),
+            [lib, ".", cell] => Some((Some((*lib).to_string()), (*cell).to_string())),
             _ => None,
         }
+    }
+
+    fn extract_config_use_target(after_use: &[&str]) -> Option<(Option<String>, String)> {
+        let end = after_use.iter().position(|&t| matches!(t, ":" | "#")).unwrap_or(after_use.len());
+        Self::extract_config_lib_cell(&after_use[..end])
+    }
+
+    fn lookup_def(&self, lib: Option<&str>, cell: &str) -> Option<&Def> {
+        if let Some(l) = lib {
+            if let Some(d) = self.lib_defs.get(&(l.to_string(), cell.to_string())) {
+                return Some(d);
+            }
+            if l == "work" {
+                return self.defs.get(cell);
+            }
+            return None;
+        }
+        if let Some(ll) = self.liblist_stack.last() {
+            for l in ll {
+                if let Some(d) = self.lib_defs.get(&(l.clone(), cell.to_string())) {
+                    return Some(d);
+                }
+            }
+        }
+        self.defs.get(cell)
     }
 
     fn validate_configs(&mut self) {
@@ -3231,8 +3667,15 @@ impl<'b, 't> Elab<'b, 't> {
                     message: format!("config '{}' is missing a 'design' statement", cfg.name),
                 });
             }
-            for (_, cell, r) in &cfg.design_tops {
-                if !self.defs.contains_key(cell) && self.checked.insert(*r) {
+            for (lib_opt, cell, r) in &cfg.design_tops {
+                let exists = match lib_opt {
+                    Some(l) => {
+                        self.lib_defs.contains_key(&(l.clone(), cell.clone()))
+                            || (l == "work" && self.defs.contains_key(cell))
+                    }
+                    None => self.defs.contains_key(cell),
+                };
+                if !exists && self.checked.insert(*r) {
                     self.diags.push(crate::names::Diag {
                         tree: r.tree,
                         node: r.node,
@@ -3240,8 +3683,15 @@ impl<'b, 't> Elab<'b, 't> {
                     });
                 }
             }
-            for (ipath, (bound_cell, r)) in &cfg.inst_uses {
-                if !self.defs.contains_key(bound_cell) && self.checked.insert(*r) {
+            for (ipath, (lib_opt, bound_cell, r)) in &cfg.inst_uses {
+                let exists = match lib_opt {
+                    Some(l) => {
+                        self.lib_defs.contains_key(&(l.clone(), bound_cell.clone()))
+                            || (l == "work" && self.defs.contains_key(bound_cell))
+                    }
+                    None => self.defs.contains_key(bound_cell),
+                };
+                if !exists && self.checked.insert(*r) {
                     self.diags.push(crate::names::Diag {
                         tree: r.tree,
                         node: r.node,
@@ -3263,8 +3713,15 @@ impl<'b, 't> Elab<'b, 't> {
                     }
                 }
             }
-            for (bound_cell, r) in cfg.cell_uses.values() {
-                if !self.defs.contains_key(bound_cell) && self.checked.insert(*r) {
+            for (lib_opt, bound_cell, r) in cfg.cell_uses.values() {
+                let exists = match lib_opt {
+                    Some(l) => {
+                        self.lib_defs.contains_key(&(l.clone(), bound_cell.clone()))
+                            || (l == "work" && self.defs.contains_key(bound_cell))
+                    }
+                    None => self.defs.contains_key(bound_cell),
+                };
+                if !exists && self.checked.insert(*r) {
                     self.diags.push(crate::names::Diag {
                         tree: r.tree,
                         node: r.node,
@@ -3293,23 +3750,76 @@ impl<'b, 't> Elab<'b, 't> {
         None
     }
 
-    fn resolve_configured_cell(&self, parent_path: &str, cell: &str) -> String {
-        if let Some(cfg) = self.active_config_for(parent_path) {
-            if let Some((bound, _)) = cfg.cell_uses.get(cell) {
-                if self.defs.contains_key(bound) {
-                    return bound.clone();
+    /// Resolves `(actual_cell_name, resolved_def, optional_child_liblist)` according to
+    /// IEEE 1800-2023 §33.4 precedence: `instance use` > `instance liblist` > `cell use`
+    /// > `cell liblist` > inherited/default `liblist` > default `"work"`.
+    fn resolve_configured_def(
+        &self,
+        parent_path: &str,
+        child_path: &str,
+        cell: &str,
+    ) -> (String, Option<Def>, Option<Vec<String>>) {
+        let lookup_in_liblist = |libs: &[String], target_cell: &str| -> Option<Def> {
+            for l in libs {
+                if let Some(d) = self.lib_defs.get(&(l.clone(), target_cell.to_string())) {
+                    return Some(d.clone());
+                }
+            }
+            None
+        };
+        let root_ref = if child_path.is_empty() { parent_path } else { child_path };
+        if let Some(cfg) = self.active_config_for(root_ref) {
+            if !child_path.is_empty() {
+                if let Some((lib_opt, bound_cell, _)) = cfg.inst_uses.get(child_path) {
+                    if let Some(d) = self.lookup_def(lib_opt.as_deref(), bound_cell) {
+                        return (bound_cell.clone(), Some(d.clone()), None);
+                    }
+                }
+                if let Some((libs, _)) = cfg.inst_liblists.get(child_path) {
+                    if let Some(d) = lookup_in_liblist(libs, cell) {
+                        return (cell.to_string(), Some(d), Some(libs.clone()));
+                    }
+                    return (cell.to_string(), self.defs.get(cell).cloned(), Some(libs.clone()));
+                }
+            }
+            if let Some((lib_opt, bound_cell, _)) = cfg.cell_uses.get(&(None, cell.to_string())) {
+                if let Some(d) = self.lookup_def(lib_opt.as_deref(), bound_cell) {
+                    return (bound_cell.clone(), Some(d.clone()), None);
+                }
+            }
+            if let Some((libs, _)) = cfg.cell_liblists.get(&(None, cell.to_string())) {
+                if let Some(d) = lookup_in_liblist(libs, cell) {
+                    return (cell.to_string(), Some(d), None);
+                }
+            }
+            // Also check library-qualified `cell lib.cell use/liblist` matching default/active liblist.
+            if let Some(active_ll) = self.liblist_stack.last() {
+                for l in active_ll {
+                    if let Some((lib_opt, bound_cell, _)) = cfg.cell_uses.get(&(Some(l.clone()), cell.to_string())) {
+                        if let Some(d) = self.lookup_def(lib_opt.as_deref(), bound_cell) {
+                            return (bound_cell.clone(), Some(d.clone()), None);
+                        }
+                    }
+                    if let Some((libs, _)) = cfg.cell_liblists.get(&(Some(l.clone()), cell.to_string())) {
+                        if let Some(d) = lookup_in_liblist(libs, cell) {
+                            return (cell.to_string(), Some(d), None);
+                        }
+                    }
                 }
             }
         }
-        cell.to_string()
+        if let Some(active_ll) = self.liblist_stack.last() {
+            if let Some(d) = lookup_in_liblist(active_ll, cell) {
+                return (cell.to_string(), Some(d), None);
+            }
+        }
+        (cell.to_string(), self.defs.get(cell).cloned(), None)
     }
 
     fn resolve_configured_instance(&self, child_path: &str, default_def: &str) -> String {
         if let Some(cfg) = self.active_config_for(child_path) {
-            if let Some((bound, _)) = cfg.inst_uses.get(child_path) {
-                if self.defs.contains_key(bound) {
-                    return bound.clone();
-                }
+            if let Some((_, bound, _)) = cfg.inst_uses.get(child_path) {
+                return bound.clone();
             }
         }
         default_def.to_string()
@@ -3732,6 +4242,8 @@ impl<'b, 't> Elab<'b, 't> {
             rel_path,
             path: path.to_string(),
             definition: def.to_string(),
+            library: self.b.trees[decl.tree].library_name.clone().unwrap_or_else(|| "work".to_string()),
+            is_cell: self.b.trees[decl.tree].is_in_celldefine(decl.node),
             is_interface: false,
             is_checker: true,
             is_bound: self.bound > 0,

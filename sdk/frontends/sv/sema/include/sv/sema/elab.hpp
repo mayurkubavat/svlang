@@ -205,10 +205,35 @@ struct CanonicalChildSpec {
   std::unordered_map<std::string, ResolvedType> type_overrides;
 };
 
+/// Evaluated `bind` directive captured inside an active module/generate scope (IEEE 1800-2023
+/// §23.11).
+struct ActiveBind {
+  const BindDecl* decl = nullptr;
+  std::string gen_prefix;
+  std::string resolved_target;
+  std::vector<std::string> resolved_instances;
+  std::unordered_map<std::string, ConstValue> bind_params;
+};
+
+/// Resolved port connection metadata on an elaborated child instance (IEEE 1800-2023 §23.3).
+struct ElaboratedPortBinding {
+  std::string port_name;
+  PortDir port_dir = PortDir::kNone;
+  std::string parent_signal_name;
+  bool is_collapsed_inout = false;
+  bool is_ref_alias = false;
+  bool is_implicit = false;
+  bool is_array_scalar_fanout = false;
+  std::optional<uint32_t> array_slice_lsb;
+  uint32_t array_slice_width = 0;
+};
+
 /// Immutable Flyweight holding module-local elaborated metadata shared across
 /// identically parameterized instantiations of the same `ModuleDecl`.
 struct CanonicalInstanceBody {
   std::string module_name;
+  std::string library_name = "work";
+  bool is_cell = false;
   bool is_interface = false;
   bool is_program = false;
   bool is_checker = false;
@@ -237,6 +262,7 @@ struct CanonicalInstanceBody {
   std::vector<const ModportDecl*> modports;
   std::vector<const ClockingDecl*> clockings;
   std::vector<const BindDecl*> binds;
+  std::vector<ActiveBind> active_binds;
   std::vector<InstanceArrayInfo> instance_arrays;
   std::vector<const ClassDecl*> classes;
   std::vector<const ConstraintDecl*> out_of_block_constraints;
@@ -306,6 +332,8 @@ struct ElaboratedInstance {
   std::string inst_name;
   std::string full_path;  ///< Dot-separated hierarchical path (e.g. `"top.u_mid.u_leaf"`).
   std::string module_name;
+  std::string library_name = "work";
+  bool is_cell = false;
   bool is_interface = false;
   bool is_program = false;
   bool is_checker = false;
@@ -333,6 +361,8 @@ struct ElaboratedInstance {
   std::vector<const ModportDecl*> modports;
   std::vector<const ClockingDecl*> clockings;
   std::vector<const BindDecl*> binds;
+  std::vector<ActiveBind> active_binds;
+  std::vector<ElaboratedPortBinding> port_bindings;
   std::vector<InstanceArrayInfo> instance_arrays;
   std::vector<const ClassDecl*> classes;
   std::vector<const ConstraintDecl*> out_of_block_constraints;
@@ -397,6 +427,19 @@ struct ElaboratedDesign {
   [[nodiscard]] size_t TotalInstances() const noexcept;
   /// Returns the total elaborated signal count across all roots.
   [[nodiscard]] size_t TotalSignals() const noexcept;
+
+  /// Resolves a hierarchical signal path (`$root.top.sig`, `u_mid.sig`, `mid_mod.sig`,
+  /// `inner.sig`, `g[0].sig`) from `from_inst` at `scope_prefix` (IEEE 1800-2023 §23.8).
+  [[nodiscard]] const ElaboratedSignal* ResolveHierarchicalSignal(
+      const ElaboratedInstance& from_inst, std::string_view scope_prefix,
+      std::string_view raw_path) const;
+
+  /// Resolves a hierarchical or scoped subprogram path (`$unit::fn`, `pkg::fn`,
+  /// `$root.top.fn`, `mid_mod.fn`, `u_sub.fn`) from `from_inst` at `scope_prefix`
+  /// (IEEE 1800-2023 §23.8).
+  [[nodiscard]] const SubprogramDecl* ResolveHierarchicalSubprogram(
+      const ElaboratedInstance& from_inst, std::string_view scope_prefix,
+      std::string_view raw_path) const;
 };
 
 /// Elaborates `unit` into a concrete `ElaboratedDesign`.

@@ -111,6 +111,9 @@ pub struct Output {
     /// The `timescale unit in force from a token index on, as a power of
     /// ten femtoseconds (1ns is 6). The first entry is at token 0.
     pub timescales: Vec<(u32, i32)>,
+    /// `` `celldefine `` / `` `endcelldefine `` / `` `resetall `` state transitions
+    /// indexed by output token position (`(tok_idx, in_celldefine)`).
+    pub celldefines: Vec<(u32, bool)>,
     /// Text of conditional branches not taken: a file and the byte range
     /// from the directive that starts skipping to the one that ends it.
     pub skipped: Vec<(u32, u32, u32)>,
@@ -290,6 +293,8 @@ pub struct Preprocessor {
     expanding: u32,
     /// The `timescale unit in force (see `Output::timescales`).
     time_unit: i32,
+    /// Whether `` `celldefine `` is currently active (IEEE 1800-2023 §22.10).
+    in_celldefine: bool,
     /// Per-directory filename cache for `resolve_include` to avoid repeated
     /// `stat` syscalls across many include directories.
     dir_cache: HashMap<PathBuf, DirEntries>,
@@ -429,6 +434,7 @@ impl Preprocessor {
             line_starts: HashMap::new(),
             expanding: 0,
             time_unit: DEFAULT_TIME_UNIT,
+            in_celldefine: false,
             dir_cache: HashMap::new(),
         };
         if pp.opts.max_include_depth == 0 {
@@ -487,6 +493,7 @@ impl Preprocessor {
         self.out.mains.push(id);
         self.push_file(id);
         self.out.timescales.push((0, self.time_unit));
+        self.out.celldefines.push((0, self.in_celldefine));
         while let Some(t) = self.next() {
             let written = t.written.unwrap_or(t.origin);
             self.out.tokens.push(PpToken {
@@ -525,6 +532,7 @@ impl Preprocessor {
             all.skipped.append(&mut out.skipped);
             all.mains.append(&mut out.mains);
             all.timescales.extend(out.timescales.into_iter().map(|(t, u)| (t + base, u)));
+            all.celldefines.extend(out.celldefines.into_iter().map(|(t, c)| (t + base, c)));
             all.files = out.files;
             all.sources = out.sources;
         }
@@ -803,10 +811,21 @@ impl Preprocessor {
     /// Slang does.
     fn directive_args(&mut self, d: &T, name: &str) {
         match name {
-            "resetall"
-            | "celldefine"
-            | "endcelldefine"
-            | "nounconnected_drive"
+            "resetall" => {
+                if self.in_celldefine {
+                    self.in_celldefine = false;
+                    self.out.celldefines.push((self.out.tokens.len() as u32, false));
+                }
+            }
+            "celldefine" => {
+                self.in_celldefine = true;
+                self.out.celldefines.push((self.out.tokens.len() as u32, true));
+            }
+            "endcelldefine" => {
+                self.in_celldefine = false;
+                self.out.celldefines.push((self.out.tokens.len() as u32, false));
+            }
+            "nounconnected_drive"
             | "delay_mode_distributed"
             | "delay_mode_path"
             | "delay_mode_unit"

@@ -394,6 +394,10 @@ class FilelistParserState {
         SplitPlusValues(std::string_view(tok).substr(8), [&](std::string_view ext) {
           AddUnique(result_.lib_exts, std::string(ext));
         });
+      } else if (tok == "-libmap" || tok == "--libmap") {
+        if (auto lm = next_val(tok); lm.has_value()) {
+          result_.lib_maps.push_back(ResolvePath(*lm, cur_base));
+        }
       } else if (tok == "-timescale" || tok == "--timescale") {
         if (auto ts = next_val(tok); ts.has_value()) {
           result_.timescale = std::move(*ts);

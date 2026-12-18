@@ -109,6 +109,9 @@ struct PreprocessOutput {
   std::vector<MacroDef> macro_defs;
   std::vector<MacroRef> macro_refs;
   std::vector<InactiveRange> inactive_ranges;
+  /// IEEE 1800-2023 §22.10 `` `celldefine `` / `` `endcelldefine `` / `` `resetall ``
+  /// transitions indexed by output token position (`{tok_idx, in_celldefine}`).
+  std::vector<std::pair<size_t, bool>> celldefines;
 };
 
 /// IEEE 1800-2023 §22 preprocessor transforming source buffers into a flat token stream.
@@ -194,6 +197,8 @@ class Preprocessor {
   std::vector<CondFrame> cond_stack_;
   Timescale timescale_{};
   std::string default_nettype_ = "wire";
+  bool in_celldefine_ = false;
+  std::vector<std::pair<size_t, bool>> recorded_celldefines_;
   uint32_t current_expansion_id_ = 0;
   std::vector<std::string> active_macros_;
   std::vector<LrmEdition> keyword_edition_stack_;  ///< IEEE §22.14 `begin_keywords` stack.

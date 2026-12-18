@@ -33,6 +33,7 @@ struct FilelistResult {
   std::vector<std::string> lib_files;
   std::vector<std::string> lib_dirs;
   std::vector<std::string> lib_exts;
+  std::vector<std::string> lib_maps;  ///< IEEE 1800-2023 §33.3 `-libmap` / `--libmap` files.
   std::unordered_map<std::string, std::string> defines;
   std::vector<std::pair<std::string, std::string>> param_overrides;
   std::vector<std::string> top_modules;

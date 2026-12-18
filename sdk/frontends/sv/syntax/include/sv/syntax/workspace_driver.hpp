@@ -101,4 +101,41 @@ class WorkspaceDriver {
   std::unordered_map<std::string, uint64_t> last_input_hashes_;
 };
 
+/// Single `library <name> <file_path_spec>, ... [-incdir <dir>, ...];` entry in an
+/// IEEE 1800-2023 §33.3 library map file (`lib.map`).
+struct LibMapDecl {
+  std::string name;
+  std::vector<std::string> file_specs;
+  std::vector<std::string> incdirs;
+};
+
+/// Parsed IEEE 1800-2023 §33.3 library map (`lib.map`).
+struct LibMap {
+  std::vector<LibMapDecl> decls;
+
+  /// Returns the logical library name matching `path`, or `std::nullopt` if unmapped.
+  [[nodiscard]] std::optional<std::string> MatchLibrary(std::string_view path) const;
+
+  /// Expands all file path specifications into `{library_name, file_path, incdirs}` tuples.
+  struct ExpandedFile {
+    std::string library;
+    std::string path;
+    std::vector<std::string> incdirs;
+  };
+  [[nodiscard]] std::vector<ExpandedFile> ExpandFiles() const;
+};
+
+/// Parses an IEEE 1800-2023 §33.3 library map (`lib.map`) string relative to `base_dir`.
+[[nodiscard]] LibMap ParseLibMap(std::string_view src, std::string_view base_dir = ".");
+
+/// Parses an IEEE 1800-2023 §33.3 library map file from disk (recursively resolving `include`).
+[[nodiscard]] Result<LibMap> ParseLibMapFile(std::string_view path);
+
+/// Loads primary sources, `-libmap` logical libraries, and `-v` / `-y` / `+libext+` library cells
+/// from `filelist` into a merged `CompilationUnit` preserving per-module `library_name` and
+/// `is_cell` (`celldefine`) metadata without name collisions across libraries.
+[[nodiscard]] Result<CompilationUnit> LoadCompilationUnitFromFilelist(
+    const sv::query::FilelistResult& filelist, SourceManager& sources,
+    PreprocessOptions pp_opts = {}, FeatureFlags features = {}, DiagnosticBag* diags = nullptr);
+
 }  // namespace sv::syntax

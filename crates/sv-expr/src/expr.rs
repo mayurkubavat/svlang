@@ -3221,6 +3221,54 @@ impl<'a> ExprBinder<'a> {
             }
         }
 
+        // Hierarchical function call (`u0.fn(x)`, `top.fn(x)`, `$root.top.fn(x)`, `g[0].fn(x)`).
+        if t.kind(callee_node) == SyntaxKind::MemberExpr {
+            if let Some(hier_path) = self.eval_hier_path(tree_idx, callee_node) {
+                if let Some((ElabItemKind::FunctionDecl, fn_tree, fn_node, fn_inst, fn_scope_prefix)) =
+                    self.design.resolve_hierarchical_subroutine(self.inst_id, self.scope_prefix, &hier_path)
+                {
+                    let formals = extract_subroutine_formals(self.tree(fn_tree), fn_node);
+                    let formal_names: Vec<&str> = formals.iter().map(|f| f.name.as_str()).collect();
+                    let callee_desc = format!("function '{hier_path}'");
+                    let mapped = resolve_call_arg_map(&slots, &formal_names, &callee_desc, loc, &mut self.diags)?;
+                    let mut bound_args = Vec::with_capacity(formals.len());
+                    for (i, formal) in formals.iter().enumerate() {
+                        let fty = self.resolve_subroutine_dtype(
+                            fn_tree,
+                            formal.dtype,
+                            formal.decl,
+                            fn_inst,
+                            &fn_scope_prefix,
+                        )?;
+                        if let Some(arg_n) = mapped[i] {
+                            let b = self.bind_assigned(tree_idx, arg_n, &fty)?;
+                            bound_args.push(b);
+                        } else if let Some(def_n) = formal.default_expr {
+                            let b = self.bind_assigned(fn_tree, def_n, &fty)?;
+                            bound_args.push(b);
+                        } else {
+                            self.err(loc, format!("missing argument '{}' in call to '{hier_path}'", formal.name));
+                            return None;
+                        }
+                    }
+                    let ret_ty = self.resolve_function_return_type(fn_tree, fn_node, fn_inst, &fn_scope_prefix)?;
+                    let id = self.arena.alloc(
+                        ExprKind::FuncCall {
+                            callee: (fn_tree, fn_node),
+                            callee_inst: fn_inst,
+                            callee_scope_prefix: fn_scope_prefix,
+                            name: hier_path,
+                            args: bound_args,
+                        },
+                        ret_ty,
+                        None,
+                        loc,
+                    );
+                    return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
+                }
+            }
+        }
+
         let (pkg, callee_name) = match t.kind(callee_node) {
             SyntaxKind::NameExpr => {
                 let raw = t.bare_text(callee_node);

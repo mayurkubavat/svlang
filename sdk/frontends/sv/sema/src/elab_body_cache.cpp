@@ -371,6 +371,8 @@ ElaboratedInstance MaterializeInstanceFromBody(
   }
 
   out.module_name = body->module_name;
+  out.library_name = body->library_name;
+  out.is_cell = body->is_cell;
   out.is_interface = body->is_interface;
   out.is_program = body->is_program;
   out.is_checker = body->is_checker;
@@ -399,6 +401,7 @@ ElaboratedInstance MaterializeInstanceFromBody(
   out.modports = body->modports;
   out.clockings = body->clockings;
   out.binds = body->binds;
+  out.active_binds = body->active_binds;
   out.instance_arrays = body->instance_arrays;
   out.classes = body->classes;
   out.out_of_block_constraints = body->out_of_block_constraints;

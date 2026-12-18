@@ -292,6 +292,56 @@ impl RtlType {
     }
 }
 
+/// How an instance-array port connection maps onto an element of an instance array
+/// (IEEE 1800-2023 §23.3.3.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayPortMode {
+    /// Actual vector is partitioned across array elements (width = `array_len * port_width`).
+    Slice {
+        /// Least-significant bit offset of this element's slice within the parent vector.
+        lsb: u32,
+        /// Bit width of this element's slice (equals formal port width).
+        width: u32,
+    },
+    /// Actual scalar/vector matches the formal port width and fans out identically to all elements.
+    ScalarFanout,
+    /// Actual unpacked array of length `array_len` supplies one element per instance.
+    UnpackedElement {
+        /// Element index within the parent unpacked array.
+        index: usize,
+    },
+}
+
+/// Array-port mapping metadata recorded on a [`PortBinding`] for instance-array elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArrayPortSlice {
+    /// Zero-based position of this instance in the instance array (MSB-to-LSB order).
+    pub elem_index: usize,
+    /// Total number of elements in the instance array.
+    pub array_len: usize,
+    /// Slicing or scalar fanout mode for this port connection.
+    pub mode: ArrayPortMode,
+}
+
+/// Resolved port binding metadata for a child instance port (IEEE 1800-2023 §23.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortBinding {
+    /// Formal port symbol on the child instance.
+    pub child_port: SymbolId,
+    /// Resolved simple parent symbol, when the actual is an identifier or implicit `.name`/`.*`.
+    pub parent_sym: Option<SymbolId>,
+    /// Formal port direction (`input`, `output`, `inout`, `ref`).
+    pub dir: PortDir,
+    /// `true` when an `inout` port connects to a compatible parent net (IEEE §23.3.3.3 port collapsing).
+    pub is_collapsed_inout: bool,
+    /// `true` when a `ref` port binds by reference to a compatible parent variable (IEEE §23.3.3.1).
+    pub is_ref_alias: bool,
+    /// `true` when bound via `.name` implicit named connection or `.*` wildcard connection.
+    pub is_implicit: bool,
+    /// Instance-array port slicing / fanout metadata when the child is part of an instance array.
+    pub array_slice: Option<ArrayPortSlice>,
+}
+
 /// Port connection on an elaborated child [`Instance`], evaluated in its parent's scope.
 #[derive(Clone, Debug)]
 pub struct PortConn {
@@ -527,6 +577,10 @@ pub struct Instance {
     pub path: String,
     /// Module, interface, or program definition name.
     pub definition: String,
+    /// Logical library name from which `definition` was bound (`"work"` by default, IEEE §33).
+    pub library: String,
+    /// `true` when `definition` was declared inside a `` `celldefine `` region (IEEE §22.10 / §33.7).
+    pub is_cell: bool,
     /// `true` when `definition` is an `interface`.
     pub is_interface: bool,
     /// `true` when `definition` is a `checker` (IEEE 1800-2023 Clause 17).
@@ -695,6 +749,9 @@ pub struct ElaboratedDesign {
     /// declared on a port symbol, when present.
     #[doc(hidden)]
     pub port_net_types: FxMap<SymbolId, String>,
+    /// Resolved port bindings (including `inout` collapsing, `ref` aliasing, implicit bindings,
+    /// and instance-array slicing/fanout) keyed by child [`InstanceId`].
+    pub port_bindings: FxMap<InstanceId, Vec<PortBinding>>,
 }
 
 impl ElaboratedDesign {
@@ -705,6 +762,11 @@ impl ElaboratedDesign {
     /// Panics if `id` is out of bounds for [`Self::instances`].
     pub fn instance(&self, id: InstanceId) -> &Instance {
         &self.instances[id.0 as usize]
+    }
+
+    /// Resolved port bindings recorded for child instance `id` (empty for top-level instances).
+    pub fn port_bindings(&self, id: InstanceId) -> &[PortBinding] {
+        self.port_bindings.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// Borrows a [`Symbol`] by [`SymbolId`].
@@ -1020,6 +1082,14 @@ impl ElaboratedDesign {
         let inst = self.instance(from_inst);
         let mut prefix = scope_prefix;
         loop {
+            if !prefix.is_empty() {
+                let leaf = prefix.rsplit('.').next().unwrap_or(prefix);
+                if let Some(rest) = clean.strip_prefix(&format!("{leaf}.")) {
+                    if let Some(sym) = self.symbol_by_path(&format!("{}.{prefix}.{rest}", inst.path)) {
+                        return Some(sym);
+                    }
+                }
+            }
             let full = if prefix.is_empty() {
                 format!("{}.{clean}", inst.path)
             } else {
@@ -1036,7 +1106,7 @@ impl ElaboratedDesign {
                 None => "",
             };
         }
-        // 2. Relative to enclosing ancestor instances (including upward module-name match).
+        // 2. Relative to enclosing ancestor generate scopes & instances (including upward module-name match).
         let mut cur = Some(from_inst);
         while let Some(cid) = cur {
             let c = self.instance(cid);
@@ -1051,10 +1121,157 @@ impl ElaboratedDesign {
             if let Some(sym) = self.symbol_by_path(&format!("{}.{clean}", c.path)) {
                 return Some(sym);
             }
+            // Check enclosing generate scopes between `c` and `c.parent` (when `c.rel_path` is e.g. `g[0].inner.leaf`).
+            if let (Some(pid), Some((mut gp, _))) = (c.parent, c.rel_path.rsplit_once('.')) {
+                let ppath = &self.instance(pid).path;
+                loop {
+                    let leaf = gp.rsplit('.').next().unwrap_or(gp);
+                    if let Some(rest) = clean.strip_prefix(&format!("{leaf}.")) {
+                        if let Some(sym) = self.symbol_by_path(&format!("{ppath}.{gp}.{rest}")) {
+                            return Some(sym);
+                        }
+                    }
+                    if let Some(sym) = self.symbol_by_path(&format!("{ppath}.{gp}.{clean}")) {
+                        return Some(sym);
+                    }
+                    match gp.rsplit_once('.') {
+                        Some((parent_gp, _)) => gp = parent_gp,
+                        None => break,
+                    }
+                }
+            }
             cur = c.parent;
         }
         // 3. Rooted at a top module (`top.u0.sig`).
         self.symbol_by_path(clean)
+    }
+
+    /// Resolves a hierarchical or package-scoped subroutine call path `raw_path`
+    /// (`$unit::f`, `pkg::f`, `$root.top.f`, `u_sub.f`, `top.f`, `mid_mod.f`, `g[0].f`)
+    /// written inside `from_inst` at generate scope `scope_prefix` (IEEE 1800-2023 §23.8).
+    pub fn resolve_hierarchical_subroutine(
+        &self,
+        from_inst: InstanceId,
+        scope_prefix: &str,
+        raw_path: &str,
+    ) -> Option<(ElabItemKind, usize, NodeId, Option<InstanceId>, String)> {
+        if let Some((pkg, name)) = raw_path.split_once("::") {
+            return self.resolve_subroutine(from_inst, scope_prefix, Some(pkg), name);
+        }
+        let Some((scope_part, fn_name)) = raw_path.rsplit_once('.') else {
+            return self.resolve_subroutine(from_inst, scope_prefix, None, raw_path);
+        };
+        let lookup_in_path = |target_scope: &str| -> Option<(ElabItemKind, usize, NodeId, Option<InstanceId>, String)> {
+            // Exact instance path (`top.u0` -> subroutine in `""` of `top.u0`).
+            if let Some(iid) = self.instance_by_path(target_scope) {
+                let inst = self.instance(iid);
+                if let Some((sp, _, k, t, n)) =
+                    inst.subroutines.iter().find(|(sp, nm, _, _, _)| sp.is_empty() && nm == fn_name)
+                {
+                    return Some((*k, *t, *n, Some(iid), sp.clone()));
+                }
+            }
+            // Generate scope inside an instance (`top.g[0]` -> subroutine in `"g[0]"` of `top`).
+            let mut split_at = target_scope.len();
+            while let Some(dot) = target_scope[..split_at].rfind('.') {
+                let inst_part = &target_scope[..dot];
+                let gen_part = &target_scope[dot + 1..];
+                if let Some(iid) = self.instance_by_path(inst_part) {
+                    let inst = self.instance(iid);
+                    if let Some((sp, _, k, t, n)) =
+                        inst.subroutines.iter().find(|(sp, nm, _, _, _)| sp == gen_part && nm == fn_name)
+                    {
+                        return Some((*k, *t, *n, Some(iid), sp.clone()));
+                    }
+                }
+                split_at = dot;
+            }
+            None
+        };
+        if let Some(rooted) = scope_part.strip_prefix("$root.") {
+            return lookup_in_path(rooted);
+        }
+        if scope_part == "$root" {
+            return None;
+        }
+        // 1. Relative to current instance (walking generate prefixes outward).
+        let inst = self.instance(from_inst);
+        let mut prefix = scope_prefix;
+        loop {
+            if !prefix.is_empty() {
+                let leaf = prefix.rsplit('.').next().unwrap_or(prefix);
+                if scope_part == leaf {
+                    if let Some(found) = lookup_in_path(&format!("{}.{prefix}", inst.path)) {
+                        return Some(found);
+                    }
+                } else if let Some(rest) = scope_part.strip_prefix(&format!("{leaf}.")) {
+                    if let Some(found) = lookup_in_path(&format!("{}.{prefix}.{rest}", inst.path)) {
+                        return Some(found);
+                    }
+                }
+            }
+            let cand = if prefix.is_empty() {
+                format!("{}.{scope_part}", inst.path)
+            } else {
+                format!("{}.{prefix}.{scope_part}", inst.path)
+            };
+            if let Some(found) = lookup_in_path(&cand) {
+                return Some(found);
+            }
+            if prefix.is_empty() {
+                break;
+            }
+            prefix = match prefix.rfind('.') {
+                Some(i) => &prefix[..i],
+                None => "",
+            };
+        }
+        // 2. Upward through enclosing generate scopes and ancestor instances (by instance or definition name).
+        let mut cur = Some(from_inst);
+        while let Some(cid) = cur {
+            let c = self.instance(cid);
+            if scope_part == c.name || scope_part == c.definition {
+                if let Some(found) = lookup_in_path(&c.path) {
+                    return Some(found);
+                }
+            }
+            if let Some(rest) = scope_part
+                .strip_prefix(&format!("{}.", c.name))
+                .or_else(|| scope_part.strip_prefix(&format!("{}.", c.definition)))
+            {
+                if let Some(found) = lookup_in_path(&format!("{}.{rest}", c.path)) {
+                    return Some(found);
+                }
+            }
+            if let Some(found) = lookup_in_path(&format!("{}.{scope_part}", c.path)) {
+                return Some(found);
+            }
+            if let (Some(pid), Some((mut gp, _))) = (c.parent, c.rel_path.rsplit_once('.')) {
+                let ppath = &self.instance(pid).path;
+                loop {
+                    let leaf = gp.rsplit('.').next().unwrap_or(gp);
+                    if scope_part == leaf {
+                        if let Some(found) = lookup_in_path(&format!("{ppath}.{gp}")) {
+                            return Some(found);
+                        }
+                    } else if let Some(rest) = scope_part.strip_prefix(&format!("{leaf}.")) {
+                        if let Some(found) = lookup_in_path(&format!("{ppath}.{gp}.{rest}")) {
+                            return Some(found);
+                        }
+                    }
+                    if let Some(found) = lookup_in_path(&format!("{ppath}.{gp}.{scope_part}")) {
+                        return Some(found);
+                    }
+                    match gp.rsplit_once('.') {
+                        Some((parent_gp, _)) => gp = parent_gp,
+                        None => break,
+                    }
+                }
+            }
+            cur = c.parent;
+        }
+        // 3. Rooted at a top module (`top.u0.fn_name`).
+        lookup_in_path(scope_part)
     }
 
     /// Resolves a dotted hierarchical path to a child [`InstanceId`] (e.g. an interface instance

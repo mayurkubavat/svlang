@@ -120,10 +120,16 @@ class Elaborator {
     }
 
     for (const ModuleDecl& mod : unit_.modules) {
+      const std::string lib = mod.library_name.empty() ? "work" : mod.library_name;
+      const std::string lkey = lib + '\0' + mod.name;
       if (mod.is_extern) {
+        modules_by_lib_.try_emplace(lkey, &mod);
         modules_.try_emplace(mod.name, &mod);
       } else {
-        modules_.insert_or_assign(mod.name, &mod);
+        modules_by_lib_.insert_or_assign(lkey, &mod);
+        if (lib == "work" || !modules_.contains(mod.name)) {
+          modules_.insert_or_assign(mod.name, &mod);
+        }
       }
     }
     design.module_decls = modules_;
@@ -203,14 +209,24 @@ class Elaborator {
 
     if (active_config_ != nullptr) {
       for (const ConfigRuleDecl& rule : active_config_->rules) {
-        if (rule.kind == ConfigRuleDecl::Kind::kInstanceUse) {
+        if (rule.kind == ConfigRuleDecl::Kind::kDefaultLiblist) {
+          default_liblist_ = rule.liblist;
+        } else if (rule.kind == ConfigRuleDecl::Kind::kInstanceUse) {
           instance_use_rules_.insert_or_assign(rule.target, &rule);
+        } else if (rule.kind == ConfigRuleDecl::Kind::kInstanceLiblist) {
+          instance_liblist_rules_.insert_or_assign(rule.target, &rule);
         } else if (rule.kind == ConfigRuleDecl::Kind::kCellUse) {
           std::string cell_target = rule.target;
           if (const size_t dot = cell_target.rfind('.'); dot != std::string::npos) {
             cell_target = cell_target.substr(dot + 1u);
           }
           cell_use_rules_.insert_or_assign(std::move(cell_target), &rule);
+        } else if (rule.kind == ConfigRuleDecl::Kind::kCellLiblist) {
+          std::string cell_target = rule.target;
+          if (const size_t dot = cell_target.rfind('.'); dot != std::string::npos) {
+            cell_target = cell_target.substr(dot + 1u);
+          }
+          cell_liblist_rules_.insert_or_assign(std::move(cell_target), &rule);
         }
       }
     }
@@ -237,9 +253,8 @@ class Elaborator {
       tops.push_back(it->second);
     } else if (active_config_ != nullptr && !active_config_->design_cells.empty()) {
       for (const auto& [lib, cell] : active_config_->design_cells) {
-        (void)lib;
-        const auto it = modules_.find(cell);
-        if (it == modules_.end()) {
+        const ModuleDecl* found = LookupModuleInLib(lib, cell);
+        if (found == nullptr) {
           const Error err = Error::Make(
               ErrorCode::kElaboration,
               sv::Format("config '{}' design cell '{}' not found (IEEE 1800-2023 Clause 33)",
@@ -252,7 +267,7 @@ class Elaborator {
           }
           return std::unexpected(err);
         }
-        tops.push_back(it->second);
+        tops.push_back(found);
       }
       if (tops.empty()) {
         return std::unexpected(
@@ -301,7 +316,9 @@ class Elaborator {
           root_ov.insert_or_assign(pname, pval);
         }
       }
+      liblist_stack_.push_back(default_liblist_);
       auto inst = ElaborateModule(*top, top->name, top->name, root_ov, nullptr, 0);
+      liblist_stack_.pop_back();
       if (!inst.has_value()) {
         if (!Recovering()) {
           return std::unexpected(std::move(inst).error());
@@ -653,7 +670,9 @@ class Elaborator {
           (spec.inst_ast != nullptr && !spec.inst_ast->module_type.empty())
               ? spec.inst_ast->module_type
               : spec.child_mod->name;
-      auto eff_mod_res = ResolveConfigChildModule(cpath, orig_mod_name, spec.child_mod);
+      std::optional<std::vector<std::string>> child_liblist;
+      auto eff_mod_res =
+          ResolveConfigChildModule(cpath, orig_mod_name, spec.child_mod, &child_liblist);
       if (!eff_mod_res.has_value()) {
         if (!Recovering()) {
           return std::unexpected(std::move(eff_mod_res).error());
@@ -675,9 +694,15 @@ class Elaborator {
         child_ov_ptr = &merged_overrides;
       }
 
+      if (child_liblist.has_value()) {
+        liblist_stack_.push_back(*child_liblist);
+      }
       auto child = ElaborateModule(*effective_child_mod, spec.inst_name, cpath, *child_ov_ptr,
                                    spec.inst_ast, depth + 1, &spec.array_overrides,
                                    &spec.type_overrides, &spec.aggregate_overrides);
+      if (child_liblist.has_value()) {
+        liblist_stack_.pop_back();
+      }
       if (!child.has_value()) {
         if (!Recovering()) {
           return std::unexpected(std::move(child).error());
@@ -688,6 +713,12 @@ class Elaborator {
       child->gen_ctx = spec.gen_ctx;
       child->array_elem_index = spec.array_elem_index;
       child->array_total_elems = spec.array_total_elems;
+      if (auto pst = PopulateAndValidatePortBindings(out, *child); !pst.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(pst).error());
+        }
+        RecordElabError(DiagnosticCode::kElabGeneral, pst.error());
+      }
       out.children.push_back(std::move(*child));
     }
     return out;
@@ -702,6 +733,8 @@ class Elaborator {
     ScopeEnv env = unit_scope_;
     CanonicalInstanceBody out;
     out.module_name = mod.name;
+    out.library_name = mod.library_name.empty() ? "work" : mod.library_name;
+    out.is_cell = mod.is_cell;
     out.is_interface = mod.is_interface;
     out.decl = &mod;
     out.loc = mod.loc;
@@ -921,6 +954,7 @@ class Elaborator {
       const std::unordered_map<std::string, ResolvedType>* body_type_overrides = nullptr,
       const std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>*
           body_aggregate_overrides = nullptr) {
+    uint32_t gen_construct_num = 0;
     for (const ModuleItem& item : items) {
       auto item_st = std::visit(
           [&](const auto& node) -> Status {
@@ -1049,6 +1083,16 @@ class Elaborator {
               return OkStatus();
             } else if constexpr (std::is_same_v<T, BindDecl>) {
               out.binds.push_back(&node);
+              ActiveBind ab;
+              ab.decl = &node;
+              ab.gen_prefix = gen_prefix;
+              ab.resolved_target = SubstituteBindPathParams(node.target_scope, env);
+              ab.resolved_instances.reserve(node.target_instances.size());
+              for (const std::string& ti : node.target_instances) {
+                ab.resolved_instances.push_back(SubstituteBindPathParams(ti, env));
+              }
+              ab.bind_params = env.params;
+              out.active_binds.push_back(std::move(ab));
               return OkStatus();
             } else if constexpr (std::is_same_v<T, DefparamDecl>) {
               for (const DefparamOverride& ov : node.overrides) {
@@ -1090,13 +1134,13 @@ class Elaborator {
             } else if constexpr (std::is_same_v<T, GenvarDecl>) {
               return OkStatus();
             } else if constexpr (std::is_same_v<T, GenerateIfDecl>) {
+              ++gen_construct_num;
               SV_ASSIGN_OR_RETURN(const int64_t cond, EvalConstI64(*node.cond, env));
               if (cond != 0) {
-                const std::string sub =
-                    node.then_label.empty()
-                        ? gen_prefix
-                        : (gen_prefix.empty() ? node.then_label
-                                              : gen_prefix + "." + node.then_label);
+                const std::string blk = node.then_label.empty()
+                                            ? sv::Format("genblk{}", gen_construct_num)
+                                            : node.then_label;
+                const std::string sub = gen_prefix.empty() ? blk : (gen_prefix + "." + blk);
                 auto sub_ctx = std::make_shared<GenerateContext>();
                 sub_ctx->prefix = sub;
                 if (gen_ctx != nullptr) {
@@ -1107,11 +1151,10 @@ class Elaborator {
                 return ElaborateBodyItems(node.then_items, env, out, sub, sub_ctx);
               }
               if (!node.else_items.empty()) {
-                const std::string sub =
-                    node.else_label.empty()
-                        ? gen_prefix
-                        : (gen_prefix.empty() ? node.else_label
-                                              : gen_prefix + "." + node.else_label);
+                const std::string blk = node.else_label.empty()
+                                            ? sv::Format("genblk{}", gen_construct_num)
+                                            : node.else_label;
+                const std::string sub = gen_prefix.empty() ? blk : (gen_prefix + "." + blk);
                 auto sub_ctx = std::make_shared<GenerateContext>();
                 sub_ctx->prefix = sub;
                 if (gen_ctx != nullptr) {
@@ -1123,6 +1166,7 @@ class Elaborator {
               }
               return OkStatus();
             } else if constexpr (std::is_same_v<T, GenerateForDecl>) {
+              ++gen_construct_num;
               SV_ASSIGN_OR_RETURN(int64_t cur, EvalConstI64(*node.init_expr, env));
               uint32_t iters = 0;
               while (true) {
@@ -1139,7 +1183,7 @@ class Elaborator {
                   break;
                 }
                 const std::string lbl = node.block_label.empty()
-                                            ? sv::Format("genblk[{}]", cur)
+                                            ? sv::Format("genblk{}[{}]", gen_construct_num, cur)
                                             : sv::Format("{}[{}]", node.block_label, cur);
                 const std::string sub =
                     gen_prefix.empty() ? lbl : sv::Format("{}.{}", gen_prefix, lbl);
@@ -2398,39 +2442,157 @@ class Elaborator {
   // Clause 33 `config` Binding & §23.10.1 Hierarchical `defparam` Helpers
   // ===========================================================================
 
-  Result<const ModuleDecl*> ResolveConfigChildModule(const std::string& cpath,
-                                                     const std::string& orig_mod_name,
-                                                     const ModuleDecl* fallback_mod) {
+  static std::string SubstituteBindPathParams(const std::string& raw, const ScopeEnv& env) {
+    if (raw.find('[') == std::string::npos || env.params.empty()) {
+      return raw;
+    }
+    std::string out;
+    out.reserve(raw.size());
+    size_t i = 0;
+    while (i < raw.size()) {
+      if (raw[i] == '[') {
+        const size_t close = raw.find(']', i + 1u);
+        if (close != std::string::npos) {
+          const std::string inner = raw.substr(i + 1u, close - i - 1u);
+          if (const auto pit = env.params.find(inner); pit != env.params.end()) {
+            if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+              const auto iv = static_cast<int64_t>(lv->Resize(64, true).ToU64().value_or(0));
+              out.push_back('[');
+              out += std::to_string(iv);
+              out.push_back(']');
+              i = close + 1u;
+              continue;
+            }
+          }
+        }
+      }
+      out.push_back(raw[i++]);
+    }
+    return out;
+  }
+
+  [[nodiscard]] const ModuleDecl* LookupModuleInLib(const std::string& lib,
+                                                    const std::string& cell) const {
+    if (!lib.empty()) {
+      const std::string lkey = lib + '\0' + cell;
+      if (const auto it = modules_by_lib_.find(lkey); it != modules_by_lib_.end()) {
+        return it->second;
+      }
+      if (lib == "work") {
+        if (const auto it = modules_.find(cell); it != modules_.end()) {
+          return it->second;
+        }
+      }
+      return nullptr;
+    }
+    if (!liblist_stack_.empty()) {
+      for (const std::string& l : liblist_stack_.back()) {
+        const std::string lkey = l + '\0' + cell;
+        if (const auto it = modules_by_lib_.find(lkey); it != modules_by_lib_.end()) {
+          return it->second;
+        }
+      }
+    }
+    if (const auto it = modules_.find(cell); it != modules_.end()) {
+      return it->second;
+    }
+    return nullptr;
+  }
+
+  [[nodiscard]] const ModuleDecl* LookupModuleInLiblist(const std::vector<std::string>& libs,
+                                                        const std::string& cell) const {
+    for (const std::string& l : libs) {
+      const std::string lkey = l + '\0' + cell;
+      if (const auto it = modules_by_lib_.find(lkey); it != modules_by_lib_.end()) {
+        return it->second;
+      }
+    }
+    return nullptr;
+  }
+
+  Result<const ModuleDecl*> ResolveConfigChildModule(
+      const std::string& cpath, const std::string& orig_mod_name, const ModuleDecl* fallback_mod,
+      std::optional<std::vector<std::string>>* out_child_liblist = nullptr) {
     if (active_config_ == nullptr) {
       return fallback_mod;
     }
-    const ConfigRuleDecl* matched_rule = nullptr;
-    // IEEE 1800-2023 §33.4.1: exact hierarchical `instance ... use` outranks `cell ... use`.
+    // IEEE 1800-2023 §33.4.1 precedence:
+    //   1. `instance <path> use [lib.]<cell>`
+    //   2. `instance <path> liblist <libs...>` (also inherited by subtree)
+    //   3. `cell [lib.]<cell> use [lib.]<cell>`
+    //   4. `cell [lib.]<cell> liblist <libs...>`
+    //   5. Active inherited / `default liblist`
     if (const auto iit = instance_use_rules_.find(cpath); iit != instance_use_rules_.end()) {
-      matched_rule = iit->second;
-    } else if (const auto cit = cell_use_rules_.find(orig_mod_name); cit != cell_use_rules_.end()) {
-      matched_rule = cit->second;
+      const ConfigRuleDecl* rule = iit->second;
+      if (!rule->use_cell.empty()) {
+        const ModuleDecl* found = LookupModuleInLib(rule->use_lib, rule->use_cell);
+        if (found == nullptr) {
+          const Error err =
+              Error::Make(ErrorCode::kElaboration,
+                          sv::Format("config '{}' cannot bind '{}' to unknown cell '{}' "
+                                     "(IEEE 1800-2023 Clause 33)",
+                                     active_config_->name, cpath, rule->use_cell),
+                          rule->loc);
+          if (Recovering()) {
+            if (reported_config_rules_.insert(rule).second) {
+              RecordElabError(DiagnosticCode::kElabConfigBinding, err,
+                              static_cast<uint32_t>(rule->use_cell.size()));
+            }
+            return fallback_mod;
+          }
+          return std::unexpected(err);
+        }
+        return found;
+      }
     }
-    if (matched_rule == nullptr || matched_rule->use_cell.empty()) {
+    if (const auto ill = instance_liblist_rules_.find(cpath);
+        ill != instance_liblist_rules_.end()) {
+      if (out_child_liblist != nullptr) {
+        *out_child_liblist = ill->second->liblist;
+      }
+      if (const ModuleDecl* found = LookupModuleInLiblist(ill->second->liblist, orig_mod_name);
+          found != nullptr) {
+        return found;
+      }
       return fallback_mod;
     }
-    const auto mit = modules_.find(matched_rule->use_cell);
-    if (mit == modules_.end()) {
-      const Error err = Error::Make(ErrorCode::kElaboration,
-                                    sv::Format("config '{}' cannot bind '{}' to unknown cell '{}' "
-                                               "(IEEE 1800-2023 Clause 33)",
-                                               active_config_->name, cpath, matched_rule->use_cell),
-                                    matched_rule->loc);
-      if (Recovering()) {
-        if (reported_config_rules_.insert(matched_rule).second) {
-          RecordElabError(DiagnosticCode::kElabConfigBinding, err,
-                          static_cast<uint32_t>(matched_rule->use_cell.size()));
+    if (const auto cit = cell_use_rules_.find(orig_mod_name); cit != cell_use_rules_.end()) {
+      const ConfigRuleDecl* rule = cit->second;
+      if (!rule->use_cell.empty()) {
+        const ModuleDecl* found = LookupModuleInLib(rule->use_lib, rule->use_cell);
+        if (found == nullptr) {
+          const Error err =
+              Error::Make(ErrorCode::kElaboration,
+                          sv::Format("config '{}' cannot bind '{}' to unknown cell '{}' "
+                                     "(IEEE 1800-2023 Clause 33)",
+                                     active_config_->name, cpath, rule->use_cell),
+                          rule->loc);
+          if (Recovering()) {
+            if (reported_config_rules_.insert(rule).second) {
+              RecordElabError(DiagnosticCode::kElabConfigBinding, err,
+                              static_cast<uint32_t>(rule->use_cell.size()));
+            }
+            return fallback_mod;
+          }
+          return std::unexpected(err);
         }
-        return fallback_mod;
+        return found;
       }
-      return std::unexpected(err);
     }
-    return mit->second;
+    if (const auto cll = cell_liblist_rules_.find(orig_mod_name);
+        cll != cell_liblist_rules_.end()) {
+      if (const ModuleDecl* found = LookupModuleInLiblist(cll->second->liblist, orig_mod_name);
+          found != nullptr) {
+        return found;
+      }
+    }
+    if (!liblist_stack_.empty() && !liblist_stack_.back().empty()) {
+      if (const ModuleDecl* found = LookupModuleInLiblist(liblist_stack_.back(), orig_mod_name);
+          found != nullptr) {
+        return found;
+      }
+    }
+    return fallback_mod;
   }
 
   Status ValidateUnappliedConfigRules() {
@@ -2443,7 +2605,7 @@ class Elaborator {
           rule.use_cell.empty()) {
         continue;
       }
-      if (modules_.contains(rule.use_cell)) {
+      if (LookupModuleInLib(rule.use_lib, rule.use_cell) != nullptr) {
         continue;
       }
       if (!reported_config_rules_.insert(&rule).second) {
@@ -2461,6 +2623,243 @@ class Elaborator {
       } else {
         return std::unexpected(err);
       }
+    }
+    return OkStatus();
+  }
+
+  Status PopulateAndValidatePortBindings(const ElaboratedInstance& parent,
+                                         ElaboratedInstance& child) {
+    if (child.inst_ast == nullptr || child.decl == nullptr || child.decl->is_primitive ||
+        child.is_interface || child.is_checker) {
+      return OkStatus();
+    }
+    const auto find_parent_sig = [&](std::string_view name,
+                                     std::string_view gp) -> const ElaboratedSignal* {
+      auto lookup_in_vec = [](const std::vector<ElaboratedSignal>& vec,
+                              std::string_view key) -> const ElaboratedSignal* {
+        for (const ElaboratedSignal& s : vec) {
+          if (s.name == key) {
+            return &s;
+          }
+        }
+        return nullptr;
+      };
+      std::string_view cur_gp = gp;
+      for (;;) {
+        const std::string key =
+            cur_gp.empty() ? std::string(name) : (std::string(cur_gp) + "." + std::string(name));
+        if (const auto* s = lookup_in_vec(parent.signals, key); s != nullptr) {
+          return s;
+        }
+        if (const auto* p = lookup_in_vec(parent.ports, key); p != nullptr) {
+          return p;
+        }
+        if (cur_gp.empty()) {
+          break;
+        }
+        const size_t dot = cur_gp.rfind('.');
+        cur_gp = (dot == std::string_view::npos) ? std::string_view{} : cur_gp.substr(0, dot);
+      }
+      return nullptr;
+    };
+    const auto is_parent_iface = [&](std::string_view name) -> bool {
+      for (const ElaboratedInstance& ch : parent.children) {
+        if (ch.is_interface &&
+            (ch.inst_name == name || ch.inst_name.starts_with(std::string(name) + "["))) {
+          return true;
+        }
+      }
+      for (const InstanceArrayInfo& arr : parent.instance_arrays) {
+        if (arr.is_interface && arr.base_name == name) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const std::string_view gen_prefix =
+        (child.gen_ctx != nullptr) ? std::string_view(child.gen_ctx->prefix) : std::string_view{};
+
+    // Compute instance-array position from right (IEEE 1800-2023 §23.3.3.5: rightmost gets LSB
+    // slice).
+    std::optional<uint32_t> pos_from_right;
+    if (child.array_elem_index.has_value() && child.array_total_elems > 1u) {
+      const int32_t idx = *child.array_elem_index;
+      std::string base_name = child.inst_name;
+      if (const size_t br = base_name.rfind('['); br != std::string::npos) {
+        base_name.resize(br);
+      }
+      for (const InstanceArrayInfo& arr : parent.instance_arrays) {
+        if (arr.base_name == base_name) {
+          pos_from_right =
+              static_cast<uint32_t>(arr.left >= arr.right ? (idx - arr.right) : (arr.right - idx));
+          break;
+        }
+      }
+      if (!pos_from_right.has_value()) {
+        pos_from_right = static_cast<uint32_t>(idx >= 0 ? idx : 0);
+      }
+    }
+
+    const auto& conns = child.inst_ast->port_conns;
+    const NamedConn* wildcard_conn = nullptr;
+    for (const NamedConn& nc : conns) {
+      if (nc.is_wildcard) {
+        wildcard_conn = &nc;
+        break;
+      }
+    }
+
+    for (size_t pidx = 0; pidx < child.ports.size(); ++pidx) {
+      const ElaboratedSignal& port = child.ports[pidx];
+      const NamedConn* matched = nullptr;
+      size_t pos_cursor = 0;
+      for (const NamedConn& nc : conns) {
+        if (nc.is_wildcard) {
+          continue;
+        }
+        if (!nc.port_name.empty()) {
+          if (nc.port_name == port.name) {
+            matched = &nc;
+            break;
+          }
+        } else {
+          if (pos_cursor == pidx) {
+            matched = &nc;
+            break;
+          }
+          ++pos_cursor;
+        }
+      }
+      if (matched == nullptr) {
+        matched = wildcard_conn;
+      }
+      if (matched == nullptr || matched->is_unconnected) {
+        continue;
+      }
+
+      ElaboratedPortBinding binding;
+      binding.port_name = port.name;
+      binding.port_dir = port.port_dir;
+      const bool is_implicit_named =
+          !matched->is_wildcard && !matched->port_name.empty() && matched->expr == nullptr;
+      binding.is_implicit = matched->is_wildcard || is_implicit_named;
+
+      const ElaboratedSignal* psig = nullptr;
+      const Expr* expr = matched->expr.get();
+      if (binding.is_implicit) {
+        psig = find_parent_sig(port.name, gen_prefix);
+        if (psig != nullptr) {
+          binding.parent_signal_name = psig->name;
+        } else if (is_implicit_named && !is_parent_iface(port.name) &&
+                   port.type.kind != BaseTypeKind::kVirtualInterface &&
+                   port.type.kind != BaseTypeKind::kNamed) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kElaboration,
+              sv::Format("undeclared identifier '{}' in implicit port connection (IEEE §23.3.2.3)",
+                         port.name),
+              child.inst_ast->loc));
+        }
+      } else if (expr != nullptr) {
+        if (const auto* id = std::get_if<IdentExpr>(&expr->node);
+            id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
+          psig = find_parent_sig(id->name, gen_prefix);
+          if (psig != nullptr) {
+            binding.parent_signal_name = psig->name;
+          }
+        }
+      }
+
+      const bool is_non_lvalue_expr =
+          (expr != nullptr) && (std::holds_alternative<IntLiteralExpr>(expr->node) ||
+                                std::holds_alternative<RealLiteralExpr>(expr->node) ||
+                                std::holds_alternative<StringLiteralExpr>(expr->node) ||
+                                std::holds_alternative<BinaryExpr>(expr->node) ||
+                                std::holds_alternative<UnaryExpr>(expr->node) ||
+                                std::holds_alternative<TernaryExpr>(expr->node) ||
+                                std::holds_alternative<CallExpr>(expr->node));
+
+      const SourceLoc err_loc =
+          (expr != nullptr && expr->loc.IsKnown()) ? expr->loc : child.inst_ast->loc;
+
+      if (port.port_dir == PortDir::kInout) {
+        if (is_non_lvalue_expr) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kElaboration,
+              sv::Format("inout port '{}' cannot be connected to a non-lvalue expression "
+                         "(IEEE 1800-2023 §23.3.3.3)",
+                         port.name),
+              err_loc));
+        }
+        if (psig != nullptr) {
+          const bool p_is_net = (psig->type.net_kind != NetKind::kNone);
+          if (p_is_net) {
+            binding.is_collapsed_inout = true;
+          } else if (psig->type.is_packed && psig->port_dir != PortDir::kInout &&
+                     psig->port_dir != PortDir::kRef) {
+            return std::unexpected(
+                Error::Make(ErrorCode::kElaboration,
+                            sv::Format("inout port '{}' must connect to a net, not variable '{}' "
+                                       "(IEEE 1800-2023 §23.3.3.3)",
+                                       port.name, psig->name),
+                            err_loc));
+          }
+        }
+      } else if (port.port_dir == PortDir::kRef) {
+        if (is_non_lvalue_expr) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kElaboration,
+                          sv::Format("ref port '{}' must connect to a variable, not an expression "
+                                     "(IEEE 1800-2023 §23.3.3.1)",
+                                     port.name),
+                          err_loc));
+        }
+        if (psig != nullptr) {
+          const bool p_is_net = (psig->type.net_kind != NetKind::kNone);
+          if (p_is_net) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration,
+                sv::Format("ref port '{}' cannot connect to net '{}' (IEEE 1800-2023 §23.3.3.1)",
+                           port.name, psig->name),
+                err_loc));
+          }
+          binding.is_ref_alias = true;
+          if (!pos_from_right.has_value() && port.type.is_packed && psig->type.is_packed &&
+              port.type.width > 0u && psig->type.width > 0u &&
+              (port.type.width != psig->type.width ||
+               port.type.is_signed != psig->type.is_signed)) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration,
+                sv::Format("ref port '{}' requires an equivalent data type to actual '{}' "
+                           "(IEEE 1800-2023 §23.3.3.1)",
+                           port.name, psig->name),
+                err_loc));
+          }
+        }
+      }
+
+      if (pos_from_right.has_value() && psig != nullptr && port.type.is_packed &&
+          psig->type.is_packed && port.type.width > 0u && psig->type.width > 0u) {
+        const uint32_t pw = port.type.width;
+        const uint32_t aw = psig->type.width;
+        const uint32_t n = child.array_total_elems;
+        if (aw == pw) {
+          binding.is_array_scalar_fanout = true;
+          binding.array_slice_width = pw;
+        } else if (aw == n * pw) {
+          binding.array_slice_lsb = (*pos_from_right) * pw;
+          binding.array_slice_width = pw;
+        } else {
+          return std::unexpected(Error::Make(
+              ErrorCode::kElaboration,
+              sv::Format("port '{}' width ({}) is incompatible with connection width ({}) on "
+                         "{}-element instance array (IEEE 1800-2023 §23.3.3.5)",
+                         port.name, pw, aw, n),
+              err_loc));
+        }
+      }
+
+      child.port_bindings.push_back(std::move(binding));
     }
     return OkStatus();
   }
@@ -2541,24 +2940,38 @@ class Elaborator {
     }
 
     if (!dp.gen_prefix.empty()) {
-      const std::string gen_rel_prefix = dp.gen_prefix + "." + target_inst_raw;
-      bool matches_gen_child = false;
-      for (const CanonicalChildSpec& sp : sibling_specs) {
-        if (sp.inst_name == gen_rel_prefix || (sp.inst_name.size() > dp.gen_prefix.size() + 1u &&
-                                               sp.inst_name.starts_with(dp.gen_prefix + "."))) {
-          const std::string_view after_gen =
-              std::string_view(sp.inst_name).substr(dp.gen_prefix.size() + 1u);
-          if (after_gen == first_seg || after_gen.starts_with(std::string(first_seg) + ".") ||
-              after_gen.starts_with(std::string(first_seg) + "[")) {
-            matches_gen_child = true;
-            break;
+      // Walk from `dp.gen_prefix` outward through enclosing generate scopes so a `defparam`
+      // inside a nested child generate block (`g_lane[1].g_ov`) resolves sibling targets
+      // in an enclosing generate scope (`g_lane[1].u_lane`).
+      std::string_view gp = dp.gen_prefix;
+      for (;;) {
+        const std::string gen_rel_prefix =
+            gp.empty() ? target_inst_raw : (std::string(gp) + "." + target_inst_raw);
+        bool matches_gen_child = false;
+        for (const CanonicalChildSpec& sp : sibling_specs) {
+          if (sp.inst_name == gen_rel_prefix ||
+              (!gp.empty() && sp.inst_name.size() > gp.size() + 1u &&
+               sp.inst_name.starts_with(std::string(gp) + "."))) {
+            const std::string_view after_gen =
+                gp.empty() ? std::string_view(sp.inst_name)
+                           : std::string_view(sp.inst_name).substr(gp.size() + 1u);
+            if (after_gen == first_seg || after_gen.starts_with(std::string(first_seg) + ".") ||
+                after_gen.starts_with(std::string(first_seg) + "[")) {
+              matches_gen_child = true;
+              break;
+            }
           }
         }
-      }
-      if (matches_gen_child) {
-        defparams_by_inst_[enclosing_full_path + "." + gen_rel_prefix].insert_or_assign(param_name,
-                                                                                        dp.value);
-        return;
+        if (matches_gen_child) {
+          defparams_by_inst_[enclosing_full_path + "." + gen_rel_prefix].insert_or_assign(
+              param_name, dp.value);
+          return;
+        }
+        if (gp.empty()) {
+          break;
+        }
+        const size_t dot = gp.rfind('.');
+        gp = (dot == std::string_view::npos) ? std::string_view{} : gp.substr(0, dot);
       }
     }
     defparams_by_inst_[enclosing_full_path + "." + target_inst_raw].insert_or_assign(param_name,
@@ -2583,10 +2996,15 @@ class Elaborator {
   std::unordered_map<std::string, const PackageDecl*> packages_;
   std::unordered_map<std::string, ScopeEnv> pkg_envs_;
   std::unordered_map<std::string, const ModuleDecl*> modules_;
+  std::unordered_map<std::string, const ModuleDecl*> modules_by_lib_;
   std::unordered_map<std::string, const ClassDecl*> all_classes_;
   const ConfigDecl* active_config_ = nullptr;
+  std::vector<std::string> default_liblist_;
+  std::vector<std::vector<std::string>> liblist_stack_;
   std::unordered_map<std::string, const ConfigRuleDecl*> instance_use_rules_;
+  std::unordered_map<std::string, const ConfigRuleDecl*> instance_liblist_rules_;
   std::unordered_map<std::string, const ConfigRuleDecl*> cell_use_rules_;
+  std::unordered_map<std::string, const ConfigRuleDecl*> cell_liblist_rules_;
   std::unordered_set<const ConfigRuleDecl*> reported_config_rules_;
   std::unordered_set<std::string> root_names_;
   std::unordered_map<std::string, std::unordered_map<std::string, ConstValue>> defparams_by_inst_;
@@ -2627,6 +3045,295 @@ size_t ElaboratedDesign::TotalSignals() const noexcept {
     total += CountSignals(r);
   }
   return total;
+}
+
+namespace {
+
+bool CollectAncestorChain(const ElaboratedInstance& cur, const ElaboratedInstance* target,
+                          std::vector<const ElaboratedInstance*>& chain) {
+  chain.push_back(&cur);
+  if (&cur == target) {
+    return true;
+  }
+  for (const ElaboratedInstance& ch : cur.children) {
+    if (CollectAncestorChain(ch, target, chain)) {
+      return true;
+    }
+  }
+  chain.pop_back();
+  return false;
+}
+
+const ElaboratedInstance* FindInstanceByFullPath(const ElaboratedInstance& cur,
+                                                 std::string_view path) {
+  if (cur.full_path == path) {
+    return &cur;
+  }
+  for (const ElaboratedInstance& ch : cur.children) {
+    if (const ElaboratedInstance* f = FindInstanceByFullPath(ch, path); f != nullptr) {
+      return f;
+    }
+  }
+  return nullptr;
+}
+
+const ElaboratedInstance* FindInstanceAcrossRoots(const std::vector<ElaboratedInstance>& roots,
+                                                  std::string_view path) {
+  for (const ElaboratedInstance& r : roots) {
+    if (const ElaboratedInstance* f = FindInstanceByFullPath(r, path); f != nullptr) {
+      return f;
+    }
+  }
+  return nullptr;
+}
+
+const ElaboratedSignal* FindSignalByFullPath(const std::vector<ElaboratedInstance>& roots,
+                                             std::string_view full_path) {
+  size_t split = full_path.size();
+  for (;;) {
+    const size_t dot = full_path.rfind('.', split == full_path.size() ? split : split - 1u);
+    if (dot == std::string_view::npos) {
+      break;
+    }
+    const std::string_view inst_part = full_path.substr(0, dot);
+    const std::string_view sig_part = full_path.substr(dot + 1u);
+    if (const ElaboratedInstance* inst = FindInstanceAcrossRoots(roots, inst_part);
+        inst != nullptr) {
+      for (const ElaboratedSignal& s : inst->signals) {
+        if (s.name == sig_part) {
+          return &s;
+        }
+      }
+      for (const ElaboratedSignal& p : inst->ports) {
+        if (p.name == sig_part) {
+          return &p;
+        }
+      }
+    }
+    split = dot;
+    if (split == 0) {
+      break;
+    }
+  }
+  return nullptr;
+}
+
+const SubprogramDecl* FindSubprogramInScopePath(const std::vector<ElaboratedInstance>& roots,
+                                                std::string_view scope_path,
+                                                std::string_view fn_name) {
+  if (const ElaboratedInstance* inst = FindInstanceAcrossRoots(roots, scope_path);
+      inst != nullptr) {
+    for (const SubprogramDecl* sub : inst->subprograms) {
+      if (sub != nullptr && sub->name == fn_name) {
+        return sub;
+      }
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+const ElaboratedSignal* ElaboratedDesign::ResolveHierarchicalSignal(
+    const ElaboratedInstance& from_inst, std::string_view scope_prefix,
+    std::string_view raw_path) const {
+  if (raw_path.starts_with("$root.")) {
+    return FindSignalByFullPath(roots, raw_path.substr(6u));
+  }
+  const std::string_view clean = raw_path;
+
+  // 1. Relative to `from_inst`, walking `scope_prefix` outward.
+  std::string_view pfx = scope_prefix;
+  for (;;) {
+    if (!pfx.empty()) {
+      const size_t ldot = pfx.rfind('.');
+      const std::string_view leaf = (ldot == std::string_view::npos) ? pfx : pfx.substr(ldot + 1u);
+      if (clean.size() > leaf.size() + 1u && clean.starts_with(leaf) && clean[leaf.size()] == '.') {
+        const std::string cand = from_inst.full_path + "." + std::string(pfx) + "." +
+                                 std::string(clean.substr(leaf.size() + 1u));
+        if (const auto* s = FindSignalByFullPath(roots, cand); s != nullptr) {
+          return s;
+        }
+      }
+    }
+    const std::string full =
+        pfx.empty() ? (from_inst.full_path + "." + std::string(clean))
+                    : (from_inst.full_path + "." + std::string(pfx) + "." + std::string(clean));
+    if (const auto* s = FindSignalByFullPath(roots, full); s != nullptr) {
+      return s;
+    }
+    if (pfx.empty()) {
+      break;
+    }
+    const size_t dot = pfx.rfind('.');
+    pfx = (dot == std::string_view::npos) ? std::string_view{} : pfx.substr(0, dot);
+  }
+
+  // 2. Walk ancestor instances & enclosing generate scopes upward (IEEE 1800-2023 §23.8).
+  std::vector<const ElaboratedInstance*> chain;
+  for (const ElaboratedInstance& r : roots) {
+    if (CollectAncestorChain(r, &from_inst, chain)) {
+      break;
+    }
+  }
+  for (size_t idx = chain.size(); idx-- > 0;) {
+    const ElaboratedInstance* c = chain[idx];
+    const std::string inst_dot = c->inst_name + ".";
+    const std::string mod_dot = c->module_name + ".";
+    if (clean.starts_with(inst_dot)) {
+      if (const auto* s = FindSignalByFullPath(
+              roots, c->full_path + "." + std::string(clean.substr(inst_dot.size())));
+          s != nullptr) {
+        return s;
+      }
+    }
+    if (clean.starts_with(mod_dot)) {
+      if (const auto* s = FindSignalByFullPath(
+              roots, c->full_path + "." + std::string(clean.substr(mod_dot.size())));
+          s != nullptr) {
+        return s;
+      }
+    }
+    if (const auto* s = FindSignalByFullPath(roots, c->full_path + "." + std::string(clean));
+        s != nullptr) {
+      return s;
+    }
+    // Check enclosing generate scopes recorded in `c->inst_name` (e.g. `g_outer[0].inner.u_leaf`).
+    if (idx > 0 && c->inst_name.find('.') != std::string::npos) {
+      const ElaboratedInstance* parent = chain[idx - 1u];
+      std::string_view gp = std::string_view(c->inst_name);
+      gp = gp.substr(0, gp.rfind('.'));
+      for (;;) {
+        const size_t ldot = gp.rfind('.');
+        const std::string_view leaf = (ldot == std::string_view::npos) ? gp : gp.substr(ldot + 1u);
+        if (clean.size() > leaf.size() + 1u && clean.starts_with(leaf) &&
+            clean[leaf.size()] == '.') {
+          const std::string cand = parent->full_path + "." + std::string(gp) + "." +
+                                   std::string(clean.substr(leaf.size() + 1u));
+          if (const auto* s = FindSignalByFullPath(roots, cand); s != nullptr) {
+            return s;
+          }
+        }
+        const std::string cand =
+            parent->full_path + "." + std::string(gp) + "." + std::string(clean);
+        if (const auto* s = FindSignalByFullPath(roots, cand); s != nullptr) {
+          return s;
+        }
+        if (ldot == std::string_view::npos) {
+          break;
+        }
+        gp = gp.substr(0, ldot);
+      }
+    }
+  }
+
+  // 3. Rooted at a top-level instance (`top.u0.sig`).
+  return FindSignalByFullPath(roots, clean);
+}
+
+const SubprogramDecl* ElaboratedDesign::ResolveHierarchicalSubprogram(
+    const ElaboratedInstance& from_inst, std::string_view scope_prefix,
+    std::string_view raw_path) const {
+  if (const size_t sc = raw_path.find("::"); sc != std::string_view::npos) {
+    const std::string_view pkg = raw_path.substr(0, sc);
+    const std::string_view fn = raw_path.substr(sc + 2u);
+    if (pkg == "$unit") {
+      if (const auto it = unit_subprograms.find(std::string(fn)); it != unit_subprograms.end()) {
+        return it->second;
+      }
+      return nullptr;
+    }
+    if (const auto pit = packages.find(std::string(pkg));
+        pit != packages.end() && pit->second != nullptr) {
+      for (const ModuleItem& item : pit->second->items) {
+        if (const auto* sub = std::get_if<SubprogramDecl>(&item.node);
+            sub != nullptr && sub->name == fn) {
+          return sub;
+        }
+      }
+    }
+    return nullptr;
+  }
+
+  const size_t last_dot = raw_path.rfind('.');
+  if (last_dot == std::string_view::npos) {
+    for (const SubprogramDecl* sub : from_inst.subprograms) {
+      if (sub != nullptr && sub->name == raw_path) {
+        return sub;
+      }
+    }
+    if (const auto it = unit_subprograms.find(std::string(raw_path));
+        it != unit_subprograms.end()) {
+      return it->second;
+    }
+    return nullptr;
+  }
+
+  const std::string_view scope_part = raw_path.substr(0, last_dot);
+  const std::string_view fn_name = raw_path.substr(last_dot + 1u);
+  if (scope_part.starts_with("$root.")) {
+    return FindSubprogramInScopePath(roots, scope_part.substr(6u), fn_name);
+  }
+  if (scope_part == "$root") {
+    return nullptr;
+  }
+
+  // 1. Relative to `from_inst` (walking `scope_prefix` outward).
+  std::string_view pfx = scope_prefix;
+  for (;;) {
+    const std::string cand =
+        pfx.empty()
+            ? (from_inst.full_path + "." + std::string(scope_part))
+            : (from_inst.full_path + "." + std::string(pfx) + "." + std::string(scope_part));
+    if (const auto* s = FindSubprogramInScopePath(roots, cand, fn_name); s != nullptr) {
+      return s;
+    }
+    if (pfx.empty()) {
+      break;
+    }
+    const size_t dot = pfx.rfind('.');
+    pfx = (dot == std::string_view::npos) ? std::string_view{} : pfx.substr(0, dot);
+  }
+
+  // 2. Upward through ancestor instances (by instance name or module definition name).
+  std::vector<const ElaboratedInstance*> chain;
+  for (const ElaboratedInstance& r : roots) {
+    if (CollectAncestorChain(r, &from_inst, chain)) {
+      break;
+    }
+  }
+  for (size_t idx = chain.size(); idx-- > 0;) {
+    const ElaboratedInstance* c = chain[idx];
+    if (scope_part == c->inst_name || scope_part == c->module_name) {
+      if (const auto* s = FindSubprogramInScopePath(roots, c->full_path, fn_name); s != nullptr) {
+        return s;
+      }
+    }
+    const std::string inst_dot = c->inst_name + ".";
+    const std::string mod_dot = c->module_name + ".";
+    if (scope_part.starts_with(inst_dot)) {
+      if (const auto* s = FindSubprogramInScopePath(
+              roots, c->full_path + "." + std::string(scope_part.substr(inst_dot.size())), fn_name);
+          s != nullptr) {
+        return s;
+      }
+    }
+    if (scope_part.starts_with(mod_dot)) {
+      if (const auto* s = FindSubprogramInScopePath(
+              roots, c->full_path + "." + std::string(scope_part.substr(mod_dot.size())), fn_name);
+          s != nullptr) {
+        return s;
+      }
+    }
+    if (const auto* s =
+            FindSubprogramInScopePath(roots, c->full_path + "." + std::string(scope_part), fn_name);
+        s != nullptr) {
+      return s;
+    }
+  }
+
+  // 3. Rooted at a top-level instance.
+  return FindSubprogramInScopePath(roots, scope_part, fn_name);
 }
 
 Result<ElaboratedDesign> Elaborate(const CompilationUnit& unit, const ElaborateOptions& options) {

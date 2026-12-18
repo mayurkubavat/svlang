@@ -98,3 +98,8 @@ add_executable(sv_ieee_editions_test ieee_editions_test.cpp)
 target_link_libraries(sv_ieee_editions_test PRIVATE sv::sema)
 svlang_apply_strict_cxx(sv_ieee_editions_test)
 add_test(NAME sv_ieee_editions_test COMMAND sv_ieee_editions_test)
+
+add_executable(sv_hier_crv_sched_test hier_crv_sched_test.cpp)
+target_link_libraries(sv_hier_crv_sched_test PRIVATE sv::sema)
+svlang_apply_strict_cxx(sv_hier_crv_sched_test)
+add_test(NAME sv_hier_crv_sched_test COMMAND sv_hier_crv_sched_test)

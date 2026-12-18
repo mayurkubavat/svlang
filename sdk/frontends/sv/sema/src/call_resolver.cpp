@@ -323,12 +323,15 @@ CallBinding TypeResolver::BindCall(const syntax::CallExpr& call, const ScopeCont
       }
     }
 
-    if (!base_res.unpacked_dims.empty() && me->member == "map" && call.has_array_with &&
+    const bool is_with_transform =
+        (me->member == "map" || me->member == "sum" || me->member == "product" ||
+         me->member == "and" || me->member == "or" || me->member == "xor");
+    if (!base_res.unpacked_dims.empty() && is_with_transform && call.has_array_with &&
         call.array_with_expr != nullptr) {
       CallBinding cb;
       cb.is_bound = true;
       cb.is_builtin_method = true;
-      cb.formatted_callee = base_res.type_name + ".map";
+      cb.formatted_callee = base_res.type_name + "." + me->member;
       syntax::VarDecl iter_var;
       iter_var.name = call.array_with_iter.empty() ? "item" : call.array_with_iter.Str();
       iter_var.type.kind = base_res.type.kind;
@@ -336,9 +339,24 @@ CallBinding TypeResolver::BindCall(const syntax::CallExpr& call, const ScopeCont
       iter_var.type.explicit_unsigned = !base_res.type.is_signed;
       iter_var.type.is_shortreal = base_res.type.is_shortreal;
       iter_var.type.type_name = base_res.type.type_name;
-      ScopeContext map_ctx = ctx;
-      map_ctx.local_vars.insert_or_assign(iter_var.name, &iter_var);
-      if (const ExprTypeResult mapped = TypeOf(*call.array_with_expr, map_ctx); mapped.is_valid) {
+      if (base_res.ast_type != nullptr) {
+        iter_var.type.package_name = base_res.ast_type->package_name;
+        iter_var.type.kind = base_res.ast_type->kind;
+        iter_var.type.type_name = base_res.ast_type->type_name;
+      }
+      if (base_res.type.width > 1u && (iter_var.type.kind == syntax::BaseTypeKind::kLogic ||
+                                       iter_var.type.kind == syntax::BaseTypeKind::kBit)) {
+        syntax::RangeDim rd;
+        rd.kind = syntax::RangeDim::Kind::kRange;
+        rd.msb = std::make_unique<syntax::Expr>(syntax::Expr{
+            .node = syntax::IntLiteralExpr{.raw = std::to_string(base_res.type.width - 1u)}});
+        rd.lsb = std::make_unique<syntax::Expr>(
+            syntax::Expr{.node = syntax::IntLiteralExpr{.raw = "0"}});
+        iter_var.type.packed_dims.push_back(std::move(rd));
+      }
+      ScopeContext with_ctx = ctx;
+      with_ctx.local_vars.insert_or_assign(iter_var.name, &iter_var);
+      if (const ExprTypeResult mapped = TypeOf(*call.array_with_expr, with_ctx); mapped.is_valid) {
         cb.return_type = mapped.type;
         cb.return_type_name = mapped.type_name;
       } else {

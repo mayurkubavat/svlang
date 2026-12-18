@@ -764,12 +764,13 @@ Result<EventControl> Parser::ParseEventControl() {
     else if (Match(TokenKind::kKwEdge))
       edge = EdgeKind::kEdge;
     SV_ASSIGN_OR_RETURN(ExprPtr e, ParseExpr());
-    // IEEE 1800-2023 §9.4.2.3 conditional event control: `@(posedge clk iff cond)`.
+    // IEEE 1800-2023 §9.4.2.3 / §14.3 conditional event control: `@(posedge clk iff cond)`.
+    ExprPtr iff_expr;
     if (Match(TokenKind::kKwIff)) {
-      SV_ASSIGN_OR_RETURN(ExprPtr ignored_iff, ParseExpr());
-      (void)ignored_iff;
+      SV_ASSIGN_OR_RETURN(iff_expr, ParseExpr());
     }
-    ec.terms.push_back(EventTerm{.edge = edge, .expr = std::move(e)});
+    ec.terms.push_back(
+        EventTerm{.edge = edge, .expr = std::move(e), .iff_expr = std::move(iff_expr)});
     if (!Match(TokenKind::kKwOr) && !Match(TokenKind::kComma)) {
       break;
     }

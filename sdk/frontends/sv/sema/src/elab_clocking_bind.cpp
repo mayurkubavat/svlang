@@ -23,32 +23,79 @@ constexpr int64_t kMaxInstanceArrayElems = 4096;
 
 struct PendingBind {
   std::string enclosing_path;
+  std::string gen_prefix;
+  std::string resolved_target;
+  std::vector<std::string> resolved_instances;
   std::unordered_map<std::string, ConstValue> enclosing_params;
   const BindDecl* decl = nullptr;
 };
 
 void CollectInstanceBinds(const ElaboratedInstance& inst, std::vector<PendingBind>& out) {
-  for (const BindDecl* bd : inst.binds) {
-    out.push_back(
-        PendingBind{.enclosing_path = inst.full_path, .enclosing_params = inst.params, .decl = bd});
+  if (!inst.active_binds.empty()) {
+    for (const ActiveBind& ab : inst.active_binds) {
+      std::unordered_map<std::string, ConstValue> merged = inst.params;
+      for (const auto& [k, v] : ab.bind_params) {
+        merged.insert_or_assign(k, v);
+      }
+      out.push_back(PendingBind{.enclosing_path = inst.full_path,
+                                .gen_prefix = ab.gen_prefix,
+                                .resolved_target = ab.resolved_target,
+                                .resolved_instances = ab.resolved_instances,
+                                .enclosing_params = std::move(merged),
+                                .decl = ab.decl});
+    }
+  } else {
+    for (const BindDecl* bd : inst.binds) {
+      out.push_back(PendingBind{.enclosing_path = inst.full_path,
+                                .gen_prefix = {},
+                                .resolved_target = bd->target_scope,
+                                .resolved_instances = bd->target_instances,
+                                .enclosing_params = inst.params,
+                                .decl = bd});
+    }
   }
   for (const ElaboratedInstance& child : inst.children) {
     CollectInstanceBinds(child, out);
   }
 }
 
-void CollectMatchingTargetPaths(const ElaboratedInstance& inst, const BindDecl& bd,
-                                const std::string& enclosing_path, bool is_module_target,
-                                std::vector<std::string>& out_paths) {
+bool MatchesRelativeBindPath(const std::string& inst_full_path, const std::string& enclosing_path,
+                             const std::string& gen_prefix, const std::string& target_rel) {
+  if (inst_full_path == target_rel) {
+    return true;
+  }
+  if (enclosing_path.empty()) {
+    return inst_full_path.size() > target_rel.size() && inst_full_path.ends_with("." + target_rel);
+  }
+  // Walk from `gen_prefix` outward to the enclosing module instance scope.
+  std::string_view gp = gen_prefix;
+  for (;;) {
+    const std::string cand = gp.empty()
+                                 ? (enclosing_path + "." + target_rel)
+                                 : (enclosing_path + "." + std::string(gp) + "." + target_rel);
+    if (inst_full_path == cand) {
+      return true;
+    }
+    if (gp.empty()) {
+      break;
+    }
+    const size_t dot = gp.rfind('.');
+    gp = (dot == std::string_view::npos) ? std::string_view{} : gp.substr(0, dot);
+  }
+  return false;
+}
+
+void CollectMatchingTargetPaths(const ElaboratedInstance& inst, const PendingBind& pb,
+                                bool is_module_target, std::vector<std::string>& out_paths) {
   bool matched = false;
   if (is_module_target) {
-    if (inst.module_name == bd.target_scope) {
-      if (bd.target_instances.empty()) {
+    if (inst.module_name == pb.resolved_target) {
+      if (pb.resolved_instances.empty()) {
         matched = true;
       } else {
-        for (const std::string& filter : bd.target_instances) {
-          if (inst.inst_name == filter || inst.full_path == filter ||
-              (inst.full_path.size() > filter.size() && inst.full_path.ends_with("." + filter))) {
+        for (const std::string& filter : pb.resolved_instances) {
+          if (inst.inst_name == filter ||
+              MatchesRelativeBindPath(inst.full_path, pb.enclosing_path, pb.gen_prefix, filter)) {
             matched = true;
             break;
           }
@@ -56,18 +103,14 @@ void CollectMatchingTargetPaths(const ElaboratedInstance& inst, const BindDecl& 
       }
     }
   } else {
-    if (inst.full_path == bd.target_scope) {
-      matched = true;
-    } else if (!enclosing_path.empty() &&
-               inst.full_path == enclosing_path + "." + bd.target_scope) {
-      matched = true;
-    }
+    matched = MatchesRelativeBindPath(inst.full_path, pb.enclosing_path, pb.gen_prefix,
+                                      pb.resolved_target);
   }
   if (matched) {
     out_paths.push_back(inst.full_path);
   }
   for (const ElaboratedInstance& child : inst.children) {
-    CollectMatchingTargetPaths(child, bd, enclosing_path, is_module_target, out_paths);
+    CollectMatchingTargetPaths(child, pb, is_module_target, out_paths);
   }
 }
 
@@ -699,7 +742,12 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
   std::vector<PendingBind> all_binds;
   all_binds.reserve(design.unit_binds.size());
   for (const BindDecl* bd : design.unit_binds) {
-    all_binds.push_back(PendingBind{.enclosing_path = {}, .enclosing_params = {}, .decl = bd});
+    all_binds.push_back(PendingBind{.enclosing_path = {},
+                                    .gen_prefix = {},
+                                    .resolved_target = bd->target_scope,
+                                    .resolved_instances = bd->target_instances,
+                                    .enclosing_params = {},
+                                    .decl = bd});
   }
   for (const ElaboratedInstance& root : design.roots) {
     CollectInstanceBinds(root, all_binds);
@@ -724,19 +772,19 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
               .WithSuggestions(DidYouMean(bd.inst.module_type, names)));
     }
     const ModuleDecl& bound_mod = *mit->second;
-    const bool is_module_target = bd.target_scope.find('.') == std::string::npos &&
-                                  bd.target_scope.find('[') == std::string::npos &&
-                                  modules.contains(bd.target_scope);
+    const bool is_module_target = pb.resolved_target.find('.') == std::string::npos &&
+                                  pb.resolved_target.find('[') == std::string::npos &&
+                                  modules.contains(pb.resolved_target);
 
     // Collect full paths of all matching targets before mutating `children`.
     std::vector<std::string> target_paths;
     for (const ElaboratedInstance& root : design.roots) {
-      CollectMatchingTargetPaths(root, bd, pb.enclosing_path, is_module_target, target_paths);
+      CollectMatchingTargetPaths(root, pb, is_module_target, target_paths);
     }
     if (target_paths.empty()) {
       return std::unexpected(Error::Make(
           ErrorCode::kElaboration,
-          sv::Format("bind target '{}' did not match any elaborated instance", bd.target_scope),
+          sv::Format("bind target '{}' did not match any elaborated instance", pb.resolved_target),
           bd.loc));
     }
 

@@ -45,8 +45,9 @@ use sv_source::{Dialect, FileList, ProcessEnv};
 
 pub use crate::bigint::Int;
 pub use crate::elab_ir::{
-    ElabItem, ElabItemKind, ElaboratedDesign, FieldDefault, Instance, InstanceId, PackageScope, PackedField, PortConn,
-    PortDir, RtlType, ScopeNode, ScopeSignal, Symbol, SymbolId, SymbolKind,
+    ArrayPortMode, ArrayPortSlice, ElabItem, ElabItemKind, ElaboratedDesign, FieldDefault, Instance, InstanceId,
+    PackageScope, PackedField, PortBinding, PortConn, PortDir, RtlType, ScopeNode, ScopeSignal, Symbol, SymbolId,
+    SymbolKind,
 };
 pub use crate::expr::{
     BinaryOp, BoundExpr, ExprArena, ExprBinder, ExprDiag, ExprId, ExprKind, InsideItem, LocalBinding, LocalId,
@@ -221,6 +222,8 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<(Vec<Tree>, f64), Error> 
     } else {
         sv_syntax::parse_files(&files, opts.clone())
     };
+    // -libmap files map sources and additional library files to logical libraries.
+    library::apply_lib_maps(&mut trees, &list, &opts);
     // -v files and -y directories resolve what the sources instantiate.
     library::add_library_trees(&mut trees, &list, &opts);
     let parse_ms = t0.elapsed().as_secs_f64() * 1e3;

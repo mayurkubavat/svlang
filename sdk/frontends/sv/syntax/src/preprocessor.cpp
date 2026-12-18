@@ -308,6 +308,9 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
   keyword_edition_stack_.clear();
   macro_expansion_count_ = 0;
   macro_limit_reported_ = false;
+  in_celldefine_ = false;
+  recorded_celldefines_.clear();
+  recorded_celldefines_.emplace_back(0u, false);
   ResetMetadata();
 
   pp_detail::TokenChunkBuffer chunk_buf;
@@ -325,6 +328,7 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
   chunk_buf.MaterializeInto(out.tokens);
   out.timescale = timescale_;
   out.default_nettype = default_nettype_;
+  out.celldefines = std::move(recorded_celldefines_);
   FinalizeMetadata(out);
   return out;
 }
@@ -722,13 +726,26 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   }
   if (name == "resetall") {
     default_nettype_ = "wire";
+    if (in_celldefine_) {
+      in_celldefine_ = false;
+      recorded_celldefines_.emplace_back(out.size(), false);
+    }
     return OkStatus();
   }
-  if (name == "celldefine" || name == "endcelldefine" || name == "delay_mode_distributed" ||
-      name == "delay_mode_path" || name == "delay_mode_unit" || name == "delay_mode_zero" ||
-      name == "suppress_faults" || name == "nosuppress_faults" || name == "enable_portfaults" ||
-      name == "disable_portfaults" || name == "accelerate" || name == "noaccelerate" ||
-      name == "expand_vectornets" || name == "noexpand_vectornets" ||
+  if (name == "celldefine") {
+    in_celldefine_ = true;
+    recorded_celldefines_.emplace_back(out.size(), true);
+    return OkStatus();
+  }
+  if (name == "endcelldefine") {
+    in_celldefine_ = false;
+    recorded_celldefines_.emplace_back(out.size(), false);
+    return OkStatus();
+  }
+  if (name == "delay_mode_distributed" || name == "delay_mode_path" || name == "delay_mode_unit" ||
+      name == "delay_mode_zero" || name == "suppress_faults" || name == "nosuppress_faults" ||
+      name == "enable_portfaults" || name == "disable_portfaults" || name == "accelerate" ||
+      name == "noaccelerate" || name == "expand_vectornets" || name == "noexpand_vectornets" ||
       name == "autoexpand_vectornets") {
     return OkStatus();
   }

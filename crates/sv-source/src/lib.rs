@@ -111,6 +111,8 @@ pub struct FileList {
     pub library_files: Vec<Item<PathBuf>>,
     /// `+libext+.v+.sv`, `-libext .sv`: extensions tried in library dirs.
     pub library_exts: Vec<String>,
+    /// `-libmap <file>` / `--libmap <file>`: IEEE 1800-2023 §33.3 library map files.
+    pub libmaps: Vec<Item<PathBuf>>,
     /// `-top` names.
     pub top: Vec<Item<String>>,
     /// Top-level or hierarchical parameter overrides (`-G name=val`,
@@ -514,6 +516,12 @@ impl Reader<'_> {
                         self.push_libext(ext);
                     }
                 }
+            } else if tok == "-libmap" || tok == "--libmap" {
+                if let Some(v) = value(&mut i, self) {
+                    let p = self.path(&v, &base);
+                    self.check_exists(&p, "library map file", &origin);
+                    self.out.libmaps.push(item(p));
+                }
             } else if tok == "-top" || tok == "-toplevel" || tok == "--top" {
                 if let Some(v) = value(&mut i, self) {
                     self.out.top.push(Item { value: v, origin: origin.clone() });
@@ -697,6 +705,10 @@ impl FileList {
         }
         if !self.library_exts.is_empty() {
             a.push(format!("+libext+{}", self.library_exts.join("+")));
+        }
+        for lm in &self.libmaps {
+            a.push("-libmap".into());
+            a.push(lm.value.display().to_string());
         }
         for t in &self.top {
             a.push("--top".into());

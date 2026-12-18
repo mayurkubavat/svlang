@@ -47,8 +47,13 @@ struct SpanAnchor {
 class Parser {
  public:
   explicit Parser(std::span<const Token> tokens, FeatureFlags features = {},
-                  const SourceManager* sources = nullptr, DiagnosticBag* diags = nullptr)
-      : tokens_(tokens), features_(features), sources_(sources), diags_(diags) {}
+                  const SourceManager* sources = nullptr, DiagnosticBag* diags = nullptr,
+                  std::span<const std::pair<size_t, bool>> celldefines = {})
+      : tokens_(tokens),
+        features_(features),
+        sources_(sources),
+        diags_(diags),
+        celldefines_(celldefines) {}
 
   Result<CompilationUnit> ParseCompilationUnit(Timescale timescale);
   RecoveringParseResult ParseCompilationUnitRecovering(Timescale timescale);
@@ -312,11 +317,24 @@ class Parser {
   static RangeDim CloneRangeDim(const RangeDim& d);
   static DataType CloneDataType(const DataType& dt);
 
+  [[nodiscard]] bool IsInCelldefine(size_t tok_idx) const noexcept {
+    bool active = false;
+    for (const auto& [idx, state] : celldefines_) {
+      if (idx <= tok_idx) {
+        active = state;
+      } else {
+        break;
+      }
+    }
+    return active;
+  }
+
   std::span<const Token> tokens_;
   size_t pos_ = 0;
   FeatureFlags features_{};
   const SourceManager* sources_ = nullptr;
   DiagnosticBag* diags_ = nullptr;
+  std::span<const std::pair<size_t, bool>> celldefines_;
   size_t last_error_pos_ = static_cast<size_t>(-1);
   std::vector<ModuleDecl> nested_modules_;
 };

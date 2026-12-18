@@ -426,6 +426,7 @@ using sv::EdgeKind;
 struct EventTerm {
   EdgeKind edge = EdgeKind::kLevel;
   ExprPtr expr;
+  ExprPtr iff_expr;  ///< Optional IEEE 1800-2023 §9.4.2.3 / §14.3 `iff <cond>` guard expression.
 };
 
 struct EventControl {
@@ -958,6 +959,7 @@ struct AstDistItem {
 struct AstConstraintExpr {
   ExprPtr expr;
   bool is_soft = false;
+  bool is_disable_soft = false;  ///< True for IEEE 1800-2023 §18.5.14.2 `disable soft <ref>;`.
 };
 
 struct AstDistConstraint {
@@ -1314,7 +1316,9 @@ struct ModuleDecl {
   bool is_primitive = false;  ///< True for IEEE 1800-2023 §29 User-Defined Primitive (`primitive`).
   bool is_nested = false;
   bool is_automatic = false;  ///< True when declared `module/interface/program automatic`.
-  bool is_extern = false;  ///< True for IEEE 1800-2023 §23.2.1 `extern module/interface/program`.
+  bool is_extern = false;    ///< True for IEEE 1800-2023 §23.2.1 `extern module/interface/program`.
+  bool is_cell = false;      ///< True when declared inside IEEE 1800-2023 §22.10 `` `celldefine ``.
+  std::string library_name;  ///< Optional IEEE 1800-2023 §33 logical library name (empty = "work").
   std::string name;
   std::vector<ParamDecl> params;
   std::vector<PortDecl> ports;

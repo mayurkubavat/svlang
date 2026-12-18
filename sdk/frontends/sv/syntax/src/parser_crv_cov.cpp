@@ -271,13 +271,12 @@ Result<AstConstraintItem> Parser::ParseConstraintItem() {
     }
     Advance();  // 'soft'
     SV_ASSIGN_OR_RETURN(ExprPtr target, ParseExpr());
-    (void)target;
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-    AstConstraintExpr nop;
-    nop.expr = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"},
-                                           .loc = loc,
-                                           .span = SourceSpan{.start = loc, .end = loc}});
-    return AstConstraintItem{.node = std::move(nop), .loc = loc};
+    AstConstraintExpr ds;
+    ds.expr = std::move(target);
+    ds.is_soft = false;
+    ds.is_disable_soft = true;
+    return AstConstraintItem{.node = std::move(ds), .loc = loc};
   }
   // 5b. Optional `soft` prefix (IEEE 1800 §18.5.14)
   bool is_soft = false;
