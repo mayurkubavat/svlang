@@ -2183,7 +2183,7 @@ Status ValidateAbstractConstAndExternClasses(const CompilationUnit& unit, const 
                 cls_name, method_name),
             sub->loc));
       }
-      if (!sub->is_task && !proto.is_task) {
+      if (!sub->is_task && !proto.is_task && method_name != "new") {
         const std::string body_ret = simple_dt_sig(sub->return_type);
         const std::string proto_ret = simple_dt_sig(proto.return_type);
         if (!body_ret.empty() && !proto_ret.empty() && body_ret != proto_ret) {
