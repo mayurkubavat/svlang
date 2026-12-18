@@ -13,3 +13,6 @@ categories.workspace = true
 [dependencies]
 sv-syntax.workspace = true
 sv-semantic.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

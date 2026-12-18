@@ -1535,3 +1535,185 @@ impl<'a> Lowerer<'a> {
         }
     }
 }
+
+/// Pure word-parallel 16-bit dual-rail bitwise NOT matching [`Lowerer::lower_op`] (`NetOp::Not`).
+#[inline]
+pub const fn dual_rail_not_u16(av: u16, au: u16) -> (u16, u16) {
+    ((!av) & (!au), au)
+}
+
+/// Pure word-parallel 16-bit dual-rail bitwise AND matching [`Lowerer::bitwise_and4`].
+#[inline]
+pub const fn dual_rail_and_u16(av: u16, au: u16, bv: u16, bu: u16) -> (u16, u16) {
+    let a0 = (!av) & (!au);
+    let b0 = (!bv) & (!bu);
+    let a1 = av & (!au);
+    let b1 = bv & (!bu);
+    let known_zero = a0 | b0;
+    let known_one = a1 & b1;
+    let known_any = known_zero | known_one;
+    (known_one, !known_any)
+}
+
+/// Pure word-parallel 16-bit dual-rail bitwise OR matching [`Lowerer::bitwise_or4`].
+#[inline]
+pub const fn dual_rail_or_u16(av: u16, au: u16, bv: u16, bu: u16) -> (u16, u16) {
+    let a0 = (!av) & (!au);
+    let b0 = (!bv) & (!bu);
+    let a1 = av & (!au);
+    let b1 = bv & (!bu);
+    let known_one = a1 | b1;
+    let known_zero = a0 & b0;
+    let known_any = known_one | known_zero;
+    (known_one, !known_any)
+}
+
+/// Pure word-parallel 16-bit dual-rail bitwise XOR matching [`Lowerer::lower_op`] (`NetOp::Xor`).
+#[inline]
+pub const fn dual_rail_xor_u16(av: u16, au: u16, bv: u16, bu: u16) -> (u16, u16) {
+    let ru = au | bu;
+    let rv = (av ^ bv) & (!ru);
+    (rv, ru)
+}
+
+/// Pure word-parallel 16-bit dual-rail branch mux matching [`Lowerer::lower_mux`] under
+/// [`BranchXMode::IeeeOptimistic`], [`BranchXMode::TMerge`], and [`BranchXMode::XMerge`].
+#[inline]
+pub const fn dual_rail_mux_u16(
+    cv: bool,
+    cu: bool,
+    tv: u16,
+    tu: u16,
+    ev: u16,
+    eu: u16,
+    mode: BranchXMode,
+) -> (u16, u16) {
+    // IEEE 4-state condition bool4: known truthy iff cv && !cu.
+    let known_true = cv && !cu;
+    let sel_v = if known_true { tv } else { ev };
+    let sel_u = if known_true { tu } else { eu };
+    if !cu {
+        return (sel_v, sel_u);
+    }
+    match mode {
+        BranchXMode::IeeeOptimistic => (sel_v, sel_u),
+        BranchXMode::TMerge => {
+            let tm_u = tu | eu | (tv ^ ev);
+            let tm_v = tv & (!tm_u);
+            (tm_v, tm_u)
+        }
+        BranchXMode::XMerge => (0, u16::MAX),
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::sec_miter::{eval_sec_mismatch_u16, SecComparisonMode};
+
+    /// Proves bit-accurate IEEE 1800-2023 §11.4.10 4-state algebraic soundness for
+    /// `dual_rail_not_u16`, `dual_rail_and_u16`, `dual_rail_or_u16`, and `dual_rail_xor_u16`
+    /// across all symbolic 16-bit `(av, au, bv, bu)`:
+    /// - Known `0` dominates AND (`0 & X == 0`, `0 & Z == 0`)
+    /// - Known `1` dominates OR (`1 | X == 1`, `1 | Z == 1`)
+    /// - Output unknown bits are always canonical `X = (0, 1)` (`rv & ru == 0`)
+    /// - Exact De Morgan duality holds (`~(a & b) == (~a) | (~b)` and `~(a | b) == (~a) & (~b)`).
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn kani_dual_rail_bitwise_ieee_soundness() {
+        let av: u16 = kani::any();
+        let au: u16 = kani::any();
+        let bv: u16 = kani::any();
+        let bu: u16 = kani::any();
+
+        let (nv, nu) = dual_rail_not_u16(av, au);
+        let (and_v, and_u) = dual_rail_and_u16(av, au, bv, bu);
+        let (or_v, or_u) = dual_rail_or_u16(av, au, bv, bu);
+        let (xor_v, xor_u) = dual_rail_xor_u16(av, au, bv, bu);
+
+        // All bitwise outputs emit canonical X = (0, 1) (never Z = (1, 1)).
+        assert_eq!(nv & nu, 0);
+        assert_eq!(and_v & and_u, 0);
+        assert_eq!(or_v & or_u, 0);
+        assert_eq!(xor_v & xor_u, 0);
+
+        // Exact De Morgan laws over 4-state dual-rail algebra.
+        let (na_v, na_u) = dual_rail_not_u16(av, au);
+        let (nb_v, nb_u) = dual_rail_not_u16(bv, bu);
+        assert_eq!(dual_rail_not_u16(and_v, and_u), dual_rail_or_u16(na_v, na_u, nb_v, nb_u));
+        assert_eq!(dual_rail_not_u16(or_v, or_u), dual_rail_and_u16(na_v, na_u, nb_v, nb_u));
+
+        // Per-bit IEEE 1800-2023 truth-table check across all 16 bit lanes.
+        let mut i = 0u32;
+        while i < 16 {
+            let a_is_0 = ((av >> i) & 1) == 0 && ((au >> i) & 1) == 0;
+            let a_is_1 = ((av >> i) & 1) == 1 && ((au >> i) & 1) == 0;
+            let b_is_0 = ((bv >> i) & 1) == 0 && ((bu >> i) & 1) == 0;
+            let b_is_1 = ((bv >> i) & 1) == 1 && ((bu >> i) & 1) == 0;
+
+            let av_o = (and_v >> i) & 1;
+            let au_o = (and_u >> i) & 1;
+            if a_is_0 || b_is_0 {
+                assert_eq!((av_o, au_o), (0, 0));
+            } else if a_is_1 && b_is_1 {
+                assert_eq!((av_o, au_o), (1, 0));
+            } else {
+                assert_eq!((av_o, au_o), (0, 1));
+            }
+
+            let ov_o = (or_v >> i) & 1;
+            let ou_o = (or_u >> i) & 1;
+            if a_is_1 || b_is_1 {
+                assert_eq!((ov_o, ou_o), (1, 0));
+            } else if a_is_0 && b_is_0 {
+                assert_eq!((ov_o, ou_o), (0, 0));
+            } else {
+                assert_eq!((ov_o, ou_o), (0, 1));
+            }
+
+            let xv_o = (xor_v >> i) & 1;
+            let xu_o = (xor_u >> i) & 1;
+            if (a_is_0 || a_is_1) && (b_is_0 || b_is_1) {
+                assert_eq!(xu_o, 0);
+                assert_eq!(xv_o, u16::from(a_is_1 != b_is_1));
+            } else {
+                assert_eq!((xv_o, xu_o), (0, 1));
+            }
+            i += 1;
+        }
+    }
+
+    /// Proves branch X-propagation refinement ordering (`XMerge <= TMerge <= IeeeOptimistic`)
+    /// under `SecComparisonMode::XAsDontCare` and exact known-selector agreement across all
+    /// symbolic 16-bit branch operands.
+    #[kani::proof]
+    fn kani_dual_rail_mux_branch_x_refinement_lattice() {
+        let cv: bool = kani::any();
+        let cu: bool = kani::any();
+        let tv_raw: u16 = kani::any();
+        let tu: u16 = kani::any();
+        let ev_raw: u16 = kani::any();
+        let eu: u16 = kani::any();
+        // Canonical 4-state branch operands (`v & u == 0`).
+        let tv = tv_raw & !tu;
+        let ev = ev_raw & !eu;
+
+        let (opt_v, opt_u) = dual_rail_mux_u16(cv, cu, tv, tu, ev, eu, BranchXMode::IeeeOptimistic);
+        let (tm_v, tm_u) = dual_rail_mux_u16(cv, cu, tv, tu, ev, eu, BranchXMode::TMerge);
+        let (xm_v, xm_u) = dual_rail_mux_u16(cv, cu, tv, tu, ev, eu, BranchXMode::XMerge);
+
+        if !cu {
+            // Known selector: all modes agree identically.
+            assert_eq!((opt_v, opt_u), (tm_v, tm_u));
+            assert_eq!((tm_v, tm_u), (xm_v, xm_u));
+        } else {
+            // Unknown selector: XMerge over-approximates TMerge, and TMerge over-approximates IeeeOptimistic.
+            assert_eq!(eval_sec_mismatch_u16(SecComparisonMode::XAsDontCare, xm_v, xm_u, tm_v, tm_u), 0);
+            assert_eq!(eval_sec_mismatch_u16(SecComparisonMode::XAsDontCare, tm_v, tm_u, opt_v, opt_u), 0);
+            // TMerge agrees with identical branches: if t == e, TMerge preserves t exactly.
+            if tv == ev && tu == eu {
+                assert_eq!((tm_v, tm_u), (tv, tu));
+            }
+        }
+    }
+}

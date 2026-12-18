@@ -624,3 +624,101 @@ fn embed_netlist(
 
     src.outputs.iter().map(|o| (o.name.clone(), val_map[o.value.0 as usize])).collect()
 }
+
+/// Evaluates the bit-vector SEC mismatch mask for 16-bit dual-rail `(v, u)` values using the
+/// exact algebraic equations lowered by [`build_sec_miter`]:
+/// - [`SecComparisonMode::XAsDontCare`]: `(~spec_u) & (impl_u | (spec_v ^ impl_v))`
+/// - [`SecComparisonMode::StrictFourState`]: `(spec_v ^ impl_v) | (spec_u ^ impl_u)`
+/// - [`SecComparisonMode::TwoState`]: `spec_v ^ impl_v`
+#[inline]
+pub const fn eval_sec_mismatch_u16(mode: SecComparisonMode, spec_v: u16, spec_u: u16, impl_v: u16, impl_u: u16) -> u16 {
+    match mode {
+        SecComparisonMode::XAsDontCare => (!spec_u) & (impl_u | (spec_v ^ impl_v)),
+        SecComparisonMode::StrictFourState => (spec_v ^ impl_v) | (spec_u ^ impl_u),
+        SecComparisonMode::TwoState => spec_v ^ impl_v,
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves that `SecComparisonMode::XAsDontCare` masks every bit where `spec_u[i] == 1`
+    /// and flags a mismatch on any care bit (`spec_u[i] == 0`) where `impl_u[i] == 1` or
+    /// `spec_v[i] != impl_v[i]`, for all 16-bit symbolic `(spec_v, spec_u, impl_v, impl_u)`.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn kani_sec_x_as_dont_care_soundness() {
+        let spec_v: u16 = kani::any();
+        let spec_u: u16 = kani::any();
+        let impl_v: u16 = kani::any();
+        let impl_u: u16 = kani::any();
+
+        let mismatch = eval_sec_mismatch_u16(SecComparisonMode::XAsDontCare, spec_v, spec_u, impl_v, impl_u);
+
+        let mut i = 0u32;
+        while i < 16 {
+            let su = (spec_u >> i) & 1;
+            let sv = (spec_v >> i) & 1;
+            let iu = (impl_u >> i) & 1;
+            let iv = (impl_v >> i) & 1;
+            let mm = (mismatch >> i) & 1;
+            if su == 1 {
+                // Spec X/Z is always don't-care: mismatch bit MUST be 0 regardless of impl.
+                assert_eq!(mm, 0);
+            } else {
+                // Spec known bit: impl must be known and equal to spec_v.
+                let expected = u16::from(iu == 1 || sv != iv);
+                assert_eq!(mm, expected);
+            }
+            i += 1;
+        }
+
+        // When both sides are 2-state known (`u == 0`), XAsDontCare coincides with TwoState.
+        if spec_u == 0 && impl_u == 0 {
+            assert_eq!(mismatch, eval_sec_mismatch_u16(SecComparisonMode::TwoState, spec_v, spec_u, impl_v, impl_u));
+        }
+    }
+
+    /// Proves that `SecComparisonMode::XAsDontCare` is a transitive refinement preorder across all
+    /// 16-bit symbolic 4-state triples `(spec, mid, imp)`: if `mid` refines `spec` and `imp`
+    /// refines `mid`, then `imp` refines `spec`.
+    #[kani::proof]
+    fn kani_sec_x_as_dont_care_refinement_transitivity() {
+        let av: u16 = kani::any();
+        let au: u16 = kani::any();
+        let bv: u16 = kani::any();
+        let bu: u16 = kani::any();
+        let cv: u16 = kani::any();
+        let cu: u16 = kani::any();
+
+        let ab = eval_sec_mismatch_u16(SecComparisonMode::XAsDontCare, av, au, bv, bu);
+        let bc = eval_sec_mismatch_u16(SecComparisonMode::XAsDontCare, bv, bu, cv, cu);
+        if ab == 0 && bc == 0 {
+            let ac = eval_sec_mismatch_u16(SecComparisonMode::XAsDontCare, av, au, cv, cu);
+            assert_eq!(ac, 0);
+        }
+    }
+
+    /// Proves that `SecComparisonMode::StrictFourState` catches ANY `val` or `xmask` difference
+    /// across all 16-bit symbolic inputs, and strictly implies `XAsDontCare` equivalence.
+    #[kani::proof]
+    fn kani_sec_strict_four_state_soundness() {
+        let spec_v: u16 = kani::any();
+        let spec_u: u16 = kani::any();
+        let impl_v: u16 = kani::any();
+        let impl_u: u16 = kani::any();
+
+        let strict = eval_sec_mismatch_u16(SecComparisonMode::StrictFourState, spec_v, spec_u, impl_v, impl_u);
+        let xdc = eval_sec_mismatch_u16(SecComparisonMode::XAsDontCare, spec_v, spec_u, impl_v, impl_u);
+
+        assert_eq!(strict == 0, spec_v == impl_v && spec_u == impl_u);
+        if strict == 0 {
+            assert_eq!(xdc, 0);
+        }
+        // Any difference in either plane MUST produce a non-zero strict mismatch.
+        if spec_v != impl_v || spec_u != impl_u {
+            assert_ne!(strict, 0);
+        }
+    }
+}

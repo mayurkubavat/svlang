@@ -240,14 +240,15 @@ pub fn wipe_bytes(buf: &mut Vec<u8>) {
 /// Encodes `input` using RFC 4648 Base64 with 64-character line wrapping.
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4 + input.len() / 48 + 4);
+    let cap = input.len().div_ceil(3) * 4 + input.len() / 48 + 4;
+    let mut out = Vec::with_capacity(cap);
     let mut col = 0usize;
-    let mut push_ch = |ch: char| {
+    let mut push_byte = |b: u8| {
         if col == 64 {
-            out.push('\n');
+            out.push(b'\n');
             col = 0;
         }
-        out.push(ch);
+        out.push(b);
         col += 1;
     };
     let mut i = 0;
@@ -256,13 +257,14 @@ pub fn base64_encode(input: &[u8]) -> String {
         let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
         let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
         let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-        push_ch(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        push_ch(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        push_ch(if i + 1 < input.len() { TABLE[((n >> 6) & 0x3f) as usize] as char } else { '=' });
-        push_ch(if i + 2 < input.len() { TABLE[(n & 0x3f) as usize] as char } else { '=' });
+        push_byte(TABLE[((n >> 18) & 0x3f) as usize]);
+        push_byte(TABLE[((n >> 12) & 0x3f) as usize]);
+        push_byte(if i + 1 < input.len() { TABLE[((n >> 6) & 0x3f) as usize] } else { b'=' });
+        push_byte(if i + 2 < input.len() { TABLE[(n & 0x3f) as usize] } else { b'=' });
         i += 3;
     }
-    out
+    // Every pushed byte is pure ASCII (`A-Za-z0-9+/=\n`).
+    String::from_utf8(out).expect("base64 output is valid ASCII")
 }
 
 /// Decodes RFC 4648 Base64 text, ignoring ASCII whitespace per IEEE 1735-2014.
@@ -279,7 +281,14 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
             b'+' => 62,
             b'/' => 63,
             b'=' => 64,
-            _ => return Err(format!("invalid base64 byte 0x{b:02x}")),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let mut msg = String::with_capacity(24);
+                msg.push_str("invalid base64 byte 0x");
+                msg.push(HEX[(b >> 4) as usize] as char);
+                msg.push(HEX[(b & 0x0f) as usize] as char);
+                return Err(msg);
+            }
         };
         vals.push(v);
     }
@@ -796,4 +805,171 @@ fn aes128_decrypt_block(input: &[u8; 16], rk: &[[u8; 16]; 11]) -> [u8; 16] {
         }
     }
     s
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves that `pkcs7_pad` followed by `pkcs7_unpad` never panics, always produces a non-empty
+    /// 16-byte-aligned block with valid `1 <= pad <= 16` trailer bytes, and recovers the exact
+    /// original plaintext for all symbolic inputs of length `0..=4` (empty through non-empty partial block).
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn kani_pkcs7_pad_unpad_roundtrip_and_bounds() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+
+        let input = &raw[..len];
+        let padded = pkcs7_pad(input);
+        assert_eq!(padded.len(), 16);
+        let pad_len = 16 - len;
+        assert!((1..=16).contains(&pad_len));
+        assert_eq!(*padded.last().unwrap(), pad_len as u8);
+
+        let unpadded = pkcs7_unpad(padded).expect("valid PKCS#7 padding must always unpad");
+        assert_eq!(unpadded.as_slice(), input);
+    }
+
+    /// Proves the exact 16-byte block-alignment boundary of `pkcs7_pad` -> `pkcs7_unpad`:
+    /// a 16-byte plaintext always receives a full 16-byte `0x10` padding block (`len == 32`)
+    /// and unpads back to the exact 16-byte input without underflow or panic.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn kani_pkcs7_full_block_boundary_roundtrip() {
+        let block: [u8; 16] = kani::any();
+        let padded = pkcs7_pad(&block);
+        assert_eq!(padded.len(), 32);
+        assert_eq!(*padded.last().unwrap(), 16u8);
+        let unpadded = pkcs7_unpad(padded).expect("16-byte full-block padding must unpad");
+        assert_eq!(unpadded.as_slice(), &block);
+    }
+
+    /// Proves `pkcs7_unpad` never panics, never indexes OOB, and never underflows `data.len() - pad_len`
+    /// on ANY arbitrary symbolic byte vector up to 20 bytes, and enforces `1 <= pad <= 16` and `pad <= len`.
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn kani_pkcs7_unpad_arbitrary_input_panic_free_and_bounds() {
+        let raw: [u8; 20] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+
+        let res = pkcs7_unpad(raw[..len].to_vec());
+        match res {
+            Ok(out) => {
+                assert!(len >= 1);
+                let pad = raw[len - 1] as usize;
+                assert!((1..=16).contains(&pad));
+                assert!(pad <= len);
+                assert_eq!(out.len(), len - pad);
+                let mut i = len - pad;
+                while i < len {
+                    assert_eq!(raw[i], pad as u8);
+                    i += 1;
+                }
+            }
+            Err(_) => {
+                if len >= 1 {
+                    let pad = raw[len - 1] as usize;
+                    let valid_range = (1..=16).contains(&pad) && pad <= len;
+                    if valid_range {
+                        let mut all_match = true;
+                        let mut i = len - pad;
+                        while i < len {
+                            if raw[i] != pad as u8 {
+                                all_match = false;
+                            }
+                            i += 1;
+                        }
+                        assert!(!all_match);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Proves zero-leak diagnostic redaction: whenever `ProtectRights` forbid source disclosure
+    /// (`!debug_allowed || error_handling != Plain`), `redact_protected_message` NEVER leaks any
+    /// raw secret token and always emits `REDACTED_PROTECTED_DIAG`.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn kani_redact_protected_message_zero_leak() {
+        let eh_tag: u8 = kani::any();
+        kani::assume(eh_tag < 4);
+        let error_handling = match eh_tag {
+            0 => ProtectErrorHandling::Silent,
+            1 => ProtectErrorHandling::Redacted,
+            2 => ProtectErrorHandling::Delegated,
+            _ => ProtectErrorHandling::Plain,
+        };
+        let debug_allowed: bool = kani::any();
+        let rights = ProtectRights { error_handling, debug_allowed, viewports: Vec::new(), decrypt_license: None };
+
+        // Construct a symbolic ASCII diagnostic containing a secret internal identifier token.
+        let secret_byte: u8 = kani::any();
+        kani::assume((b'A'..=b'Z').contains(&secret_byte));
+        let msg_bytes = [b'S', b'E', b'C', b'R', b'E', b'T', b'_', b'K', b'E', b'Y', b'_', secret_byte];
+        // SAFETY: Every byte in `msg_bytes` is strictly 7-bit ASCII (`0x41..=0x5F`).
+        let original = unsafe { std::str::from_utf8_unchecked(&msg_bytes) };
+        let out = redact_protected_message(&rights, original);
+
+        if !debug_allowed || error_handling != ProtectErrorHandling::Plain {
+            assert!(!rights.disclose_source());
+            assert_eq!(out.as_bytes(), REDACTED_PROTECTED_DIAG.as_bytes());
+            // Directly verify no 12-byte window of `out` matches the raw secret token.
+            let ob = out.as_bytes();
+            let mut i = 0usize;
+            while i + msg_bytes.len() <= ob.len() {
+                assert_ne!(&ob[i..i + msg_bytes.len()], &msg_bytes);
+                i += 1;
+            }
+        } else {
+            assert!(rights.disclose_source());
+            assert_eq!(out.as_bytes(), original.as_bytes());
+        }
+    }
+
+    /// Proves `xor_cbc_keystream_block` is panic-free and OOB-free for all non-empty bounded
+    /// keys (1..=4 bytes), arbitrary 16-byte previous ciphertext blocks, and arbitrary block index.
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn kani_xor_cbc_keystream_panic_free() {
+        let key_buf: [u8; 4] = kani::any();
+        let klen: usize = kani::any();
+        kani::assume((1..=4).contains(&klen));
+        let prev: [u8; 16] = kani::any();
+        let blk_idx: u64 = kani::any();
+
+        let ks1 = xor_cbc_keystream_block(&key_buf[..klen], &prev, blk_idx);
+        let ks2 = xor_cbc_keystream_block(&key_buf[..klen], &prev, blk_idx);
+        assert_eq!(ks1, ks2);
+    }
+
+    /// Proves `base64_decode` is panic-free and OOB-free on all arbitrary 4-byte ASCII quanta
+    /// (covering all valid symbols, `=` padding combinations, whitespace, and invalid bytes).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_base64_decode_arbitrary_ascii_panic_free() {
+        let raw: [u8; 4] = kani::any();
+        let ascii = [raw[0] & 0x7f, raw[1] & 0x7f, raw[2] & 0x7f, raw[3] & 0x7f];
+        // SAFETY: Every byte in `ascii` is masked to 7-bit ASCII (`<= 0x7f`).
+        let s = unsafe { std::str::from_utf8_unchecked(&ascii) };
+        let res = base64_decode(s);
+        if let Ok(decoded) = res {
+            assert!(decoded.len() <= 3);
+        }
+    }
+
+    /// Proves `wipe_bytes` zeroizes cleanly without panic or OOB indexing for all bounded buffers.
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn kani_wipe_bytes_panic_free() {
+        let raw: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let mut v = raw[..len].to_vec();
+        wipe_bytes(&mut v);
+        assert!(v.is_empty());
+    }
 }
