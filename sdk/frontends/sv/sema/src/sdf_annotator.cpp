@@ -347,6 +347,10 @@ bool TimingCheckKindMatchesSdf(TimingCheckKind kind, std::string_view sdf_type) 
       return sdf_type == "PERIOD";
     case TimingCheckKind::kSkew:
       return sdf_type == "SKEW";
+    case TimingCheckKind::kTimeskew:
+      return sdf_type == "TIMESKEW";
+    case TimingCheckKind::kFullskew:
+      return sdf_type == "FULLSKEW";
     case TimingCheckKind::kNochange:
       return sdf_type == "NOCHANGE";
   }

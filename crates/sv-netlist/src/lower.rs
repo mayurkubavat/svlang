@@ -458,6 +458,7 @@ impl<'a> DesignLowerer<'a> {
             drivers: Vec::new(),
             free: if cut.is_some() { FreeKind::Cut } else { FreeKind::Undriven },
             pull: None,
+            wired_op: None,
             top_inout: None,
         });
         std::rc::Rc::make_mut(&mut self.slot_placeholders).push(placeholder);
@@ -747,15 +748,6 @@ impl<'a> DesignLowerer<'a> {
                         return;
                     }
                     let port_net_kw = self.design.port_net_types.get(&sid).cloned();
-                    if let Some(ref kw) = port_net_kw {
-                        if matches!(kw.as_str(), "trireg" | "wand" | "wor" | "triand" | "trior") {
-                            self.builder.unsup(
-                                sym.loc,
-                                format!("multi-resolution net type '{kw}' on '{}' is not supported", sym.full_path),
-                            );
-                            return;
-                        }
-                    }
                     let port_is_net = if is_top && *dir == PortDir::Input { false } else { *is_net };
                     let top_dir = is_top.then_some(*dir);
                     let first_slot = self.slots.len();
@@ -768,10 +760,25 @@ impl<'a> DesignLowerer<'a> {
                         top_dir,
                         sym.loc,
                     ) {
-                        if matches!(port_net_kw.as_deref(), Some("tri0" | "tri1")) {
-                            let pull_hi = port_net_kw.as_deref() == Some("tri1");
-                            for slot in &mut self.slots[first_slot..] {
-                                slot.pull = Some(pull_hi);
+                        if let Some(ref kw) = port_net_kw {
+                            match kw.as_str() {
+                                "tri0" | "tri1" => {
+                                    let pull_hi = kw == "tri1";
+                                    for slot in &mut self.slots[first_slot..] {
+                                        slot.pull = Some(pull_hi);
+                                    }
+                                }
+                                "wand" | "triand" => {
+                                    for slot in &mut self.slots[first_slot..] {
+                                        slot.wired_op = Some(NetOp::And);
+                                    }
+                                }
+                                "wor" | "trior" => {
+                                    for slot in &mut self.slots[first_slot..] {
+                                        slot.wired_op = Some(NetOp::Or);
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         std::rc::Rc::make_mut(&mut self.sym_slots).insert(sid, obj_slot);
@@ -785,23 +792,29 @@ impl<'a> DesignLowerer<'a> {
                     }
                 }
                 SymbolKind::Net { net_type } => {
-                    if matches!(net_type.as_str(), "trireg" | "wand" | "wor" | "triand" | "trior") {
-                        self.builder.unsup(
-                            sym.loc,
-                            format!("multi-resolution net type '{net_type}' on '{}' is not supported", sym.full_path),
-                        );
-                        return;
-                    }
                     let net_kw = net_type.clone();
                     let first_slot = self.slots.len();
                     if let Some(obj_slot) =
                         self.alloc_type_slot(Some(sid), &sym.full_path, &sym.name, &sym.ty, true, None, sym.loc)
                     {
-                        if matches!(net_kw.as_str(), "tri0" | "tri1") {
-                            let pull_hi = net_kw == "tri1";
-                            for slot in &mut self.slots[first_slot..] {
-                                slot.pull = Some(pull_hi);
+                        match net_kw.as_str() {
+                            "tri0" | "tri1" => {
+                                let pull_hi = net_kw == "tri1";
+                                for slot in &mut self.slots[first_slot..] {
+                                    slot.pull = Some(pull_hi);
+                                }
                             }
+                            "wand" | "triand" => {
+                                for slot in &mut self.slots[first_slot..] {
+                                    slot.wired_op = Some(NetOp::And);
+                                }
+                            }
+                            "wor" | "trior" => {
+                                for slot in &mut self.slots[first_slot..] {
+                                    slot.wired_op = Some(NetOp::Or);
+                                }
+                            }
+                            _ => {}
                         }
                         std::rc::Rc::make_mut(&mut self.sym_slots).insert(sid, obj_slot);
                     }
@@ -1011,7 +1024,7 @@ impl<'a> DesignLowerer<'a> {
                 continue;
             }
             // Variable declaration initializer: record constant initial value!
-            if let Some(cv) = &sym.cval {
+            if let (Some(cv), ObjSlot::Packed(_)) = (&sym.cval, &slot) {
                 self.apply_const_init_to_slot(&slot, cv);
             } else {
                 self.eval_decl_init_expr(inst_id, &slot, &sym.ty, init_tree, init_node, &sym.init_scope_prefix);
@@ -1627,6 +1640,18 @@ impl<'a> DesignLowerer<'a> {
                 | "bufif1"
                 | "notif0"
                 | "notif1"
+                | "nmos"
+                | "pmos"
+                | "rnmos"
+                | "rpmos"
+                | "cmos"
+                | "rcmos"
+                | "tran"
+                | "rtran"
+                | "tranif0"
+                | "tranif1"
+                | "rtranif0"
+                | "rtranif1"
                 | "pullup"
                 | "pulldown"
         ) {
@@ -1702,7 +1727,108 @@ impl<'a> DesignLowerer<'a> {
                 continue;
             }
 
-            if matches!(gate_kw, "bufif0" | "bufif1" | "notif0" | "notif1") {
+            if matches!(gate_kw, "tran" | "rtran") {
+                if args.len() != 2 {
+                    self.builder.err(loc, format!("switch primitive '{gate_kw}' requires 2 terminals"));
+                    continue;
+                }
+                let (Some(a_e), Some(b_e)) =
+                    (binder.bind_self(item.tree, args[0]), binder.bind_self(item.tree, args[1]))
+                else {
+                    self.flush_expr_diags(binder.diags);
+                    continue;
+                };
+                self.flush_expr_diags(binder.diags);
+                if let (Some((ObjSlot::Packed(sa), loa, wa)), Some((ObjSlot::Packed(sb), lob, wb))) =
+                    (self.resolve_const_lhs_slice(&arena, a_e, loc), self.resolve_const_lhs_slice(&arena, b_e, loc))
+                {
+                    let w = wa.min(wb).max(1);
+                    self.net_equivs.push(NetEquiv { sidx_a: sa, lo_a: loa, sidx_b: sb, lo_b: lob, width: w, loc });
+                }
+                continue;
+            }
+
+            if matches!(gate_kw, "tranif0" | "tranif1" | "rtranif0" | "rtranif1") {
+                if args.len() != 3 {
+                    self.builder.err(loc, format!("switch primitive '{gate_kw}' requires 3 terminals"));
+                    continue;
+                }
+                let (Some(a_e), Some(b_e), Some(en_e)) = (
+                    binder.bind_self(item.tree, args[0]),
+                    binder.bind_self(item.tree, args[1]),
+                    binder.bind_self(item.tree, args[2]),
+                ) else {
+                    self.flush_expr_diags(binder.diags);
+                    continue;
+                };
+                self.flush_expr_diags(binder.diags);
+                let (Some(a_v), Some(b_v), Some(en_v)) = (
+                    self.eval_comb_expr(&arena, a_e).and_then(|o| o.as_packed()),
+                    self.eval_comb_expr(&arena, b_e).and_then(|o| o.as_packed()),
+                    self.eval_comb_expr(&arena, en_e).and_then(|o| o.as_packed()),
+                ) else {
+                    continue;
+                };
+                let en1 = self.builder.alloc_bool(en_v, loc);
+                let cond = if matches!(gate_kw, "tranif0" | "rtranif0") {
+                    self.builder.alloc_op(NetOp::Not, vec![en1], 1, false, true, loc)
+                } else {
+                    en1
+                };
+                self.drive_bound_lhs_tristate(
+                    &arena,
+                    a_e,
+                    TriObjVal::Packed { en: TriEnable::Bit(cond), data: b_v },
+                    DriverKind::ContinuousAssign,
+                    loc,
+                );
+                self.drive_bound_lhs_tristate(
+                    &arena,
+                    b_e,
+                    TriObjVal::Packed { en: TriEnable::Bit(cond), data: a_v },
+                    DriverKind::ContinuousAssign,
+                    loc,
+                );
+                continue;
+            }
+
+            if matches!(gate_kw, "cmos" | "rcmos") {
+                if args.len() != 4 {
+                    self.builder.err(loc, format!("switch primitive '{gate_kw}' requires 4 terminals"));
+                    continue;
+                }
+                let (Some(out_e), Some(in_e), Some(nc_e), Some(pc_e)) = (
+                    binder.bind_self(item.tree, args[0]),
+                    binder.bind_self(item.tree, args[1]),
+                    binder.bind_self(item.tree, args[2]),
+                    binder.bind_self(item.tree, args[3]),
+                ) else {
+                    self.flush_expr_diags(binder.diags);
+                    continue;
+                };
+                self.flush_expr_diags(binder.diags);
+                let (Some(in_v), Some(nc_v), Some(pc_v)) = (
+                    self.eval_comb_expr(&arena, in_e).and_then(|o| o.as_packed()),
+                    self.eval_comb_expr(&arena, nc_e).and_then(|o| o.as_packed()),
+                    self.eval_comb_expr(&arena, pc_e).and_then(|o| o.as_packed()),
+                ) else {
+                    continue;
+                };
+                let n1 = self.builder.alloc_bool(nc_v, loc);
+                let p1 = self.builder.alloc_bool(pc_v, loc);
+                let p_act = self.builder.alloc_op(NetOp::Not, vec![p1], 1, false, true, loc);
+                let cond = self.builder.alloc_op(NetOp::Or, vec![n1, p_act], 1, false, true, loc);
+                self.drive_bound_lhs_tristate(
+                    &arena,
+                    out_e,
+                    TriObjVal::Packed { en: TriEnable::Bit(cond), data: in_v },
+                    DriverKind::ContinuousAssign,
+                    loc,
+                );
+                continue;
+            }
+
+            if matches!(gate_kw, "bufif0" | "bufif1" | "notif0" | "notif1" | "nmos" | "pmos" | "rnmos" | "rpmos") {
                 if args.len() != 3 {
                     self.builder.err(loc, format!("gate primitive '{gate_kw}' requires 3 terminals"));
                     continue;
@@ -1742,7 +1868,7 @@ impl<'a> DesignLowerer<'a> {
                     } else {
                         ib
                     };
-                    let cond_b = if matches!(gate_kw, "bufif0" | "notif0") {
+                    let cond_b = if matches!(gate_kw, "bufif0" | "notif0" | "pmos" | "rpmos") {
                         self.builder.alloc_op(NetOp::Not, vec![eb], 1, false, true, loc)
                     } else {
                         eb
@@ -3612,10 +3738,15 @@ fn lower_bound_property_exprs<I: FuncInliner>(
             SeqExpr::Repeat { seq: inner, .. } | SeqExpr::FirstMatch(inner) => {
                 walk_seq(inner, clk, lower_one, builder);
             }
-            SeqExpr::MatchItems { seq: inner, assigns } => {
+            SeqExpr::MatchItems { seq: inner, assigns, calls } => {
                 walk_seq(inner, clk, lower_one, builder);
                 for (_, rhs) in assigns {
                     let _ = lower_one(*rhs, false, clk, builder);
+                }
+                for call in calls {
+                    for &arg in &call.args {
+                        let _ = lower_one(arg, false, clk, builder);
+                    }
                 }
             }
             SeqExpr::Throughout { cond, seq: inner } => {
@@ -3902,6 +4033,7 @@ pub(crate) fn lower_external_property_on_netlist(
                     drivers: Vec::new(),
                     free: FreeKind::Undriven,
                     pull: None,
+                    wired_op: None,
                     top_inout: None,
                 }
             })

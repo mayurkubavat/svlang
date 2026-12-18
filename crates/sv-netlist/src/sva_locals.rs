@@ -352,7 +352,7 @@ fn enum_seq_threads(
             }
             Some(out)
         }
-        SeqExpr::MatchItems { seq: inner, assigns } => {
+        SeqExpr::MatchItems { seq: inner, assigns, .. } => {
             let mut mid = enum_seq_threads(arena, inner, in_threads, sva_ids, loc)?;
             for th in &mut mid {
                 for (lid, rhs) in assigns {
@@ -862,7 +862,7 @@ fn rewrite_seq_prophecy(
 ) -> bool {
     match seq {
         SeqExpr::Bool(_) => true,
-        SeqExpr::MatchItems { seq: inner, assigns } => {
+        SeqExpr::MatchItems { seq: inner, assigns, .. } => {
             if !rewrite_seq_prophecy(arena, inner, ty_by_id, writes, loc) {
                 return false;
             }

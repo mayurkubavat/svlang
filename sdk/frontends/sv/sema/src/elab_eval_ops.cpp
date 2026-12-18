@@ -601,43 +601,8 @@ Logic4 EvalConstBinaryLogic(BinaryOp op, const Logic4& a, const Logic4& b) {
       }
       return out;
     }
-    case BinaryOp::kPow: {
-      const uint32_t w = a.Width();
-      const bool sg = a.IsSigned() && b.IsSigned();
-      if (!a.IsKnown() || !b.IsKnown()) {
-        return Logic4::AllX(w, sg);
-      }
-      if (b.IsSigned() && b.Bit(b.Width() - 1) == Bit4::kOne) {
-        // IEEE 1800-2023 Table 11-4: negative exponent rules (distinguish signed vs unsigned base).
-        const auto ua = a.ToU64();
-        if (ua.has_value() && *ua == 0u) {
-          return Logic4::AllX(w, sg);
-        }
-        if (ua.has_value() && *ua == 1u) {
-          return Logic4::FromU64(w, 1u, sg);
-        }
-        if (a.IsSigned()) {
-          bool all_ones = true;
-          for (uint32_t i = 0; i < a.Width(); ++i) {
-            if (a.Bit(i) != Bit4::kOne) {
-              all_ones = false;
-              break;
-            }
-          }
-          if (all_ones) {
-            return Logic4::FromI64(w, (b.Bit(0) == Bit4::kOne) ? -1 : 1, sg);
-          }
-        }
-        return Logic4::Zero(w, sg);
-      }
-      const uint64_t base = a.ToU64().value_or(0);
-      const uint64_t exp = b.ToU64().value_or(0);
-      uint64_t res = 1;
-      for (uint64_t k = 0; k < exp && k < 64u; ++k) {
-        res *= base;
-      }
-      return Logic4::FromU64(w, res, sg);
-    }
+    case BinaryOp::kPow:
+      return a.Pow(b);
     default:
       break;
   }
@@ -659,47 +624,12 @@ Logic4 EvalConstBinaryLogic(BinaryOp op, const Logic4& a, const Logic4& b) {
       return sa.Add(sb);
     case BinaryOp::kSub:
       return sa.Sub(sb);
-    case BinaryOp::kMul: {
-      if (!sa.IsKnown() || !sb.IsKnown()) {
-        return Logic4::AllX(w, sg);
-      }
-      if (w <= 64u) {
-        return Logic4::FromU64(w, sa.ToU64().value_or(0) * sb.ToU64().value_or(0), sg);
-      }
-      Logic4 acc = Logic4::Zero(w, sg);
-      for (uint32_t i = 0; i < w; ++i) {
-        if (sb.Bit(i) == Bit4::kOne) {
-          acc = acc.Add(sa.Shl(i));
-        }
-      }
-      return acc;
-    }
+    case BinaryOp::kMul:
+      return sa.Mul(sb);
     case BinaryOp::kDiv:
-    case BinaryOp::kMod: {
-      if (!sa.IsKnown() || !sb.IsKnown()) {
-        return Logic4::AllX(w, sg);
-      }
-      if (w <= 64u) {
-        if (sg) {
-          const auto ia = static_cast<int64_t>(sa.Resize(64, true).ToU64().value_or(0));
-          const auto ib = static_cast<int64_t>(sb.Resize(64, true).ToU64().value_or(0));
-          if (ib == 0) {
-            return Logic4::AllX(w, true);
-          }
-          if (ia == std::numeric_limits<int64_t>::min() && ib == -1) {
-            return (op == BinaryOp::kDiv) ? Logic4::FromI64(w, ia, true) : Logic4::Zero(w, true);
-          }
-          return Logic4::FromI64(w, (op == BinaryOp::kDiv) ? (ia / ib) : (ia % ib), true);
-        }
-        const uint64_t ua = sa.ToU64().value_or(0);
-        const uint64_t ub = sb.ToU64().value_or(0);
-        if (ub == 0) {
-          return Logic4::AllX(w, false);
-        }
-        return Logic4::FromU64(w, (op == BinaryOp::kDiv) ? (ua / ub) : (ua % ub), false);
-      }
-      return Logic4::Zero(w, sg);
-    }
+      return sa.Div(sb);
+    case BinaryOp::kMod:
+      return sa.Mod(sb);
     default:
       return Logic4::AllX(w, sg);
   }

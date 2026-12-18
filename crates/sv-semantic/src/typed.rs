@@ -163,7 +163,8 @@ fn method_arity(s: Shape, m: &str) -> Option<(u32, u32)> {
         (Semaphore, "put" | "get" | "try_get") => (0, 1),
         (Mailbox, "num") => (0, 0),
         (Mailbox, "put" | "try_put" | "get" | "try_get" | "peek" | "try_peek") => (1, 1),
-        (Process, "self" | "status" | "kill" | "await" | "suspend" | "resume") => (0, 0),
+        (Process, "self" | "status" | "kill" | "await" | "suspend" | "resume" | "get_randstate") => (0, 0),
+        (Process, "srandom" | "set_randstate") => (1, 1),
         (WeakRef, "get" | "clear" | "get_id") => (0, 0),
         _ => return None,
     })
@@ -582,6 +583,20 @@ impl<'a> Ctx<'a> {
         let mut err = |node: NodeId, message: String| out.push(Diag { tree: ix, node, message });
         match t.kind(n) {
             ScopedExpr => {
+                if !up(parent, n).is_some_and(|p| t.kind(p) == ScopedExpr) {
+                    let toks: Vec<&str> = t.token_range(n).into_iter().map(|i| &*t.tokens[i as usize].text).collect();
+                    if let ["process", "::", m] | ["std", "::", "process", "::", m] = toks.as_slice() {
+                        if !self.classes.contains_key("process")
+                            && !matches!(
+                                *m,
+                                "self" | "state" | "FINISHED" | "RUNNING" | "WAITING" | "SUSPENDED" | "KILLED"
+                            )
+                        {
+                            err(n, format!("no member named '{m}' in class 'process'"));
+                        }
+                        return;
+                    }
+                }
                 let own = own_toks(t, n);
                 let Some(base) = t.children(n).next() else { return };
                 if own.len() != 2 || own[0] != "::" || t.kind(base) != NameExpr {
@@ -664,6 +679,24 @@ impl<'a> Ctx<'a> {
                     return;
                 }
                 let cname = ty.rsplit(['.', ':']).next().unwrap_or(&ty);
+                if cname == "process" && !self.classes.contains_key("process") {
+                    if !matches!(
+                        member,
+                        "self"
+                            | "status"
+                            | "kill"
+                            | "await"
+                            | "suspend"
+                            | "resume"
+                            | "srandom"
+                            | "get_randstate"
+                            | "set_randstate"
+                    ) && !CLASS_BUILTINS.contains(&member)
+                    {
+                        err(n, format!("no member named '{member}' in class 'process'"));
+                    }
+                    return;
+                }
                 if matches!(cname, "semaphore" | "mailbox" | "process" | "weak_reference") {
                     return;
                 }
@@ -692,6 +725,13 @@ impl<'a> Ctx<'a> {
                 if is_array || is_shallow_copy {
                     return;
                 }
+                if self.is_std_process_new_target(ix, t, n, parent) {
+                    err(
+                        n,
+                        "cannot instantiate built-in class 'process' directly with 'new' (IEEE 1800-2023 §9.7)".into(),
+                    );
+                    return;
+                }
                 let target_cls = self.new_target_class(ix, t, n, parent);
                 if let Some(cs) = target_cls {
                     self.check_new_class(ix, t, n, parent, cs, &mut err);
@@ -701,6 +741,13 @@ impl<'a> Ctx<'a> {
                 // `A a = new` or `a = new(...)` constructor visibility and abstract-class check.
                 let call_or_self =
                     up(parent, n).filter(|&p| t.kind(p) == CallExpr && t.children(p).next() == Some(n)).unwrap_or(n);
+                if self.is_std_process_new_target(ix, t, call_or_self, parent) {
+                    err(
+                        n,
+                        "cannot instantiate built-in class 'process' directly with 'new' (IEEE 1800-2023 §9.7)".into(),
+                    );
+                    return;
+                }
                 let target_cls = self.new_target_class(ix, t, call_or_self, parent);
                 if let Some(cs) = target_cls {
                     self.check_new_class(ix, t, n, parent, cs, &mut err);
@@ -926,6 +973,19 @@ impl<'a> Ctx<'a> {
                             err(n, m);
                         }
                     }
+                    ScopedExpr => {
+                        let toks: Vec<&str> =
+                            t.token_range(callee).into_iter().map(|i| &*t.tokens[i as usize].text).collect();
+                        if let ["process", "::", m] | ["std", "::", "process", "::", m] = toks.as_slice() {
+                            if !self.classes.contains_key("process") {
+                                if let Some(r) = method_arity(Shape::Process, m) {
+                                    if let Some(msg) = arg_error(m, r, given) {
+                                        err(n, msg);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1000,6 +1060,34 @@ impl<'a> Ctx<'a> {
                     })
             }
             _ => None,
+        }
+    }
+
+    fn is_std_process_new_target(&self, ix: usize, t: &Tree, rhs_node: NodeId, parent: &[u32]) -> bool {
+        if self.classes.contains_key("process") {
+            return false;
+        }
+        let is_proc_name = |raw: &str| {
+            let trimmed = raw.trim();
+            trimmed == "process" || trimmed == "std::process"
+        };
+        match up(parent, rhs_node) {
+            Some(decl) if t.kind(decl) == Declarator => up(parent, decl)
+                .filter(|&dd| t.kind(dd) == DataDecl)
+                .and_then(|dd| t.child(dd, DataType))
+                .is_some_and(|dt| is_proc_name(&t.bare_text(dt))),
+            Some(bin)
+                if t.kind(bin) == BinaryExpr
+                    && own_toks(t, bin).first() == Some(&"=")
+                    && t.children(bin).nth(1) == Some(rhs_node) =>
+            {
+                t.children(bin)
+                    .next()
+                    .and_then(|lhs| self.sym_of_name(ix, t, lhs, parent))
+                    .and_then(|s| self.resolved_type(s))
+                    .is_some_and(|ty| is_proc_name(&ty))
+            }
+            _ => false,
         }
     }
 

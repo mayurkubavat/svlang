@@ -14,4 +14,5 @@ pub mod sva_ir;
 
 pub use sva_ir::{
     BoundProperty, CycleBound, CycleRange, PropExpr, PropKind, RepeatKind, SeqExpr, SvaBinder, SvaClock, SvaEdge,
+    SvaMatchCall,
 };

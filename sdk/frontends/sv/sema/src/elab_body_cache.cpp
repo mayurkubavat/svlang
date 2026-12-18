@@ -93,6 +93,9 @@ void HashStructField(uint64_t& seed, const ResolvedStructField& sf) noexcept {
 void HashResolvedType(uint64_t& seed, const ResolvedType& rt) noexcept {
   HashMixU64(seed, static_cast<uint64_t>(rt.kind));
   HashMixU64(seed, static_cast<uint64_t>(rt.net_kind));
+  HashMixU64(seed, static_cast<uint64_t>(rt.drive_strength.strength0));
+  HashMixU64(seed, static_cast<uint64_t>(rt.drive_strength.strength1));
+  HashMixU64(seed, static_cast<uint64_t>(rt.charge_strength));
   HashMixU64(seed, static_cast<uint64_t>(rt.width));
   HashMixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(rt.msb)));
   HashMixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(rt.lsb)));
@@ -176,7 +179,8 @@ void HashResolvedType(uint64_t& seed, const ResolvedType& rt) noexcept {
 }
 
 [[nodiscard]] bool ResolvedTypeKeyEqual(const ResolvedType& a, const ResolvedType& b) noexcept {
-  if (a.kind != b.kind || a.net_kind != b.net_kind || a.width != b.width || a.msb != b.msb ||
+  if (a.kind != b.kind || a.net_kind != b.net_kind || a.drive_strength != b.drive_strength ||
+      a.charge_strength != b.charge_strength || a.width != b.width || a.msb != b.msb ||
       a.lsb != b.lsb || a.is_signed != b.is_signed || a.is_packed != b.is_packed ||
       a.four_state != b.four_state || a.is_shortreal != b.is_shortreal ||
       a.is_user_nettype != b.is_user_nettype || a.user_nettype_name != b.user_nettype_name ||

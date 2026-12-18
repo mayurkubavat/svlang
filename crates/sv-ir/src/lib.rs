@@ -19,9 +19,11 @@ pub mod type_info;
 
 pub use cval::{BitState, CVal};
 pub use elab_ir::{
-    ArrayPortMode, ArrayPortSlice, ElabItem, ElabItemKind, ElaboratedDesign, FieldDefault, Instance, InstanceId,
-    PackageScope, PackedField, PortBinding, PortConn, PortDir, RtlType, ScopeNode, ScopeSignal, Symbol, SymbolId,
-    SymbolKind, Timescale,
+    ArrayPortMode, ArrayPortSlice, ChargeStrength, DriveStrength, DriveStrengthPair, ElabItem, ElabItemKind,
+    ElaboratedDesign, FieldDefault, GateInstInfo, GateKind, Instance, InstanceId, NetAliasInfo, PackageScope,
+    PackedField, PortBinding, PortConn, PortDir, PulseStyleInfo, PulseStyleKind, RtlType, ScopeNode, ScopeSignal,
+    SpecifyBlockInfo, SpecifyEdge, SpecifyPathInfo, SpecifyPathKind, SpecparamInfo, Symbol, SymbolId, SymbolKind,
+    Timescale, TimingCheckInfo, TimingCheckKind, UdpDef, UdpInputSym, UdpOutSym, UdpRow,
 };
 pub use loc::{Loc, Locator, SourceSpan};
 pub use type_info::TypeInfo;

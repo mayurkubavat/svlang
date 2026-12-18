@@ -221,6 +221,7 @@ class Parser {
   [[nodiscard]] bool IsSvaFollowedBy() const noexcept;
   [[nodiscard]] bool CheckIdentKw(std::string_view kw) const noexcept;
   [[nodiscard]] bool IsDriveStrengthAhead() const noexcept;
+  Status TryParseStrength(DriveStrengthSpec& drive_out, ChargeStrength& charge_out);
   Status TrySkipDriveStrength();
   [[nodiscard]] bool IsSwitchOrPullPrimitiveAhead() const noexcept;
   Status ParseSwitchOrPullInstDecl(std::vector<ModuleItem>& items);

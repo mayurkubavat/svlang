@@ -1033,6 +1033,7 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
 
     const Expr* def_expr = nullptr;
     bool has_explicit_index_keys = false;
+    bool has_positional = false;
     for (const PatternItem& item : pat.items) {
       if (item.value == nullptr) {
         continue;
@@ -1043,7 +1044,14 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
         } else {
           has_explicit_index_keys = true;
         }
+      } else {
+        has_positional = true;
       }
+    }
+    if (has_positional && (has_explicit_index_keys || def_expr != nullptr)) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration,
+          "cannot mix positional and keyed/default elements in array assignment pattern", loc));
     }
 
     std::optional<AggregateConstValue> def_elem;
@@ -1064,6 +1072,7 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
       for (uint32_t i = 0; i < expected_count; ++i) {
         arr.elements.push_back(fill);
       }
+      std::vector<int64_t> seen_keys;
       for (const PatternItem& item : pat.items) {
         if (item.value == nullptr || !item.key.has_value() || *item.key == "default") {
           continue;
@@ -1074,8 +1083,18 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
         }
         const auto slot = arr.ResolveIndex(idx);
         if (!slot.has_value()) {
-          continue;
+          return std::unexpected(
+              Error::Make(ErrorCode::kElaboration,
+                          sv::Format("array assignment pattern index {} out of bounds [{}:{}]", idx,
+                                     arr.left_bound, arr.right_bound),
+                          loc));
         }
+        if (std::ranges::find(seen_keys, idx) != seen_keys.end()) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kElaboration,
+                          sv::Format("duplicate index {} in array assignment pattern", idx), loc));
+        }
+        seen_keys.push_back(idx);
         SV_ASSIGN_OR_RETURN(
             AggregateConstValue ev,
             EvalElabAggregateConst(*item.value, env, pkg_envs, target_type, sub_dims_ptr, mut_env));
@@ -1083,6 +1102,14 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
           ev = CoerceScalarAggregate(std::move(ev), target_type);
         }
         arr.elements[*slot] = std::move(ev);
+      }
+      if (def_expr == nullptr && seen_keys.size() < expected_count) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            sv::Format(
+                "insufficient elements in keyed array assignment pattern: expected {}, got {}",
+                expected_count, seen_keys.size()),
+            loc));
       }
       return AggregateConstValue::MakeArray(std::move(arr));
     }
@@ -1125,6 +1152,15 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
         ev = CoerceScalarAggregate(std::move(ev), target_type);
       }
       arr.elements.push_back(std::move(ev));
+    }
+
+    if (!arr.is_queue && !arr.is_dynamic && expected_count > 0u &&
+        arr.elements.size() > expected_count) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration,
+                      sv::Format("excess elements in array assignment pattern: expected {}, got {}",
+                                 expected_count, arr.elements.size()),
+                      loc));
     }
 
     if (expected_count > 0u && arr.elements.size() < expected_count) {

@@ -1158,6 +1158,13 @@ impl<'t> Builder<'t> {
                         };
                         self.class_member(c, &env, name)
                     }
+                    Resolved::Std("process") => match name {
+                        "FINISHED" | "RUNNING" | "WAITING" | "SUSPENDED" | "KILLED" => {
+                            Some(Val::Var(Ty::Enum, RootKind::Other))
+                        }
+                        "self" => Some(Val::Sub(self.std_method("process", "self"))),
+                        _ => None,
+                    },
                     _ => None,
                 }
             }
@@ -1381,6 +1388,17 @@ impl<'t> Builder<'t> {
                         }
                         _ => {}
                     }
+                } else if ltoks.len() == 3
+                    && lfirst == "std"
+                    && self.text(left.tree, ltoks[1]) == "::"
+                    && matches!(self.text(left.tree, ltoks[2]), "process" | "semaphore" | "mailbox")
+                {
+                    let k = match self.text(left.tree, ltoks[2]) {
+                        "process" => "process",
+                        "semaphore" => "semaphore",
+                        _ => "mailbox",
+                    };
+                    return Some((self.std_method(k, name), None));
                 }
                 match self.resolve_name(w, callee) {
                     Some(Val::Sub(c)) => Some((c, None)),

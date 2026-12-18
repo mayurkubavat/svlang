@@ -36,10 +36,17 @@ enum class Bit4 : uint8_t {
 
 /// Net resolution kind for multi-driver IEEE 1800-2023 §6.6 nets.
 enum class NetKind : uint8_t {
-  kVar,   ///< Procedural variable (`logic`/`reg`/`bit`) — last writer wins.
-  kWire,  ///< Standard resolved net (`wire`/`tri`) — undriven resolves to `Z`.
-  kTri0,  ///< Resistive pulldown net (`tri0`) — undriven resolves to `0`.
-  kTri1,  ///< Resistive pullup net (`tri1`) — undriven resolves to `1`.
+  kVar,      ///< Procedural variable (`logic`/`reg`/`bit`) — last writer wins.
+  kWire,     ///< Standard resolved net (`wire`/`tri`) — undriven resolves to `Z`.
+  kTri0,     ///< Resistive pulldown net (`tri0`) — undriven resolves to `0`.
+  kTri1,     ///< Resistive pullup net (`tri1`) — undriven resolves to `1`.
+  kWand,     ///< Wired-AND net (`wand`) — any `0` dominates `1` and `X`.
+  kWor,      ///< Wired-OR net (`wor`) — any `1` dominates `0` and `X`.
+  kTriand,   ///< Wired-AND tri-state net (`triand`).
+  kTrior,    ///< Wired-OR tri-state net (`trior`).
+  kSupply0,  ///< Constant supply-0 rail (`supply0`).
+  kSupply1,  ///< Constant supply-1 rail (`supply1`).
+  kTrireg,   ///< Capacitive charge-storage net (`trireg`).
 };
 
 /// Sensitivity edge polarity for IEEE 1800-2023 §9.4.2 event controls.
@@ -210,8 +217,13 @@ class Logic4 {
   [[nodiscard]] Logic4 BitXor(const Logic4& rhs) const;
   [[nodiscard]] Logic4 Add(const Logic4& rhs) const;
   [[nodiscard]] Logic4 Sub(const Logic4& rhs) const;
+  [[nodiscard]] Logic4 Mul(const Logic4& rhs) const;
+  [[nodiscard]] Logic4 Div(const Logic4& rhs) const;
+  [[nodiscard]] Logic4 Mod(const Logic4& rhs) const;
+  [[nodiscard]] Logic4 Pow(const Logic4& rhs) const;
   [[nodiscard]] Logic4 Shl(uint32_t shift) const;
   [[nodiscard]] Logic4 Shr(uint32_t shift) const;
+  [[nodiscard]] Logic4 AShr(uint32_t shift) const;
 
   /// IEEE 1800-2023 §6.6 word-parallel multi-driver net resolution.
   [[nodiscard]] static Logic4 ResolveTri(std::span<const Logic4> drivers, uint32_t width,

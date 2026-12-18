@@ -349,9 +349,11 @@ ExprTypeResult TypeResolver::TypeOf(const syntax::Expr& expr, const ScopeContext
               w = static_cast<uint32_t>(*rhs_v);
             }
           }
-          return MakeExprResult(MakeSimpleExprType(
+          ExprTypeResult out = MakeExprResult(MakeSimpleExprType(
               base_res.type.four_state ? syntax::BaseTypeKind::kLogic : syntax::BaseTypeKind::kBit,
               w, false, base_res.type.four_state));
+          out.is_lvalue = base_res.is_lvalue;
+          return out;
         } else if constexpr (std::is_same_v<T, syntax::CastExpr>) {
           auto from_dt = [&](const syntax::DataType& dt) -> ExprTypeResult {
             FullTypeInfo fti = ResolveDataTypeImpl(dt, ctx, 0u);

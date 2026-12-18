@@ -87,16 +87,40 @@ std::optional<int64_t> TryEvalSimpleIntLiteral(const syntax::Expr& expr) noexcep
     {
       ClassDecl proc;
       proc.name = "process";
+      {
+        TypedefDecl state_td;
+        state_td.name = "state";
+        state_td.type.kind = BaseTypeKind::kEnum;
+        state_td.type.enum_base = std::make_unique<DataType>(make_dt(BaseTypeKind::kInt));
+        const char* kStateNames[5] = {"FINISHED", "RUNNING", "WAITING", "SUSPENDED", "KILLED"};
+        for (int i = 0; i < 5; ++i) {
+          EnumMemberDecl em;
+          em.name = kStateNames[i];
+          em.value = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = std::to_string(i)}});
+          state_td.type.enum_members.push_back(std::move(em));
+        }
+        proc.typedefs.push_back(std::move(state_td));
+      }
       proc.methods.push_back(
           make_method("self", make_dt(BaseTypeKind::kNamed, "process"), false, true));
-      proc.methods.push_back(make_method("status", make_dt(BaseTypeKind::kInt)));
+      proc.methods.push_back(make_method("status", make_dt(BaseTypeKind::kNamed, "state")));
       proc.methods.push_back(make_method("kill", make_dt(BaseTypeKind::kVoid)));
       proc.methods.push_back(make_method("await", make_dt(BaseTypeKind::kVoid), true));
       proc.methods.push_back(make_method("suspend", make_dt(BaseTypeKind::kVoid)));
       proc.methods.push_back(make_method("resume", make_dt(BaseTypeKind::kVoid)));
-      proc.methods.push_back(make_method("srandom", make_dt(BaseTypeKind::kVoid)));
+      {
+        SubprogramDecl sr = make_method("srandom", make_dt(BaseTypeKind::kVoid));
+        sr.args.push_back(SubprogramArg{
+            .dir = PortDir::kInput, .type = make_dt(BaseTypeKind::kInt), .name = "seed"});
+        proc.methods.push_back(std::move(sr));
+      }
       proc.methods.push_back(make_method("get_randstate", make_dt(BaseTypeKind::kString)));
-      proc.methods.push_back(make_method("set_randstate", make_dt(BaseTypeKind::kVoid)));
+      {
+        SubprogramDecl setr = make_method("set_randstate", make_dt(BaseTypeKind::kVoid));
+        setr.args.push_back(SubprogramArg{
+            .dir = PortDir::kInput, .type = make_dt(BaseTypeKind::kString), .name = "state"});
+        proc.methods.push_back(std::move(setr));
+      }
       pkg.items.push_back(ModuleItem{.node = std::move(proc)});
     }
 

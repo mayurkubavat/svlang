@@ -83,6 +83,17 @@ pub enum RepeatKind {
     NonConsecutive,
 }
 
+/// Bound SVA sequence match-item subroutine call (`(req, log_req(v))`, IEEE 1800-2023 §16.11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SvaMatchCall {
+    /// Subroutine or system task name (`"log_req"`, `"$display"`, ...).
+    pub callee: String,
+    /// Bound non-string expression arguments (referencing design signals or SVA local variables).
+    pub args: Vec<ExprId>,
+}
+
+type MatchItemBindings = (Vec<(LocalId, ExprId)>, Vec<SvaMatchCall>);
+
 /// Bound SVA sequence expression (IEEE 1800-2023 §16.7 to §16.9).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SeqExpr {
@@ -125,12 +136,15 @@ pub enum SeqExpr {
     },
     /// `first_match(seq)`.
     FirstMatch(Box<SeqExpr>),
-    /// Sequence with IEEE 1800-2023 §16.10 local-variable match-item assignments `(seq, v = expr, ...)`.
+    /// Sequence with IEEE 1800-2023 §16.10/§16.11 local-variable match-item assignments and
+    /// subroutine calls `(seq, v = expr, log_fn(v), ...)`.
     MatchItems {
-        /// Inner sequence; `assigns` execute in order at each completion tick of `seq`.
+        /// Inner sequence; `assigns` and `calls` execute in order at each completion tick of `seq`.
         seq: Box<SeqExpr>,
         /// Ordered `(local_id, rhs_expr)` updates.
         assigns: Vec<(LocalId, ExprId)>,
+        /// Ordered subroutine/system-task match-item calls.
+        calls: Vec<SvaMatchCall>,
     },
     /// Explicitly clocked sub-sequence `@(posedge clk) seq`.
     Clocked {
@@ -540,6 +554,13 @@ impl<'a> SvaBinder<'a> {
             .or_else(|| self.resolve_default_clocking(inst_id, scope_prefix, gen_consts, 0));
         let disable_iff = explicit_dis.or_else(|| self.resolve_default_disable(inst_id, scope_prefix, gen_consts));
 
+        if !self.validate_multiclock_prop(&expr, clock.as_ref(), loc) {
+            return None;
+        }
+        if !sva_locals.is_empty() && !self.validate_sva_local_flow(&expr, &sva_locals, loc) {
+            return None;
+        }
+
         Some(BoundProperty {
             kind,
             label,
@@ -927,9 +948,9 @@ impl<'a> SvaBinder<'a> {
                         }
                     };
                     if kids.len() > 1 {
-                        let assigns =
+                        let (assigns, calls) =
                             self.bind_sva_match_items(tree_idx, &kids[1..], inst_id, scope_prefix, gen_consts, substs)?;
-                        seq = SeqExpr::MatchItems { seq: Box::new(seq), assigns };
+                        seq = SeqExpr::MatchItems { seq: Box::new(seq), assigns, calls };
                     }
                     return Some(SvaValue::Seq(SeqExpr::FirstMatch(Box::new(seq))));
                 }
@@ -970,9 +991,9 @@ impl<'a> SvaBinder<'a> {
                                 return None;
                             }
                         };
-                        let assigns =
+                        let (assigns, calls) =
                             self.bind_sva_match_items(tree_idx, &kids[1..], inst_id, scope_prefix, gen_consts, substs)?;
-                        return Some(SvaValue::Seq(SeqExpr::MatchItems { seq: Box::new(seq), assigns }));
+                        return Some(SvaValue::Seq(SeqExpr::MatchItems { seq: Box::new(seq), assigns, calls }));
                     }
                     return Some(v);
                 }
@@ -1668,12 +1689,44 @@ impl<'a> SvaBinder<'a> {
         scope_prefix: &str,
         gen_consts: &[(String, CVal)],
         substs: &FxMap<String, ActualSubst>,
-    ) -> Option<Vec<(LocalId, ExprId)>> {
+    ) -> Option<MatchItemBindings> {
         let mut assigns = Vec::with_capacity(items.len());
+        let mut calls = Vec::new();
         for &item in items {
             let loc = self.loc_of(tree_idx, item, inst_id, scope_prefix, gen_consts);
             let t = self.tree(tree_idx);
             let kind = t.kind(item);
+            // IEEE 1800-2023 §16.11 sequence match-item subroutine / system task call.
+            if kind == SyntaxKind::CallExpr {
+                let kids: Vec<NodeId> = t.children(item).filter(|&c| t.kind(c) != SyntaxKind::Attribute).collect();
+                let callee = kids.first().map(|&c| t.bare_text(c).trim().to_string()).unwrap_or_default();
+                let mut bound_args = Vec::new();
+                if let Some(arg_list) = t.child(item, SyntaxKind::ArgList) {
+                    let arg_nodes: Vec<NodeId> = t
+                        .children(arg_list)
+                        .filter(|&c| t.kind(c) != SyntaxKind::Attribute)
+                        .filter_map(|c| {
+                            if t.kind(c) == SyntaxKind::Arg {
+                                t.children(c).find(|&k| t.kind(k) != SyntaxKind::Attribute)
+                            } else {
+                                Some(c)
+                            }
+                        })
+                        .collect();
+                    for an in arg_nodes {
+                        let at = self.tree(tree_idx);
+                        let raw = at.bare_text(an);
+                        let trimmed = raw.trim();
+                        if trimmed.starts_with('"') {
+                            continue;
+                        }
+                        let ae = self.bind_self_expr(tree_idx, an, inst_id, scope_prefix, gen_consts, substs)?;
+                        bound_args.push(ae);
+                    }
+                }
+                calls.push(SvaMatchCall { callee, args: bound_args });
+                continue;
+            }
             let kids = Self::expr_kids(t, item);
             let own = Self::own_toks(t, item);
             let Some(&lhs_node) = kids.first() else {
@@ -1750,7 +1803,371 @@ impl<'a> SvaBinder<'a> {
                 }
             }
         }
-        Some(assigns)
+        Some((assigns, calls))
+    }
+
+    fn clocks_differ(&self, a: &SvaClock, b: &SvaClock) -> bool {
+        if a.edge != b.edge {
+            return true;
+        }
+        self.arena.get(a.signal).kind != self.arena.get(b.signal).kind
+    }
+
+    fn seq_leading_clock<'b>(&self, seq: &'b SeqExpr) -> Option<&'b SvaClock> {
+        match seq {
+            SeqExpr::Clocked { clock, .. } => Some(clock),
+            SeqExpr::MatchItems { seq: inner, .. }
+            | SeqExpr::Repeat { seq: inner, .. }
+            | SeqExpr::FirstMatch(inner)
+            | SeqExpr::Throughout { seq: inner, .. } => self.seq_leading_clock(inner),
+            SeqExpr::Fusion(l, _) | SeqExpr::Delay { lhs: Some(l), .. } => self.seq_leading_clock(l),
+            _ => None,
+        }
+    }
+
+    fn seq_trailing_clock<'b>(&self, seq: &'b SeqExpr, cur: Option<&'b SvaClock>) -> Option<&'b SvaClock> {
+        match seq {
+            SeqExpr::Clocked { clock, seq: inner } => self.seq_trailing_clock(inner, Some(clock)),
+            SeqExpr::MatchItems { seq: inner, .. }
+            | SeqExpr::Repeat { seq: inner, .. }
+            | SeqExpr::FirstMatch(inner)
+            | SeqExpr::Throughout { seq: inner, .. } => self.seq_trailing_clock(inner, cur),
+            SeqExpr::Fusion(l, r) | SeqExpr::Delay { lhs: Some(l), rhs: r, .. } => {
+                let lc = self.seq_trailing_clock(l, cur);
+                self.seq_trailing_clock(r, lc)
+            }
+            SeqExpr::Delay { lhs: None, rhs, .. } => self.seq_trailing_clock(rhs, cur),
+            _ => cur,
+        }
+    }
+
+    /// Validates IEEE 1800-2023 §16.13 multi-clock sequence and property rules.
+    fn validate_multiclock_seq(&mut self, seq: &SeqExpr, cur_clk: Option<&SvaClock>, loc: Loc) -> bool {
+        match seq {
+            SeqExpr::Bool(_) => true,
+            SeqExpr::Clocked { clock, seq: inner } => self.validate_multiclock_seq(inner, Some(clock), loc),
+            SeqExpr::Repeat { seq: inner, .. }
+            | SeqExpr::FirstMatch(inner)
+            | SeqExpr::MatchItems { seq: inner, .. } => self.validate_multiclock_seq(inner, cur_clk, loc),
+            SeqExpr::Fusion(l, r) => {
+                if !self.validate_multiclock_seq(l, cur_clk, loc) {
+                    return false;
+                }
+                let l_end = self.seq_trailing_clock(l, cur_clk);
+                let r_start = self.seq_leading_clock(r);
+                if let (Some(c1), Some(c2)) = (l_end, r_start) {
+                    if self.clocks_differ(c1, c2) {
+                        self.err(
+                            loc,
+                            "multi-clock sequence concatenation requires '##1', not '##0' (IEEE 1800-2023 §16.13.1)",
+                        );
+                        return false;
+                    }
+                }
+                self.validate_multiclock_seq(r, l_end, loc)
+            }
+            SeqExpr::Delay { range, lhs, rhs } => {
+                let eff_clk = if let Some(l) = lhs {
+                    if !self.validate_multiclock_seq(l, cur_clk, loc) {
+                        return false;
+                    }
+                    let l_end = self.seq_trailing_clock(l, cur_clk);
+                    let r_start = self.seq_leading_clock(rhs);
+                    if let (Some(c1), Some(c2)) = (l_end, r_start) {
+                        if self.clocks_differ(c1, c2) && *range != CycleRange::exact(1) {
+                            self.err(
+                                loc,
+                                "multi-clock sequence concatenation only allows '##1' delay between distinct clocks (IEEE 1800-2023 §16.13.1)",
+                            );
+                            return false;
+                        }
+                    }
+                    l_end
+                } else {
+                    cur_clk
+                };
+                self.validate_multiclock_seq(rhs, eff_clk, loc)
+            }
+            SeqExpr::Intersect(a, b) | SeqExpr::Within(a, b) => {
+                if !self.validate_multiclock_seq(a, cur_clk, loc) || !self.validate_multiclock_seq(b, cur_clk, loc) {
+                    return false;
+                }
+                let ca = self.seq_leading_clock(a).or(cur_clk);
+                let cb = self.seq_leading_clock(b).or(cur_clk);
+                if let (Some(c1), Some(c2)) = (ca, cb) {
+                    if self.clocks_differ(c1, c2) {
+                        self.err(
+                            loc,
+                            "sequence operator cannot combine differently clocked sequences (IEEE 1800-2023 §16.13.1)",
+                        );
+                        return false;
+                    }
+                }
+                true
+            }
+            SeqExpr::Throughout { seq: inner, .. } => {
+                if let (Some(c1), Some(c2)) = (cur_clk, self.seq_leading_clock(inner)) {
+                    if self.clocks_differ(c1, c2) {
+                        self.err(loc, "sequence 'throughout' cannot span distinct clocks (IEEE 1800-2023 §16.13.1)");
+                        return false;
+                    }
+                }
+                self.validate_multiclock_seq(inner, cur_clk, loc)
+            }
+            SeqExpr::And(a, b) | SeqExpr::Or(a, b) => {
+                self.validate_multiclock_seq(a, cur_clk, loc) && self.validate_multiclock_seq(b, cur_clk, loc)
+            }
+        }
+    }
+
+    fn validate_multiclock_prop(&mut self, prop: &PropExpr, cur_clk: Option<&SvaClock>, loc: Loc) -> bool {
+        match prop {
+            PropExpr::Seq(s) | PropExpr::Strong(s) | PropExpr::Weak(s) => self.validate_multiclock_seq(s, cur_clk, loc),
+            PropExpr::Clocked { clock, prop: inner } => self.validate_multiclock_prop(inner, Some(clock), loc),
+            PropExpr::Not(inner)
+            | PropExpr::Nexttime { prop: inner, .. }
+            | PropExpr::Always { prop: inner, .. }
+            | PropExpr::Eventually { prop: inner, .. }
+            | PropExpr::AcceptOn { prop: inner, .. } => self.validate_multiclock_prop(inner, cur_clk, loc),
+            PropExpr::And(a, b)
+            | PropExpr::Or(a, b)
+            | PropExpr::Implies(a, b)
+            | PropExpr::Iff(a, b)
+            | PropExpr::Until { lhs: a, rhs: b, .. } => {
+                self.validate_multiclock_prop(a, cur_clk, loc) && self.validate_multiclock_prop(b, cur_clk, loc)
+            }
+            PropExpr::OverlappedImplication { lhs, rhs }
+            | PropExpr::NonOverlappedImplication { lhs, rhs }
+            | PropExpr::FollowedBy { lhs, rhs, .. } => {
+                if !self.validate_multiclock_seq(lhs, cur_clk, loc) {
+                    return false;
+                }
+                let next_clk = self.seq_trailing_clock(lhs, cur_clk);
+                self.validate_multiclock_prop(rhs, next_clk, loc)
+            }
+            PropExpr::IfElse { then_prop, else_prop, .. } => {
+                self.validate_multiclock_prop(then_prop, cur_clk, loc)
+                    && else_prop.as_ref().is_none_or(|e| self.validate_multiclock_prop(e, cur_clk, loc))
+            }
+        }
+    }
+
+    fn collect_expr_locals(&self, eid: ExprId, out: &mut Vec<LocalId>) {
+        let e = self.arena.get(eid);
+        match &e.kind {
+            ExprKind::Local(lid) => out.push(*lid),
+            ExprKind::Unary { arg, .. }
+            | ExprKind::Replicate { expr: arg, .. }
+            | ExprKind::Member { base: arg, .. }
+            | ExprKind::PartSelect { base: arg, .. }
+            | ExprKind::Resize { arg, .. }
+            | ExprKind::CastSign { arg, .. }
+            | ExprKind::CastFourState { arg, .. } => self.collect_expr_locals(*arg, out),
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::BitSelect { base: lhs, index: rhs, .. }
+            | ExprKind::IndexedPartSelect { base: lhs, base_idx: rhs, .. }
+            | ExprKind::ArrayIndex { base: lhs, index: rhs, .. } => {
+                self.collect_expr_locals(*lhs, out);
+                self.collect_expr_locals(*rhs, out);
+            }
+            ExprKind::Cond { cond, then_val, else_val } => {
+                self.collect_expr_locals(*cond, out);
+                self.collect_expr_locals(*then_val, out);
+                self.collect_expr_locals(*else_val, out);
+            }
+            ExprKind::Concat(parts)
+            | ExprKind::SysCall { args: parts, .. }
+            | ExprKind::FuncCall { args: parts, .. } => {
+                for &p in parts {
+                    self.collect_expr_locals(p, out);
+                }
+            }
+            ExprKind::Inside { expr, items } => {
+                self.collect_expr_locals(*expr, out);
+                for it in items {
+                    match it {
+                        crate::expr::InsideItem::Single(x) => self.collect_expr_locals(*x, out),
+                        crate::expr::InsideItem::Range(l, h) => {
+                            self.collect_expr_locals(*l, out);
+                            self.collect_expr_locals(*h, out);
+                        }
+                    }
+                }
+            }
+            ExprKind::Sampled { expr, gate, clock, .. } => {
+                self.collect_expr_locals(*expr, out);
+                if let Some(g) = gate {
+                    self.collect_expr_locals(*g, out);
+                }
+                if let Some(c) = clock {
+                    self.collect_expr_locals(*c, out);
+                }
+            }
+            ExprKind::AssignPattern(entries) => {
+                for (_, x) in entries {
+                    self.collect_expr_locals(*x, out);
+                }
+            }
+            ExprKind::Tagged { value, .. } => {
+                if let Some(v) = value {
+                    self.collect_expr_locals(*v, out);
+                }
+            }
+            ExprKind::Matches { expr, guard, .. } => {
+                self.collect_expr_locals(*expr, out);
+                if let Some(g) = guard {
+                    self.collect_expr_locals(*g, out);
+                }
+            }
+            ExprKind::Const(_) | ExprKind::Symbol(_) | ExprKind::UnbasedUnsized(_) => {}
+        }
+    }
+
+    fn check_expr_locals_assigned(
+        &mut self,
+        eid: ExprId,
+        all_locals: &std::collections::HashSet<LocalId>,
+        assigned: &std::collections::HashSet<LocalId>,
+        loc: Loc,
+    ) -> bool {
+        let mut refs = Vec::new();
+        self.collect_expr_locals(eid, &mut refs);
+        for lid in refs {
+            if all_locals.contains(&lid) && !assigned.contains(&lid) {
+                self.err(loc, "SVA local variable is read before being assigned (IEEE 1800-2023 §16.10)");
+                return false;
+            }
+        }
+        true
+    }
+
+    fn check_seq_local_flow(
+        &mut self,
+        seq: &SeqExpr,
+        all_locals: &std::collections::HashSet<LocalId>,
+        assigned: &std::collections::HashSet<LocalId>,
+        loc: Loc,
+    ) -> Option<std::collections::HashSet<LocalId>> {
+        match seq {
+            SeqExpr::Bool(e) => {
+                if !self.check_expr_locals_assigned(*e, all_locals, assigned, loc) {
+                    return None;
+                }
+                Some(assigned.clone())
+            }
+            SeqExpr::Clocked { seq: inner, .. } | SeqExpr::FirstMatch(inner) => {
+                self.check_seq_local_flow(inner, all_locals, assigned, loc)
+            }
+            SeqExpr::Repeat { range, seq: inner, .. } => {
+                let after = self.check_seq_local_flow(inner, all_locals, assigned, loc)?;
+                if range.min == 0 {
+                    Some(assigned.clone())
+                } else {
+                    Some(after)
+                }
+            }
+            SeqExpr::Throughout { cond, seq: inner } => {
+                if !self.check_expr_locals_assigned(*cond, all_locals, assigned, loc) {
+                    return None;
+                }
+                self.check_seq_local_flow(inner, all_locals, assigned, loc)
+            }
+            SeqExpr::MatchItems { seq: inner, assigns, calls } => {
+                let mut cur = self.check_seq_local_flow(inner, all_locals, assigned, loc)?;
+                for &(lid, rhs) in assigns {
+                    if !self.check_expr_locals_assigned(rhs, all_locals, &cur, loc) {
+                        return None;
+                    }
+                    cur.insert(lid);
+                }
+                for call in calls {
+                    for &arg in &call.args {
+                        if !self.check_expr_locals_assigned(arg, all_locals, &cur, loc) {
+                            return None;
+                        }
+                    }
+                }
+                Some(cur)
+            }
+            SeqExpr::Fusion(a, b) | SeqExpr::Delay { lhs: Some(a), rhs: b, .. } => {
+                let mid = self.check_seq_local_flow(a, all_locals, assigned, loc)?;
+                self.check_seq_local_flow(b, all_locals, &mid, loc)
+            }
+            SeqExpr::Delay { lhs: None, rhs, .. } => self.check_seq_local_flow(rhs, all_locals, assigned, loc),
+            SeqExpr::Or(a, b) => {
+                let fa = self.check_seq_local_flow(a, all_locals, assigned, loc)?;
+                let fb = self.check_seq_local_flow(b, all_locals, assigned, loc)?;
+                Some(fa.intersection(&fb).copied().collect())
+            }
+            SeqExpr::And(a, b) | SeqExpr::Intersect(a, b) | SeqExpr::Within(a, b) => {
+                let fa = self.check_seq_local_flow(a, all_locals, assigned, loc)?;
+                let fb = self.check_seq_local_flow(b, all_locals, assigned, loc)?;
+                Some(fa.union(&fb).copied().collect())
+            }
+        }
+    }
+
+    fn check_prop_local_flow(
+        &mut self,
+        prop: &PropExpr,
+        all_locals: &std::collections::HashSet<LocalId>,
+        assigned: &std::collections::HashSet<LocalId>,
+        loc: Loc,
+    ) -> bool {
+        match prop {
+            PropExpr::Seq(s) | PropExpr::Strong(s) | PropExpr::Weak(s) => {
+                self.check_seq_local_flow(s, all_locals, assigned, loc).is_some()
+            }
+            PropExpr::Clocked { prop: inner, .. }
+            | PropExpr::Not(inner)
+            | PropExpr::Nexttime { prop: inner, .. }
+            | PropExpr::Always { prop: inner, .. }
+            | PropExpr::Eventually { prop: inner, .. } => self.check_prop_local_flow(inner, all_locals, assigned, loc),
+            PropExpr::AcceptOn { cond, prop: inner, .. } => {
+                self.check_expr_locals_assigned(*cond, all_locals, assigned, loc)
+                    && self.check_prop_local_flow(inner, all_locals, assigned, loc)
+            }
+            PropExpr::And(a, b)
+            | PropExpr::Or(a, b)
+            | PropExpr::Implies(a, b)
+            | PropExpr::Iff(a, b)
+            | PropExpr::Until { lhs: a, rhs: b, .. } => {
+                self.check_prop_local_flow(a, all_locals, assigned, loc)
+                    && self.check_prop_local_flow(b, all_locals, assigned, loc)
+            }
+            PropExpr::OverlappedImplication { lhs, rhs }
+            | PropExpr::NonOverlappedImplication { lhs, rhs }
+            | PropExpr::FollowedBy { lhs, rhs, .. } => {
+                let Some(mid) = self.check_seq_local_flow(lhs, all_locals, assigned, loc) else {
+                    return false;
+                };
+                self.check_prop_local_flow(rhs, all_locals, &mid, loc)
+            }
+            PropExpr::IfElse { cond, then_prop, else_prop } => {
+                self.check_expr_locals_assigned(*cond, all_locals, assigned, loc)
+                    && self.check_prop_local_flow(then_prop, all_locals, assigned, loc)
+                    && else_prop.as_ref().is_none_or(|e| self.check_prop_local_flow(e, all_locals, assigned, loc))
+            }
+        }
+    }
+
+    fn validate_sva_local_flow(
+        &mut self,
+        prop: &PropExpr,
+        sva_locals: &[(LocalId, RtlType, Option<ExprId>)],
+        loc: Loc,
+    ) -> bool {
+        let all_locals: std::collections::HashSet<LocalId> = sva_locals.iter().map(|(id, _, _)| *id).collect();
+        let mut assigned: std::collections::HashSet<LocalId> = std::collections::HashSet::new();
+        for (lid, _, init_opt) in sva_locals {
+            if let Some(init_e) = init_opt {
+                if !self.check_expr_locals_assigned(*init_e, &all_locals, &assigned, loc) {
+                    return false;
+                }
+                assigned.insert(*lid);
+            }
+        }
+        self.check_prop_local_flow(prop, &all_locals, &assigned, loc)
     }
 
     #[allow(clippy::too_many_arguments)]

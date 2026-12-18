@@ -130,6 +130,8 @@ pub(crate) struct SignalSlot {
     pub(crate) free: FreeKind,
     /// Optional weak pull resistor (`Some(true)` for `pullup`/`tri1`, `Some(false)` for `pulldown`/`tri0`).
     pub(crate) pull: Option<bool>,
+    /// Wired-logic resolution operator (`Some(NetOp::And)` for `wand`/`triand`, `Some(NetOp::Or)` for `wor`/`trior`).
+    pub(crate) wired_op: Option<NetOp>,
     /// Present when this slot is a top-level `inout` port leaf.
     pub(crate) top_inout: Option<TopInoutSplit>,
 }
@@ -285,6 +287,68 @@ fn resolve_one_signal(slot: &SignalSlot, builder: &mut NetBuilder, read: &FxSet<
             builder.bind_placeholder(slot.placeholder, resolved);
         }
         return;
+    }
+
+    // Wired-logic net resolution (`wand`/`triand` -> bitwise AND, `wor`/`trior` -> bitwise OR).
+    if let Some(ref wop) = slot.wired_op {
+        if !slot.drivers.is_empty() && slot.drivers.iter().all(|d| !d.kind.is_procedural()) {
+            let mut cuts = vec![0u32, slot.width];
+            for d in &slot.drivers {
+                cuts.push(d.lo);
+                cuts.push(d.hi + 1);
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut parts_msb_first = Vec::with_capacity(cuts.len().saturating_sub(1));
+            for win in cuts.windows(2).rev() {
+                let (seg_lo, seg_hi_ex) = (win[0], win[1]);
+                let seg_w = seg_hi_ex - seg_lo;
+                if seg_w == 0 {
+                    continue;
+                }
+                let mut acc: Option<ValueId> = None;
+                for d in &slot.drivers {
+                    if d.lo <= seg_lo && seg_hi_ex - 1 <= d.hi {
+                        let d_w = d.hi - d.lo + 1;
+                        let resized = builder.resize_val(d.value, d_w, false, false, d.loc);
+                        let rel_lo = seg_lo - d.lo;
+                        let seg_v = if rel_lo == 0 && seg_w == d_w {
+                            resized
+                        } else {
+                            let (_, _, f4) = builder.node_shape(resized);
+                            builder.alloc_op(
+                                NetOp::Slice { hi: rel_lo + seg_w - 1, lo: rel_lo },
+                                vec![resized],
+                                seg_w,
+                                false,
+                                f4,
+                                d.loc,
+                            )
+                        };
+                        acc = Some(match acc {
+                            None => seg_v,
+                            Some(prev) => {
+                                let f4 = builder.node_shape(prev).2 || builder.node_shape(seg_v).2;
+                                builder.alloc_op(wop.clone(), vec![prev, seg_v], seg_w, false, f4, d.loc)
+                            }
+                        });
+                    }
+                }
+                let seg_val = acc.unwrap_or_else(|| {
+                    let def_bit = if *wop == NetOp::And { -1i128 } else { 0i128 };
+                    builder.alloc_const(CVal::new(seg_w, false, def_bit), slot.four_state, slot.loc)
+                });
+                parts_msb_first.push(seg_val);
+            }
+            let merged = if parts_msb_first.len() == 1 {
+                builder.resize_val(parts_msb_first[0], slot.width, false, slot.signed, slot.loc)
+            } else {
+                let f4 = slot.four_state || parts_msb_first.iter().any(|&p| builder.node_shape(p).2);
+                builder.alloc_op(NetOp::Concat, parts_msb_first, slot.width, slot.signed, f4, slot.loc)
+            };
+            builder.bind_placeholder(slot.placeholder, merged);
+            return;
+        }
     }
 
     // Any tri-state driver (`en != Always`) takes the interval-partitioned tri-state bus resolver.
@@ -1049,6 +1113,7 @@ fn resolve_equiv_signals(
             drivers: Vec::new(),
             free: merged_free,
             pull: merged_pull,
+            wired_op: grp.members.iter().find_map(|&(s, _)| slots[s].wired_op.clone()),
             top_inout: None,
         };
 

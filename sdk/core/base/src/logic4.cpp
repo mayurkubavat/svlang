@@ -569,6 +569,245 @@ Logic4 Logic4::Shr(uint32_t shift) const {
   return out;
 }
 
+Logic4 Logic4::AShr(uint32_t shift) const {
+  if (!signed_) {
+    return Shr(shift);
+  }
+  const Bit4 sign = Bit(width_ - 1u);
+  if (shift >= width_) {
+    if (sign == Bit4::kZero) {
+      return Zero(width_, true);
+    }
+    if (sign == Bit4::kX) {
+      return AllX(width_, true);
+    }
+    if (sign == Bit4::kZ) {
+      return AllZ(width_, true);
+    }
+    Logic4 ones(width_, true);
+    for (uint32_t i = 0; i < width_; ++i) {
+      ones.SetBit(i, Bit4::kOne);
+    }
+    return ones;
+  }
+  if (shift == 0u) {
+    return *this;
+  }
+  Logic4 out = Shr(shift);
+  for (uint32_t i = width_ - shift; i < width_; ++i) {
+    out.SetBit(i, sign);
+  }
+  return out;
+}
+
+namespace {
+
+bool IsAllZeroKnown(const Logic4& v) noexcept {
+  const auto vals = v.ValWords();
+  for (uint32_t w : vals) {
+    if (w != 0u) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsOneKnown(const Logic4& v) noexcept {
+  const auto vals = v.ValWords();
+  if (vals.empty() || vals[0] != 1u) {
+    return false;
+  }
+  for (size_t i = 1; i < vals.size(); ++i) {
+    if (vals[i] != 0u) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsAllOnesKnown(const Logic4& v) noexcept {
+  for (uint32_t i = 0; i < v.Width(); ++i) {
+    if (v.Bit(i) != Bit4::kOne) {
+      return false;
+    }
+  }
+  return true;
+}
+
+int CompareUnsignedKnown(const Logic4& a, const Logic4& b) noexcept {
+  const uint32_t w = std::max(a.Width(), b.Width());
+  for (uint32_t i = w; i-- > 0;) {
+    const bool ba = (i < a.Width()) && (a.Bit(i) == Bit4::kOne);
+    const bool bb = (i < b.Width()) && (b.Bit(i) == Bit4::kOne);
+    if (ba != bb) {
+      return ba ? 1 : -1;
+    }
+  }
+  return 0;
+}
+
+Logic4 NegateKnown(const Logic4& v) {
+  return Logic4::Zero(v.Width(), v.IsSigned()).Sub(v);
+}
+
+std::pair<Logic4, Logic4> DivModUnsignedKnown(const Logic4& num, const Logic4& den) {
+  const uint32_t w = num.Width();
+  Logic4 quot = Logic4::Zero(w, false);
+  Logic4 rem = Logic4::Zero(w, false);
+  uint32_t top = w;
+  while (top > 0u && num.Bit(top - 1u) != Bit4::kOne) {
+    --top;
+  }
+  for (uint32_t i = top; i-- > 0;) {
+    rem = rem.Shl(1u);
+    if (num.Bit(i) == Bit4::kOne) {
+      rem.SetBit(0u, Bit4::kOne);
+    }
+    if (CompareUnsignedKnown(rem, den) >= 0) {
+      rem = rem.Sub(den);
+      quot.SetBit(i, Bit4::kOne);
+    }
+  }
+  return {std::move(quot), std::move(rem)};
+}
+
+}  // namespace
+
+Logic4 Logic4::Mul(const Logic4& rhs) const {
+  const uint32_t w = std::max(width_, rhs.width_);
+  const bool sg = signed_ && rhs.signed_;
+  if (!IsKnown() || !rhs.IsKnown()) {
+    return AllX(w, sg);
+  }
+  const Logic4 sa = (width_ == w && signed_ == sg) ? *this : Resize(w, sg);
+  const Logic4 sb = (rhs.width_ == w && rhs.signed_ == sg) ? rhs : rhs.Resize(w, sg);
+  if (w <= 64u) {
+    return FromU64(w, sa.ToU64().value_or(0u) * sb.ToU64().value_or(0u), sg);
+  }
+  Logic4 out(w, sg);
+  const uint32_t wc = out.word_count_;
+  const uint32_t* av = sa.ValData();
+  const uint32_t* bv = sb.ValData();
+  uint32_t* dv = out.ValDataMut();
+  for (uint32_t i = 0; i < wc; ++i) {
+    if (av[i] == 0u) {
+      continue;
+    }
+    uint64_t carry = 0;
+    for (uint32_t j = 0; i + j < wc; ++j) {
+      const uint64_t cur = static_cast<uint64_t>(dv[i + j]) +
+                           static_cast<uint64_t>(av[i]) * static_cast<uint64_t>(bv[j]) + carry;
+      dv[i + j] = static_cast<uint32_t>(cur & 0xFFFF'FFFFu);
+      carry = cur >> 32u;
+    }
+  }
+  out.MaskTop();
+  return out;
+}
+
+Logic4 Logic4::Div(const Logic4& rhs) const {
+  const uint32_t w = std::max(width_, rhs.width_);
+  const bool sg = signed_ && rhs.signed_;
+  if (!IsKnown() || !rhs.IsKnown()) {
+    return AllX(w, sg);
+  }
+  const Logic4 sa = (width_ == w && signed_ == sg) ? *this : Resize(w, sg);
+  const Logic4 sb = (rhs.width_ == w && rhs.signed_ == sg) ? rhs : rhs.Resize(w, sg);
+  if (IsAllZeroKnown(sb)) {
+    return AllX(w, sg);
+  }
+  if (!sg) {
+    return DivModUnsignedKnown(sa, sb).first;
+  }
+  const bool neg_a = sa.Bit(w - 1u) == Bit4::kOne;
+  const bool neg_b = sb.Bit(w - 1u) == Bit4::kOne;
+  const Logic4 ua = neg_a ? NegateKnown(sa).Resize(w, false) : sa.Resize(w, false);
+  const Logic4 ub = neg_b ? NegateKnown(sb).Resize(w, false) : sb.Resize(w, false);
+  Logic4 q = DivModUnsignedKnown(ua, ub).first.Resize(w, true);
+  if (neg_a != neg_b) {
+    q = NegateKnown(q);
+  }
+  return q;
+}
+
+Logic4 Logic4::Mod(const Logic4& rhs) const {
+  const uint32_t w = std::max(width_, rhs.width_);
+  const bool sg = signed_ && rhs.signed_;
+  if (!IsKnown() || !rhs.IsKnown()) {
+    return AllX(w, sg);
+  }
+  const Logic4 sa = (width_ == w && signed_ == sg) ? *this : Resize(w, sg);
+  const Logic4 sb = (rhs.width_ == w && rhs.signed_ == sg) ? rhs : rhs.Resize(w, sg);
+  if (IsAllZeroKnown(sb)) {
+    return AllX(w, sg);
+  }
+  if (!sg) {
+    return DivModUnsignedKnown(sa, sb).second;
+  }
+  const bool neg_a = sa.Bit(w - 1u) == Bit4::kOne;
+  const bool neg_b = sb.Bit(w - 1u) == Bit4::kOne;
+  const Logic4 ua = neg_a ? NegateKnown(sa).Resize(w, false) : sa.Resize(w, false);
+  const Logic4 ub = neg_b ? NegateKnown(sb).Resize(w, false) : sb.Resize(w, false);
+  Logic4 r = DivModUnsignedKnown(ua, ub).second.Resize(w, true);
+  if (neg_a) {
+    r = NegateKnown(r);
+  }
+  return r;
+}
+
+Logic4 Logic4::Pow(const Logic4& rhs) const {
+  const uint32_t w = width_;
+  const bool sg = signed_ && rhs.signed_;
+  if (!IsKnown() || !rhs.IsKnown()) {
+    return AllX(w, sg);
+  }
+  if (rhs.signed_ && rhs.Bit(rhs.width_ - 1u) == Bit4::kOne) {
+    if (IsAllZeroKnown(*this)) {
+      return AllX(w, sg);
+    }
+    if (IsOneKnown(*this)) {
+      return FromU64(w, 1u, sg);
+    }
+    if (signed_ && IsAllOnesKnown(*this)) {
+      return FromI64(w, (rhs.Bit(0u) == Bit4::kOne) ? -1 : 1, sg);
+    }
+    return Zero(w, sg);
+  }
+  if (IsAllZeroKnown(rhs)) {
+    return FromU64(w, 1u, sg);
+  }
+  if (IsAllZeroKnown(*this)) {
+    return Zero(w, sg);
+  }
+  if (IsOneKnown(*this)) {
+    return FromU64(w, 1u, sg);
+  }
+  if (signed_ && IsAllOnesKnown(*this)) {
+    return FromI64(w, (rhs.Bit(0u) == Bit4::kOne) ? -1 : 1, sg);
+  }
+  Logic4 result = FromU64(w, 1u, sg);
+  Logic4 base = (signed_ == sg) ? *this : Resize(w, sg);
+  uint32_t top_exp_bit = rhs.width_;
+  while (top_exp_bit > 0u && rhs.Bit(top_exp_bit - 1u) != Bit4::kOne) {
+    --top_exp_bit;
+  }
+  if (base.Bit(0u) == Bit4::kZero) {
+    const auto exp_u64 = rhs.ToU64();
+    if (!exp_u64.has_value() || *exp_u64 >= static_cast<uint64_t>(w)) {
+      return Zero(w, sg);
+    }
+  }
+  for (uint32_t bit = 0; bit < top_exp_bit; ++bit) {
+    if (rhs.Bit(bit) == Bit4::kOne) {
+      result = result.Mul(base);
+    }
+    if (bit + 1u < top_exp_bit) {
+      base = base.Mul(base);
+    }
+  }
+  return result;
+}
+
 Logic4 Logic4::ResolveTri(std::span<const Logic4> drivers, uint32_t width, NetKind net_kind) {
   const uint32_t w = width == 0 ? 1u : width;
   const size_t wc = WordCount(w);
@@ -619,31 +858,64 @@ Logic4 Logic4::ResolveTri(std::span<const Logic4> drivers, uint32_t width, NetKi
   uint32_t* out_val = out.ValDataMut();
   uint32_t* out_xz = out.XzDataMut();
   for (size_t i = 0; i < wc; ++i) {
-    const uint32_t driven = seen_zero[i] | seen_one[i] | seen_x[i];
-    const uint32_t conflict = (seen_zero[i] & seen_one[i]) | seen_x[i];
+    const uint32_t s0 = seen_zero[i];
+    const uint32_t s1 = seen_one[i];
+    const uint32_t sx = seen_x[i];
+    const uint32_t driven = s0 | s1 | sx;
     const uint32_t undriven = ~driven;
-    const uint32_t pure_one = seen_one[i] & ~conflict;
 
-    uint32_t undriven_val = 0u;
-    uint32_t undriven_xz = 0u;
     switch (net_kind) {
-      case NetKind::kTri0:
-        undriven_val = 0u;
-        undriven_xz = 0u;
+      case NetKind::kSupply0:
+        out_val[i] = 0u;
+        out_xz[i] = 0u;
         break;
-      case NetKind::kTri1:
-        undriven_val = undriven;
-        undriven_xz = 0u;
+      case NetKind::kSupply1:
+        out_val[i] = 0xFFFF'FFFFu;
+        out_xz[i] = 0u;
         break;
+      case NetKind::kWand:
+      case NetKind::kTriand: {
+        const uint32_t res_zero = s0;
+        const uint32_t res_x = sx & ~res_zero;
+        const uint32_t res_one = s1 & ~res_zero & ~res_x;
+        const uint32_t res_z = undriven;
+        out_val[i] = res_one | res_z;
+        out_xz[i] = res_x | res_z;
+        break;
+      }
+      case NetKind::kWor:
+      case NetKind::kTrior: {
+        const uint32_t res_one = s1;
+        const uint32_t res_x = sx & ~res_one;
+        const uint32_t res_z = undriven;
+        out_val[i] = res_one | res_z;
+        out_xz[i] = res_x | res_z;
+        break;
+      }
+      case NetKind::kTri0: {
+        const uint32_t conflict = (s0 & s1) | sx;
+        const uint32_t pure_one = s1 & ~conflict;
+        out_val[i] = pure_one;
+        out_xz[i] = conflict;
+        break;
+      }
+      case NetKind::kTri1: {
+        const uint32_t conflict = (s0 & s1) | sx;
+        const uint32_t pure_one = s1 & ~conflict;
+        out_val[i] = pure_one | undriven;
+        out_xz[i] = conflict;
+        break;
+      }
       case NetKind::kWire:
       case NetKind::kVar:
-        undriven_val = undriven;
-        undriven_xz = undriven;
+      case NetKind::kTrireg: {
+        const uint32_t conflict = (s0 & s1) | sx;
+        const uint32_t pure_one = s1 & ~conflict;
+        out_val[i] = pure_one | undriven;
+        out_xz[i] = conflict | undriven;
         break;
+      }
     }
-
-    out_val[i] = pure_one | undriven_val;
-    out_xz[i] = conflict | undriven_xz;
   }
   out.MaskTop();
   return out;
@@ -850,10 +1122,18 @@ std::optional<Logic4> Logic4::ParseSvLiteral(std::string_view raw) {
       }
       uint64_t val = 0;
       const auto res = std::from_chars(digits.data(), digits.data() + digits.size(), val, 10);
-      if (res.ec != std::errc{} || res.ptr != digits.data() + digits.size()) {
-        return std::nullopt;
+      if (res.ec == std::errc{} && res.ptr == digits.data() + digits.size()) {
+        return FromU64(width, val, is_signed);
       }
-      return FromU64(width, val, is_signed);
+      Logic4 acc = Zero(width, is_signed);
+      const Logic4 ten = FromU64(width, 10u, is_signed);
+      for (char ch : digits) {
+        if (ch < '0' || ch > '9') {
+          return std::nullopt;
+        }
+        acc = acc.Mul(ten).Add(FromU64(width, static_cast<uint64_t>(ch - '0'), is_signed));
+      }
+      return acc;
     }
     return std::nullopt;
   }

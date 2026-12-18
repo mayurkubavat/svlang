@@ -64,6 +64,38 @@ enum class NetKind : uint8_t {
   kUserDefined,   ///< IEEE 1800-2023 §6.6.7 user-defined `nettype` net.
 };
 
+/// IEEE 1800-2023 §28.11 8-level drive strength.
+enum class DriveStrength : uint8_t {
+  kNone = 0,
+  kSupply0,
+  kStrong0,
+  kPull0,
+  kWeak0,
+  kHighz0,
+  kSupply1,
+  kStrong1,
+  kPull1,
+  kWeak1,
+  kHighz1,
+};
+
+struct DriveStrengthSpec {
+  DriveStrength strength0 = DriveStrength::kNone;
+  DriveStrength strength1 = DriveStrength::kNone;
+  [[nodiscard]] bool Empty() const noexcept {
+    return strength0 == DriveStrength::kNone && strength1 == DriveStrength::kNone;
+  }
+  bool operator==(const DriveStrengthSpec&) const noexcept = default;
+};
+
+/// IEEE 1800-2023 §6.6.4 `trireg` capacitive charge strength.
+enum class ChargeStrength : uint8_t {
+  kNone = 0,
+  kSmall,
+  kMedium,
+  kLarge,
+};
+
 enum class PortDir : uint8_t {
   kNone = 0,
   kInput,
@@ -144,6 +176,8 @@ struct ClassParamArg {
 struct DataType {
   BaseTypeKind kind = BaseTypeKind::kLogic;
   NetKind net_kind = NetKind::kNone;
+  DriveStrengthSpec drive_strength{};
+  ChargeStrength charge_strength = ChargeStrength::kNone;
   bool is_packed = false;
   bool is_signed = false;
   bool explicit_unsigned = false;
@@ -817,6 +851,7 @@ struct ContinuousAssignDecl {
   ExprPtr lhs;
   ExprPtr rhs;
   ExprPtr delay;
+  DriveStrengthSpec drive_strength{};
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -840,6 +875,7 @@ enum class GateKind : uint8_t {
 
 struct GateInstDecl {
   GateKind kind = GateKind::kBufif1;
+  DriveStrengthSpec drive_strength{};
   std::string primitive_kw;  ///< Source gate/switch keyword (`"and"`, `"tran"`, `"pullup"`, ...).
   std::string inst_name;
   std::optional<RangeDim> array_range;  ///< e.g. `bufif1 drv [3:0] (bus, din, oe);`
@@ -1205,7 +1241,8 @@ struct SvaSeqExpr {
     kWithin,      ///< `lhs within rhs`.
     kAnd,         ///< `lhs and rhs`.
     kOr,          ///< `lhs or rhs`.
-    kMatchItem,   ///< `(lhs, local_assigns...)`.
+    kMatchItem,   ///< `(lhs, local_assigns..., calls...)`.
+    kClocked,     ///< `@(event) lhs` (IEEE 1800-2023 §16.13 multi-clock sequence).
   };
   Kind kind = Kind::kBool;
   ExprPtr expr;
@@ -1217,6 +1254,8 @@ struct SvaSeqExpr {
   ExprPtr max_expr;
   SvaRepeatKind repeat_kind = SvaRepeatKind::kNone;
   std::vector<SvaLocalAssignAst> match_items;
+  std::vector<ExprPtr> match_calls;         ///< Sequence match-item subroutine calls (§16.11).
+  std::optional<EventControl> clock_event;  ///< Explicit clock on `kClocked` (§16.13).
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -1249,6 +1288,7 @@ struct SvaPropExpr {
     kSUntil,          ///< `lhs s_until rhs` (strong non-overlapping)
     kUntilWith,       ///< `lhs until_with rhs` (weak overlapping)
     kSUntilWith,      ///< `lhs s_until_with rhs` (strong overlapping)
+    kClocked,         ///< `@(event) lhs` (IEEE 1800-2023 §16.13 multi-clock property)
   };
   Kind kind = Kind::kSequence;
   bool is_strong = false;
@@ -1261,6 +1301,7 @@ struct SvaPropExpr {
   ExprPtr cond;
   SvaPropExprPtr lhs;
   SvaPropExprPtr rhs;
+  std::optional<EventControl> clock_event;  ///< Explicit clock on `kClocked` (§16.13).
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -1323,6 +1364,8 @@ enum class TimingCheckKind : uint8_t {
   kWidth,
   kPeriod,
   kSkew,
+  kTimeskew,
+  kFullskew,
   kNochange,
 };
 
@@ -1355,10 +1398,59 @@ struct TimingCheckDecl {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
-/// IEEE 1800-2023 §30–§31 `specify ... endspecify` block preserving parsed timing checks.
+/// IEEE 1800-2023 §30.5/§30.7 `specparam` / `PATHPULSE$` declaration inside `specify`.
+struct SpecparamDecl {
+  std::string name;
+  bool is_pathpulse = false;
+  std::string value_text;
+  ExprPtr value_expr;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// IEEE 1800-2023 §30.4 module path declaration inside `specify`.
+struct SpecifyPathDecl {
+  bool is_full = false;  ///< `true` for `*>`, `false` for `=>`.
+  TimingCheckEvent::Edge edge = TimingCheckEvent::Edge::kNone;
+  bool is_ifnone = false;
+  std::string condition;
+  std::vector<std::string> sources;
+  std::vector<std::string> dests;
+  std::string polarity;
+  std::string delays_text;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// IEEE 1800-2023 §30.7.4 pulse control directive inside `specify`.
+struct PulseStyleDecl {
+  enum class Kind : uint8_t { kOnevent, kOndetect, kShowcancelled, kNoshowcancelled };
+  Kind kind = Kind::kOnevent;
+  std::vector<std::string> outputs;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// IEEE 1800-2023 §30–§31 `specify ... endspecify` block preserving specparams, module paths,
+/// pulse styles, and all 12 system timing checks.
 struct SpecifyBlockDecl {
+  std::vector<SpecparamDecl> specparams;
+  std::vector<SpecifyPathDecl> paths;
+  std::vector<PulseStyleDecl> pulse_styles;
   std::vector<TimingCheckDecl> timing_checks;
   SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// Single row of an IEEE 1800-2023 §29 User-Defined Primitive `table ... endtable`.
+struct UdpTableRow {
+  std::vector<std::string> inputs;
+  std::string state;   ///< Empty for combinational UDPs.
+  std::string output;  ///< `'0'`, `'1'`, `'x'`, or `'-'`.
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// Parsed UDP table & sequential metadata preserved on `ModuleDecl` when `is_primitive == true`.
+struct UdpData {
+  bool is_sequential = false;
+  std::optional<char> initial_value;
+  std::vector<UdpTableRow> rows;
 };
 
 using ModuleItemVariant =
@@ -1397,6 +1489,7 @@ struct ModuleDecl {
   std::vector<ParamDecl> params;
   std::vector<PortDecl> ports;
   std::vector<ModuleItem> items;
+  std::optional<UdpData> udp;  ///< Preserved IEEE §29 UDP table when `is_primitive == true`.
   SourceLoc loc = SourceLoc::Unknown();
   SourceSpan span{};
 

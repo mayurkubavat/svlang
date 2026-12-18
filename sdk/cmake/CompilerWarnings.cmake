@@ -24,6 +24,7 @@ function(svlang_apply_strict_cxx target_name)
     target_compile_options(${target_name} PRIVATE
       /EHs-c-
       /GR-
+      /fp:precise
       /W4
       /permissive-
       /Zc:__cplusplus
@@ -47,6 +48,7 @@ function(svlang_apply_strict_cxx target_name)
   target_compile_options(${target_name} PRIVATE
     -fno-exceptions
     -fno-rtti
+    -ffp-contract=off
     -Wall
     -Wextra
     -Wpedantic

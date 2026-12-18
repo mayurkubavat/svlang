@@ -135,7 +135,13 @@ fn stages_says_how_far_a_design_gets() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(stdout(&o).contains("\"blocked_at\": null"), "{}", stdout(&o));
 
-    let (_, f) = source("stages-unsup", "wand_net.sv", "module wand_net (input logic a); wand w; endmodule\n");
+    let (_, f) =
+        source("stages-wand", "wand_net.sv", "module wand_net (input logic a); wand w; assign w = a; endmodule\n");
+    let o = svlang(&["stages", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+
+    let (_, f) =
+        source("stages-unsup", "unsup_always.sv", "module unsup_always (output reg q); always q = ~q; endmodule\n");
     let o = svlang(&["stages", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(1));
     let out = stdout(&o);

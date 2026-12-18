@@ -566,15 +566,24 @@ impl Builder<'_> {
         out
     }
 
-    /// `arr[i]` of a constant unpacked array parameter (`'{...}`).
+    /// `arr[i]` or nested `arr[i][j]...` of a constant unpacked array parameter (`'{...}`).
+    /// Supports descending and ascending bounds (`[3:0]`, `[0:3]`, `[N]`), nested patterns,
+    /// index-keyed patterns (`'{3:10, 0:40, default:0}`), `'{default: v}`, and replication `'{N{v}}`.
     pub(crate) fn eval_select(&self, e: NodeRef, scope: usize, env: &Env, depth: usize) -> Option<CVal> {
-        let kids = self.children(e);
-        let base = *kids.first()?;
-        if self.own_tokens(e).iter().any(|t| matches!(*t, ":" | "+:" | "-:")) {
-            return None;
+        let mut indices: Vec<i128> = Vec::new();
+        let mut cur = e;
+        while self.kind(cur) == SelectExpr {
+            if self.own_tokens(cur).iter().any(|t| matches!(*t, ":" | "+:" | "-:")) {
+                return None;
+            }
+            let kids = self.children(cur);
+            let base = *kids.first()?;
+            let idx = self.eval(*kids.get(1)?, scope, env, depth + 1)?.i();
+            indices.push(idx);
+            cur = base;
         }
-        let idx = self.eval(*kids.get(1)?, scope, env, depth + 1)?.i();
-        let toks = self.toks_of(base);
+        indices.reverse();
+        let toks = self.toks_of(cur);
         let (name, mut s) = match toks.as_slice() {
             [n] => (*n, scope),
             [p, "::", n] => (*n, *self.packages.get(*p)?),
@@ -591,25 +600,158 @@ impl Builder<'_> {
         if self.kind(val) != AssignPattern {
             return None;
         }
-        // The declarator's first unpacked dimension decides the order.
-        let decl = self.children(self.decl_of_const(name, decl_scope)?).into_iter().find(|d| self.kind(*d) == Dim);
-        decl?;
-        let elems: Vec<NodeRef> = self.children(val).into_iter().filter(|c| types::is_expr(self.kind(*c))).collect();
-        let pos = match decl.and_then(|d| self.dim_range(d, decl_scope, env)) {
-            Some((l, r)) if self.children(decl?).into_iter().filter(|c| types::is_expr(self.kind(*c))).count() == 2 => {
-                if l >= r {
-                    l - idx
+        let dims: Vec<NodeRef> =
+            self.children(self.decl_of_const(name, decl_scope)?).into_iter().filter(|d| self.kind(*d) == Dim).collect();
+        if dims.len() < indices.len() {
+            return None;
+        }
+        let mut cur_pat = val;
+        for (dim_node, &sv_idx) in dims.iter().zip(indices.iter()) {
+            let (left, right) = {
+                let expr_cnt = self.children(*dim_node).into_iter().filter(|c| types::is_expr(self.kind(*c))).count();
+                if expr_cnt == 2 {
+                    self.dim_range(*dim_node, decl_scope, env)?
+                } else if expr_cnt == 1 {
+                    let sz = self.eval(
+                        self.children(*dim_node).into_iter().find(|c| types::is_expr(self.kind(*c)))?,
+                        decl_scope,
+                        env,
+                        depth + 1,
+                    )?;
+                    if !sz.known() || sz.i() <= 0 {
+                        return None;
+                    }
+                    (0, sz.i() - 1)
                 } else {
-                    idx - l
+                    return None;
+                }
+            };
+            let lo = left.min(right);
+            let hi = left.max(right);
+            if sv_idx < lo || sv_idx > hi {
+                return None;
+            }
+            let pos = usize::try_from((left - sv_idx).unsigned_abs()).ok()?;
+            cur_pat = self.select_assign_pattern_elem(cur_pat, sv_idx, pos, decl_scope, env, depth + 1)?;
+        }
+        match dt {
+            Some(d) => self.eval_typed(cur_pat, Ty::of(d, decl_scope), decl_scope, env, depth + 1),
+            None => self.eval(cur_pat, decl_scope, env, depth + 1),
+        }
+    }
+
+    /// Resolves element at logical index `sv_idx` / left-to-right offset `pos` inside an
+    /// `AssignPattern` CST node (positional, index-keyed, `default:`, or `'{N{...}}`).
+    fn select_assign_pattern_elem(
+        &self,
+        pat: NodeRef,
+        sv_idx: i128,
+        pos: usize,
+        scope: usize,
+        env: &Env,
+        depth: usize,
+    ) -> Option<NodeRef> {
+        if self.kind(pat) != AssignPattern {
+            return None;
+        }
+        let t = self.tree(pat);
+        let mut positional: Vec<NodeRef> = Vec::new();
+        let mut keyed: Vec<(Option<NodeRef>, bool, NodeRef)> = Vec::new();
+        let mut pending: Vec<NodeRef> = Vec::new();
+        let mut has_colon = false;
+        let mut is_default = false;
+        let mut key_node: Option<NodeRef> = None;
+
+        let flush = |pending: &mut Vec<NodeRef>,
+                     has_colon: &mut bool,
+                     is_default: &mut bool,
+                     key_node: &mut Option<NodeRef>,
+                     positional: &mut Vec<NodeRef>,
+                     keyed: &mut Vec<(Option<NodeRef>, bool, NodeRef)>| {
+            if !*has_colon && pending.len() == 2 && self.kind(pending[1]) == ConcatExpr {
+                if let Some(rep_cv) = self.eval(pending[0], scope, env, depth + 1).filter(|c| c.known() && c.i() >= 0) {
+                    let rep = usize::try_from(rep_cv.i()).unwrap_or(0).min(4096);
+                    let unit: Vec<NodeRef> = self
+                        .children(pending[1])
+                        .into_iter()
+                        .filter(|c| types::is_expr(self.kind(*c)) || self.kind(*c) == AssignPattern)
+                        .collect();
+                    for _ in 0..rep {
+                        positional.extend_from_slice(&unit);
+                    }
+                }
+            } else if let Some(vn) = pending.pop() {
+                if *has_colon {
+                    keyed.push((key_node.take(), *is_default, vn));
+                } else {
+                    positional.push(vn);
                 }
             }
-            _ => idx,
+            pending.clear();
+            *has_colon = false;
+            *is_default = false;
+            *key_node = None;
         };
-        let el = *elems.get(usize::try_from(pos).ok()?)?;
-        match dt {
-            Some(d) => self.eval_typed(el, Ty::of(d, decl_scope), decl_scope, env, depth + 1),
-            None => self.eval(el, decl_scope, env, depth + 1),
+
+        for ch in &t.node(pat.node).children {
+            match *ch {
+                sv_syntax::Child::Token(ti) => {
+                    let tok = &t.tokens[ti as usize];
+                    if tok.kind.is_trivia() {
+                        continue;
+                    }
+                    match &*tok.text {
+                        "'{" | "{" => {}
+                        ":" => {
+                            has_colon = true;
+                            if let Some(kn) = pending.pop() {
+                                key_node = Some(kn);
+                            }
+                        }
+                        "," | "}" => {
+                            flush(
+                                &mut pending,
+                                &mut has_colon,
+                                &mut is_default,
+                                &mut key_node,
+                                &mut positional,
+                                &mut keyed,
+                            );
+                        }
+                        "default" => {
+                            is_default = true;
+                        }
+                        _ => {}
+                    }
+                }
+                sv_syntax::Child::Node(n) => {
+                    if t.kind(n) != Attribute {
+                        pending.push(NodeRef { tree: pat.tree, node: n });
+                    }
+                }
+            }
         }
+        flush(&mut pending, &mut has_colon, &mut is_default, &mut key_node, &mut positional, &mut keyed);
+
+        if !keyed.is_empty() {
+            if !positional.is_empty() {
+                return None;
+            }
+            let mut default_val: Option<NodeRef> = None;
+            for (kn_opt, is_def, vn) in keyed {
+                if is_def {
+                    default_val = Some(vn);
+                } else if let Some(kn) = kn_opt {
+                    if let Some(kcv) = self.eval(kn, scope, env, depth + 1).filter(|c| c.known()) {
+                        if kcv.i() == sv_idx {
+                            return Some(vn);
+                        }
+                    }
+                }
+            }
+            return default_val;
+        }
+        positional.get(pos).copied()
     }
 
     /// The Declarator of a constant in a scope.

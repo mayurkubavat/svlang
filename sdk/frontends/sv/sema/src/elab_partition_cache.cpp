@@ -104,6 +104,9 @@ void MixStructField(uint64_t& seed, const ResolvedStructField& sf) noexcept {
 void MixResolvedType(uint64_t& seed, const ResolvedType& rt) noexcept {
   MixU64(seed, static_cast<uint64_t>(rt.kind));
   MixU64(seed, static_cast<uint64_t>(rt.net_kind));
+  MixU64(seed, static_cast<uint64_t>(rt.drive_strength.strength0));
+  MixU64(seed, static_cast<uint64_t>(rt.drive_strength.strength1));
+  MixU64(seed, static_cast<uint64_t>(rt.charge_strength));
   MixU64(seed, rt.width);
   MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(rt.msb)));
   MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(rt.lsb)));
@@ -197,6 +200,9 @@ struct AstHasher {
     MixU64(seed, 0xD701ULL);
     MixU64(seed, static_cast<uint64_t>(dt.kind));
     MixU64(seed, static_cast<uint64_t>(dt.net_kind));
+    MixU64(seed, static_cast<uint64_t>(dt.drive_strength.strength0));
+    MixU64(seed, static_cast<uint64_t>(dt.drive_strength.strength1));
+    MixU64(seed, static_cast<uint64_t>(dt.charge_strength));
     MixBool(seed, dt.is_packed);
     MixBool(seed, dt.is_signed);
     MixBool(seed, dt.explicit_unsigned);
@@ -767,6 +773,25 @@ struct AstHasher {
           } else if constexpr (std::is_same_v<T, DefaultDisableIffDecl>) {
             HashExpr(n.cond.get());
           } else if constexpr (std::is_same_v<T, SpecifyBlockDecl>) {
+            MixU64(seed, n.specparams.size());
+            for (const SpecparamDecl& sp : n.specparams) {
+              MixStr(seed, sp.name);
+              MixStr(seed, sp.value_text);
+            }
+            MixU64(seed, n.paths.size());
+            for (const SpecifyPathDecl& p : n.paths) {
+              MixU64(seed, p.is_full ? 1u : 0u);
+              MixU64(seed, static_cast<uint64_t>(p.edge));
+              MixStr(seed, p.condition);
+              MixStr(seed, p.delays_text);
+            }
+            MixU64(seed, n.pulse_styles.size());
+            for (const PulseStyleDecl& ps : n.pulse_styles) {
+              MixU64(seed, static_cast<uint64_t>(ps.kind));
+              for (const std::string& o : ps.outputs) {
+                MixStr(seed, o);
+              }
+            }
             MixU64(seed, n.timing_checks.size());
             for (const TimingCheckDecl& tc : n.timing_checks) {
               MixU64(seed, static_cast<uint64_t>(tc.kind));

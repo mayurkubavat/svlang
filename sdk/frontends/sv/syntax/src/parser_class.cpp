@@ -1012,6 +1012,8 @@ DataType Parser::CloneDataType(const DataType& dt) {
   DataType out;
   out.kind = dt.kind;
   out.net_kind = dt.net_kind;
+  out.drive_strength = dt.drive_strength;
+  out.charge_strength = dt.charge_strength;
   out.is_packed = dt.is_packed;
   out.is_signed = dt.is_signed;
   out.explicit_unsigned = dt.explicit_unsigned;

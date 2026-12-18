@@ -16,9 +16,11 @@ use super::packed::Ty;
 use super::types::CVal;
 use super::*;
 use crate::elab_ir::{
-    ArrayPortMode, ArrayPortSlice, CheckerEventBinding, CheckerUntypedBinding, ElabItem, ElabItemKind,
-    ElaboratedDesign, Instance as DesignInstance, InstanceId, PackageScope, PortBinding, PortConn, PortDir, RtlType,
-    Symbol as DesignSymbol, SymbolId, SymbolKind, Timescale, UdpDef, UdpInputSym, UdpOutSym, UdpRow,
+    ArrayPortMode, ArrayPortSlice, ChargeStrength, CheckerEventBinding, CheckerUntypedBinding, DriveStrength,
+    DriveStrengthPair, ElabItem, ElabItemKind, ElaboratedDesign, GateInstInfo, GateKind, Instance as DesignInstance,
+    InstanceId, NetAliasInfo, PackageScope, PortBinding, PortConn, PortDir, PulseStyleInfo, PulseStyleKind, RtlType,
+    SpecifyBlockInfo, SpecifyEdge, SpecifyPathInfo, SpecifyPathKind, SpecparamInfo, Symbol as DesignSymbol, SymbolId,
+    SymbolKind, Timescale, TimingCheckInfo, TimingCheckKind, UdpDef, UdpInputSym, UdpOutSym, UdpRow,
 };
 
 /// Instances deeper than this are not elaborated (recursive designs).
@@ -895,6 +897,9 @@ impl<'b, 't> Elab<'b, 't> {
     }
 
     fn eval_init(&self, init: NodeRef, dt: Option<NodeRef>, ty: &RtlType, scope: usize, vals: &Vals) -> Option<CVal> {
+        if !ty.is_packed() {
+            return None;
+        }
         let b = self.b;
         let env = self.env();
         *b.inst.borrow_mut() = vals.clone();
@@ -1466,6 +1471,11 @@ impl<'b, 't> Elab<'b, 't> {
                 items: Vec::new(),
                 subroutines: Vec::new(),
                 children: Vec::new(),
+                net_strengths: HashMap::default(),
+                charge_strengths: HashMap::default(),
+                gate_insts: Vec::new(),
+                net_aliases: Vec::new(),
+                specify_blocks: Vec::new(),
                 loc,
                 sym_by_rel: HashMap::default(),
             });
@@ -2176,6 +2186,7 @@ impl<'b, 't> Elab<'b, 't> {
         if is_cg_var {
             return;
         }
+        let (net_drive_strength, net_charge_strength) = Self::extract_strengths_from_toks(&own);
         for d in b.children(c).into_iter().filter(|d| b.kind(*d) == Declarator) {
             let Some((name, _)) = b.name_of(d) else { continue };
             if gen_prefix.is_empty()
@@ -2197,7 +2208,16 @@ impl<'b, 't> Elab<'b, 't> {
                 (None, Some(unt)) => SymbolKind::Net { net_type: unt.to_string() },
                 (None, None) => SymbolKind::Var,
             };
-            self.add_symbol(&name, &gen_prefix, kind, ty, pbounds, d, init, cval);
+            if let Some(sid) = self.add_symbol(&name, &gen_prefix, kind, ty, pbounds, d, init, cval) {
+                if let Some(&inst_id) = self.design_stack.last() {
+                    if let Some(ds) = net_drive_strength {
+                        self.design.instances[inst_id.0 as usize].net_strengths.insert(sid, ds);
+                    }
+                    if let Some(cs) = net_charge_strength {
+                        self.design.instances[inst_id.0 as usize].charge_strengths.insert(sid, cs);
+                    }
+                }
+            }
         }
     }
 
@@ -2415,8 +2435,18 @@ impl<'b, 't> Elab<'b, 't> {
                 SequenceDecl => self.push_item(ElabItemKind::SequenceDecl, c, vals),
                 PropertyDecl => self.push_item(ElabItemKind::PropertyDecl, c, vals),
                 LetDecl => self.push_item(ElabItemKind::LetDecl, c, vals),
-                GateInst => self.push_item(ElabItemKind::GateInst, c, vals),
-                NetAlias => self.push_item(ElabItemKind::NetAlias, c, vals),
+                GateInst => {
+                    self.push_item(ElabItemKind::GateInst, c, vals);
+                    self.record_gate_inst(c);
+                }
+                NetAlias => {
+                    self.push_item(ElabItemKind::NetAlias, c, vals);
+                    self.record_net_alias(c);
+                }
+                SpecifyBlock => {
+                    self.push_item(ElabItemKind::SpecifyBlock, c, vals);
+                    self.record_specify_block(c, scope, vals);
+                }
                 ElabTask => {
                     if self.uninst == 0 {
                         let toks = b.toks_of(c);
@@ -3146,6 +3176,11 @@ impl<'b, 't> Elab<'b, 't> {
                         items: Vec::new(),
                         subroutines: Vec::new(),
                         children: Vec::new(),
+                        net_strengths: HashMap::default(),
+                        charge_strengths: HashMap::default(),
+                        gate_insts: Vec::new(),
+                        net_aliases: Vec::new(),
+                        specify_blocks: Vec::new(),
                         loc,
                         sym_by_rel: HashMap::default(),
                     });
@@ -4388,6 +4423,11 @@ impl<'b, 't> Elab<'b, 't> {
             items: Vec::new(),
             subroutines: Vec::new(),
             children: Vec::new(),
+            net_strengths: HashMap::default(),
+            charge_strengths: HashMap::default(),
+            gate_insts: Vec::new(),
+            net_aliases: Vec::new(),
+            specify_blocks: Vec::new(),
             loc,
             sym_by_rel: HashMap::default(),
         });
@@ -4657,6 +4697,290 @@ impl<'b, 't> Elab<'b, 't> {
                 self.design.instances[inst_id.0 as usize].ports.push(sid);
             }
         }
+    }
+
+    fn extract_strengths_from_toks(own: &[&str]) -> (Option<DriveStrengthPair>, Option<ChargeStrength>) {
+        let mut drive: Option<DriveStrengthPair> = None;
+        let mut charge: Option<ChargeStrength> = None;
+        let mut i = 0;
+        while i < own.len() {
+            if own[i] == "(" {
+                if let Some(first) = own.get(i + 1) {
+                    if let Some(cs) = ChargeStrength::from_kw(first) {
+                        if own.get(i + 2) == Some(&")") {
+                            charge = Some(cs);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    if let Some(d1) = DriveStrength::from_kw(first) {
+                        let mut pair = DriveStrengthPair::default();
+                        if d1.is_strength0() {
+                            pair.strength0 = Some(d1);
+                        } else {
+                            pair.strength1 = Some(d1);
+                        }
+                        if own.get(i + 2) == Some(&",") {
+                            if let Some(d2) = own.get(i + 3).and_then(|s| DriveStrength::from_kw(s)) {
+                                if d2.is_strength0() {
+                                    pair.strength0 = Some(d2);
+                                } else {
+                                    pair.strength1 = Some(d2);
+                                }
+                                drive = Some(pair);
+                                i += 5;
+                                continue;
+                            }
+                        } else if own.get(i + 2) == Some(&")") {
+                            drive = Some(pair);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        (drive, charge)
+    }
+
+    fn record_gate_inst(&mut self, c: NodeRef) {
+        if self.uninst > 0 {
+            return;
+        }
+        let Some(&inst_id) = self.design_stack.last() else { return };
+        let b = self.b;
+        let own = b.own_tokens(c);
+        let Some(kind) = own.first().copied().and_then(GateKind::from_kw) else { return };
+        let (strength, _) = Self::extract_strengths_from_toks(&own);
+        let t = b.tree(c);
+        for inst_node in b.children(c).into_iter().filter(|k| b.kind(*k) == Instance) {
+            let instance_name = b.name_of(inst_node).map(|(n, _)| n);
+            let terminal_count = t
+                .child(inst_node.node, ArgList)
+                .map(|al| t.children(al).filter(|&a| t.kind(a) != Attribute).count())
+                .unwrap_or(0);
+            let loc = self.loc_of(inst_node);
+            self.design.instances[inst_id.0 as usize].gate_insts.push(GateInstInfo {
+                kind,
+                strength,
+                instance_name,
+                terminal_count,
+                loc,
+            });
+        }
+    }
+
+    fn record_net_alias(&mut self, c: NodeRef) {
+        if self.uninst > 0 {
+            return;
+        }
+        let Some(&inst_id) = self.design_stack.last() else { return };
+        let b = self.b;
+        let t = b.tree(c);
+        let nets: Vec<String> = b
+            .children(c)
+            .into_iter()
+            .filter(|k| b.kind(*k) != Attribute)
+            .map(|k| t.bare_text(k.node).trim().to_string())
+            .collect();
+        let loc = self.loc_of(c);
+        self.design.instances[inst_id.0 as usize].net_aliases.push(NetAliasInfo { nets, loc });
+    }
+
+    fn record_specify_block(&mut self, c: NodeRef, scope: usize, vals: &Vals) {
+        if self.uninst > 0 {
+            return;
+        }
+        let Some(&inst_id) = self.design_stack.last() else { return };
+        let b = self.b;
+        let t = b.tree(c);
+        let env = self.env();
+        let mut blk = SpecifyBlockInfo {
+            specparams: Vec::new(),
+            paths: Vec::new(),
+            pulse_styles: Vec::new(),
+            timing_checks: Vec::new(),
+            loc: self.loc_of(c),
+        };
+        for item in b.children(c) {
+            match b.kind(item) {
+                SpecparamDecl => {
+                    for decl in b.children(item).into_iter().filter(|d| b.kind(*d) == Declarator) {
+                        let Some((name, _)) = b.name_of(decl) else { continue };
+                        let is_pathpulse = name.starts_with("PATHPULSE$");
+                        let raw_decl = t.bare_text(decl.node);
+                        let value_text =
+                            raw_decl.split_once('=').map(|(_, r)| r.trim().to_string()).unwrap_or_default();
+                        let val_node = b.children(decl).into_iter().find(|k| !matches!(b.kind(*k), Name | Dim));
+                        let cval = if !is_pathpulse {
+                            *b.inst.borrow_mut() = vals.clone();
+                            let v = val_node.and_then(|vn| b.eval(vn, scope, &env, 0));
+                            *b.inst.borrow_mut() = Vals::default();
+                            v
+                        } else {
+                            None
+                        };
+                        blk.specparams.push(SpecparamInfo {
+                            name,
+                            is_pathpulse,
+                            value_text,
+                            cval,
+                            loc: self.loc_of(decl),
+                        });
+                    }
+                }
+                PathDecl => {
+                    let own = b.own_tokens(item);
+                    let is_ifnone = own.first() == Some(&"ifnone");
+                    let condition = if own.first() == Some(&"if") {
+                        b.children(item)
+                            .into_iter()
+                            .find(|k| !matches!(b.kind(*k), PathSpec | PathDelays | Attribute))
+                            .map(|k| t.bare_text(k.node).trim().to_string())
+                    } else {
+                        None
+                    };
+                    let mut kind = SpecifyPathKind::Parallel;
+                    let mut edge = SpecifyEdge::None;
+                    let mut sources = Vec::new();
+                    let mut dests = Vec::new();
+                    let mut polarity: Option<String> = None;
+                    if let Some(ps) = b.child(item, PathSpec) {
+                        let ps_own = b.own_tokens(ps);
+                        if ps_own.contains(&"*>") {
+                            kind = SpecifyPathKind::Full;
+                        }
+                        if ps_own.contains(&"posedge") {
+                            edge = SpecifyEdge::Posedge;
+                        } else if ps_own.contains(&"negedge") {
+                            edge = SpecifyEdge::Negedge;
+                        } else if ps_own.contains(&"edge") {
+                            edge = SpecifyEdge::Edge;
+                        }
+                        let mut seen_arrow = false;
+                        let mut seen_pol = false;
+                        for ch in &t.node(ps.node).children {
+                            match *ch {
+                                sv_syntax::Child::Token(ti) => {
+                                    let txt = &*t.tokens[ti as usize].text;
+                                    if matches!(txt, "=>" | "*>" | ">") {
+                                        seen_arrow = true;
+                                    } else if seen_arrow && matches!(txt, "+:" | "-:" | ":") {
+                                        seen_pol = true;
+                                        polarity = Some(txt.to_string());
+                                    }
+                                }
+                                sv_syntax::Child::Node(cn) if t.kind(cn) != Attribute => {
+                                    let txt = t.bare_text(cn).trim().to_string();
+                                    if !seen_arrow {
+                                        sources.push(txt);
+                                    } else if seen_pol {
+                                        if let Some(p) = polarity.as_mut() {
+                                            p.push(' ');
+                                            p.push_str(&txt);
+                                        }
+                                    } else {
+                                        dests.push(txt);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let delays_text =
+                        b.child(item, PathDelays).map(|d| t.bare_text(d.node).trim().to_string()).unwrap_or_default();
+                    blk.paths.push(SpecifyPathInfo {
+                        kind,
+                        edge,
+                        condition,
+                        is_ifnone,
+                        sources,
+                        dests,
+                        polarity,
+                        delays_text,
+                        loc: self.loc_of(item),
+                    });
+                }
+                SpecifyOther => {
+                    let toks = b.toks_of(item);
+                    let pk = match toks.first().copied() {
+                        Some("pulsestyle_onevent") => Some(PulseStyleKind::Onevent),
+                        Some("pulsestyle_ondetect") => Some(PulseStyleKind::Ondetect),
+                        Some("showcancelled") => Some(PulseStyleKind::Showcancelled),
+                        Some("noshowcancelled") => Some(PulseStyleKind::Noshowcancelled),
+                        _ => None,
+                    };
+                    if let Some(kind) = pk {
+                        let outputs: Vec<String> = toks
+                            .iter()
+                            .skip(1)
+                            .copied()
+                            .filter(|&tk| !matches!(tk, "," | ";"))
+                            .map(String::from)
+                            .collect();
+                        blk.pulse_styles.push(PulseStyleInfo { kind, outputs, loc: self.loc_of(item) });
+                    }
+                }
+                TimingCheck => {
+                    let own = b.own_tokens(item);
+                    let Some(kind) = own.first().copied().and_then(TimingCheckKind::from_kw) else {
+                        continue;
+                    };
+                    let args_text: Vec<String> = b
+                        .children(item)
+                        .into_iter()
+                        .filter(|k| b.kind(*k) == TimingCheckArg)
+                        .map(|k| t.bare_text(k.node).trim().to_string())
+                        .collect();
+                    let notifier_idx = match kind {
+                        TimingCheckKind::Period => Some(2usize),
+                        TimingCheckKind::Setup
+                        | TimingCheckKind::Hold
+                        | TimingCheckKind::Recovery
+                        | TimingCheckKind::Removal
+                        | TimingCheckKind::Width
+                        | TimingCheckKind::Skew
+                        | TimingCheckKind::Timeskew => Some(3usize),
+                        TimingCheckKind::Setuphold | TimingCheckKind::Recrem | TimingCheckKind::Fullskew => {
+                            Some(4usize)
+                        }
+                        TimingCheckKind::Nochange => Some(4usize),
+                    };
+                    let notifier = notifier_idx
+                        .and_then(|idx| args_text.get(idx))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let limit_indices: &[usize] = match kind {
+                        TimingCheckKind::Period => &[1],
+                        TimingCheckKind::Width => &[1, 2],
+                        TimingCheckKind::Setup
+                        | TimingCheckKind::Hold
+                        | TimingCheckKind::Recovery
+                        | TimingCheckKind::Removal
+                        | TimingCheckKind::Skew
+                        | TimingCheckKind::Timeskew => &[2],
+                        TimingCheckKind::Setuphold
+                        | TimingCheckKind::Recrem
+                        | TimingCheckKind::Fullskew
+                        | TimingCheckKind::Nochange => &[2, 3],
+                    };
+                    let has_negative_limit = limit_indices
+                        .iter()
+                        .filter_map(|&idx| args_text.get(idx))
+                        .any(|s| s.trim_start().starts_with('-'));
+                    blk.timing_checks.push(TimingCheckInfo {
+                        kind,
+                        args_text,
+                        notifier,
+                        has_negative_limit,
+                        loc: self.loc_of(item),
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.design.instances[inst_id.0 as usize].specify_blocks.push(blk);
     }
 }
 

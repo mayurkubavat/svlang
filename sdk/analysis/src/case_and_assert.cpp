@@ -1393,6 +1393,8 @@ void CollectClockedProcSpans(const ProcessDecl& proc, std::vector<ClockedProcSpa
     case SvaSeqExpr::Kind::kOr:
       return SeqExprHasNamedClock(seq->lhs.get(), decls, visited, depth + 1u) ||
              SeqExprHasNamedClock(seq->rhs.get(), decls, visited, depth + 1u);
+    case SvaSeqExpr::Kind::kClocked:
+      return true;
   }
   return false;
 }
@@ -1433,6 +1435,8 @@ void CollectClockedProcSpans(const ProcessDecl& proc, std::vector<ClockedProcSpa
     case SvaPropExpr::Kind::kSUntilWith:
       return PropAstHasNamedClock(prop->lhs.get(), decls, visited, depth + 1u) ||
              PropAstHasNamedClock(prop->rhs.get(), decls, visited, depth + 1u);
+    case SvaPropExpr::Kind::kClocked:
+      return true;
   }
   return false;
 }

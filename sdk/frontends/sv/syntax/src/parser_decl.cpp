@@ -255,7 +255,9 @@ Status Parser::ParseDpiDecl(std::vector<ModuleItem>& items, bool is_export) {
 
 Status Parser::ParseContinuousAssign(std::vector<ModuleItem>& items) {
   const Token kw = Advance();  // 'assign'
-  SV_RETURN_IF_ERROR(TrySkipDriveStrength());
+  DriveStrengthSpec drive_str{};
+  ChargeStrength ignored_charge = ChargeStrength::kNone;
+  SV_RETURN_IF_ERROR(TryParseStrength(drive_str, ignored_charge));
   ExprPtr delay;
   if (Match(TokenKind::kHash)) {
     SV_ASSIGN_OR_RETURN(delay, ParseDelayExpr());
@@ -268,6 +270,7 @@ Status Parser::ParseContinuousAssign(std::vector<ModuleItem>& items) {
         .node = ContinuousAssignDecl{.lhs = std::move(lhs),
                                      .rhs = std::move(rhs),
                                      .delay = std::move(delay),
+                                     .drive_strength = drive_str,
                                      .loc = kw.loc},
         .loc = kw.loc,
     });
@@ -313,7 +316,9 @@ Status Parser::ParseGateInstDecl(std::vector<ModuleItem>& items) {
   const Token kw = Advance();
   const GateKind gk = TokenToGateKind(kw.kind);
   // Optional drive strength `(strong0, weak1)` and/or delay `#(rise, fall, turnoff)`.
-  SV_RETURN_IF_ERROR(TrySkipDriveStrength());
+  DriveStrengthSpec drive_str{};
+  ChargeStrength ignored_charge = ChargeStrength::kNone;
+  SV_RETURN_IF_ERROR(TryParseStrength(drive_str, ignored_charge));
   if (Match(TokenKind::kHash)) {
     SV_ASSIGN_OR_RETURN(ExprPtr ignored_delay, ParseDelayExpr());
     (void)ignored_delay;
@@ -321,6 +326,7 @@ Status Parser::ParseGateInstDecl(std::vector<ModuleItem>& items) {
   do {
     GateInstDecl g;
     g.kind = gk;
+    g.drive_strength = drive_str;
     g.primitive_kw = kw.text;
     g.loc = kw.loc;
     if (Check(TokenKind::kIdent)) {
@@ -651,7 +657,9 @@ Result<DataType> Parser::ParseDataType() {
     const SourceLoc net_loc = Peek().loc;
     const NetKind nk = TokenToNetKind(Advance().kind);
     // Optional net drive/charge strength `(strong0, weak1)` / `(small)` (IEEE 1800 §6.7 / §10.3).
-    SV_RETURN_IF_ERROR(TrySkipDriveStrength());
+    DriveStrengthSpec net_drive{};
+    ChargeStrength net_charge = ChargeStrength::kNone;
+    SV_RETURN_IF_ERROR(TryParseStrength(net_drive, net_charge));
     // Optional `scalared` / `vectored` qualifier (IEEE 1800 §6.9.2).
     if (CheckIdentKw("scalared") || CheckIdentKw("vectored")) {
       Advance();
@@ -669,9 +677,13 @@ Result<DataType> Parser::ParseDataType() {
     if (has_explicit_dtype) {
       SV_ASSIGN_OR_RETURN(dt, ParseDataType());
       dt.net_kind = nk;
+      dt.drive_strength = net_drive;
+      dt.charge_strength = net_charge;
       dt.loc = net_loc;
     } else {
       dt.net_kind = nk;
+      dt.drive_strength = net_drive;
+      dt.charge_strength = net_charge;
       dt.loc = net_loc;
       ParseOptionalSigning(dt);
       if (CheckIdentKw("scalared") || CheckIdentKw("vectored")) {

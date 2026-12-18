@@ -771,17 +771,98 @@ bool Parser::IsDriveStrengthAhead() const noexcept {
          Peek(4).Is(TokenKind::kRParen);
 }
 
-Status Parser::TrySkipDriveStrength() {
+Status Parser::TryParseStrength(DriveStrengthSpec& drive_out, ChargeStrength& charge_out) {
   if (!IsDriveStrengthAhead()) {
     return OkStatus();
   }
-  Advance();  // '('
-  Advance();  // first strength
+  const SourceLoc sloc = Advance().loc;  // '('
+  auto classify_drive = [](const Token& tok) noexcept -> DriveStrength {
+    if (tok.Is(TokenKind::kKwSupply0))
+      return DriveStrength::kSupply0;
+    if (tok.Is(TokenKind::kKwSupply1))
+      return DriveStrength::kSupply1;
+    const std::string_view s = tok.text;
+    if (s == "strong0")
+      return DriveStrength::kStrong0;
+    if (s == "pull0")
+      return DriveStrength::kPull0;
+    if (s == "weak0")
+      return DriveStrength::kWeak0;
+    if (s == "highz0")
+      return DriveStrength::kHighz0;
+    if (s == "strong1")
+      return DriveStrength::kStrong1;
+    if (s == "pull1")
+      return DriveStrength::kPull1;
+    if (s == "weak1")
+      return DriveStrength::kWeak1;
+    if (s == "highz1")
+      return DriveStrength::kHighz1;
+    return DriveStrength::kNone;
+  };
+  auto is_s0 = [](DriveStrength ds) noexcept -> bool {
+    return ds == DriveStrength::kSupply0 || ds == DriveStrength::kStrong0 ||
+           ds == DriveStrength::kPull0 || ds == DriveStrength::kWeak0 ||
+           ds == DriveStrength::kHighz0;
+  };
+  auto classify_charge = [](const Token& tok) noexcept -> ChargeStrength {
+    if (tok.text == "small")
+      return ChargeStrength::kSmall;
+    if (tok.text == "medium")
+      return ChargeStrength::kMedium;
+    if (tok.text == "large")
+      return ChargeStrength::kLarge;
+    return ChargeStrength::kNone;
+  };
+
+  const Token t1 = Advance();
+  if (const ChargeStrength cs = classify_charge(t1); cs != ChargeStrength::kNone) {
+    charge_out = cs;
+    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')' after charge strength"));
+    return OkStatus();
+  }
+  const DriveStrength d1 = classify_drive(t1);
+  if (d1 != DriveStrength::kNone) {
+    if (is_s0(d1)) {
+      drive_out.strength0 = d1;
+    } else {
+      drive_out.strength1 = d1;
+    }
+  }
   if (Match(TokenKind::kComma)) {
-    Advance();  // second strength
+    const Token t2 = Advance();
+    const DriveStrength d2 = classify_drive(t2);
+    if (d1 != DriveStrength::kNone && d2 != DriveStrength::kNone) {
+      if (is_s0(d1) == is_s0(d2)) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kCompile,
+            sv::Format("drive strength pair '({}, {})' must specify one 0-strength and one "
+                       "1-strength (IEEE 1800-2023 §28.11)",
+                       t1.text, t2.text),
+            sloc));
+      }
+      if ((d1 == DriveStrength::kHighz0 && d2 == DriveStrength::kHighz1) ||
+          (d1 == DriveStrength::kHighz1 && d2 == DriveStrength::kHighz0)) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kCompile,
+            "drive strength pair cannot specify both 'highz0' and 'highz1' (IEEE 1800-2023 §28.11)",
+            sloc));
+      }
+      if (is_s0(d2)) {
+        drive_out.strength0 = d2;
+      } else {
+        drive_out.strength1 = d2;
+      }
+    }
   }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')' after drive strength"));
   return OkStatus();
+}
+
+Status Parser::TrySkipDriveStrength() {
+  DriveStrengthSpec d{};
+  ChargeStrength c = ChargeStrength::kNone;
+  return TryParseStrength(d, c);
 }
 
 bool Parser::IsSwitchOrPullPrimitiveAhead() const noexcept {
@@ -801,7 +882,9 @@ Status Parser::ParseSwitchOrPullInstDecl(std::vector<ModuleItem>& items) {
              kw.text == "rtran" || kw.text == "rtranif0" || kw.text == "rtranif1") {
     gk = GateKind::kSwitchBidi;
   }
-  SV_RETURN_IF_ERROR(TrySkipDriveStrength());
+  DriveStrengthSpec drive_str{};
+  ChargeStrength ignored_charge = ChargeStrength::kNone;
+  SV_RETURN_IF_ERROR(TryParseStrength(drive_str, ignored_charge));
   if (Match(TokenKind::kHash)) {
     SV_ASSIGN_OR_RETURN(ExprPtr ignored_delay, ParseDelayExpr());
     (void)ignored_delay;
@@ -809,6 +892,7 @@ Status Parser::ParseSwitchOrPullInstDecl(std::vector<ModuleItem>& items) {
   do {
     GateInstDecl g;
     g.kind = gk;
+    g.drive_strength = drive_str;
     g.primitive_kw = kw.text;
     g.loc = kw.loc;
     if (Check(TokenKind::kIdent)) {

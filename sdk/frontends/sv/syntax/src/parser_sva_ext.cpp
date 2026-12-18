@@ -371,8 +371,13 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqAtom() {
   if (Match(TokenKind::kAt)) {
     // IEEE 1800-2023 §16.13 multi-clock sequence expression `@(event) seq`.
     SV_ASSIGN_OR_RETURN(EventControl ev, ParseEventControl());
-    (void)ev;
-    return ParseSvaSeqAtom();
+    SV_ASSIGN_OR_RETURN(SvaSeqExprPtr inner, ParseSvaSeqAtom());
+    auto clk_node = std::make_unique<SvaSeqExpr>();
+    clk_node->kind = SvaSeqExpr::Kind::kClocked;
+    clk_node->clock_event = std::move(ev);
+    clk_node->lhs = std::move(inner);
+    clk_node->loc = loc;
+    return clk_node;
   }
   if (Check(TokenKind::kLParen)) {
     const size_t saved_pos = pos_;
@@ -380,6 +385,7 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqAtom() {
     auto inner_res = ParseSvaSeqExpr();
     if (inner_res.has_value()) {
       std::vector<SvaLocalAssignAst> match_items;
+      std::vector<ExprPtr> match_calls;
       bool match_err = false;
       bool saw_match_item = false;
       while (Match(TokenKind::kComma)) {
@@ -395,6 +401,7 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqAtom() {
             match_err = true;
             break;
           }
+          match_calls.push_back(std::move(*call_r));
           continue;
         }
         // Prefix `++v` / `--v` match item.
@@ -457,11 +464,12 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqAtom() {
       if (!match_err && Match(TokenKind::kRParen)) {
         const bool is_complex_seq = saw_match_item || (*inner_res)->kind != SvaSeqExpr::Kind::kBool;
         if (is_complex_seq || !IsExprContinuationAfterParen(Peek(), Peek(1))) {
-          if (!match_items.empty()) {
+          if (!match_items.empty() || !match_calls.empty()) {
             auto mi = std::make_unique<SvaSeqExpr>();
             mi->kind = SvaSeqExpr::Kind::kMatchItem;
             mi->lhs = std::move(*inner_res);
             mi->match_items = std::move(match_items);
+            mi->match_calls = std::move(match_calls);
             mi->loc = loc;
             return mi;
           }
@@ -486,7 +494,6 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropExpr() {
   if (Match(TokenKind::kAt)) {
     // IEEE 1800-2023 §16.13 multi-clock property (`@(posedge c1) a |=> @(negedge c2) b`).
     SV_ASSIGN_OR_RETURN(EventControl ev, ParseEventControl());
-    (void)ev;
     if (Check(TokenKind::kKwDisable) && Peek(1).Is(TokenKind::kKwIff)) {
       Advance();
       Advance();
@@ -495,7 +502,13 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropExpr() {
       (void)dis;
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     }
-    return ParseSvaPropExpr();
+    SV_ASSIGN_OR_RETURN(SvaPropExprPtr inner, ParseSvaPropExpr());
+    auto p = std::make_unique<SvaPropExpr>();
+    p->kind = SvaPropExpr::Kind::kClocked;
+    p->clock_event = std::move(ev);
+    p->lhs = std::move(inner);
+    p->loc = loc;
+    return p;
   }
 
   if (CheckIdentKw("accept_on") || CheckIdentKw("reject_on") || CheckIdentKw("sync_accept_on") ||

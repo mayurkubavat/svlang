@@ -45,9 +45,11 @@ use sv_source::{Dialect, FileList, ProcessEnv};
 
 pub use crate::bigint::Int;
 pub use crate::elab_ir::{
-    ArrayPortMode, ArrayPortSlice, ElabItem, ElabItemKind, ElaboratedDesign, FieldDefault, Instance, InstanceId,
-    PackageScope, PackedField, PortBinding, PortConn, PortDir, RtlType, ScopeNode, ScopeSignal, Symbol, SymbolId,
-    SymbolKind, Timescale,
+    ArrayPortMode, ArrayPortSlice, ChargeStrength, DriveStrength, DriveStrengthPair, ElabItem, ElabItemKind,
+    ElaboratedDesign, FieldDefault, GateInstInfo, GateKind, Instance, InstanceId, NetAliasInfo, PackageScope,
+    PackedField, PortBinding, PortConn, PortDir, PulseStyleInfo, PulseStyleKind, RtlType, ScopeNode, ScopeSignal,
+    SpecifyBlockInfo, SpecifyEdge, SpecifyPathInfo, SpecifyPathKind, SpecparamInfo, Symbol, SymbolId, SymbolKind,
+    Timescale, TimingCheckInfo, TimingCheckKind, UdpDef, UdpInputSym, UdpOutSym, UdpRow,
 };
 pub use crate::expr::{
     BinaryOp, BoundExpr, ExprArena, ExprBinder, ExprDiag, ExprId, ExprKind, InsideItem, LocalBinding, LocalId,
@@ -64,6 +66,7 @@ pub use crate::model::{
 };
 pub use crate::sva_ir::{
     BoundProperty, CycleBound, CycleRange, PropExpr, PropKind, RepeatKind, SeqExpr, SvaBinder, SvaClock, SvaEdge,
+    SvaMatchCall,
 };
 pub use crate::types::{BitState, CVal};
 use sv_syntax::{NodeId, Options, SyntaxKind, Tree};
@@ -2342,8 +2345,11 @@ impl<'t> Builder<'t> {
                 self.resolve_env(d, s, env, depth + 1)
             }
             None => {
+                if matches!(path.as_slice(), ["process", "state"] | ["std", "process", "state"]) {
+                    return TypeInfo { resolved: Resolved::Std("process::state"), shape: TypeShape::Other, ..other };
+                }
                 let name = if path.len() == 2 && path[0] == "std" { path[1] } else { path[0] };
-                match (path.len() == 1 || path[0] == "std", name) {
+                match (path.len() == 1 || (path.len() == 2 && path[0] == "std"), name) {
                     (true, "process") => TypeInfo { resolved: Resolved::Std("process"), ..other },
                     (true, "semaphore") => TypeInfo { resolved: Resolved::Std("semaphore"), ..other },
                     (true, "mailbox") => TypeInfo { resolved: Resolved::Std("mailbox"), ..other },

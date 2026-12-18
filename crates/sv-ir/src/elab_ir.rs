@@ -425,6 +425,374 @@ pub enum ElabItemKind {
     UdpInst,
     /// `alias a = b;`
     NetAlias,
+    /// `specify ... endspecify` timing block (IEEE 1800-2023 Clauses 30-31).
+    SpecifyBlock,
+}
+
+/// IEEE 1800-2023 §28.11 drive strength level (8-level strength lattice for 0 and 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DriveStrength {
+    /// `supply0`
+    Supply0,
+    /// `strong0`
+    Strong0,
+    /// `pull0`
+    Pull0,
+    /// `weak0`
+    Weak0,
+    /// `highz0`
+    Highz0,
+    /// `supply1`
+    Supply1,
+    /// `strong1`
+    Strong1,
+    /// `pull1`
+    Pull1,
+    /// `weak1`
+    Weak1,
+    /// `highz1`
+    Highz1,
+}
+
+impl DriveStrength {
+    /// Parses a SystemVerilog drive strength keyword (`"strong0"`, `"weak1"`, etc.).
+    pub fn from_kw(s: &str) -> Option<Self> {
+        match s {
+            "supply0" => Some(Self::Supply0),
+            "strong0" => Some(Self::Strong0),
+            "pull0" => Some(Self::Pull0),
+            "weak0" => Some(Self::Weak0),
+            "highz0" => Some(Self::Highz0),
+            "supply1" => Some(Self::Supply1),
+            "strong1" => Some(Self::Strong1),
+            "pull1" => Some(Self::Pull1),
+            "weak1" => Some(Self::Weak1),
+            "highz1" => Some(Self::Highz1),
+            _ => None,
+        }
+    }
+
+    /// `true` for 0-driving strengths (`supply0`, `strong0`, `pull0`, `weak0`, `highz0`).
+    pub const fn is_strength0(self) -> bool {
+        matches!(self, Self::Supply0 | Self::Strong0 | Self::Pull0 | Self::Weak0 | Self::Highz0)
+    }
+
+    /// `true` for 1-driving strengths (`supply1`, `strong1`, `pull1`, `weak1`, `highz1`).
+    pub const fn is_strength1(self) -> bool {
+        !self.is_strength0()
+    }
+}
+
+/// Paired or single drive strength specification (`(strong0, weak1)` or `(pull1)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct DriveStrengthPair {
+    /// Logic-0 drive strength, if specified.
+    pub strength0: Option<DriveStrength>,
+    /// Logic-1 drive strength, if specified.
+    pub strength1: Option<DriveStrength>,
+}
+
+/// IEEE 1800-2023 §6.6.4 capacitive charge strength on `trireg` nets (`small`, `medium`, `large`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChargeStrength {
+    /// `(small)`
+    Small,
+    /// `(medium)`
+    Medium,
+    /// `(large)`
+    Large,
+}
+
+impl ChargeStrength {
+    /// Parses a SystemVerilog charge strength keyword (`"small"`, `"medium"`, `"large"`).
+    pub fn from_kw(s: &str) -> Option<Self> {
+        match s {
+            "small" => Some(Self::Small),
+            "medium" => Some(Self::Medium),
+            "large" => Some(Self::Large),
+            _ => None,
+        }
+    }
+}
+
+/// IEEE 1800-2023 Clause 28 built-in gate and switch primitive kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GateKind {
+    /// `and`
+    And,
+    /// `nand`
+    Nand,
+    /// `or`
+    Or,
+    /// `nor`
+    Nor,
+    /// `xor`
+    Xor,
+    /// `xnor`
+    Xnor,
+    /// `buf`
+    Buf,
+    /// `not`
+    Not,
+    /// `bufif0`
+    Bufif0,
+    /// `bufif1`
+    Bufif1,
+    /// `notif0`
+    Notif0,
+    /// `notif1`
+    Notif1,
+    /// `nmos`
+    Nmos,
+    /// `pmos`
+    Pmos,
+    /// `rnmos`
+    Rnmos,
+    /// `rpmos`
+    Rpmos,
+    /// `cmos`
+    Cmos,
+    /// `rcmos`
+    Rcmos,
+    /// `tran`
+    Tran,
+    /// `rtran`
+    Rtran,
+    /// `tranif0`
+    Tranif0,
+    /// `tranif1`
+    Tranif1,
+    /// `rtranif0`
+    Rtranif0,
+    /// `rtranif1`
+    Rtranif1,
+    /// `pullup`
+    Pullup,
+    /// `pulldown`
+    Pulldown,
+}
+
+impl GateKind {
+    /// Parses a built-in gate/switch primitive keyword.
+    pub fn from_kw(s: &str) -> Option<Self> {
+        match s {
+            "and" => Some(Self::And),
+            "nand" => Some(Self::Nand),
+            "or" => Some(Self::Or),
+            "nor" => Some(Self::Nor),
+            "xor" => Some(Self::Xor),
+            "xnor" => Some(Self::Xnor),
+            "buf" => Some(Self::Buf),
+            "not" => Some(Self::Not),
+            "bufif0" => Some(Self::Bufif0),
+            "bufif1" => Some(Self::Bufif1),
+            "notif0" => Some(Self::Notif0),
+            "notif1" => Some(Self::Notif1),
+            "nmos" => Some(Self::Nmos),
+            "pmos" => Some(Self::Pmos),
+            "rnmos" => Some(Self::Rnmos),
+            "rpmos" => Some(Self::Rpmos),
+            "cmos" => Some(Self::Cmos),
+            "rcmos" => Some(Self::Rcmos),
+            "tran" => Some(Self::Tran),
+            "rtran" => Some(Self::Rtran),
+            "tranif0" => Some(Self::Tranif0),
+            "tranif1" => Some(Self::Tranif1),
+            "rtranif0" => Some(Self::Rtranif0),
+            "rtranif1" => Some(Self::Rtranif1),
+            "pullup" => Some(Self::Pullup),
+            "pulldown" => Some(Self::Pulldown),
+            _ => None,
+        }
+    }
+}
+
+/// Elaborated built-in gate or switch primitive instantiation (IEEE 1800-2023 Clause 28).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GateInstInfo {
+    /// Gate or switch primitive kind.
+    pub kind: GateKind,
+    /// Optional drive strength `(strength0, strength1)`.
+    pub strength: Option<DriveStrengthPair>,
+    /// Optional instance identifier.
+    pub instance_name: Option<String>,
+    /// Number of connected terminal expressions.
+    pub terminal_count: usize,
+    /// Source location.
+    pub loc: Loc,
+}
+
+/// Elaborated net `alias` declaration (`alias a = b = c;`, IEEE 1800-2023 §10.11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetAliasInfo {
+    /// Aliased net lvalue expressions (in declaration order).
+    pub nets: Vec<String>,
+    /// Source location.
+    pub loc: Loc,
+}
+
+/// Elaborated `specparam` or `PATHPULSE$` declaration inside a `specify` block (IEEE 1800-2023 §30.5/§30.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecparamInfo {
+    /// Parameter name (e.g. `"t_pd"`, `"PATHPULSE$a$y"`, `"PATHPULSE$"`).
+    pub name: String,
+    /// `true` when `name` begins with `"PATHPULSE$"`.
+    pub is_pathpulse: bool,
+    /// Raw RHS value text (including min:typ:max or `(reject, error)`).
+    pub value_text: String,
+    /// Evaluated constant value when representable as a scalar constant.
+    pub cval: Option<CVal>,
+    /// Source location.
+    pub loc: Loc,
+}
+
+/// Module path connection topology (`=>` parallel vs `*>` full, IEEE 1800-2023 §30.4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SpecifyPathKind {
+    /// Parallel connection `=>`.
+    Parallel,
+    /// Full connection `*>`.
+    Full,
+}
+
+/// Edge qualifier on an edge-sensitive specify module path (IEEE 1800-2023 §30.4.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SpecifyEdge {
+    /// Level-sensitive (no edge keyword).
+    None,
+    /// `posedge`
+    Posedge,
+    /// `negedge`
+    Negedge,
+    /// `edge`
+    Edge,
+}
+
+/// Elaborated module path declaration inside a `specify` block (IEEE 1800-2023 §30.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecifyPathInfo {
+    /// Parallel (`=>`) vs full (`*>`) connection.
+    pub kind: SpecifyPathKind,
+    /// Edge qualifier (`None`, `Posedge`, `Negedge`, `Edge`).
+    pub edge: SpecifyEdge,
+    /// Optional state-dependent `if (...)` condition text.
+    pub condition: Option<String>,
+    /// `true` for `ifnone` default path declarations.
+    pub is_ifnone: bool,
+    /// Input terminal names.
+    pub sources: Vec<String>,
+    /// Output terminal names.
+    pub dests: Vec<String>,
+    /// Optional edge-sensitive polarity/data-source text (e.g. `"+: d"`).
+    pub polarity: Option<String>,
+    /// Delay expression list text (`(1, 2)` or `1:2:3`).
+    pub delays_text: String,
+    /// Source location.
+    pub loc: Loc,
+}
+
+/// Pulse control directive kind inside a `specify` block (IEEE 1800-2023 §30.7.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PulseStyleKind {
+    /// `pulsestyle_onevent`
+    Onevent,
+    /// `pulsestyle_ondetect`
+    Ondetect,
+    /// `showcancelled`
+    Showcancelled,
+    /// `noshowcancelled`
+    Noshowcancelled,
+}
+
+/// Elaborated `pulsestyle_*` / `showcancelled` directive inside a `specify` block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PulseStyleInfo {
+    /// Directive kind.
+    pub kind: PulseStyleKind,
+    /// Output terminals covered by this directive.
+    pub outputs: Vec<String>,
+    /// Source location.
+    pub loc: Loc,
+}
+
+/// All 12 IEEE 1800-2023 Clause 31 system timing check kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimingCheckKind {
+    /// `$setup`
+    Setup,
+    /// `$hold`
+    Hold,
+    /// `$setuphold`
+    Setuphold,
+    /// `$recovery`
+    Recovery,
+    /// `$removal`
+    Removal,
+    /// `$recrem`
+    Recrem,
+    /// `$width`
+    Width,
+    /// `$period`
+    Period,
+    /// `$skew`
+    Skew,
+    /// `$timeskew`
+    Timeskew,
+    /// `$fullskew`
+    Fullskew,
+    /// `$nochange`
+    Nochange,
+}
+
+impl TimingCheckKind {
+    /// Parses a Clause 31 system timing check name (`"$setup"`, `"$timeskew"`, etc.).
+    pub fn from_kw(s: &str) -> Option<Self> {
+        match s {
+            "$setup" => Some(Self::Setup),
+            "$hold" => Some(Self::Hold),
+            "$setuphold" => Some(Self::Setuphold),
+            "$recovery" => Some(Self::Recovery),
+            "$removal" => Some(Self::Removal),
+            "$recrem" => Some(Self::Recrem),
+            "$width" => Some(Self::Width),
+            "$period" => Some(Self::Period),
+            "$skew" => Some(Self::Skew),
+            "$timeskew" => Some(Self::Timeskew),
+            "$fullskew" => Some(Self::Fullskew),
+            "$nochange" => Some(Self::Nochange),
+            _ => None,
+        }
+    }
+}
+
+/// Elaborated Clause 31 system timing check inside a `specify` block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimingCheckInfo {
+    /// Timing check kind (all 12 IEEE §31 checks).
+    pub kind: TimingCheckKind,
+    /// Positional argument texts in source order (empty string for omitted optional slots).
+    pub args_text: Vec<String>,
+    /// Notifier variable name if present and non-empty.
+    pub notifier: Option<String>,
+    /// `true` when any timing check limit argument begins with unary `'-'` (negative timing limit, §31.9).
+    pub has_negative_limit: bool,
+    /// Source location.
+    pub loc: Loc,
+}
+
+/// Elaborated `specify ... endspecify` block preserving all Clause 30-31 items.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecifyBlockInfo {
+    /// `specparam` and `PATHPULSE$` declarations.
+    pub specparams: Vec<SpecparamInfo>,
+    /// Module path declarations (`=>`, `*>`, conditional, edge-sensitive).
+    pub paths: Vec<SpecifyPathInfo>,
+    /// Pulse control directives (`pulsestyle_onevent`, `pulsestyle_ondetect`, `showcancelled`, `noshowcancelled`).
+    pub pulse_styles: Vec<PulseStyleInfo>,
+    /// System timing checks (`$setup`..`$nochange`).
+    pub timing_checks: Vec<TimingCheckInfo>,
+    /// Source location.
+    pub loc: Loc,
 }
 
 /// Bound event argument on an elaborated `checker` instance (`event clk = $inferred_clock`).
@@ -674,6 +1042,16 @@ pub struct Instance {
     pub subroutines: Vec<(String, String, ElabItemKind, usize, NodeId)>,
     /// Direct child instances in elaboration order.
     pub children: Vec<InstanceId>,
+    /// Drive strengths preserved on nets declared in this instance (`(strong0, weak1)`).
+    pub net_strengths: FxMap<SymbolId, DriveStrengthPair>,
+    /// Charge strengths preserved on `trireg` nets declared in this instance (`(small)`/`(medium)`/`(large)`).
+    pub charge_strengths: FxMap<SymbolId, ChargeStrength>,
+    /// Built-in gate and MOS/passive switch instantiations (IEEE 1800-2023 Clause 28).
+    pub gate_insts: Vec<GateInstInfo>,
+    /// Net `alias` declarations (`alias a = b;`, IEEE 1800-2023 §10.11).
+    pub net_aliases: Vec<NetAliasInfo>,
+    /// `specify ... endspecify` blocks with specparams, module paths, pulse styles, and timing checks (Clauses 30-31).
+    pub specify_blocks: Vec<SpecifyBlockInfo>,
     /// Source location of the instantiation (or module header for tops).
     pub loc: Loc,
     /// Fast lookup from `rel_path` (`"x"` or `"g[0].x"`) to [`SymbolId`].

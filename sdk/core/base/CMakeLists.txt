@@ -6,6 +6,7 @@ add_library(
   src/diagnostic_render.cpp
   src/error.cpp
   src/logic4.cpp
+  src/valsem_oracle.cpp
   src/vfs.cpp
   src/work_pool.cpp)
 
@@ -28,6 +29,7 @@ target_sources(
            include/sv/base/ids.hpp
            include/sv/base/logic4.hpp
            include/sv/base/side_table.hpp
+           include/sv/base/valsem_oracle.hpp
            include/sv/base/vfs.hpp
            include/sv/base/work_pool.hpp)
 

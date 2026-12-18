@@ -344,6 +344,8 @@ TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataT
   ResolvedType& rt = info.type;
   rt.kind = dt.kind;
   rt.net_kind = dt.net_kind;
+  rt.drive_strength = dt.drive_strength;
+  rt.charge_strength = dt.charge_strength;
   rt.is_signed = dt.is_signed;
   rt.type_name = dt.type_name;
   rt.modport_name = dt.modport_name;
@@ -494,6 +496,8 @@ TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataT
           rt = tpit->second;
           if (dt.net_kind != syntax::NetKind::kNone) {
             rt.net_kind = dt.net_kind;
+            rt.drive_strength = dt.drive_strength;
+            rt.charge_strength = dt.charge_strength;
           }
           info.type_name = FormatResolvedType(rt);
           return info;

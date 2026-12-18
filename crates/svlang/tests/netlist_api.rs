@@ -253,7 +253,7 @@ fn driver_add_args_errors_warning_display_and_fail_closed_edges() {
     let multi_top = Compilation::from_source("two.sv", "module a; endmodule\nmodule b; endmodule\n");
     assert!(matches!(multi_top.lower_netlist(&LowerConfig::default()), LowerOutcome::Error(_)));
 
-    // Multi-output `buf` lowers cleanly; switch-level `tran` fails closed as `Unsupported`.
+    // Multi-output `buf` and passive switch `tran` lower cleanly; non-synthesizable delay `always` fails closed as `Unsupported`.
     let gates = Compilation::from_source(
         "gates.sv",
         "module g (input wire a, output wire y1, output wire y2); buf u_b(y1, y2, a); endmodule",
@@ -262,7 +262,10 @@ fn driver_add_args_errors_warning_display_and_fail_closed_edges() {
 
     let sw_gate =
         Compilation::from_source("sw.sv", "module sw (inout wire a, inout wire b); tran u_t(a, b); endmodule");
-    assert!(matches!(sw_gate.lower_netlist(&LowerConfig::default()), LowerOutcome::Unsupported(_)));
+    assert!(matches!(sw_gate.lower_netlist(&LowerConfig::default()), LowerOutcome::Lowered(_)));
+
+    let unsup_always = Compilation::from_source("d.sv", "module d(output reg q); always q = ~q; endmodule");
+    assert!(matches!(unsup_always.lower_netlist(&LowerConfig::default()), LowerOutcome::Unsupported(_)));
 
     // Mixing `=` and `<=` to the same signal in one clocked block -> `LowerOutcome::Error`.
     let mixed = Compilation::from_source(

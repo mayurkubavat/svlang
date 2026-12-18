@@ -723,6 +723,19 @@ impl<'t> Builder<'t> {
             Literal | NameExpr => None,
             ScopedExpr => {
                 let toks = self.toks_of(e);
+                if let Some(val) = match toks.as_slice() {
+                    ["process", "::", k] | ["std", "::", "process", "::", k] => match *k {
+                        "FINISHED" => Some(0i128),
+                        "RUNNING" => Some(1),
+                        "WAITING" => Some(2),
+                        "SUSPENDED" => Some(3),
+                        "KILLED" => Some(4),
+                        _ => None,
+                    },
+                    _ => None,
+                } {
+                    return Some(CVal::new(32, true, val));
+                }
                 if toks.len() == 3 && toks[1] == "::" {
                     let p = *self.packages.get(toks[0])?;
                     return self.const_named(toks[2], p, &Env::default(), depth + 1);
@@ -1297,6 +1310,9 @@ impl<'t> Builder<'t> {
             // it back as written.
             None if path.is_empty() => toks.concat(),
             None => {
+                if matches!(path.as_slice(), ["process", "state"] | ["std", "process", "state"]) {
+                    return "enum{FINISHED=0,RUNNING=1,WAITING=2,SUSPENDED=3,KILLED=4}std::process::state".into();
+                }
                 let name = if path.len() == 2 && path[0] == "std" { path[1] } else { path[0] };
                 match name {
                     "mailbox" | "weak_reference" => {

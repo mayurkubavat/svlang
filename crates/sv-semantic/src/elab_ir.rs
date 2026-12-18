@@ -511,8 +511,27 @@ impl Builder<'_> {
                 _ => {}
             }
         }
-        if matches!(head.as_slice(), ["mailbox"] | ["semaphore"] | ["process"]) {
-            return RtlType::NonSynthesizable(format!("class {}", head[0]));
+        if matches!(head.as_slice(), ["process", "state"] | ["std", "process", "state"]) {
+            return RtlType::Enum {
+                name: alias.or_else(|| Some("std::process::state".into())),
+                width: 32,
+                signed: true,
+                four_state: false,
+                variants: vec![
+                    ("FINISHED".into(), crate::types::CVal::new(32, true, 0)),
+                    ("RUNNING".into(), crate::types::CVal::new(32, true, 1)),
+                    ("WAITING".into(), crate::types::CVal::new(32, true, 2)),
+                    ("SUSPENDED".into(), crate::types::CVal::new(32, true, 3)),
+                    ("KILLED".into(), crate::types::CVal::new(32, true, 4)),
+                ],
+            };
+        }
+        if matches!(
+            head.as_slice(),
+            ["mailbox"] | ["semaphore"] | ["process"] | ["std", "mailbox"] | ["std", "semaphore"] | ["std", "process"]
+        ) {
+            let last = *head.last().unwrap_or(&"");
+            return RtlType::NonSynthesizable(format!("class {last}"));
         }
         let raw_name = self.tree(dt).bare_text(dt.node).trim().to_string();
         RtlType::NonSynthesizable(format!("unknown or unsupported type '{raw_name}'"))

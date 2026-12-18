@@ -442,6 +442,24 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
         } else if constexpr (std::is_same_v<T, StringLiteralExpr>) {
           return ConstValue{node.value};
         } else if constexpr (std::is_same_v<T, IdentExpr>) {
+          // Built-in IEEE 1800-2023 §9.7 `std::process::state` enum literals (`process::FINISHED`,
+          // `std::process::RUNNING`, ...).
+          const bool is_std_process_scope =
+              (node.package_scope == "process" && node.scope_chain.size() <= 1u) ||
+              (node.scope_chain.size() == 2u && node.scope_chain[0].name == "std" &&
+               node.scope_chain[1].name == "process");
+          if (is_std_process_scope) {
+            if (node.name == "FINISHED")
+              return ConstValue{Logic4::FromI64(32u, 0, true)};
+            if (node.name == "RUNNING")
+              return ConstValue{Logic4::FromI64(32u, 1, true)};
+            if (node.name == "WAITING")
+              return ConstValue{Logic4::FromI64(32u, 2, true)};
+            if (node.name == "SUSPENDED")
+              return ConstValue{Logic4::FromI64(32u, 3, true)};
+            if (node.name == "KILLED")
+              return ConstValue{Logic4::FromI64(32u, 4, true)};
+          }
           const ElabScopeEnv* lookup = &env;
           if (!node.package_scope.empty()) {
             const auto pit = pkg_envs.find(node.package_scope);
@@ -1210,6 +1228,8 @@ Result<ResolvedType> ResolveStructOrUnionElab(
   ResolvedType rt;
   rt.kind = dt.kind;
   rt.net_kind = dt.net_kind;
+  rt.drive_strength = dt.drive_strength;
+  rt.charge_strength = dt.charge_strength;
   rt.is_signed = dt.is_signed;
   rt.is_packed = dt.is_packed;
   rt.type_name = dt.type_name;
@@ -1396,6 +1416,8 @@ Result<ResolvedType> ResolveDataTypeElab(
   ResolvedType rt;
   rt.kind = dt.kind;
   rt.net_kind = dt.net_kind;
+  rt.drive_strength = dt.drive_strength;
+  rt.charge_strength = dt.charge_strength;
   rt.is_signed = dt.is_signed;
   rt.type_name = dt.type_name;
   rt.modport_name = dt.modport_name;
@@ -2132,6 +2154,21 @@ ResolvedType InferExprResolvedTypeElab(
           rt.four_state = false;
           return rt;
         } else if constexpr (std::is_same_v<T, IdentExpr>) {
+          const bool is_std_process_scope =
+              (node.package_scope == "process" && node.scope_chain.size() <= 1u) ||
+              (node.scope_chain.size() == 2u && node.scope_chain[0].name == "std" &&
+               node.scope_chain[1].name == "process");
+          if (is_std_process_scope &&
+              (node.name == "FINISHED" || node.name == "RUNNING" || node.name == "WAITING" ||
+               node.name == "SUSPENDED" || node.name == "KILLED")) {
+            ResolvedType rt;
+            rt.kind = BaseTypeKind::kEnum;
+            rt.width = 32u;
+            rt.is_signed = true;
+            rt.four_state = false;
+            rt.type_name = "std::process::state";
+            return rt;
+          }
           const ElabScopeEnv* lookup = &env;
           if (!node.package_scope.empty()) {
             if (const auto pit = pkg_envs.find(node.package_scope); pit != pkg_envs.end()) {

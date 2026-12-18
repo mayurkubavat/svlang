@@ -1152,6 +1152,34 @@ impl<'a> ExprBinder<'a> {
     ) -> Option<ExprId> {
         let t = self.tree(tree_idx);
         let toks: Vec<&str> = t.token_range(node).into_iter().map(|ti| &*t.tokens[ti as usize].text).collect();
+        if let Some(val) = match toks.as_slice() {
+            ["process", "::", k] | ["std", "::", "process", "::", k] => match *k {
+                "FINISHED" => Some(0i128),
+                "RUNNING" => Some(1),
+                "WAITING" => Some(2),
+                "SUSPENDED" => Some(3),
+                "KILLED" => Some(4),
+                _ => None,
+            },
+            _ => None,
+        } {
+            let cv = CVal::new(32, true, val);
+            let ty = RtlType::Enum {
+                name: Some("std::process::state".into()),
+                width: 32,
+                signed: true,
+                four_state: false,
+                variants: vec![
+                    ("FINISHED".into(), CVal::new(32, true, 0)),
+                    ("RUNNING".into(), CVal::new(32, true, 1)),
+                    ("WAITING".into(), CVal::new(32, true, 2)),
+                    ("SUSPENDED".into(), CVal::new(32, true, 3)),
+                    ("KILLED".into(), CVal::new(32, true, 4)),
+                ],
+            };
+            let id = self.arena.alloc(ExprKind::Const(cv.clone()), ty, Some(cv), loc);
+            return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
+        }
         if let [pkg, "::", ident] = toks.as_slice() {
             let clean_ident = ident.strip_prefix('\\').unwrap_or(ident);
             if let Some((cv, ty)) = self.design.resolve_scoped_const(pkg, clean_ident) {
@@ -4747,8 +4775,9 @@ impl<'a> ExprBinder<'a> {
     ) -> Option<Vec<NodeId>> {
         let any_pos = entries.iter().any(|(k, _, _)| k.is_none());
         let any_keyed = entries.iter().any(|(k, _, _)| k.as_deref().is_some_and(|s| s != "default"));
-        if any_pos && any_keyed {
-            self.err(loc, "cannot mix positional and indexed elements in array assignment pattern");
+        let any_default = entries.iter().any(|(k, _, _)| k.as_deref() == Some("default"));
+        if any_pos && (any_keyed || any_default) {
+            self.err(loc, "cannot mix positional and keyed/default elements in array assignment pattern");
             return None;
         }
         if any_pos && entries.iter().all(|(k, _, _)| k.is_none()) && entries.len() > elem_count {
@@ -4779,6 +4808,7 @@ impl<'a> ExprBinder<'a> {
         let lo = left.min(right);
         let hi = left.max(right);
         let mut slots: Vec<Option<NodeId>> = vec![default_node; elem_count];
+        let mut seen_indices: Vec<i128> = Vec::new();
         for (k_opt, k_node, vn) in entries {
             let Some(k) = k_opt else { continue };
             if k == "default" {
@@ -4801,6 +4831,11 @@ impl<'a> ExprBinder<'a> {
                 self.err(loc, format!("array assignment pattern index {sv_idx} out of bounds [{left}:{right}]"));
                 return None;
             }
+            if seen_indices.contains(&sv_idx) {
+                self.err(loc, format!("duplicate index {sv_idx} in array assignment pattern"));
+                return None;
+            }
+            seen_indices.push(sv_idx);
             let pos = (left - sv_idx).unsigned_abs() as usize;
             slots[pos] = Some(*vn);
         }

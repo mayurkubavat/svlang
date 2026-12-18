@@ -225,6 +225,7 @@ Result<CompilationUnit> Parser::ParseCompilationUnitImpl(Timescale timescale) {
       udp.is_primitive = true;
       udp.name = std::move(pname);
       udp.loc = pstart.loc;
+      UdpData udp_data;
       if (Match(TokenKind::kLParen)) {
         if (!Check(TokenKind::kRParen)) {
           PortDir sticky_dir = PortDir::kInput;
@@ -232,8 +233,10 @@ Result<CompilationUnit> Parser::ParseCompilationUnitImpl(Timescale timescale) {
             if (IsDirectionToken(Peek().kind)) {
               sticky_dir = TokenToPortDir(Advance().kind);
             }
-            if (Check(TokenKind::kKwReg) || Check(TokenKind::kKwLogic) ||
-                Check(TokenKind::kKwWire)) {
+            if (Check(TokenKind::kKwReg)) {
+              udp_data.is_sequential = true;
+              Advance();
+            } else if (Check(TokenKind::kKwLogic) || Check(TokenKind::kKwWire)) {
               Advance();
             }
             const SourceLoc port_loc = Peek().loc;
@@ -250,12 +253,114 @@ Result<CompilationUnit> Parser::ParseCompilationUnitImpl(Timescale timescale) {
       }
       SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
       while (!AtEof() && !CheckIdentKw("endprimitive")) {
-        Advance();
+        if (Check(TokenKind::kKwOutput) || Check(TokenKind::kKwInput) || Check(TokenKind::kKwReg)) {
+          const bool is_reg_decl = Check(TokenKind::kKwReg);
+          const bool is_out_decl = Check(TokenKind::kKwOutput);
+          Advance();
+          if (Match(TokenKind::kKwReg)) {
+            udp_data.is_sequential = true;
+          }
+          if (is_reg_decl) {
+            udp_data.is_sequential = true;
+          }
+          while (!AtEof() && !Check(TokenKind::kSemicolon)) {
+            if (Check(TokenKind::kIdent)) {
+              const std::string pnm = Advance().text;
+              for (PortDecl& pd : udp.ports) {
+                if (pd.name == pnm && is_out_decl) {
+                  pd.dir = PortDir::kOutput;
+                }
+              }
+            } else {
+              Advance();
+            }
+          }
+          (void)Match(TokenKind::kSemicolon);
+        } else if (Match(TokenKind::kKwInitial)) {
+          if (Check(TokenKind::kIdent)) {
+            Advance();
+          }
+          (void)Match(TokenKind::kAssign);
+          if (!AtEof() && !Check(TokenKind::kSemicolon)) {
+            const std::string val_txt = Advance().text;
+            if (!val_txt.empty()) {
+              const char last_ch =
+                  static_cast<char>(std::tolower(static_cast<unsigned char>(val_txt.back())));
+              if (last_ch == '0' || last_ch == '1' || last_ch == 'x') {
+                udp_data.initial_value = last_ch;
+              }
+            }
+          }
+          while (!AtEof() && !Check(TokenKind::kSemicolon) && !CheckIdentKw("endprimitive")) {
+            Advance();
+          }
+          (void)Match(TokenKind::kSemicolon);
+        } else if (CheckIdentKw("table")) {
+          Advance();  // 'table'
+          while (!AtEof() && !CheckIdentKw("endtable") && !CheckIdentKw("endprimitive")) {
+            if (Match(TokenKind::kSemicolon)) {
+              continue;
+            }
+            UdpTableRow row;
+            row.loc = Peek().loc;
+            std::vector<std::vector<std::string>> cols(1u);
+            while (!AtEof() && !Check(TokenKind::kSemicolon) && !CheckIdentKw("endtable") &&
+                   !CheckIdentKw("endprimitive")) {
+              if (Match(TokenKind::kColon)) {
+                cols.emplace_back();
+                continue;
+              }
+              if (Match(TokenKind::kLParen)) {
+                std::string edge = "(";
+                while (!AtEof() && !Check(TokenKind::kRParen) && !Check(TokenKind::kSemicolon) &&
+                       !CheckIdentKw("endtable")) {
+                  edge += Advance().text;
+                }
+                if (Match(TokenKind::kRParen)) {
+                  edge.push_back(')');
+                }
+                cols.back().push_back(std::move(edge));
+                continue;
+              }
+              const std::string raw = Advance().text;
+              // Split multi-char literal tokens like `01` only when needed; single symbols stay
+              // intact.
+              if (raw.size() > 1u && std::all_of(raw.begin(), raw.end(), [](char c) {
+                    return c == '0' || c == '1' || c == 'x' || c == 'X' || c == '?' || c == 'b' ||
+                           c == 'B';
+                  })) {
+                for (char c : raw) {
+                  cols.back().push_back(std::string(1u, c));
+                }
+              } else {
+                cols.back().push_back(raw);
+              }
+            }
+            (void)Match(TokenKind::kSemicolon);
+            if (cols.size() == 2u && !cols[1].empty()) {
+              row.inputs = std::move(cols[0]);
+              row.output = std::move(cols[1].front());
+              udp_data.rows.push_back(std::move(row));
+            } else if (cols.size() >= 3u && !cols[1].empty() && !cols[2].empty()) {
+              udp_data.is_sequential = true;
+              row.inputs = std::move(cols[0]);
+              row.state = std::move(cols[1].front());
+              row.output = std::move(cols[2].front());
+              udp_data.rows.push_back(std::move(row));
+            }
+          }
+          if (CheckIdentKw("endtable")) {
+            Advance();
+          }
+        } else {
+          Advance();
+        }
       }
       if (CheckIdentKw("endprimitive")) {
         Advance();
         ConsumeOptionalEndLabel();
       }
+      udp.udp = std::move(udp_data);
       udp.span = SpanFrom(pstart);
       cu.modules.push_back(std::move(udp));
     } else if (CheckIdentKw("config") && Peek(1).Is(TokenKind::kIdent) &&
@@ -1306,8 +1411,10 @@ Result<TimingCheckDecl> Parser::ParseTimingCheckDecl(TimingCheckKind kind, Sourc
     case TimingCheckKind::kHold:
     case TimingCheckKind::kRecovery:
     case TimingCheckKind::kRemoval:
-    case TimingCheckKind::kSkew: {
-      // `$(hold|recovery|removal|skew)(reference_event, data_event, limit [, notifier]);`
+    case TimingCheckKind::kSkew:
+    case TimingCheckKind::kTimeskew: {
+      // `$(hold|recovery|removal|skew|timeskew)(reference_event, data_event, limit [, notifier
+      // ...]);`
       SV_ASSIGN_OR_RETURN(decl.reference_event, ParseTimingCheckEvent());
       SV_RETURN_IF_ERROR(Expect(TokenKind::kComma, "','"));
       SV_ASSIGN_OR_RETURN(TimingCheckEvent data_ev, ParseTimingCheckEvent());
@@ -1322,7 +1429,8 @@ Result<TimingCheckDecl> Parser::ParseTimingCheckDecl(TimingCheckKind kind, Sourc
       break;
     }
     case TimingCheckKind::kSetuphold:
-    case TimingCheckKind::kRecrem: {
+    case TimingCheckKind::kRecrem:
+    case TimingCheckKind::kFullskew: {
       // `$(setuphold|recrem)(ref_ev, data_ev, limit1, limit2 [, notifier [, ts_cond [, tc_cond [,
       //                     delayed_ref [, delayed_data]]]]]);`
       SV_ASSIGN_OR_RETURN(decl.reference_event, ParseTimingCheckEvent());
@@ -1435,12 +1543,136 @@ Status Parser::ParseSpecifyBlock(std::vector<ModuleItem>& items) {
       return TimingCheckKind::kPeriod;
     if (name == "$skew")
       return TimingCheckKind::kSkew;
+    if (name == "$timeskew")
+      return TimingCheckKind::kTimeskew;
+    if (name == "$fullskew")
+      return TimingCheckKind::kFullskew;
     if (name == "$nochange")
       return TimingCheckKind::kNochange;
     return std::nullopt;
   };
 
+  auto parse_specify_path = [&](SourceLoc ploc, bool is_ifnone, std::string cond) -> Status {
+    SpecifyPathDecl path;
+    path.loc = ploc;
+    path.is_ifnone = is_ifnone;
+    path.condition = std::move(cond);
+    if (!Match(TokenKind::kLParen)) {
+      while (!AtEof() && !Check(TokenKind::kSemicolon) && !CheckIdentKw("endspecify")) {
+        Advance();
+      }
+      (void)Match(TokenKind::kSemicolon);
+      return OkStatus();
+    }
+    if (Match(TokenKind::kKwPosedge)) {
+      path.edge = TimingCheckEvent::Edge::kPosedge;
+    } else if (Match(TokenKind::kKwNegedge)) {
+      path.edge = TimingCheckEvent::Edge::kNegedge;
+    } else if (CheckIdentKw("edge")) {
+      Advance();
+      path.edge = TimingCheckEvent::Edge::kEdge;
+    }
+    bool seen_arrow = false;
+    int depth = 1;
+    while (!AtEof() && depth > 0) {
+      if (Check(TokenKind::kLParen)) {
+        ++depth;
+        Advance();
+        if (seen_arrow && depth == 2) {
+          // Edge-sensitive destination `(q +: d)` / `(q -: d)` / `(q : d)`.
+          std::string dst_tok;
+          while (!AtEof() && depth > 1) {
+            if (Check(TokenKind::kLParen)) {
+              ++depth;
+            } else if (Check(TokenKind::kRParen)) {
+              --depth;
+              Advance();
+              if (depth == 1) {
+                break;
+              }
+              continue;
+            }
+            if (Check(TokenKind::kPlusColon) || Check(TokenKind::kMinusColon) ||
+                Check(TokenKind::kColon)) {
+              path.polarity = Advance().text;
+              while (!AtEof() && !Check(TokenKind::kRParen)) {
+                if (!path.polarity.empty()) {
+                  path.polarity.push_back(' ');
+                }
+                path.polarity += Advance().text;
+              }
+              continue;
+            }
+            if (!Check(TokenKind::kComma)) {
+              path.dests.push_back(Advance().text);
+            } else {
+              Advance();
+            }
+          }
+          continue;
+        }
+        continue;
+      }
+      if (Check(TokenKind::kRParen)) {
+        --depth;
+        Advance();
+        continue;
+      }
+      if (Check(TokenKind::kStar) && Peek(1).Is(TokenKind::kGt)) {
+        Advance();
+        Advance();
+        path.is_full = true;
+        seen_arrow = true;
+        continue;
+      }
+      if (Check(TokenKind::kEqArrow)) {
+        Advance();
+        path.is_full = false;
+        seen_arrow = true;
+        continue;
+      }
+      if ((Check(TokenKind::kPlus) || Check(TokenKind::kMinus)) &&
+          (Peek(1).Is(TokenKind::kEqArrow) ||
+           (Peek(1).Is(TokenKind::kStar) && Peek(2).Is(TokenKind::kGt)))) {
+        path.polarity = Advance().text;
+        continue;
+      }
+      if (Match(TokenKind::kComma)) {
+        continue;
+      }
+      std::string term = Advance().text;
+      if (Check(TokenKind::kLBracket)) {
+        term += Advance().text;
+        while (!AtEof() && !Check(TokenKind::kRBracket)) {
+          term += Advance().text;
+        }
+        if (Check(TokenKind::kRBracket)) {
+          term += Advance().text;
+        }
+      }
+      if (!seen_arrow) {
+        path.sources.push_back(std::move(term));
+      } else {
+        path.dests.push_back(std::move(term));
+      }
+    }
+    if (Match(TokenKind::kAssign)) {
+      while (!AtEof() && !Check(TokenKind::kSemicolon) && !CheckIdentKw("endspecify")) {
+        if (!path.delays_text.empty()) {
+          path.delays_text.push_back(' ');
+        }
+        path.delays_text += Advance().text;
+      }
+    }
+    (void)Match(TokenKind::kSemicolon);
+    blk.paths.push_back(std::move(path));
+    return OkStatus();
+  };
+
   while (!AtEof() && !CheckIdentKw("endspecify")) {
+    if (Match(TokenKind::kSemicolon)) {
+      continue;
+    }
     if (Check(TokenKind::kSystemIdent)) {
       if (const auto kind = classify_tchk(Peek().text); kind.has_value()) {
         const SourceLoc tloc = Advance().loc;
@@ -1449,7 +1681,111 @@ Status Parser::ParseSpecifyBlock(std::vector<ModuleItem>& items) {
         continue;
       }
     }
-    // Skip path delays, specparams, pulsestyle directives, etc. up to `;` or `endspecify`.
+    if (CheckIdentKw("specparam")) {
+      const SourceLoc sloc = Advance().loc;
+      if (Check(TokenKind::kLBracket)) {
+        while (!AtEof() && !Check(TokenKind::kRBracket)) {
+          Advance();
+        }
+        (void)Match(TokenKind::kRBracket);
+      }
+      do {
+        SpecparamDecl sp;
+        sp.loc = Peek().loc;
+        if (!Check(TokenKind::kIdent)) {
+          break;
+        }
+        sp.name = Advance().text;
+        sp.is_pathpulse = sp.name.starts_with("PATHPULSE$");
+        if (Match(TokenKind::kAssign)) {
+          int pdepth = 0;
+          const size_t val_start = pos_;
+          while (!AtEof() && !CheckIdentKw("endspecify")) {
+            if (pdepth == 0 && (Check(TokenKind::kComma) || Check(TokenKind::kSemicolon))) {
+              break;
+            }
+            if (Check(TokenKind::kLParen)) {
+              ++pdepth;
+            } else if (Check(TokenKind::kRParen) && pdepth > 0) {
+              --pdepth;
+            }
+            if (!sp.value_text.empty()) {
+              sp.value_text.push_back(' ');
+            }
+            sp.value_text += Advance().text;
+          }
+          const size_t val_end = pos_;
+          if (!sp.is_pathpulse && val_end > val_start &&
+              sp.value_text.find(':') == std::string::npos) {
+            pos_ = val_start;
+            if (auto ev = ParseExpr(); ev.has_value() && pos_ == val_end) {
+              sp.value_expr = std::move(*ev);
+            }
+            pos_ = val_end;
+          }
+        }
+        blk.specparams.push_back(std::move(sp));
+      } while (Match(TokenKind::kComma));
+      (void)Match(TokenKind::kSemicolon);
+      (void)sloc;
+      continue;
+    }
+    if (CheckIdentKw("pulsestyle_onevent") || CheckIdentKw("pulsestyle_ondetect") ||
+        CheckIdentKw("showcancelled") || CheckIdentKw("noshowcancelled")) {
+      const Token ptok = Advance();
+      PulseStyleDecl ps;
+      ps.loc = ptok.loc;
+      if (ptok.text == "pulsestyle_onevent") {
+        ps.kind = PulseStyleDecl::Kind::kOnevent;
+      } else if (ptok.text == "pulsestyle_ondetect") {
+        ps.kind = PulseStyleDecl::Kind::kOndetect;
+      } else if (ptok.text == "showcancelled") {
+        ps.kind = PulseStyleDecl::Kind::kShowcancelled;
+      } else {
+        ps.kind = PulseStyleDecl::Kind::kNoshowcancelled;
+      }
+      while (!AtEof() && !Check(TokenKind::kSemicolon) && !CheckIdentKw("endspecify")) {
+        if (!Match(TokenKind::kComma)) {
+          ps.outputs.push_back(Advance().text);
+        }
+      }
+      (void)Match(TokenKind::kSemicolon);
+      blk.pulse_styles.push_back(std::move(ps));
+      continue;
+    }
+    if (Check(TokenKind::kKwIf)) {
+      const SourceLoc ploc = Advance().loc;
+      std::string cond;
+      if (Match(TokenKind::kLParen)) {
+        int cdepth = 1;
+        while (!AtEof() && cdepth > 0) {
+          if (Check(TokenKind::kLParen)) {
+            ++cdepth;
+          } else if (Check(TokenKind::kRParen)) {
+            --cdepth;
+            if (cdepth == 0) {
+              Advance();
+              break;
+            }
+          }
+          if (!cond.empty()) {
+            cond.push_back(' ');
+          }
+          cond += Advance().text;
+        }
+      }
+      SV_RETURN_IF_ERROR(parse_specify_path(ploc, false, std::move(cond)));
+      continue;
+    }
+    if (CheckIdentKw("ifnone")) {
+      const SourceLoc ploc = Advance().loc;
+      SV_RETURN_IF_ERROR(parse_specify_path(ploc, true, {}));
+      continue;
+    }
+    if (Check(TokenKind::kLParen)) {
+      SV_RETURN_IF_ERROR(parse_specify_path(Peek().loc, false, {}));
+      continue;
+    }
     while (!AtEof() && !Check(TokenKind::kSemicolon) && !CheckIdentKw("endspecify")) {
       Advance();
     }

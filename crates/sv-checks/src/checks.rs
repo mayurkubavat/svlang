@@ -1049,7 +1049,10 @@ impl Ctx<'_> {
             GenerateBlock => {
                 self.check_always_ff_multi_driver(t, n, parent, &mut err);
             }
-            GateInst => self.check_gate_udnt(ix, t, n, parent, &mut err),
+            GateInst => {
+                self.check_gate_udnt(ix, t, n, parent, &mut err);
+                self.check_drive_strength(t, n, &mut err);
+            }
             Instantiation => {
                 self.check_udp_udnt(ix, t, n, parent, &mut err);
                 if let Some(pl) = t.child(n, DataType).and_then(|dt| t.child(dt, ParamList)) {
@@ -2391,19 +2394,49 @@ impl Ctx<'_> {
             "$period" => Some(2usize),
             "$setup" | "$hold" | "$recovery" | "$removal" | "$width" | "$skew" => Some(3usize),
             "$timeskew" => Some(3usize),
-            "$setuphold" | "$recrem" | "$fullskew" => Some(5usize),
+            "$setuphold" | "$recrem" | "$fullskew" | "$nochange" => Some(4usize),
             _ => None,
         };
         let Some(nidx) = notifier_idx else { return };
         let args: Vec<NodeId> = t.children(n).filter(|&c| t.kind(c) == TimingCheckArg).collect();
         let Some(&narg) = args.get(nidx) else { return };
-        let Some(ne) = t.children(narg).find(|&c| t.kind(c) != Attribute) else { return };
-        if t.kind(ne) == NameExpr {
-            if let Some(d) = self.name_decl(ix, t, ne, parent) {
-                if matches!(d.kind, SymKind::Net | SymKind::Parameter | SymKind::Specparam) {
-                    err(ne, format!("timing check notifier '{}' in {chk_name} must be a variable", t.bare_text(ne)));
+        if let Some(ne) = t.children(narg).find(|&c| t.kind(c) != Attribute) {
+            if t.kind(ne) == NameExpr {
+                if let Some(d) = self.name_decl(ix, t, ne, parent) {
+                    if matches!(d.kind, SymKind::Net | SymKind::Parameter | SymKind::Specparam) {
+                        err(
+                            ne,
+                            format!("timing check notifier '{}' in {chk_name} must be a variable", t.bare_text(ne)),
+                        );
+                    }
                 }
             }
+        }
+    }
+
+    /// IEEE 1800-2023 §28.11: drive strength pairs cannot be `(highz0, highz1)` or share polarity.
+    fn check_drive_strength(&self, t: &Tree, n: NodeId, err: &mut impl FnMut(NodeId, String)) {
+        let own = toks(t, n);
+        let is_s0 = |s: &str| matches!(s, "supply0" | "strong0" | "pull0" | "weak0" | "highz0");
+        let is_s1 = |s: &str| matches!(s, "supply1" | "strong1" | "pull1" | "weak1" | "highz1");
+        let mut i = 0;
+        while i + 4 < own.len() {
+            if own[i] == "(" && own[i + 2] == "," && own[i + 4] == ")" {
+                let a = own[i + 1];
+                let b = own[i + 3];
+                if (is_s0(a) || is_s1(a)) && (is_s0(b) || is_s1(b)) {
+                    if (a == "highz0" && b == "highz1") || (a == "highz1" && b == "highz0") {
+                        err(
+                            n,
+                            "drive strength pair cannot specify both 'highz0' and 'highz1' (IEEE 1800-2023 §28.11)"
+                                .into(),
+                        );
+                    } else if (is_s0(a) && is_s0(b)) || (is_s1(a) && is_s1(b)) {
+                        err(n, format!("drive strength pair '({a}, {b})' must specify one 0-strength and one 1-strength (IEEE 1800-2023 §28.11)"));
+                    }
+                }
+            }
+            i += 1;
         }
     }
 

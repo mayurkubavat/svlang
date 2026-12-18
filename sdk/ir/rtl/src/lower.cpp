@@ -2122,11 +2122,30 @@ class RtlLowerer {
                   flat_addr = nl_.AddOp(NetOp::kAdd, aw, false, {flat_addr, norm}, loc);
                 }
               }
+              ValueId write_data = nl_.Resize(rhs_v, mem.data_width, false, loc);
+              if (idx_chain.size() > n_unpacked) {
+                // Dynamic or constant bit-select inside an unpacked array element
+                // (`arr[idx][b] <= v;`, IEEE 1800-2023 §10.4.2): read-modify-write word.
+                const ValueId addr_sized = nl_.Resize(flat_addr, mem.addr_width, false, loc);
+                const ValueId old_word = nl_.AddMemRead(*mid, addr_sized, loc);
+                SV_ASSIGN_OR_RETURN(ValueId bit_idx, LowerExpr(inst, idx_chain[n_unpacked], env));
+                const uint32_t dw = mem.data_width;
+                const ValueId shift = nl_.Resize(bit_idx, dw, false, loc);
+                const ValueId one_mask = nl_.AddConstU64(dw, 1u, false, loc);
+                const ValueId bit_mask = nl_.AddOp(NetOp::kShl, dw, false, {one_mask, shift}, loc);
+                const ValueId inv_mask = nl_.AddOp(NetOp::kBitNot, dw, false, {bit_mask}, loc);
+                const ValueId cleared =
+                    nl_.AddOp(NetOp::kBitAnd, dw, false, {old_word, inv_mask}, loc);
+                const ValueId rhs_bit =
+                    nl_.Resize(nl_.Resize(rhs_v, 1u, false, loc), dw, false, loc);
+                const ValueId ins_val = nl_.AddOp(NetOp::kShl, dw, false, {rhs_bit, shift}, loc);
+                write_data = nl_.AddOp(NetOp::kBitOr, dw, false, {cleared, ins_val}, loc);
+              }
               mem.writes.push_back(MemWritePort{
                   .clock = clk,
                   .enable = path_cond,
                   .addr = nl_.Resize(flat_addr, mem.addr_width, false, loc),
-                  .data = nl_.Resize(rhs_v, mem.data_width, false, loc),
+                  .data = write_data,
                   .loc = loc,
               });
               return OkStatus();
@@ -2148,6 +2167,107 @@ class RtlLowerer {
       return Fail("unsupported indexed assignment LHS expression", loc);
     }
     if (const auto* sl = std::get_if<SliceExpr>(&lhs->node); sl != nullptr) {
+      // Unpacked array element part-select write (`arr[idx][pos +: 4] <= nib;`,
+      // `arr[idx][pos -: 4] <= nib;`, `arr[idx][7:4] <= nib;`, IEEE 1800-2023 §10.4.2).
+      if (sl->base != nullptr && std::holds_alternative<IndexExpr>(sl->base->node)) {
+        std::vector<const Expr*> idx_chain;
+        const Expr* cur = sl->base.get();
+        while (cur != nullptr) {
+          if (const auto* ix = std::get_if<IndexExpr>(&cur->node); ix != nullptr) {
+            idx_chain.push_back(ix->index.get());
+            cur = ix->base.get();
+          } else {
+            break;
+          }
+        }
+        if (cur != nullptr) {
+          if (const auto* bid = std::get_if<IdentExpr>(&cur->node); bid != nullptr) {
+            const std::string key = ResolveScopedKey(inst, bid->name);
+            auto it = signals_.find(key);
+            if (it != signals_.end() && it->second.mem_id.has_value()) {
+              const SignalInfo& si = it->second;
+              std::ranges::reverse(idx_chain);
+              const size_t n_unpacked = std::min(idx_chain.size(), si.unpacked_dims.size());
+              Memory& mem = nl_.memories[si.mem_id->Index()];
+              ValueId flat_addr = ValueId::Invalid();
+              if (n_unpacked == 1u && si.unpacked_dims[0].left == 0 &&
+                  si.unpacked_dims[0].right >= 0) {
+                SV_ASSIGN_OR_RETURN(flat_addr, LowerExpr(inst, idx_chain[0], env));
+              } else {
+                const uint32_t aw = std::max<uint32_t>(mem.addr_width, 32u);
+                flat_addr = nl_.AddConstU64(aw, 0u, false, loc);
+                for (size_t d = 0; d < n_unpacked; ++d) {
+                  const sema::ResolvedUnpackedDim& ud = si.unpacked_dims[d];
+                  SV_ASSIGN_OR_RETURN(ValueId iv, LowerExpr(inst, idx_chain[d], env));
+                  const ValueId iv_w = nl_.Resize(iv, aw, false, loc);
+                  ValueId norm = iv_w;
+                  if (ud.left != 0 || ud.left > ud.right) {
+                    const ValueId lc =
+                        nl_.AddConstU64(aw, static_cast<uint64_t>(ud.left), false, loc);
+                    norm = (ud.left <= ud.right)
+                               ? nl_.AddOp(NetOp::kSub, aw, false, {iv_w, lc}, loc)
+                               : nl_.AddOp(NetOp::kSub, aw, false, {lc, iv_w}, loc);
+                  }
+                  if (d > 0u) {
+                    const ValueId cnt = nl_.AddConstU64(aw, ud.count, false, loc);
+                    flat_addr = nl_.AddOp(NetOp::kMul, aw, false, {flat_addr, cnt}, loc);
+                  }
+                  flat_addr = nl_.AddOp(NetOp::kAdd, aw, false, {flat_addr, norm}, loc);
+                }
+              }
+              const uint32_t dw = mem.data_width;
+              const ValueId addr_sized = nl_.Resize(flat_addr, mem.addr_width, false, loc);
+              const ValueId old_word = nl_.AddMemRead(*si.mem_id, addr_sized, loc);
+              uint32_t slice_w = 1u;
+              ValueId lo_shift = ValueId::Invalid();
+              if (sl->kind == SliceKind::kConstRange) {
+                const auto hi_v = TryEvalConstI64(inst, sl->lhs.get());
+                const auto lo_v = TryEvalConstI64(inst, sl->rhs.get());
+                if (!hi_v.has_value() || !lo_v.has_value() || *hi_v < *lo_v) {
+                  return Fail("invalid constant part-select bounds on unpacked array element LHS",
+                              loc);
+                }
+                slice_w = static_cast<uint32_t>(*hi_v - *lo_v + 1);
+                lo_shift = nl_.AddConstU64(dw, static_cast<uint64_t>(*lo_v), false, loc);
+              } else {
+                const auto w_v = TryEvalConstI64(inst, sl->rhs.get());
+                if (!w_v.has_value() || *w_v <= 0) {
+                  return Fail(
+                      "non-constant or non-positive indexed part-select width on assignment LHS",
+                      loc);
+                }
+                slice_w = static_cast<uint32_t>(*w_v);
+                SV_ASSIGN_OR_RETURN(ValueId base_v, LowerExpr(inst, sl->lhs.get(), env));
+                const ValueId base_dw = nl_.Resize(base_v, dw, false, loc);
+                if (sl->kind == SliceKind::kIndexedMinus) {
+                  const ValueId sub_c = nl_.AddConstU64(dw, slice_w - 1u, false, loc);
+                  lo_shift = nl_.AddOp(NetOp::kSub, dw, false, {base_dw, sub_c}, loc);
+                } else {
+                  lo_shift = base_dw;
+                }
+              }
+              const ValueId all_ones = nl_.AddConst(Logic4::FromI64(slice_w, -1, false), loc);
+              const ValueId raw_mask = nl_.Resize(all_ones, dw, false, loc);
+              const ValueId sh_mask = nl_.AddOp(NetOp::kShl, dw, false, {raw_mask, lo_shift}, loc);
+              const ValueId inv_mask = nl_.AddOp(NetOp::kBitNot, dw, false, {sh_mask}, loc);
+              const ValueId cleared =
+                  nl_.AddOp(NetOp::kBitAnd, dw, false, {old_word, inv_mask}, loc);
+              const ValueId rhs_trunc =
+                  nl_.Resize(nl_.Resize(rhs_v, slice_w, false, loc), dw, false, loc);
+              const ValueId ins_val = nl_.AddOp(NetOp::kShl, dw, false, {rhs_trunc, lo_shift}, loc);
+              const ValueId new_word = nl_.AddOp(NetOp::kBitOr, dw, false, {cleared, ins_val}, loc);
+              mem.writes.push_back(MemWritePort{
+                  .clock = clk,
+                  .enable = path_cond,
+                  .addr = addr_sized,
+                  .data = new_word,
+                  .loc = loc,
+              });
+              return OkStatus();
+            }
+          }
+        }
+      }
       SV_ASSIGN_OR_RETURN(auto pt, ResolvePackedTarget(inst, lhs, env, loc));
       if (pt.has_value()) {
         return WritePackedTarget(*pt, rhs_v, compound_op, env, loc);

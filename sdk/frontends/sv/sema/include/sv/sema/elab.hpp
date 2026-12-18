@@ -117,6 +117,8 @@ struct ResolvedStructField {
 struct ResolvedType {
   BaseTypeKind kind = BaseTypeKind::kLogic;
   syntax::NetKind net_kind = syntax::NetKind::kNone;
+  syntax::DriveStrengthSpec drive_strength{};
+  syntax::ChargeStrength charge_strength = syntax::ChargeStrength::kNone;
   uint32_t width = 1;
   int32_t msb = 0;
   int32_t lsb = 0;

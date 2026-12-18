@@ -1915,6 +1915,8 @@ class Elaborator {
     ResolvedType rt;
     rt.kind = dt.kind;
     rt.net_kind = dt.net_kind;
+    rt.drive_strength = dt.drive_strength;
+    rt.charge_strength = dt.charge_strength;
     rt.is_signed = dt.is_signed;
     rt.type_name = dt.type_name;
     rt.modport_name = dt.modport_name;
@@ -2014,6 +2016,8 @@ class Elaborator {
           rt = tit->second;
           if (dt.net_kind != NetKind::kNone) {
             rt.net_kind = dt.net_kind;
+            rt.drive_strength = dt.drive_strength;
+            rt.charge_strength = dt.charge_strength;
           }
         } else if (dt.is_type_op && dt.package_name.empty()) {
           const size_t dot = dt.type_name.find('.');
@@ -2023,6 +2027,8 @@ class Elaborator {
             if (dot == std::string::npos) {
               rt = vit->second;
               rt.net_kind = dt.net_kind;
+              rt.drive_strength = dt.drive_strength;
+              rt.charge_strength = dt.charge_strength;
             } else {
               const std::vector<ResolvedStructField>* fields = &vit->second.struct_fields;
               const ResolvedStructField* matched = nullptr;
@@ -2054,6 +2060,8 @@ class Elaborator {
                 rt.kind = matched->sub_fields.empty() ? BaseTypeKind::kLogic
                                                       : BaseTypeKind::kStructPacked;
                 rt.net_kind = dt.net_kind;
+                rt.drive_strength = dt.drive_strength;
+                rt.charge_strength = dt.charge_strength;
                 rt.width = matched->width;
                 rt.msb = (matched->width > 0) ? static_cast<int32_t>(matched->width - 1) : 0;
                 rt.lsb = 0;
@@ -2658,7 +2666,291 @@ class Elaborator {
         s->node);
   }
 
-  Status ValidateSvaPropSemantics(const SvaPropExpr* p) const {
+  static std::string ClockExprKey(const Expr* e) {
+    if (e == nullptr) {
+      return {};
+    }
+    return std::visit(
+        [&](const auto& n) -> std::string {
+          using T = std::decay_t<decltype(n)>;
+          if constexpr (std::is_same_v<T, IdentExpr>) {
+            return n.name;
+          } else if constexpr (std::is_same_v<T, MemberExpr>) {
+            return ClockExprKey(n.base.get()) + "." + n.member;
+          } else if constexpr (std::is_same_v<T, IndexExpr>) {
+            return ClockExprKey(n.base.get()) + "[" + ClockExprKey(n.index.get()) + "]";
+          } else if constexpr (std::is_same_v<T, IntLiteralExpr>) {
+            return n.raw;
+          } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+            return std::string("u") + std::to_string(static_cast<int>(n.op)) + "(" +
+                   ClockExprKey(n.operand.get()) + ")";
+          } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+            return "(" + ClockExprKey(n.lhs.get()) + "b" + std::to_string(static_cast<int>(n.op)) +
+                   ClockExprKey(n.rhs.get()) + ")";
+          } else {
+            return "?";
+          }
+        },
+        e->node);
+  }
+
+  static std::string ClockEventKey(const EventControl& ev) {
+    if (ev.terms.empty()) {
+      return {};
+    }
+    std::string out;
+    for (const EventTerm& it : ev.terms) {
+      if (!out.empty()) {
+        out.push_back(',');
+      }
+      out.push_back(static_cast<char>('0' + static_cast<int>(it.edge)));
+      out.push_back(':');
+      if (it.expr != nullptr) {
+        out += ClockExprKey(it.expr.get());
+      }
+    }
+    return out;
+  }
+
+  static std::string SeqLeadingClock(const SvaSeqExpr* s) {
+    if (s == nullptr) {
+      return {};
+    }
+    if (s->kind == SvaSeqExpr::Kind::kClocked && s->clock_event.has_value()) {
+      return ClockEventKey(*s->clock_event);
+    }
+    if (s->kind == SvaSeqExpr::Kind::kMatchItem || s->kind == SvaSeqExpr::Kind::kRepeat) {
+      return SeqLeadingClock(s->lhs.get());
+    }
+    if (s->kind == SvaSeqExpr::Kind::kConcat && s->lhs != nullptr) {
+      return SeqLeadingClock(s->lhs.get());
+    }
+    return {};
+  }
+
+  static std::string SeqTrailingClock(const SvaSeqExpr* s, const std::string& cur) {
+    if (s == nullptr) {
+      return cur;
+    }
+    if (s->kind == SvaSeqExpr::Kind::kClocked && s->clock_event.has_value()) {
+      return SeqTrailingClock(s->lhs.get(), ClockEventKey(*s->clock_event));
+    }
+    if (s->kind == SvaSeqExpr::Kind::kMatchItem || s->kind == SvaSeqExpr::Kind::kRepeat) {
+      return SeqTrailingClock(s->lhs.get(), cur);
+    }
+    if (s->kind == SvaSeqExpr::Kind::kConcat) {
+      const std::string lc = s->lhs != nullptr ? SeqTrailingClock(s->lhs.get(), cur) : cur;
+      return SeqTrailingClock(s->rhs.get(), lc);
+    }
+    return cur;
+  }
+
+  static void CollectExprIdents(const Expr* e, std::vector<std::string>& out) {
+    if (e == nullptr) {
+      return;
+    }
+    std::visit(
+        [&](const auto& node) {
+          using T = std::decay_t<decltype(node)>;
+          if constexpr (std::is_same_v<T, IdentExpr>) {
+            if (node.package_scope.empty() && node.scope_chain.empty()) {
+              out.push_back(node.name);
+            }
+          } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+            CollectExprIdents(node.operand.get(), out);
+          } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+            CollectExprIdents(node.lhs.get(), out);
+            CollectExprIdents(node.rhs.get(), out);
+          } else if constexpr (std::is_same_v<T, TernaryExpr>) {
+            CollectExprIdents(node.cond.get(), out);
+            CollectExprIdents(node.then_expr.get(), out);
+            CollectExprIdents(node.else_expr.get(), out);
+          } else if constexpr (std::is_same_v<T, IndexExpr>) {
+            CollectExprIdents(node.base.get(), out);
+            CollectExprIdents(node.index.get(), out);
+          } else if constexpr (std::is_same_v<T, SliceExpr>) {
+            CollectExprIdents(node.base.get(), out);
+            CollectExprIdents(node.lhs.get(), out);
+            CollectExprIdents(node.rhs.get(), out);
+          } else if constexpr (std::is_same_v<T, MemberExpr>) {
+            CollectExprIdents(node.base.get(), out);
+          } else if constexpr (std::is_same_v<T, CallExpr>) {
+            for (const ExprPtr& a : node.args) {
+              CollectExprIdents(a.get(), out);
+            }
+          } else if constexpr (std::is_same_v<T, ConcatExpr>) {
+            for (const ExprPtr& el : node.elements) {
+              CollectExprIdents(el.get(), out);
+            }
+          } else if constexpr (std::is_same_v<T, CastExpr>) {
+            CollectExprIdents(node.operand.get(), out);
+          }
+        },
+        e->node);
+  }
+
+  Status CheckExprSvaLocalsAssigned(const Expr* e,
+                                    const std::unordered_set<std::string>& declared_locals,
+                                    const std::unordered_set<std::string>& assigned_locals,
+                                    SourceLoc loc) const {
+    if (e == nullptr || declared_locals.empty()) {
+      return OkStatus();
+    }
+    std::vector<std::string> refs;
+    CollectExprIdents(e, refs);
+    for (const std::string& nm : refs) {
+      if (declared_locals.contains(nm) && !assigned_locals.contains(nm)) {
+        SV_RETURN_IF_ERROR(EmitTier2Error(
+            sv::Format(
+                "SVA local variable '{}' is read before being assigned (IEEE 1800-2023 §16.10)",
+                nm),
+            e->loc.IsKnown() ? e->loc : loc));
+      }
+    }
+    return OkStatus();
+  }
+
+  Status ValidateSvaSeqSemantics(const SvaSeqExpr* s, const std::string& cur_clk,
+                                 const std::unordered_set<std::string>& declared_locals,
+                                 const std::unordered_set<std::string>& formal_args,
+                                 std::unordered_set<std::string>& assigned_locals,
+                                 bool check_match_targets) const {
+    if (s == nullptr) {
+      return OkStatus();
+    }
+    switch (s->kind) {
+      case SvaSeqExpr::Kind::kBool:
+        return CheckExprSvaLocalsAssigned(s->expr.get(), declared_locals, assigned_locals, s->loc);
+      case SvaSeqExpr::Kind::kClocked: {
+        const std::string next_clk =
+            s->clock_event.has_value() ? ClockEventKey(*s->clock_event) : cur_clk;
+        return ValidateSvaSeqSemantics(s->lhs.get(), next_clk, declared_locals, formal_args,
+                                       assigned_locals, check_match_targets);
+      }
+      case SvaSeqExpr::Kind::kMatchItem: {
+        SV_RETURN_IF_ERROR(ValidateSvaSeqSemantics(s->lhs.get(), cur_clk, declared_locals,
+                                                   formal_args, assigned_locals,
+                                                   check_match_targets));
+        for (const SvaLocalAssignAst& ma : s->match_items) {
+          if (check_match_targets && !declared_locals.contains(ma.var_name) &&
+              !formal_args.contains(ma.var_name)) {
+            SV_RETURN_IF_ERROR(EmitTier2Error(
+                sv::Format("SVA match-item target '{}' is not a declared SVA local variable "
+                           "(IEEE 1800-2023 §16.10)",
+                           ma.var_name),
+                ma.loc));
+          }
+          if (ma.compound_op.has_value() && declared_locals.contains(ma.var_name) &&
+              !assigned_locals.contains(ma.var_name)) {
+            SV_RETURN_IF_ERROR(EmitTier2Error(
+                sv::Format("SVA local variable '{}' is read before being assigned (IEEE 1800-2023 "
+                           "§16.10)",
+                           ma.var_name),
+                ma.loc));
+          }
+          SV_RETURN_IF_ERROR(
+              CheckExprSvaLocalsAssigned(ma.rhs.get(), declared_locals, assigned_locals, ma.loc));
+          assigned_locals.insert(ma.var_name);
+        }
+        for (const ExprPtr& call : s->match_calls) {
+          SV_RETURN_IF_ERROR(
+              CheckExprSvaLocalsAssigned(call.get(), declared_locals, assigned_locals, s->loc));
+        }
+        return OkStatus();
+      }
+      case SvaSeqExpr::Kind::kConcat: {
+        std::string eff_clk = cur_clk;
+        if (s->lhs != nullptr) {
+          SV_RETURN_IF_ERROR(ValidateSvaSeqSemantics(s->lhs.get(), cur_clk, declared_locals,
+                                                     formal_args, assigned_locals,
+                                                     check_match_targets));
+          eff_clk = SeqTrailingClock(s->lhs.get(), cur_clk);
+          const std::string rhs_clk = SeqLeadingClock(s->rhs.get());
+          if (!eff_clk.empty() && !rhs_clk.empty() && eff_clk != rhs_clk) {
+            if (s->min_val != 1u || s->max_val != 1u) {
+              SV_RETURN_IF_ERROR(EmitTier2Error(
+                  sv::Format("multi-clock sequence concatenation requires '##1' between distinct "
+                             "clocks, not '##[{}..{}]' (IEEE 1800-2023 §16.13.1)",
+                             s->min_val, s->max_val),
+                  s->loc));
+            }
+          }
+        }
+        return ValidateSvaSeqSemantics(s->rhs.get(), eff_clk, declared_locals, formal_args,
+                                       assigned_locals, check_match_targets);
+      }
+      case SvaSeqExpr::Kind::kRepeat: {
+        auto copy = assigned_locals;
+        SV_RETURN_IF_ERROR(ValidateSvaSeqSemantics(s->lhs.get(), cur_clk, declared_locals,
+                                                   formal_args, copy, check_match_targets));
+        if (s->min_val > 0u) {
+          assigned_locals = std::move(copy);
+        }
+        return OkStatus();
+      }
+      case SvaSeqExpr::Kind::kThroughout:
+        SV_RETURN_IF_ERROR(
+            CheckExprSvaLocalsAssigned(s->expr.get(), declared_locals, assigned_locals, s->loc));
+        return ValidateSvaSeqSemantics(s->rhs.get(), cur_clk, declared_locals, formal_args,
+                                       assigned_locals, check_match_targets);
+      case SvaSeqExpr::Kind::kIntersect:
+      case SvaSeqExpr::Kind::kWithin: {
+        const std::string ca =
+            SeqLeadingClock(s->lhs.get()).empty() ? cur_clk : SeqLeadingClock(s->lhs.get());
+        const std::string cb =
+            SeqLeadingClock(s->rhs.get()).empty() ? cur_clk : SeqLeadingClock(s->rhs.get());
+        if (!ca.empty() && !cb.empty() && ca != cb) {
+          SV_RETURN_IF_ERROR(EmitTier2Error(
+              "sequence operator cannot combine differently clocked sequences (IEEE 1800-2023 "
+              "§16.13.1)",
+              s->loc));
+        }
+        auto fa = assigned_locals;
+        auto fb = assigned_locals;
+        SV_RETURN_IF_ERROR(ValidateSvaSeqSemantics(s->lhs.get(), cur_clk, declared_locals,
+                                                   formal_args, fa, check_match_targets));
+        SV_RETURN_IF_ERROR(ValidateSvaSeqSemantics(s->rhs.get(), cur_clk, declared_locals,
+                                                   formal_args, fb, check_match_targets));
+        assigned_locals.insert(fa.begin(), fa.end());
+        assigned_locals.insert(fb.begin(), fb.end());
+        return OkStatus();
+      }
+      case SvaSeqExpr::Kind::kAnd: {
+        auto fa = assigned_locals;
+        auto fb = assigned_locals;
+        SV_RETURN_IF_ERROR(ValidateSvaSeqSemantics(s->lhs.get(), cur_clk, declared_locals,
+                                                   formal_args, fa, check_match_targets));
+        SV_RETURN_IF_ERROR(ValidateSvaSeqSemantics(s->rhs.get(), cur_clk, declared_locals,
+                                                   formal_args, fb, check_match_targets));
+        assigned_locals.insert(fa.begin(), fa.end());
+        assigned_locals.insert(fb.begin(), fb.end());
+        return OkStatus();
+      }
+      case SvaSeqExpr::Kind::kOr: {
+        auto fa = assigned_locals;
+        auto fb = assigned_locals;
+        SV_RETURN_IF_ERROR(ValidateSvaSeqSemantics(s->lhs.get(), cur_clk, declared_locals,
+                                                   formal_args, fa, check_match_targets));
+        SV_RETURN_IF_ERROR(ValidateSvaSeqSemantics(s->rhs.get(), cur_clk, declared_locals,
+                                                   formal_args, fb, check_match_targets));
+        std::unordered_set<std::string> inter;
+        for (const std::string& nm : fa) {
+          if (fb.contains(nm)) {
+            inter.insert(nm);
+          }
+        }
+        assigned_locals = std::move(inter);
+        return OkStatus();
+      }
+    }
+    return OkStatus();
+  }
+
+  Status ValidateSvaPropSemantics(const SvaPropExpr* p, const std::string& cur_clk,
+                                  const std::unordered_set<std::string>& declared_locals,
+                                  const std::unordered_set<std::string>& formal_args,
+                                  const std::unordered_set<std::string>& assigned_locals,
+                                  bool check_match_targets) const {
     if (p == nullptr) {
       return OkStatus();
     }
@@ -2672,8 +2964,34 @@ class Elaborator {
       SV_RETURN_IF_ERROR(EmitTier2Error(
           "weak 'eventually' requires a bounded range (unbounded '$' not allowed)", p->loc));
     }
-    SV_RETURN_IF_ERROR(ValidateSvaPropSemantics(p->lhs.get()));
-    SV_RETURN_IF_ERROR(ValidateSvaPropSemantics(p->rhs.get()));
+    if (p->kind == SvaPropExpr::Kind::kClocked) {
+      const std::string next_clk =
+          p->clock_event.has_value() ? ClockEventKey(*p->clock_event) : cur_clk;
+      return ValidateSvaPropSemantics(p->lhs.get(), next_clk, declared_locals, formal_args,
+                                      assigned_locals, check_match_targets);
+    }
+    if (p->kind == SvaPropExpr::Kind::kSequence) {
+      auto local_flow = assigned_locals;
+      return ValidateSvaSeqSemantics(p->seq.get(), cur_clk, declared_locals, formal_args,
+                                     local_flow, check_match_targets);
+    }
+    if (p->kind == SvaPropExpr::Kind::kOverlapImpl ||
+        p->kind == SvaPropExpr::Kind::kNonOverlapImpl) {
+      auto mid_flow = assigned_locals;
+      SV_RETURN_IF_ERROR(ValidateSvaSeqSemantics(p->seq.get(), cur_clk, declared_locals,
+                                                 formal_args, mid_flow, check_match_targets));
+      const std::string next_clk = SeqTrailingClock(p->seq.get(), cur_clk);
+      return ValidateSvaPropSemantics(p->rhs.get(), next_clk, declared_locals, formal_args,
+                                      mid_flow, check_match_targets);
+    }
+    if (p->cond != nullptr) {
+      SV_RETURN_IF_ERROR(
+          CheckExprSvaLocalsAssigned(p->cond.get(), declared_locals, assigned_locals, p->loc));
+    }
+    SV_RETURN_IF_ERROR(ValidateSvaPropSemantics(p->lhs.get(), cur_clk, declared_locals, formal_args,
+                                                assigned_locals, check_match_targets));
+    SV_RETURN_IF_ERROR(ValidateSvaPropSemantics(p->rhs.get(), cur_clk, declared_locals, formal_args,
+                                                assigned_locals, check_match_targets));
     return OkStatus();
   }
 
@@ -2755,15 +3073,43 @@ class Elaborator {
         }
       }
 
-      // 3. IEEE 1800-2023 §16.12.11 / §16.12.13: unbounded range on `s_always` / weak `eventually`.
+      // 3. IEEE 1800-2023 §16.10–§16.13: SVA local variables, match items, multi-clock rules,
+      // and bounded range checks on `s_always` / weak `eventually`.
+      const std::unordered_set<std::string> empty_sva_set;
       for (const ConcurrentAssertDecl* ca : inst.concurrent_asserts) {
         if (ca != nullptr) {
-          SV_RETURN_IF_ERROR(ValidateSvaPropSemantics(ca->prop.root_prop.get()));
+          const std::string clk0 = ca->prop.clock_event.has_value()
+                                       ? ClockEventKey(*ca->prop.clock_event)
+                                       : std::string{};
+          SV_RETURN_IF_ERROR(ValidateSvaPropSemantics(ca->prop.root_prop.get(), clk0, empty_sva_set,
+                                                      empty_sva_set, empty_sva_set,
+                                                      /*check_match_targets=*/false));
         }
       }
       for (const SvaNamedDecl* sd : inst.sva_decls) {
-        if (sd != nullptr && !sd->is_sequence) {
-          SV_RETURN_IF_ERROR(ValidateSvaPropSemantics(sd->body.root_prop.get()));
+        if (sd == nullptr) {
+          continue;
+        }
+        std::unordered_set<std::string> decl_locals;
+        std::unordered_set<std::string> init_locals;
+        std::unordered_set<std::string> formal_set(sd->formal_args.begin(), sd->formal_args.end());
+        for (const VarDecl& lv : sd->local_vars) {
+          decl_locals.insert(lv.name);
+          if (lv.init != nullptr) {
+            init_locals.insert(lv.name);
+          }
+        }
+        const std::string clk0 =
+            sd->body.clock_event.has_value() ? ClockEventKey(*sd->body.clock_event) : std::string{};
+        if (sd->is_sequence) {
+          auto flow = init_locals;
+          SV_RETURN_IF_ERROR(ValidateSvaSeqSemantics(sd->body.root_seq.get(), clk0, decl_locals,
+                                                     formal_set, flow,
+                                                     /*check_match_targets=*/true));
+        } else {
+          SV_RETURN_IF_ERROR(ValidateSvaPropSemantics(sd->body.root_prop.get(), clk0, decl_locals,
+                                                      formal_set, init_locals,
+                                                      /*check_match_targets=*/true));
         }
       }
 
