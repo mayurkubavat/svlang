@@ -1253,8 +1253,8 @@ class Elaborator {
           const std::string_view base =
               (br == std::string_view::npos) ? dname : dname.substr(0, br);
           if (const ElaboratedSignal* dsig = find_signal(base); dsig != nullptr) {
-            if (br == std::string_view::npos && dsig->type.width != 1u &&
-                dsig->unpacked_dims.empty()) {
+            if (role == "delayed_reference" && br == std::string_view::npos &&
+                dsig->type.width != 1u && dsig->unpacked_dims.empty()) {
               return report_or_fail(
                   DiagnosticCode::kElabGeneral,
                   sv::Format("{} '{}' in module '{}' must be a 1-bit internal delayed signal "

@@ -1228,10 +1228,15 @@ Result<TimingCheckEvent> Parser::ParseTimingCheckEvent() {
       }
     }
   }
-  // Optional `&&& timing_check_condition` (lexed as `&&` followed by `&`).
-  if (Check(TokenKind::kAmpAmp) && Peek(1).Is(TokenKind::kAmp)) {
+  // Optional `&&& timing_check_condition` (lexed as a single `&&&` `kAmpAmp` token or `&&` + `&`).
+  const bool is_triple_amp = Check(TokenKind::kAmpAmp) && Peek().text == "&&&";
+  const bool is_split_triple_amp =
+      !is_triple_amp && Check(TokenKind::kAmpAmp) && Peek(1).Is(TokenKind::kAmp);
+  if (is_triple_amp || is_split_triple_amp) {
     Advance();
-    Advance();
+    if (is_split_triple_amp) {
+      Advance();
+    }
     int paren_depth = 0;
     while (!AtEof()) {
       if (paren_depth == 0 && (Check(TokenKind::kComma) || Check(TokenKind::kRParen))) {
