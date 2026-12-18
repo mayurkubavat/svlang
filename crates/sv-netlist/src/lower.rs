@@ -345,6 +345,28 @@ pub fn lower_design(trees: &[Tree], design: &ElaboratedDesign, config: &LowerCon
     match lowerer.builder.finalize(sva_arena, properties, prop_expr_values, property_enables, symbol_values) {
         Ok(mut netlist) => {
             netlist.property_names = property_names;
+            // Record cut points and black-box abstractions configured in `LowerConfig`.
+            for u in &netlist.undriven {
+                if u.free != FreeKind::Cut {
+                    continue;
+                }
+                let kind = if config.black_box_instances.iter().any(|p| u.signal.starts_with(&format!("{p}."))) {
+                    crate::abstraction::AbstractionKind::BlackBoxInstance
+                } else if !config.black_box_modules.is_empty()
+                    && !config.cut_points.iter().any(|c| u.signal == *c || u.signal.starts_with(&format!("{c}.")))
+                {
+                    crate::abstraction::AbstractionKind::BlackBoxModule
+                } else {
+                    crate::abstraction::AbstractionKind::CutPoint
+                };
+                netlist.abstractions.entries.push(crate::abstraction::AbstractionEntry {
+                    kind,
+                    target: u.signal.clone(),
+                    width: u.hi - u.lo + 1,
+                    cut_values: vec![u.value],
+                    sound_over_approx: true,
+                });
+            }
             if config.tristate_contention_checks || config.tristate_floating_checks {
                 netlist.add_tristate_checks(config.tristate_contention_checks, config.tristate_floating_checks, 0);
             }

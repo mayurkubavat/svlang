@@ -115,6 +115,7 @@ impl<'a> Lowerer<'a> {
             symbol_values: Vec::with_capacity(src.symbol_values.len()),
             branch_muxes: Vec::new(),
             x_sources: XSourceManifest::default(),
+            abstractions: crate::abstraction::AbstractionManifest::default(),
         };
         Self {
             src,

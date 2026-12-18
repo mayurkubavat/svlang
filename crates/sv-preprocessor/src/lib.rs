@@ -15,6 +15,7 @@
 //! ```
 
 pub mod overlay;
+pub mod protect;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -22,6 +23,10 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub use protect::{
+    encrypt_protect_envelope, redact_protected_message, ProtectEncoding, ProtectEnvelopeInfo, ProtectErrorHandling,
+    ProtectKeyRequest, ProtectKeyStore, ProtectRights, StaticKeyStore, REDACTED_PROTECTED_DIAG,
+};
 pub use sv_lexer::{EditionDescriptor, EditionPolicy, KeywordVersion, LrmFeature};
 use sv_lexer::{Kind, LexOptions};
 
@@ -45,6 +50,9 @@ pub struct Options {
     /// Active IEEE 1364 / IEEE 1800 edition policy governing `` `begin_keywords ``
     /// and the default keyword set. Defaults to [`EditionPolicy::all`].
     pub edition_policy: sv_lexer::EditionPolicy,
+    /// Optional in-memory IEEE 1735-2014 key store enabling decryption and rights evaluation of
+    /// `` `pragma protect `` envelopes. When `None`, protected payload blocks are skipped.
+    pub protect_key_store: Option<Arc<dyn ProtectKeyStore>>,
 }
 
 /// Where a token came from: a file (index into `Output::files`) and a byte offset.
@@ -127,6 +135,9 @@ pub struct Output {
     pub skipped: Vec<(u32, u32, u32)>,
     /// The files given to the preprocessor (not included ones), in order.
     pub mains: Vec<u32>,
+    /// IEEE 1735-2014 protected envelopes encountered during preprocessing, with token spans and
+    /// evaluated rights for zero-leak diagnostic redaction.
+    pub protected_regions: Vec<ProtectEnvelopeInfo>,
 }
 
 /// A macro definition (`define) recorded in [`Output::macro_defs`].
@@ -234,6 +245,8 @@ struct T {
     written: Option<Origin>,
     /// See `PpToken::from_arg`.
     from_arg: bool,
+    /// Index into `Output::protected_regions` when this token originated from a decrypted IEEE 1735 envelope.
+    protected_region: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -313,6 +326,8 @@ pub struct Preprocessor {
     /// Per-directory filename cache for `resolve_include` to avoid repeated
     /// `stat` syscalls across many include directories.
     dir_cache: HashMap<PathBuf, DirEntries>,
+    /// Active IEEE 1735-2014 `` `pragma protect `` envelope parsing state.
+    protect_state: protect::ProtectParserState,
 }
 
 const STANDARD_MACROS: &[(&str, &str)] = &[
@@ -421,6 +436,7 @@ fn lex_to_t(src: &str, file: u32, from_macro: bool, origin_override: Option<Orig
                     from_macro,
                     written: (!from_macro).then_some(Origin { file, offset: tok.start }),
                     from_arg: false,
+                    protected_region: None,
                 });
                 space = false;
                 newline = false;
@@ -453,6 +469,7 @@ impl Preprocessor {
             default_nettype: Arc::from("wire"),
             in_celldefine: false,
             dir_cache: HashMap::new(),
+            protect_state: protect::ProtectParserState::default(),
         };
         if pp.opts.max_include_depth == 0 {
             pp.opts.max_include_depth = 1024;
@@ -514,6 +531,15 @@ impl Preprocessor {
         self.out.default_nettypes.push((0, self.default_nettype.clone()));
         self.out.celldefines.push((0, self.in_celldefine));
         while let Some(t) = self.next() {
+            let tok_idx = self.out.tokens.len() as u32;
+            if let Some(reg_idx) = t.protected_region {
+                if let Some(reg) = self.out.protected_regions.get_mut(reg_idx as usize) {
+                    if reg.token_start == u32::MAX {
+                        reg.token_start = tok_idx;
+                    }
+                    reg.token_end = tok_idx + 1;
+                }
+            }
             let written = t.written.unwrap_or(t.origin);
             self.out.tokens.push(PpToken {
                 kind: t.kind,
@@ -555,6 +581,13 @@ impl Preprocessor {
             all.default_nettypes.extend(out.default_nettypes.into_iter().map(|(t, d)| (t + base, d)));
             all.line_directives.extend(out.line_directives.into_iter().map(|(t, l, f, lv)| (t + base, l, f, lv)));
             all.celldefines.extend(out.celldefines.into_iter().map(|(t, c)| (t + base, c)));
+            all.protected_regions.extend(out.protected_regions.into_iter().map(|mut r| {
+                if r.token_start != u32::MAX {
+                    r.token_start += base;
+                    r.token_end += base;
+                }
+                r
+            }));
             all.files = out.files;
             all.sources = out.sources;
         }
@@ -583,6 +616,13 @@ impl Preprocessor {
             all.default_nettypes.extend(out.default_nettypes.into_iter().map(|(t, d)| (t + base, d)));
             all.line_directives.extend(out.line_directives.into_iter().map(|(t, l, f, lv)| (t + base, l, f, lv)));
             all.celldefines.extend(out.celldefines.into_iter().map(|(t, c)| (t + base, c)));
+            all.protected_regions.extend(out.protected_regions.into_iter().map(|mut r| {
+                if r.token_start != u32::MAX {
+                    r.token_start += base;
+                    r.token_end += base;
+                }
+                r
+            }));
             all.files = out.files;
             all.sources = out.sources;
         }
@@ -604,7 +644,18 @@ impl Preprocessor {
     }
 
     fn diag(&mut self, origin: Origin, message: String) {
-        self.out.diagnostics.push(Diagnostic { origin, message });
+        let active_protect_rights = self
+            .frames
+            .iter()
+            .rev()
+            .find_map(|f| f.toks.first().and_then(|t| t.protected_region))
+            .and_then(|idx| self.out.protected_regions.get(idx as usize))
+            .map(|r| &r.rights);
+        let final_msg = match active_protect_rights {
+            Some(rights) => protect::redact_protected_message(rights, &message),
+            None => message,
+        };
+        self.out.diagnostics.push(Diagnostic { origin, message: final_msg });
     }
 
     fn current_file(&self) -> Option<u32> {
@@ -857,6 +908,200 @@ impl Preprocessor {
         }
     }
 
+    fn extract_protected_payload_raw(&mut self, d_origin: Origin, stop_directive: &str) -> String {
+        let src = self.sources.get(d_origin.file as usize).cloned().unwrap_or_default();
+        let start = {
+            let mut p = d_origin.offset as usize;
+            while p < src.len() && src.as_bytes()[p] != b'\n' {
+                p += 1;
+            }
+            if p < src.len() && src.as_bytes()[p] == b'\n' {
+                p += 1;
+            }
+            p
+        };
+        let needle = format!("`{stop_directive}");
+        let mut end = src.len();
+        while let Some(tok) = self.raw_peek() {
+            if tok.kind == Kind::Directive && *tok.text == *needle {
+                if tok.origin.file == d_origin.file {
+                    end = tok.origin.offset as usize;
+                }
+                break;
+            }
+            self.raw_next();
+        }
+        if start <= end && end <= src.len() {
+            src[start..end].to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    fn handle_pragma_protect(&mut self, d: &T, rest: &[T], key_store: Arc<dyn ProtectKeyStore>) {
+        // Read the raw directive line from the outer source so quoted strings and nested
+        // `viewport = (object = "...", access = "...")` attributes parse without lexer loss.
+        let raw_line = self
+            .sources
+            .get(d.origin.file as usize)
+            .map(|src| {
+                let s = d.origin.offset as usize;
+                let tail = src.get(s..).unwrap_or("");
+                tail.split('\n').next().unwrap_or("").trim_end_matches('\r').to_string()
+            })
+            .unwrap_or_default();
+        let after_protect = raw_line.find("protect").map(|p| raw_line[p + "protect".len()..].trim()).unwrap_or("");
+
+        let has_kw = |kw: &str| rest[1..].iter().any(|t| &*t.text == kw);
+        if has_kw("begin_protected") {
+            self.protect_state =
+                protect::ProtectParserState { in_envelope: true, start_offset: d.origin.offset, ..Default::default() };
+        } else if !self.protect_state.in_envelope {
+            self.protect_state.in_envelope = true;
+            self.protect_state.start_offset = d.origin.offset;
+        }
+        self.protect_state.apply_pragma_line(after_protect);
+
+        if has_kw("key_block") {
+            let raw_kb = self.extract_protected_payload_raw(d.origin, "pragma");
+            if let Ok(decoded) = protect::decode_block_payload(self.protect_state.encoding, &raw_kb) {
+                self.protect_state.encrypted_key_block = Some(decoded);
+            }
+            return;
+        }
+        if has_kw("digest_block") {
+            self.skip_protected_payload("pragma", false);
+            return;
+        }
+        if has_kw("data_block") {
+            let raw_payload = self.extract_protected_payload_raw(d.origin, "pragma");
+            let envelope_origin = Origin { file: d.origin.file, offset: self.protect_state.start_offset };
+            let rights = self.protect_state.rights.clone();
+
+            // Enforce `decrypt_license` before attempting key resolution or decryption.
+            if let Some(ref lic) = rights.decrypt_license {
+                if !key_store.has_license(lic) {
+                    self.out.protected_regions.push(ProtectEnvelopeInfo {
+                        file: d.origin.file,
+                        start_offset: self.protect_state.start_offset,
+                        end_offset: d.origin.offset,
+                        token_start: u32::MAX,
+                        token_end: u32::MAX,
+                        key_owner: self.protect_state.key_owner.clone(),
+                        key_name: self.protect_state.key_name.clone(),
+                        key_method: self.protect_state.key_method.clone(),
+                        data_method: self.protect_state.data_method.clone(),
+                        encoding: self.protect_state.encoding,
+                        rights: rights.clone(),
+                        decrypted: false,
+                    });
+                    let raw_msg = format!("missing decrypt_license '{lic}' for protected envelope");
+                    self.out.diagnostics.push(Diagnostic {
+                        origin: envelope_origin,
+                        message: protect::redact_protected_message(&rights, &raw_msg),
+                    });
+                    return;
+                }
+            }
+
+            let req = ProtectKeyRequest {
+                key_owner: self.protect_state.key_owner.as_deref(),
+                key_name: self.protect_state.key_name.as_deref(),
+                key_method: self.protect_state.key_method.as_deref(),
+                data_method: self.protect_state.data_method.as_deref(),
+                encrypted_key_block: self.protect_state.encrypted_key_block.as_deref(),
+            };
+            let Some(mut key) = key_store.resolve_key(&req) else {
+                self.out.protected_regions.push(ProtectEnvelopeInfo {
+                    file: d.origin.file,
+                    start_offset: self.protect_state.start_offset,
+                    end_offset: d.origin.offset,
+                    token_start: u32::MAX,
+                    token_end: u32::MAX,
+                    key_owner: self.protect_state.key_owner.clone(),
+                    key_name: self.protect_state.key_name.clone(),
+                    key_method: self.protect_state.key_method.clone(),
+                    data_method: self.protect_state.data_method.clone(),
+                    encoding: self.protect_state.encoding,
+                    rights: rights.clone(),
+                    decrypted: false,
+                });
+                let raw_msg = "failed to resolve decryption key for IEEE 1735 protected envelope";
+                self.out.diagnostics.push(Diagnostic {
+                    origin: envelope_origin,
+                    message: protect::redact_protected_message(&rights, raw_msg),
+                });
+                return;
+            };
+
+            let method = self.protect_state.data_method.as_deref().unwrap_or("xor-cbc");
+            let decoded = protect::decode_block_payload(self.protect_state.encoding, &raw_payload);
+            let decrypted = decoded.and_then(|ct| protect::decrypt_payload(method, &key, &ct));
+            protect::wipe_bytes(&mut key);
+
+            match decrypted {
+                Ok(mut plain_bytes) => {
+                    let plain_str = String::from_utf8_lossy(&plain_bytes).into_owned();
+                    protect::wipe_bytes(&mut plain_bytes);
+                    let reg_idx = self.out.protected_regions.len() as u32;
+                    self.out.protected_regions.push(ProtectEnvelopeInfo {
+                        file: d.origin.file,
+                        start_offset: self.protect_state.start_offset,
+                        end_offset: d.origin.offset,
+                        token_start: u32::MAX,
+                        token_end: u32::MAX,
+                        key_owner: self.protect_state.key_owner.clone(),
+                        key_name: self.protect_state.key_name.clone(),
+                        key_method: self.protect_state.key_method.clone(),
+                        data_method: self.protect_state.data_method.clone(),
+                        encoding: self.protect_state.encoding,
+                        rights,
+                        decrypted: true,
+                    });
+                    // Lex strictly in memory; anchor all tokens to the outer envelope origin so
+                    // decrypted plaintext is never added to `Output::sources`.
+                    let mut toks = lex_to_t(&plain_str, d.origin.file, true, Some(envelope_origin), self.lex_opts());
+                    let mut wipe_str = plain_str.into_bytes();
+                    protect::wipe_bytes(&mut wipe_str);
+                    for tok in &mut toks {
+                        tok.protected_region = Some(reg_idx);
+                    }
+                    self.frames.push(Frame { toks, idx: 0, macro_name: None, file: None, line_override: None });
+                }
+                Err(err) => {
+                    self.out.protected_regions.push(ProtectEnvelopeInfo {
+                        file: d.origin.file,
+                        start_offset: self.protect_state.start_offset,
+                        end_offset: d.origin.offset,
+                        token_start: u32::MAX,
+                        token_end: u32::MAX,
+                        key_owner: self.protect_state.key_owner.clone(),
+                        key_name: self.protect_state.key_name.clone(),
+                        key_method: self.protect_state.key_method.clone(),
+                        data_method: self.protect_state.data_method.clone(),
+                        encoding: self.protect_state.encoding,
+                        rights: rights.clone(),
+                        decrypted: false,
+                    });
+                    self.out.diagnostics.push(Diagnostic {
+                        origin: envelope_origin,
+                        message: protect::redact_protected_message(&rights, &err),
+                    });
+                }
+            }
+            return;
+        }
+        if has_kw("end_protected") {
+            let end_off = d.origin.offset + raw_line.len() as u32;
+            if let Some(last) = self.out.protected_regions.last_mut() {
+                if last.file == d.origin.file {
+                    last.end_offset = end_off;
+                }
+            }
+            self.protect_state = protect::ProtectParserState::default();
+        }
+    }
+
     fn skip_protected_payload(&mut self, stop_directive: &str, consume_stop: bool) {
         let needle = format!("`{stop_directive}");
         while let Some(tok) = self.raw_peek() {
@@ -948,11 +1193,14 @@ impl Preprocessor {
                 let rest = self.rest_of_line();
                 if !rest.first().is_some_and(|t| matches!(t.kind, Kind::Identifier | Kind::Keyword)) {
                     self.diag(d.origin, "`pragma needs a name".into());
-                } else if rest.first().is_some_and(|t| &*t.text == "protect")
-                    && rest[1..].iter().any(|t| matches!(&*t.text, "key_block" | "data_block" | "digest_block"))
-                {
-                    // IEEE 1800-2023 Clause 34: skip raw encoded payload lines until the next `pragma.
-                    self.skip_protected_payload("pragma", false);
+                } else if rest.first().is_some_and(|t| &*t.text == "protect") {
+                    if let Some(ks) = self.opts.protect_key_store.clone() {
+                        self.handle_pragma_protect(d, &rest, ks);
+                    } else if rest[1..].iter().any(|t| matches!(&*t.text, "key_block" | "data_block" | "digest_block"))
+                    {
+                        // IEEE 1800-2023 Clause 34: skip raw encoded payload lines until the next `pragma.
+                        self.skip_protected_payload("pragma", false);
+                    }
                 }
             }
             "line" => {
@@ -1578,6 +1826,7 @@ impl Preprocessor {
             space_before: space,
             newline_before: false,
             from_arg: false,
+            protected_region: use_tok.protected_region.or(t.protected_region),
             ..t.clone()
         };
         let param = |s: &str| names.iter().position(|n| *n == s);
@@ -1649,6 +1898,7 @@ impl Preprocessor {
                         from_macro: true,
                         written: None,
                         from_arg: false,
+                        protected_region: use_tok.protected_region,
                     });
                     i = j + 1;
                     continue;

@@ -766,6 +766,20 @@ struct AstHasher {
             HashStmt(n.fail_stmt.get());
           } else if constexpr (std::is_same_v<T, DefaultDisableIffDecl>) {
             HashExpr(n.cond.get());
+          } else if constexpr (std::is_same_v<T, SpecifyBlockDecl>) {
+            MixU64(seed, n.timing_checks.size());
+            for (const TimingCheckDecl& tc : n.timing_checks) {
+              MixU64(seed, static_cast<uint64_t>(tc.kind));
+              MixStr(seed, tc.reference_event.signal);
+              if (tc.data_event.has_value()) {
+                MixStr(seed, tc.data_event->signal);
+              }
+              MixStr(seed, tc.notifier);
+              MixStr(seed, tc.delayed_reference);
+              MixStr(seed, tc.delayed_data);
+              HashExpr(tc.limit1.get());
+              HashExpr(tc.limit2.get());
+            }
           }
         },
         item.node);

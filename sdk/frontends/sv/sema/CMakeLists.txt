@@ -11,6 +11,7 @@ add_library(
   src/elab_clocking_bind.cpp
   src/elab_conformance.cpp
   src/elab_program_checker.cpp
+  src/sdf_annotator.cpp
   src/type_format.cpp
   src/design_index.cpp
   src/design_lookup.cpp
@@ -28,6 +29,7 @@ target_sources(
          FILES
            include/sv/sema/elab.hpp
            include/sv/sema/elab_const_value.hpp
+           include/sv/sema/sdf_annotator.hpp
            include/sv/sema/type_format.hpp
            include/sv/sema/design_index.hpp
            include/sv/sema/type_resolver.hpp)

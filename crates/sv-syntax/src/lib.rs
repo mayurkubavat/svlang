@@ -48,8 +48,9 @@ pub use kinds::SyntaxKind;
 pub use outline::{outline, OutlineEntry};
 pub use sv_lexer::{EditionDescriptor, EditionPolicy, KeywordVersion, Kind as TokenKind, LrmFeature};
 pub use sv_preprocessor::{
-    overlay, parse_time_unit_exp, CondEvent, CondKind, IncludeEdge, MacroArg, MacroDef, MacroUse, Options, Origin,
-    DEFAULT_TIME_UNIT,
+    encrypt_protect_envelope, overlay, parse_time_unit_exp, redact_protected_message, CondEvent, CondKind, IncludeEdge,
+    MacroArg, MacroDef, MacroUse, Options, Origin, ProtectEncoding, ProtectEnvelopeInfo, ProtectErrorHandling,
+    ProtectKeyRequest, ProtectKeyStore, ProtectRights, StaticKeyStore, DEFAULT_TIME_UNIT, REDACTED_PROTECTED_DIAG,
 };
 /// A built-in data type keyword (`int`, `bit`, `string`, ...).
 pub fn is_builtin_type(s: &str) -> bool {
@@ -131,6 +132,7 @@ pub fn parse_output(out: sv_preprocessor::Output) -> Tree {
         line_directives: out.line_directives,
         celldefines: out.celldefines,
         mains: out.mains,
+        protected_regions: out.protected_regions,
         isolated_unit: false,
         library: false,
         library_name: None,

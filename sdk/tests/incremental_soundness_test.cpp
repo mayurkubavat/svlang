@@ -1293,6 +1293,29 @@ using namespace sv::syntax;
               .fail_stmt = CloneStmt(n.fail_stmt.get()),
               .loc = n.loc,
           };
+        } else if constexpr (std::is_same_v<T, SpecifyBlockDecl>) {
+          SpecifyBlockDecl out;
+          out.loc = n.loc;
+          out.timing_checks.reserve(n.timing_checks.size());
+          for (const TimingCheckDecl& tc : n.timing_checks) {
+            TimingCheckDecl c;
+            c.kind = tc.kind;
+            c.reference_event = tc.reference_event;
+            c.data_event = tc.data_event;
+            c.limit1 = CloneExpr(tc.limit1.get());
+            c.limit2 = CloneExpr(tc.limit2.get());
+            c.notifier = tc.notifier;
+            c.notifier_loc = tc.notifier_loc;
+            c.timestamp_condition = tc.timestamp_condition;
+            c.timecheck_condition = tc.timecheck_condition;
+            c.delayed_reference = tc.delayed_reference;
+            c.delayed_reference_loc = tc.delayed_reference_loc;
+            c.delayed_data = tc.delayed_data;
+            c.delayed_data_loc = tc.delayed_data_loc;
+            c.loc = tc.loc;
+            out.timing_checks.push_back(std::move(c));
+          }
+          return out;
         }
       },
       item.node);

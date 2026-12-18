@@ -830,6 +830,8 @@ pub struct Netlist {
     pub branch_muxes: Vec<BranchMux>,
     /// Structured manifest of uninitialized states, X/Z constants, and plain undriven slices.
     pub x_sources: XSourceManifest,
+    /// Structured manifest of formal abstractions (cutpoints, black boxes, memory abstractions).
+    pub abstractions: crate::abstraction::AbstractionManifest,
 }
 
 /// Configuration controlling RTL netlist lowering.
@@ -1371,6 +1373,13 @@ impl Netlist {
                 loc,
                 free: FreeKind::Cut,
             });
+            self.abstractions.entries.push(crate::abstraction::AbstractionEntry {
+                kind: crate::abstraction::AbstractionKind::ArithBlackBox,
+                target: sig.clone(),
+                width: w,
+                cut_values: vec![vid],
+                sound_over_approx: true,
+            });
             self.values[vi].kind = ValueKind::Undriven(uid);
             if self.values[vi].name.is_none() {
                 self.values[vi].name = Some(sig);
@@ -1392,11 +1401,14 @@ impl Netlist {
         }
         let mut remap: Vec<Option<MemId>> = vec![None; self.memories.len()];
         let mut mem_names: Vec<String> = vec![String::new(); self.memories.len()];
+        let mut mem_widths: Vec<u32> = vec![0; self.memories.len()];
+        let mut mem_cuts: Vec<Vec<ValueId>> = vec![Vec::new(); self.memories.len()];
         let mut kept: Vec<Memory> = Vec::new();
         let mut boxed = 0usize;
         for mut mem in std::mem::take(&mut self.memories) {
             let idx = mem.id.0 as usize;
             mem_names[idx] = mem.name.clone();
+            mem_widths[idx] = mem.width;
             if (mem.depth as usize) >= min_words {
                 boxed += 1;
             } else {
@@ -1438,9 +1450,23 @@ impl Netlist {
                 loc,
                 free: FreeKind::Cut,
             });
+            mem_cuts[old_idx].push(vid);
             self.values[vi].kind = ValueKind::Undriven(uid);
             if self.values[vi].name.is_none() {
                 self.values[vi].name = Some(sig);
+            }
+        }
+        for (old_idx, cuts) in mem_cuts.into_iter().enumerate() {
+            if remap[old_idx].is_none() && !cuts.is_empty() {
+                self.abstractions.entries.push(crate::abstraction::AbstractionEntry {
+                    kind: crate::abstraction::AbstractionKind::MemoryAbstract(
+                        crate::abstraction::MemoryAbstractMode::UnconstrainedRead,
+                    ),
+                    target: mem_names[old_idx].clone(),
+                    width: mem_widths[old_idx],
+                    cut_values: cuts,
+                    sound_over_approx: true,
+                });
             }
         }
         self.toposort();
@@ -2084,6 +2110,19 @@ impl Netlist {
                 );
             }
         }
+        for abs in &self.abstractions.entries {
+            for &cv in &abs.cut_values {
+                visit_root(
+                    cv.0 as usize,
+                    &self.values,
+                    &self.memories,
+                    &self.sampled,
+                    &mut state,
+                    &mut stack,
+                    &mut order,
+                );
+            }
+        }
 
         let mut remap = vec![ValueId(0); n];
         let mut new_values = Vec::with_capacity(order.len());
@@ -2174,6 +2213,11 @@ impl Netlist {
             map_v(&mut tb.any_enable);
             if let Some(conf) = &mut tb.conflict {
                 map_v(conf);
+            }
+        }
+        for abs in &mut self.abstractions.entries {
+            for cv in &mut abs.cut_values {
+                map_v(cv);
             }
         }
         let mut live_branches: Vec<BranchMux> = Vec::with_capacity(self.branch_muxes.len());

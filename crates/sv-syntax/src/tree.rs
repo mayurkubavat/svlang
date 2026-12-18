@@ -109,6 +109,9 @@ pub struct Tree {
     pub celldefines: Vec<(u32, bool)>,
     /// The files read as compilation inputs (not included), in order.
     pub mains: Vec<u32>,
+    /// IEEE 1735-2014 protected envelopes encountered during preprocessing, with token spans and
+    /// evaluated rights for zero-leak diagnostic redaction.
+    pub protected_regions: Vec<sv_preprocessor::ProtectEnvelopeInfo>,
     /// When `true`, this tree was compiled as an isolated per-file compilation unit
     /// (`-sfcu` / `--separate-units`), so its `$unit` declarations are isolated from
     /// other trees in the compilation.
@@ -145,6 +148,11 @@ impl Tree {
                 .collect()
         });
         all.get(file).map_or(&[0][..], Vec::as_slice)
+    }
+
+    /// Returns the [`sv_preprocessor::ProtectEnvelopeInfo`] enclosing `tok_idx`, if any.
+    pub fn protected_region_for_token(&self, tok_idx: u32) -> Option<&sv_preprocessor::ProtectEnvelopeInfo> {
+        self.protected_regions.iter().find(|r| r.contains_token(tok_idx))
     }
 
     /// Whether `node` begins inside an active `` `celldefine `` region (IEEE 1800-2023 §22.10).

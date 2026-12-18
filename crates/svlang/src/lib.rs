@@ -50,7 +50,16 @@ pub use sv_syntax as syntax;
 pub use sv_yosys as yosys;
 
 pub use sv_lexer::{EditionDescriptor, EditionPolicy, KeywordVersion, LrmFeature};
-pub use sv_netlist::{LowerConfig, LowerOutcome, Netlist, NetlistDiag};
+pub use sv_netlist::{
+    build_sec_miter, lower_dual_rail, AbstractionEntry, AbstractionKind, AbstractionManifest, ClockDomainId,
+    ClockDomainInfo, CrossingKind, DomainAnalysis, DomainCrossing, DualRailConfig, InjectedMetastability, LowerConfig,
+    LowerOutcome, MemoryAbstractMode, MetastabilityConfig, MetastabilityInjectionReport, Netlist, NetlistDiag,
+    ResetDomainId, ResetDomainInfo, RetimingStateMap, SecComparisonMode, SecMiterConfig, SecMiterResult,
+};
+pub use sv_preprocessor::{
+    encrypt_protect_envelope, redact_protected_message, ProtectEncoding, ProtectEnvelopeInfo, ProtectErrorHandling,
+    ProtectKeyRequest, ProtectKeyStore, ProtectRights, StaticKeyStore, REDACTED_PROTECTED_DIAG,
+};
 
 pub use sv_semantic::{
     format_scoped_call, format_scoped_chain, format_type, AnalyzedUnitRecord, BinaryOp, BitState, BoundExpr,
@@ -121,6 +130,7 @@ pub struct Driver {
     vcs_compat: bool,
     record_unknown_macro_uses: bool,
     edition_policy: EditionPolicy,
+    protect_key_store: Option<std::sync::Arc<dyn ProtectKeyStore>>,
     include_dirs: Vec<PathBuf>,
     defines: Vec<(String, Option<String>)>,
     tops: Vec<String>,
@@ -146,6 +156,7 @@ impl Driver {
             vcs_compat: false,
             record_unknown_macro_uses: false,
             edition_policy: EditionPolicy::all(),
+            protect_key_store: None,
             include_dirs: Vec::new(),
             defines: Vec::new(),
             tops: Vec::new(),
@@ -207,6 +218,13 @@ impl Driver {
     /// Configures the IEEE 1364 / IEEE 1800 [`EditionPolicy`] enforced during preprocessing.
     pub fn edition_policy(mut self, policy: EditionPolicy) -> Self {
         self.edition_policy = policy;
+        self
+    }
+
+    /// Configures an in-memory IEEE 1735-2014 [`ProtectKeyStore`] for decrypting `` `pragma protect ``
+    /// envelopes and enforcing rights-based diagnostic redaction.
+    pub fn protect_key_store(mut self, store: std::sync::Arc<dyn ProtectKeyStore>) -> Self {
+        self.protect_key_store = Some(store);
         self
     }
 
@@ -334,6 +352,7 @@ impl Driver {
             vcs_compat: self.vcs_compat,
             record_unknown_macro_uses: self.record_unknown_macro_uses,
             edition_policy: self.edition_policy,
+            protect_key_store: self.protect_key_store.clone(),
             ..syntax::Options::default()
         }
     }
@@ -401,6 +420,13 @@ impl Driver {
                 all.default_nettypes.extend(out.default_nettypes.into_iter().map(|(t, d)| (t + base, d)));
                 all.line_directives.extend(out.line_directives.into_iter().map(|(t, l, f, lv)| (t + base, l, f, lv)));
                 all.celldefines.extend(out.celldefines.into_iter().map(|(t, c)| (t + base, c)));
+                all.protected_regions.extend(out.protected_regions.into_iter().map(|mut r| {
+                    if r.token_start != u32::MAX {
+                        r.token_start += base;
+                        r.token_end += base;
+                    }
+                    r
+                }));
                 all.files = out.files;
                 all.sources = out.sources;
             }
@@ -607,13 +633,17 @@ impl Compilation {
                 None => (l.file, l.line, l.column),
             };
             let file = loc.files().get(file as usize).cloned().unwrap_or_default();
+            let (column, message) = match t.protected_region_for_token(tok) {
+                Some(reg) if !reg.rights.disclose_source() => (0, redact_protected_message(&reg.rights, &d.message)),
+                _ => (column, d.message),
+            };
             out.push(Diagnostic {
                 file,
                 line,
                 column,
                 stage: DiagnosticStage::Semantic,
                 severity: Severity::Error,
-                message: d.message,
+                message,
             });
         }
         // A `-top` that names nothing would otherwise pass in silence with an empty design.
@@ -915,13 +945,17 @@ fn collect_syntax_diagnostics(ix: usize, t: &Tree, loc: &mut Locator, out: &mut 
             Some((f, line)) => (f, line, 0),
             None => (l.file, l.line, l.column),
         };
+        let (column, message) = match t.protected_region_for_token(tok) {
+            Some(reg) if !reg.rights.disclose_source() => (0, redact_protected_message(&reg.rights, &e.message)),
+            _ => (column, e.message.clone()),
+        };
         out.push(Diagnostic {
             file: file_of(loc, file),
             line,
             column,
             stage: DiagnosticStage::Parser,
             severity: Severity::Error,
-            message: e.message.clone(),
+            message,
         });
     }
 }

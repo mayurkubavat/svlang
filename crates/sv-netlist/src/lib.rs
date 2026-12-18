@@ -51,7 +51,9 @@
 //! assert_eq!(nl.properties.len(), 1);
 //! ```
 
+pub mod abstraction;
 mod builder;
+pub mod cdc_rdc;
 mod comb_loop;
 mod drivers;
 pub mod dual_rail;
@@ -61,13 +63,20 @@ pub mod ir;
 mod loops_sub;
 mod lower;
 mod proc;
+pub mod sec_miter;
 pub mod sva;
 mod sva_locals;
 mod sva_nfa;
 
+pub use abstraction::{AbstractionEntry, AbstractionKind, AbstractionManifest, MemoryAbstractMode};
+pub use cdc_rdc::{
+    ClockDomainId, ClockDomainInfo, CrossingKind, DomainAnalysis, DomainCrossing, InjectedMetastability,
+    MetastabilityConfig, MetastabilityInjectionReport, ResetDomainId, ResetDomainInfo,
+};
 pub use dual_rail::{lower_dual_rail, DualRailConfig};
 pub use ir::*;
 pub use lower::lower_design;
+pub use sec_miter::{build_sec_miter, RetimingStateMap, SecComparisonMode, SecMiterConfig, SecMiterResult};
 pub use sva::{
     ClockSkip, Compiled, ExternalProperty, PropertyOptions, PropertyOutcome, MAX_PROPERTY_SPAN, MAX_PROPERTY_TERMS,
 };

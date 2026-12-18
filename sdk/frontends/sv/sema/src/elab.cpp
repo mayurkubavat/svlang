@@ -1102,6 +1102,7 @@ class Elaborator {
     SV_RETURN_IF_ERROR(ElaborateBodyItems(mod.items, env, out, "", nullptr,
                                           /*skip_imports=*/true, &overrides, array_overrides,
                                           type_overrides, aggregate_overrides));
+    SV_RETURN_IF_ERROR(ElaborateSpecifyTimingChecks(out, env));
     SV_RETURN_IF_ERROR(detail::NormalizeProgramAndCheckerBody(mod, out));
 
     out.params = std::move(env.params);
@@ -1114,6 +1115,164 @@ class Elaborator {
     out.typedefs = std::move(env.typedefs);
     out.enum_constants = std::move(env.enums);
     return out;
+  }
+
+  Status ElaborateSpecifyTimingChecks(CanonicalInstanceBody& out, const ScopeEnv& env) {
+    if (out.specify_blocks.empty()) {
+      return OkStatus();
+    }
+
+    auto find_signal = [&](std::string_view name) -> const ElaboratedSignal* {
+      for (const ElaboratedSignal& s : out.signals) {
+        if (s.name == name) {
+          return &s;
+        }
+      }
+      for (const ElaboratedSignal& p : out.ports) {
+        if (p.name == name) {
+          return &p;
+        }
+      }
+      return nullptr;
+    };
+
+    auto eval_limit_double = [&](const Expr* expr) -> std::optional<double> {
+      if (expr == nullptr) {
+        return std::nullopt;
+      }
+      auto cv = EvalConst(*expr, env);
+      if (!cv.has_value()) {
+        return std::nullopt;
+      }
+      if (const auto* d = std::get_if<double>(&*cv); d != nullptr) {
+        return *d;
+      }
+      if (const auto* lv = std::get_if<Logic4>(&*cv); lv != nullptr) {
+        if (lv->IsSigned()) {
+          if (auto u = lv->Resize(64, true).ToU64(); u.has_value()) {
+            return static_cast<double>(static_cast<int64_t>(*u));
+          }
+        }
+        if (auto u = lv->ToU64(); u.has_value()) {
+          return static_cast<double>(*u);
+        }
+      }
+      return std::nullopt;
+    };
+
+    auto report_or_fail = [&](DiagnosticCode code, std::string msg, SourceLoc loc) -> Status {
+      if (!Recovering()) {
+        return std::unexpected(Error::Make(DiagnosticCodeToErrorCode(code), std::move(msg), loc));
+      }
+      RecordElabError(code, Error::Make(DiagnosticCodeToErrorCode(code), std::move(msg), loc));
+      return OkStatus();
+    };
+
+    for (const SpecifyBlockDecl* blk : out.specify_blocks) {
+      for (const TimingCheckDecl& tc : blk->timing_checks) {
+        ElaboratedTimingCheck etc;
+        etc.kind = tc.kind;
+        etc.reference_signal = tc.reference_event.signal;
+        if (tc.data_event.has_value()) {
+          etc.data_signal = tc.data_event->signal;
+        }
+        etc.limit1 = eval_limit_double(tc.limit1.get());
+        etc.limit2 = eval_limit_double(tc.limit2.get());
+        etc.has_negative_limit = (etc.limit1.has_value() && *etc.limit1 < 0.0) ||
+                                 (etc.limit2.has_value() && *etc.limit2 < 0.0);
+        etc.notifier = tc.notifier;
+        etc.timestamp_condition = tc.timestamp_condition;
+        etc.timecheck_condition = tc.timecheck_condition;
+        etc.delayed_reference = tc.delayed_reference;
+        etc.delayed_data = tc.delayed_data;
+        etc.has_delayed_signals = !tc.delayed_reference.empty() || !tc.delayed_data.empty();
+        etc.loc = tc.loc;
+
+        // IEEE 1800-2023 §31.4: validate optional notifier resolves to a 1-bit reg/var in module
+        // scope.
+        if (!tc.notifier.empty()) {
+          const ElaboratedSignal* nsig = find_signal(tc.notifier);
+          if (nsig == nullptr) {
+            SV_RETURN_IF_ERROR(
+                report_or_fail(DiagnosticCode::kElabUnknownIdent,
+                               sv::Format("timing check notifier '{}' is not declared in module "
+                                          "'{}' (IEEE 1800-2023 §31.4)",
+                                          tc.notifier, out.module_name),
+                               tc.notifier_loc.IsKnown() ? tc.notifier_loc : tc.loc));
+          } else if (nsig->type.net_kind != syntax::NetKind::kNone) {
+            SV_RETURN_IF_ERROR(report_or_fail(
+                DiagnosticCode::kElabGeneral,
+                sv::Format("timing check notifier '{}' in module '{}' must be a 1-bit variable "
+                           "(reg/logic), not a net (IEEE 1800-2023 §31.4)",
+                           tc.notifier, out.module_name),
+                tc.notifier_loc.IsKnown() ? tc.notifier_loc : tc.loc));
+          } else if (nsig->type.width != 1u || !nsig->unpacked_dims.empty()) {
+            SV_RETURN_IF_ERROR(report_or_fail(
+                DiagnosticCode::kElabGeneral,
+                sv::Format("timing check notifier '{}' in module '{}' must be a scalar 1-bit "
+                           "variable, got width {} (IEEE 1800-2023 §31.4)",
+                           tc.notifier, out.module_name, nsig->type.width),
+                tc.notifier_loc.IsKnown() ? tc.notifier_loc : tc.loc));
+          } else {
+            etc.notifier_valid = true;
+          }
+        }
+
+        // IEEE 1800-2023 §31.9: negative timing check limits are only permitted on `$setuphold`
+        // and `$recrem` and require `limit1 + limit2 > 0`.
+        if (etc.has_negative_limit) {
+          const bool supports_neg =
+              (tc.kind == TimingCheckKind::kSetuphold || tc.kind == TimingCheckKind::kRecrem);
+          if (!supports_neg) {
+            SV_RETURN_IF_ERROR(report_or_fail(
+                DiagnosticCode::kElabGeneral,
+                sv::Format("negative timing check limit in module '{}' is only supported on "
+                           "$setuphold and $recrem (IEEE 1800-2023 §31.9)",
+                           out.module_name),
+                tc.loc));
+          } else if (etc.limit1.has_value() && etc.limit2.has_value() &&
+                     (*etc.limit1 + *etc.limit2) <= 0.0) {
+            SV_RETURN_IF_ERROR(report_or_fail(
+                DiagnosticCode::kElabGeneral,
+                sv::Format("negative timing check window in module '{}' requires limit1 + limit2 > "
+                           "0, got {} + {} <= 0 (IEEE 1800-2023 §31.9)",
+                           out.module_name, *etc.limit1, *etc.limit2),
+                tc.loc));
+          }
+        }
+
+        // Validate explicitly declared delayed_reference / delayed_data signals if present in
+        // scope.
+        auto check_delayed = [&](std::string_view dname, SourceLoc dloc,
+                                 std::string_view role) -> Status {
+          if (dname.empty()) {
+            return OkStatus();
+          }
+          // Strip optional constant bit-select `[idx]` for declaration lookup.
+          const size_t br = dname.find('[');
+          const std::string_view base =
+              (br == std::string_view::npos) ? dname : dname.substr(0, br);
+          if (const ElaboratedSignal* dsig = find_signal(base); dsig != nullptr) {
+            if (br == std::string_view::npos && dsig->type.width != 1u &&
+                dsig->unpacked_dims.empty()) {
+              return report_or_fail(
+                  DiagnosticCode::kElabGeneral,
+                  sv::Format("{} '{}' in module '{}' must be a 1-bit internal delayed signal "
+                             "(IEEE 1800-2023 §31.9)",
+                             role, dname, out.module_name),
+                  dloc.IsKnown() ? dloc : tc.loc);
+            }
+          }
+          return OkStatus();
+        };
+        SV_RETURN_IF_ERROR(
+            check_delayed(tc.delayed_reference, tc.delayed_reference_loc, "delayed_reference"));
+        SV_RETURN_IF_ERROR(check_delayed(tc.delayed_data, tc.delayed_data_loc, "delayed_data"));
+
+        out.timing_checks.push_back(std::move(etc));
+      }
+    }
+    return OkStatus();
   }
 
   Status ElaborateBodyItems(
@@ -1308,6 +1467,9 @@ class Elaborator {
             } else if constexpr (std::is_same_v<T, ConcurrentAssertDecl>) {
               out.concurrent_asserts.push_back(&node);
               out.concurrent_assert_gen_ctxs.push_back(gen_ctx);
+              return OkStatus();
+            } else if constexpr (std::is_same_v<T, SpecifyBlockDecl>) {
+              out.specify_blocks.push_back(&node);
               return OkStatus();
             } else if constexpr (std::is_same_v<T, GenvarDecl>) {
               return OkStatus();

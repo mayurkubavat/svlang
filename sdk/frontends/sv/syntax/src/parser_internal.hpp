@@ -234,6 +234,9 @@ class Parser {
   Result<SvaPropertyExpr> ParseSvaPropertyExpr();
   Status ParseSvaNamedDecl(std::vector<ModuleItem>& items);
   Status ParseConcurrentAssertDecl(std::vector<ModuleItem>& items, std::string label);
+  Status ParseSpecifyBlock(std::vector<ModuleItem>& items);
+  Result<TimingCheckEvent> ParseTimingCheckEvent();
+  Result<TimingCheckDecl> ParseTimingCheckDecl(TimingCheckKind kind, SourceLoc loc);
   Status ParseParamStmt(std::vector<ModuleItem>& items);
   Status ParseTypedefDecl(std::vector<ModuleItem>& items);
   Status ParseImportDecl(std::vector<ModuleItem>& items);

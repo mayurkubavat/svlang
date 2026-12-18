@@ -411,6 +411,7 @@ ElaboratedInstance MaterializeInstanceFromBody(
   out.sva_decls = body->sva_decls;
   out.concurrent_asserts = body->concurrent_asserts;
   out.concurrent_assert_gen_ctxs = body->concurrent_assert_gen_ctxs;
+  out.timing_checks = body->timing_checks;
 
   out.children.reserve(body->child_specs.size());
   return out;

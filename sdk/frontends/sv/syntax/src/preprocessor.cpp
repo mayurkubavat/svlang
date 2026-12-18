@@ -314,6 +314,8 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
   recorded_timescales_.clear();
   recorded_timescales_.emplace_back(0u, active_timescale_);
   recorded_line_directives_.clear();
+  recorded_protected_regions_.clear();
+  protect_state_ = ActiveProtectState{};
   file_line_overrides_.clear();
   ResetMetadata();
 
@@ -335,7 +337,11 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
   out.celldefines = std::move(recorded_celldefines_);
   out.timescales = std::move(recorded_timescales_);
   out.line_directives = std::move(recorded_line_directives_);
+  out.protected_regions = std::move(recorded_protected_regions_);
   FinalizeMetadata(out);
+  if (options_.diagnostics != nullptr && !out.protected_regions.empty()) {
+    RedactProtectedDiagnostics(*options_.diagnostics, out.protected_regions);
+  }
   return out;
 }
 
@@ -839,6 +845,11 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
       return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
                         "expected pragma_name identifier after `pragma", loc, 7);
     }
+    if (options_.protect_key_store != nullptr && trimmed.starts_with("protect") &&
+        (trimmed.size() == 7 || !IsIdentCont(trimmed[7]))) {
+      return HandlePragmaProtect(Trim(trimmed.substr(7)), text, pos, loc, include_depth,
+                                 macro_depth, out);
+    }
     if (HasProtectBlockKeyword(trimmed)) {
       SkipProtectedPayload(text, pos, "pragma", /*consume_stop=*/false);
     }
@@ -1147,6 +1158,284 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   }
   current_expansion_id_ = prev_exp_id;
   return st;
+}
+
+namespace {
+
+std::optional<std::string> ExtractProtectAttr(std::string_view line, std::string_view key) {
+  size_t i = 0;
+  while (i + key.size() <= line.size()) {
+    if (line.substr(i, key.size()) == key) {
+      const bool left_ok = (i == 0) || !IsIdentCont(line[i - 1]);
+      size_t j = i + key.size();
+      const bool right_ok = (j == line.size()) || !IsIdentCont(line[j]);
+      if (left_ok && right_ok) {
+        while (j < line.size() && (line[j] == ' ' || line[j] == '\t')) {
+          ++j;
+        }
+        if (j < line.size() && line[j] == '=') {
+          ++j;
+          while (j < line.size() && (line[j] == ' ' || line[j] == '\t')) {
+            ++j;
+          }
+          if (j < line.size() && line[j] == '"') {
+            ++j;
+            const size_t start = j;
+            while (j < line.size() && line[j] != '"') {
+              ++j;
+            }
+            return std::string(line.substr(start, j - start));
+          }
+          const size_t start = j;
+          while (j < line.size() && line[j] != ' ' && line[j] != '\t' && line[j] != ',' &&
+                 line[j] != ')' && line[j] != '\r' && line[j] != '\n') {
+            ++j;
+          }
+          if (j > start) {
+            return std::string(line.substr(start, j - start));
+          }
+        }
+      }
+    }
+    ++i;
+  }
+  return std::nullopt;
+}
+
+bool HasProtectKeywordToken(std::string_view line, std::string_view kw) noexcept {
+  size_t i = 0;
+  while (i < line.size()) {
+    while (i < line.size() && !IsIdentStart(line[i])) {
+      ++i;
+    }
+    const size_t start = i;
+    while (i < line.size() && IsIdentCont(line[i])) {
+      ++i;
+    }
+    if (line.substr(start, i - start) == kw) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string ReadProtectedBlockUntilPragma(std::string_view text, size_t& pos) {
+  const size_t start = pos;
+  SkipProtectedPayload(text, pos, "pragma", /*consume_stop=*/false);
+  return std::string(text.substr(start, pos - start));
+}
+
+Result<std::vector<uint8_t>> DecodeProtectBlock(ProtectEncoding enc, std::string_view raw) {
+  if (enc == ProtectEncoding::kBase64) {
+    return Base64Decode(raw);
+  }
+  const std::string_view trimmed = Trim(raw);
+  bool all_hex = (trimmed.size() >= 64u && trimmed.size() % 2u == 0u);
+  for (size_t i = 0; all_hex && i < trimmed.size(); ++i) {
+    if (std::isxdigit(static_cast<unsigned char>(trimmed[i])) == 0) {
+      all_hex = false;
+    }
+  }
+  if (all_hex) {
+    std::vector<uint8_t> out;
+    out.reserve(trimmed.size() / 2u);
+    auto hex_nibble = [](char c) -> uint8_t {
+      if (c >= '0' && c <= '9')
+        return static_cast<uint8_t>(c - '0');
+      if (c >= 'a' && c <= 'f')
+        return static_cast<uint8_t>(c - 'a' + 10);
+      return static_cast<uint8_t>(c - 'A' + 10);
+    };
+    for (size_t i = 0; i < trimmed.size(); i += 2u) {
+      out.push_back(
+          static_cast<uint8_t>((hex_nibble(trimmed[i]) << 4u) | hex_nibble(trimmed[i + 1u])));
+    }
+    return out;
+  }
+  return std::vector<uint8_t>(trimmed.begin(), trimmed.end());
+}
+
+}  // namespace
+
+Status Preprocessor::HandlePragmaProtect(std::string_view rest, std::string_view text, size_t& pos,
+                                         SourceLoc loc, uint32_t include_depth,
+                                         uint32_t macro_depth, pp_detail::TokenChunkBuffer& out) {
+  if (HasProtectKeywordToken(rest, "begin_protected")) {
+    protect_state_ = ActiveProtectState{};
+    protect_state_.in_envelope = true;
+    protect_state_.file_id = loc.file;
+    protect_state_.envelope_line = loc.line;
+  } else if (!protect_state_.in_envelope) {
+    protect_state_.in_envelope = true;
+    protect_state_.file_id = loc.file;
+    protect_state_.envelope_line = loc.line;
+  }
+
+  // Parse `viewport = (object = "...", access = "...")`.
+  if (const size_t vp_pos = rest.find("viewport"); vp_pos != std::string_view::npos) {
+    const std::string_view after = rest.substr(vp_pos + 8u);
+    const size_t lp = after.find('(');
+    const size_t rp = after.rfind(')');
+    if (lp != std::string_view::npos && rp != std::string_view::npos && rp > lp) {
+      const std::string_view inner = after.substr(lp + 1u, rp - lp - 1u);
+      auto obj = ExtractProtectAttr(inner, "object");
+      auto acc = ExtractProtectAttr(inner, "access");
+      if (obj.has_value() && acc.has_value()) {
+        protect_state_.rights.viewports.emplace_back(std::move(*obj), std::move(*acc));
+      }
+    }
+  }
+  if (auto v = ExtractProtectAttr(rest, "key_keyowner"); v.has_value()) {
+    protect_state_.key_owner = std::move(*v);
+  }
+  if (auto v = ExtractProtectAttr(rest, "key_keyname"); v.has_value()) {
+    protect_state_.key_name = std::move(*v);
+  }
+  if (auto v = ExtractProtectAttr(rest, "key_method"); v.has_value()) {
+    protect_state_.key_method = std::move(*v);
+  }
+  if (auto v = ExtractProtectAttr(rest, "data_method"); v.has_value()) {
+    protect_state_.data_method = std::move(*v);
+  }
+  if (auto v = ExtractProtectAttr(rest, "enctype"); v.has_value()) {
+    std::string low = *v;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (low == "raw") {
+      protect_state_.encoding = ProtectEncoding::kRaw;
+    } else if (low == "base64") {
+      protect_state_.encoding = ProtectEncoding::kBase64;
+    }
+  }
+  if (auto v = ExtractProtectAttr(rest, "error_handling"); v.has_value()) {
+    std::string low = *v;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (low == "silent") {
+      protect_state_.rights.error_handling = ProtectErrorHandling::kSilent;
+    } else if (low == "delegated") {
+      protect_state_.rights.error_handling = ProtectErrorHandling::kDelegated;
+    } else if (low == "plain" || low == "verbose") {
+      protect_state_.rights.error_handling = ProtectErrorHandling::kPlain;
+    } else {
+      protect_state_.rights.error_handling = ProtectErrorHandling::kRedacted;
+    }
+  }
+  if (auto v = ExtractProtectAttr(rest, "debug"); v.has_value()) {
+    std::string low = *v;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    protect_state_.rights.debug_allowed =
+        (low == "true" || low == "1" || low == "on" || low == "yes");
+  }
+  if (auto v = ExtractProtectAttr(rest, "decrypt_license"); v.has_value()) {
+    protect_state_.rights.decrypt_license = std::move(*v);
+  }
+
+  if (HasProtectKeywordToken(rest, "key_block")) {
+    const std::string raw_kb = ReadProtectedBlockUntilPragma(text, pos);
+    if (auto dec = DecodeProtectBlock(protect_state_.encoding, raw_kb); dec.has_value()) {
+      protect_state_.encrypted_key_block = std::move(*dec);
+    }
+    return OkStatus();
+  }
+  if (HasProtectKeywordToken(rest, "digest_block")) {
+    SkipProtectedPayload(text, pos, "pragma", /*consume_stop=*/false);
+    return OkStatus();
+  }
+  if (HasProtectKeywordToken(rest, "data_block")) {
+    const std::string raw_payload = ReadProtectedBlockUntilPragma(text, pos);
+    const SourceLoc env_loc{
+        .file = protect_state_.file_id,
+        .line = protect_state_.envelope_line,
+        .column = 0,
+    };
+    const ProtectRights rights = protect_state_.rights;
+
+    auto record_region = [&](bool decrypted, size_t tok_start, size_t tok_end) {
+      recorded_protected_regions_.push_back(ProtectedRegionInfo{
+          .file_id = protect_state_.file_id,
+          .envelope_line = protect_state_.envelope_line,
+          .envelope_end_line = loc.line,
+          .token_start = tok_start,
+          .token_end = tok_end,
+          .key_owner = protect_state_.key_owner,
+          .key_name = protect_state_.key_name,
+          .key_method = protect_state_.key_method,
+          .data_method = protect_state_.data_method,
+          .encoding = protect_state_.encoding,
+          .rights = rights,
+          .decrypted = decrypted,
+      });
+    };
+
+    if (!rights.decrypt_license.empty() && options_.protect_key_store->check_license &&
+        !options_.protect_key_store->check_license(rights.decrypt_license)) {
+      record_region(false, 0, 0);
+      const std::string msg = RedactProtectedMessage(
+          rights, sv::Format("missing decrypt_license '{}' for protected envelope",
+                             rights.decrypt_license));
+      return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax, msg, env_loc, 1);
+    }
+
+    std::optional<std::vector<uint8_t>> key;
+    if (options_.protect_key_store->resolve_key) {
+      ProtectKeyRequest req{
+          .key_owner = protect_state_.key_owner,
+          .key_name = protect_state_.key_name,
+          .key_method = protect_state_.key_method,
+          .data_method = protect_state_.data_method,
+          .encrypted_key_block = protect_state_.encrypted_key_block,
+      };
+      key = options_.protect_key_store->resolve_key(req);
+    }
+    if (!key.has_value()) {
+      record_region(false, 0, 0);
+      const std::string msg = RedactProtectedMessage(
+          rights, "failed to resolve decryption key for IEEE 1735 protected envelope");
+      return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax, msg, env_loc, 1);
+    }
+
+    auto decoded = DecodeProtectBlock(protect_state_.encoding, raw_payload);
+    if (!decoded.has_value()) {
+      WipeBuffer(*key);
+      record_region(false, 0, 0);
+      return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
+                        RedactProtectedMessage(rights, decoded.error().message), env_loc, 1);
+    }
+    const std::string_view method = protect_state_.data_method.empty()
+                                        ? std::string_view{"xor-cbc"}
+                                        : std::string_view{protect_state_.data_method};
+    auto decrypted = DecryptProtectPayload(method, *key, *decoded);
+    WipeBuffer(*key);
+    if (!decrypted.has_value()) {
+      record_region(false, 0, 0);
+      return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
+                        RedactProtectedMessage(rights, decrypted.error().message), env_loc, 1);
+    }
+
+    std::string plaintext(reinterpret_cast<const char*>(decrypted->data()), decrypted->size());
+    WipeBuffer(*decrypted);
+    const size_t tok_start = out.size();
+    const Status st =
+        ExpandText(plaintext, /*file_id=*/0, /*base_offset=*/0, include_depth,
+                   /*macro_depth=*/macro_depth + 1, env_loc.file, env_loc.line, env_loc, out);
+    WipeString(plaintext);
+    const size_t tok_end = out.size();
+    record_region(true, tok_start, tok_end);
+    if (!st.has_value()) {
+      return std::unexpected(RedactProtectedError(st.error(), recorded_protected_regions_));
+    }
+    return OkStatus();
+  }
+  if (HasProtectKeywordToken(rest, "end_protected")) {
+    if (!recorded_protected_regions_.empty() &&
+        recorded_protected_regions_.back().file_id == loc.file) {
+      recorded_protected_regions_.back().envelope_end_line = loc.line;
+    }
+    protect_state_ = ActiveProtectState{};
+  }
+  return OkStatus();
 }
 
 }  // namespace sv::syntax

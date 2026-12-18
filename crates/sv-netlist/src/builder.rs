@@ -715,6 +715,7 @@ impl NetBuilder {
             symbol_values,
             branch_muxes: self.branch_muxes,
             x_sources: XSourceManifest::default(),
+            abstractions: crate::abstraction::AbstractionManifest::default(),
         };
         netlist.toposort();
         Ok(netlist)

@@ -126,6 +126,17 @@ impl XSourceManifest {
     }
 }
 
+/// One emitted Btor2 node representing a formal abstraction cutpoint or black-box input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Btor2AbstractionInput {
+    /// Emitted Btor2 node ID (`1`-based).
+    pub node: u32,
+    /// Exact emitted Btor2 symbol name.
+    pub symbol: String,
+    /// Bit width of the Btor2 input node.
+    pub width: u32,
+}
+
 /// The written model, and notes for the log.
 #[derive(Debug, Clone)]
 pub struct Model {
@@ -140,6 +151,9 @@ pub struct Model {
     pub steps_per_cycle: u32,
     /// Structured manifest of uninitialized states, X-constant inputs, and undriven inputs emitted in [`Self::btor2`].
     pub x_sources: XSourceManifest,
+    /// Free Btor2 `input` nodes corresponding to formal cutpoints, black-box outputs, and memory
+    /// abstractions emitted in [`Self::btor2`].
+    pub abstraction_inputs: Vec<Btor2AbstractionInput>,
 }
 
 impl Model {
@@ -187,9 +201,13 @@ pub struct Options {
     /// Off by default (such a register starts free); `SVLANG_BTOR2_ZERO_INIT=1` turns it on.
     pub zero_init: bool,
     /// Lower X and Z bits of constants (`'x`, out-of-range array reads) as 0 instead of fresh
-    /// free `<prefix>_x_<n>` inputs, matching synthesis refinement (such as CIRCT) and
-    /// Verilator's `--x-assign 0`. Off by default; `SVLANG_BTOR2_X_IS_ZERO=1` turns it on.
+    /// free `<prefix>_x_<n>` inputs, matching synthesis refinement and zero-X lowering.
+    /// Off by default; `SVLANG_BTOR2_X_IS_ZERO=1` turns it on.
     pub x_is_zero: bool,
+    /// When `true`, automatically runs [`Netlist::inject_cdc_rdc_metastability`] on CDC and RDC
+    /// crossings before emitting Btor2 so multi-clock crossing boundaries include symbolic
+    /// non-deterministic metastability muxes. Off by default.
+    pub metastability_injection: bool,
 }
 
 /// A reset that the model applies: `value` is true in each of the first `steps` model steps
@@ -234,6 +252,7 @@ impl Default for Options {
             reset: None,
             zero_init: std::env::var("SVLANG_BTOR2_ZERO_INIT").is_ok_and(|v| v == "1"),
             x_is_zero: std::env::var("SVLANG_BTOR2_X_IS_ZERO").is_ok_and(|v| v == "1"),
+            metastability_injection: false,
         }
     }
 }
@@ -256,13 +275,34 @@ impl std::error::Error for Fail {}
 /// [`Fail`] when the netlist uses something the model cannot express exactly, such as
 /// two clocks.
 pub fn write(nl: &Netlist, options: &Options) -> Result<Model, Fail> {
-    let mut w = Writer::new(nl, options);
+    let owned_nl;
+    let effective_nl = if options.metastability_injection {
+        let mut cloned = nl.clone();
+        let report = cloned.inject_cdc_rdc_metastability(&sv_netlist::MetastabilityConfig::default());
+        owned_nl = (cloned, report.injected.len());
+        &owned_nl.0
+    } else {
+        nl
+    };
+    let mut w = Writer::new(effective_nl, options);
+    if options.metastability_injection {
+        let count = effective_nl.undriven.iter().filter(|u| u.signal.contains("._meta_sel_")).count();
+        if count > 0 {
+            w.notes.push(format!("injected {count} symbolic CDC/RDC metastability mux(es)"));
+        }
+    }
     let computed;
     (w.waves, computed, w.reads_clocks) = w.check_clocks()?;
     w.computed = computed.into_iter().collect();
     w.run(options.trace_outputs)?;
     let steps_per_cycle = w.waves.iter().map(|c| 2 * c.half_period).min().unwrap_or(1);
-    Ok(Model { btor2: w.text, notes: w.notes, steps_per_cycle, x_sources: w.x_sources })
+    Ok(Model {
+        btor2: w.text,
+        notes: w.notes,
+        steps_per_cycle,
+        x_sources: w.x_sources,
+        abstraction_inputs: w.abstraction_inputs,
+    })
 }
 
 /// Longest run of model steps after which the declared clocks' waves may repeat.
@@ -330,6 +370,8 @@ struct Writer<'n> {
     node_symbols: HashMap<u32, String>,
     /// Structured manifest of emitted X sources.
     x_sources: XSourceManifest,
+    /// Emitted formal abstraction cutpoint / black-box inputs.
+    abstraction_inputs: Vec<Btor2AbstractionInput>,
 }
 
 fn unsupported<T>(s: impl Into<String>) -> Result<T, Fail> {
@@ -395,6 +437,7 @@ impl<'n> Writer<'n> {
             unknowns: 0,
             node_symbols: HashMap::new(),
             x_sources: XSourceManifest::default(),
+            abstraction_inputs: Vec::new(),
         }
     }
 
@@ -962,9 +1005,13 @@ impl<'n> Writer<'n> {
                         self.pending.push((srt, s, s));
                         s
                     }
-                    // A cut point (`stopat`): free on every step, under
-                    // the signal's own name.
-                    FreeKind::AnySeq | FreeKind::Cut => self.input(w, &base),
+                    // A cut point: free on every step, under the signal's own name.
+                    FreeKind::Cut => {
+                        let (id, sym) = self.input_named(w, &base);
+                        self.abstraction_inputs.push(Btor2AbstractionInput { node: id, symbol: sym, width: w });
+                        id
+                    }
+                    FreeKind::AnySeq => self.input(w, &base),
                     FreeKind::Undriven => {
                         let (id, sym) = self.input_named(w, &format!("{base}_undriven"));
                         self.x_sources.undriven_inputs.push(Btor2XSource { node: id, symbol: sym, width: w });

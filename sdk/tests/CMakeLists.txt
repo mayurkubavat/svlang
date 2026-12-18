@@ -113,3 +113,8 @@ add_executable(sv_sva_timescale_types_test sva_timescale_types_test.cpp)
 target_link_libraries(sv_sva_timescale_types_test PRIVATE sv::sema)
 svlang_apply_strict_cxx(sv_sva_timescale_types_test)
 add_test(NAME sv_sva_timescale_types_test COMMAND sv_sva_timescale_types_test)
+
+add_executable(sv_gls_timing_sdf_ip_protect_test gls_timing_sdf_ip_protect_test.cpp)
+target_link_libraries(sv_gls_timing_sdf_ip_protect_test PRIVATE sv::sema)
+svlang_apply_strict_cxx(sv_gls_timing_sdf_ip_protect_test)
+add_test(NAME sv_gls_timing_sdf_ip_protect_test COMMAND sv_gls_timing_sdf_ip_protect_test)

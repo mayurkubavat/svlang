@@ -40,6 +40,7 @@
 #include "sv/base/error.hpp"
 #include "sv/base/vfs.hpp"
 #include "sv/syntax/edition.hpp"
+#include "sv/syntax/protect.hpp"
 #include "sv/syntax/source.hpp"
 #include "sv/syntax/token.hpp"
 
@@ -98,7 +99,9 @@ struct PreprocessOptions {
   bool record_metadata = false;  ///< Capture `macro_defs`, `macro_refs`, and `inactive_ranges`.
   EditionPolicy edition_policy = EditionPolicy::All();  ///< Active IEEE edition policy.
   std::shared_ptr<const sv::VfsSnapshot> vfs;  ///< Optional immutable VFS overlay for includes.
-  DiagnosticBag* diagnostics = nullptr;        ///< Optional multi-diagnostic collector.
+  std::shared_ptr<const ProtectKeyStore>
+      protect_key_store;                 ///< Optional IEEE 1735-2014 in-memory key store.
+  DiagnosticBag* diagnostics = nullptr;  ///< Optional multi-diagnostic collector.
 };
 
 /// Recorded IEEE 1800-2023 §22.12 `` `line `` directive.
@@ -125,6 +128,8 @@ struct PreprocessOutput {
   std::vector<std::pair<size_t, std::optional<Timescale>>> timescales;
   /// IEEE 1800-2023 §22.12 `` `line `` directives encountered in order.
   std::vector<LineDirectiveRecord> line_directives;
+  /// IEEE 1735-2014 protected envelopes encountered during preprocessing.
+  std::vector<ProtectedRegionInfo> protected_regions;
 };
 
 /// IEEE 1800-2023 §22 preprocessor transforming source buffers into a flat token stream.
@@ -182,6 +187,9 @@ class Preprocessor {
                          pp_detail::TokenChunkBuffer& out);
   Status ParseDefine(std::string_view text, size_t& pos, SourceLoc loc);
   Status ParseTimescale(std::string_view text, size_t& pos, SourceLoc loc, size_t tok_idx);
+  Status HandlePragmaProtect(std::string_view rest, std::string_view text, size_t& pos,
+                             SourceLoc loc, uint32_t include_depth, uint32_t macro_depth,
+                             pp_detail::TokenChunkBuffer& out);
   Result<std::string> SubstituteMacro(const CompiledMacro& compiled,
                                       const std::vector<std::string>& args,
                                       SourceLoc call_loc) const;
@@ -228,6 +236,20 @@ class Preprocessor {
   size_t invocation_expanded_bytes_ = 0;
   bool macro_limit_reported_ = false;
   PendingInactiveSpan pending_inactive_{};
+  struct ActiveProtectState {
+    bool in_envelope = false;
+    uint32_t file_id = 0;
+    uint32_t envelope_line = 0;
+    std::string key_owner;
+    std::string key_name;
+    std::string key_method;
+    std::string data_method;
+    ProtectEncoding encoding = ProtectEncoding::kBase64;
+    ProtectRights rights;
+    std::vector<uint8_t> encrypted_key_block;
+  };
+  ActiveProtectState protect_state_{};
+  std::vector<ProtectedRegionInfo> recorded_protected_regions_;
   std::vector<MacroDef> recorded_macro_defs_;
   std::vector<MacroRef> recorded_macro_refs_;
   std::vector<InactiveRange> recorded_inactive_ranges_;

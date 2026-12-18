@@ -1312,13 +1312,62 @@ struct ConcurrentAssertDecl {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+/// IEEE 1800-2023 §31 system timing check kind inside a `specify ... endspecify` block.
+enum class TimingCheckKind : uint8_t {
+  kSetup = 0,
+  kHold,
+  kSetuphold,
+  kRecovery,
+  kRemoval,
+  kRecrem,
+  kWidth,
+  kPeriod,
+  kSkew,
+  kNochange,
+};
+
+/// Edge-qualified terminal event inside a Clause 31 timing check
+/// (`[posedge | negedge | edge [...]] terminal [&&& condition]`).
+struct TimingCheckEvent {
+  enum class Edge : uint8_t { kNone = 0, kPosedge, kNegedge, kEdge };
+  Edge edge = Edge::kNone;
+  std::string signal;
+  std::string condition;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// IEEE 1800-2023 §31.2–§31.9 system timing check AST node preserving notifier (§31.4) and
+/// delayed reference/data signals (§31.9) on `$setuphold` and `$recrem`.
+struct TimingCheckDecl {
+  TimingCheckKind kind = TimingCheckKind::kSetup;
+  TimingCheckEvent reference_event;
+  std::optional<TimingCheckEvent> data_event;
+  ExprPtr limit1;
+  ExprPtr limit2;
+  std::string notifier;
+  SourceLoc notifier_loc = SourceLoc::Unknown();
+  std::string timestamp_condition;
+  std::string timecheck_condition;
+  std::string delayed_reference;
+  SourceLoc delayed_reference_loc = SourceLoc::Unknown();
+  std::string delayed_data;
+  SourceLoc delayed_data_loc = SourceLoc::Unknown();
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// IEEE 1800-2023 §30–§31 `specify ... endspecify` block preserving parsed timing checks.
+struct SpecifyBlockDecl {
+  std::vector<TimingCheckDecl> timing_checks;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
 using ModuleItemVariant =
     std::variant<ParamDecl, VarDecl, TypedefDecl, ImportDecl, PackageExportDecl, AliasDecl,
                  DefaultDisableIffDecl, ElabSeverityDecl, SubprogramDecl, DpiImportDecl,
                  ProcessDecl, ContinuousAssignDecl, GateInstDecl, ModuleInstDecl, BindDecl,
                  DefparamDecl, GenvarDecl, GenerateIfDecl, GenerateForDecl, ModportDecl,
                  ClockingDecl, ClassDecl, ConstraintDecl, CovergroupDecl, SvaNamedDecl,
-                 ConcurrentAssertDecl>;
+                 ConcurrentAssertDecl, SpecifyBlockDecl>;
 
 struct ModuleItem {
   ModuleItemVariant node;

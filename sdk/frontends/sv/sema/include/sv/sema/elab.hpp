@@ -68,9 +68,12 @@ using syntax::PortDir;
 using syntax::ProcessDecl;
 using syntax::RangeDim;
 using syntax::SourceManager;
+using syntax::SpecifyBlockDecl;
 using syntax::SubprogramDecl;
 using syntax::SvaNamedDecl;
 using syntax::Timescale;
+using syntax::TimingCheckDecl;
+using syntax::TimingCheckKind;
 
 /// Lexical scope bindings captured for items elaborated inside a `generate` block
 /// (enclosing generate block prefix + active `genvar` / generate-local parameter values).
@@ -269,6 +272,25 @@ struct BoundTransitionBin {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+/// Semantically validated IEEE 1800-2023 §31 system timing check metadata preserved during
+/// elaboration, covering §31.4 notifier registers and §31.9 negative timing-check delayed signals.
+struct ElaboratedTimingCheck {
+  TimingCheckKind kind = TimingCheckKind::kSetup;
+  std::string reference_signal;
+  std::string data_signal;
+  std::optional<double> limit1;
+  std::optional<double> limit2;
+  bool has_negative_limit = false;
+  std::string notifier;
+  bool notifier_valid = false;
+  std::string timestamp_condition;
+  std::string timecheck_condition;
+  std::string delayed_reference;
+  std::string delayed_data;
+  bool has_delayed_signals = false;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
 /// Immutable Flyweight holding module-local elaborated metadata shared across
 /// identically parameterized instantiations of the same `ModuleDecl`.
 struct CanonicalInstanceBody {
@@ -313,6 +335,8 @@ struct CanonicalInstanceBody {
   std::vector<const SvaNamedDecl*> sva_decls;
   std::vector<const ConcurrentAssertDecl*> concurrent_asserts;
   std::vector<std::shared_ptr<GenerateContext>> concurrent_assert_gen_ctxs;
+  std::vector<const SpecifyBlockDecl*> specify_blocks;
+  std::vector<ElaboratedTimingCheck> timing_checks;
 
   /// Unrolled child instantiation specifications (generate blocks & instance arrays expanded).
   std::vector<CanonicalChildSpec> child_specs;
@@ -474,6 +498,7 @@ struct ElaboratedInstance {
   std::vector<const SvaNamedDecl*> sva_decls;
   std::vector<const ConcurrentAssertDecl*> concurrent_asserts;
   std::vector<std::shared_ptr<GenerateContext>> concurrent_assert_gen_ctxs;
+  std::vector<ElaboratedTimingCheck> timing_checks;
 
   /// Child instances (including `generate` unrolled, instance-array, and `bind` instances).
   std::vector<ElaboratedInstance> children;

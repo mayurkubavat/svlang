@@ -1024,16 +1024,7 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
     return ParseDefparamDecl(items);
   }
   if (CheckIdentKw("specify")) {
-    // IEEE 1800-2023 §30–§31 `specify ... endspecify`.
-    Advance();
-    while (!AtEof() && !CheckIdentKw("endspecify")) {
-      Advance();
-    }
-    if (!CheckIdentKw("endspecify")) {
-      return std::unexpected(Error::Make(ErrorCode::kCompile, "expected 'endspecify'", Peek().loc));
-    }
-    Advance();
-    return OkStatus();
+    return ParseSpecifyBlock(items);
   }
   if (CheckIdentKw("specparam")) {
     Advance();
@@ -1199,6 +1190,274 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
                   sv::Format("unexpected token '{}' in module/package body", t.text), t.loc));
 }
 
+Result<TimingCheckEvent> Parser::ParseTimingCheckEvent() {
+  TimingCheckEvent ev;
+  ev.loc = Peek().loc;
+  if (Match(TokenKind::kKwPosedge)) {
+    ev.edge = TimingCheckEvent::Edge::kPosedge;
+  } else if (Match(TokenKind::kKwNegedge)) {
+    ev.edge = TimingCheckEvent::Edge::kNegedge;
+  } else if (CheckIdentKw("edge")) {
+    Advance();
+    ev.edge = TimingCheckEvent::Edge::kEdge;
+    if (Match(TokenKind::kLBracket)) {
+      int depth = 1;
+      while (!AtEof() && depth > 0) {
+        if (Check(TokenKind::kLBracket)) {
+          ++depth;
+        } else if (Check(TokenKind::kRBracket)) {
+          --depth;
+        }
+        Advance();
+      }
+    }
+  }
+  if (Check(TokenKind::kIdent)) {
+    ev.signal = Advance().text;
+    // Optional constant bit/part select on terminal (e.g. `d[0]`).
+    if (Match(TokenKind::kLBracket)) {
+      ev.signal.push_back('[');
+      int depth = 1;
+      while (!AtEof() && depth > 0) {
+        if (Check(TokenKind::kLBracket)) {
+          ++depth;
+        } else if (Check(TokenKind::kRBracket)) {
+          --depth;
+        }
+        ev.signal += Advance().text;
+      }
+    }
+  }
+  // Optional `&&& timing_check_condition` (lexed as `&&` followed by `&`).
+  if (Check(TokenKind::kAmpAmp) && Peek(1).Is(TokenKind::kAmp)) {
+    Advance();
+    Advance();
+    int paren_depth = 0;
+    while (!AtEof()) {
+      if (paren_depth == 0 && (Check(TokenKind::kComma) || Check(TokenKind::kRParen))) {
+        break;
+      }
+      if (Check(TokenKind::kLParen)) {
+        ++paren_depth;
+      } else if (Check(TokenKind::kRParen) && paren_depth > 0) {
+        --paren_depth;
+      }
+      if (!ev.condition.empty()) {
+        ev.condition.push_back(' ');
+      }
+      ev.condition += Advance().text;
+    }
+  }
+  return ev;
+}
+
+Result<TimingCheckDecl> Parser::ParseTimingCheckDecl(TimingCheckKind kind, SourceLoc loc) {
+  TimingCheckDecl decl;
+  decl.kind = kind;
+  decl.loc = loc;
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+
+  auto parse_raw_opt_arg = [&]() -> std::pair<std::string, SourceLoc> {
+    std::string raw;
+    SourceLoc arg_loc = Peek().loc;
+    int depth = 0;
+    while (!AtEof()) {
+      if (depth == 0 && (Check(TokenKind::kComma) || Check(TokenKind::kRParen))) {
+        break;
+      }
+      if (Check(TokenKind::kLParen) || Check(TokenKind::kLBracket)) {
+        ++depth;
+      } else if ((Check(TokenKind::kRParen) || Check(TokenKind::kRBracket)) && depth > 0) {
+        --depth;
+      }
+      raw += Advance().text;
+    }
+    return {std::move(raw), arg_loc};
+  };
+
+  auto parse_opt_expr = [&]() -> Result<ExprPtr> {
+    if (Check(TokenKind::kComma) || Check(TokenKind::kRParen)) {
+      return ExprPtr{};
+    }
+    return ParseExpr();
+  };
+
+  switch (kind) {
+    case TimingCheckKind::kSetup: {
+      // `$setup(data_event, reference_event, limit [, notifier]);`
+      SV_ASSIGN_OR_RETURN(TimingCheckEvent data_ev, ParseTimingCheckEvent());
+      decl.data_event = std::move(data_ev);
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kComma, "','"));
+      SV_ASSIGN_OR_RETURN(decl.reference_event, ParseTimingCheckEvent());
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kComma, "','"));
+      SV_ASSIGN_OR_RETURN(decl.limit1, parse_opt_expr());
+      if (Match(TokenKind::kComma)) {
+        auto [notif, nloc] = parse_raw_opt_arg();
+        decl.notifier = std::move(notif);
+        decl.notifier_loc = nloc;
+      }
+      break;
+    }
+    case TimingCheckKind::kHold:
+    case TimingCheckKind::kRecovery:
+    case TimingCheckKind::kRemoval:
+    case TimingCheckKind::kSkew: {
+      // `$(hold|recovery|removal|skew)(reference_event, data_event, limit [, notifier]);`
+      SV_ASSIGN_OR_RETURN(decl.reference_event, ParseTimingCheckEvent());
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kComma, "','"));
+      SV_ASSIGN_OR_RETURN(TimingCheckEvent data_ev, ParseTimingCheckEvent());
+      decl.data_event = std::move(data_ev);
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kComma, "','"));
+      SV_ASSIGN_OR_RETURN(decl.limit1, parse_opt_expr());
+      if (Match(TokenKind::kComma)) {
+        auto [notif, nloc] = parse_raw_opt_arg();
+        decl.notifier = std::move(notif);
+        decl.notifier_loc = nloc;
+      }
+      break;
+    }
+    case TimingCheckKind::kSetuphold:
+    case TimingCheckKind::kRecrem: {
+      // `$(setuphold|recrem)(ref_ev, data_ev, limit1, limit2 [, notifier [, ts_cond [, tc_cond [,
+      //                     delayed_ref [, delayed_data]]]]]);`
+      SV_ASSIGN_OR_RETURN(decl.reference_event, ParseTimingCheckEvent());
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kComma, "','"));
+      SV_ASSIGN_OR_RETURN(TimingCheckEvent data_ev, ParseTimingCheckEvent());
+      decl.data_event = std::move(data_ev);
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kComma, "','"));
+      SV_ASSIGN_OR_RETURN(decl.limit1, parse_opt_expr());
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kComma, "','"));
+      SV_ASSIGN_OR_RETURN(decl.limit2, parse_opt_expr());
+      if (Match(TokenKind::kComma)) {
+        auto [notif, nloc] = parse_raw_opt_arg();
+        decl.notifier = std::move(notif);
+        decl.notifier_loc = nloc;
+      }
+      if (Match(TokenKind::kComma)) {
+        decl.timestamp_condition = parse_raw_opt_arg().first;
+      }
+      if (Match(TokenKind::kComma)) {
+        decl.timecheck_condition = parse_raw_opt_arg().first;
+      }
+      if (Match(TokenKind::kComma)) {
+        auto [dref, dloc] = parse_raw_opt_arg();
+        decl.delayed_reference = std::move(dref);
+        decl.delayed_reference_loc = dloc;
+      }
+      if (Match(TokenKind::kComma)) {
+        auto [ddata, dloc] = parse_raw_opt_arg();
+        decl.delayed_data = std::move(ddata);
+        decl.delayed_data_loc = dloc;
+      }
+      break;
+    }
+    case TimingCheckKind::kWidth: {
+      // `$width(reference_event, limit [, threshold [, notifier]]);`
+      SV_ASSIGN_OR_RETURN(decl.reference_event, ParseTimingCheckEvent());
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kComma, "','"));
+      SV_ASSIGN_OR_RETURN(decl.limit1, parse_opt_expr());
+      if (Match(TokenKind::kComma)) {
+        SV_ASSIGN_OR_RETURN(decl.limit2, parse_opt_expr());
+      }
+      if (Match(TokenKind::kComma)) {
+        auto [notif, nloc] = parse_raw_opt_arg();
+        decl.notifier = std::move(notif);
+        decl.notifier_loc = nloc;
+      }
+      break;
+    }
+    case TimingCheckKind::kPeriod: {
+      // `$period(reference_event, limit [, notifier]);`
+      SV_ASSIGN_OR_RETURN(decl.reference_event, ParseTimingCheckEvent());
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kComma, "','"));
+      SV_ASSIGN_OR_RETURN(decl.limit1, parse_opt_expr());
+      if (Match(TokenKind::kComma)) {
+        auto [notif, nloc] = parse_raw_opt_arg();
+        decl.notifier = std::move(notif);
+        decl.notifier_loc = nloc;
+      }
+      break;
+    }
+    case TimingCheckKind::kNochange: {
+      // `$nochange(reference_event, data_event, start_offset, end_offset [, notifier]);`
+      SV_ASSIGN_OR_RETURN(decl.reference_event, ParseTimingCheckEvent());
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kComma, "','"));
+      SV_ASSIGN_OR_RETURN(TimingCheckEvent data_ev, ParseTimingCheckEvent());
+      decl.data_event = std::move(data_ev);
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kComma, "','"));
+      SV_ASSIGN_OR_RETURN(decl.limit1, parse_opt_expr());
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kComma, "','"));
+      SV_ASSIGN_OR_RETURN(decl.limit2, parse_opt_expr());
+      if (Match(TokenKind::kComma)) {
+        auto [notif, nloc] = parse_raw_opt_arg();
+        decl.notifier = std::move(notif);
+        decl.notifier_loc = nloc;
+      }
+      break;
+    }
+  }
+
+  // Consume any trailing optional arguments gracefully before `)`.
+  while (Match(TokenKind::kComma)) {
+    (void)parse_raw_opt_arg();
+  }
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+  return decl;
+}
+
+Status Parser::ParseSpecifyBlock(std::vector<ModuleItem>& items) {
+  const SourceLoc loc = Advance().loc;  // 'specify'
+  SpecifyBlockDecl blk;
+  blk.loc = loc;
+
+  auto classify_tchk = [](std::string_view name) -> std::optional<TimingCheckKind> {
+    if (name == "$setup")
+      return TimingCheckKind::kSetup;
+    if (name == "$hold")
+      return TimingCheckKind::kHold;
+    if (name == "$setuphold")
+      return TimingCheckKind::kSetuphold;
+    if (name == "$recovery")
+      return TimingCheckKind::kRecovery;
+    if (name == "$removal")
+      return TimingCheckKind::kRemoval;
+    if (name == "$recrem")
+      return TimingCheckKind::kRecrem;
+    if (name == "$width")
+      return TimingCheckKind::kWidth;
+    if (name == "$period")
+      return TimingCheckKind::kPeriod;
+    if (name == "$skew")
+      return TimingCheckKind::kSkew;
+    if (name == "$nochange")
+      return TimingCheckKind::kNochange;
+    return std::nullopt;
+  };
+
+  while (!AtEof() && !CheckIdentKw("endspecify")) {
+    if (Check(TokenKind::kSystemIdent)) {
+      if (const auto kind = classify_tchk(Peek().text); kind.has_value()) {
+        const SourceLoc tloc = Advance().loc;
+        SV_ASSIGN_OR_RETURN(TimingCheckDecl tc, ParseTimingCheckDecl(*kind, tloc));
+        blk.timing_checks.push_back(std::move(tc));
+        continue;
+      }
+    }
+    // Skip path delays, specparams, pulsestyle directives, etc. up to `;` or `endspecify`.
+    while (!AtEof() && !Check(TokenKind::kSemicolon) && !CheckIdentKw("endspecify")) {
+      Advance();
+    }
+    (void)Match(TokenKind::kSemicolon);
+  }
+  if (!CheckIdentKw("endspecify")) {
+    return std::unexpected(Error::Make(ErrorCode::kCompile, "expected 'endspecify'", Peek().loc));
+  }
+  Advance();
+  items.push_back(ModuleItem{.node = std::move(blk), .loc = loc});
+  return OkStatus();
+}
+
 }  // namespace detail
 
 Result<CompilationUnit> ParseTokens(const PreprocessOutput& preprocessed, FeatureFlags features,
@@ -1214,8 +1473,14 @@ Result<CompilationUnit> ParseTokens(const PreprocessOutput& preprocessed, Featur
   }
   detail::Parser parser(preprocessed.tokens, features, sources, diags, preprocessed.celldefines,
                         preprocessed.timescales);
-  SV_ASSIGN_OR_RETURN(CompilationUnit cu, parser.ParseCompilationUnit(preprocessed.timescale));
-  cu.default_nettype = preprocessed.default_nettype;
+  auto cu = parser.ParseCompilationUnit(preprocessed.timescale);
+  if (diags != nullptr && !preprocessed.protected_regions.empty()) {
+    RedactProtectedDiagnostics(*diags, preprocessed.protected_regions);
+  }
+  if (!cu.has_value()) {
+    return std::unexpected(RedactProtectedError(cu.error(), preprocessed.protected_regions));
+  }
+  cu->default_nettype = preprocessed.default_nettype;
   return cu;
 }
 
@@ -1234,6 +1499,9 @@ RecoveringParseResult ParseTokensRecovering(const PreprocessOutput& preprocessed
   detail::Parser parser(preprocessed.tokens, features, sources, &diags, preprocessed.celldefines,
                         preprocessed.timescales);
   auto res = parser.ParseCompilationUnitRecovering(preprocessed.timescale);
+  if (!preprocessed.protected_regions.empty()) {
+    RedactProtectedDiagnostics(diags, preprocessed.protected_regions);
+  }
   res.unit.default_nettype = preprocessed.default_nettype;
   return res;
 }

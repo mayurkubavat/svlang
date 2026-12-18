@@ -6,6 +6,7 @@ add_library(
   src/preprocessor.cpp
   src/preprocessor_macro.cpp
   src/preprocessor_meta.cpp
+  src/protect.cpp
   src/parser_core.cpp
   src/parser_decl.cpp
   src/parser_clocking_bind.cpp
@@ -34,6 +35,7 @@ target_sources(
            include/sv/syntax/lexer.hpp
            include/sv/syntax/parser.hpp
            include/sv/syntax/preprocessor.hpp
+           include/sv/syntax/protect.hpp
            include/sv/syntax/rewriter.hpp
            include/sv/syntax/source.hpp
            include/sv/syntax/token.hpp
