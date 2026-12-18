@@ -583,7 +583,7 @@ Result<AstBinDecl> Parser::ParseBinDecl() {
       bd.kind = 8;  // kIgnoreTransition
     } else if (is_illegal) {
       bd.kind = 9;  // kIllegalTransition
-    } else if (is_array) {
+    } else if (is_array || is_fixed_array) {
       bd.kind = 7;  // kTransitionArray
     } else {
       bd.kind = 6;  // kTransition

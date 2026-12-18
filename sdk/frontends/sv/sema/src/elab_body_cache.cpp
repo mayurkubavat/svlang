@@ -406,6 +406,7 @@ ElaboratedInstance MaterializeInstanceFromBody(
   out.classes = body->classes;
   out.out_of_block_constraints = body->out_of_block_constraints;
   out.covergroups = body->covergroups;
+  out.bound_transition_bins = body->bound_transition_bins;
   out.sva_decls = body->sva_decls;
   out.concurrent_asserts = body->concurrent_asserts;
   out.concurrent_assert_gen_ctxs = body->concurrent_assert_gen_ctxs;

@@ -12,11 +12,14 @@
 //! Library trees are marked [`Tree::library`]: their modules are never
 //! tops, and svlang-lint reports nothing in them.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use sv_source::FileList;
 use sv_syntax::{Options, SyntaxKind, Tree};
+
+use crate::{elaborate_with_params, Elaborated, Error};
 
 /// Names of the design units a tree defines (at any depth, so nested
 /// modules count).
@@ -462,4 +465,1017 @@ pub fn apply_lib_maps(trees: &mut Vec<Tree>, list: &FileList, opts: &Options) ->
         added += 1;
     }
     added
+}
+
+// =============================================================================
+// Persistent Logical Library Store (Separate Analyze -> Elaborate Workflow)
+// =============================================================================
+
+/// On-disk manifest format version for [`LogicalLibraryStore`].
+pub const LOGICAL_LIBRARY_STORE_VERSION: u32 = 1;
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h = FNV_OFFSET_BASIS;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(FNV_PRIME);
+    }
+    *h ^= 0xff;
+    *h = h.wrapping_mul(FNV_PRIME);
+}
+
+fn escape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_field(s: &str) -> io::Result<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid escape sequence in logical library manifest",
+                    ));
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+fn hash_source_and_opts(source: &[u8], library: &str, opts: &Options) -> u64 {
+    let mut h = FNV_OFFSET_BASIS;
+    fnv1a_update(&mut h, library.as_bytes());
+    fnv1a_update(&mut h, source);
+    let mut inc_strs: Vec<String> = opts.include_dirs.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    inc_strs.sort();
+    for inc in &inc_strs {
+        fnv1a_update(&mut h, inc.as_bytes());
+    }
+    let mut defs = opts.defines.clone();
+    defs.sort();
+    for d in &defs {
+        fnv1a_update(&mut h, d.as_bytes());
+    }
+    h
+}
+
+/// Kind of dependency edge connecting two analyzed logical-library units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LibraryDepKind {
+    /// Package import or scoped package reference (`import pkg::*;` or `pkg::sym`).
+    PackageImport,
+    /// Module, interface, program, UDP, or `bind` instantiation.
+    CellInstantiation,
+    /// Preprocessor `` `include `` dependency.
+    IncludeFile,
+}
+
+impl LibraryDepKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::PackageImport => "package_import",
+            Self::CellInstantiation => "cell_instantiation",
+            Self::IncludeFile => "include_file",
+        }
+    }
+}
+
+/// Directed dependency edge between analyzed units across logical libraries.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LibraryDependencyEdge {
+    /// Dependent unit's logical library (e.g. `"work"` or `"vip_lib"`).
+    pub from_library: String,
+    /// Dependent unit's source path.
+    pub from_unit: PathBuf,
+    /// Provider unit's logical library (e.g. `"rtl_lib"`).
+    pub to_library: String,
+    /// Provider unit's source path.
+    pub to_unit: PathBuf,
+    /// Relationship kind.
+    pub kind: LibraryDepKind,
+    /// Referenced package, cell, or header name.
+    pub symbol: String,
+}
+
+/// Serialized metadata for a single analyzed compilation unit in a logical library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnalyzedUnitRecord {
+    /// Logical library name (`"work"`, `"rtl_lib"`, `"vip_lib"`, ...).
+    pub library: String,
+    /// Source file path (or logical path for in-memory analyzed units).
+    pub source_path: PathBuf,
+    /// FNV-1a 64-bit hash of source bytes and effective preprocessor options.
+    pub content_hash: u64,
+    /// FNV-1a 64-bit hash of the unit's exported declarations and signatures.
+    pub interface_hash: u64,
+    /// Include directories used when analyzing this unit.
+    pub include_dirs: Vec<PathBuf>,
+    /// Preprocessor macro definitions (`NAME` or `NAME=VAL`) used when analyzing this unit.
+    pub defines: Vec<String>,
+    /// Resolved `` `include `` files and their content hashes at analysis time.
+    pub included_files: Vec<(PathBuf, u64)>,
+    /// Modules, interfaces, programs, UDPs, and checkers defined by this unit.
+    pub defined_modules: Vec<String>,
+    /// Packages defined by this unit.
+    pub defined_packages: Vec<String>,
+    /// IEEE 1800-2023 Clause 33 `config` declarations defined by this unit.
+    pub defined_configs: Vec<String>,
+    /// Packages imported via `import` declarations.
+    pub imported_packages: Vec<String>,
+    /// Scoped qualifier prefixes (`qual::ident`) referenced in this unit.
+    pub scoped_refs: Vec<String>,
+    /// Module/interface/program/bind targets instantiated by this unit.
+    pub instantiated_cells: Vec<String>,
+    /// True when analyzed from an in-memory buffer rather than an on-disk path.
+    pub is_virtual: bool,
+    /// Relative path inside the store directory containing a persisted source snapshot.
+    pub snapshot_rel_path: Option<String>,
+}
+
+fn extract_unit_metadata(
+    tree: &Tree,
+    library: &str,
+    source_path: PathBuf,
+    content_hash: u64,
+    opts: &Options,
+    is_virtual: bool,
+) -> AnalyzedUnitRecord {
+    use SyntaxKind::*;
+    let mut defined_modules = BTreeSet::new();
+    let mut defined_packages = BTreeSet::new();
+    let mut defined_configs = BTreeSet::new();
+    let mut imported_packages = BTreeSet::new();
+    let mut instantiated_cells = BTreeSet::new();
+    let mut iface_hash = FNV_OFFSET_BASIS;
+    fnv1a_update(&mut iface_hash, library.as_bytes());
+
+    for n in tree.preorder() {
+        match tree.kind(n) {
+            ModuleDecl | InterfaceDecl | ProgramDecl | UdpDecl | CheckerDecl => {
+                if let Some(name) = tree.child(n, Name) {
+                    let txt = tree.bare_text(name);
+                    fnv1a_update(&mut iface_hash, b"M:");
+                    fnv1a_update(&mut iface_hash, txt.as_bytes());
+                    defined_modules.insert(txt);
+                }
+                for c in tree.children(n) {
+                    if matches!(tree.kind(c), ParamList | PortList | ParamDecl) {
+                        if let Some((lo, hi)) = tree.token_bounds(c) {
+                            for tok in &tree.tokens[lo as usize..=hi as usize] {
+                                fnv1a_update(&mut iface_hash, tok.text.as_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+            PackageDecl => {
+                if let Some(name) = tree.child(n, Name) {
+                    let txt = tree.bare_text(name);
+                    fnv1a_update(&mut iface_hash, b"P:");
+                    fnv1a_update(&mut iface_hash, txt.as_bytes());
+                    defined_packages.insert(txt);
+                }
+                if let Some((lo, hi)) = tree.token_bounds(n) {
+                    for tok in &tree.tokens[lo as usize..=hi as usize] {
+                        fnv1a_update(&mut iface_hash, tok.text.as_bytes());
+                    }
+                }
+            }
+            ConfigDecl => {
+                if let Some(name) = tree.child(n, Name) {
+                    let txt = tree.bare_text(name);
+                    fnv1a_update(&mut iface_hash, b"C:");
+                    fnv1a_update(&mut iface_hash, txt.as_bytes());
+                    defined_configs.insert(txt);
+                }
+            }
+            ImportDecl => {
+                if let Some((lo, hi)) = tree.token_bounds(n) {
+                    let slice = &tree.tokens[lo as usize..=hi as usize];
+                    let mut i = 0;
+                    while i + 2 < slice.len() {
+                        if slice[i + 1].text.as_ref() == "::" {
+                            let pkg = slice[i].text.as_ref();
+                            if pkg != "std" && pkg != "$unit" {
+                                imported_packages.insert(pkg.to_string());
+                            }
+                            i += 3;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            Instantiation | BindDirective => {
+                if let Some((first, _)) = tree.child(n, DataType).and_then(|dt| tree.token_bounds(dt)) {
+                    instantiated_cells.insert(tree.tokens[first as usize].text.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Collect scoped `qualifier::symbol` references so direct `pkg::SYM` uses without
+    // an explicit `import` statement also participate in the cross-library dependency graph.
+    let mut scoped_refs = BTreeSet::new();
+    let mut i = 0;
+    while i + 2 < tree.tokens.len() {
+        if tree.tokens[i + 1].text.as_ref() == "::" {
+            let qual = tree.tokens[i].text.as_ref();
+            if qual != "std" && qual != "$unit" && !qual.is_empty() {
+                scoped_refs.insert(qual.to_string());
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut included_files = Vec::new();
+    for idx in 1..tree.files.len() {
+        let inc_path = canon(&tree.files[idx]);
+        let inc_hash = tree.sources.get(idx).map_or(0, |s| fnv1a_bytes(s.as_bytes()));
+        included_files.push((inc_path, inc_hash));
+    }
+    included_files.sort();
+    included_files.dedup();
+
+    AnalyzedUnitRecord {
+        library: library.to_string(),
+        source_path,
+        content_hash,
+        interface_hash: iface_hash,
+        include_dirs: opts.include_dirs.clone(),
+        defines: opts.defines.clone(),
+        included_files,
+        defined_modules: defined_modules.into_iter().collect(),
+        defined_packages: defined_packages.into_iter().collect(),
+        defined_configs: defined_configs.into_iter().collect(),
+        imported_packages: imported_packages.into_iter().collect(),
+        scoped_refs: scoped_refs.into_iter().collect(),
+        instantiated_cells: instantiated_cells.into_iter().collect(),
+        is_virtual,
+        snapshot_rel_path: None,
+    }
+}
+
+/// Persistent multi-library compilation store supporting separate analyze and elaborate stages,
+/// cross-library module/package resolution (`work`, `rtl_lib`, `vip_lib`, ...), and sound
+/// transitive dependency invalidation when a source unit or header changes.
+#[derive(Clone, Debug)]
+pub struct LogicalLibraryStore {
+    store_dir: PathBuf,
+    search_order: Vec<String>,
+    units: BTreeMap<(String, PathBuf), AnalyzedUnitRecord>,
+    snapshots: HashMap<(String, PathBuf), String>,
+    stale: BTreeSet<(String, PathBuf)>,
+    analyze_hits: usize,
+    analyze_misses: usize,
+}
+
+impl LogicalLibraryStore {
+    /// Creates an empty persistent logical library store rooted at `store_dir`.
+    pub fn new(store_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            store_dir: store_dir.into(),
+            search_order: vec!["work".to_string()],
+            units: BTreeMap::new(),
+            snapshots: HashMap::new(),
+            stale: BTreeSet::new(),
+            analyze_hits: 0,
+            analyze_misses: 0,
+        }
+    }
+
+    /// Root directory where the manifest and per-library indexes are persisted.
+    pub fn store_dir(&self) -> &Path {
+        &self.store_dir
+    }
+
+    /// Default logical library search order used for cross-library resolution.
+    pub fn search_order(&self) -> &[String] {
+        &self.search_order
+    }
+
+    /// Sets the default logical library search order (e.g. `["work", "rtl_lib", "vip_lib"]`).
+    pub fn set_search_order<I, S>(&mut self, order: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.search_order = order.into_iter().map(Into::into).collect();
+        if self.search_order.is_empty() {
+            self.search_order.push("work".to_string());
+        }
+    }
+
+    /// Returns all logical library names currently populated in this store (sorted).
+    pub fn libraries(&self) -> Vec<String> {
+        let libs: BTreeSet<&str> = self.units.keys().map(|(lib, _)| lib.as_str()).collect();
+        libs.into_iter().map(str::to_string).collect()
+    }
+
+    /// Iterates over all analyzed unit records in deterministic `(library, path)` order.
+    pub fn units(&self) -> impl Iterator<Item = &AnalyzedUnitRecord> {
+        self.units.values()
+    }
+
+    /// Returns all analyzed units belonging to `library`.
+    pub fn units_in_library(&self, library: &str) -> Vec<&AnalyzedUnitRecord> {
+        self.units.iter().filter(|((lib, _), _)| lib == library).map(|(_, rec)| rec).collect()
+    }
+
+    /// Looks up an analyzed unit record by `(library, path)`.
+    pub fn get_unit(&self, library: &str, path: &Path) -> Option<&AnalyzedUnitRecord> {
+        let key = (library.to_string(), canon(path));
+        self.units.get(&key).or_else(|| self.units.get(&(library.to_string(), path.to_path_buf())))
+    }
+
+    /// Number of analyze calls satisfied from the unchanged unit cache.
+    pub fn analyze_hits(&self) -> usize {
+        self.analyze_hits
+    }
+
+    /// Number of analyze calls that parsed a fresh or modified unit.
+    pub fn analyze_misses(&self) -> usize {
+        self.analyze_misses
+    }
+
+    /// Units currently marked stale (invalidated directly or transitively).
+    pub fn stale_keys(&self) -> Vec<(String, PathBuf)> {
+        self.stale.iter().cloned().collect()
+    }
+
+    fn ensure_library_in_search_order(&mut self, library: &str) {
+        if !self.search_order.iter().any(|l| l == library) {
+            self.search_order.push(library.to_string());
+        }
+    }
+
+    fn unit_includes_unchanged(rec: &AnalyzedUnitRecord) -> bool {
+        for (inc_path, expected_hash) in &rec.included_files {
+            let Ok(bytes) = std::fs::read(inc_path) else { return false };
+            if fnv1a_bytes(&bytes) != *expected_hash {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Analyzes an on-disk SystemVerilog file into logical library `library`.
+    ///
+    /// Reuses the cached analysis record when content hash and all resolved include
+    /// files are unchanged and the unit is not marked stale; otherwise re-parses the
+    /// unit and invalidates any transitive cross-library dependents when its content changes.
+    pub fn analyze_file(&mut self, library: &str, path: &Path, opts: &Options) -> Result<&AnalyzedUnitRecord, Error> {
+        let cpath = canon(path);
+        let source =
+            std::fs::read_to_string(&cpath).map_err(|e| Error(format!("failed to read '{}': {e}", cpath.display())))?;
+        let hash = hash_source_and_opts(source.as_bytes(), library, opts);
+        let key = (library.to_string(), cpath.clone());
+
+        if !self.stale.contains(&key) {
+            if let Some(existing) = self.units.get(&key) {
+                if existing.content_hash == hash && Self::unit_includes_unchanged(existing) {
+                    self.analyze_hits += 1;
+                    return Ok(self.units.get(&key).expect("checked above"));
+                }
+            }
+        }
+
+        let changed = self.units.get(&key).is_some_and(|prev| prev.content_hash != hash);
+        if changed {
+            let _ = self.invalidate_unit(library, &cpath);
+        }
+
+        let mut tree = sv_syntax::parse_file(&cpath, opts.clone());
+        tree.library = library != "work";
+        tree.library_name = Some(library.to_string());
+        if !tree.errors.is_empty() {
+            return Err(Error(format!(
+                "syntax error analyzing '{}' into library '{library}': {}",
+                cpath.display(),
+                tree.errors[0].message
+            )));
+        }
+
+        let mut rec = extract_unit_metadata(&tree, library, cpath.clone(), hash, opts, false);
+        rec.snapshot_rel_path = Some(format!("snapshots/{}/{:016x}.sv", sanitize_lib_segment(library), hash));
+
+        self.analyze_misses += 1;
+        self.ensure_library_in_search_order(library);
+        self.stale.remove(&key);
+        self.snapshots.insert(key.clone(), source);
+        self.units.insert(key.clone(), rec);
+        Ok(self.units.get(&key).expect("inserted above"))
+    }
+
+    /// Analyzes an in-memory SystemVerilog source buffer into logical library `library`.
+    pub fn analyze_source(
+        &mut self,
+        library: &str,
+        logical_path: impl Into<PathBuf>,
+        source: &str,
+        opts: &Options,
+    ) -> Result<&AnalyzedUnitRecord, Error> {
+        let path = logical_path.into();
+        let hash = hash_source_and_opts(source.as_bytes(), library, opts);
+        let key = (library.to_string(), path.clone());
+
+        if !self.stale.contains(&key) {
+            if let Some(existing) = self.units.get(&key) {
+                if existing.content_hash == hash {
+                    self.analyze_hits += 1;
+                    return Ok(self.units.get(&key).expect("checked above"));
+                }
+            }
+        }
+
+        let changed = self.units.get(&key).is_some_and(|prev| prev.content_hash != hash);
+        if changed {
+            let _ = self.invalidate_unit(library, &path);
+        }
+
+        let mut tree = sv_syntax::parse_source(source, path.to_string_lossy().as_ref(), opts.clone());
+        tree.library = library != "work";
+        tree.library_name = Some(library.to_string());
+        if !tree.errors.is_empty() {
+            return Err(Error(format!(
+                "syntax error analyzing '{}' into library '{library}': {}",
+                path.display(),
+                tree.errors[0].message
+            )));
+        }
+
+        let mut rec = extract_unit_metadata(&tree, library, path.clone(), hash, opts, true);
+        rec.snapshot_rel_path = Some(format!("snapshots/{}/{:016x}.sv", sanitize_lib_segment(library), hash));
+
+        self.analyze_misses += 1;
+        self.ensure_library_in_search_order(library);
+        self.stale.remove(&key);
+        self.snapshots.insert(key.clone(), source.to_string());
+        self.units.insert(key.clone(), rec);
+        Ok(self.units.get(&key).expect("inserted above"))
+    }
+
+    /// Analyzes every file expanded from an IEEE 1800-2023 §33.3 [`LibMap`] into its
+    /// mapped logical library.
+    pub fn analyze_libmap(&mut self, libmap: &LibMap, opts: &Options) -> Result<usize, Error> {
+        let mut count = 0;
+        for (lib, path, incdirs) in libmap.expand_files() {
+            let mut fopts = opts.clone();
+            for inc in incdirs {
+                if !fopts.include_dirs.contains(&inc) {
+                    fopts.include_dirs.push(inc);
+                }
+            }
+            self.analyze_file(&lib, &path, &fopts)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn effective_search_order(&self, override_order: &[&str]) -> Vec<String> {
+        let mut order: Vec<String> = if override_order.is_empty() {
+            self.search_order.clone()
+        } else {
+            override_order.iter().map(|s| (*s).to_string()).collect()
+        };
+        for lib in self.libraries() {
+            if !order.contains(&lib) {
+                order.push(lib);
+            }
+        }
+        order
+    }
+
+    /// Resolves a module, interface, program, package, or config symbol across logical
+    /// libraries using `preferred_library` first, then `search_order`.
+    pub fn resolve_symbol(
+        &self,
+        preferred_library: Option<&str>,
+        symbol: &str,
+        search_order: &[&str],
+    ) -> Option<&AnalyzedUnitRecord> {
+        let matches_sym = |rec: &AnalyzedUnitRecord| {
+            rec.defined_packages.iter().any(|p| p == symbol)
+                || rec.defined_modules.iter().any(|m| m == symbol)
+                || rec.defined_configs.iter().any(|c| c == symbol)
+        };
+        if let Some(pref) = preferred_library {
+            if let Some(rec) = self.units_in_library(pref).into_iter().find(|r| matches_sym(r)) {
+                return Some(rec);
+            }
+        }
+        for lib in self.effective_search_order(search_order) {
+            if let Some(rec) = self.units_in_library(&lib).into_iter().find(|r| matches_sym(r)) {
+                return Some(rec);
+            }
+        }
+        None
+    }
+
+    /// Computes the deterministic cross-library and intra-library dependency graph over
+    /// all analyzed units in this store.
+    pub fn dependency_graph(&self) -> Vec<LibraryDependencyEdge> {
+        let order = self.effective_search_order(&[]);
+        let mut pkg_providers: HashMap<&str, Vec<(&str, &Path)>> = HashMap::new();
+        let mut cell_providers: HashMap<&str, Vec<(&str, &Path)>> = HashMap::new();
+        for rec in self.units.values() {
+            for p in &rec.defined_packages {
+                pkg_providers.entry(p.as_str()).or_default().push((rec.library.as_str(), rec.source_path.as_path()));
+            }
+            for m in &rec.defined_modules {
+                cell_providers.entry(m.as_str()).or_default().push((rec.library.as_str(), rec.source_path.as_path()));
+            }
+        }
+
+        let pick_provider = |from_lib: &str, cands: &[(&str, &Path)]| -> Option<(String, PathBuf)> {
+            // Prefer provider in same library, then first match in `search_order`, then deterministic first.
+            if let Some(&(lib, p)) = cands.iter().find(|&&(l, _)| l == from_lib) {
+                return Some((lib.to_string(), p.to_path_buf()));
+            }
+            for lib_name in &order {
+                if let Some(&(lib, p)) = cands.iter().find(|&&(l, _)| l == lib_name.as_str()) {
+                    return Some((lib.to_string(), p.to_path_buf()));
+                }
+            }
+            cands.first().map(|&(l, p)| (l.to_string(), p.to_path_buf()))
+        };
+
+        let mut edges = BTreeSet::new();
+        for rec in self.units.values() {
+            let mut pkg_refs: BTreeSet<&str> = rec.imported_packages.iter().map(String::as_str).collect();
+            for qual in &rec.scoped_refs {
+                if pkg_providers.contains_key(qual.as_str()) {
+                    pkg_refs.insert(qual.as_str());
+                }
+            }
+            for pkg in pkg_refs {
+                if let Some(cands) = pkg_providers.get(pkg) {
+                    if let Some((to_lib, to_unit)) = pick_provider(&rec.library, cands) {
+                        if to_lib != rec.library || to_unit != rec.source_path {
+                            edges.insert(LibraryDependencyEdge {
+                                from_library: rec.library.clone(),
+                                from_unit: rec.source_path.clone(),
+                                to_library: to_lib,
+                                to_unit,
+                                kind: LibraryDepKind::PackageImport,
+                                symbol: pkg.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            for cell in &rec.instantiated_cells {
+                if let Some(cands) = cell_providers.get(cell.as_str()) {
+                    if let Some((to_lib, to_unit)) = pick_provider(&rec.library, cands) {
+                        if to_lib != rec.library || to_unit != rec.source_path {
+                            edges.insert(LibraryDependencyEdge {
+                                from_library: rec.library.clone(),
+                                from_unit: rec.source_path.clone(),
+                                to_library: to_lib,
+                                to_unit,
+                                kind: LibraryDepKind::CellInstantiation,
+                                symbol: cell.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        edges.into_iter().collect()
+    }
+
+    fn reverse_dependents(&self, seeds: &[(String, PathBuf)]) -> Vec<(String, PathBuf)> {
+        let edges = self.dependency_graph();
+        let mut rev: HashMap<(String, PathBuf), Vec<(String, PathBuf)>> = HashMap::new();
+        for e in edges {
+            rev.entry((e.to_library, e.to_unit)).or_default().push((e.from_library, e.from_unit));
+        }
+
+        let mut visited: BTreeSet<(String, PathBuf)> = BTreeSet::new();
+        let mut queue: VecDeque<(String, PathBuf)> = VecDeque::new();
+        for seed in seeds {
+            if visited.insert(seed.clone()) {
+                queue.push_back(seed.clone());
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(deps) = rev.get(&cur) {
+                for dep in deps {
+                    if visited.insert(dep.clone()) {
+                        queue.push_back(dep.clone());
+                    }
+                }
+            }
+        }
+        visited.into_iter().collect()
+    }
+
+    /// Invalidates `(library, path)` and every transitively dependent unit across all
+    /// logical libraries, evicting their cached parse trees and marking them stale.
+    /// Returns the deterministic list of all invalidated `(library, path)` units.
+    pub fn invalidate_unit(&mut self, library: &str, path: &Path) -> Vec<(String, PathBuf)> {
+        let canonical_key = (library.to_string(), canon(path));
+        let raw_key = (library.to_string(), path.to_path_buf());
+        let seed = if self.units.contains_key(&canonical_key) { canonical_key } else { raw_key };
+        let impacted = self.reverse_dependents(&[seed]);
+        for key in &impacted {
+            self.stale.insert(key.clone());
+        }
+        impacted
+    }
+
+    /// Scans all on-disk units and their resolved `` `include `` headers for content changes
+    /// and returns the full transitive set of stale `(library, path)` units.
+    pub fn detect_stale_units(&self) -> Vec<(String, PathBuf)> {
+        let mut direct_stale: Vec<(String, PathBuf)> = self.stale.iter().cloned().collect();
+        for (key, rec) in &self.units {
+            if rec.is_virtual {
+                continue;
+            }
+            let opts =
+                Options { include_dirs: rec.include_dirs.clone(), defines: rec.defines.clone(), ..Options::default() };
+            let source_changed = match std::fs::read(&rec.source_path) {
+                Ok(bytes) => hash_source_and_opts(&bytes, &rec.library, &opts) != rec.content_hash,
+                Err(_) => true,
+            };
+            if source_changed || !Self::unit_includes_unchanged(rec) {
+                direct_stale.push(key.clone());
+            }
+        }
+        if direct_stale.is_empty() {
+            return Vec::new();
+        }
+        self.reverse_dependents(&direct_stale)
+    }
+
+    /// Re-analyzes every stale on-disk unit (including transitively invalidated dependents)
+    /// and returns the list of refreshed `(library, path)` units.
+    pub fn refresh_stale(&mut self, fallback_opts: &Options) -> Result<Vec<(String, PathBuf)>, Error> {
+        let stale_units = self.detect_stale_units();
+        for key in &stale_units {
+            self.stale.insert(key.clone());
+        }
+        let mut refreshed = Vec::new();
+        for (lib, path) in stale_units {
+            let Some(rec) = self.units.get(&(lib.clone(), path.clone())).cloned() else {
+                continue;
+            };
+            if rec.is_virtual {
+                continue;
+            }
+            let mut opts = fallback_opts.clone();
+            if !rec.include_dirs.is_empty() {
+                opts.include_dirs = rec.include_dirs;
+            }
+            if !rec.defines.is_empty() {
+                opts.defines = rec.defines;
+            }
+            self.analyze_file(&lib, &path, &opts)?;
+            refreshed.push((lib, path));
+        }
+        Ok(refreshed)
+    }
+
+    /// Persists the logical library manifest, per-library indexes, dependency graph, and
+    /// unit source snapshots to `self.store_dir`.
+    pub fn save(&self) -> io::Result<()> {
+        std::fs::create_dir_all(&self.store_dir)?;
+        let libs_dir = self.store_dir.join("libraries");
+        std::fs::create_dir_all(&libs_dir)?;
+
+        // Write source snapshots so a fresh session can reload virtual or on-disk units.
+        for (key, rec) in &self.units {
+            if let (Some(rel), Some(src)) = (&rec.snapshot_rel_path, self.snapshots.get(key)) {
+                let snap_path = self.store_dir.join(rel);
+                if let Some(parent) = snap_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&snap_path, src)?;
+            }
+        }
+
+        // Write per-library unit index files (`libraries/<lib>.svlib`).
+        for lib in self.libraries() {
+            let mut lib_body = String::new();
+            lib_body.push_str(&format!("SVLIB_LIB_V{LOGICAL_LIBRARY_STORE_VERSION}\n"));
+            lib_body.push_str(&format!("library\t{}\n", escape_field(&lib)));
+            for rec in self.units_in_library(&lib) {
+                lib_body.push_str(&format!(
+                    "unit\t{}\t{:016x}\t{:016x}\n",
+                    escape_field(&rec.source_path.to_string_lossy()),
+                    rec.content_hash,
+                    rec.interface_hash
+                ));
+            }
+            std::fs::write(libs_dir.join(format!("{}.svlib", sanitize_lib_segment(&lib))), lib_body)?;
+        }
+
+        // Build canonical manifest body and append an FNV-1a integrity checksum.
+        let mut body = String::new();
+        body.push_str(&format!("SVLIB_V{LOGICAL_LIBRARY_STORE_VERSION}\n"));
+        body.push_str("search_order");
+        for lib in &self.search_order {
+            body.push('\t');
+            body.push_str(&escape_field(lib));
+        }
+        body.push('\n');
+
+        for rec in self.units.values() {
+            body.push_str(&format!(
+                "unit\t{}\t{}\t{:016x}\t{:016x}\t{}\t{}\n",
+                escape_field(&rec.library),
+                escape_field(&rec.source_path.to_string_lossy()),
+                rec.content_hash,
+                rec.interface_hash,
+                if rec.is_virtual { "1" } else { "0" },
+                escape_field(rec.snapshot_rel_path.as_deref().unwrap_or("")),
+            ));
+            for inc in &rec.include_dirs {
+                body.push_str(&format!("incdir\t{}\n", escape_field(&inc.to_string_lossy())));
+            }
+            for def in &rec.defines {
+                body.push_str(&format!("define\t{}\n", escape_field(def)));
+            }
+            for (inc_p, inc_h) in &rec.included_files {
+                body.push_str(&format!("include\t{}\t{:016x}\n", escape_field(&inc_p.to_string_lossy()), inc_h));
+            }
+            for m in &rec.defined_modules {
+                body.push_str(&format!("def_mod\t{}\n", escape_field(m)));
+            }
+            for p in &rec.defined_packages {
+                body.push_str(&format!("def_pkg\t{}\n", escape_field(p)));
+            }
+            for c in &rec.defined_configs {
+                body.push_str(&format!("def_cfg\t{}\n", escape_field(c)));
+            }
+            for p in &rec.imported_packages {
+                body.push_str(&format!("imp_pkg\t{}\n", escape_field(p)));
+            }
+            for r in &rec.scoped_refs {
+                body.push_str(&format!("scoped_ref\t{}\n", escape_field(r)));
+            }
+            for cell in &rec.instantiated_cells {
+                body.push_str(&format!("inst_cell\t{}\n", escape_field(cell)));
+            }
+            body.push_str("end_unit\n");
+        }
+
+        for edge in self.dependency_graph() {
+            body.push_str(&format!(
+                "dep\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                escape_field(&edge.from_library),
+                escape_field(&edge.from_unit.to_string_lossy()),
+                escape_field(&edge.to_library),
+                escape_field(&edge.to_unit.to_string_lossy()),
+                edge.kind.as_str(),
+                escape_field(&edge.symbol),
+            ));
+        }
+
+        let checksum = fnv1a_bytes(body.as_bytes());
+        let mut full = body;
+        full.push_str(&format!("checksum\t{checksum:016x}\n"));
+        std::fs::write(self.store_dir.join("manifest.svlib"), full)?;
+        Ok(())
+    }
+
+    /// Loads a previously persisted [`LogicalLibraryStore`] from `store_dir` in a fresh session.
+    pub fn load(store_dir: impl Into<PathBuf>) -> io::Result<Self> {
+        let store_dir = store_dir.into();
+        let raw = std::fs::read_to_string(store_dir.join("manifest.svlib"))?;
+        let Some(chk_pos) = raw.rfind("checksum\t") else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "logical library manifest missing checksum"));
+        };
+        let body = &raw[..chk_pos];
+        let chk_line = raw[chk_pos..].trim();
+        let expected_hex = chk_line
+            .strip_prefix("checksum\t")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed manifest checksum line"))?;
+        let expected_chk = u64::from_str_radix(expected_hex, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid manifest checksum hex"))?;
+        let actual_chk = fnv1a_bytes(body.as_bytes());
+        if actual_chk != expected_chk {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "logical library manifest checksum mismatch"));
+        }
+
+        let mut lines = body.lines();
+        let header =
+            lines.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty logical library manifest"))?;
+        if header != format!("SVLIB_V{LOGICAL_LIBRARY_STORE_VERSION}") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported logical library manifest header '{header}'"),
+            ));
+        }
+
+        let mut store = Self::new(store_dir.clone());
+        store.search_order.clear();
+        let mut cur: Option<AnalyzedUnitRecord> = None;
+
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts[0] {
+                "search_order" => {
+                    for p in &parts[1..] {
+                        store.search_order.push(unescape_field(p)?);
+                    }
+                }
+                "unit" => {
+                    if parts.len() != 7 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed unit record in manifest"));
+                    }
+                    let library = unescape_field(parts[1])?;
+                    let source_path = PathBuf::from(unescape_field(parts[2])?);
+                    let content_hash = u64::from_str_radix(parts[3], 16)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid unit content hash"))?;
+                    let interface_hash = u64::from_str_radix(parts[4], 16)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid unit interface hash"))?;
+                    let is_virtual = parts[5] == "1";
+                    let snap = unescape_field(parts[6])?;
+                    cur = Some(AnalyzedUnitRecord {
+                        library,
+                        source_path,
+                        content_hash,
+                        interface_hash,
+                        include_dirs: Vec::new(),
+                        defines: Vec::new(),
+                        included_files: Vec::new(),
+                        defined_modules: Vec::new(),
+                        defined_packages: Vec::new(),
+                        defined_configs: Vec::new(),
+                        imported_packages: Vec::new(),
+                        scoped_refs: Vec::new(),
+                        instantiated_cells: Vec::new(),
+                        is_virtual,
+                        snapshot_rel_path: if snap.is_empty() { None } else { Some(snap) },
+                    });
+                }
+                "incdir" if parts.len() == 2 => {
+                    if let Some(u) = &mut cur {
+                        u.include_dirs.push(PathBuf::from(unescape_field(parts[1])?));
+                    }
+                }
+                "define" if parts.len() == 2 => {
+                    if let Some(u) = &mut cur {
+                        u.defines.push(unescape_field(parts[1])?);
+                    }
+                }
+                "include" if parts.len() == 3 => {
+                    if let Some(u) = &mut cur {
+                        let p = PathBuf::from(unescape_field(parts[1])?);
+                        let h = u64::from_str_radix(parts[2], 16)
+                            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid include hash"))?;
+                        u.included_files.push((p, h));
+                    }
+                }
+                "def_mod" if parts.len() == 2 => {
+                    if let Some(u) = &mut cur {
+                        u.defined_modules.push(unescape_field(parts[1])?);
+                    }
+                }
+                "def_pkg" if parts.len() == 2 => {
+                    if let Some(u) = &mut cur {
+                        u.defined_packages.push(unescape_field(parts[1])?);
+                    }
+                }
+                "def_cfg" if parts.len() == 2 => {
+                    if let Some(u) = &mut cur {
+                        u.defined_configs.push(unescape_field(parts[1])?);
+                    }
+                }
+                "imp_pkg" if parts.len() == 2 => {
+                    if let Some(u) = &mut cur {
+                        u.imported_packages.push(unescape_field(parts[1])?);
+                    }
+                }
+                "scoped_ref" if parts.len() == 2 => {
+                    if let Some(u) = &mut cur {
+                        u.scoped_refs.push(unescape_field(parts[1])?);
+                    }
+                }
+                "inst_cell" if parts.len() == 2 => {
+                    if let Some(u) = &mut cur {
+                        u.instantiated_cells.push(unescape_field(parts[1])?);
+                    }
+                }
+                "end_unit" => {
+                    if let Some(u) = cur.take() {
+                        let key = (u.library.clone(), u.source_path.clone());
+                        if let Some(rel) = &u.snapshot_rel_path {
+                            let snap_path = store_dir.join(rel);
+                            if let Ok(src) = std::fs::read_to_string(&snap_path) {
+                                store.snapshots.insert(key.clone(), src);
+                            }
+                        }
+                        store.units.insert(key, u);
+                    }
+                }
+                "dep" => {
+                    // Derived deterministically from units; accepted for forward readability.
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected manifest directive '{}'", parts[0]),
+                    ));
+                }
+            }
+        }
+        if store.search_order.is_empty() {
+            store.search_order.push("work".to_string());
+        }
+        Ok(store)
+    }
+
+    /// Reconstructs parsed trees for all units across logical libraries in `lib_search_order`
+    /// (auto-refreshing any stale on-disk units first).
+    pub fn load_trees(&mut self, lib_search_order: &[&str]) -> Result<Vec<Tree>, Error> {
+        let _ = self.refresh_stale(&Options::default())?;
+        let order = self.effective_search_order(lib_search_order);
+        let mut ordered_keys: Vec<(String, PathBuf)> = Vec::with_capacity(self.units.len());
+        for lib in &order {
+            for (k_lib, k_path) in self.units.keys() {
+                if k_lib == lib {
+                    ordered_keys.push((k_lib.clone(), k_path.clone()));
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(ordered_keys.len());
+        for key in ordered_keys {
+            let Some(rec) = self.units.get(&key).cloned() else {
+                continue;
+            };
+            let opts =
+                Options { include_dirs: rec.include_dirs.clone(), defines: rec.defines.clone(), ..Options::default() };
+            let mut tree = if !rec.is_virtual && rec.source_path.is_file() {
+                sv_syntax::parse_file(&rec.source_path, opts)
+            } else if let Some(src) = self.snapshots.get(&key) {
+                sv_syntax::parse_source(src, rec.source_path.to_string_lossy().as_ref(), opts)
+            } else {
+                return Err(Error(format!(
+                    "missing source or persisted snapshot for '{}:{}'",
+                    rec.library,
+                    rec.source_path.display()
+                )));
+            };
+            tree.library = rec.library != "work";
+            tree.library_name = Some(rec.library.clone());
+            out.push(tree);
+        }
+        Ok(out)
+    }
+
+    /// Elaborates `tops` from the persisted logical libraries in `lib_search_order`,
+    /// resolving cross-library packages, modules, and IEEE 1800-2023 Clause 33 configs.
+    pub fn elaborate(
+        &mut self,
+        tops: &[String],
+        lib_search_order: &[&str],
+        overrides: &[(String, String)],
+    ) -> Result<Elaborated, Error> {
+        let trees = self.load_trees(lib_search_order)?;
+        Ok(elaborate_with_params(&trees, tops, overrides))
+    }
+}
+
+fn sanitize_lib_segment(lib: &str) -> String {
+    lib.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
 }

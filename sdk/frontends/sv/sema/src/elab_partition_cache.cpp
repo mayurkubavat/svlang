@@ -1,0 +1,1176 @@
+// =============================================================================
+// elab_partition_cache.cpp — Partitioned Incremental Elaboration Cache
+// =============================================================================
+
+#include "elab_partition_cache.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <unordered_set>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace sv::sema {
+
+namespace {
+
+constexpr uint64_t kHashBasis = 0xcbf29ce484222325ULL;
+constexpr uint64_t kFnvPrime = 0x100000001b3ULL;
+
+constexpr void MixU64(uint64_t& seed, uint64_t value) noexcept {
+  value ^= value >> 30u;
+  value *= 0xbf58476d1ce4e5b9ULL;
+  value ^= value >> 27u;
+  value *= 0x94d049bb133111ebULL;
+  value ^= value >> 31u;
+  seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6u) + (seed >> 2u);
+}
+
+void MixStr(uint64_t& seed, std::string_view s) noexcept {
+  MixU64(seed, static_cast<uint64_t>(s.size()));
+  uint64_t h = kHashBasis;
+  for (const char ch : s) {
+    h ^= static_cast<uint64_t>(static_cast<unsigned char>(ch));
+    h *= kFnvPrime;
+  }
+  MixU64(seed, h);
+}
+
+void MixBool(uint64_t& seed, bool b) noexcept {
+  MixU64(seed, b ? 1ULL : 0ULL);
+}
+
+void MixLogic4(uint64_t& seed, const Logic4& val) noexcept {
+  MixU64(seed, static_cast<uint64_t>(val.Width()));
+  MixBool(seed, val.IsSigned());
+  for (const uint32_t w : val.ValWords()) {
+    MixU64(seed, static_cast<uint64_t>(w));
+  }
+  for (const uint32_t w : val.XzWords()) {
+    MixU64(seed, static_cast<uint64_t>(w));
+  }
+}
+
+void MixConstValue(uint64_t& seed, const ConstValue& cv) noexcept {
+  MixU64(seed, static_cast<uint64_t>(cv.index()));
+  std::visit(
+      [&]<typename T>(const T& val) {
+        if constexpr (std::is_same_v<T, Logic4>) {
+          MixLogic4(seed, val);
+        } else if constexpr (std::is_same_v<T, std::string>) {
+          MixStr(seed, val);
+        } else if constexpr (std::is_same_v<T, double>) {
+          MixU64(seed, std::bit_cast<uint64_t>(val));
+        } else {
+          MixU64(seed, 0x554e4244ULL);
+        }
+      },
+      cv);
+}
+
+void MixStructField(uint64_t& seed, const ResolvedStructField& sf) noexcept {
+  MixStr(seed, sf.name);
+  MixU64(seed, sf.lsb_offset);
+  MixU64(seed, sf.width);
+  MixBool(seed, sf.is_signed);
+  MixBool(seed, sf.is_packed);
+  MixBool(seed, sf.four_state);
+  MixBool(seed, sf.is_real);
+  MixBool(seed, sf.is_shortreal);
+  MixBool(seed, sf.is_string);
+  MixBool(seed, sf.is_void);
+  MixBool(seed, sf.is_union);
+  MixU64(seed, sf.tag_index);
+  MixU64(seed, sf.packed_elem_width);
+  MixU64(seed, sf.sub_fields.size());
+  for (const ResolvedStructField& sub : sf.sub_fields) {
+    MixStructField(seed, sub);
+  }
+  MixU64(seed, sf.unpacked_dims.size());
+  for (const ResolvedUnpackedDim& d : sf.unpacked_dims) {
+    MixU64(seed, static_cast<uint64_t>(d.kind));
+    MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(d.left)));
+    MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(d.right)));
+    MixU64(seed, d.count);
+    MixStr(seed, d.assoc_key_type);
+  }
+}
+
+void MixResolvedType(uint64_t& seed, const ResolvedType& rt) noexcept {
+  MixU64(seed, static_cast<uint64_t>(rt.kind));
+  MixU64(seed, static_cast<uint64_t>(rt.net_kind));
+  MixU64(seed, rt.width);
+  MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(rt.msb)));
+  MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(rt.lsb)));
+  MixBool(seed, rt.is_signed);
+  MixBool(seed, rt.is_packed);
+  MixBool(seed, rt.four_state);
+  MixBool(seed, rt.is_shortreal);
+  MixBool(seed, rt.is_user_nettype);
+  MixStr(seed, rt.user_nettype_name);
+  MixStr(seed, rt.nettype_resolve_fn);
+  MixStr(seed, rt.nettype_resolve_pkg);
+  MixBool(seed, rt.is_union);
+  MixBool(seed, rt.is_tagged_union);
+  MixU64(seed, rt.tag_width);
+  MixU64(seed, rt.tag_lsb);
+  MixU64(seed, rt.packed_elem_width);
+  MixU64(seed, rt.packed_dims.size());
+  for (const auto& [hi, lo] : rt.packed_dims) {
+    MixU64(seed, (static_cast<uint64_t>(static_cast<uint32_t>(hi)) << 32u) |
+                     static_cast<uint64_t>(static_cast<uint32_t>(lo)));
+  }
+  MixStr(seed, rt.type_name);
+  MixStr(seed, rt.modport_name);
+  MixU64(seed, rt.struct_fields.size());
+  for (const ResolvedStructField& sf : rt.struct_fields) {
+    MixStructField(seed, sf);
+  }
+  MixU64(seed, rt.enum_members.size());
+  for (const auto& [en, ev] : rt.enum_members) {
+    MixStr(seed, en);
+    MixLogic4(seed, ev);
+  }
+}
+
+void MixResolvedSignal(uint64_t& seed, const ElaboratedSignal& sig) noexcept {
+  MixStr(seed, sig.name);
+  MixU64(seed, static_cast<uint64_t>(sig.port_dir));
+  MixResolvedType(seed, sig.type);
+  MixU64(seed, sig.unpacked_dims.size());
+  for (const ResolvedUnpackedDim& d : sig.unpacked_dims) {
+    MixU64(seed, static_cast<uint64_t>(d.kind));
+    MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(d.left)));
+    MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(d.right)));
+    MixU64(seed, d.count);
+    MixStr(seed, d.assoc_key_type);
+  }
+  MixBool(seed, sig.is_static);
+  MixBool(seed, sig.is_untyped);
+}
+
+// =============================================================================
+// Deep Structural AST Hasher + Dependency Collector
+// =============================================================================
+
+using namespace sv::syntax;
+
+struct AstHasher {
+  uint64_t seed = kHashBasis;
+  std::unordered_set<std::string>* referenced_modules = nullptr;
+  std::unordered_set<std::string>* referenced_packages = nullptr;
+
+  void NotePackage(std::string_view pkg) {
+    if (referenced_packages != nullptr && !pkg.empty() && pkg != "std" && pkg != "$unit") {
+      referenced_packages->insert(std::string(pkg));
+    }
+  }
+
+  void NoteModule(std::string_view mod) {
+    if (referenced_modules != nullptr && !mod.empty()) {
+      referenced_modules->insert(std::string(mod));
+    }
+  }
+
+  void HashRangeDim(const RangeDim& d) {
+    MixU64(seed, static_cast<uint64_t>(d.kind));
+    HashExpr(d.msb.get());
+    HashExpr(d.lsb.get());
+    MixStr(seed, d.assoc_key_type);
+  }
+
+  void HashClassParamArg(const ClassParamArg& arg) {
+    MixStr(seed, arg.param_name);
+    MixBool(seed, arg.is_type);
+    if (arg.type_val != nullptr) {
+      HashDataType(*arg.type_val);
+    }
+    HashExpr(arg.expr_val.get());
+  }
+
+  void HashDataType(const DataType& dt) {
+    MixU64(seed, 0xD701ULL);
+    MixU64(seed, static_cast<uint64_t>(dt.kind));
+    MixU64(seed, static_cast<uint64_t>(dt.net_kind));
+    MixBool(seed, dt.is_packed);
+    MixBool(seed, dt.is_signed);
+    MixBool(seed, dt.explicit_unsigned);
+    MixBool(seed, dt.is_shortreal);
+    MixBool(seed, dt.is_realtime);
+    MixBool(seed, dt.is_type_op);
+    MixStr(seed, dt.type_name);
+    MixStr(seed, dt.modport_name);
+    MixStr(seed, dt.package_name);
+    NotePackage(dt.package_name);
+    if (dt.kind == BaseTypeKind::kVirtualInterface || dt.kind == BaseTypeKind::kNamed) {
+      NoteModule(dt.type_name);
+    }
+    MixU64(seed, dt.class_param_args.size());
+    for (const ClassParamArg& a : dt.class_param_args) {
+      HashClassParamArg(a);
+    }
+    MixU64(seed, dt.packed_dims.size());
+    for (const RangeDim& d : dt.packed_dims) {
+      HashRangeDim(d);
+    }
+    MixU64(seed, dt.struct_fields.size());
+    for (const StructFieldDecl& f : dt.struct_fields) {
+      MixStr(seed, f.name);
+      if (f.type != nullptr) {
+        HashDataType(*f.type);
+      }
+      MixU64(seed, f.unpacked_dims.size());
+      for (const RangeDim& ud : f.unpacked_dims) {
+        HashRangeDim(ud);
+      }
+      HashExpr(f.default_init.get());
+      MixU64(seed, static_cast<uint64_t>(f.rand_qual));
+    }
+    MixU64(seed, dt.enum_members.size());
+    for (const EnumMemberDecl& em : dt.enum_members) {
+      MixStr(seed, em.name);
+      HashExpr(em.value.get());
+      HashExpr(em.range_start.get());
+      HashExpr(em.range_end.get());
+    }
+    if (dt.enum_base != nullptr) {
+      HashDataType(*dt.enum_base);
+    }
+    HashExpr(dt.type_op_expr.get());
+  }
+
+  void HashExpr(const Expr* expr) {
+    if (expr == nullptr) {
+      MixU64(seed, 0xE000ULL);
+      return;
+    }
+    MixU64(seed, 0xE100ULL + static_cast<uint64_t>(expr->node.index()));
+    std::visit(
+        [&](const auto& n) {
+          using T = std::decay_t<decltype(n)>;
+          if constexpr (std::is_same_v<T, IntLiteralExpr>) {
+            MixStr(seed, n.raw);
+          } else if constexpr (std::is_same_v<T, RealLiteralExpr>) {
+            MixU64(seed, std::bit_cast<uint64_t>(n.value));
+          } else if constexpr (std::is_same_v<T, TimeLiteralExpr>) {
+            MixStr(seed, n.raw);
+          } else if constexpr (std::is_same_v<T, StringLiteralExpr>) {
+            MixStr(seed, n.value);
+          } else if constexpr (std::is_same_v<T, IdentExpr>) {
+            MixStr(seed, n.package_scope);
+            NotePackage(n.package_scope);
+            MixU64(seed, n.scope_chain.size());
+            for (const ScopeSegment& seg : n.scope_chain) {
+              MixStr(seed, seg.name);
+              NotePackage(seg.name);
+              for (const ClassParamArg& a : seg.param_args) {
+                HashClassParamArg(a);
+              }
+            }
+            MixStr(seed, n.name);
+          } else if constexpr (std::is_same_v<T, MemberExpr>) {
+            HashExpr(n.base.get());
+            MixStr(seed, n.member);
+          } else if constexpr (std::is_same_v<T, IndexExpr>) {
+            HashExpr(n.base.get());
+            HashExpr(n.index.get());
+          } else if constexpr (std::is_same_v<T, SliceExpr>) {
+            HashExpr(n.base.get());
+            MixU64(seed, static_cast<uint64_t>(n.kind));
+            HashExpr(n.lhs.get());
+            HashExpr(n.rhs.get());
+          } else if constexpr (std::is_same_v<T, ConcatExpr>) {
+            MixU64(seed, n.elements.size());
+            for (const ExprPtr& el : n.elements) {
+              HashExpr(el.get());
+            }
+          } else if constexpr (std::is_same_v<T, ReplicateExpr>) {
+            HashExpr(n.count.get());
+            MixU64(seed, n.elements.size());
+            for (const ExprPtr& el : n.elements) {
+              HashExpr(el.get());
+            }
+          } else if constexpr (std::is_same_v<T, AssignPatternExpr>) {
+            MixStr(seed, n.target_type);
+            MixStr(seed, n.package_scope);
+            NotePackage(n.package_scope);
+            if (n.target_data_type != nullptr) {
+              HashDataType(*n.target_data_type);
+            }
+            HashExpr(n.size_expr.get());
+            MixU64(seed, n.items.size());
+            for (const PatternItem& pi : n.items) {
+              MixBool(seed, pi.key.has_value());
+              if (pi.key.has_value()) {
+                MixStr(seed, *pi.key);
+              }
+              HashExpr(pi.value.get());
+            }
+          } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+            MixU64(seed, static_cast<uint64_t>(n.op));
+            HashExpr(n.operand.get());
+          } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+            MixU64(seed, static_cast<uint64_t>(n.op));
+            HashExpr(n.lhs.get());
+            HashExpr(n.rhs.get());
+          } else if constexpr (std::is_same_v<T, TernaryExpr>) {
+            HashExpr(n.cond.get());
+            HashExpr(n.then_expr.get());
+            HashExpr(n.else_expr.get());
+          } else if constexpr (std::is_same_v<T, InsideExpr>) {
+            HashExpr(n.value.get());
+            MixU64(seed, n.ranges.size());
+            for (const InsideRange& r : n.ranges) {
+              HashExpr(r.low.get());
+              HashExpr(r.high.get());
+            }
+          } else if constexpr (std::is_same_v<T, CallExpr>) {
+            HashExpr(n.callee.get());
+            MixU64(seed, n.args.size());
+            for (const ExprPtr& a : n.args) {
+              HashExpr(a.get());
+            }
+            MixU64(seed, n.arg_names.size());
+            for (const std::string& an : n.arg_names) {
+              MixStr(seed, an);
+            }
+            MixBool(seed, n.has_array_with);
+            HashExpr(n.array_with_expr.get());
+          } else if constexpr (std::is_same_v<T, CastExpr>) {
+            MixStr(seed, n.target_type);
+            MixStr(seed, n.package_scope);
+            NotePackage(n.package_scope);
+            if (n.target_data_type != nullptr) {
+              HashDataType(*n.target_data_type);
+            }
+            HashExpr(n.width_expr.get());
+            HashExpr(n.operand.get());
+          } else if constexpr (std::is_same_v<T, NewExpr>) {
+            HashExpr(n.array_size.get());
+            MixStr(seed, n.class_scope);
+            for (const ExprPtr& a : n.args) {
+              HashExpr(a.get());
+            }
+          } else if constexpr (std::is_same_v<T, StreamExpr>) {
+            MixBool(seed, n.is_left);
+            HashExpr(n.slice_expr.get());
+            if (n.slice_type != nullptr) {
+              HashDataType(*n.slice_type);
+            }
+            for (const ExprPtr& e : n.elements) {
+              HashExpr(e.get());
+            }
+          } else if constexpr (std::is_same_v<T, TypeArgExpr>) {
+            if (n.type != nullptr) {
+              HashDataType(*n.type);
+            }
+          } else if constexpr (std::is_same_v<T, TypeOpExpr>) {
+            if (n.data_type != nullptr) {
+              HashDataType(*n.data_type);
+            }
+            HashExpr(n.expr.get());
+          } else if constexpr (std::is_same_v<T, TaggedExpr>) {
+            MixStr(seed, n.member);
+            HashExpr(n.value.get());
+          } else if constexpr (std::is_same_v<T, MatchesExpr>) {
+            HashExpr(n.expr.get());
+            MixStr(seed, n.member);
+            MixStr(seed, n.bind_var);
+            HashExpr(n.literal_pat.get());
+            MixBool(seed, n.is_wildcard);
+          } else if constexpr (std::is_same_v<T, AssignExpr>) {
+            MixBool(seed, n.compound_op.has_value());
+            if (n.compound_op.has_value()) {
+              MixU64(seed, static_cast<uint64_t>(*n.compound_op));
+            }
+            HashExpr(n.lhs.get());
+            HashExpr(n.rhs.get());
+          }
+        },
+        expr->node);
+  }
+
+  void HashEventControl(const EventControl& ev) {
+    MixBool(seed, ev.is_star);
+    MixU64(seed, ev.terms.size());
+    for (const EventTerm& it : ev.terms) {
+      MixU64(seed, static_cast<uint64_t>(it.edge));
+      HashExpr(it.expr.get());
+      HashExpr(it.iff_expr.get());
+    }
+  }
+
+  void HashStmt(const Stmt* stmt) {
+    if (stmt == nullptr) {
+      MixU64(seed, 0x5000ULL);
+      return;
+    }
+    MixU64(seed, 0x5100ULL + static_cast<uint64_t>(stmt->node.index()));
+    std::visit(
+        [&](const auto& n) {
+          using T = std::decay_t<decltype(n)>;
+          if constexpr (std::is_same_v<T, BlockStmt>) {
+            MixStr(seed, n.label);
+            MixU64(seed, n.local_vars.size());
+            for (const VarDecl& v : n.local_vars) {
+              HashVarDecl(v);
+            }
+            MixU64(seed, n.stmts.size());
+            for (const StmtPtr& s : n.stmts) {
+              HashStmt(s.get());
+            }
+          } else if constexpr (std::is_same_v<T, AssignStmt>) {
+            MixU64(seed, static_cast<uint64_t>(n.kind));
+            HashExpr(n.lhs.get());
+            HashExpr(n.rhs.get());
+            HashExpr(n.intra_delay.get());
+          } else if constexpr (std::is_same_v<T, IfStmt>) {
+            MixU64(seed, static_cast<uint64_t>(n.qualifier));
+            HashExpr(n.cond.get());
+            HashStmt(n.then_branch.get());
+            HashStmt(n.else_branch.get());
+          } else if constexpr (std::is_same_v<T, CaseStmt>) {
+            MixU64(seed, static_cast<uint64_t>(n.kind));
+            MixU64(seed, static_cast<uint64_t>(n.qualifier));
+            HashExpr(n.selector.get());
+            MixU64(seed, n.items.size());
+            for (const CaseItem& ci : n.items) {
+              MixBool(seed, ci.is_default);
+              for (const ExprPtr& e : ci.patterns) {
+                HashExpr(e.get());
+              }
+              HashStmt(ci.body.get());
+            }
+          } else if constexpr (std::is_same_v<T, ForStmt>) {
+            MixU64(seed, n.init_vars.size());
+            for (const VarDecl& v : n.init_vars) {
+              HashVarDecl(v);
+            }
+            for (const StmtPtr& is : n.init_stmts) {
+              HashStmt(is.get());
+            }
+            HashExpr(n.cond.get());
+            for (const StmtPtr& ss : n.step_stmts) {
+              HashStmt(ss.get());
+            }
+            HashStmt(n.body.get());
+          } else if constexpr (std::is_same_v<T, ForeachStmt>) {
+            HashExpr(n.array_expr.get());
+            for (const std::string& iv : n.loop_vars) {
+              MixStr(seed, iv);
+            }
+            HashStmt(n.body.get());
+          } else if constexpr (std::is_same_v<T, WhileStmt>) {
+            MixBool(seed, n.is_do_while);
+            HashExpr(n.cond.get());
+            HashStmt(n.body.get());
+          } else if constexpr (std::is_same_v<T, RepeatStmt>) {
+            HashExpr(n.count.get());
+            HashStmt(n.body.get());
+          } else if constexpr (std::is_same_v<T, ForeverStmt>) {
+            HashStmt(n.body.get());
+          } else if constexpr (std::is_same_v<T, ForkStmt>) {
+            MixU64(seed, static_cast<uint64_t>(n.join_kind));
+            for (const StmtPtr& b : n.branches) {
+              HashStmt(b.get());
+            }
+          } else if constexpr (std::is_same_v<T, EventCtrlStmt>) {
+            HashEventControl(n.control);
+            HashStmt(n.body.get());
+          } else if constexpr (std::is_same_v<T, DelayStmt>) {
+            HashExpr(n.delay.get());
+            HashStmt(n.body.get());
+          } else if constexpr (std::is_same_v<T, WaitStmt>) {
+            HashExpr(n.cond.get());
+            HashStmt(n.body.get());
+          } else if constexpr (std::is_same_v<T, ExprStmt>) {
+            HashExpr(n.expr.get());
+          } else if constexpr (std::is_same_v<T, ReturnStmt>) {
+            HashExpr(n.value.get());
+          } else if constexpr (std::is_same_v<T, ImmediateAssertStmt>) {
+            MixU64(seed, static_cast<uint64_t>(n.kind));
+            MixStr(seed, n.label);
+            HashExpr(n.cond.get());
+            HashStmt(n.pass_stmt.get());
+            HashStmt(n.fail_stmt.get());
+          } else if constexpr (std::is_same_v<T, DisableStmt>) {
+            MixStr(seed, n.target_block);
+          } else if constexpr (std::is_same_v<T, TriggerStmt>) {
+            MixBool(seed, n.non_blocking);
+            HashExpr(n.event_expr.get());
+            HashExpr(n.delay.get());
+          }
+        },
+        stmt->node);
+  }
+
+  void HashParamDecl(const ParamDecl& p) {
+    MixU64(seed, 0xA001ULL);
+    MixBool(seed, p.is_localparam);
+    MixBool(seed, p.is_type_param);
+    MixBool(seed, p.has_default_type);
+    MixStr(seed, p.name);
+    HashDataType(p.type);
+    MixU64(seed, p.unpacked_dims.size());
+    for (const RangeDim& d : p.unpacked_dims) {
+      HashRangeDim(d);
+    }
+    HashExpr(p.default_value.get());
+  }
+
+  void HashPortDecl(const PortDecl& p) {
+    MixU64(seed, 0xA002ULL);
+    MixU64(seed, static_cast<uint64_t>(p.dir));
+    MixBool(seed, p.has_explicit_dir);
+    MixBool(seed, p.is_untyped);
+    MixStr(seed, p.name);
+    HashDataType(p.type);
+    MixU64(seed, p.unpacked_dims.size());
+    for (const RangeDim& d : p.unpacked_dims) {
+      HashRangeDim(d);
+    }
+    HashExpr(p.default_value.get());
+  }
+
+  void HashVarDecl(const VarDecl& v) {
+    MixU64(seed, 0xA003ULL);
+    MixStr(seed, v.name);
+    MixBool(seed, v.is_const);
+    MixBool(seed, v.is_static);
+    MixBool(seed, v.is_automatic);
+    MixBool(seed, v.is_local);
+    MixBool(seed, v.is_protected);
+    MixU64(seed, static_cast<uint64_t>(v.rand_qual));
+    HashDataType(v.type);
+    MixU64(seed, v.unpacked_dims.size());
+    for (const RangeDim& d : v.unpacked_dims) {
+      HashRangeDim(d);
+    }
+    HashExpr(v.init.get());
+  }
+
+  void HashSubprogramDecl(const SubprogramDecl& sub) {
+    MixU64(seed, 0xA004ULL);
+    MixBool(seed, sub.is_task);
+    MixBool(seed, sub.is_automatic);
+    MixBool(seed, sub.is_virtual);
+    MixBool(seed, sub.is_static);
+    MixBool(seed, sub.is_extern);
+    MixBool(seed, sub.is_pure);
+    MixStr(seed, sub.name);
+    HashDataType(sub.return_type);
+    MixU64(seed, sub.args.size());
+    for (const SubprogramArg& a : sub.args) {
+      MixU64(seed, static_cast<uint64_t>(a.dir));
+      MixStr(seed, a.name);
+      HashDataType(a.type);
+      HashExpr(a.default_value.get());
+    }
+    for (const VarDecl& lv : sub.local_vars) {
+      HashVarDecl(lv);
+    }
+    for (const StmtPtr& s : sub.body) {
+      HashStmt(s.get());
+    }
+  }
+
+  void HashCovergroupDecl(const CovergroupDecl& cg) {
+    MixU64(seed, 0xA005ULL);
+    MixStr(seed, cg.name);
+    MixBool(seed, cg.is_extends);
+    MixU64(seed, cg.coverpoints.size());
+    for (const AstCoverpointDecl& cp : cg.coverpoints) {
+      MixStr(seed, cp.name);
+      HashExpr(cp.expr.get());
+      HashExpr(cp.iff_expr.get());
+      MixU64(seed, cp.bins.size());
+      for (const AstBinDecl& b : cp.bins) {
+        MixStr(seed, b.name);
+        MixU64(seed, b.kind);
+        MixBool(seed, b.is_wildcard);
+        HashExpr(b.fixed_count.get());
+        for (const AstBinRange& r : b.ranges) {
+          MixBool(seed, r.is_range);
+          MixBool(seed, r.is_open_low);
+          MixBool(seed, r.is_open_high);
+          HashExpr(r.low.get());
+          HashExpr(r.high.get());
+        }
+        MixU64(seed, b.transitions.size());
+        for (const auto& seq : b.transitions) {
+          MixU64(seed, seq.size());
+          for (const AstTransStep& ts : seq) {
+            MixU64(seed, ts.repeat_kind);
+            HashExpr(ts.min_rep.get());
+            HashExpr(ts.max_rep.get());
+            for (const AstBinRange& r : ts.values) {
+              MixBool(seed, r.is_range);
+              MixBool(seed, r.is_open_low);
+              MixBool(seed, r.is_open_high);
+              HashExpr(r.low.get());
+              HashExpr(r.high.get());
+            }
+          }
+        }
+        HashExpr(b.iff_expr.get());
+      }
+    }
+  }
+
+  void HashModuleItem(const ModuleItem& item) {
+    MixU64(seed, 0xB000ULL + static_cast<uint64_t>(item.node.index()));
+    std::visit(
+        [&](const auto& n) {
+          using T = std::decay_t<decltype(n)>;
+          if constexpr (std::is_same_v<T, ParamDecl>) {
+            HashParamDecl(n);
+          } else if constexpr (std::is_same_v<T, PortDecl>) {
+            HashPortDecl(n);
+          } else if constexpr (std::is_same_v<T, VarDecl>) {
+            HashVarDecl(n);
+          } else if constexpr (std::is_same_v<T, TypedefDecl>) {
+            MixStr(seed, n.name);
+            MixBool(seed, n.is_nettype);
+            MixStr(seed, n.nettype_resolve_fn);
+            MixStr(seed, n.nettype_resolve_pkg);
+            NotePackage(n.nettype_resolve_pkg);
+            HashDataType(n.type);
+          } else if constexpr (std::is_same_v<T, ImportDecl>) {
+            MixStr(seed, n.package_name);
+            MixStr(seed, n.symbol_name);
+            NotePackage(n.package_name);
+          } else if constexpr (std::is_same_v<T, PackageExportDecl>) {
+            MixStr(seed, n.package_name);
+            MixStr(seed, n.symbol_name);
+            NotePackage(n.package_name);
+          } else if constexpr (std::is_same_v<T, ContinuousAssignDecl>) {
+            HashExpr(n.lhs.get());
+            HashExpr(n.rhs.get());
+            HashExpr(n.delay.get());
+          } else if constexpr (std::is_same_v<T, AliasDecl>) {
+            MixU64(seed, n.nets.size());
+            for (const ExprPtr& net : n.nets) {
+              HashExpr(net.get());
+            }
+          } else if constexpr (std::is_same_v<T, ProcessDecl>) {
+            MixU64(seed, static_cast<uint64_t>(n.kind));
+            HashStmt(n.body.get());
+          } else if constexpr (std::is_same_v<T, GateInstDecl>) {
+            MixU64(seed, static_cast<uint64_t>(n.kind));
+            MixStr(seed, n.inst_name);
+            for (const ExprPtr& t : n.terminals) {
+              HashExpr(t.get());
+            }
+          } else if constexpr (std::is_same_v<T, ModuleInstDecl>) {
+            MixStr(seed, n.module_type);
+            MixStr(seed, n.inst_name);
+            NoteModule(n.module_type);
+            MixU64(seed, n.param_overrides.size());
+            for (const NamedConn& po : n.param_overrides) {
+              MixStr(seed, po.port_name);
+              MixBool(seed, po.is_wildcard);
+              MixBool(seed, po.is_unconnected);
+              HashExpr(po.expr.get());
+            }
+            MixU64(seed, n.port_conns.size());
+            for (const NamedConn& pc : n.port_conns) {
+              MixStr(seed, pc.port_name);
+              MixBool(seed, pc.is_wildcard);
+              MixBool(seed, pc.is_unconnected);
+              HashExpr(pc.expr.get());
+            }
+            if (n.array_range.has_value()) {
+              HashRangeDim(*n.array_range);
+            }
+          } else if constexpr (std::is_same_v<T, GenerateIfDecl>) {
+            HashExpr(n.cond.get());
+            MixStr(seed, n.then_label);
+            MixStr(seed, n.else_label);
+            for (const ModuleItem& sub : n.then_items) {
+              HashModuleItem(sub);
+            }
+            for (const ModuleItem& sub : n.else_items) {
+              HashModuleItem(sub);
+            }
+          } else if constexpr (std::is_same_v<T, GenerateForDecl>) {
+            MixStr(seed, n.var_name);
+            MixStr(seed, n.block_label);
+            HashExpr(n.init_expr.get());
+            HashExpr(n.cond_expr.get());
+            HashExpr(n.step_expr.get());
+            for (const ModuleItem& sub : n.body_items) {
+              HashModuleItem(sub);
+            }
+          } else if constexpr (std::is_same_v<T, SubprogramDecl>) {
+            HashSubprogramDecl(n);
+          } else if constexpr (std::is_same_v<T, DpiImportDecl>) {
+            MixBool(seed, n.is_export);
+            MixBool(seed, n.is_task);
+            MixStr(seed, n.sv_name);
+            MixStr(seed, n.c_name);
+            HashDataType(n.return_type);
+          } else if constexpr (std::is_same_v<T, ModportDecl>) {
+            MixStr(seed, n.name);
+            for (const ModportPort& mp : n.ports) {
+              MixU64(seed, static_cast<uint64_t>(mp.dir));
+              MixStr(seed, mp.name);
+            }
+          } else if constexpr (std::is_same_v<T, ClockingDecl>) {
+            MixStr(seed, n.name);
+            HashEventControl(n.event);
+          } else if constexpr (std::is_same_v<T, BindDecl>) {
+            MixStr(seed, n.target_scope);
+            for (const std::string& ti : n.target_instances) {
+              MixStr(seed, ti);
+            }
+            MixStr(seed, n.inst.module_type);
+            MixStr(seed, n.inst.inst_name);
+            NoteModule(n.inst.module_type);
+          } else if constexpr (std::is_same_v<T, DefparamDecl>) {
+            for (const DefparamOverride& ov : n.overrides) {
+              MixStr(seed, ov.target_path);
+              HashExpr(ov.value.get());
+            }
+          } else if constexpr (std::is_same_v<T, ClassDecl>) {
+            MixStr(seed, n.name);
+            MixStr(seed, n.base_name);
+            MixBool(seed, n.is_virtual);
+            MixBool(seed, n.is_interface_class);
+            for (const ImportDecl& imp : n.imports) {
+              MixStr(seed, imp.package_name);
+              MixStr(seed, imp.symbol_name);
+              NotePackage(imp.package_name);
+            }
+            for (const VarDecl& f : n.fields) {
+              HashVarDecl(f);
+            }
+            for (const SubprogramDecl& m : n.methods) {
+              HashSubprogramDecl(m);
+            }
+            for (const CovergroupDecl& cg : n.covergroups) {
+              HashCovergroupDecl(cg);
+            }
+          } else if constexpr (std::is_same_v<T, CovergroupDecl>) {
+            HashCovergroupDecl(n);
+          } else if constexpr (std::is_same_v<T, ConcurrentAssertDecl>) {
+            MixU64(seed, static_cast<uint64_t>(n.kind));
+            MixStr(seed, n.label);
+            MixStr(seed, n.prop.ref_name);
+            HashExpr(n.prop.disable_iff.get());
+            HashStmt(n.pass_stmt.get());
+            HashStmt(n.fail_stmt.get());
+          } else if constexpr (std::is_same_v<T, DefaultDisableIffDecl>) {
+            HashExpr(n.cond.get());
+          }
+        },
+        item.node);
+  }
+
+  void HashModuleDecl(const ModuleDecl& m) {
+    MixU64(seed, 0xC001ULL);
+    MixStr(seed, m.name);
+    MixStr(seed, m.library_name);
+    MixBool(seed, m.is_cell);
+    MixBool(seed, m.is_interface);
+    MixBool(seed, m.is_program);
+    MixBool(seed, m.is_checker);
+    MixBool(seed, m.is_nested);
+    MixU64(seed, m.params.size());
+    for (const ParamDecl& p : m.params) {
+      HashParamDecl(p);
+    }
+    MixU64(seed, m.ports.size());
+    for (const PortDecl& p : m.ports) {
+      HashPortDecl(p);
+    }
+    MixU64(seed, m.items.size());
+    for (const ModuleItem& it : m.items) {
+      HashModuleItem(it);
+    }
+  }
+
+  void HashPackageDecl(const PackageDecl& pkg) {
+    MixU64(seed, 0xC002ULL);
+    MixStr(seed, pkg.name);
+    MixU64(seed, pkg.items.size());
+    for (const ModuleItem& it : pkg.items) {
+      HashModuleItem(it);
+    }
+  }
+};
+
+}  // namespace
+
+// =============================================================================
+// PartitionedElabCache Methods
+// =============================================================================
+
+const CachedPartitionEntry* PartitionedElabCache::Find(std::string_view full_path) const noexcept {
+  const auto it = entries_.find(std::string(full_path));
+  if (it == entries_.end()) {
+    return nullptr;
+  }
+  return &it->second;
+}
+
+const CachedPartitionEntry* PartitionedElabCache::Lookup(
+    std::string_view full_path, std::string_view module_name, std::string_view library_name,
+    uint64_t fingerprint, const ModuleDecl* current_decl, bool& out_was_invalidation) noexcept {
+  out_was_invalidation = false;
+  const auto it = entries_.find(std::string(full_path));
+  if (it == entries_.end()) {
+    ++misses_;
+    return nullptr;
+  }
+  const CachedPartitionEntry& entry = it->second;
+  const bool meta_match = (entry.module_name == module_name && entry.library_name == library_name &&
+                           entry.partition_fingerprint == fingerprint);
+  const bool ptr_safe = (entry.subtree != nullptr) &&
+                        (entry.ast_owner != nullptr || entry.subtree->decl == current_decl);
+  if (meta_match && ptr_safe) {
+    ++hits_;
+    return &entry;
+  }
+  out_was_invalidation = true;
+  ++invalidations_;
+  ++misses_;
+  return nullptr;
+}
+
+void PartitionedElabCache::Store(CachedPartitionEntry entry) {
+  entry.generation = next_generation_++;
+  std::string key = entry.full_path;
+  entries_.insert_or_assign(std::move(key), std::move(entry));
+}
+
+size_t PartitionedElabCache::InvalidateSubtree(std::string_view full_path) {
+  const std::string prefix = std::string(full_path) + ".";
+  size_t removed = 0u;
+  for (auto it = entries_.begin(); it != entries_.end();) {
+    if (it->first == full_path || it->first.starts_with(prefix)) {
+      it = entries_.erase(it);
+      ++removed;
+    } else {
+      ++it;
+    }
+  }
+  invalidations_ += removed;
+  return removed;
+}
+
+void PartitionedElabCache::Clear() noexcept {
+  entries_.clear();
+  hits_ = 0;
+  misses_ = 0;
+  invalidations_ = 0;
+}
+
+// =============================================================================
+// Partition Fingerprinting Helpers
+// =============================================================================
+
+namespace detail {
+
+uint64_t ComputeInterfaceBoundaryHash(
+    const syntax::ModuleInstDecl* inst_ast,
+    const std::vector<CanonicalChildSpec>& parent_child_specs,
+    const std::unordered_map<std::string, const syntax::ModuleDecl*>& modules,
+    const std::vector<ElaboratedSignal>& parent_ports,
+    const std::vector<ElaboratedSignal>& parent_signals) {
+  if (inst_ast == nullptr) {
+    return 0ULL;
+  }
+
+  // Index parent child specs by instance name (for connected interface instances) and
+  // parent signals/ports by name (for interface-typed parent ports or signals).
+  std::unordered_map<std::string_view, const CanonicalChildSpec*> spec_by_inst;
+  spec_by_inst.reserve(parent_child_specs.size());
+  for (const CanonicalChildSpec& spec : parent_child_specs) {
+    spec_by_inst.emplace(spec.inst_name, &spec);
+  }
+  std::unordered_map<std::string_view, const ElaboratedSignal*> sig_by_name;
+  for (const ElaboratedSignal& p : parent_ports) {
+    sig_by_name.emplace(p.name, &p);
+  }
+  for (const ElaboratedSignal& s : parent_signals) {
+    sig_by_name.emplace(s.name, &s);
+  }
+
+  uint64_t seed = kHashBasis;
+  for (const NamedConn& conn : inst_ast->port_conns) {
+    if (conn.expr == nullptr) {
+      continue;
+    }
+    std::string_view root_ident;
+    if (const auto* id = std::get_if<IdentExpr>(&conn.expr->node); id != nullptr) {
+      root_ident = id->name;
+    } else if (const auto* mem = std::get_if<MemberExpr>(&conn.expr->node);
+               mem != nullptr && mem->base != nullptr) {
+      if (const auto* bid = std::get_if<IdentExpr>(&mem->base->node); bid != nullptr) {
+        root_ident = bid->name;
+      }
+    }
+    if (root_ident.empty()) {
+      continue;
+    }
+
+    // 1. Connected interface instance in parent (`bus_if #(.W(16)) u_bus; dut u_dut(.bus(u_bus));`)
+    if (const auto it = spec_by_inst.find(root_ident); it != spec_by_inst.end() &&
+                                                       it->second->child_mod != nullptr &&
+                                                       it->second->child_mod->is_interface) {
+      MixU64(seed, 0x1F01ULL);
+      MixStr(seed, conn.port_name);
+      AstHasher ih;
+      ih.HashModuleDecl(*it->second->child_mod);
+      MixU64(seed, ih.seed);
+
+      std::vector<std::pair<std::string, ConstValue>> sorted_ov(it->second->overrides.begin(),
+                                                                it->second->overrides.end());
+      std::ranges::sort(sorted_ov, [](const auto& a, const auto& b) { return a.first < b.first; });
+      for (const auto& [k, v] : sorted_ov) {
+        MixStr(seed, k);
+        MixConstValue(seed, v);
+      }
+      continue;
+    }
+
+    // 2. Parent interface-typed port or signal (`bus_if bus_in`, etc.)
+    if (const auto sit = sig_by_name.find(root_ident); sit != sig_by_name.end()) {
+      const ElaboratedSignal* ps = sit->second;
+      if (ps->type.kind == BaseTypeKind::kNamed ||
+          ps->type.kind == BaseTypeKind::kVirtualInterface) {
+        if (const auto mit = modules.find(ps->type.type_name);
+            mit != modules.end() && mit->second != nullptr && mit->second->is_interface) {
+          MixU64(seed, 0x1F02ULL);
+          MixStr(seed, conn.port_name);
+          MixResolvedSignal(seed, *ps);
+          AstHasher ih;
+          ih.HashModuleDecl(*mit->second);
+          MixU64(seed, ih.seed);
+        }
+      }
+    }
+  }
+  return seed;
+}
+
+uint64_t ComputePartitionFingerprint(const PartitionFingerprintContext& ctx) {
+  uint64_t seed = kHashBasis;
+  MixU64(seed, 0x50A71710ULL);
+  MixStr(seed, ctx.full_path);
+  MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(ctx.unit.timescale.unit_exp)));
+  MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(ctx.unit.timescale.precision_exp)));
+  MixU64(seed, ctx.boundary_interface_hash);
+
+  // 1. Hash the root module AST and transitively all referenced child modules/interfaces.
+  std::unordered_set<std::string> referenced_modules;
+  std::unordered_set<std::string> referenced_packages;
+  std::unordered_set<const ModuleDecl*> visited_mods;
+
+  AstHasher root_hasher;
+  root_hasher.referenced_modules = &referenced_modules;
+  root_hasher.referenced_packages = &referenced_packages;
+  root_hasher.HashModuleDecl(ctx.mod);
+  visited_mods.insert(&ctx.mod);
+  MixU64(seed, root_hasher.seed);
+
+  std::vector<std::string> mod_queue(referenced_modules.begin(), referenced_modules.end());
+  std::ranges::sort(mod_queue);
+  for (size_t qi = 0; qi < mod_queue.size(); ++qi) {
+    const std::string mname = mod_queue[qi];
+    // Hash all library variants of this module name so multi-library edits invalidate soundly.
+    std::vector<const ModuleDecl*> cands;
+    if (const auto it = ctx.modules.find(mname); it != ctx.modules.end() && it->second != nullptr) {
+      cands.push_back(it->second);
+    }
+    const std::string suffix = std::string(1u, '\0') + mname;
+    for (const auto& [lkey, mptr] : ctx.modules_by_lib) {
+      if (mptr != nullptr && lkey.ends_with(suffix)) {
+        if (std::ranges::find(cands, mptr) == cands.end()) {
+          cands.push_back(mptr);
+        }
+      }
+    }
+    std::ranges::sort(cands, [](const ModuleDecl* a, const ModuleDecl* b) {
+      if (a->library_name != b->library_name) {
+        return a->library_name < b->library_name;
+      }
+      return a->name < b->name;
+    });
+    for (const ModuleDecl* mptr : cands) {
+      if (!visited_mods.insert(mptr).second) {
+        continue;
+      }
+      std::unordered_set<std::string> new_mods;
+      AstHasher mh;
+      mh.referenced_modules = &new_mods;
+      mh.referenced_packages = &referenced_packages;
+      mh.HashModuleDecl(*mptr);
+      MixU64(seed, mh.seed);
+      std::vector<std::string> sorted_new(new_mods.begin(), new_mods.end());
+      std::ranges::sort(sorted_new);
+      for (const std::string& nm : sorted_new) {
+        if (referenced_modules.insert(nm).second) {
+          mod_queue.push_back(nm);
+        }
+      }
+    }
+  }
+
+  // 2. Hash `$unit` scope declarations (excluding unrelated bind directives that do not target
+  //    this sub-hierarchy) and collect any packages imported into `$unit`.
+  {
+    AstHasher uh;
+    uh.referenced_packages = &referenced_packages;
+    for (const ModuleItem& item : ctx.unit.unit_items) {
+      if (const auto* bd = std::get_if<BindDecl>(&item.node); bd != nullptr) {
+        const bool targets_subtree =
+            (bd->target_scope == ctx.mod.name || bd->target_scope == ctx.full_path ||
+             bd->target_scope.starts_with(std::string(ctx.full_path) + ".") ||
+             referenced_modules.contains(bd->target_scope));
+        if (!targets_subtree) {
+          continue;
+        }
+      }
+      uh.HashModuleItem(item);
+    }
+    MixU64(seed, uh.seed);
+  }
+
+  // 3. Transitively hash only packages referenced by this sub-hierarchy (or `$unit`).
+  //    Editing an unrelated testbench-only package will NOT invalidate the RTL partition!
+  {
+    std::unordered_set<std::string> visited_pkgs;
+    std::vector<std::string> pkg_queue(referenced_packages.begin(), referenced_packages.end());
+    std::ranges::sort(pkg_queue);
+    for (size_t pi = 0; pi < pkg_queue.size(); ++pi) {
+      const std::string pname = pkg_queue[pi];
+      if (!visited_pkgs.insert(pname).second) {
+        continue;
+      }
+      const auto pit = ctx.packages.find(pname);
+      if (pit == ctx.packages.end() || pit->second == nullptr) {
+        continue;
+      }
+      std::unordered_set<std::string> more_pkgs;
+      AstHasher ph;
+      ph.referenced_packages = &more_pkgs;
+      ph.HashPackageDecl(*pit->second);
+      MixU64(seed, ph.seed);
+      std::vector<std::string> sorted_more(more_pkgs.begin(), more_pkgs.end());
+      std::ranges::sort(sorted_more);
+      for (const std::string& mp : sorted_more) {
+        if (!visited_pkgs.contains(mp)) {
+          pkg_queue.push_back(mp);
+        }
+      }
+    }
+  }
+
+  // 4. Hash resolved parameter / type / array / aggregate overrides for this instance.
+  {
+    std::vector<std::pair<std::string, ConstValue>> sorted_ov(ctx.overrides.begin(),
+                                                              ctx.overrides.end());
+    std::ranges::sort(sorted_ov, [](const auto& a, const auto& b) { return a.first < b.first; });
+    MixU64(seed, sorted_ov.size());
+    for (const auto& [k, v] : sorted_ov) {
+      MixStr(seed, k);
+      MixConstValue(seed, v);
+    }
+  }
+  if (ctx.type_overrides != nullptr && !ctx.type_overrides->empty()) {
+    std::vector<std::pair<std::string, ResolvedType>> sorted_tv(ctx.type_overrides->begin(),
+                                                                ctx.type_overrides->end());
+    std::ranges::sort(sorted_tv, [](const auto& a, const auto& b) { return a.first < b.first; });
+    MixU64(seed, sorted_tv.size());
+    for (const auto& [k, rt] : sorted_tv) {
+      MixStr(seed, k);
+      MixResolvedType(seed, rt);
+    }
+  }
+  if (ctx.array_overrides != nullptr && !ctx.array_overrides->empty()) {
+    std::vector<std::pair<std::string, std::vector<ConstValue>>> sorted_av(
+        ctx.array_overrides->begin(), ctx.array_overrides->end());
+    std::ranges::sort(sorted_av, [](const auto& a, const auto& b) { return a.first < b.first; });
+    MixU64(seed, sorted_av.size());
+    for (const auto& [k, elems] : sorted_av) {
+      MixStr(seed, k);
+      MixU64(seed, elems.size());
+      for (const ConstValue& e : elems) {
+        MixConstValue(seed, e);
+      }
+    }
+  }
+  if (ctx.aggregate_overrides != nullptr && !ctx.aggregate_overrides->empty()) {
+    std::vector<std::pair<std::string, uint64_t>> sorted_agg;
+    sorted_agg.reserve(ctx.aggregate_overrides->size());
+    for (const auto& [k, agg] : *ctx.aggregate_overrides) {
+      sorted_agg.emplace_back(k, agg != nullptr ? agg->Hash() : 0ULL);
+    }
+    std::ranges::sort(sorted_agg, [](const auto& a, const auto& b) { return a.first < b.first; });
+    MixU64(seed, sorted_agg.size());
+    for (const auto& [k, h] : sorted_agg) {
+      MixStr(seed, k);
+      MixU64(seed, h);
+    }
+  }
+
+  // 5. Hash any `defparam` targeting `full_path` or any descendant under `full_path.*`.
+  {
+    const std::string prefix = std::string(ctx.full_path) + ".";
+    std::vector<std::string> matching_dp_paths;
+    for (const auto& [target_inst, _] : ctx.defparams_by_inst) {
+      if (target_inst == ctx.full_path || target_inst.starts_with(prefix)) {
+        matching_dp_paths.push_back(target_inst);
+      }
+    }
+    std::ranges::sort(matching_dp_paths);
+    MixU64(seed, matching_dp_paths.size());
+    for (const std::string& dp_path : matching_dp_paths) {
+      MixStr(seed, dp_path);
+      const auto& kv_map = ctx.defparams_by_inst.at(dp_path);
+      std::vector<std::pair<std::string, ConstValue>> sorted_kv(kv_map.begin(), kv_map.end());
+      std::ranges::sort(sorted_kv, [](const auto& a, const auto& b) { return a.first < b.first; });
+      for (const auto& [k, v] : sorted_kv) {
+        MixStr(seed, k);
+        MixConstValue(seed, v);
+      }
+    }
+  }
+
+  // 6. Hash active `liblist` stack and active Clause 33 `config` (if any).
+  MixU64(seed, ctx.liblist_stack.size());
+  for (const std::vector<std::string>& ll : ctx.liblist_stack) {
+    MixU64(seed, ll.size());
+    for (const std::string& lib : ll) {
+      MixStr(seed, lib);
+    }
+  }
+  if (ctx.active_config != nullptr) {
+    MixStr(seed, ctx.active_config->name);
+    for (const auto& [dlib, dcell] : ctx.active_config->design_cells) {
+      MixStr(seed, dlib);
+      MixStr(seed, dcell);
+    }
+    for (const ConfigRuleDecl& r : ctx.active_config->rules) {
+      MixU64(seed, static_cast<uint64_t>(r.kind));
+      MixStr(seed, r.target);
+      MixStr(seed, r.use_lib);
+      MixStr(seed, r.use_cell);
+      for (const std::string& l : r.liblist) {
+        MixStr(seed, l);
+      }
+    }
+  }
+
+  return seed;
+}
+
+}  // namespace detail
+
+}  // namespace sv::sema

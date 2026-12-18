@@ -156,6 +156,208 @@ std::optional<int64_t> TryEvalSimpleIntLiteral(const syntax::Expr& expr) noexcep
 
 }  // namespace
 
+const syntax::PackageDecl& GetBuiltinUpfPackageDecl() {
+  static const syntax::PackageDecl kUpfPkg = [] {
+    using namespace syntax;
+    auto make_dt = [](BaseTypeKind kind, std::string tname = {}) {
+      DataType dt;
+      dt.kind = kind;
+      dt.is_signed = (kind == BaseTypeKind::kInt || kind == BaseTypeKind::kLongint ||
+                      kind == BaseTypeKind::kShortint || kind == BaseTypeKind::kByte);
+      if (!tname.empty()) {
+        dt.type_name = std::move(tname);
+      }
+      return dt;
+    };
+    auto make_int_expr = [](std::string raw) {
+      return std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = std::move(raw)}});
+    };
+    auto make_real_expr = [](double val) {
+      return std::make_unique<Expr>(Expr{.node = RealLiteralExpr{.value = val}});
+    };
+    auto make_str_expr = [](std::string val) {
+      return std::make_unique<Expr>(Expr{.node = StringLiteralExpr{.value = std::move(val)}});
+    };
+    auto make_arg = [](std::string name, DataType dt, ExprPtr def = nullptr) {
+      SubprogramArg arg;
+      arg.dir = PortDir::kInput;
+      arg.type = std::move(dt);
+      arg.name = std::move(name);
+      arg.default_value = std::move(def);
+      return arg;
+    };
+    auto make_fn = [](std::string name, DataType ret, std::vector<SubprogramArg> args) {
+      SubprogramDecl sub;
+      sub.name = std::move(name);
+      sub.return_type = std::move(ret);
+      sub.is_task = false;
+      for (SubprogramArg& a : args) {
+        sub.args.push_back(std::move(a));
+      }
+      return sub;
+    };
+    auto make_enum_td = [&](std::string td_name,
+                            std::initializer_list<std::pair<const char*, const char*>> members) {
+      TypedefDecl td;
+      td.name = std::move(td_name);
+      td.type.kind = BaseTypeKind::kEnum;
+      td.type.is_signed = true;
+      td.type.enum_base = std::make_unique<DataType>(make_dt(BaseTypeKind::kInt));
+      for (const auto& [mname, mval] : members) {
+        EnumMemberDecl em;
+        em.name = mname;
+        em.value = make_int_expr(mval);
+        td.type.enum_members.push_back(std::move(em));
+      }
+      return td;
+    };
+
+    PackageDecl pkg;
+    pkg.name = "UPF";
+
+    // IEEE 1801-2018 §7.4.1 `state` enum for supply net status.
+    pkg.items.push_back(ModuleItem{
+        .node = make_enum_td(
+            "state", {{"OFF", "0"}, {"UNDETERMINED", "1"}, {"PARTIAL_ON", "2"}, {"FULL_ON", "3"}}),
+    });
+
+    // IEEE 1801-2018 §7.4 `power_state_e` enum for power-aware verification.
+    pkg.items.push_back(ModuleItem{
+        .node = make_enum_td("power_state_e", {{"UPF_POWER_OFF", "0"},
+                                               {"UPF_POWER_ON", "1"},
+                                               {"UPF_PARTIAL_ON", "2"},
+                                               {"UPF_UNDETERMINED", "3"},
+                                               {"UPF_CORRUPT", "4"},
+                                               {"UPF_RETAIN", "5"}}),
+    });
+
+    // IEEE 1801-2018 §7.4.1 `power_state_simstate` enum.
+    pkg.items.push_back(ModuleItem{
+        .node = make_enum_td("power_state_simstate", {{"NORMAL", "0"},
+                                                      {"CORRUPT", "1"},
+                                                      {"CORRUPT_ON_ACTIVITY", "2"},
+                                                      {"CORRUPT_STATE_ON_ACTIVITY", "3"},
+                                                      {"CORRUPT_STATE_ON_CHANGE", "4"},
+                                                      {"NOT_NORMAL", "5"}}),
+    });
+
+    // IEEE 1801-2018 §7.4.1 `supply_net_type` struct (`state` + microvolt `voltage`).
+    {
+      TypedefDecl td;
+      td.name = "supply_net_type";
+      td.type.kind = BaseTypeKind::kStructPacked;
+      td.type.is_packed = true;
+      StructFieldDecl f_state;
+      f_state.name = "state";
+      f_state.type = std::make_unique<DataType>(make_dt(BaseTypeKind::kNamed, "state"));
+      td.type.struct_fields.push_back(std::move(f_state));
+      StructFieldDecl f_voltage;
+      f_voltage.name = "voltage";
+      f_voltage.type = std::make_unique<DataType>(make_dt(BaseTypeKind::kInt));
+      td.type.struct_fields.push_back(std::move(f_voltage));
+      pkg.items.push_back(ModuleItem{.node = std::move(td)});
+    }
+
+    // IEEE 1801-2018 §7.4.2 supply control and query functions.
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("pad_name", make_dt(BaseTypeKind::kString)));
+      args.push_back(make_arg("value", make_dt(BaseTypeKind::kReal), make_real_expr(1.0)));
+      pkg.items.push_back(
+          ModuleItem{.node = make_fn("supply_on", make_dt(BaseTypeKind::kBit), std::move(args))});
+    }
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("pad_name", make_dt(BaseTypeKind::kString)));
+      pkg.items.push_back(
+          ModuleItem{.node = make_fn("supply_off", make_dt(BaseTypeKind::kBit), std::move(args))});
+    }
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("pad_name", make_dt(BaseTypeKind::kString)));
+      args.push_back(make_arg("value", make_dt(BaseTypeKind::kReal), make_real_expr(0.5)));
+      pkg.items.push_back(ModuleItem{
+          .node = make_fn("supply_partial_on", make_dt(BaseTypeKind::kBit), std::move(args))});
+    }
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("name", make_dt(BaseTypeKind::kString)));
+      pkg.items.push_back(ModuleItem{
+          .node = make_fn("get_supply_value", make_dt(BaseTypeKind::kInt), std::move(args))});
+    }
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("name", make_dt(BaseTypeKind::kString)));
+      pkg.items.push_back(ModuleItem{
+          .node = make_fn("supply_exists", make_dt(BaseTypeKind::kBit), std::move(args))});
+    }
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("instance_name", make_dt(BaseTypeKind::kString)));
+      args.push_back(make_arg("checker_name", make_dt(BaseTypeKind::kString)));
+      args.push_back(make_arg("port_map", make_dt(BaseTypeKind::kString), make_str_expr("")));
+      pkg.items.push_back(ModuleItem{
+          .node = make_fn("bind_checker", make_dt(BaseTypeKind::kBit), std::move(args))});
+    }
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("object_name", make_dt(BaseTypeKind::kString)));
+      args.push_back(make_arg("state_name", make_dt(BaseTypeKind::kString)));
+      pkg.items.push_back(ModuleItem{
+          .node = make_fn("set_power_state", make_dt(BaseTypeKind::kBit), std::move(args))});
+    }
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("object_name", make_dt(BaseTypeKind::kString)));
+      pkg.items.push_back(ModuleItem{
+          .node = make_fn("get_power_state", make_dt(BaseTypeKind::kString), std::move(args))});
+    }
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("pad_name", make_dt(BaseTypeKind::kString)));
+      pkg.items.push_back(ModuleItem{
+          .node = make_fn("supply_on_state", make_dt(BaseTypeKind::kBit), std::move(args))});
+    }
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("net", make_dt(BaseTypeKind::kNamed, "supply_net_type")));
+      pkg.items.push_back(ModuleItem{
+          .node = make_fn("get_supply_voltage", make_dt(BaseTypeKind::kReal), std::move(args))});
+    }
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("net", make_dt(BaseTypeKind::kNamed, "supply_net_type")));
+      pkg.items.push_back(
+          ModuleItem{.node = make_fn("get_supply_state", make_dt(BaseTypeKind::kNamed, "state"),
+                                     std::move(args))});
+    }
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("behavior", make_dt(BaseTypeKind::kString)));
+      pkg.items.push_back(ModuleItem{
+          .node = make_fn("set_simstate_behavior", make_dt(BaseTypeKind::kBit), std::move(args))});
+    }
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("strategy_name", make_dt(BaseTypeKind::kString)));
+      args.push_back(make_arg("value", make_dt(BaseTypeKind::kBit)));
+      pkg.items.push_back(ModuleItem{
+          .node = make_fn("set_isolation_control", make_dt(BaseTypeKind::kBit), std::move(args))});
+    }
+    {
+      std::vector<SubprogramArg> args;
+      args.push_back(make_arg("strategy_name", make_dt(BaseTypeKind::kString)));
+      args.push_back(make_arg("save", make_dt(BaseTypeKind::kBit)));
+      args.push_back(make_arg("restore", make_dt(BaseTypeKind::kBit)));
+      pkg.items.push_back(ModuleItem{
+          .node = make_fn("set_retention_control", make_dt(BaseTypeKind::kBit), std::move(args))});
+    }
+
+    return pkg;
+  }();
+  return kUpfPkg;
+}
+
 DesignIndex DesignIndex::Build(std::span<const syntax::CompilationUnit* const> units) {
   DesignIndex idx;
 
@@ -173,6 +375,9 @@ DesignIndex DesignIndex::Build(std::span<const syntax::CompilationUnit* const> u
   }
   if (!idx.packages_by_name_.contains("std")) {
     idx.IndexPackage(GetBuiltinStdPackageDecl());
+  }
+  if (!idx.packages_by_name_.contains("UPF")) {
+    idx.IndexPackage(GetBuiltinUpfPackageDecl());
   }
 
   for (const syntax::CompilationUnit* unit : units) {

@@ -2,6 +2,7 @@ add_library(
   sv_sema STATIC
   src/elab.cpp
   src/elab_body_cache.cpp
+  src/elab_partition_cache.cpp
   src/elab_const_value.cpp
   src/elab_eval.cpp
   src/elab_eval_ops.cpp

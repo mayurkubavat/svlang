@@ -11,8 +11,10 @@
 #include "elab_clocking_bind.hpp"
 #include "elab_conformance.hpp"
 #include "elab_eval.hpp"
+#include "elab_partition_cache.hpp"
 #include "elab_program_checker.hpp"
 #include "sv/base/format.hpp"
+#include "sv/sema/design_index.hpp"
 
 namespace sv::sema {
 
@@ -34,8 +36,23 @@ class Elaborator {
     const size_t errs_before =
         (opts_.diagnostics != nullptr) ? opts_.diagnostics->ErrorCount() : 0u;
 
-    // 1. Seed built-in IEEE 1800 `std` package and index user packages, modules, and $unit.
+    // 1. Seed built-in IEEE 1800 `std` and IEEE 1801 `UPF` packages, then index user packages,
+    // modules, and $unit.
     pkg_envs_.emplace("std", ScopeEnv{});
+    const bool has_user_upf_pkg =
+        std::ranges::any_of(unit_.packages, [](const PackageDecl& p) { return p.name == "UPF"; });
+    if (!has_user_upf_pkg) {
+      const PackageDecl& upf_pkg = GetBuiltinUpfPackageDecl();
+      packages_.emplace(upf_pkg.name, &upf_pkg);
+      design.packages.emplace(upf_pkg.name, &upf_pkg);
+      if (auto st = CollectPackageSymbols(upf_pkg); st.has_value()) {
+        if (const auto pit = pkg_envs_.find(upf_pkg.name); pit != pkg_envs_.end()) {
+          design.package_params.insert_or_assign(upf_pkg.name, pit->second.params);
+          design.package_enums.insert_or_assign(upf_pkg.name, pit->second.enums);
+          design.package_typedefs.insert_or_assign(upf_pkg.name, pit->second.typedefs);
+        }
+      }
+    }
     for (const PackageDecl& pkg : unit_.packages) {
       packages_.emplace(pkg.name, &pkg);
       design.packages.emplace(pkg.name, &pkg);
@@ -102,11 +119,17 @@ class Elaborator {
         }
       } else if (const auto* cls = std::get_if<ClassDecl>(&item.node); cls != nullptr) {
         design.unit_classes.emplace(cls->name, cls);
+        for (const CovergroupDecl& cg : cls->covergroups) {
+          SV_RETURN_IF_ERROR(
+              BindCovergroupTransitionBins(cg, unit_scope_, design.unit_bound_transition_bins));
+        }
       } else if (const auto* constr_decl = std::get_if<ConstraintDecl>(&item.node);
                  constr_decl != nullptr) {
         design.unit_constraints.push_back(constr_decl);
       } else if (const auto* cg = std::get_if<CovergroupDecl>(&item.node); cg != nullptr) {
         design.unit_covergroups.emplace(cg->name, cg);
+        SV_RETURN_IF_ERROR(
+            BindCovergroupTransitionBins(*cg, unit_scope_, design.unit_bound_transition_bins));
       } else if (const auto* sub = std::get_if<SubprogramDecl>(&item.node); sub != nullptr) {
         design.unit_subprograms.emplace(sub->name, sub);
         if (!sub->is_task) {
@@ -138,6 +161,18 @@ class Elaborator {
     CollectAllClasses(unit_.unit_items);
     for (const PackageDecl& pkg : unit_.packages) {
       CollectAllClasses(pkg.items);
+      const ScopeEnv& penv = pkg_envs_.contains(pkg.name) ? pkg_envs_.at(pkg.name) : unit_scope_;
+      for (const ModuleItem& item : pkg.items) {
+        if (const auto* cg = std::get_if<CovergroupDecl>(&item.node); cg != nullptr) {
+          SV_RETURN_IF_ERROR(
+              BindCovergroupTransitionBins(*cg, penv, design.unit_bound_transition_bins));
+        } else if (const auto* cls = std::get_if<ClassDecl>(&item.node); cls != nullptr) {
+          for (const CovergroupDecl& cg_in_cls : cls->covergroups) {
+            SV_RETURN_IF_ERROR(
+                BindCovergroupTransitionBins(cg_in_cls, penv, design.unit_bound_transition_bins));
+          }
+        }
+      }
     }
     for (const ModuleDecl& mod : unit_.modules) {
       CollectAllClasses(mod.items);
@@ -367,6 +402,10 @@ class Elaborator {
     design.class_specializations = std::move(class_specializations_);
     design.canonical_body_hits = body_cache_.Hits();
     design.canonical_body_misses = body_cache_.Misses();
+    design.partition_cache_hits = partition_hits_;
+    design.partition_cache_misses = partition_misses_;
+    design.partition_cache_invalidations = partition_invalidations_;
+    design.retained_ast_owners = std::move(retained_ast_owners_);
 
     if (opts_.diagnostics != nullptr && opts_.diagnostics->ErrorCount() > errs_before) {
       return std::unexpected(opts_.diagnostics->FirstError());
@@ -631,7 +670,8 @@ class Elaborator {
       const std::unordered_map<std::string, std::vector<ConstValue>>* array_overrides = nullptr,
       const std::unordered_map<std::string, ResolvedType>* type_overrides = nullptr,
       const std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>*
-          aggregate_overrides = nullptr) {
+          aggregate_overrides = nullptr,
+      uint64_t boundary_interface_hash = 0) {
     if (depth > opts_.max_hierarchy_depth) {
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration,
@@ -640,6 +680,52 @@ class Elaborator {
                       mod.loc));
     }
 
+    const std::string mod_lib = mod.library_name.empty() ? "work" : mod.library_name;
+    const bool use_partition_cache =
+        (opts_.partition_cache != nullptr && active_config_ == nullptr);
+    uint64_t partition_fp = 0ULL;
+    if (use_partition_cache) {
+      const detail::PartitionFingerprintContext fp_ctx{
+          .unit = unit_,
+          .modules = modules_,
+          .modules_by_lib = modules_by_lib_,
+          .packages = packages_,
+          .defparams_by_inst = defparams_by_inst_,
+          .liblist_stack = liblist_stack_,
+          .active_config = active_config_,
+          .mod = mod,
+          .full_path = full_path,
+          .overrides = overrides,
+          .type_overrides = type_overrides,
+          .array_overrides = array_overrides,
+          .aggregate_overrides = aggregate_overrides,
+          .boundary_interface_hash = boundary_interface_hash,
+      };
+      partition_fp = detail::ComputePartitionFingerprint(fp_ctx);
+      bool was_invalidation = false;
+      if (const CachedPartitionEntry* cached = opts_.partition_cache->Lookup(
+              full_path, mod.name, mod_lib, partition_fp, &mod, was_invalidation);
+          cached != nullptr) {
+        ++partition_hits_;
+        if (cached->ast_owner != nullptr &&
+            retained_ast_owner_ptrs_.insert(cached->ast_owner.get()).second) {
+          retained_ast_owners_.push_back(cached->ast_owner);
+        }
+        ElaboratedInstance reused = *cached->subtree;
+        reused.inst_name = std::move(inst_name);
+        reused.full_path = std::move(full_path);
+        reused.inst_ast = inst_ast;
+        reused.port_bindings.clear();
+        return reused;
+      }
+      ++partition_misses_;
+      if (was_invalidation) {
+        ++partition_invalidations_;
+      }
+    }
+
+    const size_t elab_diags_before =
+        (opts_.diagnostics != nullptr) ? opts_.diagnostics->Diagnostics().size() : 0u;
     BodyCacheKey cache_key = BodyCacheKey::Make(&mod, unit_.timescale, overrides, type_overrides,
                                                 array_overrides, aggregate_overrides);
     std::shared_ptr<const CanonicalInstanceBody> body = body_cache_.Lookup(cache_key);
@@ -697,9 +783,15 @@ class Elaborator {
       if (child_liblist.has_value()) {
         liblist_stack_.push_back(*child_liblist);
       }
-      auto child = ElaborateModule(*effective_child_mod, spec.inst_name, cpath, *child_ov_ptr,
-                                   spec.inst_ast, depth + 1, &spec.array_overrides,
-                                   &spec.type_overrides, &spec.aggregate_overrides);
+      const uint64_t child_boundary_hash =
+          use_partition_cache
+              ? detail::ComputeInterfaceBoundaryHash(spec.inst_ast, body->child_specs, modules_,
+                                                     out.ports, out.signals)
+              : 0ULL;
+      auto child =
+          ElaborateModule(*effective_child_mod, spec.inst_name, cpath, *child_ov_ptr, spec.inst_ast,
+                          depth + 1, &spec.array_overrides, &spec.type_overrides,
+                          &spec.aggregate_overrides, child_boundary_hash);
       if (child_liblist.has_value()) {
         liblist_stack_.pop_back();
       }
@@ -720,6 +812,21 @@ class Elaborator {
         RecordElabError(DiagnosticCode::kElabGeneral, pst.error());
       }
       out.children.push_back(std::move(*child));
+    }
+    if (use_partition_cache && body->defparams.empty() &&
+        (opts_.diagnostics == nullptr ||
+         opts_.diagnostics->Diagnostics().size() == elab_diags_before)) {
+      ElaboratedInstance snapshot = out;
+      snapshot.inst_ast = nullptr;
+      snapshot.port_bindings.clear();
+      opts_.partition_cache->Store(CachedPartitionEntry{
+          .full_path = out.full_path,
+          .module_name = out.module_name,
+          .library_name = mod_lib,
+          .partition_fingerprint = partition_fp,
+          .subtree = std::make_shared<const ElaboratedInstance>(std::move(snapshot)),
+          .ast_owner = opts_.ast_owner,
+      });
     }
     return out;
   }
@@ -1117,12 +1224,18 @@ class Elaborator {
               return OkStatus();
             } else if constexpr (std::is_same_v<T, ClassDecl>) {
               out.classes.push_back(&node);
+              for (const CovergroupDecl& cg : node.covergroups) {
+                SV_RETURN_IF_ERROR(
+                    BindCovergroupTransitionBins(cg, env, out.bound_transition_bins));
+              }
               return OkStatus();
             } else if constexpr (std::is_same_v<T, ConstraintDecl>) {
               out.out_of_block_constraints.push_back(&node);
               return OkStatus();
             } else if constexpr (std::is_same_v<T, CovergroupDecl>) {
               out.covergroups.push_back(&node);
+              SV_RETURN_IF_ERROR(
+                  BindCovergroupTransitionBins(node, env, out.bound_transition_bins));
               return OkStatus();
             } else if constexpr (std::is_same_v<T, SvaNamedDecl>) {
               out.sva_decls.push_back(&node);
@@ -2986,6 +3099,149 @@ class Elaborator {
     return detail::EvalElabConstI64(e, env, pkg_envs_);
   }
 
+  Status BindCovergroupTransitionBins(const CovergroupDecl& cg, const ScopeEnv& env,
+                                      std::vector<BoundTransitionBin>& out) {
+    for (const AstCoverpointDecl& cp : cg.coverpoints) {
+      for (const AstBinDecl& bd : cp.bins) {
+        // IEEE 1800-2023 §19.5.2 transition bins: kind 6..10 (`kTransition`, `kTransitionArray`,
+        // `kIgnoreTransition`, `kIllegalTransition`, `kDefaultSequence`).
+        const bool is_transition_bin =
+            (bd.kind == 6u || bd.kind == 7u || bd.kind == 8u || bd.kind == 9u || bd.kind == 10u) ||
+            !bd.transitions.empty();
+        if (!is_transition_bin) {
+          continue;
+        }
+
+        BoundTransitionBin bound;
+        bound.covergroup_name = cg.name;
+        bound.coverpoint_name = cp.name;
+        bound.bin_name = bd.name;
+        bound.bin_kind = bd.kind;
+        bound.is_wildcard = bd.is_wildcard;
+        bound.loc = bd.loc;
+
+        if (bd.fixed_count != nullptr) {
+          if (auto cnt = EvalConstI64(*bd.fixed_count, env); cnt.has_value()) {
+            if (*cnt <= 0) {
+              SV_RETURN_IF_ERROR(
+                  EmitTier2Error(sv::Format("transition bin array '{}' size ({}) must be positive "
+                                            "(IEEE 1800-2023 §19.5.2)",
+                                            bd.name, *cnt),
+                                 bd.loc));
+            } else {
+              bound.fixed_array_size = static_cast<uint32_t>(*cnt);
+            }
+          }
+        }
+
+        bound.sequences.reserve(bd.transitions.size());
+        for (const std::vector<AstTransStep>& seq : bd.transitions) {
+          std::vector<BoundTransStep> bound_seq;
+          bound_seq.reserve(seq.size());
+          for (const AstTransStep& step : seq) {
+            BoundTransStep bstep;
+            switch (step.repeat_kind) {
+              case 1u:
+                bstep.repeat_kind = TransRepeatKind::kConsecutive;
+                break;
+              case 2u:
+                bstep.repeat_kind = TransRepeatKind::kGoto;
+                break;
+              case 3u:
+                bstep.repeat_kind = TransRepeatKind::kNonConsecutive;
+                break;
+              default:
+                bstep.repeat_kind = TransRepeatKind::kNone;
+                break;
+            }
+
+            if (bstep.repeat_kind != TransRepeatKind::kNone) {
+              if (step.min_rep == nullptr) {
+                SV_RETURN_IF_ERROR(
+                    EmitTier2Error(sv::Format("missing repetition count in transition bin '{}' "
+                                              "(IEEE 1800-2023 §19.5.2)",
+                                              bd.name),
+                                   bd.loc));
+              } else {
+                auto min_v = EvalConstI64(*step.min_rep, env);
+                if (min_v.has_value()) {
+                  if (*min_v <= 0) {
+                    SV_RETURN_IF_ERROR(EmitTier2Error(
+                        sv::Format("transition bin '{}' repetition count ({}) must be >= 1 "
+                                   "(IEEE 1800-2023 §19.5.2)",
+                                   bd.name, *min_v),
+                        bd.loc));
+                  } else {
+                    bstep.min_repeat = static_cast<uint32_t>(*min_v);
+                    bstep.max_repeat = bstep.min_repeat;
+                  }
+                } else {
+                  bstep.is_const_repeat = false;
+                }
+              }
+              if (step.max_rep != nullptr) {
+                auto max_v = EvalConstI64(*step.max_rep, env);
+                if (max_v.has_value()) {
+                  if (*max_v <= 0) {
+                    SV_RETURN_IF_ERROR(EmitTier2Error(
+                        sv::Format("transition bin '{}' repetition upper bound ({}) must be >= 1 "
+                                   "(IEEE 1800-2023 §19.5.2)",
+                                   bd.name, *max_v),
+                        bd.loc));
+                  } else if (bstep.is_const_repeat &&
+                             static_cast<uint32_t>(*max_v) < bstep.min_repeat) {
+                    SV_RETURN_IF_ERROR(EmitTier2Error(
+                        sv::Format("transition bin '{}' repetition range [{}:{}] has upper bound "
+                                   "< lower bound (IEEE 1800-2023 §19.5.2)",
+                                   bd.name, bstep.min_repeat, *max_v),
+                        bd.loc));
+                  } else {
+                    bstep.max_repeat = static_cast<uint32_t>(*max_v);
+                  }
+                } else {
+                  bstep.is_const_repeat = false;
+                }
+              }
+            }
+
+            bstep.values.reserve(step.values.size());
+            for (const AstBinRange& r : step.values) {
+              BoundBinRange br;
+              br.is_range = r.is_range;
+              br.is_open_low = r.is_open_low;
+              br.is_open_high = r.is_open_high;
+              br.low_expr = r.low.get();
+              br.high_expr = r.high.get();
+
+              bool low_ok = r.is_open_low;
+              if (!r.is_open_low && r.low != nullptr) {
+                if (auto lv = EvalConstI64(*r.low, env); lv.has_value()) {
+                  br.low = *lv;
+                  low_ok = true;
+                }
+              }
+              bool high_ok = !r.is_range || r.is_open_high;
+              if (r.is_range && !r.is_open_high && r.high != nullptr) {
+                if (auto hv = EvalConstI64(*r.high, env); hv.has_value()) {
+                  br.high = *hv;
+                  high_ok = true;
+                }
+              } else if (!r.is_range) {
+                br.high = br.low;
+              }
+              br.is_const = low_ok && high_ok;
+              bstep.values.push_back(br);
+            }
+            bound_seq.push_back(std::move(bstep));
+          }
+          bound.sequences.push_back(std::move(bound_seq));
+        }
+        out.push_back(std::move(bound));
+      }
+    }
+    return OkStatus();
+  }
+
   Result<ConstValue> EvalConst(const Expr& e, const ScopeEnv& env) const {
     return detail::EvalElabConst(e, env, pkg_envs_);
   }
@@ -3010,6 +3266,11 @@ class Elaborator {
   std::unordered_map<std::string, std::unordered_map<std::string, ConstValue>> defparams_by_inst_;
   std::unordered_set<uint64_t> emitted_defparam_locs_;
   InstanceBodyCache body_cache_;
+  size_t partition_hits_ = 0;
+  size_t partition_misses_ = 0;
+  size_t partition_invalidations_ = 0;
+  std::vector<std::shared_ptr<const void>> retained_ast_owners_;
+  std::unordered_set<const void*> retained_ast_owner_ptrs_;
   mutable std::unordered_map<std::string, ClassSpecialization> class_specializations_;
 };
 
@@ -3339,6 +3600,18 @@ const SubprogramDecl* ElaboratedDesign::ResolveHierarchicalSubprogram(
 Result<ElaboratedDesign> Elaborate(const CompilationUnit& unit, const ElaborateOptions& options) {
   Elaborator elab(unit, options);
   return elab.Run();
+}
+
+Result<ElaboratedDesign> Elaborate(const std::shared_ptr<const CompilationUnit>& unit,
+                                   const ElaborateOptions& options) {
+  if (unit == nullptr) {
+    return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "null CompilationUnit"));
+  }
+  ElaborateOptions eff = options;
+  if (eff.ast_owner == nullptr) {
+    eff.ast_owner = unit;
+  }
+  return Elaborate(*unit, eff);
 }
 
 }  // namespace sv::sema

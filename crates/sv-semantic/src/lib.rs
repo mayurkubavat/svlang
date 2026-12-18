@@ -53,6 +53,10 @@ pub use crate::expr::{
     BinaryOp, BoundExpr, ExprArena, ExprBinder, ExprDiag, ExprId, ExprKind, InsideItem, LocalBinding, LocalId,
     SampledKind, SysFunc, UnaryOp,
 };
+pub use crate::library::{
+    AnalyzedUnitRecord, LibMap, LibMapDecl, LibraryDepKind, LibraryDependencyEdge, LogicalLibraryStore,
+    LOGICAL_LIBRARY_STORE_VERSION,
+};
 pub use crate::model::{
     format_scoped_call, format_scoped_chain, format_type, Argument, Assignment, Call, Class, ClassId, Constraint,
     Design, Direction, Error, Loc, Local, MacroUse, Method, Package, Property, RootKind, SemanticModel, SourceSpan,

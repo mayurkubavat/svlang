@@ -103,3 +103,8 @@ add_executable(sv_hier_crv_sched_test hier_crv_sched_test.cpp)
 target_link_libraries(sv_hier_crv_sched_test PRIVATE sv::sema)
 svlang_apply_strict_cxx(sv_hier_crv_sched_test)
 add_test(NAME sv_hier_crv_sched_test COMMAND sv_hier_crv_sched_test)
+
+add_executable(sv_upf_pkg_libs_cov_test upf_pkg_libs_cov_test.cpp)
+target_link_libraries(sv_upf_pkg_libs_cov_test PRIVATE sv::db)
+svlang_apply_strict_cxx(sv_upf_pkg_libs_cov_test)
+add_test(NAME sv_upf_pkg_libs_cov_test COMMAND sv_upf_pkg_libs_cov_test)

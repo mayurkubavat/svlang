@@ -458,4 +458,9 @@ class DesignIndex {
   std::unordered_map<std::string, SourceSpan> def_spans_by_qual_name_;
 };
 
+/// Returns the immutable built-in IEEE 1801-2018 §7.4 `UPF` SystemVerilog package AST
+/// (`supply_on`, `supply_off`, `supply_partial_on`, `get_supply_value`, `supply_exists`,
+/// `bind_checker`, `power_state_e`, `supply_net_type`, and companion power-aware APIs).
+[[nodiscard]] const syntax::PackageDecl& GetBuiltinUpfPackageDecl();
+
 }  // namespace sv::sema

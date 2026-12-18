@@ -228,6 +228,47 @@ struct ElaboratedPortBinding {
   uint32_t array_slice_width = 0;
 };
 
+/// IEEE 1800-2023 §19.5.2 coverpoint transition-bin repetition operator kind.
+enum class TransRepeatKind : uint8_t {
+  kNone = 0,
+  kConsecutive = 1,     ///< `[* m]` or `[* m:n]`
+  kGoto = 2,            ///< `[-> m]` or `[-> m:n]`
+  kNonConsecutive = 3,  ///< `[= m]` or `[= m:n]`
+};
+
+/// Semantically bound value or range item inside a coverpoint transition step.
+struct BoundBinRange {
+  int64_t low = 0;
+  int64_t high = 0;
+  bool is_range = false;
+  bool is_open_low = false;
+  bool is_open_high = false;
+  bool is_const = false;
+  const Expr* low_expr = nullptr;
+  const Expr* high_expr = nullptr;
+};
+
+/// Semantically bound single step of a coverpoint transition sequence (IEEE 1800-2023 §19.5.2).
+struct BoundTransStep {
+  std::vector<BoundBinRange> values;
+  TransRepeatKind repeat_kind = TransRepeatKind::kNone;
+  uint32_t min_repeat = 1;
+  uint32_t max_repeat = 1;
+  bool is_const_repeat = true;
+};
+
+/// Semantically bound and validated IEEE 1800-2023 §19.5.2 coverpoint transition bin.
+struct BoundTransitionBin {
+  std::string covergroup_name;
+  std::string coverpoint_name;
+  std::string bin_name;
+  uint8_t bin_kind = 6;
+  bool is_wildcard = false;
+  std::optional<uint32_t> fixed_array_size;
+  std::vector<std::vector<BoundTransStep>> sequences;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
 /// Immutable Flyweight holding module-local elaborated metadata shared across
 /// identically parameterized instantiations of the same `ModuleDecl`.
 struct CanonicalInstanceBody {
@@ -267,6 +308,7 @@ struct CanonicalInstanceBody {
   std::vector<const ClassDecl*> classes;
   std::vector<const ConstraintDecl*> out_of_block_constraints;
   std::vector<const CovergroupDecl*> covergroups;
+  std::vector<BoundTransitionBin> bound_transition_bins;
   std::vector<const SvaNamedDecl*> sva_decls;
   std::vector<const ConcurrentAssertDecl*> concurrent_asserts;
   std::vector<std::shared_ptr<GenerateContext>> concurrent_assert_gen_ctxs;
@@ -327,6 +369,65 @@ class InstanceBodyCache {
   size_t misses_ = 0;
 };
 
+struct ElaboratedInstance;
+
+/// Cached elaborated sub-hierarchy partition entry with structural dependency fingerprint
+/// and optional AST lifetime owner so unchanged RTL sub-hierarchies can be reused soundly
+/// across testbench edits without dangling AST pointers.
+struct CachedPartitionEntry {
+  std::string full_path;
+  std::string module_name;
+  std::string library_name = "work";
+  uint64_t partition_fingerprint = 0;
+  std::shared_ptr<const ElaboratedInstance> subtree;
+  std::shared_ptr<const void> ast_owner;
+  uint64_t generation = 0;
+};
+
+/// Persistent cross-run partitioned incremental elaboration cache.
+///
+/// Caches elaborated sub-hierarchies (e.g., unchanged RTL sub-trees across testbench edits)
+/// keyed by `full_path` and validated by a deep structural dependency fingerprint covering
+/// module/descendant ASTs, referenced packages, parameter/type overrides, `defparam`s,
+/// connected interface boundaries, and `bind`/`config` rules.
+class PartitionedElabCache {
+ public:
+  /// Pure read-only lookup for an entry at `full_path`.
+  [[nodiscard]] const CachedPartitionEntry* Find(std::string_view full_path) const noexcept;
+
+  /// Looks up a partition matching `(full_path, module_name, library_name, fingerprint)` and
+  /// updates `Hits()` / `Misses()` / `Invalidations()` telemetry.
+  [[nodiscard]] const CachedPartitionEntry* Lookup(
+      std::string_view full_path, std::string_view module_name, std::string_view library_name,
+      uint64_t fingerprint, const ModuleDecl* current_decl, bool& out_was_invalidation) noexcept;
+
+  /// Inserts or replaces the cached elaborated sub-hierarchy for `entry.full_path`.
+  void Store(CachedPartitionEntry entry);
+
+  /// Explicitly invalidates `full_path` and any cached descendants under `full_path.*`.
+  size_t InvalidateSubtree(std::string_view full_path);
+
+  /// Clears all cached partitions and resets telemetry counters.
+  void Clear() noexcept;
+
+  [[nodiscard]] size_t Size() const noexcept { return entries_.size(); }
+  [[nodiscard]] size_t Hits() const noexcept { return hits_; }
+  [[nodiscard]] size_t Misses() const noexcept { return misses_; }
+  [[nodiscard]] size_t Invalidations() const noexcept { return invalidations_; }
+  void ResetStats() noexcept {
+    hits_ = 0;
+    misses_ = 0;
+    invalidations_ = 0;
+  }
+
+ private:
+  std::unordered_map<std::string, CachedPartitionEntry> entries_;
+  size_t hits_ = 0;
+  size_t misses_ = 0;
+  size_t invalidations_ = 0;
+  uint64_t next_generation_ = 1;
+};
+
 /// Concrete elaborated module or interface instance node.
 struct ElaboratedInstance {
   std::string inst_name;
@@ -367,6 +468,7 @@ struct ElaboratedInstance {
   std::vector<const ClassDecl*> classes;
   std::vector<const ConstraintDecl*> out_of_block_constraints;
   std::vector<const CovergroupDecl*> covergroups;
+  std::vector<BoundTransitionBin> bound_transition_bins;
   std::vector<const SvaNamedDecl*> sva_decls;
   std::vector<const ConcurrentAssertDecl*> concurrent_asserts;
   std::vector<std::shared_ptr<GenerateContext>> concurrent_assert_gen_ctxs;
@@ -395,6 +497,9 @@ struct ElaborateOptions {
   bool allow_no_modules = false;  ///< Permit module-less $unit (package/class/directive check).
   const SourceManager* sources = nullptr;  ///< Optional source table for span/macro enrichment.
   DiagnosticBag* diagnostics = nullptr;    ///< Optional multi-diagnostic collector.
+  PartitionedElabCache* partition_cache =
+      nullptr;                            ///< Optional persistent cross-run sub-hierarchy cache.
+  std::shared_ptr<const void> ast_owner;  ///< Optional lifetime pin for `unit` AST when caching.
 };
 
 /// Result of elaborating a `CompilationUnit` from its top module(s).
@@ -412,6 +517,7 @@ struct ElaboratedDesign {
   std::unordered_map<std::string, const ClassDecl*> unit_classes;
   std::vector<const ConstraintDecl*> unit_constraints;
   std::unordered_map<std::string, const CovergroupDecl*> unit_covergroups;
+  std::vector<BoundTransitionBin> unit_bound_transition_bins;
   std::unordered_map<std::string, const SubprogramDecl*> unit_subprograms;
   std::unordered_map<std::string, const DpiImportDecl*> unit_dpi_decls;
   std::unordered_map<std::string, Logic4> unit_enums;
@@ -422,6 +528,12 @@ struct ElaboratedDesign {
   /// Flyweight canonical module-body cache telemetry.
   size_t canonical_body_hits = 0;
   size_t canonical_body_misses = 0;
+
+  /// Partitioned incremental elaboration cache telemetry & retained AST lifetime handles.
+  size_t partition_cache_hits = 0;
+  size_t partition_cache_misses = 0;
+  size_t partition_cache_invalidations = 0;
+  std::vector<std::shared_ptr<const void>> retained_ast_owners;
 
   /// Returns the total elaborated instance count across all roots.
   [[nodiscard]] size_t TotalInstances() const noexcept;
@@ -447,6 +559,11 @@ struct ElaboratedDesign {
 /// NOTE: `ElaboratedDesign` holds non-owning pointers into `unit`, so `unit`
 /// must outlive the returned `ElaboratedDesign`.
 [[nodiscard]] Result<ElaboratedDesign> Elaborate(const CompilationUnit& unit,
+                                                 const ElaborateOptions& options = {});
+
+/// Convenience overload accepting a shared `CompilationUnit` and automatically retaining its
+/// AST lifetime handle in `options.ast_owner` for cross-run `PartitionedElabCache` reuse.
+[[nodiscard]] Result<ElaboratedDesign> Elaborate(const std::shared_ptr<const CompilationUnit>& unit,
                                                  const ElaborateOptions& options = {});
 
 /// Evaluates a compile-time constant expression (scalar or aggregate) in `inst`'s scope.

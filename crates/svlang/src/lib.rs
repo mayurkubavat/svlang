@@ -53,12 +53,13 @@ pub use sv_lexer::{EditionDescriptor, EditionPolicy, KeywordVersion, LrmFeature}
 pub use sv_netlist::{LowerConfig, LowerOutcome, Netlist, NetlistDiag};
 
 pub use sv_semantic::{
-    format_scoped_call, format_scoped_chain, format_type, BinaryOp, BitState, BoundExpr, BoundProperty, CVal,
-    CycleBound, CycleRange, Design, ElabItem, ElabItemKind, Elaborated, ElaboratedDesign, Error, ExprArena, ExprBinder,
-    ExprDiag, ExprId, ExprKind, FieldDefault, InsideItem, Instance, InstanceId, Int, Loc, LocalBinding, LocalId,
-    Locator, Package, PackageScope, PackedField, PortConn, PortDir, PropExpr, PropKind, RepeatKind, RtlType,
-    SampledKind, ScopeNode, ScopeSignal, SemanticModel, SeqExpr, SourceSpan, SvaBinder, SvaClock, SvaEdge, Symbol,
-    SymbolId, SymbolKind, SysFunc, UnaryOp,
+    format_scoped_call, format_scoped_chain, format_type, AnalyzedUnitRecord, BinaryOp, BitState, BoundExpr,
+    BoundProperty, CVal, CycleBound, CycleRange, Design, ElabItem, ElabItemKind, Elaborated, ElaboratedDesign, Error,
+    ExprArena, ExprBinder, ExprDiag, ExprId, ExprKind, FieldDefault, InsideItem, Instance, InstanceId, Int, LibMap,
+    LibMapDecl, LibraryDepKind, LibraryDependencyEdge, Loc, LocalBinding, LocalId, Locator, LogicalLibraryStore,
+    Package, PackageScope, PackedField, PortConn, PortDir, PropExpr, PropKind, RepeatKind, RtlType, SampledKind,
+    ScopeNode, ScopeSignal, SemanticModel, SeqExpr, SourceSpan, SvaBinder, SvaClock, SvaEdge, Symbol, SymbolId,
+    SymbolKind, SysFunc, UnaryOp, LOGICAL_LIBRARY_STORE_VERSION,
 };
 pub use sv_source::{Dialect, FileList, Severity};
 pub use sv_syntax::{NodeId, SyntaxKind, TokenKind, Tree};
