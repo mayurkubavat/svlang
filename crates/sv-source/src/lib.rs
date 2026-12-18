@@ -92,6 +92,15 @@ pub struct UvmRequest {
 /// Everything a set of compile options names, sorted by what it is. Built by
 /// [`FileList::read`] or [`FileList::read_args`]; nothing is lost, so the
 /// list can be written back out.
+/// IEEE 1800-2023 §3.12.1 compilation-unit grouping mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompilationUnitMode {
+    /// Multi-file compilation unit (`-mfcu` / `--single-unit`): shared preprocessor and `$unit`.
+    MultiFile,
+    /// Single-file compilation unit (`-sfcu` / `--separate-units`): per-file isolated preprocessor and `$unit`.
+    SingleFile,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FileList {
     /// SystemVerilog and Verilog sources, in order.
@@ -121,6 +130,8 @@ pub struct FileList {
     pub param_overrides: Vec<Item<(String, String)>>,
     /// `-timescale` value, the last one given.
     pub timescale: Option<Item<String>>,
+    /// Explicit compilation-unit mode (`-mfcu` / `-sfcu`), the last one given.
+    pub compilation_unit: Option<CompilationUnitMode>,
     /// What was asked about UVM.
     pub uvm: UvmRequest,
     /// Simulator options with no meaning to a front end (`-l run.log`,
@@ -542,6 +553,10 @@ impl Reader<'_> {
                 } else {
                     self.out.timescale = Some(Item { value: ts.to_string(), origin: origin.clone() });
                 }
+            } else if tok == "-mfcu" || tok == "--single-unit" {
+                self.out.compilation_unit = Some(CompilationUnitMode::MultiFile);
+            } else if tok == "-sfcu" || tok == "--separate-units" {
+                self.out.compilation_unit = Some(CompilationUnitMode::SingleFile);
             } else if tok == "-timescale" || tok == "--timescale" {
                 if let Some(v) = value(&mut i, self) {
                     self.out.timescale = Some(Item { value: v, origin: origin.clone() });

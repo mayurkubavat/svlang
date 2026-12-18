@@ -278,6 +278,7 @@ struct CanonicalInstanceBody {
   bool is_interface = false;
   bool is_program = false;
   bool is_checker = false;
+  std::optional<Timescale> timescale;
   const ModuleDecl* decl = nullptr;
   SourceLoc loc = SourceLoc::Unknown();
 
@@ -438,6 +439,7 @@ struct ElaboratedInstance {
   bool is_interface = false;
   bool is_program = false;
   bool is_checker = false;
+  std::optional<Timescale> timescale;
   const ModuleDecl* decl = nullptr;  ///< Non-owning pointer into `CompilationUnit`.
 
   std::unordered_map<std::string, ConstValue> params;
@@ -505,6 +507,9 @@ struct ElaborateOptions {
 /// Result of elaborating a `CompilationUnit` from its top module(s).
 struct ElaboratedDesign {
   Timescale timescale{};
+  /// Global minimum time precision exponent across all elaborated instances and `$unit`
+  /// specifications (e.g., `-15` for `1fs`, `-13` for `100fs`, `-12` for `1ps`, `-9` for `1ns`).
+  std::optional<int32_t> global_time_precision;
   std::vector<ElaboratedInstance> roots;
   std::unordered_map<std::string, const PackageDecl*> packages;
   std::unordered_map<std::string, std::unordered_map<std::string, ConstValue>> package_params;

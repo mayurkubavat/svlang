@@ -730,6 +730,39 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
                     None
                 }
             },
+            ExprKind::Tagged { tag_index, value, .. } => match &expr.ty {
+                RtlType::TaggedUnion { packed: true, tag_width, width: Some(total_w), signed, four_state, .. } => {
+                    let payload_w = total_w.saturating_sub(*tag_width);
+                    let mut parts = Vec::new();
+                    if *tag_width > 0 {
+                        parts.push(builder.alloc_const(CVal::new(*tag_width, false, *tag_index as i128), false, loc));
+                    }
+                    if payload_w > 0 {
+                        let pay = match value {
+                            Some(vid) => {
+                                let v = self.lower_packed(builder, *vid)?;
+                                builder.resize_val(v, payload_w, false, false, loc)
+                            }
+                            None => builder.alloc_const(CVal::new(payload_w, false, 0), *four_state, loc),
+                        };
+                        parts.push(pay);
+                    }
+                    let combined = match parts.len() {
+                        0 => builder.alloc_const(CVal::new((*total_w).max(1), *signed, 0), *four_state, loc),
+                        1 => builder.resize_val(parts[0], *total_w, *signed, *signed, loc),
+                        _ => builder.alloc_op(NetOp::Concat, parts, *total_w, *signed, *four_state, loc),
+                    };
+                    Some(ObjVal::Packed(combined))
+                }
+                _ => {
+                    builder.unsup(loc, "unpacked tagged union expression is not synthesizable");
+                    None
+                }
+            },
+            ExprKind::Matches { .. } => {
+                builder.unsup(loc, "pattern-matching `matches` expression is not synthesizable in RTL netlist");
+                None
+            }
         }
     }
 
@@ -999,6 +1032,10 @@ pub(crate) fn expr_has_isunknown(arena: &ExprArena, id: ExprId) -> Option<Loc> {
             .or_else(|| gate.and_then(|g| expr_has_isunknown(arena, g)))
             .or_else(|| clock.and_then(|c| expr_has_isunknown(arena, c))),
         ExprKind::AssignPattern(entries) => entries.iter().find_map(|(_, ae)| expr_has_isunknown(arena, *ae)),
+        ExprKind::Tagged { value, .. } => value.and_then(|v| expr_has_isunknown(arena, v)),
+        ExprKind::Matches { expr, guard, .. } => {
+            expr_has_isunknown(arena, *expr).or_else(|| guard.and_then(|g| expr_has_isunknown(arena, g)))
+        }
         ExprKind::Symbol(_) | ExprKind::Local(_) | ExprKind::Const(_) | ExprKind::UnbasedUnsized(_) => None,
     }
 }

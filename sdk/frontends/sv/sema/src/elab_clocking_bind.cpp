@@ -504,6 +504,13 @@ class VifSpecScanner {
             }
             ScanStmt(node.pass_stmt.get(), env);
             ScanStmt(node.fail_stmt.get(), env);
+          } else if constexpr (std::is_same_v<T, ExpectStmt>) {
+            ScanStmt(node.pass_stmt.get(), env);
+            ScanStmt(node.fail_stmt.get(), env);
+          } else if constexpr (std::is_same_v<T, CheckerInstStmt>) {
+            for (const auto& [_, pe] : node.port_conns) {
+              ScanExpr(pe.get(), env);
+            }
           } else if constexpr (std::is_same_v<T, TriggerStmt>) {
             ScanExpr(node.delay.get(), env);
             ScanExpr(node.event_expr.get(), env);

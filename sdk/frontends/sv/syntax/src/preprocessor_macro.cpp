@@ -372,7 +372,8 @@ Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc l
   return OkStatus();
 }
 
-Status Preprocessor::ParseTimescale(std::string_view text, size_t& pos, SourceLoc loc) {
+Status Preprocessor::ParseTimescale(std::string_view text, size_t& pos, SourceLoc loc,
+                                    size_t tok_idx) {
   const std::string line = ReadLogicalLine(text, pos);
   const size_t slash = line.find('/');
   if (slash == std::string::npos) {
@@ -392,6 +393,8 @@ Status Preprocessor::ParseTimescale(std::string_view text, size_t& pos, SourceLo
                       "`timescale precision must not be coarser than time unit", loc, 10);
   }
   timescale_ = Timescale{.unit_exp = *unit_exp, .precision_exp = *prec_exp};
+  active_timescale_ = timescale_;
+  recorded_timescales_.emplace_back(tok_idx, active_timescale_);
   return OkStatus();
 }
 
@@ -480,6 +483,13 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
       } else if (ch == '"') {
         in_plain_str = false;
       }
+      continue;
+    }
+    if (body[i] == '`' && i + 3 < body.size() && body[i + 1] == '\\' && body[i + 2] == '`' &&
+        body[i + 3] == '"') {
+      out.push_back('\\');
+      out.push_back('"');
+      i += 4;
       continue;
     }
     if (body[i] == '`' && i + 2 < body.size() && body[i + 1] == '\\' && body[i + 2] == '"') {

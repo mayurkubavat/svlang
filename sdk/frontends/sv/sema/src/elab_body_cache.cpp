@@ -376,6 +376,7 @@ ElaboratedInstance MaterializeInstanceFromBody(
   out.is_interface = body->is_interface;
   out.is_program = body->is_program;
   out.is_checker = body->is_checker;
+  out.timescale = body->timescale;
   out.decl = body->decl;
   out.loc = body->loc;
 

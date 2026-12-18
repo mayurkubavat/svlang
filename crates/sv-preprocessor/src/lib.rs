@@ -111,6 +111,14 @@ pub struct Output {
     /// The `timescale unit in force from a token index on, as a power of
     /// ten femtoseconds (1ns is 6). The first entry is at token 0.
     pub timescales: Vec<(u32, i32)>,
+    /// Active `` `timescale `` `(unit, precision)` pairs (power of ten femtoseconds)
+    /// by output token index; `None` indicates no active `` `timescale `` (initial or after `` `resetall ``).
+    pub timescale_specs: Vec<(u32, Option<(i32, i32)>)>,
+    /// Active `` `default_nettype `` value by output token index (defaults to `"wire"`,
+    /// restored to `"wire"` on `` `resetall ``).
+    pub default_nettypes: Vec<(u32, Arc<str>)>,
+    /// Recorded `` `line `` directives `(tok_idx, line_number, filename, level)` in order.
+    pub line_directives: Vec<(u32, u32, Arc<str>, u8)>,
     /// `` `celldefine `` / `` `endcelldefine `` / `` `resetall `` state transitions
     /// indexed by output token position (`(tok_idx, in_celldefine)`).
     pub celldefines: Vec<(u32, bool)>,
@@ -242,6 +250,9 @@ struct Frame {
     macro_name: Option<Arc<str>>,
     /// The file this frame reads, for `include lookup and `__FILE__.
     file: Option<u32>,
+    /// Active `` `line `` directive override in this file frame:
+    /// `(physical_line_of_directive, logical_filename, next_logical_line)`.
+    line_override: Option<(usize, Arc<str>, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -293,6 +304,10 @@ pub struct Preprocessor {
     expanding: u32,
     /// The `timescale unit in force (see `Output::timescales`).
     time_unit: i32,
+    /// Active `` `timescale `` `(unit, precision)` in power-of-10 femtoseconds, or `None` if unset/reset.
+    time_spec: Option<(i32, i32)>,
+    /// Active `` `default_nettype `` value (IEEE 1800-2023 §22.8).
+    default_nettype: Arc<str>,
     /// Whether `` `celldefine `` is currently active (IEEE 1800-2023 §22.10).
     in_celldefine: bool,
     /// Per-directory filename cache for `resolve_include` to avoid repeated
@@ -434,6 +449,8 @@ impl Preprocessor {
             line_starts: HashMap::new(),
             expanding: 0,
             time_unit: DEFAULT_TIME_UNIT,
+            time_spec: None,
+            default_nettype: Arc::from("wire"),
             in_celldefine: false,
             dir_cache: HashMap::new(),
         };
@@ -493,6 +510,8 @@ impl Preprocessor {
         self.out.mains.push(id);
         self.push_file(id);
         self.out.timescales.push((0, self.time_unit));
+        self.out.timescale_specs.push((0, self.time_spec));
+        self.out.default_nettypes.push((0, self.default_nettype.clone()));
         self.out.celldefines.push((0, self.in_celldefine));
         while let Some(t) = self.next() {
             let written = t.written.unwrap_or(t.origin);
@@ -532,6 +551,37 @@ impl Preprocessor {
             all.skipped.append(&mut out.skipped);
             all.mains.append(&mut out.mains);
             all.timescales.extend(out.timescales.into_iter().map(|(t, u)| (t + base, u)));
+            all.timescale_specs.extend(out.timescale_specs.into_iter().map(|(t, s)| (t + base, s)));
+            all.default_nettypes.extend(out.default_nettypes.into_iter().map(|(t, d)| (t + base, d)));
+            all.line_directives.extend(out.line_directives.into_iter().map(|(t, l, f, lv)| (t + base, l, f, lv)));
+            all.celldefines.extend(out.celldefines.into_iter().map(|(t, c)| (t + base, c)));
+            all.files = out.files;
+            all.sources = out.sources;
+        }
+        all.files = self.paths.clone();
+        all.sources = self.sources.clone();
+        all
+    }
+
+    /// Preprocesses in-memory `(name, text)` sources in order as a single
+    /// multi-file compilation unit (`-mfcu` / `--single-unit`).
+    pub fn run_sources(&mut self, inputs: &[(&str, &str)]) -> Output {
+        let mut all = Output::default();
+        for &(name, text) in inputs {
+            let mut out = self.run_source(text, name);
+            let base = all.tokens.len() as u32;
+            all.tokens.append(&mut out.tokens);
+            all.diagnostics.append(&mut out.diagnostics);
+            all.macro_uses.append(&mut out.macro_uses);
+            all.macro_defs.append(&mut out.macro_defs);
+            all.includes.append(&mut out.includes);
+            all.conditionals.append(&mut out.conditionals);
+            all.skipped.append(&mut out.skipped);
+            all.mains.append(&mut out.mains);
+            all.timescales.extend(out.timescales.into_iter().map(|(t, u)| (t + base, u)));
+            all.timescale_specs.extend(out.timescale_specs.into_iter().map(|(t, s)| (t + base, s)));
+            all.default_nettypes.extend(out.default_nettypes.into_iter().map(|(t, d)| (t + base, d)));
+            all.line_directives.extend(out.line_directives.into_iter().map(|(t, l, f, lv)| (t + base, l, f, lv)));
             all.celldefines.extend(out.celldefines.into_iter().map(|(t, c)| (t + base, c)));
             all.files = out.files;
             all.sources = out.sources;
@@ -550,7 +600,7 @@ impl Preprocessor {
     fn push_file(&mut self, id: u32) {
         let src = self.sources[id as usize].clone();
         let toks = lex_to_t(&src, id, false, None, self.lex_opts());
-        self.frames.push(Frame { toks, idx: 0, macro_name: None, file: Some(id) });
+        self.frames.push(Frame { toks, idx: 0, macro_name: None, file: Some(id), line_override: None });
     }
 
     fn diag(&mut self, origin: Origin, message: String) {
@@ -678,12 +728,27 @@ impl Preprocessor {
                 }
                 "include" => self.directive_include(&t),
                 "__FILE__" => {
-                    let file = self.current_file().map(|f| self.paths[f as usize].to_string_lossy().into_owned());
+                    let overridden = self
+                        .frames
+                        .iter()
+                        .rev()
+                        .find(|f| f.file.is_some())
+                        .and_then(|f| f.line_override.as_ref().map(|(_, fname, _)| fname.to_string()));
+                    let file = overridden
+                        .or_else(|| self.current_file().map(|f| self.paths[f as usize].to_string_lossy().into_owned()));
                     let text = format!("\"{}\"", file.unwrap_or_default());
                     return Some(T { kind: Kind::StringLiteral, text: Arc::from(text), from_macro: true, ..t });
                 }
                 "__LINE__" => {
-                    let line = self.line_of(t.origin);
+                    let phys = self.line_of(t.origin);
+                    let line = self
+                        .frames
+                        .iter()
+                        .rev()
+                        .find(|f| f.file.is_some())
+                        .and_then(|f| f.line_override.as_ref())
+                        .and_then(|&(dir_phys, _, target)| (phys > dir_phys).then_some(target + (phys - dir_phys - 1)))
+                        .unwrap_or(phys);
                     return Some(T {
                         kind: Kind::IntegerLiteral,
                         text: Arc::from(line.to_string()),
@@ -812,9 +877,20 @@ impl Preprocessor {
     fn directive_args(&mut self, d: &T, name: &str) {
         match name {
             "resetall" => {
+                let tok_idx = self.out.tokens.len() as u32;
                 if self.in_celldefine {
                     self.in_celldefine = false;
-                    self.out.celldefines.push((self.out.tokens.len() as u32, false));
+                    self.out.celldefines.push((tok_idx, false));
+                }
+                if self.time_spec.is_some() || self.time_unit != DEFAULT_TIME_UNIT {
+                    self.time_spec = None;
+                    self.time_unit = DEFAULT_TIME_UNIT;
+                    self.out.timescales.push((tok_idx, DEFAULT_TIME_UNIT));
+                    self.out.timescale_specs.push((tok_idx, None));
+                }
+                if &*self.default_nettype != "wire" {
+                    self.default_nettype = Arc::from("wire");
+                    self.out.default_nettypes.push((tok_idx, self.default_nettype.clone()));
                 }
             }
             "celldefine" => {
@@ -850,7 +926,15 @@ impl Preprocessor {
             "endprotect" | "endprotected" => {
                 self.rest_of_line();
             }
-            "default_nettype" | "default_decay_time" | "default_trireg_strength" => {
+            "default_nettype" => {
+                let Some(val) = self.line_next() else {
+                    self.diag(d.origin, "`default_nettype needs a value".into());
+                    return;
+                };
+                self.default_nettype = val.text.clone();
+                self.out.default_nettypes.push((self.out.tokens.len() as u32, val.text));
+            }
+            "default_decay_time" | "default_trireg_strength" => {
                 if self.line_next().is_none() {
                     self.diag(d.origin, format!("`{name} needs a value"));
                 }
@@ -873,22 +957,44 @@ impl Preprocessor {
             }
             "line" => {
                 let rest = self.rest_of_line();
+                let parsed_num = rest.first().and_then(|t| {
+                    (t.kind == Kind::IntegerLiteral).then(|| t.text.parse::<usize>().ok().filter(|&n| n >= 1)).flatten()
+                });
+                let parsed_lvl = rest.get(2).and_then(|t| match &*t.text {
+                    "0" => Some(0u8),
+                    "1" => Some(1u8),
+                    "2" => Some(2u8),
+                    _ => None,
+                });
                 let ok = rest.len() == 3
-                    && rest[0].kind == Kind::IntegerLiteral
+                    && parsed_num.is_some()
                     && rest[1].kind == Kind::StringLiteral
-                    && matches!(&*rest[2].text, "0" | "1" | "2");
+                    && parsed_lvl.is_some();
                 if !ok {
                     self.diag(d.origin, "`line needs a line number, a \"file\" and a level 0, 1 or 2".into());
+                } else {
+                    let target_line = parsed_num.unwrap();
+                    let raw_file = &*rest[1].text;
+                    let fname: Arc<str> = Arc::from(raw_file.trim_matches('"'));
+                    let level = parsed_lvl.unwrap();
+                    let phys = self.line_of(d.origin);
+                    if let Some(frame) = self.frames.iter_mut().rev().find(|f| f.file.is_some()) {
+                        frame.line_override = Some((phys, fname.clone(), target_line));
+                    }
+                    self.out.line_directives.push((self.out.tokens.len() as u32, target_line as u32, fname, level));
                 }
             }
             "timescale" => {
                 let rest = self.rest_of_line();
                 if rest.iter().all(|t| t.kind != Kind::Directive) {
                     let spec: String = rest.iter().map(|t| &*t.text).collect();
-                    match timescale_unit(&spec) {
-                        Ok(u) => {
+                    match timescale_spec(&spec) {
+                        Ok((u, p)) => {
+                            let tok_idx = self.out.tokens.len() as u32;
                             self.time_unit = u;
-                            self.out.timescales.push((self.out.tokens.len() as u32, u));
+                            self.time_spec = Some((u, p));
+                            self.out.timescales.push((tok_idx, u));
+                            self.out.timescale_specs.push((tok_idx, Some((u, p))));
                         }
                         Err(msg) => self.diag(d.origin, msg),
                     }
@@ -1344,7 +1450,7 @@ impl Preprocessor {
             first.ws = if nested { use_tok.ws.clone() } else { empty() };
             first.space_before = nested && use_tok.space_before;
         }
-        self.frames.push(Frame { toks, idx: 0, macro_name: Some(Arc::from(name)), file: None });
+        self.frames.push(Frame { toks, idx: 0, macro_name: Some(Arc::from(name)), file: None, line_override: None });
         (call_end_origin, recorded_args)
     }
 
@@ -1388,10 +1494,16 @@ impl Preprocessor {
     fn expand_list(&mut self, toks: Vec<T>) -> Vec<T> {
         let saved = std::mem::take(&mut self.frames);
         for f in saved.iter().filter(|f| f.macro_name.is_some()) {
-            self.frames.push(Frame { toks: Vec::new(), idx: 0, macro_name: f.macro_name.clone(), file: None });
+            self.frames.push(Frame {
+                toks: Vec::new(),
+                idx: 0,
+                macro_name: f.macro_name.clone(),
+                file: None,
+                line_override: None,
+            });
         }
         let file = saved.iter().rev().find_map(|f| f.file);
-        self.frames.push(Frame { toks, idx: 0, macro_name: None, file });
+        self.frames.push(Frame { toks, idx: 0, macro_name: None, file, line_override: None });
         let mut out = Vec::new();
         while let Some(t) = self.next() {
             out.push(t);
@@ -1543,7 +1655,13 @@ impl Preprocessor {
                 }
                 Kind::MacroPaste => {
                     // a``b: glue the last token out with the next one in. A paste
-                    // that borders whitespace, or ends the body, is dropped (slang).
+                    // that borders whitespace, or ends the body, is dropped.
+                    // If `carry` is set, the token immediately preceding `` was an
+                    // empty formal argument; do not glue to an unrelated earlier token.
+                    if carry.is_some() {
+                        i += 1;
+                        continue;
+                    }
                     if t.space_before || body.get(i + 1).is_none_or(|b| b.space_before) || out.is_empty() {
                         i += 1;
                         continue;
@@ -1692,11 +1810,13 @@ fn includable(p: &Path) -> bool {
 /// 1ns, as a power of ten femtoseconds.
 pub const DEFAULT_TIME_UNIT: i32 = 6;
 
-/// The unit of a `timescale spec as a power of ten femtoseconds, or why
-/// the spec is invalid.
-fn timescale_unit(spec: &str) -> Result<i32, String> {
+/// The `(unit, precision)` of a `` `timescale `` spec as powers of ten
+/// femtoseconds (`1fs = 0`, `1ps = 3`, `1ns = 6`, `1us = 9`, `1ms = 12`, `1s = 15`),
+/// or why the spec is invalid.
+pub fn timescale_spec(spec: &str) -> Result<(i32, i32), String> {
     const UNITS: &[&str] = &["fs", "ps", "ns", "us", "ms", "s"];
     let value = |s: &str| -> Option<i32> {
+        let s = s.trim();
         let digits = s.find(|c: char| !c.is_ascii_digit())?;
         let mag = match &s[..digits] {
             "1" => 0,
@@ -1704,7 +1824,7 @@ fn timescale_unit(spec: &str) -> Result<i32, String> {
             "100" => 2,
             _ => return None,
         };
-        let unit = UNITS.iter().position(|u| *u == &s[digits..])? as i32;
+        let unit = UNITS.iter().position(|u| *u == s[digits..].trim())? as i32;
         Some(unit * 3 + mag)
     };
     let Some((unit, prec)) = spec.split_once('/') else {
@@ -1712,9 +1832,25 @@ fn timescale_unit(spec: &str) -> Result<i32, String> {
     };
     match (value(unit), value(prec)) {
         (Some(u), Some(p)) if p > u => Err("`timescale precision is coarser than its unit".into()),
-        (Some(u), Some(_)) => Ok(u),
+        (Some(u), Some(p)) => Ok((u, p)),
         _ => Err(format!("invalid `timescale {spec}")),
     }
+}
+
+/// Parses a single time unit/precision literal (`1ns`, `10ps`, `100fs`, ...) into
+/// a power of ten femtoseconds (`1fs = 0`, `1ps = 3`, `1ns = 6`, `1s = 15`).
+pub fn parse_time_unit_exp(spec: &str) -> Option<i32> {
+    const UNITS: &[&str] = &["fs", "ps", "ns", "us", "ms", "s"];
+    let s = spec.trim();
+    let digits = s.find(|c: char| !c.is_ascii_digit())?;
+    let mag = match &s[..digits] {
+        "1" => 0,
+        "10" => 1,
+        "100" => 2,
+        _ => return None,
+    };
+    let unit = UNITS.iter().position(|u| *u == s[digits..].trim())? as i32;
+    Some(unit * 3 + mag)
 }
 
 fn is_directive_name(s: &str) -> bool {

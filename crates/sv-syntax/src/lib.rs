@@ -47,7 +47,10 @@ pub use exprs::canonical_exprs;
 pub use kinds::SyntaxKind;
 pub use outline::{outline, OutlineEntry};
 pub use sv_lexer::{EditionDescriptor, EditionPolicy, KeywordVersion, Kind as TokenKind, LrmFeature};
-pub use sv_preprocessor::{overlay, CondEvent, CondKind, IncludeEdge, MacroArg, MacroDef, MacroUse, Options, Origin};
+pub use sv_preprocessor::{
+    overlay, parse_time_unit_exp, CondEvent, CondKind, IncludeEdge, MacroArg, MacroDef, MacroUse, Options, Origin,
+    DEFAULT_TIME_UNIT,
+};
 /// A built-in data type keyword (`int`, `bit`, `string`, ...).
 pub fn is_builtin_type(s: &str) -> bool {
     grammar::BUILTIN_TYPES.contains(&s)
@@ -69,16 +72,29 @@ pub fn parse_files(paths: &[impl AsRef<Path>], opts: Options) -> Vec<Tree> {
 }
 
 /// Parses each file as a strictly isolated IEEE 1800 §3.12.1 compilation unit
-/// (`--separate-units`): macros and directives in one file do not carry into
-/// subsequent files.
+/// (`-sfcu` / `--separate-units`): macros, directives, and `$unit` declarations
+/// in one file do not carry into subsequent files.
 pub fn parse_files_isolated(paths: &[impl AsRef<Path>], opts: Options) -> Vec<Tree> {
-    paths.iter().map(|p| parse_file(p.as_ref(), opts.clone())).collect()
+    paths
+        .iter()
+        .map(|p| {
+            let mut tree = parse_file(p.as_ref(), opts.clone());
+            tree.isolated_unit = true;
+            tree
+        })
+        .collect()
 }
 
-/// Parses files in order as one compilation unit and one tree (slang's
-/// `--single-unit`): `$unit` declarations are shared too.
+/// Parses files in order as one multi-file compilation unit and one tree
+/// (`-mfcu` / `--single-unit`): macros and `$unit` declarations are shared.
 pub fn parse_unit(paths: &[impl AsRef<Path>], opts: Options) -> Tree {
     parse_output(sv_preprocessor::Preprocessor::new(opts).run_files(paths))
+}
+
+/// Parses in-memory `(name, text)` sources as one multi-file compilation unit
+/// (`-mfcu` / `--single-unit`): macros and `$unit` declarations are shared.
+pub fn parse_sources_unit(inputs: &[(&str, &str)], opts: Options) -> Tree {
+    parse_output(sv_preprocessor::Preprocessor::new(opts).run_sources(inputs))
 }
 
 /// Preprocesses and parses `src` as if read from a file called `name`.
@@ -110,8 +126,12 @@ pub fn parse_output(out: sv_preprocessor::Output) -> Tree {
         conditionals: out.conditionals,
         skipped: out.skipped,
         timescales: out.timescales,
+        timescale_specs: out.timescale_specs,
+        default_nettypes: out.default_nettypes,
+        line_directives: out.line_directives,
         celldefines: out.celldefines,
         mains: out.mains,
+        isolated_unit: false,
         library: false,
         library_name: None,
         spans: Vec::new(),

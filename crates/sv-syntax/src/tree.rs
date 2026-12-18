@@ -99,10 +99,20 @@ pub struct Tree {
     pub skipped: Vec<(u32, u32, u32)>,
     /// `timescale units by token index (see `sv_preprocessor::Output`).
     pub timescales: Vec<(u32, i32)>,
+    /// Active `` `timescale `` `(unit, precision)` pairs by token index (`None` when unset or after `` `resetall ``).
+    pub timescale_specs: Vec<(u32, Option<(i32, i32)>)>,
+    /// Active `` `default_nettype `` value by token index.
+    pub default_nettypes: Vec<(u32, Arc<str>)>,
+    /// Recorded `` `line `` directives `(tok_idx, line_number, filename, level)`.
+    pub line_directives: Vec<(u32, u32, Arc<str>, u8)>,
     /// `` `celldefine `` / `` `endcelldefine `` state transitions by token index.
     pub celldefines: Vec<(u32, bool)>,
     /// The files read as compilation inputs (not included), in order.
     pub mains: Vec<u32>,
+    /// When `true`, this tree was compiled as an isolated per-file compilation unit
+    /// (`-sfcu` / `--separate-units`), so its `$unit` declarations are isolated from
+    /// other trees in the compilation.
+    pub isolated_unit: bool,
     /// Read from a library (`-v` file or `-y` directory) to resolve an
     /// instance, not given as a source: its modules are never tops and
     /// linters report nothing in it.

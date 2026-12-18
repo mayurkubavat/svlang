@@ -26,6 +26,13 @@
 
 namespace sv::query {
 
+/// IEEE 1800-2023 §3.12.1 compilation-unit grouping mode (`-mfcu` vs `-sfcu`).
+enum class CompilationUnitMode : uint8_t {
+  kDefault = 0,
+  kMultiFile = 1,   ///< `-mfcu` / `--single-unit`: shared preprocessor and `$unit`.
+  kSingleFile = 2,  ///< `-sfcu` / `--separate-units`: per-file isolated preprocessor and `$unit`.
+};
+
 /// Structured result of parsing simulator CLI arguments or `-f` / `-F` filelists.
 struct FilelistResult {
   std::vector<std::string> files;
@@ -38,6 +45,7 @@ struct FilelistResult {
   std::vector<std::pair<std::string, std::string>> param_overrides;
   std::vector<std::string> top_modules;
   std::optional<std::string> timescale;
+  CompilationUnitMode compilation_unit_mode = CompilationUnitMode::kDefault;
   bool enable_uvm = false;
   std::vector<std::string> visited_filelists;
   std::vector<Diagnostic> diagnostics;

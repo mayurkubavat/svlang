@@ -718,6 +718,23 @@ using namespace sv::syntax;
               .pass_stmt = CloneStmt(n.pass_stmt.get()),
               .fail_stmt = CloneStmt(n.fail_stmt.get()),
           };
+        } else if constexpr (std::is_same_v<T, ExpectStmt>) {
+          return ExpectStmt{
+              .prop = n.prop != nullptr ? std::make_unique<SvaPropertyExpr>() : nullptr,
+              .pass_stmt = CloneStmt(n.pass_stmt.get()),
+              .fail_stmt = CloneStmt(n.fail_stmt.get()),
+          };
+        } else if constexpr (std::is_same_v<T, CheckerInstStmt>) {
+          std::vector<std::pair<std::string, ExprPtr>> conns;
+          conns.reserve(n.port_conns.size());
+          for (const auto& [pname, pe] : n.port_conns) {
+            conns.emplace_back(pname, CloneExpr(pe.get()));
+          }
+          return CheckerInstStmt{
+              .checker_name = n.checker_name,
+              .inst_name = n.inst_name,
+              .port_conns = std::move(conns),
+          };
         } else if constexpr (std::is_same_v<T, TriggerStmt>) {
           return TriggerStmt{
               .non_blocking = n.non_blocking,

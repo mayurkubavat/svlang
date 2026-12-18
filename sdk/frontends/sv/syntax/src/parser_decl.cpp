@@ -520,7 +520,17 @@ Status Parser::ParseConnList(std::vector<NamedConn>& out) {
             SV_ASSIGN_OR_RETURN(expr, ParseExpr());
           }
         } else {
-          SV_ASSIGN_OR_RETURN(expr, ParseExpr());
+          // IEEE 1800-2023 §17.2/§17.3 checker `event` port actual: `.clk(posedge clk [iff en])`.
+          if (Match(TokenKind::kKwPosedge) || Match(TokenKind::kKwNegedge) ||
+              Match(TokenKind::kKwEdge)) {
+            SV_ASSIGN_OR_RETURN(expr, ParseExpr());
+            if (Match(TokenKind::kKwIff)) {
+              SV_ASSIGN_OR_RETURN(ExprPtr iff_e, ParseExpr());
+              (void)iff_e;
+            }
+          } else {
+            SV_ASSIGN_OR_RETURN(expr, ParseExpr());
+          }
         }
         SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
       }
@@ -542,6 +552,15 @@ Status Parser::ParseConnList(std::vector<NamedConn>& out) {
         SV_ASSIGN_OR_RETURN(ExprPtr expr, ParseExpr());
         out.push_back(NamedConn{.is_wildcard = false, .port_name = {}, .expr = std::move(expr)});
       }
+    } else if (Match(TokenKind::kKwPosedge) || Match(TokenKind::kKwNegedge) ||
+               Match(TokenKind::kKwEdge)) {
+      // IEEE 1800-2023 §17.2/§17.3 positional checker `event` port actual: `chk u(posedge clk)`.
+      SV_ASSIGN_OR_RETURN(ExprPtr expr, ParseExpr());
+      if (Match(TokenKind::kKwIff)) {
+        SV_ASSIGN_OR_RETURN(ExprPtr iff_e, ParseExpr());
+        (void)iff_e;
+      }
+      out.push_back(NamedConn{.is_wildcard = false, .port_name = {}, .expr = std::move(expr)});
     } else {
       SV_ASSIGN_OR_RETURN(ExprPtr expr, ParseExpr());
       out.push_back(NamedConn{.is_wildcard = false, .port_name = {}, .expr = std::move(expr)});

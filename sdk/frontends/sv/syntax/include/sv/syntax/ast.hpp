@@ -348,6 +348,7 @@ struct NewExpr {
   CompactVector<std::string> arg_names;  ///< Parallel to `args`; non-empty for `new(.field(val))`.
   CompactString class_scope;  ///< Non-empty for IEEE 1800-2023 §8.8 `D::new(...)` (target class).
   CompactVector<ScopeSegment> scope_chain;  ///< Full `pkg::D#(T)::new(...)` scope chain.
+  bool is_shallow_copy = false;             ///< True for IEEE 1800-2023 §8.12 `new src`.
 };
 
 /// Explicit data-type argument expression (e.g. `$bits(byte)`, `$bits(logic [15:0])`).
@@ -622,11 +623,28 @@ struct ImmediateAssertStmt {
   DeferKind defer_kind = DeferKind::kImmediate;
 };
 
+struct SvaPropertyExpr;
+
+/// IEEE 1800-2023 §16.17 procedural `expect (property_spec) [pass_stmt] [else fail_stmt]`.
+struct ExpectStmt {
+  std::unique_ptr<SvaPropertyExpr> prop;
+  StmtPtr pass_stmt;
+  StmtPtr fail_stmt;
+};
+
+/// IEEE 1800-2023 §17.3 procedural `checker` instantiation inside a loop or procedural block.
+struct CheckerInstStmt {
+  std::string checker_name;
+  std::string inst_name;
+  std::vector<std::pair<std::string, ExprPtr>> port_conns;
+};
+
 using StmtVariant =
     std::variant<EmptyStmt, BlockStmt, ForkStmt, AssignStmt, ForceReleaseStmt, ExprStmt, IfStmt,
                  CaseStmt, ForStmt, ForeachStmt, WhileStmt, RepeatStmt, ForeverStmt, DelayStmt,
                  EventCtrlStmt, WaitStmt, WaitOrderStmt, DisableStmt, TriggerStmt, CycleDelayStmt,
-                 ReturnStmt, BreakStmt, ContinueStmt, ImmediateAssertStmt>;
+                 ReturnStmt, BreakStmt, ContinueStmt, ImmediateAssertStmt, ExpectStmt,
+                 CheckerInstStmt>;
 
 struct Stmt {
   StmtVariant node;
@@ -752,6 +770,7 @@ struct SubprogramDecl {
   bool is_pure = false;
   bool is_local = false;
   bool is_protected = false;
+  bool is_let = false;                ///< True for IEEE 1800-2023 §11.12 `let` declarations.
   bool has_default_ctor_arg = false;  ///< True for IEEE 1800-2023 §8.17 `function new(default);`.
   OverrideSpecifiers override_specs{};
   DataType return_type;
@@ -1319,6 +1338,12 @@ struct ModuleDecl {
   bool is_extern = false;    ///< True for IEEE 1800-2023 §23.2.1 `extern module/interface/program`.
   bool is_cell = false;      ///< True when declared inside IEEE 1800-2023 §22.10 `` `celldefine ``.
   std::string library_name;  ///< Optional IEEE 1800-2023 §33 logical library name (empty = "work").
+  /// Resolved IEEE 1800-2023 §3.14.2 / §22.7 timescale (`timeunit`/`timeprecision` or `` `timescale
+  /// ``).
+  std::optional<Timescale> timescale;
+  /// Non-zero when loaded under `-sfcu` (`--separate-units`) to identify this module's isolated
+  /// `$unit`.
+  uint32_t compilation_unit_id = 0;
   std::string name;
   std::vector<ParamDecl> params;
   std::vector<PortDecl> ports;
@@ -1342,11 +1367,16 @@ struct PackageDecl {
 /// Top-level parsed compilation unit.
 struct CompilationUnit {
   Timescale timescale{};
+  std::optional<int32_t> unit_timeunit_exp;  ///< Compilation-unit `timeunit` exponent (if any).
+  std::optional<int32_t>
+      unit_timeprecision_exp;            ///< Compilation-unit `timeprecision` exponent (if any).
   std::string default_nettype = "wire";  ///< Active IEEE 1800 §22.8 `` `default_nettype ``.
   std::vector<PackageDecl> packages;
   std::vector<ModuleDecl> modules;     ///< Includes `module`, `interface`, and `program`.
   std::vector<ModuleItem> unit_items;  ///< `$unit` typedefs, classes, imports, DPI decls.
-  std::vector<ConfigDecl> configs;     ///< Clause 33 `config ... endconfig` declarations.
+  /// Per-file isolated `$unit` items when loaded under `-sfcu` (`compilation_unit_id = idx + 1`).
+  std::vector<std::vector<ModuleItem>> isolated_unit_items;
+  std::vector<ConfigDecl> configs;  ///< Clause 33 `config ... endconfig` declarations.
 };
 
 }  // namespace sv::syntax

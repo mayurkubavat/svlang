@@ -260,6 +260,7 @@ Status Parser::ParseLetDecl(std::vector<ModuleItem>& items) {
   SubprogramDecl sub;
   sub.is_task = false;
   sub.is_automatic = true;
+  sub.is_let = true;
   sub.name = std::move(name);
   sub.loc = loc;
   sub.return_type.kind = BaseTypeKind::kLogic;

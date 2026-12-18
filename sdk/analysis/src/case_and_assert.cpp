@@ -51,6 +51,7 @@ using syntax::CaseKind;
 using syntax::CaseQualifier;
 using syntax::CaseStmt;
 using syntax::CastExpr;
+using syntax::CheckerInstStmt;
 using syntax::ClockingDecl;
 using syntax::CompactOptional;
 using syntax::ConcatExpr;
@@ -66,6 +67,7 @@ using syntax::EmptyStmt;
 using syntax::EventControl;
 using syntax::EventCtrlStmt;
 using syntax::EventTerm;
+using syntax::ExpectStmt;
 using syntax::Expr;
 using syntax::ExprPtr;
 using syntax::ExprStmt;
@@ -1917,6 +1919,15 @@ void WalkStmt(const Stmt* stmt, InstanceContext& ctx) {
           }
           WalkStmt(node.pass_stmt.get(), ctx);
           WalkStmt(node.fail_stmt.get(), ctx);
+        } else if constexpr (std::is_same_v<T, ExpectStmt>) {
+          WalkStmt(node.pass_stmt.get(), ctx);
+          WalkStmt(node.fail_stmt.get(), ctx);
+        } else if constexpr (std::is_same_v<T, CheckerInstStmt>) {
+          if (run_cmp) {
+            for (const auto& [_, pe] : node.port_conns) {
+              WalkExprForCompare(pe.get(), ctx);
+            }
+          }
         } else if constexpr (std::is_same_v<T, TriggerStmt>) {
           if (run_cmp) {
             WalkExprForCompare(node.delay.get(), ctx);

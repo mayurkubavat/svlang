@@ -185,6 +185,23 @@ pub enum RtlType {
         /// otherwise aligned by index with `fields`).
         defaults: Vec<Option<FieldDefault>>,
     },
+    /// IEEE 1800-2023 §7.3.2 `union tagged [packed] [signed] { ... }`.
+    TaggedUnion {
+        /// Optional typedef name.
+        name: Option<String>,
+        /// `true` for `union tagged packed`, `false` for unpacked `union tagged`.
+        packed: bool,
+        /// Signedness (only meaningful when `packed == true`).
+        signed: bool,
+        /// `true` if any member is 4-state.
+        four_state: bool,
+        /// Number of tag bits (`ceil(log2(fields.len()))`, `0` when `<= 1` member).
+        tag_width: u32,
+        /// Total packed bit width (`tag_width + max_member_width`) when `packed == true`.
+        width: Option<u32>,
+        /// Members in declaration order (tag index = position in `fields`).
+        fields: Vec<(String, RtlType)>,
+    },
     /// Interface port or handle (`bus` or `bus.master`).
     Interface {
         /// Interface definition name.
@@ -209,6 +226,7 @@ impl RtlType {
             | RtlType::PackedUnion { width, .. }
             | RtlType::PackedArray { width, .. }
             | RtlType::Enum { width, .. } => Some(*width),
+            RtlType::TaggedUnion { width, .. } => *width,
             _ => None,
         }
     }
@@ -220,7 +238,8 @@ impl RtlType {
             | RtlType::PackedStruct { signed, .. }
             | RtlType::PackedUnion { signed, .. }
             | RtlType::PackedArray { signed, .. }
-            | RtlType::Enum { signed, .. } => *signed,
+            | RtlType::Enum { signed, .. }
+            | RtlType::TaggedUnion { signed, .. } => *signed,
             _ => false,
         }
     }
@@ -232,7 +251,8 @@ impl RtlType {
             | RtlType::PackedStruct { four_state, .. }
             | RtlType::PackedUnion { four_state, .. }
             | RtlType::PackedArray { four_state, .. }
-            | RtlType::Enum { four_state, .. } => *four_state,
+            | RtlType::Enum { four_state, .. }
+            | RtlType::TaggedUnion { four_state, .. } => *four_state,
             RtlType::UnpackedArray { elem, .. } => elem.is_four_state(),
             RtlType::UnpackedStruct { fields, .. } => fields.iter().any(|(_, t)| t.is_four_state()),
             _ => false,
@@ -282,6 +302,15 @@ impl RtlType {
                 fields.iter().find(|f| f.name == name)
             }
             _ => None,
+        }
+    }
+
+    /// Looks up a member `(tag_index, &RtlType)` in a [`RtlType::TaggedUnion`].
+    pub fn tagged_member(&self, name: &str) -> Option<(usize, &RtlType)> {
+        if let RtlType::TaggedUnion { fields, .. } = self {
+            fields.iter().enumerate().find(|(_, (n, _))| n == name).map(|(i, (_, t))| (i, t))
+        } else {
+            None
         }
     }
 
@@ -562,6 +591,28 @@ pub struct PackageScope {
     pub array_params: Vec<(String, RtlType, usize, NodeId)>,
 }
 
+/// Resolved IEEE 1800-2023 §3.14.2 / §22.7 time unit and precision, encoded as
+/// powers of ten femtoseconds (`1fs = 0`, `1ps = 3`, `1ns = 6`, `1us = 9`, `1ms = 12`, `1s = 15`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Timescale {
+    /// Time unit as a power of ten femtoseconds (`1ns = 6`).
+    pub unit: i32,
+    /// Time precision as a power of ten femtoseconds (`1ps = 3`).
+    pub precision: i32,
+}
+
+impl Timescale {
+    /// Time unit as a base-10 exponent of seconds (`1s = 0`, `1ns = -9`, `1ps = -12`, `1fs = -15`).
+    pub const fn unit_exp_s(self) -> i32 {
+        self.unit - 15
+    }
+
+    /// Time precision as a base-10 exponent of seconds (`1s = 0`, `1ns = -9`, `1ps = -12`, `1fs = -15`).
+    pub const fn precision_exp_s(self) -> i32 {
+        self.precision - 15
+    }
+}
+
 /// One elaborated module, interface, or program instance in [`ElaboratedDesign`].
 #[derive(Clone, Debug)]
 pub struct Instance {
@@ -595,6 +646,9 @@ pub struct Instance {
     pub checker_untyped: Vec<(String, CheckerUntypedBinding)>,
     /// Definition CST `(tree, node)`.
     pub def_node: (usize, NodeId),
+    /// Resolved IEEE 1800-2023 §3.14.2 / §22.7 `(timeunit, timeprecision)` for this instance's
+    /// design element, when specified via `timeunit`/`timeprecision` or `` `timescale ``.
+    pub timescale: Option<Timescale>,
     /// Elaborated value parameters in declaration order.
     pub params: Vec<(String, Option<CVal>)>,
     /// Elaborated type-parameter names mapped to their resolved [`RtlType`].
@@ -737,6 +791,12 @@ pub struct ElaboratedDesign {
     pub packages: BTreeMap<String, PackageScope>,
     /// Compilation-unit `$unit` scope (constants, typedefs, subroutines, imports).
     pub unit_scope: PackageScope,
+    /// Per-tree isolated `$unit` scopes when compiled in `-sfcu` / `--separate-units` mode
+    /// (indexed by CST tree index; empty when sharing a single `$unit` scope).
+    pub unit_scopes: Vec<PackageScope>,
+    /// Global minimum time precision across all elaborated design elements and compilation-unit
+    /// timescale specifications, as a power of ten femtoseconds (`1fs = 0`, `1ps = 3`, `1ns = 6`).
+    pub global_time_precision: Option<i32>,
     /// User-defined primitive (`primitive ... endprimitive`) definitions keyed by name.
     pub udps: FxMap<String, UdpDef>,
     /// Fast lookup from full instance path (`"top.u0"`) to [`InstanceId`].
@@ -767,6 +827,12 @@ impl ElaboratedDesign {
     /// Resolved port bindings recorded for child instance `id` (empty for top-level instances).
     pub fn port_bindings(&self, id: InstanceId) -> &[PortBinding] {
         self.port_bindings.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns the `$unit` [`PackageScope`] visible to CST tree `tree_idx`
+    /// (per-tree isolated scope under `-sfcu`, otherwise the shared [`Self::unit_scope`]).
+    pub fn unit_scope_for(&self, tree_idx: usize) -> &PackageScope {
+        self.unit_scopes.get(tree_idx).unwrap_or(&self.unit_scope)
     }
 
     /// Borrows a [`Symbol`] by [`SymbolId`].
@@ -941,10 +1007,14 @@ impl ElaboratedDesign {
                 None => "",
             };
         }
-        if let Some(res) = self.resolve_scoped_const("$unit", ident) {
-            return Some(res);
+        let unit_sc = self.unit_scope_for(inst.def_node.0);
+        if let Some((_, v, ty, _)) = unit_sc.params.iter().find(|(n, _, _, _)| n == ident) {
+            return Some((v, ty));
         }
-        for (pkg, item) in &self.unit_scope.imports {
+        if let Some((_, v, ty)) = unit_sc.enum_consts.iter().find(|(n, _, _)| n == ident) {
+            return Some((v, ty));
+        }
+        for (pkg, item) in &unit_sc.imports {
             if item.as_deref().is_none_or(|x| x == ident) {
                 if let Some(res) = self.resolve_scoped_const(pkg, ident) {
                     return Some(res);
@@ -962,11 +1032,12 @@ impl ElaboratedDesign {
         pkg: Option<&str>,
         name: &str,
     ) -> Option<&RtlType> {
+        let inst = self.instance(inst_id);
+        let unit_sc = self.unit_scope_for(inst.def_node.0);
         if let Some(pkg_name) = pkg {
-            let p = if pkg_name == "$unit" { &self.unit_scope } else { self.packages.get(pkg_name)? };
+            let p = if pkg_name == "$unit" { unit_sc } else { self.packages.get(pkg_name)? };
             return p.typedefs.iter().find(|(n, _)| n == name).map(|(_, ty)| ty);
         }
-        let inst = self.instance(inst_id);
         if let Some(ty) = inst.resolve_typedef(scope_prefix, name) {
             return Some(ty);
         }
@@ -989,10 +1060,10 @@ impl ElaboratedDesign {
                 None => "",
             };
         }
-        if let Some((_, ty)) = self.unit_scope.typedefs.iter().find(|(n, _)| n == name) {
+        if let Some((_, ty)) = unit_sc.typedefs.iter().find(|(n, _)| n == name) {
             return Some(ty);
         }
-        for (imp_pkg, item) in &self.unit_scope.imports {
+        for (imp_pkg, item) in &unit_sc.imports {
             if item.as_deref().is_none_or(|x| x == name) {
                 if let Some(p) = self.packages.get(imp_pkg) {
                     if let Some((_, ty)) = p.typedefs.iter().find(|(n, _)| n == name) {
@@ -1018,14 +1089,15 @@ impl ElaboratedDesign {
         name: &str,
     ) -> Option<(ElabItemKind, usize, NodeId, Option<InstanceId>, String)> {
         let is_sub = |k: ElabItemKind| matches!(k, ElabItemKind::FunctionDecl | ElabItemKind::TaskDecl);
+        let inst = self.instance(inst_id);
+        let unit_sc = self.unit_scope_for(inst.def_node.0);
         if let Some(pkg_name) = pkg {
-            let p = if pkg_name == "$unit" { &self.unit_scope } else { self.packages.get(pkg_name)? };
+            let p = if pkg_name == "$unit" { unit_sc } else { self.packages.get(pkg_name)? };
             if let Some((_, k, t, n, _)) = p.subroutines.iter().find(|(nm, k, _, _, _)| is_sub(*k) && nm == name) {
                 return Some((*k, *t, *n, None, String::new()));
             }
             return None;
         }
-        let inst = self.instance(inst_id);
         let mut prefix = scope_prefix;
         loop {
             if let Some((sp, _, k, t, n)) = inst.subroutines.iter().find(|(sp, nm, _, _, _)| sp == prefix && nm == name)
@@ -1051,12 +1123,10 @@ impl ElaboratedDesign {
                 None => "",
             };
         }
-        if let Some((_, k, t, n, _)) =
-            self.unit_scope.subroutines.iter().find(|(nm, k, _, _, _)| is_sub(*k) && nm == name)
-        {
+        if let Some((_, k, t, n, _)) = unit_sc.subroutines.iter().find(|(nm, k, _, _, _)| is_sub(*k) && nm == name) {
             return Some((*k, *t, *n, None, String::new()));
         }
-        for (imp_pkg, imp_item) in &self.unit_scope.imports {
+        for (imp_pkg, imp_item) in &unit_sc.imports {
             if imp_item.as_deref().is_none_or(|x| x == name) {
                 if let Some(p) = self.packages.get(imp_pkg) {
                     if let Some((_, k, t, n, _)) =

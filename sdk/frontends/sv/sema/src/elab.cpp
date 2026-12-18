@@ -142,6 +142,43 @@ class Elaborator {
       }
     }
 
+    // Build per-file isolated `$unit` scopes when loaded under `-sfcu` (`--separate-units`).
+    isolated_unit_scopes_.clear();
+    isolated_unit_scopes_.reserve(unit_.isolated_unit_items.size());
+    for (const std::vector<ModuleItem>& file_items : unit_.isolated_unit_items) {
+      ScopeEnv iso_env;
+      for (const ModuleItem& item : file_items) {
+        if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {
+          if (auto rt = ResolveType(td->type, iso_env); rt.has_value()) {
+            if (td->is_nettype) {
+              rt->is_user_nettype = true;
+              rt->user_nettype_name = td->name;
+              rt->net_kind = NetKind::kUserDefined;
+              rt->nettype_resolve_fn = td->nettype_resolve_fn;
+              rt->nettype_resolve_pkg = td->nettype_resolve_pkg;
+            }
+            for (const auto& [ename, eval] : rt->enum_members) {
+              iso_env.enums.insert_or_assign(ename, eval);
+            }
+            iso_env.typedefs.insert_or_assign(td->name, std::move(*rt));
+          }
+        } else if (const auto* p = std::get_if<ParamDecl>(&item.node); p != nullptr) {
+          if (p->default_value != nullptr || p->is_type_param) {
+            (void)detail::BindParamDeclElab(
+                *p, iso_env, nullptr, pkg_envs_,
+                [this, &iso_env](const DataType& dt) { return ResolveType(dt, iso_env); });
+          }
+        } else if (const auto* imp = std::get_if<ImportDecl>(&item.node); imp != nullptr) {
+          (void)ApplyImport(*imp, iso_env);
+        } else if (const auto* sub = std::get_if<SubprogramDecl>(&item.node); sub != nullptr) {
+          if (!sub->is_task) {
+            iso_env.functions.insert_or_assign(sub->name, sub);
+          }
+        }
+      }
+      isolated_unit_scopes_.push_back(std::move(iso_env));
+    }
+
     for (const ModuleDecl& mod : unit_.modules) {
       const std::string lib = mod.library_name.empty() ? "work" : mod.library_name;
       const std::string lkey = lib + '\0' + mod.name;
@@ -396,6 +433,30 @@ class Elaborator {
           root, emit_conformance_err, emit_conformance_warn, unit_.default_nettype,
           emit_conformance_coded));
     }
+    // Compute global minimum time precision across all elaborated instances and compilation-unit
+    // timescale declarations (IEEE 1800-2023 §3.14.2.3 / §22.7).
+    auto record_prec = [&](int32_t prec_exp) {
+      if (!design.global_time_precision.has_value() || prec_exp < *design.global_time_precision) {
+        design.global_time_precision = prec_exp;
+      }
+    };
+    if (unit_.unit_timeprecision_exp.has_value()) {
+      record_prec(*unit_.unit_timeprecision_exp);
+    } else if (unit_.unit_timeunit_exp.has_value()) {
+      record_prec(*unit_.unit_timeunit_exp);
+    }
+    auto scan_inst_prec = [&](const ElaboratedInstance& inst, auto& self) -> void {
+      if (inst.timescale.has_value()) {
+        record_prec(inst.timescale->precision_exp);
+      }
+      for (const ElaboratedInstance& ch : inst.children) {
+        self(ch, self);
+      }
+    };
+    for (const ElaboratedInstance& root : design.roots) {
+      scan_inst_prec(root, scan_inst_prec);
+    }
+
     detail::DiscoverParameterizedVifClassSpecs(unit_, modules_, unit_scope_, pkg_envs_,
                                                class_specializations_);
     detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, unit_scope_, class_specializations_);
@@ -837,12 +898,16 @@ class Elaborator {
       const std::unordered_map<std::string, ResolvedType>* type_overrides,
       const std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>*
           aggregate_overrides) {
-    ScopeEnv env = unit_scope_;
+    ScopeEnv env =
+        (mod.compilation_unit_id != 0 && mod.compilation_unit_id <= isolated_unit_scopes_.size())
+            ? isolated_unit_scopes_[mod.compilation_unit_id - 1u]
+            : unit_scope_;
     CanonicalInstanceBody out;
     out.module_name = mod.name;
     out.library_name = mod.library_name.empty() ? "work" : mod.library_name;
     out.is_cell = mod.is_cell;
     out.is_interface = mod.is_interface;
+    out.timescale = mod.timescale;
     out.decl = &mod;
     out.loc = mod.loc;
 
@@ -1997,7 +2062,8 @@ class Elaborator {
             if (node.body != nullptr)
               ScanStmtClassSpecs(*node.body, env);
           } else if constexpr (std::is_same_v<T, WaitOrderStmt> ||
-                               std::is_same_v<T, ImmediateAssertStmt>) {
+                               std::is_same_v<T, ImmediateAssertStmt> ||
+                               std::is_same_v<T, ExpectStmt>) {
             if (node.pass_stmt != nullptr)
               ScanStmtClassSpecs(*node.pass_stmt, env);
             if (node.fail_stmt != nullptr)
@@ -2419,7 +2485,7 @@ class Elaborator {
                                std::is_same_v<T, CycleDelayStmt> || std::is_same_v<T, WaitStmt>) {
             SV_RETURN_IF_ERROR(ValidateStmtSemantics(node.body.get(), const_vars, ro_loop_vars));
           } else if constexpr (std::is_same_v<T, ImmediateAssertStmt> ||
-                               std::is_same_v<T, WaitOrderStmt>) {
+                               std::is_same_v<T, WaitOrderStmt> || std::is_same_v<T, ExpectStmt>) {
             SV_RETURN_IF_ERROR(
                 ValidateStmtSemantics(node.pass_stmt.get(), const_vars, ro_loop_vars));
             SV_RETURN_IF_ERROR(
@@ -3249,6 +3315,7 @@ class Elaborator {
   const CompilationUnit& unit_;
   const ElaborateOptions& opts_;
   ScopeEnv unit_scope_;
+  std::vector<ScopeEnv> isolated_unit_scopes_;
   std::unordered_map<std::string, const PackageDecl*> packages_;
   std::unordered_map<std::string, ScopeEnv> pkg_envs_;
   std::unordered_map<std::string, const ModuleDecl*> modules_;

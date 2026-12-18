@@ -21,7 +21,7 @@ pub use cval::{BitState, CVal};
 pub use elab_ir::{
     ArrayPortMode, ArrayPortSlice, ElabItem, ElabItemKind, ElaboratedDesign, FieldDefault, Instance, InstanceId,
     PackageScope, PackedField, PortBinding, PortConn, PortDir, RtlType, ScopeNode, ScopeSignal, Symbol, SymbolId,
-    SymbolKind,
+    SymbolKind, Timescale,
 };
 pub use loc::{Loc, Locator, SourceSpan};
 pub use type_info::TypeInfo;

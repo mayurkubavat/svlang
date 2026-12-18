@@ -162,18 +162,34 @@ impl Driver {
         self
     }
 
-    /// Compiles all file inputs as a single compilation unit (`$unit` shared),
-    /// matching `slang --single-unit`.
+    /// Compiles all inputs as a single multi-file compilation unit (`-mfcu` / `--single-unit`,
+    /// IEEE 1800-2023 §3.12.1: shared preprocessor and `$unit`).
     pub fn single_unit(mut self, enabled: bool) -> Self {
         self.single_unit = enabled;
+        if enabled {
+            self.separate_units = false;
+        }
         self
     }
 
-    /// Compiles each file input with an isolated preprocessor state (`--separate-units`,
-    /// IEEE 1800-2023 §3.12.1 separate compilation units).
+    /// Compiles each file input as an isolated single-file compilation unit (`-sfcu` /
+    /// `--separate-units`, IEEE 1800-2023 §3.12.1: isolated preprocessor and `$unit`).
     pub fn separate_units(mut self, enabled: bool) -> Self {
         self.separate_units = enabled;
+        if enabled {
+            self.single_unit = false;
+        }
         self
+    }
+
+    /// Shorthand for [`Self::single_unit(true)`] (`-mfcu`, IEEE 1800-2023 §3.12.1).
+    pub fn mfcu(self) -> Self {
+        self.single_unit(true)
+    }
+
+    /// Shorthand for [`Self::separate_units(true)`] (`-sfcu`, IEEE 1800-2023 §3.12.1).
+    pub fn sfcu(self) -> Self {
+        self.separate_units(true)
     }
 
     /// Enables VCS/Vera wildcard equality operators (`=?=` and `!?=`).
@@ -245,19 +261,19 @@ impl Driver {
         S: AsRef<str>,
     {
         let raw: Vec<String> = args.into_iter().map(|a| a.as_ref().to_string()).collect();
-        if raw.iter().any(|a| a == "--single-unit") {
-            self.single_unit = true;
-        }
-        if raw.iter().any(|a| a == "--separate-units") {
-            self.separate_units = true;
-        }
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-        let list = FileList::read_args(
-            raw.iter().map(String::as_str).filter(|&a| a != "--single-unit" && a != "--separate-units"),
-            &cwd,
-            self.dialect,
-            &source::ProcessEnv,
-        );
+        let list = FileList::read_args(raw.iter().map(String::as_str), &cwd, self.dialect, &source::ProcessEnv);
+        match list.compilation_unit {
+            Some(source::CompilationUnitMode::MultiFile) => {
+                self.single_unit = true;
+                self.separate_units = false;
+            }
+            Some(source::CompilationUnitMode::SingleFile) => {
+                self.separate_units = true;
+                self.single_unit = false;
+            }
+            None => {}
+        }
         if let Some(o) = list.ignored.iter().find(|o| o.value.starts_with("--")) {
             return Err(Error(format!("unknown command line argument '{}'", o.value)));
         }
@@ -355,6 +371,40 @@ impl Driver {
             } else {
                 syntax::parse_files(&paths, opts.clone())
             }
+        } else if self.single_unit {
+            let mut pp = preprocessor::Preprocessor::new(opts.clone());
+            let mut all = preprocessor::Output::default();
+            for u in &self.inputs {
+                let mut out = match u {
+                    InputUnit::File(f) => {
+                        if syntax::overlay::get(f).is_none() {
+                            let regular = std::fs::metadata(f).is_ok_and(|m| m.is_file());
+                            if !regular || std::fs::File::open(f).is_err() {
+                                return Err(Error(format!("could not read the sources: {}", f.display())));
+                            }
+                        }
+                        pp.run_file(f)
+                    }
+                    InputUnit::Memory { name, text } => pp.run_source(text, name),
+                };
+                let base = all.tokens.len() as u32;
+                all.tokens.append(&mut out.tokens);
+                all.diagnostics.append(&mut out.diagnostics);
+                all.macro_uses.append(&mut out.macro_uses);
+                all.macro_defs.append(&mut out.macro_defs);
+                all.includes.append(&mut out.includes);
+                all.conditionals.append(&mut out.conditionals);
+                all.skipped.append(&mut out.skipped);
+                all.mains.append(&mut out.mains);
+                all.timescales.extend(out.timescales.into_iter().map(|(t, u)| (t + base, u)));
+                all.timescale_specs.extend(out.timescale_specs.into_iter().map(|(t, s)| (t + base, s)));
+                all.default_nettypes.extend(out.default_nettypes.into_iter().map(|(t, d)| (t + base, d)));
+                all.line_directives.extend(out.line_directives.into_iter().map(|(t, l, f, lv)| (t + base, l, f, lv)));
+                all.celldefines.extend(out.celldefines.into_iter().map(|(t, c)| (t + base, c)));
+                all.files = out.files;
+                all.sources = out.sources;
+            }
+            vec![syntax::parse_output(all)]
         } else {
             let mut pp = preprocessor::Preprocessor::new(opts.clone());
             let mut out = Vec::with_capacity(self.inputs.len());
@@ -368,14 +418,18 @@ impl Driver {
                             }
                         }
                         if self.separate_units {
-                            out.push(syntax::parse_file(f, opts.clone()));
+                            let mut tr = syntax::parse_file(f, opts.clone());
+                            tr.isolated_unit = true;
+                            out.push(tr);
                         } else {
                             out.push(syntax::parse_output(pp.run_file(f)));
                         }
                     }
                     InputUnit::Memory { name, text } => {
                         if self.separate_units {
-                            out.push(syntax::parse_source(text, name, opts.clone()));
+                            let mut tr = syntax::parse_source(text, name, opts.clone());
+                            tr.isolated_unit = true;
+                            out.push(tr);
                         } else {
                             out.push(syntax::parse_output(pp.run_source(text, name)));
                         }

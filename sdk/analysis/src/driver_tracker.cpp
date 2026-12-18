@@ -894,6 +894,13 @@ class DriverCollector {
             ScanExprSideEffects(node.cond.get(), gen_ctx, kind, proc_id, loc);
             VisitStmt(node.pass_stmt.get(), gen_ctx, kind, proc_id, loc);
             VisitStmt(node.fail_stmt.get(), gen_ctx, kind, proc_id, loc);
+          } else if constexpr (std::is_same_v<T, syntax::ExpectStmt>) {
+            VisitStmt(node.pass_stmt.get(), gen_ctx, kind, proc_id, loc);
+            VisitStmt(node.fail_stmt.get(), gen_ctx, kind, proc_id, loc);
+          } else if constexpr (std::is_same_v<T, syntax::CheckerInstStmt>) {
+            for (const auto& [_, pe] : node.port_conns) {
+              ScanExprSideEffects(pe.get(), gen_ctx, kind, proc_id, loc);
+            }
           } else {
             // EmptyStmt, ForceReleaseStmt, DisableStmt, TriggerStmt, BreakStmt, ContinueStmt.
           }

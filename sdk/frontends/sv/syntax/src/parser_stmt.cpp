@@ -71,20 +71,19 @@ Result<StmtPtr> Parser::ParseStmt() {
   if (CheckIdentKw("expect") && Peek(1).Is(TokenKind::kLParen)) {
     Advance();  // 'expect'
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'expect'"));
-    SV_ASSIGN_OR_RETURN(SvaPropertyExpr ignored_prop, ParseSvaPropertyExpr());
-    (void)ignored_prop;
+    SV_ASSIGN_OR_RETURN(SvaPropertyExpr prop_expr, ParseSvaPropertyExpr());
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    ExpectStmt exp;
+    exp.prop = std::make_unique<SvaPropertyExpr>(std::move(prop_expr));
     if (!Check(TokenKind::kSemicolon) && !Check(TokenKind::kKwElse)) {
-      SV_ASSIGN_OR_RETURN(StmtPtr pass_s, ParseStmt());
-      (void)pass_s;
+      SV_ASSIGN_OR_RETURN(exp.pass_stmt, ParseStmt());
     } else {
       (void)Match(TokenKind::kSemicolon);
     }
     if (Match(TokenKind::kKwElse)) {
-      SV_ASSIGN_OR_RETURN(StmtPtr fail_s, ParseStmt());
-      (void)fail_s;
+      SV_ASSIGN_OR_RETURN(exp.fail_stmt, ParseStmt());
     }
-    return MakeStmt(EmptyStmt{}, start);
+    return MakeStmt(std::move(exp), start);
   }
 
   // `begin [: label] ... end`
@@ -608,6 +607,24 @@ Result<StmtPtr> Parser::ParseStmt() {
       SV_ASSIGN_OR_RETURN(ia.fail_stmt, ParseStmt());
     }
     return MakeStmt(std::move(ia), start);
+  }
+
+  // IEEE 1800-2023 §17.3 procedural checker instantiation (`chk_type inst_name (port_conns);`).
+  if (Check(TokenKind::kIdent) && LooksLikeModuleInst()) {
+    std::vector<ModuleItem> tmp_items;
+    SV_RETURN_IF_ERROR(ParseModuleInstDecl(tmp_items));
+    if (!tmp_items.empty()) {
+      if (auto* mi = std::get_if<ModuleInstDecl>(&tmp_items.front().node); mi != nullptr) {
+        CheckerInstStmt cis;
+        cis.checker_name = std::move(mi->module_type);
+        cis.inst_name = std::move(mi->inst_name);
+        for (NamedConn& pc : mi->port_conns) {
+          cis.port_conns.emplace_back(std::move(pc.port_name), std::move(pc.expr));
+        }
+        return MakeStmt(std::move(cis), start);
+      }
+    }
+    return MakeStmt(EmptyStmt{}, start);
   }
 
   // Assignment or expression statement (blocking `=`, NBA `<=`, compound `+=`, call, `i++`).

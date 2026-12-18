@@ -382,6 +382,24 @@ pub enum ExprKind {
     },
     /// Struct or array assignment pattern `'{...}`, resolved to `(optional_key, expr)` pairs.
     AssignPattern(Vec<(Option<String>, ExprId)>),
+    /// IEEE 1800-2023 §11.9 tagged union expression (`tagged Member [expr]`).
+    Tagged {
+        /// Selected tagged union member name.
+        member: String,
+        /// Tag index in the target `TaggedUnion` (`0` when self-determined without target type).
+        tag_index: usize,
+        /// Optional payload expression (`None` for `void` members).
+        value: Option<ExprId>,
+    },
+    /// IEEE 1800-2023 §12.6 pattern-matching expression (`expr matches pattern` or `lhs &&& guard`).
+    Matches {
+        /// Scrutinee expression (or LHS of `&&&`).
+        expr: ExprId,
+        /// Matched tagged union member name for `tagged Member ...` patterns, if any.
+        tagged_member: Option<String>,
+        /// Optional guard or matched constant value expression.
+        guard: Option<ExprId>,
+    },
 }
 
 /// One arena-allocated bound, typed expression node.
@@ -702,6 +720,9 @@ impl<'a> ExprBinder<'a> {
         if self.tree(tree_idx).kind(node) == SyntaxKind::AssignPattern {
             return self.bind_assign_pattern(tree_idx, node, Some(lhs_ty));
         }
+        if self.tree(tree_idx).kind(node) == SyntaxKind::TaggedExpr {
+            return self.bind_tagged(tree_idx, node, Some(lhs_ty), loc);
+        }
         if is_streaming_concat_node(self.tree(tree_idx), node) {
             return self.bind_streaming_assigned(tree_idx, node, lhs_ty, false, loc);
         }
@@ -888,6 +909,8 @@ impl<'a> ExprBinder<'a> {
             SyntaxKind::CastExpr => self.bind_cast(tree_idx, node, &kids, ctx, loc),
             SyntaxKind::CallExpr => self.bind_call(tree_idx, node, &kids, ctx, loc),
             SyntaxKind::AssignPattern => self.bind_assign_pattern(tree_idx, node, None),
+            SyntaxKind::TaggedExpr => self.bind_tagged(tree_idx, node, None, loc),
+            SyntaxKind::MatchExpr => self.bind_matches(tree_idx, node, ctx, loc),
             SyntaxKind::PostfixExpr => {
                 self.err(
                     loc,
@@ -2649,7 +2672,7 @@ impl<'a> ExprBinder<'a> {
                     );
                     return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
                 }
-                RtlType::UnpackedStruct { fields, .. } => {
+                RtlType::UnpackedStruct { fields, .. } | RtlType::TaggedUnion { fields, .. } => {
                     let Some((_, fty)) = fields.iter().find(|(n, _)| n == field).cloned() else {
                         self.err(loc, format!("unpacked struct/union has no member '{field}'"));
                         return None;
@@ -4454,6 +4477,234 @@ impl<'a> ExprBinder<'a> {
         }
     }
 
+    fn bind_tagged(&mut self, tree_idx: usize, node: NodeId, target_ty: Option<&RtlType>, loc: Loc) -> Option<ExprId> {
+        let own = Self::own_toks(self.tree(tree_idx), node);
+        let member = own.get(1).copied()?.strip_prefix('\\').unwrap_or(own[1]).to_string();
+        let payload_node = Self::expr_kids(self.tree(tree_idx), node).into_iter().next();
+        match target_ty {
+            Some(RtlType::TaggedUnion { packed, signed, four_state, tag_width, width, fields, .. }) => {
+                let Some((tag_index, (_, member_ty))) = fields.iter().enumerate().find(|(_, (n, _))| n == &member)
+                else {
+                    self.err(loc, format!("tagged union has no member '{member}'"));
+                    return None;
+                };
+                let member_ty = member_ty.clone();
+                let value = if matches!(member_ty, RtlType::Void) {
+                    if payload_node.is_some() {
+                        self.err(loc, format!("void tagged union member '{member}' cannot take a value expression"));
+                        return None;
+                    }
+                    None
+                } else {
+                    let Some(pnode) = payload_node else {
+                        self.err(loc, format!("tagged union member '{member}' requires a value expression"));
+                        return None;
+                    };
+                    Some(self.bind_assigned(tree_idx, pnode, &member_ty)?)
+                };
+                let cval = if *packed {
+                    let total_w = width.unwrap_or(1);
+                    let payload_w = total_w.saturating_sub(*tag_width);
+                    let tag_cv =
+                        if *tag_width > 0 { Some(CVal::new(*tag_width, false, tag_index as i128)) } else { None };
+                    let pay_cv = match value {
+                        None => Some(CVal::new(payload_w.max(1), false, 0)),
+                        Some(vid) => self.arena.get(vid).cval.clone().map(|c| {
+                            if payload_w == 0 {
+                                CVal::new(1, false, 0)
+                            } else {
+                                c.cast(payload_w, false)
+                            }
+                        }),
+                    };
+                    match (tag_cv, pay_cv) {
+                        (Some(tc), Some(pc)) if payload_w > 0 => {
+                            let combined = CVal::concat(&tc, &pc).cast(total_w, *signed);
+                            Some(if *four_state { combined } else { combined.two_state() })
+                        }
+                        (Some(tc), _) => {
+                            let combined = tc.cast(total_w, *signed);
+                            Some(if *four_state { combined } else { combined.two_state() })
+                        }
+                        (None, Some(pc)) => {
+                            let combined = pc.cast(total_w, *signed);
+                            Some(if *four_state { combined } else { combined.two_state() })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                Some(self.arena.alloc(
+                    ExprKind::Tagged { member, tag_index, value },
+                    target_ty.unwrap().clone(),
+                    cval,
+                    loc,
+                ))
+            }
+            Some(_) => {
+                self.err(loc, "tagged union expression requires a tagged union target type");
+                None
+            }
+            None => {
+                let value = match payload_node {
+                    Some(pnode) => Some(self.bind_self(tree_idx, pnode)?),
+                    None => None,
+                };
+                let ty = value.map(|v| self.arena.get(v).ty.clone()).unwrap_or(RtlType::Void);
+                Some(self.arena.alloc(ExprKind::Tagged { member, tag_index: 0, value }, ty, None, loc))
+            }
+        }
+    }
+
+    fn bind_matches(
+        &mut self,
+        tree_idx: usize,
+        node: NodeId,
+        ctx: Option<(u32, bool, bool)>,
+        loc: Loc,
+    ) -> Option<ExprId> {
+        let mut pat_bindings = Vec::new();
+        let id = self.bind_matches_inner(tree_idx, node, &mut pat_bindings, loc)?;
+        Some(self.apply_ctx(id, ctx, ctx.is_some(), loc))
+    }
+
+    fn bind_matches_inner(
+        &mut self,
+        tree_idx: usize,
+        node: NodeId,
+        pat_bindings: &mut Vec<(String, RtlType)>,
+        loc: Loc,
+    ) -> Option<ExprId> {
+        let own = Self::own_toks(self.tree(tree_idx), node);
+        let kids: Vec<NodeId> = self.tree(tree_idx).children(node).collect();
+        let bit_ty = RtlType::Integral { width: 1, signed: false, four_state: false };
+        if own.first() == Some(&"&&&") {
+            let lhs_node = *kids.first()?;
+            let rhs_node = *kids.get(1)?;
+            let lhs_id = if self.tree(tree_idx).kind(lhs_node) == SyntaxKind::MatchExpr {
+                self.bind_matches_inner(tree_idx, lhs_node, pat_bindings, loc)?
+            } else {
+                self.bind_condition(tree_idx, lhs_node)?
+            };
+            // Temporarily expose pattern variables bound by `lhs` to the `&&&` guard expression.
+            let mut saved: Vec<(String, Option<LocalBinding>)> = Vec::with_capacity(pat_bindings.len());
+            let base_lid = self.locals.values().map(|b| b.id.0).max().unwrap_or(0) + 1;
+            for (offset, (name, ty)) in pat_bindings.iter().enumerate() {
+                let prev = self.locals.insert(
+                    name.clone(),
+                    LocalBinding {
+                        id: LocalId(base_lid + offset as u32),
+                        ty: ty.clone(),
+                        packed_bounds: None,
+                        cval: None,
+                    },
+                );
+                saved.push((name.clone(), prev));
+            }
+            let rhs_res = if self.tree(tree_idx).kind(rhs_node) == SyntaxKind::MatchExpr {
+                self.bind_matches_inner(tree_idx, rhs_node, pat_bindings, loc)
+            } else {
+                self.bind_condition(tree_idx, rhs_node)
+            };
+            for (name, prev) in saved.into_iter().rev() {
+                match prev {
+                    Some(b) => {
+                        self.locals.insert(name, b);
+                    }
+                    None => {
+                        self.locals.remove(&name);
+                    }
+                }
+            }
+            let rhs_id = rhs_res?;
+            return Some(self.arena.alloc(
+                ExprKind::Matches { expr: lhs_id, tagged_member: None, guard: Some(rhs_id) },
+                bit_ty,
+                None,
+                loc,
+            ));
+        }
+        // `expr matches pattern`
+        let scrutinee_node = *kids.first()?;
+        let pat_node = *kids.get(1)?;
+        let scrutinee_id = self.bind_self(tree_idx, scrutinee_node)?;
+        let scrutinee_ty = self.arena.get(scrutinee_id).ty.clone();
+        let (tagged_member, pat_expr) = self.bind_pattern(tree_idx, pat_node, &scrutinee_ty, pat_bindings)?;
+        Some(self.arena.alloc(
+            ExprKind::Matches { expr: scrutinee_id, tagged_member, guard: pat_expr },
+            bit_ty,
+            None,
+            loc,
+        ))
+    }
+
+    fn bind_pattern(
+        &mut self,
+        tree_idx: usize,
+        pat_node: NodeId,
+        expected_ty: &RtlType,
+        pat_bindings: &mut Vec<(String, RtlType)>,
+    ) -> Option<(Option<String>, Option<ExprId>)> {
+        let loc = self.loc_of(tree_idx, pat_node);
+        let own: Vec<String> = Self::own_toks(self.tree(tree_idx), pat_node).into_iter().map(str::to_string).collect();
+        let kids: Vec<NodeId> = self.tree(tree_idx).children(pat_node).collect();
+        if own.first().map(String::as_str) == Some("(") {
+            if let Some(&inner) = kids.first() {
+                return self.bind_pattern(tree_idx, inner, expected_ty, pat_bindings);
+            }
+        }
+        if own.first().map(String::as_str) == Some(".") {
+            if let Some(ident) = own.get(1) {
+                if ident != "*" {
+                    let clean = ident.strip_prefix('\\').unwrap_or(ident).to_string();
+                    pat_bindings.push((clean, expected_ty.clone()));
+                }
+            }
+            return Some((None, None));
+        }
+        if own.first().map(String::as_str) == Some("tagged") {
+            let member = own.get(1).map(|s| s.strip_prefix('\\').unwrap_or(s).to_string())?;
+            let RtlType::TaggedUnion { fields, .. } = expected_ty else {
+                self.err(loc, "'tagged' pattern requires a tagged union expression");
+                return None;
+            };
+            let Some((_, member_ty)) = fields.iter().find(|(n, _)| n == &member) else {
+                self.err(loc, format!("tagged union has no member '{member}'"));
+                return None;
+            };
+            let sub_pat = kids.first().copied();
+            if matches!(member_ty, RtlType::Void) {
+                if sub_pat.is_some() {
+                    self.err(loc, format!("void tagged union member '{member}' cannot have a subpattern"));
+                    return None;
+                }
+                return Some((Some(member), None));
+            }
+            let guard = if let Some(sp) = sub_pat {
+                let (_, g) = self.bind_pattern(tree_idx, sp, member_ty, pat_bindings)?;
+                g
+            } else {
+                None
+            };
+            return Some((Some(member), guard));
+        }
+        if own.first().map(String::as_str) == Some("'{") {
+            // Struct/array pattern: validate each sub-pattern.
+            for &ch in &kids {
+                if self.tree(tree_idx).kind(ch) == SyntaxKind::Pattern {
+                    self.bind_pattern(tree_idx, ch, expected_ty, pat_bindings)?;
+                }
+            }
+            return Some((None, None));
+        }
+        if let Some(&expr_node) = kids.first() {
+            let e = self.bind_self(tree_idx, expr_node)?;
+            return Some((None, Some(e)));
+        }
+        Some((None, None))
+    }
+
     fn validate_struct_pattern_keys(
         &mut self,
         entries: &[(Option<String>, Option<NodeId>, NodeId)],
@@ -4885,6 +5136,16 @@ fn types_assignment_compatible(lhs: &RtlType, rhs: &RtlType) -> bool {
                 && (ln == rn || (ln.is_none() && rn.is_none()))
                 && lf.iter().zip(rf.iter()).all(|((na, ta), (nb, tb))| na == nb && types_assignment_compatible(ta, tb))
         }
+        (
+            RtlType::TaggedUnion { name: ln, packed: lp, fields: lf, .. },
+            RtlType::TaggedUnion { name: rn, packed: rp, fields: rf, .. },
+        ) => {
+            lp == rp
+                && lf.len() == rf.len()
+                && (ln == rn || (ln.is_none() && rn.is_none()))
+                && lf.iter().zip(rf.iter()).all(|((na, ta), (nb, tb))| na == nb && types_assignment_compatible(ta, tb))
+        }
+        (RtlType::Void, RtlType::Void) => true,
         _ => false,
     }
 }

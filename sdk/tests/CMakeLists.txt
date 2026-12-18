@@ -108,3 +108,8 @@ add_executable(sv_upf_pkg_libs_cov_test upf_pkg_libs_cov_test.cpp)
 target_link_libraries(sv_upf_pkg_libs_cov_test PRIVATE sv::db)
 svlang_apply_strict_cxx(sv_upf_pkg_libs_cov_test)
 add_test(NAME sv_upf_pkg_libs_cov_test COMMAND sv_upf_pkg_libs_cov_test)
+
+add_executable(sv_sva_timescale_types_test sva_timescale_types_test.cpp)
+target_link_libraries(sv_sva_timescale_types_test PRIVATE sv::sema)
+svlang_apply_strict_cxx(sv_sva_timescale_types_test)
+add_test(NAME sv_sva_timescale_types_test COMMAND sv_sva_timescale_types_test)

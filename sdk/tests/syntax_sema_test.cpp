@@ -1420,8 +1420,12 @@ package ee_pkg;
     return out;
   endfunction
 
+  function automatic real RealSum(input real drivers[]);
+    return 0.0;
+  endfunction
+
   nettype EEstruct EEnet with EEsum;
-  nettype real wreal_sum with ee_pkg::EEsum;
+  nettype real wreal_sum with ee_pkg::RealSum;
 endpackage
 
 module rnm_top (

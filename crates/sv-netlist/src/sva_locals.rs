@@ -574,6 +574,11 @@ fn expr_mentions_locals(arena: &ExprArena, eid: ExprId, sva_ids: &HashSet<LocalI
                 || clock.is_some_and(|c| expr_mentions_locals(arena, c, sva_ids))
         }
         ExprKind::AssignPattern(entries) => entries.iter().any(|(_, x)| expr_mentions_locals(arena, *x, sva_ids)),
+        ExprKind::Tagged { value, .. } => value.is_some_and(|v| expr_mentions_locals(arena, v, sva_ids)),
+        ExprKind::Matches { expr, guard, .. } => {
+            expr_mentions_locals(arena, *expr, sva_ids)
+                || guard.is_some_and(|g| expr_mentions_locals(arena, g, sva_ids))
+        }
     }
 }
 
@@ -726,7 +731,9 @@ fn subst_expr(
         ExprKind::Sampled { kind: SampledKind::Past, expr, depth, gate: None, clock: None, clock_posedge: None } => {
             subst_expr(arena, expr, env, sva_ids, past_shift.checked_add(depth)?)
         }
-        ExprKind::Sampled { .. } | ExprKind::AssignPattern(_) => None,
+        ExprKind::Sampled { .. } | ExprKind::AssignPattern(_) | ExprKind::Tagged { .. } | ExprKind::Matches { .. } => {
+            None
+        }
     }
 }
 

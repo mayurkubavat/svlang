@@ -18,7 +18,7 @@ use super::*;
 use crate::elab_ir::{
     ArrayPortMode, ArrayPortSlice, CheckerEventBinding, CheckerUntypedBinding, ElabItem, ElabItemKind,
     ElaboratedDesign, Instance as DesignInstance, InstanceId, PackageScope, PortBinding, PortConn, PortDir, RtlType,
-    Symbol as DesignSymbol, SymbolId, SymbolKind, UdpDef, UdpInputSym, UdpOutSym, UdpRow,
+    Symbol as DesignSymbol, SymbolId, SymbolKind, Timescale, UdpDef, UdpInputSym, UdpOutSym, UdpRow,
 };
 
 /// Instances deeper than this are not elaborated (recursive designs).
@@ -548,17 +548,124 @@ impl<'b, 't> Elab<'b, 't> {
         }
     }
 
+    fn parse_timeunit_decl(&self, node: NodeRef) -> (Option<i32>, Option<i32>) {
+        let toks = self.b.toks_of(node);
+        let Some(&kw) = toks.first() else { return (None, None) };
+        if kw == "timeunit" {
+            let u = toks.get(1).and_then(|s| sv_syntax::parse_time_unit_exp(s));
+            let p = if toks.get(2) == Some(&"/") {
+                toks.get(3).and_then(|s| sv_syntax::parse_time_unit_exp(s))
+            } else {
+                None
+            };
+            (u, p)
+        } else if kw == "timeprecision" {
+            let p = toks.get(1).and_then(|s| sv_syntax::parse_time_unit_exp(s));
+            (None, p)
+        } else {
+            (None, None)
+        }
+    }
+
+    fn record_global_precision(&mut self, prec: i32) {
+        self.design.global_time_precision = Some(match self.design.global_time_precision {
+            Some(cur) => cur.min(prec),
+            None => prec,
+        });
+    }
+
+    fn resolve_design_timescale(&mut self, decl: NodeRef) -> Option<Timescale> {
+        let b = self.b;
+        let t = &b.trees[decl.tree];
+        let mut local_u = None;
+        let mut local_p = None;
+        let scan = |parent: NodeRef, lu: &mut Option<i32>, lp: &mut Option<i32>| {
+            for c in b.children(parent) {
+                if b.kind(c) == TimeunitDecl {
+                    let (u, p) = self.parse_timeunit_decl(c);
+                    if u.is_some() && lu.is_none() {
+                        *lu = u;
+                    }
+                    if p.is_some() && lp.is_none() {
+                        *lp = p;
+                    }
+                }
+            }
+        };
+        scan(decl, &mut local_u, &mut local_p);
+        if let Some(body) = b.child(decl, Body) {
+            scan(body, &mut local_u, &mut local_p);
+        }
+        let mut unit_u = None;
+        let mut unit_p = None;
+        let root = NodeRef { tree: decl.tree, node: t.root };
+        scan(root, &mut unit_u, &mut unit_p);
+
+        let at = t.token_bounds(decl.node).map_or(0, |x| x.0);
+        let pp_ts = t.timescale_specs.iter().take_while(|(idx, _)| *idx <= at).last().and_then(|x| x.1);
+
+        let eff_u = local_u.or(unit_u).or(pp_ts.map(|(u, _)| u));
+        let eff_p = local_p.or(unit_p).or(pp_ts.map(|(_, p)| p)).or(eff_u);
+        let ts = match (eff_u, eff_p) {
+            (Some(u), Some(p)) => Some(Timescale { unit: u, precision: p }),
+            (None, Some(p)) => Some(Timescale { unit: sv_syntax::DEFAULT_TIME_UNIT.max(p), precision: p }),
+            _ => None,
+        };
+        if let Some(ts) = ts {
+            self.record_global_precision(ts.precision);
+        }
+        ts
+    }
+
     fn collect_packages_and_unit(&mut self) {
         let pkg_entries: Vec<(String, usize)> = self.b.packages.iter().map(|(k, &v)| (k.clone(), v)).collect();
         for (pkg_name, scope_idx) in pkg_entries {
-            let pscope = self.build_package_scope(&pkg_name, scope_idx);
+            let pscope = self.build_package_scope(&pkg_name, scope_idx, None);
             self.design.packages.insert(pkg_name, pscope);
         }
-        let unit_scope = self.build_package_scope("$unit", self.b.unit);
-        self.design.unit_scope = unit_scope;
+        let any_isolated = self.b.trees.iter().any(|t| t.isolated_unit);
+        if any_isolated {
+            for ti in 0..self.b.trees.len() {
+                let sc = self.b.unit_for(ti);
+                let ps = self.build_package_scope("$unit", sc, Some(ti));
+                self.design.unit_scopes.push(ps);
+            }
+            if let Some(first) = self.design.unit_scopes.first().cloned() {
+                self.design.unit_scope = first;
+            }
+        } else {
+            let unit_scope = self.build_package_scope("$unit", self.b.unit, None);
+            self.design.unit_scope = unit_scope;
+        }
+        // Record any compilation-unit / package-level `timeprecision` or `` `timescale `` in global precision.
+        for (ti, t) in self.b.trees.iter().enumerate() {
+            for &(_, spec) in &t.timescale_specs {
+                if let Some((_, p)) = spec {
+                    self.record_global_precision(p);
+                }
+            }
+            let root = NodeRef { tree: ti, node: t.root };
+            for c in self.b.children(root) {
+                if self.b.kind(c) == TimeunitDecl {
+                    let (u, p) = self.parse_timeunit_decl(c);
+                    if let Some(p) = p.or(u) {
+                        self.record_global_precision(p);
+                    }
+                } else if self.b.kind(c) == PackageDecl {
+                    for pc in self.b.children(c) {
+                        if self.b.kind(pc) == TimeunitDecl {
+                            let (u, p) = self.parse_timeunit_decl(pc);
+                            if let Some(p) = p.or(u) {
+                                self.record_global_precision(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    fn build_package_scope(&mut self, name: &str, scope_idx: usize) -> PackageScope {
+    fn build_package_scope(&mut self, name: &str, scope_idx: usize, only_tree: Option<usize>) -> PackageScope {
         let b = self.b;
         let empty: Env = Rc::new(HashMap::default());
         let mut out = PackageScope {
@@ -571,6 +678,11 @@ impl<'b, 't> Elab<'b, 't> {
             array_params: Vec::new(),
         };
         for (ti, t) in b.trees.iter().enumerate() {
+            if let Some(want) = only_tree {
+                if ti != want {
+                    continue;
+                }
+            }
             let root = NodeRef { tree: ti, node: t.root };
             for c in b.children(root) {
                 match b.kind(c) {
@@ -1324,6 +1436,7 @@ impl<'b, 't> Elab<'b, 't> {
             };
             let inst_id = InstanceId(self.design.instances.len() as u32);
             let is_interface = self.b.kind(decl) == InterfaceDecl;
+            let timescale = self.resolve_design_timescale(decl);
             self.design.instances.push(DesignInstance {
                 id: inst_id,
                 parent,
@@ -1340,6 +1453,7 @@ impl<'b, 't> Elab<'b, 't> {
                 checker_events: Vec::new(),
                 checker_untyped: Vec::new(),
                 def_node: (decl.tree, decl.node),
+                timescale,
                 params: Vec::new(),
                 type_params: Vec::new(),
                 typedefs: Vec::new(),
@@ -1686,7 +1800,10 @@ impl<'b, 't> Elab<'b, 't> {
                         matches!(rty, RtlType::PackedStruct { .. } | RtlType::UnpackedStruct { .. })
                             || ts_str.starts_with("struct")
                     }
-                    "union" => matches!(rty, RtlType::PackedUnion { .. }) || ts_str.starts_with("union"),
+                    "union" => {
+                        matches!(rty, RtlType::PackedUnion { .. } | RtlType::TaggedUnion { .. })
+                            || ts_str.starts_with("union")
+                    }
                     "interface" if is_iface_cls => {
                         !matches!(
                             rty,
@@ -1694,6 +1811,7 @@ impl<'b, 't> Elab<'b, 't> {
                                 | RtlType::Enum { .. }
                                 | RtlType::PackedStruct { .. }
                                 | RtlType::PackedUnion { .. }
+                                | RtlType::TaggedUnion { .. }
                                 | RtlType::PackedArray { .. }
                                 | RtlType::UnpackedStruct { .. }
                                 | RtlType::UnpackedArray { .. }
@@ -1722,6 +1840,7 @@ impl<'b, 't> Elab<'b, 't> {
                                 | RtlType::Enum { .. }
                                 | RtlType::PackedStruct { .. }
                                 | RtlType::PackedUnion { .. }
+                                | RtlType::TaggedUnion { .. }
                                 | RtlType::PackedArray { .. }
                                 | RtlType::UnpackedStruct { .. }
                                 | RtlType::UnpackedArray { .. }
@@ -1928,7 +2047,10 @@ impl<'b, 't> Elab<'b, 't> {
                     || (dir != PortDir::Inout
                         && matches!(
                             ty,
-                            RtlType::PackedStruct { .. } | RtlType::PackedUnion { .. } | RtlType::Enum { .. }
+                            RtlType::PackedStruct { .. }
+                                | RtlType::PackedUnion { .. }
+                                | RtlType::TaggedUnion { .. }
+                                | RtlType::Enum { .. }
                         ))
                     || (dir == PortDir::Output && explicit_dt));
             let init = b.children(d).into_iter().find(|c| !matches!(b.kind(*c), Name | Dim));
@@ -3011,6 +3133,7 @@ impl<'b, 't> Elab<'b, 't> {
                         checker_events: Vec::new(),
                         checker_untyped: Vec::new(),
                         def_node: (c.tree, dt.node),
+                        timescale: None,
                         params: Vec::new(),
                         type_params: Vec::new(),
                         typedefs: Vec::new(),
@@ -4235,6 +4358,7 @@ impl<'b, 't> Elab<'b, 't> {
             }
         }
         let inst_id = InstanceId(self.design.instances.len() as u32);
+        let timescale = self.resolve_design_timescale(decl);
         self.design.instances.push(DesignInstance {
             id: inst_id,
             parent,
@@ -4251,6 +4375,7 @@ impl<'b, 't> Elab<'b, 't> {
             checker_events: Vec::new(),
             checker_untyped: Vec::new(),
             def_node: (decl.tree, decl.node),
+            timescale,
             params: Vec::new(),
             type_params: Vec::new(),
             typedefs: Vec::new(),

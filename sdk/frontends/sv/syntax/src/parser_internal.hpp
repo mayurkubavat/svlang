@@ -48,12 +48,14 @@ class Parser {
  public:
   explicit Parser(std::span<const Token> tokens, FeatureFlags features = {},
                   const SourceManager* sources = nullptr, DiagnosticBag* diags = nullptr,
-                  std::span<const std::pair<size_t, bool>> celldefines = {})
+                  std::span<const std::pair<size_t, bool>> celldefines = {},
+                  std::span<const std::pair<size_t, std::optional<Timescale>>> timescales = {})
       : tokens_(tokens),
         features_(features),
         sources_(sources),
         diags_(diags),
-        celldefines_(celldefines) {}
+        celldefines_(celldefines),
+        timescales_(timescales) {}
 
   Result<CompilationUnit> ParseCompilationUnit(Timescale timescale);
   RecoveringParseResult ParseCompilationUnitRecovering(Timescale timescale);
@@ -329,12 +331,29 @@ class Parser {
     return active;
   }
 
+  [[nodiscard]] std::optional<Timescale> ActiveTimescale(size_t tok_idx) const noexcept {
+    std::optional<Timescale> active;
+    for (const auto& [idx, ts] : timescales_) {
+      if (idx <= tok_idx) {
+        active = ts;
+      } else {
+        break;
+      }
+    }
+    return active;
+  }
+
   std::span<const Token> tokens_;
   size_t pos_ = 0;
   FeatureFlags features_{};
   const SourceManager* sources_ = nullptr;
   DiagnosticBag* diags_ = nullptr;
   std::span<const std::pair<size_t, bool>> celldefines_;
+  std::span<const std::pair<size_t, std::optional<Timescale>>> timescales_;
+  std::optional<int32_t>* active_timeunit_exp_ = nullptr;
+  std::optional<int32_t>* active_timeprecision_exp_ = nullptr;
+  std::optional<int32_t> unit_timeunit_exp_;
+  std::optional<int32_t> unit_timeprecision_exp_;
   size_t last_error_pos_ = static_cast<size_t>(-1);
   std::vector<ModuleDecl> nested_modules_;
 };

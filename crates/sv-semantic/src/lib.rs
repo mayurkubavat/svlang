@@ -47,7 +47,7 @@ pub use crate::bigint::Int;
 pub use crate::elab_ir::{
     ArrayPortMode, ArrayPortSlice, ElabItem, ElabItemKind, ElaboratedDesign, FieldDefault, Instance, InstanceId,
     PackageScope, PackedField, PortBinding, PortConn, PortDir, RtlType, ScopeNode, ScopeSignal, Symbol, SymbolId,
-    SymbolKind,
+    SymbolKind, Timescale,
 };
 pub use crate::expr::{
     BinaryOp, BoundExpr, ExprArena, ExprBinder, ExprDiag, ExprId, ExprKind, InsideItem, LocalBinding, LocalId,
@@ -981,6 +981,9 @@ struct Builder<'t> {
     packages: crate::fx::FxMap<String, usize>,
     package_nodes: Vec<(usize, NodeRef)>,
     unit: usize,
+    /// Per-tree `$unit` scope index (`self.unit` when shared; a dedicated isolated
+    /// `ScopeKind::Unit` when `trees[i].isolated_unit` is true, IEEE §3.12.1 `-sfcu`).
+    tree_units: Vec<usize>,
     classes: Vec<ClassDef>,
     /// Out-of-block bodies: (class name, method name) -> body.
     bodies: HashMap<(String, String), NodeRef>,
@@ -1066,12 +1069,13 @@ impl<'t> Builder<'t> {
             values: Default::default(),
             consts: Default::default(),
         };
-        Builder {
+        let mut b = Builder {
             trees,
             scopes: vec![unit],
             packages: Default::default(),
             package_nodes: Vec::new(),
             unit: 0,
+            tree_units: Vec::with_capacity(trees.len()),
             classes: Vec::new(),
             bodies: HashMap::default(),
             used_names: Default::default(),
@@ -1104,7 +1108,20 @@ impl<'t> Builder<'t> {
             dim_visiting: Default::default(),
             invalid: Default::default(),
             inst: Default::default(),
+        };
+        for (i, t) in trees.iter().enumerate() {
+            if t.isolated_unit {
+                let s = b.new_scope(ScopeKind::Unit, &format!("$unit#{i}"), None);
+                b.tree_units.push(s);
+            } else {
+                b.tree_units.push(0);
+            }
         }
+        b
+    }
+
+    pub(crate) fn unit_for(&self, tree: usize) -> usize {
+        self.tree_units.get(tree).copied().unwrap_or(self.unit)
     }
 
     fn collect_names(&mut self) {
@@ -1241,7 +1258,8 @@ impl<'t> Builder<'t> {
     fn collect(&mut self) {
         for i in 0..self.trees.len() {
             let root = NodeRef { tree: i, node: self.trees[i].root };
-            self.collect_scope(root, self.unit);
+            let u = self.unit_for(i);
+            self.collect_scope(root, u);
         }
         self.specialized_generics();
         self.representatives();
@@ -1257,7 +1275,7 @@ impl<'t> Builder<'t> {
                     let s = match self.packages.get(&name) {
                         Some(&s) => s,
                         None => {
-                            let s = self.new_scope(ScopeKind::Package, &name, Some(self.unit));
+                            let s = self.new_scope(ScopeKind::Package, &name, Some(self.unit_for(c.tree)));
                             self.packages.insert(name.clone(), s);
                             s
                         }
@@ -1665,7 +1683,7 @@ impl<'t> Builder<'t> {
     fn regions(&self, tree: usize) -> Vec<(u32, u32, usize)> {
         let t = &self.trees[tree];
         let mut out = Vec::new();
-        let mut stack = vec![(t.root, self.unit)];
+        let mut stack = vec![(t.root, self.unit_for(tree))];
         while let Some((n, scope)) = stack.pop() {
             let r = NodeRef { tree, node: n };
             let mut inner = scope;
@@ -1740,7 +1758,10 @@ impl<'t> Builder<'t> {
             let regions = self.scope_map(tree);
             let t = &self.trees[tree];
             for n in t.preorder() {
-                if !matches!(t.kind(n), DataType | NameExpr) {
+                if !matches!(t.kind(n), DataType | NameExpr | ScopedExpr) {
+                    continue;
+                }
+                if t.kind(n) == ScopedExpr && t.child(n, ParamList).is_none() {
                     continue;
                 }
                 let r = NodeRef { tree, node: n };
@@ -1756,7 +1777,7 @@ impl<'t> Builder<'t> {
                 if !generic.contains(head) {
                     continue;
                 }
-                let scope = Self::scope_at(&regions, first, self.unit);
+                let scope = Self::scope_at(&regions, first, self.unit_for(tree));
                 let owner = self.generic_owner(scope);
                 // The enclosing generic class (innermost first) whose
                 // parameters the use depends on.

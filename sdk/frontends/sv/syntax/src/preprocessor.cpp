@@ -311,6 +311,10 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
   in_celldefine_ = false;
   recorded_celldefines_.clear();
   recorded_celldefines_.emplace_back(0u, false);
+  recorded_timescales_.clear();
+  recorded_timescales_.emplace_back(0u, active_timescale_);
+  recorded_line_directives_.clear();
+  file_line_overrides_.clear();
   ResetMetadata();
 
   pp_detail::TokenChunkBuffer chunk_buf;
@@ -329,6 +333,8 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
   out.timescale = timescale_;
   out.default_nettype = default_nettype_;
   out.celldefines = std::move(recorded_celldefines_);
+  out.timescales = std::move(recorded_timescales_);
+  out.line_directives = std::move(recorded_line_directives_);
   FinalizeMetadata(out);
   return out;
 }
@@ -346,7 +352,9 @@ Status Preprocessor::ProcessFile(uint32_t file_id, uint32_t include_depth,
         Error::Make(ErrorCode::kInternal, sv::Format("unknown file_id {}", file_id)));
   }
   const std::string content = f->content;
+  file_line_overrides_.push_back(std::nullopt);
   Status st = ExpandText(content, file_id, 0, include_depth, 0, 0, 0, SourceLoc::Unknown(), out);
+  file_line_overrides_.pop_back();
   ClosePendingInactiveRange(file_id, content.size());
   return st;
 }
@@ -717,7 +725,7 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
     return OkStatus();
   }
   if (name == "timescale") {
-    return ParseTimescale(text, pos, loc);
+    return ParseTimescale(text, pos, loc, out.size());
   }
   if (name == "default_nettype") {
     const std::string rest = ReadLogicalLine(text, pos);
@@ -726,6 +734,11 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   }
   if (name == "resetall") {
     default_nettype_ = "wire";
+    if (active_timescale_.has_value()) {
+      active_timescale_.reset();
+      timescale_ = Timescale{};
+      recorded_timescales_.emplace_back(out.size(), std::nullopt);
+    }
     if (in_celldefine_) {
       in_celldefine_ = false;
       recorded_celldefines_.emplace_back(out.size(), false);
@@ -774,6 +787,49 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
                         "invalid `line directive (expected `line <pos_int> \"<file>\" <0|1|2>)",
                         loc, 5);
     }
+    const std::string_view s = Trim(rest);
+    size_t i = 0;
+    uint32_t line_num = 0;
+    while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i])) != 0) {
+      line_num = line_num * 10u + static_cast<uint32_t>(s[i++] - '0');
+    }
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])) != 0) {
+      ++i;
+    }
+    std::string fname;
+    if (i < s.size() && s[i] == '"') {
+      ++i;
+      const size_t fstart = i;
+      while (i < s.size() && s[i] != '"') {
+        if (s[i] == '\\' && i + 1 < s.size()) {
+          ++i;
+        }
+        ++i;
+      }
+      fname = std::string(s.substr(fstart, i - fstart));
+      if (i < s.size() && s[i] == '"') {
+        ++i;
+      }
+    }
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])) != 0) {
+      ++i;
+    }
+    const uint8_t level = (i < s.size() && s[i] >= '0' && s[i] <= '2')
+                              ? static_cast<uint8_t>(s[i] - '0')
+                              : uint8_t{0};
+    if (!file_line_overrides_.empty()) {
+      file_line_overrides_.back() = LineOverrideState{
+          .directive_phys_line = loc.line,
+          .target_line = line_num,
+          .logical_file = fname,
+      };
+    }
+    recorded_line_directives_.push_back(LineDirectiveRecord{
+        .token_index = out.size(),
+        .line = line_num,
+        .file = std::move(fname),
+        .level = level,
+    });
     return OkStatus();
   }
   if (name == "pragma") {
@@ -878,17 +934,27 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   }
 
   if (name == "__FILE__") {
-    const uint32_t eff_fid = (exp_file != 0) ? exp_file : loc.file;
     std::string fpath;
-    if (const SourceFile* sf = sources_.GetFile(eff_fid); sf != nullptr) {
-      fpath = sf->path;
+    if (!file_line_overrides_.empty() && file_line_overrides_.back().has_value()) {
+      fpath = file_line_overrides_.back()->logical_file;
+    } else {
+      const uint32_t eff_fid = (exp_file != 0) ? exp_file : loc.file;
+      if (const SourceFile* sf = sources_.GetFile(eff_fid); sf != nullptr) {
+        fpath = sf->path;
+      }
     }
     out.push_back(
         MakePpToken(TokenKind::kStringLiteral, std::move(fpath), loc, current_expansion_id_));
     return OkStatus();
   }
   if (name == "__LINE__") {
-    const uint32_t eff_line = (exp_line != 0) ? exp_line : loc.line;
+    uint32_t eff_line = (exp_line != 0) ? exp_line : loc.line;
+    if (!file_line_overrides_.empty() && file_line_overrides_.back().has_value()) {
+      const LineOverrideState& ov = *file_line_overrides_.back();
+      if (eff_line > ov.directive_phys_line) {
+        eff_line = ov.target_line + (eff_line - ov.directive_phys_line - 1u);
+      }
+    }
     out.push_back(
         MakePpToken(TokenKind::kIntLiteral, std::to_string(eff_line), loc, current_expansion_id_));
     return OkStatus();

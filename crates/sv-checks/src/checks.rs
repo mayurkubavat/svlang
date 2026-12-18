@@ -1782,16 +1782,40 @@ impl Ctx<'_> {
                 }
             }
         }
+        let nt_type_toks: Vec<&str> = t
+            .child(n, DataType)
+            .map(|dt| {
+                t.token_range(dt)
+                    .into_iter()
+                    .map(|ti| &*t.tokens[ti as usize].text)
+                    .filter(|&tk| !matches!(tk, "automatic" | "static" | "var" | "const"))
+                    .collect()
+            })
+            .unwrap_or_default();
         if toks(t, n).contains(&"with") {
             let Some(fn_node) = t.children(n).find(|&c| !matches!(t.kind(c), Attribute | DataType | Name)) else {
                 return;
             };
-            if t.kind(fn_node) != NameExpr {
-                return;
-            }
-            let fn_name = t.bare_text(fn_node);
-            let fn_clean = fn_name.trim().strip_prefix('\\').unwrap_or(fn_name.trim());
-            // Check enclosing scopes for resolution function.
+            let (pkg_qual, fn_clean): (Option<String>, String) = match t.kind(fn_node) {
+                NameExpr => {
+                    let raw = t.bare_text(fn_node);
+                    let clean = raw.trim().strip_prefix('\\').unwrap_or(raw.trim()).to_string();
+                    (None, clean)
+                }
+                ScopedExpr => {
+                    let raw = t.bare_text(fn_node);
+                    let trimmed = raw.trim();
+                    if let Some((pkg, fnm)) = trimmed.rsplit_once("::") {
+                        let pkg_c = pkg.trim().strip_prefix('\\').unwrap_or(pkg.trim()).to_string();
+                        let fn_c = fnm.trim().strip_prefix('\\').unwrap_or(fnm.trim()).to_string();
+                        (Some(pkg_c), fn_c)
+                    } else {
+                        return;
+                    }
+                }
+                _ => return,
+            };
+            // Check enclosing scopes (or explicit package scope) for resolution function.
             let mut cur_anc = up(parent, n);
             let mut enclosing_scope = UNIT;
             let mut has_wildcard_import = false;
@@ -1813,16 +1837,27 @@ impl Ctx<'_> {
                 }
             }
             let mut found_sym = None;
-            let mut sc_opt = Some(enclosing_scope);
-            while let Some(sc) = sc_opt {
-                if let Some(sym) = self.scopes.symbols.iter().find(|s| s.scope == sc && s.name == fn_clean) {
-                    found_sym = Some(sym);
-                    break;
+            if let Some(ref pkg_name) = pkg_qual {
+                if let Some(pkg_sc) = self.scopes.scopes.iter().position(|sc| sc.path == *pkg_name) {
+                    found_sym = self.scopes.symbols.iter().find(|s| s.scope == pkg_sc && s.name == fn_clean);
                 }
-                sc_opt = self.scopes.scopes[sc].parent;
-            }
-            if found_sym.is_none() {
-                found_sym = self.scopes.symbols.iter().find(|s| s.scope == UNIT && s.name == fn_clean);
+            } else {
+                let mut sc_opt = Some(enclosing_scope);
+                while let Some(sc) = sc_opt {
+                    if let Some(sym) = self.scopes.symbols.iter().find(|s| s.scope == sc && s.name == fn_clean) {
+                        found_sym = Some(sym);
+                        break;
+                    }
+                    sc_opt = self.scopes.scopes[sc].parent;
+                }
+                if found_sym.is_none() {
+                    found_sym = self
+                        .scopes
+                        .symbols
+                        .iter()
+                        .find(|s| s.scope == UNIT && s.tree == ix && s.name == fn_clean)
+                        .or_else(|| self.scopes.symbols.iter().find(|s| s.scope == UNIT && s.name == fn_clean));
+                }
             }
             match found_sym {
                 Some(sym) if sym.kind != SymKind::Function => {
@@ -1831,13 +1866,77 @@ impl Ctx<'_> {
                 Some(sym) => {
                     let ft = &self.trees[sym.tree];
                     if ft.kind(sym.node) == FunctionDecl {
-                        if ft.child(sym.node, ReturnType).and_then(|rt| first_tok(ft, rt)) == Some("void") {
-                            err(
-                                fn_node,
-                                format!("resolution function '{fn_clean}' of nettype '{nt_name}' cannot be void"),
-                            );
+                        // Helper: extract normalized type token sequence (without qualifiers/scope prefix).
+                        let norm_type_toks = |tree: &Tree, node: NodeId| -> Vec<String> {
+                            let raw: Vec<&str> = tree
+                                .token_range(node)
+                                .into_iter()
+                                .map(|ti| &*tree.tokens[ti as usize].text)
+                                .filter(|&tk| !matches!(tk, "automatic" | "static" | "var" | "const"))
+                                .collect();
+                            // Strip leading `pkg::` qualifier if present so `pkg::rnm_t` matches `rnm_t`.
+                            let stripped = if let Some(pos) = raw.iter().rposition(|&tk| tk == "::") {
+                                &raw[pos + 1..]
+                            } else {
+                                &raw[..]
+                            };
+                            stripped.iter().map(|s| (*s).to_string()).collect()
+                        };
+                        let nt_norm: Vec<String> = if let Some(pos) = nt_type_toks.iter().rposition(|&tk| tk == "::") {
+                            nt_type_toks[pos + 1..].iter().map(|s| (*s).to_string()).collect()
+                        } else {
+                            nt_type_toks.iter().map(|s| (*s).to_string()).collect()
+                        };
+                        let types_compatible = |a: &[String], b: &[String]| -> bool {
+                            if a.is_empty() || b.is_empty() || a == b {
+                                return true;
+                            }
+                            // Only flag unambiguous mismatches when both sides are known built-in types
+                            // or distinct user-defined type identifiers (skipping anonymous struct/union bodies).
+                            let is_anon = |ts: &[String]| {
+                                ts.first().is_some_and(|s| matches!(s.as_str(), "struct" | "union" | "enum"))
+                            };
+                            if is_anon(a) || is_anon(b) {
+                                return true;
+                            }
+                            // Allow `logic`/`reg` equivalence.
+                            fn canon(s: &str) -> &str {
+                                if s == "reg" {
+                                    "logic"
+                                } else {
+                                    s
+                                }
+                            }
+                            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| canon(x) == canon(y))
+                        };
+                        let ret_node = ft
+                            .child(sym.node, ReturnType)
+                            .or_else(|| ft.child(sym.node, Header).and_then(|h| ft.child(h, ReturnType)));
+                        if let Some(rt) = ret_node {
+                            if first_tok(ft, rt) == Some("void") {
+                                err(
+                                    fn_node,
+                                    format!("resolution function '{fn_clean}' of nettype '{nt_name}' cannot be void"),
+                                );
+                            } else {
+                                let rt_dt = ft.child(rt, DataType).unwrap_or(rt);
+                                let ret_norm = norm_type_toks(ft, rt_dt);
+                                if !types_compatible(&ret_norm, &nt_norm) {
+                                    err(
+                                        fn_node,
+                                        format!(
+                                            "resolution function '{fn_clean}' return type '{}' does not match nettype '{nt_name}' data type '{}'",
+                                            ret_norm.join(" "),
+                                            nt_norm.join(" "),
+                                        ),
+                                    );
+                                }
+                            }
                         }
-                        if let Some(pl) = ft.child(sym.node, Header).and_then(|h| ft.child(h, PortList)) {
+                        if let Some(pl) = ft
+                            .child(sym.node, PortList)
+                            .or_else(|| ft.child(sym.node, Header).and_then(|h| ft.child(h, PortList)))
+                        {
                             let ports: Vec<NodeId> = ft.children(pl).filter(|&p| ft.kind(p) == Port).collect();
                             if ports.len() != 1 {
                                 err(
@@ -1846,26 +1945,51 @@ impl Ctx<'_> {
                                         "resolution function '{fn_clean}' of nettype '{nt_name}' must take exactly 1 dynamic-array argument"
                                     ),
                                 );
-                            } else if let Some(decl_n) = ft.child(ports[0], Declarator) {
-                                let dims: Vec<NodeId> = ft.children(decl_n).filter(|&d| ft.kind(d) == Dim).collect();
-                                let has_dyn = dims.iter().any(|&d| {
-                                    toks(ft, d).into_iter().filter(|&x| !matches!(x, "[" | "]")).count() == 0
-                                });
-                                if !has_dyn {
+                            } else {
+                                let p0 = ports[0];
+                                let p_own = toks(ft, p0);
+                                if p_own.iter().any(|&k| matches!(k, "output" | "inout" | "ref")) {
                                     err(
                                         fn_node,
                                         format!(
-                                            "argument of resolution function '{fn_clean}' for nettype '{nt_name}' must be a 1-D dynamic array 'T []'"
+                                            "argument of resolution function '{fn_clean}' for nettype '{nt_name}' must be an 'input'"
                                         ),
                                     );
+                                }
+                                if let Some(p_dt) = ft.child(p0, DataType) {
+                                    let arg_norm = norm_type_toks(ft, p_dt);
+                                    if !types_compatible(&arg_norm, &nt_norm) {
+                                        err(
+                                            fn_node,
+                                            format!(
+                                                "argument type '{}' of resolution function '{fn_clean}' does not match nettype '{nt_name}' data type '{}'",
+                                                arg_norm.join(" "),
+                                                nt_norm.join(" "),
+                                            ),
+                                        );
+                                    }
+                                }
+                                if let Some(decl_n) = ft.child(p0, Declarator) {
+                                    let dims: Vec<NodeId> =
+                                        ft.children(decl_n).filter(|&d| ft.kind(d) == Dim).collect();
+                                    let is_1d_dyn = dims.len() == 1
+                                        && toks(ft, dims[0]).into_iter().all(|x| matches!(x, "[" | "]"));
+                                    if !is_1d_dyn {
+                                        err(
+                                            fn_node,
+                                            format!(
+                                                "argument of resolution function '{fn_clean}' for nettype '{nt_name}' must be a 1-D dynamic array 'T []'"
+                                            ),
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                None if !has_wildcard_import => {
-                    let any_global_fn =
-                        self.scopes.symbols.iter().any(|s| s.kind == SymKind::Function && s.name == fn_clean);
+                None if pkg_qual.is_some() || !has_wildcard_import => {
+                    let any_global_fn = pkg_qual.is_none()
+                        && self.scopes.symbols.iter().any(|s| s.kind == SymKind::Function && s.name == fn_clean);
                     if !any_global_fn {
                         err(fn_node, format!("undeclared resolution function '{fn_clean}' in nettype '{nt_name}'"));
                     }

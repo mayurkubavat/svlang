@@ -108,6 +108,8 @@ class ProceduralFlowWalker {
   void OnReturn(const syntax::ReturnStmt&, SourceLoc, State&) {}
   void OnWait(const syntax::WaitStmt&, SourceLoc, State&) {}
   void OnWaitOrder(const syntax::WaitOrderStmt&, SourceLoc, State&) {}
+  void OnExpect(const syntax::ExpectStmt&, SourceLoc, State&) {}
+  void OnCheckerInst(const syntax::CheckerInstStmt&, SourceLoc, State&) {}
   void OnEventCtrl(const syntax::EventCtrlStmt&, SourceLoc, State&) {}
   void OnDelay(const syntax::DelayStmt&, SourceLoc, State&) {}
   void OnCycleDelay(const syntax::CycleDelayStmt&, SourceLoc, State&) {}
@@ -545,6 +547,27 @@ class ProceduralFlowWalker {
       }
       state = Self().Join(pass_state, fail_state);
     }
+    return FlowExit::kNormal;
+  }
+
+  FlowExit WalkNode(const syntax::ExpectStmt& stmt, SourceLoc loc, State& state) {
+    Self().OnExpect(stmt, loc, state);
+    if (stmt.pass_stmt != nullptr || stmt.fail_stmt != nullptr) {
+      State pass_state = state;
+      if (stmt.pass_stmt != nullptr) {
+        (void)WalkStmt(stmt.pass_stmt.get(), pass_state);
+      }
+      State fail_state = state;
+      if (stmt.fail_stmt != nullptr) {
+        (void)WalkStmt(stmt.fail_stmt.get(), fail_state);
+      }
+      state = Self().Join(pass_state, fail_state);
+    }
+    return FlowExit::kNormal;
+  }
+
+  FlowExit WalkNode(const syntax::CheckerInstStmt& stmt, SourceLoc loc, State& state) {
+    Self().OnCheckerInst(stmt, loc, state);
     return FlowExit::kNormal;
   }
 

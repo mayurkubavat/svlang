@@ -3497,6 +3497,11 @@ fn expr_mentions_reset_target(arena: &ExprArena, eid: ExprId, target: &ResetTarg
             callee_inst.is_some() || args.iter().any(|a| expr_mentions_reset_target(arena, *a, target))
         }
         ExprKind::AssignPattern(entries) => entries.iter().any(|(_, x)| expr_mentions_reset_target(arena, *x, target)),
+        ExprKind::Tagged { value, .. } => value.is_some_and(|v| expr_mentions_reset_target(arena, v, target)),
+        ExprKind::Matches { expr, guard, .. } => {
+            expr_mentions_reset_target(arena, *expr, target)
+                || guard.is_some_and(|g| expr_mentions_reset_target(arena, g, target))
+        }
     }
 }
 

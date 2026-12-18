@@ -4079,6 +4079,26 @@ pub(crate) fn validate_rtl_type(builder: &mut NetBuilder, full_path: &str, ty: &
             }
             true
         }
+        RtlType::TaggedUnion { packed, width, fields, .. } => {
+            if !*packed {
+                builder.unsup(loc, format!("unpacked tagged union '{full_path}' is not synthesizable"));
+                return false;
+            }
+            if width.unwrap_or(0) == 0 {
+                builder.unsup(loc, format!("zero-width packed tagged union on '{full_path}' is not supported"));
+                return false;
+            }
+            for (fname, fty) in fields {
+                if matches!(fty, RtlType::Void) {
+                    continue;
+                }
+                let sub = format!("{full_path}.{fname}");
+                if !validate_rtl_type(builder, &sub, fty, loc) {
+                    return false;
+                }
+            }
+            true
+        }
         RtlType::UnpackedArray { elem, dims } => {
             if dims.is_empty() {
                 builder.unsup(loc, format!("empty unpacked array dimension on '{full_path}' is not supported"));

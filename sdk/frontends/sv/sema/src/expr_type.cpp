@@ -214,6 +214,9 @@ ExprTypeResult TypeResolver::ResolveMemberAccess(const ExprTypeResult& base_res,
         return ResolveStructField(sf, base_res.ast_type, member, ctx);
       }
     }
+    if (const CallBinding bi = BindBuiltinMethod(base_res, member); bi.is_bound) {
+      return MakeExprResult(bi.return_type, bi.return_type_name);
+    }
     return {};
   }
 
@@ -577,6 +580,86 @@ ExprTypeResult TypeResolver::TypeOf(const syntax::Expr& expr, const ScopeContext
             return er;
           }
           return {};
+        } else if constexpr (std::is_same_v<T, syntax::TaggedExpr>) {
+          // IEEE 1800-2023 §11.9 `tagged Member [expr]`.
+          if (node.value != nullptr) {
+            ExprTypeResult vr = TypeOf(*node.value, ctx);
+            return vr;
+          }
+          return MakeExprResult(MakeSimpleExprType(syntax::BaseTypeKind::kVoid, 0, false, false),
+                                "void");
+        } else if constexpr (std::is_same_v<T, syntax::MatchesExpr>) {
+          // IEEE 1800-2023 §12.6 `expr matches pattern`: always evaluates to 1-bit 2-state `bit`.
+          if (node.expr != nullptr) {
+            (void)TypeOf(*node.expr, ctx);
+          }
+          return MakeExprResult(MakeSimpleExprType(syntax::BaseTypeKind::kBit, 1, false, false),
+                                "bit");
+        } else if constexpr (std::is_same_v<T, syntax::StreamExpr>) {
+          // IEEE 1800-2023 §11.4.14 streaming concatenation `{<<[slice]{...}}` /
+          // `{>>[slice]{...}}`.
+          if (node.slice_type != nullptr) {
+            (void)ResolveDataTypeImpl(*node.slice_type, ctx, 0u);
+          } else if (node.slice_expr != nullptr) {
+            (void)TypeOf(*node.slice_expr, ctx);
+          }
+          auto elem_bits = [&](const ExprTypeResult& er) -> std::pair<uint32_t, bool> {
+            auto struct_bits = [](const ResolvedType& rt, auto& self) -> uint32_t {
+              if (!rt.struct_fields.empty() && (rt.kind == syntax::BaseTypeKind::kStructPacked ||
+                                                rt.kind == syntax::BaseTypeKind::kUnionPacked ||
+                                                rt.kind == syntax::BaseTypeKind::kUnionTagged)) {
+                if (rt.width > 0u) {
+                  return rt.width;
+                }
+                uint32_t sum = 0u;
+                for (const ResolvedStructField& sf : rt.struct_fields) {
+                  sum += (sf.width > 0u) ? sf.width : 1u;
+                }
+                return sum;
+              }
+              (void)self;
+              return rt.width > 0u ? rt.width : 1u;
+            };
+            uint32_t base_w = struct_bits(er.type, struct_bits);
+            bool is_dyn = false;
+            for (const ResolvedUnpackedDim& d : er.unpacked_dims) {
+              if (d.kind == syntax::RangeDim::Kind::kDynamic ||
+                  d.kind == syntax::RangeDim::Kind::kQueue ||
+                  d.kind == syntax::RangeDim::Kind::kAssociative) {
+                is_dyn = true;
+                break;
+              }
+              if (d.count > 0u) {
+                base_w *= d.count;
+              }
+            }
+            return {base_w, is_dyn};
+          };
+          uint32_t total_w = 0u;
+          bool four = false;
+          bool has_dyn = false;
+          for (const syntax::ExprPtr& el : node.elements) {
+            if (el == nullptr) {
+              continue;
+            }
+            const ExprTypeResult er = TypeOf(*el, ctx);
+            if (!er.is_valid) {
+              continue;
+            }
+            const auto [bw, dyn] = elem_bits(er);
+            total_w += bw;
+            four = four || er.type.four_state;
+            has_dyn = has_dyn || dyn;
+          }
+          ExprTypeResult res = MakeExprResult(
+              MakeSimpleExprType(four ? syntax::BaseTypeKind::kLogic : syntax::BaseTypeKind::kBit,
+                                 std::max<uint32_t>(1u, total_w), false, four));
+          if (has_dyn) {
+            ResolvedUnpackedDim dyn_dim;
+            dyn_dim.kind = syntax::RangeDim::Kind::kDynamic;
+            res.unpacked_dims.push_back(std::move(dyn_dim));
+          }
+          return res;
         } else if constexpr (std::is_same_v<T, syntax::CallExpr>) {
           const CallBinding cb = BindCall(node, ctx);
           if (!cb.is_bound) {

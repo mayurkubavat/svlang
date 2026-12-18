@@ -165,6 +165,14 @@ CallBinding TypeResolver::BindBuiltinMethod(const ExprTypeResult& base_res,
     }
   }
 
+  if (method_name == "index") {
+    // IEEE 1800-2023 §7.12.4 array iterator `.index` / `.index(dim)` inside `with (...)`.
+    cb.is_bound = true;
+    cb.return_type = MakeSimpleCallRetType(syntax::BaseTypeKind::kInt, 32, true, false);
+    cb.return_type_name = "int";
+    return cb;
+  }
+
   return {};
 }
 
@@ -298,8 +306,55 @@ CallBinding TypeResolver::BindCall(const syntax::CallExpr& call, const ScopeCont
       const ClassSymbol* recv = (sym.subprogram_sym->owner_kind == ScopeKind::kClass)
                                     ? index_.GetClass(sym.subprogram_sym->owner_id)
                                     : nullptr;
-      return BindResolvedSubprogram(*sym.subprogram_sym, recv, sym.subprogram_sym->qualified_name,
-                                    ctx, oc);
+      CallBinding cb = BindResolvedSubprogram(*sym.subprogram_sym, recv,
+                                              sym.subprogram_sym->qualified_name, ctx, oc);
+      // IEEE 1800-2023 §11.12 untyped `let` substitution: type-check body with actual arg types.
+      if (sym.subprogram_sym->decl != nullptr && sym.subprogram_sym->decl->is_let &&
+          !sym.subprogram_sym->decl->body.empty() && sym.subprogram_sym->decl->body[0] != nullptr) {
+        if (const auto* ret_st =
+                std::get_if<syntax::ReturnStmt>(&sym.subprogram_sym->decl->body[0]->node);
+            ret_st != nullptr && ret_st->value != nullptr) {
+          ScopeContext let_ctx = oc;
+          std::vector<syntax::VarDecl> subst_vars;
+          subst_vars.reserve(sym.subprogram_sym->decl->args.size());
+          for (size_t i = 0; i < sym.subprogram_sym->decl->args.size(); ++i) {
+            syntax::VarDecl sv;
+            sv.name = sym.subprogram_sym->decl->args[i].name;
+            const syntax::Expr* actual =
+                (i < call.args.size() && call.args[i] != nullptr)
+                    ? call.args[i].get()
+                    : sym.subprogram_sym->decl->args[i].default_value.get();
+            if (actual != nullptr) {
+              const ExprTypeResult ar = TypeOf(*actual, ctx);
+              if (ar.is_valid) {
+                sv.type.kind = ar.type.kind;
+                sv.type.is_signed = ar.type.is_signed;
+                sv.type.explicit_unsigned = !ar.type.is_signed;
+                sv.type.type_name = ar.type.type_name;
+                if (ar.type.width > 1u && (sv.type.kind == syntax::BaseTypeKind::kLogic ||
+                                           sv.type.kind == syntax::BaseTypeKind::kBit)) {
+                  syntax::RangeDim rd;
+                  rd.kind = syntax::RangeDim::Kind::kRange;
+                  rd.msb = std::make_unique<syntax::Expr>(syntax::Expr{
+                      .node = syntax::IntLiteralExpr{.raw = std::to_string(ar.type.width - 1u)}});
+                  rd.lsb = std::make_unique<syntax::Expr>(
+                      syntax::Expr{.node = syntax::IntLiteralExpr{.raw = "0"}});
+                  sv.type.packed_dims.push_back(std::move(rd));
+                }
+              }
+            }
+            subst_vars.push_back(std::move(sv));
+          }
+          for (const syntax::VarDecl& sv : subst_vars) {
+            let_ctx.local_vars.insert_or_assign(sv.name, &sv);
+          }
+          if (const ExprTypeResult body_res = TypeOf(*ret_st->value, let_ctx); body_res.is_valid) {
+            cb.return_type = body_res.type;
+            cb.return_type_name = body_res.type_name;
+          }
+        }
+      }
+      return cb;
     }
     CallBinding unres;
     unres.formatted_callee = id->name;
@@ -326,12 +381,14 @@ CallBinding TypeResolver::BindCall(const syntax::CallExpr& call, const ScopeCont
     const bool is_with_transform =
         (me->member == "map" || me->member == "sum" || me->member == "product" ||
          me->member == "and" || me->member == "or" || me->member == "xor");
-    if (!base_res.unpacked_dims.empty() && is_with_transform && call.has_array_with &&
-        call.array_with_expr != nullptr) {
-      CallBinding cb;
-      cb.is_bound = true;
-      cb.is_builtin_method = true;
-      cb.formatted_callee = base_res.type_name + "." + me->member;
+    const bool is_with_locator_or_order =
+        (me->member == "find" || me->member == "find_index" || me->member == "find_first" ||
+         me->member == "find_last" || me->member == "find_first_index" ||
+         me->member == "find_last_index" || me->member == "unique" ||
+         me->member == "unique_index" || me->member == "min" || me->member == "max" ||
+         me->member == "sort" || me->member == "rsort" || me->member == "shuffle");
+    if (!base_res.unpacked_dims.empty() && (is_with_transform || is_with_locator_or_order) &&
+        call.has_array_with && call.array_with_expr != nullptr) {
       syntax::VarDecl iter_var;
       iter_var.name = call.array_with_iter.empty() ? "item" : call.array_with_iter.Str();
       iter_var.type.kind = base_res.type.kind;
@@ -356,14 +413,25 @@ CallBinding TypeResolver::BindCall(const syntax::CallExpr& call, const ScopeCont
       }
       ScopeContext with_ctx = ctx;
       with_ctx.local_vars.insert_or_assign(iter_var.name, &iter_var);
-      if (const ExprTypeResult mapped = TypeOf(*call.array_with_expr, with_ctx); mapped.is_valid) {
-        cb.return_type = mapped.type;
-        cb.return_type_name = mapped.type_name;
-      } else {
-        cb.return_type = base_res.type;
-        cb.return_type_name = base_res.type_name;
+      const ExprTypeResult mapped = TypeOf(*call.array_with_expr, with_ctx);
+      if (is_with_transform) {
+        CallBinding cb;
+        cb.is_bound = true;
+        cb.is_builtin_method = true;
+        cb.formatted_callee = base_res.type_name + "." + me->member;
+        if (mapped.is_valid) {
+          cb.return_type = mapped.type;
+          cb.return_type_name = mapped.type_name;
+        } else {
+          cb.return_type = base_res.type;
+          cb.return_type_name = base_res.type_name;
+        }
+        return cb;
       }
-      return cb;
+      if (CallBinding bi = BindBuiltinMethod(base_res, me->member); bi.is_bound) {
+        bi.formatted_callee = base_res.type_name + "." + me->member;
+        return bi;
+      }
     }
 
     if (const CallBinding bi = BindBuiltinMethod(base_res, me->member); bi.is_bound) {

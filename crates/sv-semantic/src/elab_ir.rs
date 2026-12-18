@@ -152,13 +152,69 @@ impl Builder<'_> {
             return self.wrap_packed_dims(ety, &pdims, scope, env);
         }
 
-        // `struct` / `union` (packed or unpacked)
+        // `struct` / `union` (packed, unpacked, or tagged)
         if matches!(own.first(), Some(&"struct" | &"union")) {
             let is_union = own.first() == Some(&"union");
             let is_tagged = own.contains(&"tagged");
             let is_soft = own.contains(&"soft");
             let is_packed = own.contains(&"packed") || (is_union && is_soft);
             let signed = own.contains(&"signed");
+            if is_union && is_tagged {
+                let mut fields = Vec::new();
+                for m in self.children(dt) {
+                    if self.kind(m) != SyntaxKind::DataDecl {
+                        continue;
+                    }
+                    let mdt = self.child(m, SyntaxKind::DataType);
+                    for d in self.children(m) {
+                        if self.kind(d) == SyntaxKind::Declarator {
+                            let Some((fname, _)) = self.name_of(d) else { continue };
+                            let fty = self.rtl_type(mdt, Some(d), scope, env, depth + 1);
+                            fields.push((fname, fty));
+                        }
+                    }
+                }
+                let n = fields.len();
+                let tag_width = if n <= 1 { 0 } else { usize::BITS - (n - 1).leading_zeros() };
+                let four_state = fields.iter().any(|(_, t)| t.is_four_state());
+                if is_packed {
+                    let mut max_payload = 0u32;
+                    for (fname, fty) in &fields {
+                        if matches!(fty, RtlType::Void) {
+                            continue;
+                        }
+                        if let RtlType::NonSynthesizable(r) = fty {
+                            return RtlType::NonSynthesizable(r.clone());
+                        }
+                        let Some(w) = fty.bit_width() else {
+                            return RtlType::NonSynthesizable(format!(
+                                "unpacked member '{fname}' inside packed tagged union"
+                            ));
+                        };
+                        max_payload = max_payload.max(w);
+                    }
+                    let total = tag_width.saturating_add(max_payload).max(1);
+                    let sty = RtlType::TaggedUnion {
+                        name: alias,
+                        packed: true,
+                        signed,
+                        four_state,
+                        tag_width,
+                        width: Some(total),
+                        fields,
+                    };
+                    return self.wrap_packed_dims(sty, &pdims, scope, env);
+                }
+                return RtlType::TaggedUnion {
+                    name: alias,
+                    packed: false,
+                    signed: false,
+                    four_state,
+                    tag_width,
+                    width: None,
+                    fields,
+                };
+            }
             if is_packed {
                 let mut raw_members: Vec<RawMember> = Vec::new();
                 for m in self.children(dt) {
@@ -646,7 +702,7 @@ impl Builder<'_> {
                                     return f.ty;
                                 }
                             }
-                            RtlType::UnpackedStruct { fields, .. } => {
+                            RtlType::UnpackedStruct { fields, .. } | RtlType::TaggedUnion { fields, .. } => {
                                 if let Some((_, fty)) = fields.into_iter().find(|(n, _)| n == field_name) {
                                     return fty;
                                 }

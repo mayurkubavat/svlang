@@ -73,6 +73,7 @@ fn simple_type(t: &Tree, method: NodeId) -> Option<String> {
 struct Arg {
     name: String,
     dir: String,
+    ty: Option<String>,
     has_default: bool,
     is_default_kw: bool,
 }
@@ -124,6 +125,7 @@ fn override_specs(own: &[&str]) -> (bool, bool, bool) {
 struct Method {
     tree: usize,
     node: NodeId,
+    is_task: bool,
     virt: bool,
     vis: Vis,
     specs: (bool, bool, bool),
@@ -168,20 +170,35 @@ fn method_args(t: &Tree, m: NodeId) -> Option<Vec<Arg>> {
         return (!non_ansi).then(Vec::new);
     };
     let mut dir = "input".to_string();
+    let mut cur_ty: Option<String> = None;
     let mut out = Vec::new();
     for p in t.children(pl).filter(|&c| t.kind(c) == Port) {
         let own = own_toks(t, p);
         if own.as_slice() == ["default"] {
-            out.push(Arg { name: "default".into(), dir: "default".into(), has_default: true, is_default_kw: true });
+            out.push(Arg {
+                name: "default".into(),
+                dir: "default".into(),
+                ty: None,
+                has_default: true,
+                is_default_kw: true,
+            });
             continue;
         }
-        if let Some(d) = own.iter().find(|x| matches!(**x, "input" | "output" | "inout" | "ref")) {
+        let has_dir = own.iter().find(|x| matches!(**x, "input" | "output" | "inout" | "ref"));
+        if let Some(d) = has_dir {
             dir = if own.contains(&"const") { "const ref".into() } else { d.to_string() };
+            if t.child(p, DataType).is_none() {
+                cur_ty = None;
+            }
+        }
+        if let Some(dt) = t.child(p, DataType) {
+            let tk = all_toks(t, dt);
+            cur_ty = (tk.len() == 1 && BUILTIN.contains(&tk[0])).then(|| tk[0].to_string());
         }
         let decl = t.child(p, Declarator);
         let name = decl.map(|d| name_of(t, d)).unwrap_or_default();
         let has_default = decl.is_some_and(|d| own_toks(t, d).contains(&"=")) || own.contains(&"=");
-        out.push(Arg { name, dir: dir.clone(), has_default, is_default_kw: false });
+        out.push(Arg { name, dir: dir.clone(), ty: cur_ty.clone(), has_default, is_default_kw: false });
     }
     Some(out)
 }
@@ -259,6 +276,7 @@ pub fn check(trees: &[Tree]) -> Vec<Diag> {
                             Method {
                                 tree: ix,
                                 node: m,
+                                is_task: t.kind(m) == TaskDecl || m_own.contains(&"task"),
                                 virt: is_virtual(t, m),
                                 vis,
                                 specs: override_specs(&m_own),
@@ -1137,9 +1155,10 @@ fn out_of_block<'a>(trees: &[Tree], unique: &dyn Fn(&str) -> Option<&'a Class>, 
                 continue;
             }
             let full = name_of(t, n);
-            let Some((c, m)) = full.split_once("::") else { continue };
-            let (c, m) = (c.trim(), m.trim());
-            let key = format!("{c}::{m}");
+            let Some((c_raw, m)) = full.split_once("::") else { continue };
+            let (c_raw, m) = (c_raw.trim(), m.trim());
+            let c = c_raw.split('#').next().unwrap_or(c_raw).trim();
+            let key = format!("{c_raw}::{m}");
             let at = t.child(n, Name).unwrap_or(n);
             let own = own_toks(t, n);
             if let Some(kw) = own.iter().position(|x| matches!(*x, "function" | "task")) {
@@ -1157,10 +1176,30 @@ fn out_of_block<'a>(trees: &[Tree], unique: &dyn Fn(&str) -> Option<&'a Class>, 
                 continue;
             }
             let Some(class) = unique(c) else { continue };
-            let Some(proto) = class.methods.get(m) else { continue };
+            let Some(proto) = class.methods.get(m) else {
+                out.push(Diag {
+                    tree: ix,
+                    node: at,
+                    message: format!("out-of-block method '{key}' has no matching 'extern' prototype in class '{c}'"),
+                });
+                continue;
+            };
             let pt = &trees[proto.tree];
             if pt.kind(proto.node) != MethodPrototype {
+                out.push(Diag {
+                    tree: ix,
+                    node: at,
+                    message: format!("out-of-block method '{key}' does not match an 'extern' prototype"),
+                });
                 continue;
+            }
+            let body_is_task = t.kind(n) == TaskDecl;
+            if body_is_task != proto.is_task {
+                out.push(Diag {
+                    tree: ix,
+                    node: at,
+                    message: format!("out-of-block method '{key}' does not match function/task kind of its prototype"),
+                });
             }
             if let (Some(r), Some(pr)) = (simple_type(t, n), &proto.ret) {
                 if &r != pr {
@@ -1171,6 +1210,44 @@ fn out_of_block<'a>(trees: &[Tree], unique: &dyn Fn(&str) -> Option<&'a Class>, 
                             "return type '{r}' of method '{m}' does not match '{pr}' declared in its prototype"
                         ),
                     });
+                }
+            }
+            if let (Some(body_args), Some(proto_args)) = (method_args(t, n), &proto.args) {
+                if body_args.len() != proto_args.len() {
+                    out.push(Diag {
+                        tree: ix,
+                        node: at,
+                        message: format!(
+                            "out-of-block method '{key}' has {} argument(s), but its prototype declares {}",
+                            body_args.len(),
+                            proto_args.len()
+                        ),
+                    });
+                } else {
+                    for (ba, pa) in body_args.iter().zip(proto_args.iter()) {
+                        if ba.dir != pa.dir {
+                            out.push(Diag {
+                                tree: ix,
+                                node: at,
+                                message: format!(
+                                    "argument '{}' of out-of-block method '{key}' has direction '{}', expected '{}'",
+                                    ba.name, ba.dir, pa.dir
+                                ),
+                            });
+                        }
+                        if let (Some(bt), Some(pt_ty)) = (&ba.ty, &pa.ty) {
+                            if bt != pt_ty {
+                                out.push(Diag {
+                                    tree: ix,
+                                    node: at,
+                                    message: format!(
+                                        "argument '{}' of out-of-block method '{key}' has type '{bt}', expected '{pt_ty}'",
+                                        ba.name
+                                    ),
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }

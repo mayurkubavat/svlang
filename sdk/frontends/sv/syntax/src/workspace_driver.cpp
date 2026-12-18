@@ -1441,8 +1441,8 @@ void CollectInstantiatedModules(const std::vector<ModuleItem>& items,
   }
 }
 
-void MergeCompilationUnit(CompilationUnit& dst, CompilationUnit&& src,
-                          const std::string& lib_name) {
+void MergeCompilationUnit(CompilationUnit& dst, CompilationUnit&& src, const std::string& lib_name,
+                          uint32_t isolated_unit_id = 0) {
   for (PackageDecl& p : src.packages) {
     dst.packages.push_back(std::move(p));
   }
@@ -1450,10 +1450,22 @@ void MergeCompilationUnit(CompilationUnit& dst, CompilationUnit&& src,
     if (!lib_name.empty()) {
       m.library_name = lib_name;
     }
+    if (isolated_unit_id != 0) {
+      m.compilation_unit_id = isolated_unit_id;
+    }
     dst.modules.push_back(std::move(m));
   }
-  for (ModuleItem& it : src.unit_items) {
-    dst.unit_items.push_back(std::move(it));
+  if (isolated_unit_id != 0) {
+    if (dst.isolated_unit_items.size() < isolated_unit_id) {
+      dst.isolated_unit_items.resize(isolated_unit_id);
+    }
+    for (ModuleItem& it : src.unit_items) {
+      dst.isolated_unit_items[isolated_unit_id - 1u].push_back(std::move(it));
+    }
+  } else {
+    for (ModuleItem& it : src.unit_items) {
+      dst.unit_items.push_back(std::move(it));
+    }
   }
   for (ConfigDecl& c : src.configs) {
     dst.configs.push_back(std::move(c));
@@ -1565,14 +1577,53 @@ Result<CompilationUnit> LoadCompilationUnitFromFilelist(const sv::query::Filelis
     CollectInstantiatedModules(u.unit_items, wanted_defs);
   };
 
-  // 1. Parse primary source files (tagging logical library if matched by `-libmap`).
-  for (const std::string& f : filelist.files) {
-    SV_ASSIGN_OR_RETURN(CompilationUnit cu,
-                        ParseDiskFileUnit(sources, f, pp_opts, features, diags));
-    const std::string lib = combined_map.MatchLibrary(f).value_or("");
-    loaded_lib_files.insert((lib.empty() ? "work" : lib) + ":" + CanonicalOrLexical(f));
-    record_unit(cu, lib);
-    MergeCompilationUnit(merged, std::move(cu), lib);
+  // 1. Parse primary source files (honoring `-mfcu` shared compilation unit vs `-sfcu` isolated
+  // per-file compilation units, IEEE 1800-2023 §3.12.1, and `-libmap` library tagging).
+  if (filelist.compilation_unit_mode == sv::query::CompilationUnitMode::kMultiFile &&
+      !filelist.files.empty()) {
+    std::vector<uint32_t> fids;
+    fids.reserve(filelist.files.size());
+    for (const std::string& f : filelist.files) {
+      std::ifstream ifs(f, std::ios::binary);
+      if (!ifs) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, sv::Format("cannot open source file '{}'", f)));
+      }
+      std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+      fids.push_back(sources.AddBuffer(f, std::move(content)));
+    }
+    PreprocessOptions mfcu_pp = pp_opts;
+    if (diags != nullptr && mfcu_pp.diagnostics == nullptr) {
+      mfcu_pp.diagnostics = diags;
+    }
+    Preprocessor pp(sources, std::move(mfcu_pp));
+    SV_ASSIGN_OR_RETURN(PreprocessOutput out, pp.PreprocessFiles(fids));
+    SV_ASSIGN_OR_RETURN(CompilationUnit cu, ParseTokens(out, features, &sources, diags));
+    if (diags != nullptr && diags->HasErrors()) {
+      return std::unexpected(diags->FirstError());
+    }
+    for (const std::string& f : filelist.files) {
+      const std::string lib = combined_map.MatchLibrary(f).value_or("");
+      loaded_lib_files.insert((lib.empty() ? "work" : lib) + ":" + CanonicalOrLexical(f));
+    }
+    record_unit(cu, "");
+    merged.timescale = cu.timescale;
+    merged.default_nettype = cu.default_nettype;
+    merged.unit_timeunit_exp = cu.unit_timeunit_exp;
+    merged.unit_timeprecision_exp = cu.unit_timeprecision_exp;
+    MergeCompilationUnit(merged, std::move(cu), "", 0u);
+  } else {
+    const bool is_sfcu =
+        (filelist.compilation_unit_mode == sv::query::CompilationUnitMode::kSingleFile);
+    uint32_t next_unit_id = 1u;
+    for (const std::string& f : filelist.files) {
+      SV_ASSIGN_OR_RETURN(CompilationUnit cu,
+                          ParseDiskFileUnit(sources, f, pp_opts, features, diags));
+      const std::string lib = combined_map.MatchLibrary(f).value_or("");
+      loaded_lib_files.insert((lib.empty() ? "work" : lib) + ":" + CanonicalOrLexical(f));
+      record_unit(cu, lib);
+      MergeCompilationUnit(merged, std::move(cu), lib, is_sfcu ? next_unit_id++ : 0u);
+    }
   }
 
   // 2. Parse additional files declared by `-libmap` into their logical libraries.

@@ -44,6 +44,13 @@ const CLASS_BUILTINS: &[&str] = &[
     "new",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConstVarKind {
+    None,
+    Global,
+    Instance(usize),
+}
+
 fn own_toks(t: &Tree, n: NodeId) -> Vec<&str> {
     t.node(n)
         .children
@@ -676,41 +683,27 @@ impl<'a> Ctx<'a> {
                     }
                 }
             }
+            NewExpr => {
+                // `A a = new()` or `a = new(...)`: reject instantiating an abstract (`virtual`) class
+                // and check constructor visibility. Exclude array `new[n]` and shallow copy `new obj`.
+                let own = own_toks(t, n);
+                let is_array = own.contains(&"[");
+                let is_shallow_copy = t.child(n, ArgList).is_none() && t.children(n).next().is_some();
+                if is_array || is_shallow_copy {
+                    return;
+                }
+                let target_cls = self.new_target_class(ix, t, n, parent);
+                if let Some(cs) = target_cls {
+                    self.check_new_class(ix, t, n, parent, cs, &mut err);
+                }
+            }
             NameExpr if t.bare_text(n) == "new" => {
-                // `A a = new` or `a = new(...)` constructor visibility check.
+                // `A a = new` or `a = new(...)` constructor visibility and abstract-class check.
                 let call_or_self =
                     up(parent, n).filter(|&p| t.kind(p) == CallExpr && t.children(p).next() == Some(n)).unwrap_or(n);
-                let target_cls = match up(parent, call_or_self) {
-                    Some(decl) if t.kind(decl) == Declarator => up(parent, decl)
-                        .filter(|&dd| t.kind(dd) == DataDecl)
-                        .and_then(|dd| t.child(dd, DataType))
-                        .map(|dt| t.bare_text(dt))
-                        .and_then(|nm| self.classes.get(nm.trim()).copied().flatten()),
-                    Some(bin)
-                        if t.kind(bin) == BinaryExpr
-                            && own_toks(t, bin).first() == Some(&"=")
-                            && t.children(bin).nth(1) == Some(call_or_self) =>
-                    {
-                        t.children(bin)
-                            .next()
-                            .and_then(|lhs| self.sym_of_name(ix, t, lhs, parent))
-                            .and_then(|s| self.resolved_type(s))
-                            .filter(|ty| !ty.contains(['{', '$', '[', '#', ' ']))
-                            .and_then(|ty| {
-                                let cname = ty.rsplit(['.', ':']).next().unwrap_or(&ty);
-                                self.classes.get(cname).copied().flatten()
-                            })
-                    }
-                    _ => None,
-                };
+                let target_cls = self.new_target_class(ix, t, call_or_self, parent);
                 if let Some(cs) = target_cls {
-                    if let Some(v) = self.member_vis(cs, "new") {
-                        if !self.can_access(ix, t, n, parent, cs, v) {
-                            let cname =
-                                self.scopes.scopes[cs].symbol.map_or("class", |y| self.scopes.symbols[y].name.as_str());
-                            err(n, format!("cannot access constructor 'new' of class '{cname}'"));
-                        }
-                    }
+                    self.check_new_class(ix, t, n, parent, cs, &mut err);
                 }
             }
             ExprOrDist => {
@@ -875,13 +868,7 @@ impl<'a> Ctx<'a> {
                         None => return,
                     }
                 }
-                if t.kind(lhs) != NameExpr {
-                    return;
-                }
-                let Some(sym) = self.sym_of_name(ix, t, lhs, parent) else { return };
-                if self.is_const_var(sym) {
-                    err(lhs, format!("cannot assign to const variable '{}'", self.scopes.symbols[sym].name));
-                }
+                self.check_const_assign(ix, t, lhs, parent, &mut err);
             }
             PrefixExpr | PostfixExpr => {
                 let own = own_toks(t, n);
@@ -895,13 +882,7 @@ impl<'a> Ctx<'a> {
                         None => return,
                     }
                 }
-                if t.kind(lhs) != NameExpr {
-                    return;
-                }
-                let Some(sym) = self.sym_of_name(ix, t, lhs, parent) else { return };
-                if self.is_const_var(sym) {
-                    err(lhs, format!("cannot assign to const variable '{}'", self.scopes.symbols[sym].name));
-                }
+                self.check_const_assign(ix, t, lhs, parent, &mut err);
             }
             CallExpr => {
                 let kids: Vec<NodeId> = t.children(n).collect();
@@ -992,22 +973,179 @@ impl<'a> Ctx<'a> {
         None
     }
 
-    /// `rand`, `randc` or neither (empty) on a variable's declaration.
-    /// A variable declared `const` outside a class.
-    fn is_const_var(&self, sym: usize) -> bool {
-        let y = &self.scopes.symbols[sym];
-        if y.kind != SymKind::Variable {
-            return false;
+    fn new_target_class(&self, ix: usize, t: &Tree, rhs_node: NodeId, parent: &[u32]) -> Option<usize> {
+        match up(parent, rhs_node) {
+            Some(decl) if t.kind(decl) == Declarator => up(parent, decl)
+                .filter(|&dd| t.kind(dd) == DataDecl)
+                .and_then(|dd| t.child(dd, DataType))
+                .map(|dt| t.bare_text(dt))
+                .and_then(|nm| {
+                    let trimmed = nm.trim();
+                    let cname = trimmed.rsplit(['.', ':']).next().unwrap_or(trimmed);
+                    self.classes.get(cname).copied().flatten()
+                }),
+            Some(bin)
+                if t.kind(bin) == BinaryExpr
+                    && own_toks(t, bin).first() == Some(&"=")
+                    && t.children(bin).nth(1) == Some(rhs_node) =>
+            {
+                t.children(bin)
+                    .next()
+                    .and_then(|lhs| self.sym_of_name(ix, t, lhs, parent))
+                    .and_then(|s| self.resolved_type(s))
+                    .filter(|ty| !ty.contains(['{', '$', '[', '#', ' ']))
+                    .and_then(|ty| {
+                        let cname = ty.rsplit(['.', ':']).next().unwrap_or(&ty);
+                        self.classes.get(cname).copied().flatten()
+                    })
+            }
+            _ => None,
         }
-        let (t, parent) = (&self.trees[y.tree], &self.parents[y.tree]);
-        let mut cur = Some(y.node);
+    }
+
+    fn check_new_class(
+        &self,
+        ix: usize,
+        t: &Tree,
+        n: NodeId,
+        parent: &[u32],
+        cs: usize,
+        err: &mut impl FnMut(NodeId, String),
+    ) {
+        if let Some(y) = self.scopes.scopes[cs].symbol {
+            let cls_sym = &self.scopes.symbols[y];
+            let ct = &self.trees[cls_sym.tree];
+            let c_own = own_toks(ct, cls_sym.node);
+            if c_own.contains(&"virtual") || c_own.contains(&"interface") {
+                err(n, format!("cannot instantiate abstract class '{}'", cls_sym.name));
+            }
+        }
+        if let Some(v) = self.member_vis(cs, "new") {
+            if !self.can_access(ix, t, n, parent, cs, v) {
+                let cname = self.scopes.scopes[cs].symbol.map_or("class", |y| self.scopes.symbols[y].name.as_str());
+                err(n, format!("cannot access constructor 'new' of class '{cname}'"));
+            }
+        }
+    }
+
+    fn enclosing_ctor_class(&self, ix: usize, t: &Tree, n: NodeId, parent: &[u32]) -> Option<usize> {
+        let mut cur = up(parent, n);
         while let Some(a) = cur {
-            if t.kind(a) == DataDecl {
-                return own_toks(t, a).contains(&"const") && up(parent, a).is_none_or(|p| t.kind(p) != ClassDecl);
+            if t.kind(a) == FunctionDecl {
+                let fname = t.child(a, Name).map(|nm| t.bare_text(nm)).unwrap_or_default();
+                let trimmed = fname.trim();
+                if trimmed == "new" {
+                    return self.class_of(ix, a);
+                }
+                if let Some((cls_part, "new")) = trimmed.rsplit_once("::") {
+                    let cname = cls_part.split('#').next().unwrap_or(cls_part).trim();
+                    return self.classes.get(cname).copied().flatten();
+                }
+                return None;
+            }
+            if matches!(t.kind(a), TaskDecl | ClassDecl | ModuleDecl | InterfaceDecl | ProgramDecl | PackageDecl) {
+                return None;
             }
             cur = up(parent, a);
         }
-        false
+        None
+    }
+
+    fn check_const_assign(
+        &self,
+        ix: usize,
+        t: &Tree,
+        lhs: NodeId,
+        parent: &[u32],
+        err: &mut impl FnMut(NodeId, String),
+    ) {
+        let (sym, via_this_or_local) = match t.kind(lhs) {
+            NameExpr => {
+                let Some(sym) = self.sym_of_name(ix, t, lhs, parent) else { return };
+                (sym, true)
+            }
+            MemberExpr => {
+                let own = own_toks(t, lhs);
+                if own.len() != 2 || own[0] != "." {
+                    return;
+                }
+                let member = own[1];
+                let Some(base) = t.children(lhs).next() else { return };
+                if t.kind(base) == NameExpr && t.bare_text(base) == "this" {
+                    let Some(cls) = self.class_of(ix, lhs).or_else(|| self.enclosing_ctor_class(ix, t, lhs, parent))
+                    else {
+                        return;
+                    };
+                    let Some(msym) = self.class_member(cls, member) else { return };
+                    (msym, true)
+                } else {
+                    let Some(bsym) = self.sym_of_name(ix, t, base, parent) else { return };
+                    let Some(ty) = self.resolved_type(bsym).filter(|ty| !ty.contains(['{', '$', '[', '#', ' '])) else {
+                        return;
+                    };
+                    let cname = ty.rsplit(['.', ':']).next().unwrap_or(&ty);
+                    let Some(Some(cls)) = self.classes.get(cname) else { return };
+                    let Some(msym) = self.class_member(*cls, member) else { return };
+                    (msym, false)
+                }
+            }
+            _ => return,
+        };
+        match self.const_var_kind(sym) {
+            ConstVarKind::None => {}
+            ConstVarKind::Global => {
+                err(lhs, format!("cannot assign to const variable '{}'", self.scopes.symbols[sym].name));
+            }
+            ConstVarKind::Instance(owner_cls) => {
+                let in_owner_ctor =
+                    via_this_or_local && self.enclosing_ctor_class(ix, t, lhs, parent) == Some(owner_cls);
+                if !in_owner_ctor {
+                    err(
+                        lhs,
+                        format!(
+                            "cannot assign to instance const property '{}' outside class constructor 'new'",
+                            self.scopes.symbols[sym].name
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Classifies a variable symbol as non-const, global const (non-class `const`
+    /// or initialized class `const`), or instance const (uninitialized class `const`,
+    /// IEEE 1800-2023 §8.19).
+    fn const_var_kind(&self, sym: usize) -> ConstVarKind {
+        let y = &self.scopes.symbols[sym];
+        if y.kind != SymKind::Variable {
+            return ConstVarKind::None;
+        }
+        let (t, parent) = (&self.trees[y.tree], &self.parents[y.tree]);
+        let mut decl_node = None;
+        let mut cur = Some(y.node);
+        while let Some(a) = cur {
+            if t.kind(a) == Declarator && decl_node.is_none() {
+                decl_node = Some(a);
+            }
+            if t.kind(a) == DataDecl {
+                if !own_toks(t, a).contains(&"const") {
+                    return ConstVarKind::None;
+                }
+                if let Some(p) = up(parent, a).filter(|&p| t.kind(p) == ClassDecl) {
+                    let has_init = decl_node.is_some_and(|d| own_toks(t, d).contains(&"="));
+                    if has_init {
+                        return ConstVarKind::Global;
+                    }
+                    if let Some(&cls_sc) = self.opener.get(&(y.tree, p)) {
+                        return ConstVarKind::Instance(cls_sc);
+                    }
+                    return ConstVarKind::Global;
+                }
+                return ConstVarKind::Global;
+            }
+            cur = up(parent, a);
+        }
+        ConstVarKind::None
     }
 
     fn rand_kind(&self, sym: usize) -> Option<&'static str> {

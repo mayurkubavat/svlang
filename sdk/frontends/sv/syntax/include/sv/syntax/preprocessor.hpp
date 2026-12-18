@@ -101,6 +101,14 @@ struct PreprocessOptions {
   DiagnosticBag* diagnostics = nullptr;        ///< Optional multi-diagnostic collector.
 };
 
+/// Recorded IEEE 1800-2023 §22.12 `` `line `` directive.
+struct LineDirectiveRecord {
+  size_t token_index = 0;
+  uint32_t line = 1;
+  std::string file;
+  uint8_t level = 0;
+};
+
 /// Output of preprocessing one or more source files.
 struct PreprocessOutput {
   std::vector<Token> tokens;
@@ -112,6 +120,11 @@ struct PreprocessOutput {
   /// IEEE 1800-2023 §22.10 `` `celldefine `` / `` `endcelldefine `` / `` `resetall ``
   /// transitions indexed by output token position (`{tok_idx, in_celldefine}`).
   std::vector<std::pair<size_t, bool>> celldefines;
+  /// IEEE 1800-2023 §22.7 `` `timescale `` / `` `resetall `` transitions indexed by
+  /// output token position (`std::nullopt` when unset or cleared by `` `resetall ``).
+  std::vector<std::pair<size_t, std::optional<Timescale>>> timescales;
+  /// IEEE 1800-2023 §22.12 `` `line `` directives encountered in order.
+  std::vector<LineDirectiveRecord> line_directives;
 };
 
 /// IEEE 1800-2023 §22 preprocessor transforming source buffers into a flat token stream.
@@ -168,7 +181,7 @@ class Preprocessor {
                          uint32_t exp_line, SourceLoc macro_def_loc,
                          pp_detail::TokenChunkBuffer& out);
   Status ParseDefine(std::string_view text, size_t& pos, SourceLoc loc);
-  Status ParseTimescale(std::string_view text, size_t& pos, SourceLoc loc);
+  Status ParseTimescale(std::string_view text, size_t& pos, SourceLoc loc, size_t tok_idx);
   Result<std::string> SubstituteMacro(const CompiledMacro& compiled,
                                       const std::vector<std::string>& args,
                                       SourceLoc call_loc) const;
@@ -196,9 +209,18 @@ class Preprocessor {
       macros_;
   std::vector<CondFrame> cond_stack_;
   Timescale timescale_{};
+  std::optional<Timescale> active_timescale_;
   std::string default_nettype_ = "wire";
   bool in_celldefine_ = false;
   std::vector<std::pair<size_t, bool>> recorded_celldefines_;
+  std::vector<std::pair<size_t, std::optional<Timescale>>> recorded_timescales_;
+  std::vector<LineDirectiveRecord> recorded_line_directives_;
+  struct LineOverrideState {
+    uint32_t directive_phys_line = 0;
+    uint32_t target_line = 1;
+    std::string logical_file;
+  };
+  std::vector<std::optional<LineOverrideState>> file_line_overrides_;
   uint32_t current_expansion_id_ = 0;
   std::vector<std::string> active_macros_;
   std::vector<LrmEdition> keyword_edition_stack_;  ///< IEEE §22.14 `begin_keywords` stack.

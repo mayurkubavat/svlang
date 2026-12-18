@@ -377,6 +377,7 @@ Result<ExprPtr> Parser::ParsePrimary() {
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     } else if (Check(TokenKind::kIdent)) {
       SV_ASSIGN_OR_RETURN(ExprPtr copy_src, ParsePrimaryAndPostfix());
+      ne.is_shallow_copy = true;
       ne.args.push_back(std::move(copy_src));
       ne.arg_names.emplace_back();
     }

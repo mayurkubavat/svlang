@@ -150,6 +150,10 @@ RecoveringParseResult Parser::ParseCompilationUnitRecovering(Timescale timescale
 Result<CompilationUnit> Parser::ParseCompilationUnitImpl(Timescale timescale) {
   CompilationUnit cu;
   cu.timescale = timescale;
+  unit_timeunit_exp_.reset();
+  unit_timeprecision_exp_.reset();
+  active_timeunit_exp_ = &unit_timeunit_exp_;
+  active_timeprecision_exp_ = &unit_timeprecision_exp_;
 
   while (!AtEof()) {
     const size_t loop_pos = pos_;
@@ -298,6 +302,8 @@ Result<CompilationUnit> Parser::ParseCompilationUnitImpl(Timescale timescale) {
     cu.modules.push_back(std::move(nested));
   }
   nested_modules_.clear();
+  cu.unit_timeunit_exp = unit_timeunit_exp_;
+  cu.unit_timeprecision_exp = unit_timeprecision_exp_;
   return cu;
 }
 
@@ -453,6 +459,34 @@ Result<ModuleDecl> Parser::ParseModuleDecl() {
   mod.is_program = kw.Is(TokenKind::kKwProgram);
   mod.is_cell = IsInCelldefine(start_tok_idx);
   mod.loc = kw.loc;
+  std::optional<int32_t> mod_tu;
+  std::optional<int32_t> mod_tp;
+  auto* const prev_tu = active_timeunit_exp_;
+  auto* const prev_tp = active_timeprecision_exp_;
+  active_timeunit_exp_ = &mod_tu;
+  active_timeprecision_exp_ = &mod_tp;
+  auto finalize_mod_ts = [&]() {
+    active_timeunit_exp_ = prev_tu;
+    active_timeprecision_exp_ = prev_tp;
+    const std::optional<Timescale> pp_ts = ActiveTimescale(start_tok_idx);
+    const std::optional<int32_t> eff_u =
+        mod_tu.has_value()
+            ? mod_tu
+            : (unit_timeunit_exp_.has_value()
+                   ? unit_timeunit_exp_
+                   : (pp_ts.has_value() ? std::optional<int32_t>(pp_ts->unit_exp) : std::nullopt));
+    const std::optional<int32_t> eff_p =
+        mod_tp.has_value()
+            ? mod_tp
+            : (unit_timeprecision_exp_.has_value()
+                   ? unit_timeprecision_exp_
+                   : (pp_ts.has_value() ? std::optional<int32_t>(pp_ts->precision_exp) : eff_u));
+    if (eff_u.has_value() && eff_p.has_value()) {
+      mod.timescale = Timescale{.unit_exp = *eff_u, .precision_exp = *eff_p};
+    } else if (eff_p.has_value()) {
+      mod.timescale = Timescale{.unit_exp = std::max(-9, *eff_p), .precision_exp = *eff_p};
+    }
+  };
 
   if (Match(TokenKind::kKwAutomatic)) {
     mod.is_automatic = true;
@@ -541,6 +575,7 @@ Result<ModuleDecl> Parser::ParseModuleDecl() {
           Expect(end_kw, mod.is_interface ? "'endinterface'"
                                           : (mod.is_program ? "'endprogram'" : "'endmodule'"));
       !est.has_value()) {
+    finalize_mod_ts();
     if (!Recovering()) {
       return std::unexpected(std::move(est).error());
     }
@@ -549,6 +584,7 @@ Result<ModuleDecl> Parser::ParseModuleDecl() {
     return mod;
   }
   ConsumeOptionalEndLabel();
+  finalize_mod_ts();
   mod.span = SpanFrom(start);
   return mod;
 }
@@ -911,6 +947,42 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
   }
   if (CheckIdentKw("timeunit") || CheckIdentKw("timeprecision")) {
     // IEEE 1800-2023 §3.14.2.2 `timeunit 1ns [/ 1ps];` / `timeprecision 1ps;`.
+    auto parse_time_exp = [](std::string_view lit) -> std::optional<int32_t> {
+      size_t digits = 0;
+      while (digits < lit.size() && std::isdigit(static_cast<unsigned char>(lit[digits])) != 0) {
+        ++digits;
+      }
+      int32_t mag = 0;
+      const std::string_view m = lit.substr(0, digits);
+      if (m == "1") {
+        mag = 0;
+      } else if (m == "10") {
+        mag = 1;
+      } else if (m == "100") {
+        mag = 2;
+      } else {
+        return std::nullopt;
+      }
+      const std::string_view u = lit.substr(digits);
+      int32_t base = 0;
+      if (u == "s") {
+        base = 0;
+      } else if (u == "ms") {
+        base = -3;
+      } else if (u == "us") {
+        base = -6;
+      } else if (u == "ns") {
+        base = -9;
+      } else if (u == "ps") {
+        base = -12;
+      } else if (u == "fs") {
+        base = -15;
+      } else {
+        return std::nullopt;
+      }
+      return base + mag;
+    };
+    const bool is_unit = CheckIdentKw("timeunit");
     Advance();
     if (!Check(TokenKind::kTimeLiteral)) {
       return std::unexpected(Error::Make(
@@ -918,7 +990,19 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
           sv::Format("expected time literal in timeunit/timeprecision, got '{}'", Peek().text),
           Peek().loc));
     }
-    Advance();
+    const Token first_lit = Advance();
+    const std::optional<int32_t> first_exp = parse_time_exp(first_lit.text);
+    if (is_unit) {
+      if (active_timeunit_exp_ != nullptr && first_exp.has_value() &&
+          !active_timeunit_exp_->has_value()) {
+        *active_timeunit_exp_ = *first_exp;
+      }
+    } else {
+      if (active_timeprecision_exp_ != nullptr && first_exp.has_value() &&
+          !active_timeprecision_exp_->has_value()) {
+        *active_timeprecision_exp_ = *first_exp;
+      }
+    }
     if (Match(TokenKind::kSlash)) {
       if (!Check(TokenKind::kTimeLiteral)) {
         return std::unexpected(Error::Make(
@@ -926,7 +1010,12 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
             sv::Format("expected time precision literal after '/', got '{}'", Peek().text),
             Peek().loc));
       }
-      Advance();
+      const Token prec_lit = Advance();
+      const std::optional<int32_t> prec_exp = parse_time_exp(prec_lit.text);
+      if (active_timeprecision_exp_ != nullptr && prec_exp.has_value() &&
+          !active_timeprecision_exp_->has_value()) {
+        *active_timeprecision_exp_ = *prec_exp;
+      }
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
     return OkStatus();
@@ -1073,6 +1162,19 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
     return ParseSwitchOrPullInstDecl(items);
   }
 
+  // IEEE 1800-2023 §17.7 free random checker variables (`rand bit x;`).
+  if (t.Is(TokenKind::kKwRand)) {
+    Advance();
+    const size_t before = items.size();
+    SV_RETURN_IF_ERROR(ParseVarDeclListInto(items));
+    for (size_t idx = before; idx < items.size(); ++idx) {
+      if (auto* vd = std::get_if<VarDecl>(&items[idx].node); vd != nullptr) {
+        vd->rand_qual = AstRandQual::kRand;
+      }
+    }
+    return OkStatus();
+  }
+
   // Variable / net declaration starting with qualifier or built-in type.
   if (t.Is(TokenKind::kKwConst) || t.Is(TokenKind::kKwStatic) || t.Is(TokenKind::kKwAutomatic) ||
       IsBuiltinTypeStart(t.kind) || CheckIdentKw("wreal") || CheckIdentKw("interconnect")) {
@@ -1110,7 +1212,8 @@ Result<CompilationUnit> ParseTokens(const PreprocessOutput& preprocessed, Featur
     }
     return std::unexpected(Error::Make(ErrorCode::kUnsupportedConstruct, msg));
   }
-  detail::Parser parser(preprocessed.tokens, features, sources, diags, preprocessed.celldefines);
+  detail::Parser parser(preprocessed.tokens, features, sources, diags, preprocessed.celldefines,
+                        preprocessed.timescales);
   SV_ASSIGN_OR_RETURN(CompilationUnit cu, parser.ParseCompilationUnit(preprocessed.timescale));
   cu.default_nettype = preprocessed.default_nettype;
   return cu;
@@ -1128,7 +1231,8 @@ RecoveringParseResult ParseTokensRecovering(const PreprocessOutput& preprocessed
         DiagnosticSpan{});
     return RecoveringParseResult{.unit = CompilationUnit{}, .had_errors = true};
   }
-  detail::Parser parser(preprocessed.tokens, features, sources, &diags, preprocessed.celldefines);
+  detail::Parser parser(preprocessed.tokens, features, sources, &diags, preprocessed.celldefines,
+                        preprocessed.timescales);
   auto res = parser.ParseCompilationUnitRecovering(preprocessed.timescale);
   res.unit.default_nettype = preprocessed.default_nettype;
   return res;

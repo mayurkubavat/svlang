@@ -120,7 +120,7 @@ impl Builder<'_> {
         let parent = self.parent_node(decl)?;
         let pr = NodeRef { tree: decl.tree, node: parent };
         if parent == t.root {
-            return Some(self.unit);
+            return Some(self.unit_for(decl.tree));
         }
         self.node_scope.get(&pr).copied()
     }

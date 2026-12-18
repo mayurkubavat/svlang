@@ -398,6 +398,10 @@ class FilelistParserState {
         if (auto lm = next_val(tok); lm.has_value()) {
           result_.lib_maps.push_back(ResolvePath(*lm, cur_base));
         }
+      } else if (tok == "-mfcu" || tok == "--single-unit") {
+        result_.compilation_unit_mode = CompilationUnitMode::kMultiFile;
+      } else if (tok == "-sfcu" || tok == "--separate-units") {
+        result_.compilation_unit_mode = CompilationUnitMode::kSingleFile;
       } else if (tok == "-timescale" || tok == "--timescale") {
         if (auto ts = next_val(tok); ts.has_value()) {
           result_.timescale = std::move(*ts);

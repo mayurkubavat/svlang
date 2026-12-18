@@ -160,7 +160,11 @@ pub fn check(trees: &[Tree]) -> Vec<Diag> {
             let k = t.kind(n);
             if is_scope(k) || matches!(k, UdpDecl | ConfigDecl) {
                 if let Some(name) = t.child(n, Name).and_then(|x| last_ident(t, x)) {
-                    b.global.insert(name.clone());
+                    let is_isolated_unit_class =
+                        t.isolated_unit && k == ClassDecl && b.parents[ix][n.0 as usize] == t.root.0;
+                    if !is_isolated_unit_class {
+                        b.global.insert(name.clone());
+                    }
                     match k {
                         ClassDecl => b.classes.entry(name).or_default().push(At { tree: ix, node: n }),
                         PackageDecl => {
@@ -171,9 +175,11 @@ pub fn check(trees: &[Tree]) -> Vec<Diag> {
                 }
             }
         }
-        let root = At { tree: ix, node: t.root };
-        let own = b.own_names(root);
-        b.global.extend(own.0.iter().cloned());
+        if !t.isolated_unit {
+            let root = At { tree: ix, node: t.root };
+            let own = b.own_names(root);
+            b.global.extend(own.0.iter().cloned());
+        }
     }
     for (ix, t) in trees.iter().enumerate() {
         for n in t.preorder() {

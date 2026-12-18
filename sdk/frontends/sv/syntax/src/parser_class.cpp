@@ -685,6 +685,9 @@ Result<ClassDecl> Parser::ParseClassDecl() {
     }
     return !Peek(i).Is(TokenKind::kTick) && !Peek(i).Is(TokenKind::kTickLBrace);
   }
+  if (LooksLikeModuleInst()) {
+    return false;
+  }
   return IsNamedTypeBeforeIdent();
 }
 
