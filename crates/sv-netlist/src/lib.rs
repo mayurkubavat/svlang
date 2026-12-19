@@ -67,6 +67,7 @@ pub mod sec_miter;
 pub mod sva;
 mod sva_locals;
 mod sva_nfa;
+pub mod svmeta;
 
 pub use abstraction::{AbstractionEntry, AbstractionKind, AbstractionManifest, MemoryAbstractMode};
 pub use cdc_rdc::{
@@ -79,6 +80,10 @@ pub use lower::lower_design;
 pub use sec_miter::{build_sec_miter, RetimingStateMap, SecComparisonMode, SecMiterConfig, SecMiterResult};
 pub use sva::{
     ClockSkip, Compiled, ExternalProperty, PropertyOptions, PropertyOutcome, MAX_PROPERTY_SPAN, MAX_PROPERTY_TERMS,
+};
+pub use svmeta::{
+    extract_svmeta, PartitionMeta, PhaseHint, PhaseKind, RelPredKind, RelationalPred, SignalMeta, SignalRole, SvMeta,
+    SymmetryGroup, SymmetryKind, TaintRoots, SVMETA_SCHEMA_V1,
 };
 
 /// Runs syntax, semantic, and elaboration checks on `trees` and lowers the elaborated design
