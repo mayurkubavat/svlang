@@ -4,7 +4,7 @@ Use Python to inspect a SystemVerilog design, save a snapshot or export entities
 
 ## Set up the native library
 
-If you already have the library, set `SVLANG_SDK_LIB` to its full path. Otherwise, on macOS or Linux, start at the root of the [svlang 0.10.3 source tree](https://github.com/mayurkubavat/svlang/tree/v0.10.3). You need CMake 3.28 or later, Ninja and a C++23 compiler.
+If you already have the library, set `SVLANG_SDK_LIB` to its full path. Otherwise, on macOS or Linux, start at the root of the [svlang 0.10.4 source tree](https://github.com/mayurkubavat/svlang/tree/v0.10.4). You need CMake 3.28 or later, Ninja and a C++23 compiler.
 
 ```sh
 cd sdk
@@ -30,7 +30,7 @@ with Host() as host:
             rows = table.to_pylist()
 ```
 
-Expect ABI `(1, 2)` with the 0.10.3 SDK and a nonempty graph. You can inspect the entity table as Python dictionaries without installing `pyarrow`.
+Expect ABI `(1, 2)` with the 0.10.4 SDK and a nonempty graph. You can inspect the entity table as Python dictionaries without installing `pyarrow`.
 
 ## Export to Apache Arrow
 
@@ -40,7 +40,7 @@ Install `pyarrow` with `python3 -m pip install "svlang-sdk[arrow]"`. Run this ex
 import pyarrow as pa
 from svlang_sdk import Durability, Graph, Host, abi_version
 
-print("C ABI:", abi_version())  # (1, 2) with the 0.10.3 SDK
+print("C ABI:", abi_version())  # (1, 2) with the 0.10.4 SDK
 
 with Host() as host:
     host.set_file(

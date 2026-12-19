@@ -529,8 +529,15 @@ Result<KdbSnapshot> LoadKdbFile(const std::filesystem::path& path) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, sv::Format("failed to open '{}'", path.string())));
   }
-  std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)),
-                             std::istreambuf_iterator<char>());
+  ifs.seekg(0, std::ios::end);
+  const std::streampos end_pos = ifs.tellg();
+  std::vector<uint8_t> bytes;
+  if (end_pos > 0) {
+    ifs.seekg(0, std::ios::beg);
+    bytes.resize(static_cast<size_t>(end_pos));
+    ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    bytes.resize(static_cast<size_t>(ifs.gcount()));
+  }
   return DeserializeKdb(bytes);
 }
 

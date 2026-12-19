@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.4 (2026-12-18)
+
+- Bundles `svlang 0.10.4` with IEEE 1800-2023 `std::process`, SVA local variables and multi-clocking, gate/switch/specify elaboration, exact §11.4.5 4-state logical equality in `sv-ir`/`sv-netlist`, direct `svmeta/v1` RTL metadata extraction, and unmodified UVM 1800.2-2020.3.1 elaboration support.
+
 ## 0.10.3 (2026-12-17)
 
 - Bundles `svlang 0.10.3` with static X-optimism lint rules (`RTL-DAT-007` 4-state to 2-state RTL assignments, `RTL-DAT-008` non-constant `casez`/`casex` items, and `RTL-DAT-009` 2-state RTL module ports), plus word-level dual-rail netlist lowering in `sv-netlist` and `sv-btor2`.

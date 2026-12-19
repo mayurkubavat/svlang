@@ -1018,8 +1018,40 @@ impl<'a> Lowerer<'a> {
                 }
             }
 
-            // ---- Comparisons (IEEE 1800 §11.4.4 / §11.4.5: any X/Z bit -> 1'bx)
-            NetOp::Eq | NetOp::Neq | NetOp::ULt | NetOp::SLt | NetOp::ULe | NetOp::SLe => {
+            // ---- Logical equality (IEEE 1800-2023 §11.4.5):
+            // A known bit mismatch (`~au & ~bu & (av ^ bv) != 0`) unambiguously resolves
+            // `==` to `1'b0` and `!=` to `1'b1`; otherwise any X/Z bit makes the result `1'bx`.
+            NetOp::Eq | NetOp::Neq => {
+                let a = self.rail(args[0]);
+                let b = self.rail(args[1]);
+                if a.u.is_none() && b.u.is_none() {
+                    let cmp = self.op(op.clone(), vec![a.v, b.v], 1, false, loc);
+                    Rail { v: cmp, u: None }
+                } else {
+                    let aw = self.val_width(a.v);
+                    let au = self.u_val(a, aw, loc);
+                    let bu = self.u_val(b, aw, loc);
+                    let unk_mask = self.or(au, bu, loc);
+                    let both_known = self.not(unk_mask, loc);
+                    let diff_bits = self.xor(a.v, b.v, loc);
+                    let known_diff_bits = self.and(diff_bits, both_known, loc);
+                    let zero = self.zero(aw, false, loc);
+                    let has_known_diff = self.op(NetOp::Neq, vec![known_diff_bits, zero], 1, false, loc);
+                    let any_u = self.op(NetOp::Neq, vec![unk_mask, zero], 1, false, loc);
+                    let no_known_diff = self.not(has_known_diff, loc);
+                    let ru = self.and(any_u, no_known_diff, loc);
+                    let rv = if matches!(op, NetOp::Eq) {
+                        let any_diff_or_unk = self.or(any_u, has_known_diff, loc);
+                        self.not(any_diff_or_unk, loc)
+                    } else {
+                        has_known_diff
+                    };
+                    Rail { v: rv, u: self.norm_u(ru) }
+                }
+            }
+
+            // ---- Relational comparisons (IEEE 1800-2023 §11.4.4: any X/Z bit -> 1'bx)
+            NetOp::ULt | NetOp::SLt | NetOp::ULe | NetOp::SLe => {
                 let a = self.rail(args[0]);
                 let b = self.rail(args[1]);
                 let cmp = self.op(op.clone(), vec![a.v, b.v], 1, false, loc);

@@ -726,7 +726,18 @@ fn binary_unknown(op: &str, a: CVal, b: CVal) -> Option<CVal> {
             (Some(ta), Some(tb)) => CVal::bool(ta == tb),
             _ => x1(""),
         },
-        "==" | "!=" | "<" | "<=" | ">" | ">=" => x1(""),
+        "==" | "!=" => {
+            // IEEE 1800-2023 §11.4.5: if any bit position is known in both operands and differs,
+            // the relation is unambiguous (1'b0 for `==`, 1'b1 for `!=`); otherwise ambiguous (1'bx).
+            let known_both = au.or(bu).not().trunc(w, false);
+            let known_diff = ca.bits_v().xor(&cb.bits_v()).and(&known_both);
+            if !known_diff.is_zero() {
+                CVal::bool(op == "!=")
+            } else {
+                x1("")
+            }
+        }
+        "<" | "<=" | ">" | ">=" => x1(""),
         "<<" | "<<<" | ">>" | ">>>" if b.known() => {
             let n = shift_amount(&b, a.w);
             let (v, u) = if op.starts_with("<<") {

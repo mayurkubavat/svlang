@@ -348,11 +348,20 @@ endmodule
     assert_eq!((s.out_i("r_and$v"), s.out_i("r_and$u")), (0, 0));
     assert_eq!((s.out_i("r_or$v"), s.out_i("r_or$u")), (1, 0));
     assert_eq!((s.out_i("r_xor$v"), s.out_i("r_xor$u")), (0, 1));
-    // Comparisons with X/Z operand -> 1'bx
-    assert_eq!((s.out_i("y_eq$v"), s.out_i("y_eq$u")), (0, 1));
+    // Logical equality (IEEE 1800-2023 §11.4.5): a=4'b10xz vs b=4'b0101 has known mismatches
+    // at bits 3 and 2 -> unambiguous 1'b0; relational `<` (§11.4.4) with any X/Z -> 1'bx.
+    assert_eq!((s.out_i("y_eq$v"), s.out_i("y_eq$u")), (0, 0));
     assert_eq!((s.out_i("y_lt$v"), s.out_i("y_lt$u")), (0, 1));
     // $countones(4'b10xz) == 1 (Z bit must NOT be counted as 1!)
     assert_eq!(s.out_i("cnt1"), 1);
+
+    // Ambiguous logical equality: a=4'b10xz vs b=4'b1001 (known bits match, unknown on [1:0]) -> 1'bx!
+    s.set_u("b$v", 0b1001);
+    s.set_u("b$u", 0b0000);
+    assert_eq!((s.out_i("y_eq$v"), s.out_i("y_eq$u")), (0, 1));
+    // Restore b for subsequent checks
+    s.set_u("b$v", 0b0101);
+    s.set_u("b$u", 0b0000);
 
     // Unknown shift amount sh = 2'b0x -> a << sh is all_x!
     s.set_u("sh$v", 0);

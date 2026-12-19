@@ -4,6 +4,13 @@ What changed in each release of the svlang crates (`svlang`, `sv-*`,
 `svlang-model`, `svlang-lint`, `svlang-lsp`, `svlang-cli`), `pysvlang`, and the
 `svlang.svlang` VS Code / Open VSX extension. They share one version number.
 
+## 0.10.4 (2026-12-18)
+
+- **IEEE 1800-2023 completeness (`svlang`, `sv-ir`, `sv-netlist`, `sdk/`)** — Closed built-in `std::process`, SVA local variables/match items/multi-clock `kClocked`, gate/switch/UDP/strength/alias, specify/PATHPULSE$/pulsestyle/all 12 timing checks, wide >64-bit `/`/`%`/`**`, descending unpacked array patterns, and dynamic array slice NBA; aligned 4-state `==`/`!=` in `CVal` and `lower_dual_rail` to exact IEEE 1800-2023 §11.4.5 known-mismatch semantics.
+- **Direct `svmeta/v1` RTL semantic metadata extraction (`sv-netlist`)** — Added zero-dependency `extract_svmeta(&Netlist) -> SvMeta` and deterministic JSON serialization extracting signal roles, control/datapath partitions, relational comparator predicates, indexed `generate` slot symmetries, monotone phase registers, and `XSourceManifest` taint cones.
+- **C++23 SDK `sv::valsem` oracle & formal safety (`sdk/`, `crates/`)** — Added `sv/base/valsem_oracle.hpp` under `-ffp-contract=off`, fixed GCC 13 `-Werror=null-dereference` stream reads, verified unmodified Accellera UVM 1800.2-2020.3.1 elaboration across both Pure-Rust and C++23 SDK, and added 12 Kani Rust proofs plus `sv-netlist` SEC translation validation.
+- **Packages** — The Rust crates, CLI, Python distributions (`pysvlang`, `svlang-lint`, `svlang-sdk`), C++23 SDK, and VS Code / Open VSX extension share version `0.10.4`.
+
 ## 0.10.3 (2026-12-17)
 
 - **Static X-optimism lint rules (`svlang-lint`)** — Added `RTL-DAT-007` (4-state to 2-state assignment masking unknown values in RTL), `RTL-DAT-008` (non-constant `casez`/`casex` item expressions allowing runtime `X`/`Z` wildcards), and `RTL-DAT-009` (2-state port types on RTL modules), bringing the catalog to 478 rules with paired `bad.sv`/`good.sv` test fixtures.

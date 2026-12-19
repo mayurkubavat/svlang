@@ -1409,8 +1409,15 @@ void ParseLibMapInner(std::string_view src, std::string_view base_dir, LibMap& o
           if (!ifs) {
             continue;
           }
-          std::string inc_src((std::istreambuf_iterator<char>(ifs)),
-                              std::istreambuf_iterator<char>());
+          ifs.seekg(0, std::ios::end);
+          const std::streampos inc_end = ifs.tellg();
+          std::string inc_src;
+          if (inc_end > 0) {
+            ifs.seekg(0, std::ios::beg);
+            inc_src.resize(static_cast<size_t>(inc_end));
+            ifs.read(inc_src.data(), static_cast<std::streamsize>(inc_src.size()));
+            inc_src.resize(static_cast<size_t>(ifs.gcount()));
+          }
           const std::string inc_base = std::filesystem::path(p).parent_path().string();
           ParseLibMapInner(inc_src, inc_base.empty() ? "." : inc_base, out, visited);
         }
@@ -1480,7 +1487,15 @@ Result<CompilationUnit> ParseDiskFileUnit(SourceManager& sources, const std::str
     return std::unexpected(
         Error::Make(ErrorCode::kIo, sv::Format("cannot open source file '{}'", path)));
   }
-  std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  ifs.seekg(0, std::ios::end);
+  const std::streampos end_pos = ifs.tellg();
+  std::string content;
+  if (end_pos > 0) {
+    ifs.seekg(0, std::ios::beg);
+    content.resize(static_cast<size_t>(end_pos));
+    ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
+    content.resize(static_cast<size_t>(ifs.gcount()));
+  }
   return ParseSourceString(sources, path, std::move(content), pp_opts, features, diags);
 }
 
@@ -1499,7 +1514,15 @@ Result<LibMap> ParseLibMapFile(std::string_view path) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, sv::Format("cannot open library map '{}'", path)));
   }
-  std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  ifs.seekg(0, std::ios::end);
+  const std::streampos end_pos = ifs.tellg();
+  std::string src;
+  if (end_pos > 0) {
+    ifs.seekg(0, std::ios::beg);
+    src.resize(static_cast<size_t>(end_pos));
+    ifs.read(src.data(), static_cast<std::streamsize>(src.size()));
+    src.resize(static_cast<size_t>(ifs.gcount()));
+  }
   const std::filesystem::path p(path);
   const std::string base = p.parent_path().empty() ? "." : p.parent_path().string();
   LibMap map;
@@ -1589,7 +1612,15 @@ Result<CompilationUnit> LoadCompilationUnitFromFilelist(const sv::query::Filelis
         return std::unexpected(
             Error::Make(ErrorCode::kIo, sv::Format("cannot open source file '{}'", f)));
       }
-      std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+      ifs.seekg(0, std::ios::end);
+  const std::streampos end_pos = ifs.tellg();
+  std::string content;
+  if (end_pos > 0) {
+    ifs.seekg(0, std::ios::beg);
+    content.resize(static_cast<size_t>(end_pos));
+    ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
+    content.resize(static_cast<size_t>(ifs.gcount()));
+  }
       fids.push_back(sources.AddBuffer(f, std::move(content)));
     }
     PreprocessOptions mfcu_pp = pp_opts;
