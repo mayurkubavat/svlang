@@ -56,7 +56,8 @@ std::filesystem::path FindUvm2020Root() {
 void TestUnmodifiedUvm2020CoreElaboration() {
   const std::filesystem::path uvm_root = FindUvm2020Root();
   if (uvm_root.empty()) {
-    std::fprintf(stderr, "SKIP: unmodified UVM 2020.3.1 checkout not present (set SVPP_UVM2020_ROOT)\n");
+    std::fprintf(stderr,
+                 "SKIP: unmodified UVM 2020.3.1 checkout not present (set SVPP_UVM2020_ROOT)\n");
     return;
   }
   const std::filesystem::path uvm_pkg_path = uvm_root / "uvm_pkg.sv";

@@ -1613,14 +1613,14 @@ Result<CompilationUnit> LoadCompilationUnitFromFilelist(const sv::query::Filelis
             Error::Make(ErrorCode::kIo, sv::Format("cannot open source file '{}'", f)));
       }
       ifs.seekg(0, std::ios::end);
-  const std::streampos end_pos = ifs.tellg();
-  std::string content;
-  if (end_pos > 0) {
-    ifs.seekg(0, std::ios::beg);
-    content.resize(static_cast<size_t>(end_pos));
-    ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
-    content.resize(static_cast<size_t>(ifs.gcount()));
-  }
+      const std::streampos end_pos = ifs.tellg();
+      std::string content;
+      if (end_pos > 0) {
+        ifs.seekg(0, std::ios::beg);
+        content.resize(static_cast<size_t>(end_pos));
+        ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
+        content.resize(static_cast<size_t>(ifs.gcount()));
+      }
       fids.push_back(sources.AddBuffer(f, std::move(content)));
     }
     PreprocessOptions mfcu_pp = pp_opts;

@@ -2855,8 +2855,8 @@ Status ValidateTaggedAndStream(const CompilationUnit& unit, const DesignIndex& i
               for (const VarDecl& lv : node.local_vars) {
                 sctx.local_vars.insert_or_assign(lv.name, &lv);
               }
-              for (const StmtPtr& st : node.body) {
-                SV_RETURN_IF_ERROR(walk_stmt(st.get(), sctx, walk_stmt));
+              for (const StmtPtr& body_stmt : node.body) {
+                SV_RETURN_IF_ERROR(walk_stmt(body_stmt.get(), sctx, walk_stmt));
               }
             } else if constexpr (std::is_same_v<T, GenerateIfDecl>) {
               SV_RETURN_IF_ERROR(self(node.then_items, ctx, self));
