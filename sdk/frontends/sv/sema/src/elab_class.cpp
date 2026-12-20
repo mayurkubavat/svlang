@@ -119,9 +119,10 @@ class SpecDiscoverer {
       ScanModuleItems(mod.items, mod_env);
     }
 
-    // 3. Fixed-point expansion of discovered specializations (cap at 512 to guard recursion).
+    // 3. Fixed-point expansion of discovered specializations (large budget for UVM 1800.2-2020
+    //    registries + user classes; true nesting depth is bounded in `Enqueue` to stop cycles).
     size_t expanded = 0;
-    while (!worklist_.empty() && expanded < 512u) {
+    while (!worklist_.empty() && expanded < 4096u) {
       const std::string mangled = std::move(worklist_.front());
       worklist_.pop_front();
       const auto sit = specs_.find(mangled);
@@ -140,7 +141,35 @@ class SpecDiscoverer {
   }
 
  private:
+  static size_t SpecNestingDepth(std::string_view s) {
+    size_t cur = 0;
+    size_t max_d = 0;
+    bool in_str = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+      const char c = s[i];
+      if (c == '"' && (i == 0u || s[i - 1u] != '\\')) {
+        in_str = !in_str;
+        continue;
+      }
+      if (in_str) {
+        continue;
+      }
+      if (c == '(') {
+        ++cur;
+        if (cur > max_d) {
+          max_d = cur;
+        }
+      } else if (c == ')' && cur > 0u) {
+        --cur;
+      }
+    }
+    return max_d;
+  }
+
   void Enqueue(const std::string& mangled) {
+    if (SpecNestingDepth(mangled) > 8u) {
+      return;
+    }
     if (queued_.insert(mangled).second) {
       worklist_.push_back(mangled);
     }

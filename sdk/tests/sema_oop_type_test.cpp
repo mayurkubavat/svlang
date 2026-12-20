@@ -635,6 +635,43 @@ endmodule
   EXPECT_TRUE(found_bound_probe);
 }
 
+void TestDeepSpecExpansionBudgetAndNestingGuard() {
+  std::string src;
+  src += "class leaf_c #(type T = int); T val; endclass\n";
+  src += "class wrap_c #(type T = int); leaf_c#(T) inner; endclass\n";
+  src += "class rec_c #(type T = int); rec_c#(rec_c#(T)) nxt; endclass\n";
+  src += "class dummy_c #(int N = 0); logic [7:0] v; endclass\n";
+  src += "class target_c; int x; endclass\n";
+  src += "module top;\n";
+  // Populate > 550 specializations before `wrap_c#(target_c)` to verify the old 512 cap is gone.
+  for (int i = 0; i < 560; ++i) {
+    src += "  dummy_c#(" + std::to_string(i) + ") d" + std::to_string(i) + ";\n";
+  }
+  src += "  rec_c#(int) r0;\n";
+  src += "  wrap_c#(target_c) w0;\n";
+  src += "endmodule\n";
+
+  sv::syntax::SourceManager sm;
+  auto parsed = sv::syntax::ParseSourceString(sm, "deep_spec_budget.sv", src);
+  EXPECT_TRUE(parsed.has_value());
+  if (!parsed.has_value()) {
+    return;
+  }
+  auto elab = sv::sema::Elaborate(*parsed, {.top_module = "top", .sources = &sm});
+  EXPECT_TRUE(elab.has_value());
+  if (!elab.has_value()) {
+    return;
+  }
+  bool found_leaf_target = false;
+  for (const auto& [_, spec] : elab->class_specializations) {
+    if (spec.base_class_name == "leaf_c" && spec.args.size() == 1u && spec.args[0].is_type &&
+        spec.args[0].type_val.type_name == "target_c") {
+      found_leaf_target = true;
+    }
+  }
+  EXPECT_TRUE(found_leaf_target);
+}
+
 }  // namespace
 
 int main() {
@@ -642,6 +679,7 @@ int main() {
   TestMultiUnitDesignIndexOopAndExtern();
   TestTypeResolverStructsCastsAndCalls();
   TestRealClassSpecBindTypeParamAndModuleLocalparam();
+  TestDeepSpecExpansionBudgetAndNestingGuard();
   if (g_failures > 0) {
     std::fprintf(stderr, "sema_oop_type_test: %d failure(s)\n", g_failures);
     return 1;
