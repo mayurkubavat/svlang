@@ -27,6 +27,9 @@ struct PendingBind {
   std::string resolved_target;
   std::vector<std::string> resolved_instances;
   std::unordered_map<std::string, ConstValue> enclosing_params;
+  std::unordered_map<std::string, ResolvedType> enclosing_typedefs;
+  std::unordered_map<std::string, Logic4> enclosing_enums;
+  const ModuleDecl* enclosing_decl = nullptr;
   const BindDecl* decl = nullptr;
 };
 
@@ -42,6 +45,9 @@ void CollectInstanceBinds(const ElaboratedInstance& inst, std::vector<PendingBin
                                 .resolved_target = ab.resolved_target,
                                 .resolved_instances = ab.resolved_instances,
                                 .enclosing_params = std::move(merged),
+                                .enclosing_typedefs = inst.typedefs,
+                                .enclosing_enums = inst.enum_constants,
+                                .enclosing_decl = inst.decl,
                                 .decl = ab.decl});
     }
   } else {
@@ -51,6 +57,9 @@ void CollectInstanceBinds(const ElaboratedInstance& inst, std::vector<PendingBin
                                 .resolved_target = bd->target_scope,
                                 .resolved_instances = bd->target_instances,
                                 .enclosing_params = inst.params,
+                                .enclosing_typedefs = inst.typedefs,
+                                .enclosing_enums = inst.enum_constants,
+                                .enclosing_decl = inst.decl,
                                 .decl = bd});
     }
   }
@@ -729,8 +738,8 @@ Status ElaborateInstanceArray(const ModuleInstDecl& node, const ModuleDecl& chil
   for (const int32_t idx : arr_idx.indices) {
     const std::string ename = sv::Format("{}[{}]", base_cname, idx);
     const std::string epath = out.full_path + "." + ename;
-    SV_ASSIGN_OR_RETURN(ElaboratedInstance elem,
-                        elab_fn(child_mod, ename, epath, child_overrides, &node, depth + 1));
+    SV_ASSIGN_OR_RETURN(ElaboratedInstance elem, elab_fn(child_mod, ename, epath, child_overrides,
+                                                         nullptr, &node, depth + 1));
     elem.gen_ctx = gen_ctx;
     elem.array_elem_index = idx;
     elem.array_total_elems = total;
@@ -745,7 +754,8 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
                            const std::unordered_map<std::string, const ModuleDecl*>& modules,
                            const ElabScopeEnv& unit_scope,
                            const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
-                           const ElaborateBoundModuleFn& elab_fn) {
+                           const ElaborateBoundModuleFn& elab_fn,
+                           const ResolveBoundTypeFn& resolve_type_fn) {
   std::vector<PendingBind> all_binds;
   all_binds.reserve(design.unit_binds.size());
   for (const BindDecl* bd : design.unit_binds) {
@@ -801,8 +811,56 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
         continue;
       }
       ElabScopeEnv param_env = unit_scope;
+      auto merge_imports = [&](const ModuleDecl* mdecl) {
+        if (mdecl == nullptr) {
+          return;
+        }
+        auto apply_imp = [&](const ImportDecl& imp) {
+          const auto pit = pkg_envs.find(imp.package_name);
+          if (pit == pkg_envs.end()) {
+            return;
+          }
+          if (imp.symbol_name == "*") {
+            for (const auto& [k, v] : pit->second.params) {
+              param_env.params.insert_or_assign(k, v);
+            }
+            for (const auto& [k, v] : pit->second.typedefs) {
+              param_env.typedefs.insert_or_assign(k, v);
+            }
+            for (const auto& [k, v] : pit->second.enums) {
+              param_env.enums.insert_or_assign(k, v);
+            }
+          } else {
+            if (const auto it = pit->second.params.find(imp.symbol_name);
+                it != pit->second.params.end()) {
+              param_env.params.insert_or_assign(it->first, it->second);
+            }
+            if (const auto it = pit->second.typedefs.find(imp.symbol_name);
+                it != pit->second.typedefs.end()) {
+              param_env.typedefs.insert_or_assign(it->first, it->second);
+            }
+            if (const auto it = pit->second.enums.find(imp.symbol_name);
+                it != pit->second.enums.end()) {
+              param_env.enums.insert_or_assign(it->first, it->second);
+            }
+          }
+        };
+        for (const ModuleItem& item : mdecl->items) {
+          if (const auto* imp = std::get_if<ImportDecl>(&item.node); imp != nullptr) {
+            apply_imp(*imp);
+          }
+        }
+      };
+      merge_imports(pb.enclosing_decl);
+      merge_imports(target->decl);
       for (const auto& [k, v] : pb.enclosing_params) {
         param_env.params.insert_or_assign(k, v);
+      }
+      for (const auto& [k, v] : pb.enclosing_typedefs) {
+        param_env.typedefs.insert_or_assign(k, v);
+      }
+      for (const auto& [k, v] : pb.enclosing_enums) {
+        param_env.enums.insert_or_assign(k, v);
       }
       for (const auto& [k, v] : target->params) {
         param_env.params.insert_or_assign(k, v);
@@ -814,24 +872,93 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
         param_env.enums.insert_or_assign(k, v);
       }
 
+      std::vector<const ParamDecl*> bound_params;
+      bound_params.reserve(bound_mod.params.size());
+      for (const ParamDecl& p : bound_mod.params) {
+        if (!p.is_localparam) {
+          bound_params.push_back(&p);
+        }
+      }
+      if (bound_params.empty()) {
+        for (const ModuleItem& item : bound_mod.items) {
+          if (const auto* pd = std::get_if<ParamDecl>(&item.node);
+              pd != nullptr && !pd->is_localparam) {
+            bound_params.push_back(pd);
+          }
+        }
+      }
+      auto find_bound_param = [&](std::string_view pname) -> const ParamDecl* {
+        for (const ParamDecl* p : bound_params) {
+          if (p->name == pname) {
+            return p;
+          }
+        }
+        for (const ModuleItem& item : bound_mod.items) {
+          if (const auto* pd = std::get_if<ParamDecl>(&item.node);
+              pd != nullptr && !pd->is_localparam && pd->name == pname) {
+            return pd;
+          }
+        }
+        return nullptr;
+      };
+
       std::unordered_map<std::string, ConstValue> child_overrides;
+      std::unordered_map<std::string, ResolvedType> child_type_overrides;
       for (size_t i = 0; i < bd.inst.param_overrides.size(); ++i) {
         const NamedConn& ov = bd.inst.param_overrides[i];
         if (ov.expr == nullptr) {
           continue;
         }
+        const std::string target_name =
+            !ov.port_name.empty()
+                ? ov.port_name
+                : (i < bound_params.size() ? bound_params[i]->name : std::string{});
+        const ParamDecl* child_param =
+            target_name.empty() ? nullptr : find_bound_param(target_name);
+        if (const auto* ta = std::get_if<TypeArgExpr>(&ov.expr->node);
+            ta != nullptr && ta->type != nullptr) {
+          SV_ASSIGN_OR_RETURN(ResolvedType rt, resolve_type_fn(*ta->type, param_env));
+          if (!target_name.empty()) {
+            child_type_overrides.insert_or_assign(target_name, std::move(rt));
+          }
+          continue;
+        }
+        if (const auto* ov_id = std::get_if<IdentExpr>(&ov.expr->node); ov_id != nullptr) {
+          const ElabScopeEnv* lookup = &param_env;
+          if (!ov_id->package_scope.empty()) {
+            if (const auto pit = pkg_envs.find(ov_id->package_scope); pit != pkg_envs.end()) {
+              lookup = &pit->second;
+            }
+          }
+          if (const auto tit = lookup->typedefs.find(ov_id->name); tit != lookup->typedefs.end()) {
+            if (!target_name.empty()) {
+              child_type_overrides.insert_or_assign(target_name, tit->second);
+            }
+            continue;
+          }
+          if (child_param != nullptr && child_param->is_type_param) {
+            DataType named_dt;
+            named_dt.kind = BaseTypeKind::kNamed;
+            named_dt.type_name = ov_id->name;
+            named_dt.package_name = ov_id->package_scope;
+            SV_ASSIGN_OR_RETURN(ResolvedType rt, resolve_type_fn(named_dt, param_env));
+            if (!target_name.empty()) {
+              child_type_overrides.insert_or_assign(target_name, std::move(rt));
+            }
+            continue;
+          }
+        }
         SV_ASSIGN_OR_RETURN(ConstValue val, EvalElabConst(*ov.expr, param_env, pkg_envs));
-        if (!ov.port_name.empty()) {
-          child_overrides.insert_or_assign(ov.port_name, std::move(val));
-        } else if (i < bound_mod.params.size()) {
-          child_overrides.insert_or_assign(bound_mod.params[i].name, std::move(val));
+        if (!target_name.empty()) {
+          child_overrides.insert_or_assign(target_name, std::move(val));
         }
       }
 
       const std::string cpath = target->full_path + "." + bd.inst.inst_name;
       SV_ASSIGN_OR_RETURN(
           ElaboratedInstance bound_inst,
-          elab_fn(bound_mod, bd.inst.inst_name, cpath, child_overrides, &bd.inst, 1u));
+          elab_fn(bound_mod, bd.inst.inst_name, cpath, child_overrides,
+                  child_type_overrides.empty() ? nullptr : &child_type_overrides, &bd.inst, 1u));
       target->children.push_back(std::move(bound_inst));
     }
   }

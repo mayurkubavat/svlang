@@ -24,8 +24,13 @@ struct ResolvedArrayIndices {
 /// Callback invoked by `ApplyBindDirectives` to elaborate each bound module instance.
 using ElaborateBoundModuleFn = std::function<Result<ElaboratedInstance>(
     const ModuleDecl& mod, std::string inst_name, std::string full_path,
-    const std::unordered_map<std::string, ConstValue>& overrides, const ModuleInstDecl* inst_ast,
-    uint32_t depth)>;
+    const std::unordered_map<std::string, ConstValue>& overrides,
+    const std::unordered_map<std::string, ResolvedType>* type_overrides,
+    const ModuleInstDecl* inst_ast, uint32_t depth)>;
+
+/// Callback invoked by `ApplyBindDirectives` to resolve `type` parameter overrides on `bind`.
+using ResolveBoundTypeFn =
+    std::function<Result<ResolvedType>(const DataType& dt, const ElabScopeEnv& env)>;
 
 /// Strips any `#(...)` parameter specialization suffix from a canonical virtual interface type.
 [[nodiscard]] std::string StripInterfaceParamSuffix(std::string_view type_name);
@@ -56,7 +61,7 @@ using ElaborateBoundModuleFn = std::function<Result<ElaboratedInstance>(
 [[nodiscard]] Status ApplyBindDirectives(
     ElaboratedDesign& design, const std::unordered_map<std::string, const ModuleDecl*>& modules,
     const ElabScopeEnv& unit_scope, const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
-    const ElaborateBoundModuleFn& elab_fn);
+    const ElaborateBoundModuleFn& elab_fn, const ResolveBoundTypeFn& resolve_type_fn);
 
 /// Validates `.modport` references on elaborated ports/variables and `default clocking` refs.
 [[nodiscard]] Status ValidateModportAndClockingRefs(

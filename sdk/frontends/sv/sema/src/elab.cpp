@@ -404,9 +404,14 @@ class Elaborator {
     auto bind_st = detail::ApplyBindDirectives(
         design, modules_, unit_scope_, pkg_envs_,
         [this](const ModuleDecl& mod, std::string iname, std::string fpath,
-               const std::unordered_map<std::string, ConstValue>& ov, const ModuleInstDecl* ast,
-               uint32_t d) {
-          return ElaborateModule(mod, std::move(iname), std::move(fpath), ov, ast, d);
+               const std::unordered_map<std::string, ConstValue>& ov,
+               const std::unordered_map<std::string, ResolvedType>* type_ov,
+               const ModuleInstDecl* ast, uint32_t d) {
+          return ElaborateModule(mod, std::move(iname), std::move(fpath), ov, ast, d, nullptr,
+                                 type_ov);
+        },
+        [this](const DataType& dt, const detail::ElabScopeEnv& env) {
+          return ResolveType(dt, env);
         });
     if (!bind_st.has_value()) {
       if (!Recovering()) {

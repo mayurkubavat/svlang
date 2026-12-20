@@ -82,11 +82,20 @@ class SpecDiscoverer {
       Enqueue(mangled);
     }
 
-    // 2. Scan all non-parameterized classes and all module/package/unit items.
+    // 2. Scan all non-parameterized classes in packages/$unit and all module/package/unit items.
+    //    (Module-local classes are scanned inside `ScanModuleItems` with module params in scope.)
+    std::unordered_set<const ClassDecl*> module_local_classes;
+    for (const ModuleDecl& mod : unit_.modules) {
+      for (const ModuleItem& item : mod.items) {
+        if (const auto* cls = std::get_if<ClassDecl>(&item.node); cls != nullptr) {
+          module_local_classes.insert(cls);
+        }
+      }
+    }
     const SubstEnv empty_env;
     for (const auto& [cname, cls] : classes_) {
       (void)cname;
-      if (cls->params.empty()) {
+      if (cls->params.empty() && !module_local_classes.contains(cls)) {
         ScanClassBody(*cls, empty_env);
       }
     }
@@ -95,7 +104,19 @@ class SpecDiscoverer {
     }
     ScanModuleItems(unit_.unit_items, empty_env);
     for (const ModuleDecl& mod : unit_.modules) {
-      ScanModuleItems(mod.items, empty_env);
+      SubstEnv mod_env = empty_env;
+      for (const ParamDecl& p : mod.params) {
+        if (!p.is_type_param && p.default_value != nullptr) {
+          if (const auto* sl = std::get_if<StringLiteralExpr>(&p.default_value->node);
+              sl != nullptr) {
+            mod_env.str_params.insert_or_assign(p.name, sl->value);
+          } else if (auto iv = EvalElabConstI64(*p.default_value, unit_scope_, pkg_envs_);
+                     iv.has_value()) {
+            mod_env.val_params.insert_or_assign(p.name, Logic4::FromI64(32, *iv, true));
+          }
+        }
+      }
+      ScanModuleItems(mod.items, mod_env);
     }
 
     // 3. Fixed-point expansion of discovered specializations (cap at 512 to guard recursion).
@@ -209,6 +230,12 @@ class SpecDiscoverer {
         rt.width = 1;
         rt.four_state = false;
         break;
+      case BaseTypeKind::kReal:
+        rt.width = 64;
+        rt.is_signed = true;
+        rt.four_state = false;
+        rt.is_shortreal = dt.is_shortreal;
+        break;
       case BaseTypeKind::kString:
       case BaseTypeKind::kEvent:
       case BaseTypeKind::kChandle:
@@ -292,6 +319,9 @@ class SpecDiscoverer {
           } else if (auto iv = EvalElabConstI64(*arg.expr_val, unit_scope_, pkg_envs_);
                      iv.has_value()) {
             sa.value_val = Logic4::FromI64(32, *iv, true);
+          } else if (pdecl != nullptr && !pdecl->is_type_param) {
+            // Unresolved value parameter (e.g. module-instance override): defer to instance pass.
+            return base_name;
           } else {
             DataType ndt;
             ndt.kind = BaseTypeKind::kNamed;
@@ -582,8 +612,32 @@ class SpecDiscoverer {
 
   void ScanModuleItems(const std::vector<ModuleItem>& items, const SubstEnv& senv) {
     SubstEnv local_env = senv;
+    ElabScopeEnv eval_env = unit_scope_;
+    for (const auto& [k, v] : local_env.val_params) {
+      eval_env.params.insert_or_assign(k, v);
+    }
+    for (const auto& [k, v] : local_env.str_params) {
+      eval_env.params.insert_or_assign(k, v);
+    }
     for (const ModuleItem& item : items) {
-      if (const auto* vd = std::get_if<VarDecl>(&item.node); vd != nullptr) {
+      if (const auto* pd = std::get_if<ParamDecl>(&item.node); pd != nullptr) {
+        if (pd->is_type_param) {
+          ResolvedType trt = ResolveSimpleType(pd->type, local_env);
+          local_env.type_params.insert_or_assign(pd->name, trt);
+          eval_env.typedefs.insert_or_assign(pd->name, std::move(trt));
+        } else if (pd->default_value != nullptr) {
+          if (const auto* sl = std::get_if<StringLiteralExpr>(&pd->default_value->node);
+              sl != nullptr) {
+            local_env.str_params.insert_or_assign(pd->name, sl->value);
+            eval_env.params.insert_or_assign(pd->name, sl->value);
+          } else if (auto iv = EvalElabConstI64(*pd->default_value, eval_env, pkg_envs_);
+                     iv.has_value()) {
+            const Logic4 lv = Logic4::FromI64(32, *iv, true);
+            local_env.val_params.insert_or_assign(pd->name, lv);
+            eval_env.params.insert_or_assign(pd->name, lv);
+          }
+        }
+      } else if (const auto* vd = std::get_if<VarDecl>(&item.node); vd != nullptr) {
         ScanDataType(vd->type, local_env);
         ScanExpr(vd->init.get(), local_env);
       } else if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {

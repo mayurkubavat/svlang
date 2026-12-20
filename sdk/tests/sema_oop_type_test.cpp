@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "sv/sema/design_index.hpp"
+#include "sv/sema/elab.hpp"
 #include "sv/sema/type_format.hpp"
 #include "sv/sema/type_resolver.hpp"
 #include "sv/syntax/ast.hpp"
@@ -532,12 +533,115 @@ endclass
   }
 }
 
+void TestRealClassSpecBindTypeParamAndModuleLocalparam() {
+  constexpr const char* kSrc = R"sv(
+package spec_bind_pkg;
+  typedef enum logic [1:0] {
+    ST_IDLE = 2'd0,
+    ST_RUN  = 2'd1
+  } my_state_e;
+
+  class fifo_ref #(type T = logic [31:0], int unsigned DEPTH = 32'd16);
+    function int unsigned get_depth();
+      return DEPTH;
+    endfunction
+  endclass
+endpackage
+
+interface probe_if #(type T = logic) (
+  input logic clk,
+  input T     sig
+);
+endinterface
+
+module dut (
+  input logic clk
+);
+  import spec_bind_pkg::*;
+  my_state_e state;
+endmodule
+
+module top;
+  import spec_bind_pkg::*;
+  localparam int unsigned MY_DEPTH = 32'd8;
+
+  class box #(type T = int);
+    T val;
+  endclass
+
+  class holder;
+    typedef fifo_ref #(logic [31:0], MY_DEPTH) ref_t;
+    ref_t r;
+  endclass
+
+  function automatic void mk();
+    box#(real) b = new();
+    b.val = 3.14;
+  endfunction
+
+  logic clk = 1'b0;
+  dut u_dut (.clk(clk));
+  bind dut probe_if #(.T(my_state_e)) u_prb (.clk(clk), .sig(state));
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  auto parsed = sv::syntax::ParseSourceString(sm, "real_spec_bind.sv", kSrc);
+  EXPECT_TRUE(parsed.has_value());
+  if (!parsed.has_value()) {
+    return;
+  }
+  auto elab = sv::sema::Elaborate(*parsed, {.top_module = "top", .sources = &sm});
+  EXPECT_TRUE(elab.has_value());
+  if (!elab.has_value()) {
+    return;
+  }
+  // 1. `box#(real)` specialization resolves `real` with width=64, signed=true.
+  bool found_real_box = false;
+  bool found_depth8_fifo = false;
+  for (const auto& [mangled, spec] : elab->class_specializations) {
+    if (spec.base_class_name == "box" && spec.args.size() == 1u && spec.args[0].is_type &&
+        spec.args[0].type_val.kind == sv::syntax::BaseTypeKind::kReal &&
+        spec.args[0].type_val.width == 64u && spec.args[0].type_val.is_signed) {
+      found_real_box = true;
+    }
+    if (spec.base_class_name == "fifo_ref" && spec.args.size() == 2u && !spec.args[1].is_type &&
+        spec.args[1].value_val.ToU64().value_or(0) == 8u) {
+      found_depth8_fifo = true;
+    }
+  }
+  EXPECT_TRUE(found_real_box);
+  EXPECT_TRUE(found_depth8_fifo);
+
+  // 2. `bind dut probe_if #(.T(my_state_e)) u_prb` resolves `T` to 2-bit enum `my_state_e`.
+  EXPECT_TRUE(elab->roots.size() == 1u);
+  bool found_bound_probe = false;
+  if (!elab->roots.empty()) {
+    for (const auto& ch : elab->roots[0].children) {
+      if (ch.inst_name == "u_dut") {
+        for (const auto& bch : ch.children) {
+          if (bch.inst_name == "u_prb") {
+            for (const auto& p : bch.ports) {
+              if (p.name == "sig" && p.type.kind == sv::syntax::BaseTypeKind::kEnum &&
+                  p.type.width == 2u) {
+                found_bound_probe = true;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  EXPECT_TRUE(found_bound_probe);
+}
+
 }  // namespace
 
 int main() {
   TestTypeAndCallFormatting();
   TestMultiUnitDesignIndexOopAndExtern();
   TestTypeResolverStructsCastsAndCalls();
+  TestRealClassSpecBindTypeParamAndModuleLocalparam();
   if (g_failures > 0) {
     std::fprintf(stderr, "sema_oop_type_test: %d failure(s)\n", g_failures);
     return 1;
