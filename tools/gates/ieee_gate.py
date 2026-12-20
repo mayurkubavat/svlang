@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
 """IEEE 1800 conformance gate for the native compiler (`svlang check`) against Slang.
 
-Runs every sv-tests file through `svlang check` and through `svlang_compile_check` (Slang oracle) and
-reports, per LRM clause (the sv-tests chapter):
+Use both preprocessors on preprocessing-only tests. Run other tests through
+`svlang check` and through `svlang_compile_check` (Slang oracle) and
+report, per LRM clause (the sv-tests chapter):
   legal        tests that must compile: how many each front end accepts;
   should_fail  tests that must be rejected: how many each front end rejects.
-A legal test that `svlang check` rejects is a native false error and fails the
-gate; a should_fail test only Slang rejects is a known gap, listed with
---gaps. Runtime-only should_fail tests (`:type: simulation` alone) are
-counted apart: no front end can reject them.
+Both engines must accept legal inputs. Every native false acceptance of a
+compile-time negative counts against the explicit --max-gaps budget (default
+zero), including negatives that both compilers accept. Runtime-only negative
+tests must still compile but need separate simulation evidence.
 
     cmake --preset oracles && cmake --build build --target svlang_compile_check
     cargo build --release -p svlang-cli
     UVM_SRC=uvm-core/src tools/gates/ieee_gate.py ~/sv-tests [--gaps] [chapter-8]
 """
-import collections, concurrent.futures, json, os, re, subprocess, sys, tempfile
+import argparse
+import collections
+import concurrent.futures
+import glob
+import os
+import re
+import subprocess
+import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -32,7 +41,8 @@ CLAUSES = {
 
 
 def header(f):
-    h = open(f, errors='replace').read()
+    with open(f, errors='replace') as source:
+        h = source.read()
     tag = lambda k: (re.search(rf'^:{k}:(.*)$', h, re.M) or [None, ''])[1].strip()
     return h, tag
 
@@ -54,14 +64,29 @@ def args_for(root, f, h):
     return a + [f]
 
 
-def slang_rejects(args):
-    r = subprocess.run([SLANG_CHECK, *args], capture_output=True, text=True, errors='replace', timeout=120)
-    return r.returncode != 0
+def rejected(cmd):
+    """A front-end result requires the exit status and its unique completion record."""
+    r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=120)
+    match = re.fullmatch(r'errors ([0-9]+)', r.stdout.strip())
+    if (not match or r.returncode not in (0, 1)
+            or (int(match[1]) != 0) != (r.returncode == 1)):
+        raise ValueError(f'{cmd[0]} on {cmd[-1]} returned exit {r.returncode} without a '
+                         f'consistent compiler result: {r.stdout[:160]} {r.stderr[:160]}')
+    return r.returncode == 1
 
 
-def native_rejects(args):
-    r = subprocess.run([SVLANG, 'check', '--quiet', *args], capture_output=True, text=True, errors='replace', timeout=120)
-    return r.returncode != 0
+def preprocess_rejected(args):
+    """Require the native preprocessor to finish, even on expected diagnostics."""
+    with tempfile.TemporaryDirectory() as directory:
+        output = os.path.join(directory, 'preprocessed.sv')
+        r = subprocess.run([SVLANG, 'preprocess', '-o', output, *args],
+                           capture_output=True, text=True, errors='replace', timeout=120)
+        error = bool(re.search(r'^.+:\d+:\d+: error: .+', r.stderr, re.M))
+        if (r.returncode not in (0, 1) or error != (r.returncode == 1)
+                or not os.path.isfile(output) or os.path.getsize(output) == 0 or r.stdout):
+            raise ValueError(f'inconsistent preprocessing result on {args[-1]}: '
+                             f'exit {r.returncode}, {r.stderr[:160]}')
+        return error
 
 
 def run(root, f):
@@ -69,38 +94,46 @@ def run(root, f):
     rel = os.path.relpath(f, os.path.join(root, 'tests'))
     top = rel.split('/')[0]
     clause = top.split('-')[1] if top.startswith('chapter-') else top
-    bad = ':should_fail' in h
+    flag = tag('should_fail')
+    if flag not in ('', '0', '1'):
+        raise ValueError(f'invalid should_fail flag for {rel}: {flag!r}')
+    bad = flag == '1' or bool(tag('should_fail_because'))
     kind = 'should_fail' if bad else 'legal'
     if bad and tag('type') == 'simulation':
         kind = 'runtime'
     a = args_for(root, f, h)
-    return rel, clause, kind, native_rejects(a), slang_rejects(a), tag('should_fail_because')
+    if tag('type') == 'preprocessing':
+        native = preprocess_rejected(a)
+        oracle = rejected([SLANG_CHECK, '--preprocess-only', *a])
+    else:
+        native = rejected([SVLANG, 'check', '--quiet', *a])
+        # Slang defaults to a warning for implicit static initializers.
+        oracle = rejected([SLANG_CHECK, '-Werror=explicit-static', *a])
+    return rel, clause, kind, native, oracle, tag('should_fail_because')
 
 
-def main():
-    raw = sys.argv[1:]
-    argv = []
-    gaps = False
-    max_gaps_arg = int(os.environ['IEEE_MAX_GAPS']) if os.environ.get('IEEE_MAX_GAPS') else None
-    i = 0
-    while i < len(raw):
-        x = raw[i]
-        if x == '--gaps':
-            gaps = True
-        elif x.startswith('--max-gaps='):
-            max_gaps_arg = int(x.split('=', 1)[1])
-        elif x == '--max-gaps' and i + 1 < len(raw):
-            i += 1
-            max_gaps_arg = int(raw[i])
-        elif not x.startswith('--'):
-            argv.append(x)
-        i += 1
-    root, sel = argv[0], (argv[1] if len(argv) > 1 else '')
-    import glob
-    files = [f for f in sorted(glob.glob(os.path.join(root, 'tests', '**', '*.sv'), recursive=True)) if sel in f]
-    workers = int(os.environ.get('GATE_JOBS', min(4, os.cpu_count() or 4)))
-    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-        rows = list(pool.map(lambda f: run(root, f), files))
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('root')
+    parser.add_argument('selection', nargs='?', default='')
+    parser.add_argument('--gaps', action='store_true')
+    parser.add_argument('--max-gaps', type=int, default=os.environ.get('IEEE_MAX_GAPS', '0'))
+    opts = parser.parse_intermixed_args(argv)
+    if opts.max_gaps < 0:
+        parser.error('--max-gaps must be nonnegative')
+    base = os.path.join(opts.root, 'tests')
+    files = [f for f in sorted(glob.glob(os.path.join(base, '**', '*.sv'), recursive=True))
+             if opts.selection in os.path.relpath(f, base)]
+    if not files:
+        print(f'FAIL: no matching sv-tests inputs under {base}', file=sys.stderr)
+        return 2
+    try:
+        workers = int(os.environ.get('GATE_JOBS', min(4, os.cpu_count() or 4)))
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            rows = list(pool.map(lambda f: run(opts.root, f), files))
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f'FAIL: invalid compiler evidence: {exc}', file=sys.stderr)
+        return 2
     t = collections.defaultdict(collections.Counter)
     for rel, clause, kind, nat, sl, why in rows:
         c = t[clause]
@@ -119,19 +152,16 @@ def main():
     print(f'{"total":<45} {tot["legal_native"]:>9}/{tot["legal_slang"]}/{tot["legal"]:<12} '
           f'{tot["should_fail_native"]:>9}/{tot["should_fail_slang"]}/{tot["should_fail"]:<12}')
     print(f'runtime-only should_fail tests (no front end can reject): {tot["runtime"]}')
-    both_reject_legal = [r for r in rows if r[2] == 'legal' and r[3] and r[4]]
-    if both_reject_legal:
-        print(f'preprocess-only / upstream-invalid legal tests (both Slang and native reject): {len(both_reject_legal)}')
-    false_errors = [r for r in rows if r[2] == 'legal' and r[3] and not r[4]]
-    for r in false_errors:
-        print('NATIVE FALSE ERROR', r[0])
-    gap_rows = [r for r in rows if r[2] == 'should_fail' and r[4] and not r[3]]
-    print(f'should_fail gaps (only Slang rejects): {len(gap_rows)}')
-    if gaps:
-        for r in gap_rows:
-            print('GAP', r[0], '|', r[5][:100])
-    if max_gaps_arg is not None and len(gap_rows) > max_gaps_arg:
-        print(f'FAIL: should_fail gaps {len(gap_rows)} exceed budget {max_gaps_arg}')
+    false_errors = [r for r in rows if r[2] != 'should_fail' and (r[3] or r[4])]
+    for rel, _, _, native, oracle, _ in false_errors:
+        print('UNEXPECTED REJECTION', rel, f'native={native} slang={oracle}')
+    gap_rows = [r for r in rows if r[2] == 'should_fail' and not r[3]]
+    print(f'compile-time negatives accepted by native: {len(gap_rows)}')
+    if opts.gaps:
+        for rel, _, _, _, oracle, why in gap_rows:
+            print('GAP', rel, f'slang_rejected={oracle}', '|', why[:100])
+    if len(gap_rows) > opts.max_gaps:
+        print(f'FAIL: should_fail gaps {len(gap_rows)} exceed budget {opts.max_gaps}')
         return 1
     return 1 if false_errors else 0
 

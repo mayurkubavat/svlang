@@ -14,20 +14,13 @@ use svlang::{
 };
 
 fn find_uvm2020_root() -> Option<PathBuf> {
-    if let Ok(env_root) = std::env::var("SVPP_UVM2020_ROOT") {
-        let p = PathBuf::from(env_root);
-        if p.join("uvm_pkg.sv").exists() {
-            return Some(p);
-        }
+    if let Some(env_root) = std::env::var_os("SVPP_UVM2020_ROOT") {
+        return Some(PathBuf::from(env_root));
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let sibling = manifest.join("../../../svpp/share/uvm2020");
     if sibling.join("uvm_pkg.sv").exists() {
         return Some(sibling);
-    }
-    let local = PathBuf::from("/Users/mkubavat/Silicon/git/svpp/share/uvm2020");
-    if local.join("uvm_pkg.sv").exists() {
-        return Some(local);
     }
     None
 }
@@ -166,6 +159,7 @@ endmodule
 #[test]
 fn uvm_1800_2_2020_unmodified_library_elaboration() {
     let Some(uvm_root_buf) = find_uvm2020_root() else {
+        assert!(std::env::var_os("SVLANG_REQUIRE_UVM").is_none(), "required UVM 2020.3.1 library unavailable");
         eprintln!("SKIP: unmodified UVM 2020.3.1 library not present (set SVPP_UVM2020_ROOT)");
         return;
     };
@@ -239,122 +233,72 @@ enum TvVerdict {
     Unsafe,
 }
 
-fn find_informal_bin() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("INFORMAL_BIN") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
+fn find_solver() -> Option<(&'static str, PathBuf)> {
+    // Explicit paths are binding. A bad configuration must not silently pick a different solver.
+    let solvers = [("informal", "INFORMAL_BIN"), ("pono", "PONO_BIN"), ("btormc", "BTORMC_BIN")];
+    for (solver, var) in solvers {
+        if let Some(path) = std::env::var_os(var) {
+            return Some((solver, PathBuf::from(path)));
         }
     }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let candidates = [
-        manifest.join("../../../informal/target/release/informal"),
-        PathBuf::from("/Users/mkubavat/.local/bin/informal"),
-        PathBuf::from("/Users/mkubavat/Silicon/git/informal/target/release/informal"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-fn find_pono_bin() -> Option<PathBuf> {
-    let p = PathBuf::from("/Users/mkubavat/Silicon/git/informal/tools/pono/build/pono");
-    p.is_file().then_some(p)
-}
-
-fn find_btormc_bin() -> Option<PathBuf> {
-    let p = PathBuf::from("/Users/mkubavat/Silicon/git/informal/tools/boolector/build/bin/btormc");
-    p.is_file().then_some(p)
-}
-
-fn has_btor2_solver() -> bool {
-    find_informal_bin().is_some() || find_pono_bin().is_some() || find_btormc_bin().is_some()
-}
-
-/// Checks a Btor2 miter model using `informal check` (full unbounded proof + BMC portfolio),
-/// falling back to `pono` or `btormc` if `informal` is unavailable.
-fn check_btor2_miter(tag: &str, btor2_src: &str, k_bound: u32) -> TvVerdict {
-    assert!(!btor2_src.trim().is_empty(), "empty Btor2 miter for {tag}");
-    assert!(btor2_src.contains(" bad "), "Btor2 miter for {tag} missing bad property");
-    let path = std::env::temp_dir().join(format!("svlang_tv_{}_{}.btor2", std::process::id(), tag));
-    std::fs::write(&path, btor2_src).expect("write temp btor2 miter");
-
-    let verdict = if let Some(informal) = find_informal_bin() {
-        let existing_path = std::env::var("PATH").unwrap_or_default();
-        let augmented_path = format!(
-            "/Users/mkubavat/Silicon/git/informal/tools/pono/build:/Users/mkubavat/Silicon/git/informal/tools/boolector/build/bin:/Users/mkubavat/Silicon/git/informal/tools/bitwuzla/install/bin:/Users/mkubavat/.local/bin:{existing_path}"
-        );
-        let out = Command::new(&informal)
-            .env("PATH", augmented_path)
-            .args(["check", "--json", "--timeout", "20"])
-            .arg(&path)
-            .output()
-            .expect("invoke informal check");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stdout.contains("\"verdict\":\"safe\"")
-            || stdout.contains("\"verdict\": \"safe\"")
-            || stdout.contains("\"status\":\"safe\"")
-            || stdout.contains("\"status\": \"safe\"")
-            || stdout.contains("\"result\":\"safe\"")
-            || stdout.contains("\"result\": \"safe\"")
-        {
-            TvVerdict::Safe
-        } else if stdout.contains("\"verdict\":\"unsafe\"")
-            || stdout.contains("\"verdict\": \"unsafe\"")
-            || stdout.contains("\"status\":\"unsafe\"")
-            || stdout.contains("\"status\": \"unsafe\"")
-            || stdout.contains("\"result\":\"unsafe\"")
-            || stdout.contains("\"result\": \"unsafe\"")
-            || stdout.contains("counterexample")
-        {
-            TvVerdict::Unsafe
-        } else if out.status.code() == Some(0) && !stdout.contains("unsafe") && !stdout.contains("unknown") {
-            TvVerdict::Safe
-        } else if out.status.code() == Some(1) {
-            TvVerdict::Unsafe
-        } else {
-            panic!(
-                "unexpected informal check output for {tag} (status={:?}):\nstdout: {stdout}\nstderr: {stderr}",
-                out.status
-            );
+    let sibling = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../informal");
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+    for ((solver, _), relative) in solvers.into_iter().zip([
+        "target/release/informal",
+        "tools/pono/build/pono",
+        "tools/boolector/build/bin/btormc",
+    ]) {
+        let binary = sibling.join(relative);
+        if binary.is_file() {
+            return Some((solver, binary));
         }
-    } else if let Some(pono) = find_pono_bin() {
-        let out = Command::new(&pono)
-            .args(["-e", "bmc", "-k", &k_bound.to_string()])
-            .arg(&path)
-            .output()
-            .expect("invoke pono");
-        let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        if combined.contains("sat") && !combined.contains("unsat") {
-            TvVerdict::Unsafe
-        } else {
-            TvVerdict::Safe
+        for dir in std::env::split_paths(&search_path) {
+            let binary = dir.join(format!("{solver}{}", std::env::consts::EXE_SUFFIX));
+            if binary.is_file() {
+                return Some((solver, binary));
+            }
         }
-    } else if let Some(btormc) = find_btormc_bin() {
-        let out =
-            Command::new(&btormc).args(["-kmax", &k_bound.to_string()]).arg(&path).output().expect("invoke btormc");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if stdout.contains("sat") && !stdout.contains("unsat") {
-            TvVerdict::Unsafe
-        } else {
-            TvVerdict::Safe
-        }
-    } else {
-        let _ = std::fs::remove_file(&path);
-        panic!("no Btor2 model checker (informal, pono, or btormc) found for translation validation");
-    };
+    }
+    None
+}
 
-    let _ = std::fs::remove_file(&path);
-    verdict
+// SEC emits both per-port assertions and their conjunction. Select the conjunction so
+// b0 always covers every output and preserve all assumptions, including known-input rails.
+fn write_equiv(mut miter: svlang::Netlist, opts: &btor2::Options) -> Result<btor2::Model, btor2::Fail> {
+    miter.checks.retain(|c| c.kind != svlang::netlist::CheckKind::Assert || c.label.as_deref() == Some("sec.equiv"));
+    btor2::write(&miter, opts)
 }
 
 fn verify_btor2_miter(tag: &str, btor2_src: &str, k_bound: u32, expected: TvVerdict) {
-    assert!(!btor2_src.trim().is_empty(), "empty Btor2 miter for {tag}");
-    assert!(btor2_src.contains(" bad "), "Btor2 miter for {tag} missing bad property");
-    if !has_btor2_solver() {
+    use std::io::Write;
+    let bads = btor2_src.lines().filter(|line| line.split_whitespace().nth(1) == Some("bad")).count();
+    assert_eq!(bads, 1, "expected exactly one bad property for {tag}");
+    let Some((solver, bin)) = find_solver() else {
+        assert!(std::env::var_os("SVLANG_REQUIRE_TV").is_none(), "missing required model checker for {tag}");
         eprintln!("SKIP solver check for {tag}: no external Btor2 solver (informal/pono/btormc) present");
         return;
-    }
-    assert_eq!(check_btor2_miter(tag, btor2_src, k_bound), expected, "TV verdict mismatch on {tag}");
+    };
+    let path = std::env::temp_dir().join(format!("svlang_tv_{}_{}.btor2", std::process::id(), tag));
+    std::fs::File::create_new(&path).expect("create miter").write_all(btor2_src.as_bytes()).expect("write miter");
+    let adapter = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/tv_solver.py");
+    let out = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .arg(adapter)
+        .arg(solver)
+        .arg(&bin)
+        .arg(&path)
+        .arg(k_bound.to_string())
+        .output();
+    std::fs::remove_file(&path).expect("remove miter");
+    let out = out.expect("run the Python test-only solver adapter");
+    let stdout = String::from_utf8(out.stdout).expect("solver verdict is UTF-8");
+    assert!(out.status.success(), "{tag}: {solver} verification failed: {}", String::from_utf8_lossy(&out.stderr));
+    let verdict = match stdout.trim() {
+        "safe" => TvVerdict::Safe,
+        "unsafe" => TvVerdict::Unsafe,
+        _ => panic!("{tag}: unexpected {solver} verdict {stdout:?}"),
+    };
+    assert_eq!(verdict, expected, "TV verdict mismatch on {tag}");
+    eprintln!("TV {tag} {solver} {verdict:?}");
 }
 
 #[test]
@@ -365,6 +309,8 @@ fn sv_netlist_pass_translation_validation_equiv() {
     //    MUST prove equivalent (SAFE/UNSAT), while an injected mutation MUST
     //    be caught (UNSAFE/SAT).
     // -------------------------------------------------------------------------
+    // Also compare both cells on every active cycle. This stronger invariant supports
+    // induction: equal data at one arbitrary read address cannot establish the other cell.
     let ram_src = r#"
 module sync_ram2 (
     input  logic       clk,
@@ -373,7 +319,8 @@ module sync_ram2 (
     input  logic       waddr,
     input  logic [3:0] wdata,
     input  logic       raddr,
-    output logic [3:0] rdata
+    output logic [3:0] rdata,
+    output logic [7:0] cells
 );
     logic [3:0] mem [0:1];
     always_ff @(posedge clk) begin
@@ -385,6 +332,7 @@ module sync_ram2 (
         end
     end
     assign rdata = rst ? 4'h0 : mem[raddr];
+    assign cells = rst ? 8'h0 : {mem[1], mem[0]};
 endmodule
 "#;
     let ram_comp = Compilation::from_source("sync_ram2.sv", ram_src);
@@ -407,7 +355,7 @@ endmodule
         blast_miter.miter.inputs.iter().find(|i| i.name == "rst").expect("rst input in blast_memories miter").value;
     let mut ram_btor_opts = btor2::Options::default();
     ram_btor_opts.reset = Some(btor2::Reset { value: rst_vid, steps: 1 });
-    let blast_btor = btor2::write(&blast_miter.miter, &ram_btor_opts).expect("write blast_memories btor2");
+    let blast_btor = write_equiv(blast_miter.miter, &ram_btor_opts).expect("write blast_memories btor2");
     verify_btor2_miter("blast_memories_equiv", &blast_btor.btor2, 6, TvVerdict::Safe);
 
     // Negative check: inject a 1-bit bug into `sync_ram2` (corrupting write data on addr 1).
@@ -419,7 +367,8 @@ module sync_ram2 (
     input  logic       waddr,
     input  logic [3:0] wdata,
     input  logic       raddr,
-    output logic [3:0] rdata
+    output logic [3:0] rdata,
+    output logic [7:0] cells
 );
     logic [3:0] mem [0:1];
     always_ff @(posedge clk) begin
@@ -431,6 +380,7 @@ module sync_ram2 (
         end
     end
     assign rdata = rst ? 4'h0 : mem[raddr];
+    assign cells = rst ? 8'h0 : {mem[1], mem[0]};
 endmodule
 "#;
     let mut buggy_ram = Compilation::from_source("buggy_ram2.sv", buggy_ram_src)
@@ -447,7 +397,7 @@ endmodule
         buggy_blast_miter.miter.inputs.iter().find(|i| i.name == "rst").expect("rst input in buggy blast miter").value;
     let mut buggy_btor_opts = btor2::Options::default();
     buggy_btor_opts.reset = Some(btor2::Reset { value: buggy_rst_vid, steps: 1 });
-    let buggy_blast_btor = btor2::write(&buggy_blast_miter.miter, &buggy_btor_opts).expect("write buggy blast btor2");
+    let buggy_blast_btor = write_equiv(buggy_blast_miter.miter, &buggy_btor_opts).expect("write buggy blast btor2");
     verify_btor2_miter("blast_memories_buggy", &buggy_blast_btor.btor2, 6, TvVerdict::Unsafe);
 
     // -------------------------------------------------------------------------
@@ -514,7 +464,7 @@ endmodule
         &SecMiterConfig { mode: SecComparisonMode::XAsDontCare, constrain_known_inputs: true, ..Default::default() },
     )
     .expect("build XAsDontCare SEC miter");
-    let xdc_btor = btor2::write(&xdc_miter.miter, &btor2::Options::default()).expect("write xdc btor2");
+    let xdc_btor = write_equiv(xdc_miter.miter, &btor2::Options::default()).expect("write xdc btor2");
     verify_btor2_miter("dual_rail_xdc_equiv", &xdc_btor.btor2, 2, TvVerdict::Safe);
 
     let strict_miter = build_sec_miter(
@@ -527,7 +477,7 @@ endmodule
         },
     )
     .expect("build StrictFourState SEC miter");
-    let strict_btor = btor2::write(&strict_miter.miter, &btor2::Options::default()).expect("write strict btor2");
+    let strict_btor = write_equiv(strict_miter.miter, &btor2::Options::default()).expect("write strict btor2");
     verify_btor2_miter("dual_rail_strict_diff", &strict_btor.btor2, 2, TvVerdict::Unsafe);
 
     let buggy_xdc_miter = build_sec_miter(
@@ -536,8 +486,7 @@ endmodule
         &SecMiterConfig { mode: SecComparisonMode::XAsDontCare, constrain_known_inputs: true, ..Default::default() },
     )
     .expect("build buggy XAsDontCare SEC miter");
-    let buggy_xdc_btor =
-        btor2::write(&buggy_xdc_miter.miter, &btor2::Options::default()).expect("write buggy xdc btor2");
+    let buggy_xdc_btor = write_equiv(buggy_xdc_miter.miter, &btor2::Options::default()).expect("write buggy xdc btor2");
     verify_btor2_miter("dual_rail_xdc_buggy", &buggy_xdc_btor.btor2, 2, TvVerdict::Unsafe);
 
     // -------------------------------------------------------------------------
@@ -579,7 +528,7 @@ endmodule
         &SecMiterConfig { mode: SecComparisonMode::TwoState, ..Default::default() },
     )
     .expect("build cutpoint over-approx miter");
-    let abs_btor = btor2::write(&abs_miter.miter, &btor2::Options::default()).expect("write cutpoint btor2");
+    let abs_btor = write_equiv(abs_miter.miter, &btor2::Options::default()).expect("write cutpoint btor2");
     verify_btor2_miter("abstraction_cutpoint_overapprox", &abs_btor.btor2, 4, TvVerdict::Unsafe);
 
     let mut abs_ram = orig_ram.clone();
@@ -593,6 +542,6 @@ endmodule
         &SecMiterConfig { mode: SecComparisonMode::TwoState, ..Default::default() },
     )
     .expect("build memory abstraction over-approx miter");
-    let abs_ram_btor = btor2::write(&abs_ram_miter.miter, &btor2::Options::default()).expect("write abs_ram btor2");
+    let abs_ram_btor = write_equiv(abs_ram_miter.miter, &btor2::Options::default()).expect("write abs_ram btor2");
     verify_btor2_miter("abstraction_mem_crw_overapprox", &abs_ram_btor.btor2, 6, TvVerdict::Unsafe);
 }

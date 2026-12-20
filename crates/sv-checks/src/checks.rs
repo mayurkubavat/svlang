@@ -1,6 +1,7 @@
 //! Type checks (builder phase N2): what IEEE 1800 rejects about how a
 //! declared object is used, found by resolving names in the scopes.
 //!
+//! - a bit-select or part-select of a `vectored` net (6.9.2);
 //! - a bit-select of a `real`, or a `real` index (6.12);
 //! - an edge (`posedge`, `negedge`, `edge`) of a `real` (6.12);
 //! - a default value on a packed struct member (7.2.2);
@@ -217,8 +218,28 @@ struct Decl {
     kind: SymKind,
     tree: usize,
     dtype: Option<NodeId>,
-    /// Declared with unpacked dimensions (an array of the type).
-    array: bool,
+    /// Each declarator can have its own unpacked rank, even when the type is shared.
+    unpacked_dims: usize,
+}
+
+fn unpacked_dims(t: &Tree, declarator: NodeId) -> usize {
+    t.children(declarator).filter(|&child| t.kind(child) == Dim).count()
+}
+
+/// Walk only subscripts of this net. An index like `b[v[0]]` is not a
+/// further selection of `v`, and an unpacked range does not remove a dimension.
+fn first_packed_select(t: &Tree, parent: &[u32], mut select: NodeId, rank: usize) -> Option<NodeId> {
+    for _ in 0..rank {
+        if t.children(select).count() != 2 {
+            return None;
+        }
+        let next = up(parent, select)?;
+        if t.kind(next) != SelectExpr || t.children(next).next() != Some(select) {
+            return None;
+        }
+        select = next;
+    }
+    Some(select)
 }
 
 struct Ctx<'a> {
@@ -234,6 +255,9 @@ struct Ctx<'a> {
     two_state_typedefs: HashMap<String, bool>,
     /// Class declarations by name.
     classes: HashMap<String, Vec<(usize, NodeId)>>,
+    /// Data type syntax nodes of vectored net declarations. Multiple declarators
+    /// share that node, while shadowing declarations have their own nodes.
+    vectored_types: crate::fx::FxSet<(usize, NodeId)>,
     /// Typeless `interconnect` net/port names by `(tree, module_or_iface_node, name)`.
     interconnects: crate::fx::FxSet<(usize, NodeId, String)>,
     /// Checker declaration names.
@@ -288,6 +312,7 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
     let mut classes: HashMap<String, Vec<(usize, NodeId)>> = HashMap::default();
     let mut enums: HashMap<String, bool> = HashMap::default();
     let mut reals: HashMap<String, bool> = HashMap::default();
+    let mut vectored_types = crate::fx::FxSet::default();
     let mut interconnects: crate::fx::FxSet<(usize, NodeId, String)> = Default::default();
     let mut checkers: crate::fx::FxSet<String> = Default::default();
     let mut programs: crate::fx::FxSet<String> = Default::default();
@@ -437,6 +462,11 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
                     }
                 }
                 if is_builtin_net {
+                    if own.contains(&"vectored") {
+                        if let Some(dt) = t.child(n, DataType) {
+                            vectored_types.insert((ix, dt));
+                        }
+                    }
                     for decl in t.children(n).filter(|&c| t.kind(c) == Declarator) {
                         let vnm = name_of(t, decl);
                         if !vnm.is_empty() {
@@ -528,6 +558,7 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
         reals,
         two_state_typedefs,
         classes,
+        vectored_types,
         interconnects,
         checkers,
         checker_insts,
@@ -638,7 +669,7 @@ impl Ctx<'_> {
             BinaryExpr if toks(t, p).first() == Some(&"=") && t.children(p).nth(1) == Some(n) => {
                 let Some(lhs) = t.children(p).next() else { return };
                 self.name_decl(ix, t, lhs, parent)
-                    .filter(|d| !d.array)
+                    .filter(|d| d.unpacked_dims == 0)
                     .and_then(|d| d.dtype.and_then(|dt| literal_width(&self.trees[d.tree], dt)))
             }
             _ => None,
@@ -666,7 +697,7 @@ impl Ctx<'_> {
             let w = match t.kind(o) {
                 NameExpr => self
                     .name_decl(ix, t, o, parent)
-                    .filter(|d| !d.array)
+                    .filter(|d| d.unpacked_dims == 0)
                     .and_then(|d| d.dtype.and_then(|dt| literal_width(&self.trees[d.tree], dt))),
                 Literal => {
                     let s = t.bare_text(o);
@@ -696,8 +727,12 @@ impl Ctx<'_> {
             if !matches!(t.kind(a), ModuleDecl | InterfaceDecl | ProgramDecl | PackageDecl | ClassDecl) {
                 for d in t.children(a).filter(|&c| t.kind(c) == DataDecl) {
                     if let Some(x) = t.children(d).find(|&x| t.kind(x) == Declarator && name_of(t, x) == name) {
-                        let array = t.child(x, Dim).is_some();
-                        return Some(Decl { kind: SymKind::Variable, tree: ix, dtype: t.child(d, DataType), array });
+                        return Some(Decl {
+                            kind: SymKind::Variable,
+                            tree: ix,
+                            dtype: t.child(d, DataType),
+                            unpacked_dims: unpacked_dims(t, x),
+                        });
                     }
                 }
             }
@@ -711,8 +746,8 @@ impl Ctx<'_> {
         let i = *ids.iter().find(|&&i| s != UNIT || self.scopes.symbols[i].tree == ix)?;
         let y = &self.scopes.symbols[i];
         let t = &self.trees[y.tree];
-        let array = y.item.is_some_and(|it| t.kind(it) == Declarator && t.child(it, Dim).is_some());
-        Some(Decl { kind: y.kind, tree: y.tree, dtype: y.dtype, array })
+        let unpacked_dims = y.item.filter(|&it| t.kind(it) == Declarator).map_or(0, |it| unpacked_dims(t, it));
+        Some(Decl { kind: y.kind, tree: y.tree, dtype: y.dtype, unpacked_dims })
     }
 
     fn in_scopes(&self, ix: usize, s: usize, name: &str) -> Option<Decl> {
@@ -748,7 +783,7 @@ impl Ctx<'_> {
     fn is_real(&self, d: &Decl) -> bool {
         let t = &self.trees[d.tree];
         let Some(dt) = d.dtype else { return false };
-        if d.array {
+        if d.unpacked_dims != 0 {
             return false;
         }
         let text = t.bare_text(dt);
@@ -778,8 +813,17 @@ impl Ctx<'_> {
             SelectExpr => {
                 let kids: Vec<NodeId> = t.children(n).collect();
                 if let Some(&base) = kids.first() {
-                    if self.name_decl(ix, t, base, parent).is_some_and(|d| self.is_real(&d)) {
-                        err(n, format!("cannot select bits of real '{}'", t.bare_text(base)));
+                    if let Some(d) = self.name_decl(ix, t, base, parent) {
+                        if self.is_real(&d) {
+                            err(n, format!("cannot select bits of real '{}'", t.bare_text(base)));
+                        } else if d.dtype.is_some_and(|dt| self.vectored_types.contains(&(d.tree, dt))) {
+                            if let Some(select) = first_packed_select(t, parent, n, d.unpacked_dims) {
+                                err(
+                                    select,
+                                    format!("cannot select bits or parts of vectored net '{}'", t.bare_text(base)),
+                                );
+                            }
+                        }
                     }
                 }
                 for &i in kids.iter().skip(1) {
@@ -863,7 +907,7 @@ impl Ctx<'_> {
                 if t.kind(p) != DataDecl {
                     return;
                 }
-                let d = Decl { kind: SymKind::Variable, tree: ix, dtype: t.child(p, DataType), array: false };
+                let d = Decl { kind: SymKind::Variable, tree: ix, dtype: t.child(p, DataType), unpacked_dims: 0 };
                 if self.is_enum(&d) {
                     if let Some(v) = t.children(n).find(|&c| t.kind(c) == Literal) {
                         err(v, format!("cannot assign an integer to enum '{}' without a cast", name_of(t, n)));
@@ -1002,10 +1046,8 @@ impl Ctx<'_> {
                     }
                 }
             }
-            ClassDecl => {
-                self.randc(t, n, &mut err);
-                self.pure_constraints(t, n, &mut err);
-            }
+            ClassDecl => self.pure_constraints(t, n, &mut err),
+            ConstraintDecl => self.randc(t, n, parent, &mut err),
             NetTypeDecl => self.check_nettype_decl(ix, t, n, parent, &mut err),
             DataDecl | Port => {
                 let own = toks(t, n);
@@ -1595,7 +1637,7 @@ impl Ctx<'_> {
             err(lhs, format!("cannot assign net '{}' in procedural code", t.bare_text(target)));
             return;
         }
-        if target == lhs && d.kind == SymKind::Variable && !d.array && self.is_enum(&d) {
+        if target == lhs && d.kind == SymKind::Variable && d.unpacked_dims == 0 && self.is_enum(&d) {
             if op != "=" && op != "<=" {
                 err(e, format!("enum '{}' cannot be used in a compound assignment", t.bare_text(lhs)));
             } else if t.kind(rhs) == Literal {
@@ -1721,47 +1763,105 @@ impl Ctx<'_> {
         }
     }
 
-    fn randc(&self, t: &Tree, class: NodeId, err: &mut impl FnMut(NodeId, String)) {
-        let mut randc = Vec::new();
-        for d in t.children(class).filter(|&c| t.kind(c) == DataDecl) {
-            if toks(t, d).contains(&"randc") {
-                randc.extend(t.children(d).filter(|&x| t.kind(x) == Declarator).map(|x| name_of(t, x)));
+    /// Resolve the owner of both inline and out-of-body constraint definitions.
+    /// Retain ordinary declarations as well: they can hide an inherited randc.
+    fn randc(&self, t: &Tree, c: NodeId, parent: &[u32], err: &mut impl FnMut(NodeId, String)) {
+        let Some(name) = t.child(c, Name) else { return };
+        let (mut ct, mut class) = match toks(t, name).as_slice() {
+            [owner, "::", _] => match self.classes.get(*owner).map(Vec::as_slice) {
+                Some([(ix, class)]) => (&self.trees[*ix], *class),
+                _ => return,
+            },
+            [_] => match up(parent, c) {
+                Some(class) if t.kind(class) == ClassDecl => (t, class),
+                _ => return,
+            },
+            _ => return,
+        };
+        let mut own = HashMap::default();
+        let mut inherited = HashMap::default();
+        for depth in 0..32 {
+            let fields = if depth == 0 { &mut own } else { &mut inherited };
+            for d in ct.children(class).filter(|&n| ct.kind(n) == DataDecl) {
+                let qualifiers = toks(ct, d);
+                let cyclic = qualifiers.contains(&"randc") && (depth == 0 || !qualifiers.contains(&"local"));
+                for var in ct.children(d).filter(|&n| ct.kind(n) == Declarator) {
+                    fields.entry(name_of(ct, var)).or_insert(cyclic);
+                }
             }
+            let Some(base) = self.base_class(ct, class) else { break };
+            (ct, class) = base;
         }
-        if randc.is_empty() {
+        if !own.values().chain(inherited.values()).any(|&cyclic| cyclic) {
             return;
         }
-        let is_randc = |s: &str| randc.iter().any(|r| r == s);
-        for c in t.children(class).filter(|&c| t.kind(c) == ConstraintDecl) {
-            for item in t.preorder_of(c) {
-                match t.kind(item) {
-                    ConstraintItem => {
-                        let tk = toks(t, item);
-                        if tk.first() == Some(&"solve") {
-                            for x in tk.iter().filter(|x| is_randc(x)) {
-                                err(item, format!("randc variable '{x}' cannot be in solve ... before"));
-                            }
-                        }
-                        if tk.first() == Some(&"soft") {
-                            for e in t.preorder_of(item) {
-                                if t.kind(e) == NameExpr && is_randc(&t.bare_text(e)) {
-                                    err(
-                                        e,
-                                        format!("randc variable '{}' cannot be in a soft constraint", t.bare_text(e)),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    ExprOrDist if toks(t, item).contains(&"dist") => {
-                        if let Some(e) = t.children(item).next() {
-                            if t.kind(e) == NameExpr && is_randc(&t.bare_text(e)) {
-                                err(e, format!("randc variable '{}' cannot have a distribution", t.bare_text(e)));
-                            }
-                        }
-                    }
-                    _ => {}
+        let is_randc = |reference: NodeId, receiver: Option<&str>, field: &str| -> bool {
+            if receiver == Some("super") {
+                return inherited.get(field) == Some(&true);
+            }
+            if own.get(field).or_else(|| inherited.get(field)) != Some(&true) {
+                return false;
+            }
+            if let Some(receiver) = receiver {
+                return receiver == "this";
+            }
+            // A foreach index shadows a property only within the loop body.
+            let mut anc = up(parent, reference);
+            while let Some(node) = anc {
+                if node == c {
+                    break;
                 }
+                if t.kind(node) == ConstraintItem
+                    && first_tok(t, node) == Some("foreach")
+                    && foreach_loop_vars(t, node).is_some_and(|names| names.iter().any(|n| n == field))
+                {
+                    return false;
+                }
+                anc = up(parent, node);
+            }
+            true
+        };
+        let field = |e: NodeId| -> Option<String> {
+            match t.kind(e) {
+                NameExpr if !t.token_bounds(e).is_none_or_multi() => {
+                    let x = t.bare_text(e);
+                    is_randc(e, None, &x).then_some(x)
+                }
+                MemberExpr => {
+                    let base = t.children(e).next()?;
+                    let x = *toks(t, e).last()?;
+                    is_randc(e, Some(&t.bare_text(base)), x).then(|| x.to_owned())
+                }
+                _ => None,
+            }
+        };
+        for item in t.preorder_of(c) {
+            match t.kind(item) {
+                ConstraintItem if first_tok(t, item) == Some("solve") => {
+                    // Solve lists consist of direct tokens, not expression nodes.
+                    let tk = toks(t, item);
+                    for (i, &x) in tk.iter().enumerate().skip(1) {
+                        let receiver = if tk[i - 1] == "." && i >= 2 { Some(tk[i - 2]) } else { None };
+                        if is_randc(item, receiver, x) {
+                            err(item, format!("randc variable '{x}' cannot be in solve ... before"));
+                        }
+                    }
+                }
+                ConstraintItem if first_tok(t, item) == Some("soft") => {
+                    for e in t.preorder_of(item) {
+                        if let Some(x) = field(e) {
+                            err(e, format!("randc variable '{x}' cannot be in a soft constraint"));
+                        }
+                    }
+                }
+                ExprOrDist if toks(t, item).contains(&"dist") => {
+                    if let Some(e) = t.children(item).next() {
+                        if let Some(x) = field(e) {
+                            err(e, format!("randc variable '{x}' cannot have a distribution"));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2355,7 +2455,7 @@ impl Ctx<'_> {
         if let ([src], [dst]) = (before.as_slice(), after.as_slice()) {
             let term_width = |nd: NodeId| -> Option<u64> {
                 if t.kind(nd) == NameExpr {
-                    let d = self.name_decl(ix, t, nd, parent).filter(|d| !d.array)?;
+                    let d = self.name_decl(ix, t, nd, parent).filter(|d| d.unpacked_dims == 0)?;
                     let Some(dt) = d.dtype else { return Some(1) };
                     let dt_tree = &self.trees[d.tree];
                     if let Some(w) = literal_width(dt_tree, dt) {

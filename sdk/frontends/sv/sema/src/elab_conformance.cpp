@@ -404,6 +404,13 @@ Status ValidateOopAndOverrides(const CompilationUnit& unit,
           m.name.find('.') != std::string::npos) {
         continue;
       }
+      // IEEE 1800-2023 §§18.6.3, 18.8, 18.9. These methods are implicit in
+      // every class, even without a declared base class or any rand fields.
+      if (m.name == "randomize" || m.name == "rand_mode" || m.name == "constraint_mode") {
+        SV_RETURN_IF_ERROR(emit_error(
+            sv::Format("'{}' is a built-in method and cannot be overridden", m.name), m.loc));
+        continue;
+      }
       std::unordered_set<std::string> seen;
       std::string base = cls->base_name;
       bool any_base_virt = false;
@@ -2629,6 +2636,40 @@ Status ValidateAbstractConstAndExternClasses(const CompilationUnit& unit, const 
 //     §11.4.14 Streaming Slice Validation
 // =============================================================================
 
+// A subscript on an unpacked array may select an entire vectored net.
+// Reject the first packed select, respecting lexical shadowing.
+bool IsVectoredNet(const Expr* base, const ScopeContext& ctx, const DesignIndex& index) {
+  size_t unpacked = 0;
+  while (base != nullptr) {
+    const auto* ix = std::get_if<IndexExpr>(&base->node);
+    if (ix == nullptr) {
+      break;
+    }
+    ++unpacked;
+    base = ix->base.get();
+  }
+  const auto* id = base != nullptr ? std::get_if<IdentExpr>(&base->node) : nullptr;
+  if (id == nullptr || !id->package_scope.empty() || !id->scope_chain.empty()) {
+    return false;
+  }
+  const auto matches = [unpacked](const auto* decl) {
+    return decl != nullptr && decl->type.is_vectored && decl->unpacked_dims.size() == unpacked;
+  };
+  if (const auto it = ctx.local_vars.find(id->name); it != ctx.local_vars.end()) {
+    return matches(it->second);
+  }
+  if (ctx.subprogram_decl != nullptr) {
+    for (const auto& arg : ctx.subprogram_decl->args) {
+      if (arg.name == id->name) {
+        return false;
+      }
+    }
+  }
+  const auto sym = index.LookupVisibleSymbol(id->name, ctx);
+  return sym.kind == ScopedSymbolResult::Kind::kVar && sym.var_sym != nullptr &&
+         (matches(sym.var_sym->decl) || matches(sym.var_sym->port_decl));
+}
+
 Status ValidateTaggedAndStream(const CompilationUnit& unit, const DesignIndex& index,
                                const TypeResolver& resolver,
                                const EmitConformanceErrorFn& emit_error) {
@@ -2708,6 +2749,20 @@ Status ValidateTaggedAndStream(const CompilationUnit& unit, const DesignIndex& i
             }
             for (const ExprPtr& el : node.elements) {
               SV_RETURN_IF_ERROR(self(el.get(), ctx, self));
+            }
+          } else if constexpr (std::is_same_v<T, IndexExpr> || std::is_same_v<T, SliceExpr>) {
+            if (IsVectoredNet(node.base.get(), ctx, index)) {
+              return emit_error(
+                  "bit-selects and part-selects of vectored nets are disallowed "
+                  "(IEEE 1800-2023 §6.9.2)",
+                  e->loc);
+            }
+            SV_RETURN_IF_ERROR(self(node.base.get(), ctx, self));
+            if constexpr (std::is_same_v<T, IndexExpr>) {
+              return self(node.index.get(), ctx, self);
+            } else {
+              SV_RETURN_IF_ERROR(self(node.lhs.get(), ctx, self));
+              return self(node.rhs.get(), ctx, self);
             }
           } else if constexpr (std::is_same_v<T, BinaryExpr>) {
             SV_RETURN_IF_ERROR(self(node.lhs.get(), ctx, self));
@@ -2852,6 +2907,7 @@ Status ValidateTaggedAndStream(const CompilationUnit& unit, const DesignIndex& i
               return walk_stmt(node.body.get(), ctx, walk_stmt);
             } else if constexpr (std::is_same_v<T, SubprogramDecl>) {
               ScopeContext sctx = ctx;
+              sctx.subprogram_decl = &node;
               for (const VarDecl& lv : node.local_vars) {
                 sctx.local_vars.insert_or_assign(lv.name, &lv);
               }
@@ -2925,6 +2981,7 @@ Status ValidateUnitConformanceSemantics(
     const DesignIndex index = DesignIndex::Build(unit);
     const TypeResolver resolver(index);
     SV_RETURN_IF_ERROR(ValidateInterfaceClassConformance(index, coded_fn));
+    SV_RETURN_IF_ERROR(ValidateClassConstraints(index, emit_error));
     SV_RETURN_IF_ERROR(ValidateClassMemberAccess(unit, index, resolver, coded_fn));
     SV_RETURN_IF_ERROR(ValidateNettypeDecls(unit, index, resolver, emit_error));
     SV_RETURN_IF_ERROR(ValidateAbstractConstAndExternClasses(unit, index, resolver, emit_error));

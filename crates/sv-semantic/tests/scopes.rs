@@ -218,3 +218,103 @@ fn type_checks() {
         assert!(type_errors(src).is_empty(), "{src}: {:?}", type_errors(src));
     }
 }
+
+#[test]
+fn vectored_arrays_allow_only_whole_nets() {
+    let bad = [
+        "module m; wire vectored [7:0] v [0:1]; assign v[0][1] = 1; endmodule",
+        "module m; wire vectored [7:0] v [0:1][3:0]; wire [2:0] x = v[1][2][4:2]; endmodule",
+        "module m; wire vectored [7:0] v [0:1][3:0]; assign v[0][1][2] = 1; endmodule",
+        "module m; wire vectored [7:0] a[2], v; assign v[1] = 1; endmodule",
+    ];
+    for src in bad {
+        let got = type_errors(src);
+        assert_eq!(got.len(), 1, "{src}: {got:?}");
+        assert!(got[0].contains("vectored net 'v'"), "{src}: {got:?}");
+    }
+    let good = [
+        "module m; wire vectored [7:0] v [0:1]; assign v[1] = 8'h01; endmodule",
+        "module m; wire vectored [7:0] v [0:1][3:0]; wire [7:0] x = v[1][2]; endmodule",
+        "module m; wire vectored [7:0] a, v [0:1]; assign v[1] = a; endmodule",
+        "module m; wire vectored [7:0] v [0:1]; wire [255:0] b; wire x = b[v[0]]; endmodule",
+        "module m; wire vectored [7:0] v [0:1]; initial begin logic [7:0] v[2]; v[1][0] = 0; end endmodule",
+    ];
+    for src in good {
+        let got = type_errors(src);
+        assert!(got.is_empty(), "{src}: {got:?}");
+    }
+}
+
+#[test]
+fn vectored_selects_follow_resolved_net() {
+    let bad = [
+        "module m; wire vectored [15:0] a; assign a[1] = 1; endmodule",
+        "module m; tri1 vectored [7:0] a; wire x = a[2]; endmodule",
+        "module m; wire vectored [7:0] b, a; wire [2:0] x = a[3:1]; endmodule",
+        "module m; tri vectored [7:0] a; assign a[1 +: 2] = 0; endmodule",
+        "module m; wire vectored [7:0] a; function logic f(); return a[0]; endfunction endmodule",
+    ];
+    for src in bad {
+        let got = type_errors(src);
+        assert_eq!(got.len(), 1, "{src}: {got:?}");
+        assert!(got[0].contains("vectored net 'a'"), "{src}: {got:?}");
+    }
+    let good = [
+        "module m; wire vectored [7:0] a; assign a = 0; wire [7:0] b = a; endmodule",
+        "module m; wire scalared [7:0] a; assign a[3:1] = 0; wire b = a[1]; endmodule",
+        "module m; wire vectored [7:0] a; endmodule module n; wire [7:0] a; wire b = a[1]; endmodule",
+        "module m; wire vectored [7:0] a; initial begin logic [7:0] a; a[0] = 1; end endmodule",
+        "module m; wire vectored [7:0] a; function logic f(input logic [7:0] a); return a[0]; endfunction endmodule",
+    ];
+    for src in good {
+        let got = type_errors(src);
+        assert!(got.is_empty(), "{src}: {got:?}");
+    }
+}
+
+#[test]
+fn randc_constraints_follow_member_scope() {
+    let bad = [
+        (
+            "class B; randc bit x; endclass class C extends B; constraint c { soft this.x == 1; } endclass",
+            "soft constraint",
+        ),
+        ("class C; randc int x; extern constraint c; endclass constraint C::c { soft x != 2; }", "soft constraint"),
+        (
+            "class B; randc int x; endclass class C extends B; constraint c { x dist {3 := 1}; } endclass",
+            "distribution",
+        ),
+        (
+            "class B; randc int x; endclass class C extends B; rand int y; constraint c { solve x before y; } endclass",
+            "solve ... before",
+        ),
+        (
+            "class B; randc int x; endclass class C extends B; rand int x; constraint c { soft super.x > 2; } endclass",
+            "soft constraint",
+        ),
+        (
+            "class C; randc int i; rand int a[2]; constraint c { foreach(a[i]) soft a[i] > this.i; } endclass",
+            "soft constraint",
+        ),
+        (
+            "class C; randc int i; rand int a[2]; constraint c { foreach(a[i]) soft a[i] > i; soft i != 0; } endclass",
+            "soft constraint",
+        ),
+    ];
+    for (src, expected) in bad {
+        let got = type_errors(src);
+        assert_eq!(got.len(), 1, "{src}: {got:?}");
+        assert!(got[0].contains(expected), "{src}: {got:?}");
+    }
+    let good = [
+        "class C; randc int i; rand int a[2]; constraint c { foreach(a[i]) soft a[i] > i; } endclass",
+        "class C; randc int i,j; rand int a[2][2]; constraint c { foreach(a[i,j]) soft a[i][j] > i+j; } endclass",
+        "class B; randc int x; endclass class C extends B; rand int x; constraint c { soft this.x > 1; } endclass",
+        "class D; rand int x; endclass class C; D d; randc int x; constraint c { soft d.x > 0; } endclass",
+        "class C; randc int x; endclass class D; rand int x; extern constraint c; endclass constraint D::c { soft x > 0; }",
+    ];
+    for src in good {
+        let got = type_errors(src);
+        assert!(got.is_empty(), "{src}: {got:?}");
+    }
+}

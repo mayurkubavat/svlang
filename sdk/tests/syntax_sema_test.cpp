@@ -1603,6 +1603,121 @@ endmodule
   }
 }
 
+void TestVectoredNetSelections() {
+  auto check = [](const std::string& body, bool forbidden) {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = "module top; " + body + " endmodule";
+    auto unit = sv::syntax::ParseSourceString(sm, "nets.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (!unit.has_value()) {
+      return;
+    }
+    sv::sema::ElaborateOptions opts;
+    opts.sources = &sm;
+    opts.diagnostics = &diags;
+    const auto elab = sv::sema::Elaborate(*unit, opts);
+    EXPECT_TRUE(elab.has_value() == !forbidden);
+    EXPECT_TRUE(diags.ErrorCount() == (forbidden ? 1u : 0u));
+    if (forbidden && diags.HasErrors()) {
+      EXPECT_TRUE(diags.Diagnostics().front().message.find("vectored nets") != std::string::npos);
+    }
+  };
+  check("wire vectored [15:0] a; assign a[1] = 1;", true);
+  check("wire vectored logic [7:0] a, b; wire [3:0] o; assign o = b[5:2];", true);
+  check("wire vectored [7:0] v; wire [1:0] q; assign q = v[1+:2];", true);
+  check("wire vectored [7:0] v; assign v = 8'h01;", false);
+  check("wire scalared [7:0] v; assign v[1] = 1;", false);
+  check("wire vectored [7:0] v; initial begin logic [3:0] v; v[1] = 1; end", false);
+  check("wire vectored [7:0] v [0:1]; assign v[1] = 8'h01;", false);
+  check("wire vectored [7:0] v [0:1]; assign v[0][1] = 1;", true);
+}
+
+void TestConstraintSemantics() {
+  auto check = [](const std::string& src, std::string_view error = {}) {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const sv::syntax::FeatureFlags flags{.enable_crv = true};
+    auto unit = sv::syntax::ParseSourceString(sm, "constraints.sv", src, {}, flags, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (!unit.has_value()) {
+      return;
+    }
+    sv::sema::ElaborateOptions opts;
+    opts.allow_no_modules = true;
+    opts.sources = &sm;
+    opts.diagnostics = &diags;
+    const auto elab = sv::sema::Elaborate(*unit, opts);
+    EXPECT_TRUE(elab.has_value() == error.empty());
+    EXPECT_TRUE(diags.ErrorCount() == (error.empty() ? 0u : 1u));
+    if (!error.empty() && diags.HasErrors()) {
+      EXPECT_TRUE(diags.Diagnostics().front().message.find(error) != std::string::npos);
+    }
+  };
+
+  check("class C; extern constraint c; endclass", "extern constraint");
+  check("class C; constraint c; endclass");
+  check("class C; extern constraint c; endclass constraint C::c {}");
+  check("virtual class B; pure constraint c; endclass class C extends B; endclass",
+        "pure constraint");
+  check(
+      "virtual class B; pure constraint c; endclass virtual class M extends B; endclass "
+      "class C extends M; constraint c {} endclass");
+  check(
+      "virtual class B; pure constraint c; endclass virtual class M extends B; "
+      "constraint c {} endclass class C extends M; endclass");
+  check("class C; randc int x; rand int y; constraint c { solve x before y; } endclass", "solve");
+  check("class C; randc int x; rand int y; constraint c { solve y before x; } endclass", "solve");
+  check("class C; randc int x; constraint c { if (1) { soft x > 0; } } endclass",
+        "soft constraint");
+  check("class C; randc int x; constraint c { x dist {1 := 1}; } endclass", "distribution");
+  check(
+      "class B; randc bit x; endclass class C extends B; constraint c { soft this.x == 1; } "
+      "endclass",
+      "soft constraint");
+  check(
+      "class C; randc int x; rand int y; rand int z; constraint c { x > 0; soft y > 0; "
+      "z dist {1 := 1}; solve y before z; } endclass");
+  check(
+      "class C; randc int i; rand int a[2]; constraint c { foreach(a[i]) soft a[i] > i; } "
+      "endclass");
+  check("class C; randc int x; extern constraint c; endclass constraint C::c { soft x != 2; }",
+        "soft constraint");
+}
+
+void TestRandomizationBuiltinDeclarations() {
+  for (const std::string_view name :
+       {"randomize", "rand_mode", "constraint_mode", "valid_user_method"}) {
+    const bool forbidden = name != "valid_user_method";
+    const std::string src = "class probe;\n  rand int x;\n  function int " + std::string(name) +
+                            "(); return 1; endfunction\n"
+                            "  function void pre_randomize(); endfunction\n"
+                            "  function void post_randomize(); endfunction\n"
+                            "endclass\nmodule top; endmodule\n";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const sv::syntax::FeatureFlags flags{.enable_crv = true};
+    auto unit = sv::syntax::ParseSourceString(sm, "builtin.sv", src, {}, flags, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (!unit.has_value()) {
+      continue;
+    }
+    sv::sema::ElaborateOptions opts;
+    opts.sources = &sm;
+    opts.diagnostics = &diags;
+    auto elab = sv::sema::Elaborate(*unit, opts);
+    EXPECT_TRUE(elab.has_value() == !forbidden);
+    EXPECT_TRUE(diags.ErrorCount() == (forbidden ? 1u : 0u));
+    if (forbidden && diags.HasErrors()) {
+      EXPECT_TRUE(diags.Diagnostics().front().message ==
+                  "'" + std::string(name) + "' is a built-in method and cannot be overridden");
+    }
+  }
+}
+
 void TestNegativeOopOverrideAndCtorChecks() {
   const std::string bad_src = R"sv(
 class :final SealedCls;
@@ -3191,6 +3306,9 @@ int main() {
   TestProtectDirectivesInterfacesTemplatesAndParamEnums();
   TestRnmNettypeInterconnectWrealAndRealMath();
   TestNegativeClassNewExprContext();
+  TestRandomizationBuiltinDeclarations();
+  TestConstraintSemantics();
+  TestVectoredNetSelections();
   TestNegativeOopOverrideAndCtorChecks();
   TestNegativeClauses14_17_24_28_35Checks();
   TestNegativeImplicitStaticInitChecks();

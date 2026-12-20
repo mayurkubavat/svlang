@@ -5,6 +5,7 @@
 #include <unordered_map>
 
 #include "elab_eval.hpp"
+#include "sv/sema/design_index.hpp"
 #include "sv/sema/elab.hpp"
 
 namespace sv::sema::detail {
@@ -20,6 +21,10 @@ using EmitConformanceCodedErrorFn = std::function<Status(DiagnosticCode, std::st
 /// Callback invoked by conformance validators to report a structured semantic warning.
 using EmitConformanceWarningFn =
     std::function<void(DiagnosticCode, std::string, SourceLoc, uint32_t)>;
+
+/// Validate §18.5 class constraints after out-of-block bodies and base classes are linked.
+[[nodiscard]] Status ValidateClassConstraints(const DesignIndex& index,
+                                              const EmitConformanceErrorFn& emit_error);
 
 /// Validates IEEE 1800-2023 compilation-unit semantic rules:
 /// - §8.7 `class_new` / `dynamic_array_new` expression context

@@ -183,6 +183,7 @@ struct DataType {
   bool explicit_unsigned = false;
   bool is_shortreal = false;   ///< True for 32-bit IEEE-754 `shortreal`.
   bool is_realtime = false;    ///< True for `realtime` (disallowed as DPI return type, §35.5.5).
+  bool is_vectored = false;    ///< Packed net must be used as a whole (§6.9.2).
   bool is_type_op = false;     ///< True when parsed from `type(expr_or_type)` (§6.23).
   CompactString type_name;     ///< For `kNamed` or `kVirtualInterface` (interface name).
   CompactString modport_name;  ///< Optional `.modport` on `virtual interface` or interface port.
@@ -1067,6 +1068,10 @@ struct ConstraintDecl {
   bool is_extern = false;
   bool is_soft = false;
   OverrideSpecifiers override_specs{};
+  // is_extern also covers implicit prototypes. Only an explicit extern requires
+  // a definition, while pure defers the constraint to a concrete subclass.
+  bool has_extern_keyword = false;
+  bool is_pure = false;
   std::vector<AstConstraintItem> items;
   SourceLoc loc = SourceLoc::Unknown();
 };

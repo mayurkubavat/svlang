@@ -10,6 +10,7 @@ add_library(
   src/elab_class.cpp
   src/elab_clocking_bind.cpp
   src/elab_conformance.cpp
+  src/elab_constraints.cpp
   src/elab_program_checker.cpp
   src/sdf_annotator.cpp
   src/type_format.cpp

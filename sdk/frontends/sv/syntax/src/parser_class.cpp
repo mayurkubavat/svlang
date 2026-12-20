@@ -517,6 +517,8 @@ Result<ClassDecl> Parser::ParseClassDecl() {
         Synchronize(SyncScope::kClass);
         continue;
       }
+      constr_decl->has_extern_keyword = is_extern && !is_pure;
+      constr_decl->is_pure = is_pure;
       cls.constraints.push_back(std::move(*constr_decl));
     } else if (Check(TokenKind::kKwCovergroup)) {
       auto cg = ParseCovergroupDecl();
@@ -1012,6 +1014,7 @@ DataType Parser::CloneDataType(const DataType& dt) {
   DataType out;
   out.kind = dt.kind;
   out.net_kind = dt.net_kind;
+  out.is_vectored = dt.is_vectored;
   out.drive_strength = dt.drive_strength;
   out.charge_strength = dt.charge_strength;
   out.is_packed = dt.is_packed;

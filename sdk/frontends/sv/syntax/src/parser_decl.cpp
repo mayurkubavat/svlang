@@ -661,7 +661,8 @@ Result<DataType> Parser::ParseDataType() {
     ChargeStrength net_charge = ChargeStrength::kNone;
     SV_RETURN_IF_ERROR(TryParseStrength(net_drive, net_charge));
     // Optional `scalared` / `vectored` qualifier (IEEE 1800 §6.9.2).
-    if (CheckIdentKw("scalared") || CheckIdentKw("vectored")) {
+    bool vectored = CheckIdentKw("vectored");
+    if (CheckIdentKw("scalared") || vectored) {
       Advance();
     }
     // Optional net declaration delay before dims/type: `wire #(1,2) [7:0] w;` (IEEE 1800 §10.3.3).
@@ -687,10 +688,12 @@ Result<DataType> Parser::ParseDataType() {
       dt.loc = net_loc;
       ParseOptionalSigning(dt);
       if (CheckIdentKw("scalared") || CheckIdentKw("vectored")) {
+        vectored = CheckIdentKw("vectored");
         Advance();
       }
       SV_RETURN_IF_ERROR(ParsePackedDims(dt.packed_dims));
     }
+    dt.is_vectored = vectored;
     // Optional net declaration delay after type/dims: `wire [7:0] #10 w;` or `wire #10 w;`.
     if (Match(TokenKind::kHash)) {
       SV_ASSIGN_OR_RETURN(ExprPtr ignored_delay, ParseDelayExpr());
