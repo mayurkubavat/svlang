@@ -423,7 +423,7 @@
       {
         "command": "svlang.traceSignal",
         "title": "svlang: Trace Signal Drivers & Loads",
-        "icon": "$(CallIncoming)"
+        "icon": "$(call-incoming)"
       },
       {
         "command": "svlang.refreshProjectView",

@@ -1,3 +1,9 @@
+/// @file
+/// @brief Immutable `VfsSnapshot` and copy-on-write `VfsOverlay` virtual filesystem.
+///
+/// Invariant: canonicalizes paths via `NormalizeVfsPath`; snapshots remain thread-safe after host
+/// mutations.
+
 #include "sv/base/vfs.hpp"
 
 #include <algorithm>

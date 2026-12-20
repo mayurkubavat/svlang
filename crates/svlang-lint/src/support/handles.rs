@@ -112,7 +112,7 @@ pub(crate) fn expr_decl(c: &Cst, e: NodeId) -> Option<Decl> {
     }
 }
 
-/// [`body_refs`], None when the body is bad.
+/// Collects declaration nodes referenced in `body`, returning `None` if `body` is malformed.
 pub(crate) fn body_refs_if_good(c: &Cst, body: NodeId) -> Option<HashSet<NodeId>> {
     let mut used: HashSet<NodeId> = HashSet::new();
     let in_decl = |e: NodeId| {

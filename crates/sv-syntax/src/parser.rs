@@ -8,6 +8,7 @@ use sv_lexer::Kind;
 use crate::tree::{Child, Node, NodeId, SyntaxError, Token};
 use crate::SyntaxKind;
 
+/// Low-level parser output event consumed by [`build`].
 #[derive(Debug)]
 pub(crate) enum Event {
     Start { kind: SyntaxKind, forward_parent: u32 },
@@ -16,6 +17,7 @@ pub(crate) enum Event {
     Abandoned,
 }
 
+/// Cursor-and-event parser state shared across grammar modules.
 pub(crate) struct Parser<'t> {
     toks: &'t [Token],
     pos: usize,
@@ -23,11 +25,15 @@ pub(crate) struct Parser<'t> {
     pub(crate) errors: Vec<SyntaxError>,
 }
 
+/// Open CST node marker returned by [`Parser::start`]; must be completed or abandoned.
 pub(crate) struct Marker(usize);
+
+/// Handle to a completed CST node that can be wrapped retroactively via [`Completed::precede`].
 #[derive(Clone, Copy)]
 pub(crate) struct Completed(usize);
 
 impl Marker {
+    /// Finalizes this marker with `kind` and pushes a [`Event::Finish`] event.
     pub(crate) fn complete(self, p: &mut Parser, kind: SyntaxKind) -> Completed {
         if let Event::Start { kind: k, .. } = &mut p.events[self.0] {
             *k = kind;
@@ -58,19 +64,23 @@ impl Completed {
 }
 
 impl<'t> Parser<'t> {
+    /// Creates a parser positioned at token 0 of `toks`.
     pub(crate) fn new(toks: &'t [Token]) -> Self {
         Parser { toks, pos: 0, events: Vec::with_capacity(toks.len() * 2), errors: Vec::new() }
     }
 
+    /// Opens a new CST node marker at the current cursor position.
     pub(crate) fn start(&mut self) -> Marker {
         self.events.push(Event::Start { kind: SyntaxKind::Tombstone, forward_parent: 0 });
         Marker(self.events.len() - 1)
     }
 
+    /// Returns `true` when all tokens have been consumed.
     pub(crate) fn at_end(&self) -> bool {
         self.pos >= self.toks.len()
     }
 
+    /// Current zero-based token cursor index.
     pub(crate) fn pos(&self) -> usize {
         self.pos
     }
@@ -80,6 +90,7 @@ impl<'t> Parser<'t> {
         self.toks.get(self.pos + n).map_or("", |t| &*t.text)
     }
 
+    /// Lexer kind of the token `n` ahead, or `None` past the end.
     pub(crate) fn nth_kind(&self, n: usize) -> Option<Kind> {
         self.toks.get(self.pos + n).map(|t| t.kind)
     }
@@ -89,10 +100,12 @@ impl<'t> Parser<'t> {
         self.toks.get(i).map_or("", |t| &*t.text)
     }
 
+    /// Lexer kind of the token at absolute index `i`, or `None` if out of bounds.
     pub(crate) fn kind_at(&self, i: usize) -> Option<Kind> {
         self.toks.get(i).map(|t| t.kind)
     }
 
+    /// Text of the current token, or `""` at end-of-input.
     pub(crate) fn cur(&self) -> &'t str {
         self.nth(0)
     }
@@ -103,10 +116,12 @@ impl<'t> Parser<'t> {
         self.cur() == s && !self.at_ident()
     }
 
+    /// Returns `true` when the current non-identifier token matches any entry in `set`.
     pub(crate) fn at_any(&self, set: &[&str]) -> bool {
         set.contains(&self.cur()) && !self.at_ident()
     }
 
+    /// Returns `true` when the current token is a simple or escaped identifier.
     pub(crate) fn at_ident(&self) -> bool {
         matches!(self.nth_kind(0), Some(Kind::Identifier | Kind::EscapedIdentifier))
     }
@@ -135,6 +150,7 @@ impl<'t> Parser<'t> {
         }
     }
 
+    /// Consumes the current token and emits [`Event::Token`].
     pub(crate) fn bump(&mut self) {
         if !self.at_end() {
             self.pos += 1;
@@ -142,6 +158,7 @@ impl<'t> Parser<'t> {
         }
     }
 
+    /// Consumes the current token if [`Self::at`] matches `s`, returning whether it matched.
     pub(crate) fn eat(&mut self, s: &str) -> bool {
         if self.at(s) {
             self.bump();
@@ -151,6 +168,7 @@ impl<'t> Parser<'t> {
         }
     }
 
+    /// Eats `s` or records a syntax error at the current position.
     pub(crate) fn expect(&mut self, s: &str) -> bool {
         if self.eat(s) {
             true
@@ -160,6 +178,7 @@ impl<'t> Parser<'t> {
         }
     }
 
+    /// Records a [`SyntaxError`] anchored at the current token position.
     pub(crate) fn error(&mut self, message: String) {
         self.errors.push(SyntaxError { token: self.pos as u32, message });
     }

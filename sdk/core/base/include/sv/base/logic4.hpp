@@ -1,17 +1,16 @@
-// =============================================================================
-// sv/base/logic4.hpp — Planar IEEE 1800-2023 4-State Logic Vectors (`Logic4`)
-// =============================================================================
-//
-// IEEE 1800-2023 §6.3.1 defines 4-state logic values `{0, 1, X, Z}` stored in
-// two contiguous `uint32_t` planes:
-//
-//     Bit4  | val | xz | IEEE meaning
-//     ------+-----+----+------------------------
-//     Zero  |  0  |  0 | Known logic 0
-//     One   |  1  |  0 | Known logic 1
-//     X     |  0  |  1 | Unknown / contention
-//     Z     |  1  |  1 | High-impedance undriven
-// =============================================================================
+/// @file
+/// @brief Planar IEEE 1800-2023 4-State Logic Vectors (`Logic4`)
+///
+///
+/// IEEE 1800-2023 §6.3.1 defines 4-state logic values `{0, 1, X, Z}` stored in
+/// two contiguous `uint32_t` planes:
+///
+///     Bit4  | val | xz | IEEE meaning
+///     ------+-----+----+------------------------
+///     Zero  |  0  |  0 | Known logic 0
+///     One   |  1  |  0 | Known logic 1
+///     X     |  0  |  1 | Unknown / contention
+///     Z     |  1  |  1 | High-impedance undriven
 
 #pragma once
 
@@ -151,23 +150,36 @@ class Logic4 {
   static constexpr size_t kInlineWords = 4u;  ///< 128 bits inline with zero heap allocation.
 
   Logic4() noexcept = default;
+  /// Constructs a `Logic4` instance.
   explicit Logic4(uint32_t width, bool is_signed = false);
+  /// Default constructor for `Logic4`.
   Logic4(const Logic4& other) = default;
+  /// Overloaded `=` operator.
   Logic4& operator=(const Logic4& other) = default;
+  /// Constructs a `Logic4` instance.
   Logic4(Logic4&& other) noexcept;
+  /// Overloaded `=` operator.
   Logic4& operator=(Logic4&& other) noexcept;
   ~Logic4() = default;
 
+  /// Zero.
   [[nodiscard]] static Logic4 Zero(uint32_t width, bool is_signed = false);
+  /// All x.
   [[nodiscard]] static Logic4 AllX(uint32_t width, bool is_signed = false);
+  /// All z.
   [[nodiscard]] static Logic4 AllZ(uint32_t width, bool is_signed = false);
+  /// From u64.
   [[nodiscard]] static Logic4 FromU64(uint32_t width, uint64_t value, bool is_signed = false);
+  /// From i64.
   [[nodiscard]] static Logic4 FromI64(uint32_t width, int64_t value, bool is_signed = true);
+  /// From word pair.
   [[nodiscard]] static Logic4 FromWordPair(uint32_t width, bool is_signed, uint32_t val_word,
                                            uint32_t xz_word) noexcept;
+  /// From planes span.
   [[nodiscard]] static Logic4 FromPlanesSpan(uint32_t width, bool is_signed,
                                              std::span<const uint32_t> val_words,
                                              std::span<const uint32_t> xz_words);
+  /// From planes.
   [[nodiscard]] static Logic4 FromPlanes(uint32_t width, bool is_signed,
                                          std::vector<uint32_t> val_words,
                                          std::vector<uint32_t> xz_words);
@@ -175,16 +187,22 @@ class Logic4 {
   /// Parses SystemVerilog literals (`"4'b101x"`, `"8'ha5"`, `"'x"`, `"42"`, `"0xff"`).
   [[nodiscard]] static std::optional<Logic4> ParseSvLiteral(std::string_view raw);
 
+  /// Width.
   [[nodiscard]] uint32_t Width() const noexcept { return width_; }
+  /// Returns `true` when is signed.
   [[nodiscard]] bool IsSigned() const noexcept { return signed_; }
+  /// Val words.
   [[nodiscard]] std::span<const uint32_t> ValWords() const noexcept {
     return {ValData(), word_count_};
   }
+  /// Xz words.
   [[nodiscard]] std::span<const uint32_t> XzWords() const noexcept {
     return {XzData(), word_count_};
   }
 
+  /// Bit.
   [[nodiscard]] Bit4 Bit(uint32_t index) const noexcept;
+  /// Set bit.
   void SetBit(uint32_t index, Bit4 bit) noexcept;
 
   /// True when every bit is known (`0` or `1`, i.e. all `xz_words == 0`).
@@ -211,18 +229,31 @@ class Logic4 {
   [[nodiscard]] bool IsTrue() const noexcept;
 
   // IEEE 1800-2023 §11 bitwise & arithmetic operators.
+  /// Bit not.
   [[nodiscard]] Logic4 BitNot() const;
+  /// Bit and.
   [[nodiscard]] Logic4 BitAnd(const Logic4& rhs) const;
+  /// Bit or.
   [[nodiscard]] Logic4 BitOr(const Logic4& rhs) const;
+  /// Bit xor.
   [[nodiscard]] Logic4 BitXor(const Logic4& rhs) const;
+  /// Add.
   [[nodiscard]] Logic4 Add(const Logic4& rhs) const;
+  /// Sub.
   [[nodiscard]] Logic4 Sub(const Logic4& rhs) const;
+  /// Mul.
   [[nodiscard]] Logic4 Mul(const Logic4& rhs) const;
+  /// Div.
   [[nodiscard]] Logic4 Div(const Logic4& rhs) const;
+  /// Mod.
   [[nodiscard]] Logic4 Mod(const Logic4& rhs) const;
+  /// Pow.
   [[nodiscard]] Logic4 Pow(const Logic4& rhs) const;
+  /// Shl.
   [[nodiscard]] Logic4 Shl(uint32_t shift) const;
+  /// Shr.
   [[nodiscard]] Logic4 Shr(uint32_t shift) const;
+  /// Ashr.
   [[nodiscard]] Logic4 AShr(uint32_t shift) const;
 
   /// IEEE 1800-2023 §6.6 word-parallel multi-driver net resolution.
@@ -238,6 +269,7 @@ class Logic4 {
   /// Formats minimal MSB-first VCD bit string per IEEE 1364-2005 §18.2.1.
   [[nodiscard]] std::string ToVcdBits() const;
 
+  /// Equality comparison operator.
   bool operator==(const Logic4& rhs) const noexcept;
 
  private:

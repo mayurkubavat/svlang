@@ -1,12 +1,11 @@
-// =============================================================================
-// sv/sema/type_format.hpp — Canonical SystemVerilog Type & Scope Formatting
-// =============================================================================
-//
-// Provides deterministic, canonical formatting for AST `DataType`s, elaborated
-// `ResolvedType`s, parameterized class arguments (`#(T, N)`), and scoped
-// identifiers/calls (`seq::type_id::get()`, `uvm_config_db#(int)::get`) shared
-// across `sv::sema`, linters, LSP, and simulation tools.
-// =============================================================================
+/// @file
+/// @brief Canonical SystemVerilog Type & Scope Formatting
+///
+///
+/// Provides deterministic, canonical formatting for AST `DataType`s, elaborated
+/// `ResolvedType`s, parameterized class arguments (`#(T, N)`), and scoped
+/// identifiers/calls (`seq::type_id::get()`, `uvm_config_db#(int)::get`) shared
+/// across `sv::sema`, linters, LSP, and simulation tools.
 
 #pragma once
 

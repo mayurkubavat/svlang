@@ -1,3 +1,9 @@
+/// @file
+/// @brief Arbitrary-width 4-state IEEE 1800-2023 `Logic4` arithmetic, bitwise, and literal parser.
+///
+/// Invariant: small values (`<= 128` bits) stay inline; `ParseSvLiteral` caps bit width and
+/// validates all digits.
+
 #include "sv/base/logic4.hpp"
 
 #include <algorithm>
@@ -5,6 +11,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstring>
+#include <limits>
 #include <optional>
 
 namespace sv {
@@ -988,12 +995,16 @@ std::optional<Logic4> Logic4::ParseSvLiteral(std::string_view raw) {
     return std::nullopt;
   }
 
+  constexpr uint32_t kMaxLiteralWidth = 1u << 20u;
+
   if (const size_t tick = s.find('\''); tick != std::string::npos) {
+    const bool has_explicit_width = (tick > 0);
     uint32_t width = 32;
-    if (tick > 0) {
+    if (has_explicit_width) {
       uint32_t parsed_w = 0;
       const auto res = std::from_chars(s.data(), s.data() + tick, parsed_w);
-      if (res.ec != std::errc{} || res.ptr != s.data() + tick || parsed_w == 0) {
+      if (res.ec != std::errc{} || res.ptr != s.data() + tick || parsed_w == 0 ||
+          parsed_w > kMaxLiteralWidth) {
         return std::nullopt;
       }
       width = parsed_w;
@@ -1018,14 +1029,27 @@ std::optional<Logic4> Logic4::ParseSvLiteral(std::string_view raw) {
     }
 
     if (base == 'b') {
+      // Validate all digits upfront (including any bits beyond explicit `width`).
+      size_t first_nz = 0;
+      while (first_nz + 1u < digits.size() && digits[first_nz] == '0') {
+        ++first_nz;
+      }
+      for (const char ch : digits) {
+        if (!Bit4FromChar(ch).has_value()) {
+          return std::nullopt;
+        }
+      }
+      if (!has_explicit_width) {
+        const size_t sig_bits = digits.size() - first_nz;
+        if (sig_bits > kMaxLiteralWidth) {
+          return std::nullopt;
+        }
+        width = std::max<uint32_t>(32u, static_cast<uint32_t>(sig_bits));
+      }
       Logic4 out(width, is_signed);
       uint32_t bit_idx = 0;
       for (auto it = digits.rbegin(); it != digits.rend() && bit_idx < width; ++it, ++bit_idx) {
-        const auto bit = Bit4FromChar(*it);
-        if (!bit.has_value()) {
-          return std::nullopt;
-        }
-        out.SetBit(bit_idx, *bit);
+        out.SetBit(bit_idx, *Bit4FromChar(*it));
       }
       if (bit_idx < width) {
         const auto msb = Bit4FromChar(digits.front()).value_or(Bit4::kZero);
@@ -1040,6 +1064,31 @@ std::optional<Logic4> Logic4::ParseSvLiteral(std::string_view raw) {
     }
 
     if (base == 'o') {
+      for (const char raw_ch : digits) {
+        const char ch = static_cast<char>(std::tolower(static_cast<unsigned char>(raw_ch)));
+        if (!((ch >= '0' && ch <= '7') || ch == 'x' || ch == 'z' || ch == '?')) {
+          return std::nullopt;
+        }
+      }
+      if (!has_explicit_width) {
+        size_t first_nz = 0;
+        while (first_nz + 1u < digits.size() && digits[first_nz] == '0') {
+          ++first_nz;
+        }
+        const size_t sig_digits = digits.size() - first_nz;
+        if (sig_digits > static_cast<size_t>(kMaxLiteralWidth) / 3u) {
+          return std::nullopt;
+        }
+        const char lead =
+            static_cast<char>(std::tolower(static_cast<unsigned char>(digits[first_nz])));
+        uint32_t top_bits = 3u;
+        if (lead >= '0' && lead <= '7') {
+          const auto v = static_cast<uint32_t>(lead - '0');
+          top_bits = (v == 0u) ? 1u : static_cast<uint32_t>(std::bit_width(v));
+        }
+        const uint32_t needed = static_cast<uint32_t>((sig_digits - 1u) * 3u) + top_bits;
+        width = std::max<uint32_t>(32u, needed);
+      }
       Logic4 out(width, is_signed);
       uint32_t bit_idx = 0;
       for (auto it = digits.rbegin(); it != digits.rend() && bit_idx < width; ++it) {
@@ -1049,13 +1098,11 @@ std::optional<Logic4> Logic4::ParseSvLiteral(std::string_view raw) {
           for (uint32_t k = 0; k < 3 && bit_idx < width; ++k, ++bit_idx) {
             out.SetBit(bit_idx, fill);
           }
-        } else if (ch >= '0' && ch <= '7') {
+        } else {
           const auto oct = static_cast<uint32_t>(ch - '0');
           for (uint32_t k = 0; k < 3 && bit_idx < width; ++k, ++bit_idx) {
             out.SetBit(bit_idx, ((oct >> k) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
           }
-        } else {
-          return std::nullopt;
         }
       }
       if (bit_idx < width) {
@@ -1073,6 +1120,34 @@ std::optional<Logic4> Logic4::ParseSvLiteral(std::string_view raw) {
     }
 
     if (base == 'h') {
+      for (const char raw_ch : digits) {
+        const char ch = static_cast<char>(std::tolower(static_cast<unsigned char>(raw_ch)));
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || ch == 'x' || ch == 'z' ||
+              ch == '?')) {
+          return std::nullopt;
+        }
+      }
+      if (!has_explicit_width) {
+        size_t first_nz = 0;
+        while (first_nz + 1u < digits.size() && digits[first_nz] == '0') {
+          ++first_nz;
+        }
+        const size_t sig_digits = digits.size() - first_nz;
+        if (sig_digits > static_cast<size_t>(kMaxLiteralWidth) / 4u) {
+          return std::nullopt;
+        }
+        const char lead =
+            static_cast<char>(std::tolower(static_cast<unsigned char>(digits[first_nz])));
+        uint32_t top_bits = 4u;
+        if (lead >= '0' && lead <= '9') {
+          const auto v = static_cast<uint32_t>(lead - '0');
+          top_bits = (v == 0u) ? 1u : static_cast<uint32_t>(std::bit_width(v));
+        } else if (lead >= 'a' && lead <= 'f') {
+          top_bits = 4u;
+        }
+        const uint32_t needed = static_cast<uint32_t>((sig_digits - 1u) * 4u) + top_bits;
+        width = std::max<uint32_t>(32u, needed);
+      }
       Logic4 out(width, is_signed);
       uint32_t bit_idx = 0;
       for (auto it = digits.rbegin(); it != digits.rend() && bit_idx < width; ++it) {
@@ -1083,14 +1158,8 @@ std::optional<Logic4> Logic4::ParseSvLiteral(std::string_view raw) {
             out.SetBit(bit_idx, fill);
           }
         } else {
-          uint32_t nib = 0;
-          if (ch >= '0' && ch <= '9') {
-            nib = static_cast<uint32_t>(ch - '0');
-          } else if (ch >= 'a' && ch <= 'f') {
-            nib = 10u + static_cast<uint32_t>(ch - 'a');
-          } else {
-            return std::nullopt;
-          }
+          const uint32_t nib = (ch >= '0' && ch <= '9') ? static_cast<uint32_t>(ch - '0')
+                                                        : (10u + static_cast<uint32_t>(ch - 'a'));
           for (uint32_t k = 0; k < 4 && bit_idx < width; ++k, ++bit_idx) {
             out.SetBit(bit_idx, ((nib >> k) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
           }
@@ -1120,18 +1189,49 @@ std::optional<Logic4> Logic4::ParseSvLiteral(std::string_view raw) {
           return AllZ(width, is_signed);
         }
       }
+      for (const char ch : digits) {
+        if (ch < '0' || ch > '9') {
+          return std::nullopt;
+        }
+      }
       uint64_t val = 0;
       const auto res = std::from_chars(digits.data(), digits.data() + digits.size(), val, 10);
       if (res.ec == std::errc{} && res.ptr == digits.data() + digits.size()) {
+        if (!has_explicit_width && val > std::numeric_limits<uint32_t>::max()) {
+          width = std::max<uint32_t>(32u, static_cast<uint32_t>(std::bit_width(val)));
+        }
         return FromU64(width, val, is_signed);
+      }
+      if (!has_explicit_width) {
+        size_t first_nz = 0;
+        while (first_nz + 1u < digits.size() && digits[first_nz] == '0') {
+          ++first_nz;
+        }
+        const size_t sig_dec = digits.size() - first_nz;
+        // Upper bound: ceil(sig_dec * log2(10)) <= sig_dec * 4 bits.
+        const size_t est_bits = sig_dec * 4u;
+        if (est_bits > kMaxLiteralWidth) {
+          return std::nullopt;
+        }
+        width = std::max<uint32_t>(32u, static_cast<uint32_t>(est_bits));
       }
       Logic4 acc = Zero(width, is_signed);
       const Logic4 ten = FromU64(width, 10u, is_signed);
       for (char ch : digits) {
-        if (ch < '0' || ch > '9') {
-          return std::nullopt;
-        }
         acc = acc.Mul(ten).Add(FromU64(width, static_cast<uint64_t>(ch - '0'), is_signed));
+      }
+      if (!has_explicit_width) {
+        uint32_t msb = 0;
+        for (uint32_t i = acc.Width(); i > 0u; --i) {
+          if (acc.Bit(i - 1u) != Bit4::kZero) {
+            msb = i;
+            break;
+          }
+        }
+        const uint32_t exact_w = std::max<uint32_t>(32u, msb);
+        if (exact_w < acc.Width()) {
+          acc = acc.Resize(exact_w, is_signed);
+        }
       }
       return acc;
     }
@@ -1148,10 +1248,19 @@ std::optional<Logic4> Logic4::ParseSvLiteral(std::string_view raw) {
   }
   int64_t sval = 0;
   const auto res = std::from_chars(s.data(), s.data() + s.size(), sval, 10);
-  if (res.ec != std::errc{} || res.ptr != s.data() + s.size()) {
-    return std::nullopt;
+  if (res.ec == std::errc{} && res.ptr == s.data() + s.size()) {
+    if (sval < std::numeric_limits<int32_t>::min() || sval > std::numeric_limits<int32_t>::max()) {
+      return FromI64(64, sval, true);
+    }
+    return FromI64(32, sval, true);
   }
-  return FromI64(32, sval, true);
+  // Support unsigned 64-bit plain decimal literals (> INT64_MAX).
+  uint64_t uval = 0;
+  const auto ures = std::from_chars(s.data(), s.data() + s.size(), uval, 10);
+  if (ures.ec == std::errc{} && ures.ptr == s.data() + s.size()) {
+    return FromU64(64, uval, false);
+  }
+  return std::nullopt;
 }
 
 std::string Logic4::FormatCompactSv() const {

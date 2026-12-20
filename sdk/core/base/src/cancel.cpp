@@ -1,3 +1,8 @@
+/// @file
+/// @brief Lock-free cooperative cancellation token and source implementation.
+///
+/// Invariant: once cancelled, `CancellationToken::IsCancelled()` monotonically remains true.
+
 #include "sv/base/cancel.hpp"
 
 #include <string>

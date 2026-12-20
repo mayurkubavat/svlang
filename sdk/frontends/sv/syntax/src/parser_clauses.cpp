@@ -1,3 +1,9 @@
+/// @file
+/// @brief Parser routines for gate/switch primitives, `specify` blocks, timing checks, `config`,
+/// and `defparam`.
+///
+/// Invariant: part of `sv::syntax::detail::Parser`.
+
 // =============================================================================
 // libs/svpp_lang/src/parser_clauses.cpp — IEEE 1800-2023 Clause Extensions
 // =============================================================================
@@ -857,12 +863,6 @@ Status Parser::TryParseStrength(DriveStrengthSpec& drive_out, ChargeStrength& ch
   }
   SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')' after drive strength"));
   return OkStatus();
-}
-
-Status Parser::TrySkipDriveStrength() {
-  DriveStrengthSpec d{};
-  ChargeStrength c = ChargeStrength::kNone;
-  return TryParseStrength(d, c);
 }
 
 bool Parser::IsSwitchOrPullPrimitiveAhead() const noexcept {

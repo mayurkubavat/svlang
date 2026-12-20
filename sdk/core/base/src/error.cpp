@@ -1,3 +1,9 @@
+/// @file
+/// @brief Zero-exception `sv::Error`, `ErrorCode` metadata, and Levenshtein `DidYouMean`
+/// suggestions.
+///
+/// Invariant: every `ErrorCode` maps to a stable machine string and CLI exit code.
+
 #include "sv/base/error.hpp"
 
 #include <algorithm>

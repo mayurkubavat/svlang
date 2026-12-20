@@ -29,6 +29,8 @@
 //! assert_eq!(tree.file_text(0), "module m; endmodule\n");
 //! ```
 
+#![warn(missing_docs)]
+
 mod assertions;
 mod blocks;
 mod checks;
@@ -138,6 +140,7 @@ pub fn parse_output(out: sv_preprocessor::Output) -> Tree {
         library_name: None,
         spans: Vec::new(),
         preorder_cache: Default::default(),
+        parents_cache: Default::default(),
         line_starts_cache: Default::default(),
     };
     tree.compute_spans();

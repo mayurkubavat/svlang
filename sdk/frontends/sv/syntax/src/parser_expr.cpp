@@ -1,3 +1,8 @@
+/// @file
+/// @brief Pratt precedence-climbing expression parser implementing IEEE 1800-2023 Table 11-2.
+///
+/// Invariant: part of `sv::syntax::detail::Parser`; guards expression nesting depth.
+
 #include <algorithm>
 #include <cstdlib>
 

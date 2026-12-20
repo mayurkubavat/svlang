@@ -1,5 +1,10 @@
-//! Slice 4: the rarer items. Attributes, nettype, specify blocks and
-//! specparams, user-defined primitives, configs and randsequence.
+//! Parsers for secondary SystemVerilog constructs: attributes, `nettype`,
+//! `specify` blocks, `specparam`, user-defined primitives (`primitive`),
+//! configurations (`config`), and `randsequence`.
+//!
+//! Each entry point consumes balanced tokens up to its enclosing delimiter or
+//! `END_KEYWORDS` boundary so syntax errors remain localized without
+//! disrupting surrounding design units.
 
 use crate::blocks::port_list;
 use crate::expr::{arg_list, expr, expr_bp, Flags};

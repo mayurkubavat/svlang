@@ -42,23 +42,8 @@ const BUILTIN: &[&str] = &[
     "event",
 ];
 
-fn own_toks(t: &Tree, n: NodeId) -> Vec<&str> {
-    t.node(n)
-        .children
-        .iter()
-        .filter_map(|c| match c {
-            Child::Token(i) => Some(&*t.tokens[*i as usize].text),
-            Child::Node(_) => None,
-        })
-        .collect()
-}
-
 fn all_toks(t: &Tree, n: NodeId) -> Vec<&str> {
     t.token_range(n).into_iter().map(|i| &*t.tokens[i as usize].text).collect()
-}
-
-fn name_of(t: &Tree, n: NodeId) -> String {
-    t.child(n, Name).map(|c| t.bare_text(c)).unwrap_or_default()
 }
 
 /// A built-in return type written as one keyword (`int`, `void`), or
@@ -173,7 +158,7 @@ fn method_args(t: &Tree, m: NodeId) -> Option<Vec<Arg>> {
     let mut cur_ty: Option<String> = None;
     let mut out = Vec::new();
     for p in t.children(pl).filter(|&c| t.kind(c) == Port) {
-        let own = own_toks(t, p);
+        let own = t.own_token_texts(p).collect::<Vec<_>>();
         if own.as_slice() == ["default"] {
             out.push(Arg {
                 name: "default".into(),
@@ -196,15 +181,16 @@ fn method_args(t: &Tree, m: NodeId) -> Option<Vec<Arg>> {
             cur_ty = (tk.len() == 1 && BUILTIN.contains(&tk[0])).then(|| tk[0].to_string());
         }
         let decl = t.child(p, Declarator);
-        let name = decl.map(|d| name_of(t, d)).unwrap_or_default();
-        let has_default = decl.is_some_and(|d| own_toks(t, d).contains(&"=")) || own.contains(&"=");
+        let name = decl.map(|d| t.decl_name(d).unwrap_or_default()).unwrap_or_default();
+        let has_default =
+            decl.is_some_and(|d| t.own_token_texts(d).collect::<Vec<_>>().contains(&"=")) || own.contains(&"=");
         out.push(Arg { name, dir: dir.clone(), ty: cur_ty.clone(), has_default, is_default_kw: false });
     }
     Some(out)
 }
 
 fn is_virtual(t: &Tree, m: NodeId) -> bool {
-    let own = own_toks(t, m);
+    let own = t.own_token_texts(m).collect::<Vec<_>>();
     own.contains(&"virtual") || own.contains(&"pure")
 }
 
@@ -225,7 +211,7 @@ pub fn check(trees: &[Tree]) -> Vec<Diag> {
             match t.kind(n) {
                 ParamDecl => params(ix, t, n, in_header.contains(&n), &mut out),
                 ClassDecl => {
-                    let cls_own = own_toks(t, n);
+                    let cls_own = t.own_token_texts(n).collect::<Vec<_>>();
                     let (_, _, is_final) = override_specs(&cls_own);
                     let hdr = t.child(n, Header);
                     let generic = hdr.and_then(|h| t.child(h, ParamList)).is_some();
@@ -238,7 +224,7 @@ pub fn check(trees: &[Tree]) -> Vec<Diag> {
                     });
                     let base_parameterized =
                         ext_node.and_then(|e| t.child(e, DataType)).is_some_and(|dt| all_toks(t, dt).contains(&"#"));
-                    let ext_own = ext_node.map(|e| own_toks(t, e)).unwrap_or_default();
+                    let ext_own = ext_node.map(|e| t.own_token_texts(e).collect::<Vec<_>>()).unwrap_or_default();
                     let extends_has_default = ext_own.contains(&"default");
                     let ext_al = ext_node.and_then(|e| t.child(e, ArgList));
                     let extends_has_parens = ext_own.contains(&"(") || ext_al.is_some();
@@ -252,9 +238,9 @@ pub fn check(trees: &[Tree]) -> Vec<Diag> {
                     let mut methods = HashMap::default();
                     let mut local_members = HashSet::default();
                     for d in t.children(n).filter(|&c| t.kind(c) == DataDecl) {
-                        if own_toks(t, d).contains(&"local") {
+                        if t.own_token_texts(d).collect::<Vec<_>>().contains(&"local") {
                             for decl in t.children(d).filter(|&c| t.kind(c) == Declarator) {
-                                let nm = name_of(t, decl);
+                                let nm = t.decl_name(decl).unwrap_or_default();
                                 if !nm.is_empty() {
                                     local_members.insert(nm);
                                 }
@@ -262,11 +248,11 @@ pub fn check(trees: &[Tree]) -> Vec<Diag> {
                         }
                     }
                     for m in t.children(n).filter(|&c| matches!(t.kind(c), FunctionDecl | TaskDecl | MethodPrototype)) {
-                        let name = name_of(t, m);
+                        let name = t.decl_name(m).unwrap_or_default();
                         if name.is_empty() || name.contains("::") {
                             continue;
                         }
-                        let m_own = own_toks(t, m);
+                        let m_own = t.own_token_texts(m).collect::<Vec<_>>();
                         let vis = vis_of(&m_own);
                         if vis == Vis::Local && name != "new" {
                             local_members.insert(name.clone());
@@ -287,8 +273,8 @@ pub fn check(trees: &[Tree]) -> Vec<Diag> {
                     }
                     let mut constraints = HashMap::default();
                     for c in t.children(n).filter(|&c| matches!(t.kind(c), ConstraintDecl | ConstraintPrototype)) {
-                        let c_own = own_toks(t, c);
-                        let cname = name_of(t, c);
+                        let c_own = t.own_token_texts(c).collect::<Vec<_>>();
+                        let cname = t.decl_name(c).unwrap_or_default();
                         if cname == "new" {
                             out.push(Diag {
                                 tree: ix,
@@ -310,12 +296,12 @@ pub fn check(trees: &[Tree]) -> Vec<Diag> {
                     }
                     let mut covergroups = HashSet::default();
                     for cg in t.children(n).filter(|&c| t.kind(c) == CovergroupDecl) {
-                        let cg_name = name_of(t, cg);
+                        let cg_name = t.decl_name(cg).unwrap_or_default();
                         if !cg_name.is_empty() {
                             covergroups.insert(cg_name);
                         }
                     }
-                    let cname = name_of(t, n);
+                    let cname = t.decl_name(n).unwrap_or_default();
                     if !classes.contains_key(&cname) {
                         class_order.push(cname.clone());
                     }
@@ -422,11 +408,11 @@ fn check_hierarchy_and_overrides<'a>(
 
             // 3. Constraint `:initial` / `:extends` / `:final` override checks.
             for cm in ct.children(c.node).filter(|&x| matches!(ct.kind(x), ConstraintDecl | ConstraintPrototype)) {
-                let name = name_of(ct, cm);
+                let name = ct.decl_name(cm).unwrap_or_default();
                 if name.is_empty() || name == "new" || name.contains("::") || name.contains('.') {
                     continue;
                 }
-                let (is_init, is_ext, _) = override_specs(&own_toks(ct, cm));
+                let (is_init, is_ext, _) = override_specs(&ct.own_token_texts(cm).collect::<Vec<_>>());
                 let mut seen = HashSet::default();
                 let mut base = c.base.clone();
                 let mut any_base = false;
@@ -470,10 +456,10 @@ fn check_hierarchy_and_overrides<'a>(
 
             // 4. `covergroup extends <name>` check (IEEE 1800-2023 §19.3).
             for cg in ct.children(c.node).filter(|&x| ct.kind(x) == CovergroupDecl) {
-                if !own_toks(ct, cg).contains(&"extends") {
+                if !ct.own_token_texts(cg).collect::<Vec<_>>().contains(&"extends") {
                     continue;
                 }
-                let cg_name = name_of(ct, cg);
+                let cg_name = ct.decl_name(cg).unwrap_or_default();
                 if cg_name.is_empty() {
                     continue;
                 }
@@ -730,7 +716,7 @@ fn check_constructors<'a>(
             if mt.kind(x) == CallExpr {
                 if let Some(callee) = mt.children(x).next() {
                     if mt.kind(callee) == MemberExpr
-                        && own_toks(mt, callee) == [".", "new"]
+                        && mt.own_token_texts(callee).collect::<Vec<_>>() == [".", "new"]
                         && mt
                             .children(callee)
                             .next()
@@ -738,8 +724,9 @@ fn check_constructors<'a>(
                     {
                         found = true;
                         if let Some(al) = mt.child(x, ArgList) {
-                            let has_def_arg =
-                                mt.children(al).any(|a| mt.kind(a) == Arg && own_toks(mt, a).as_slice() == ["default"]);
+                            let has_def_arg = mt.children(al).any(|a| {
+                                mt.kind(a) == Arg && mt.own_token_texts(a).collect::<Vec<_>>().as_slice() == ["default"]
+                            });
                             if has_def_arg && !new_has_default {
                                 out.push(Diag {
                                     tree: nm.tree,
@@ -819,7 +806,7 @@ fn check_constructors<'a>(
 
 /// A body parameter, or a header `localparam`, without a value.
 fn params(ix: usize, t: &Tree, n: NodeId, header: bool, out: &mut Vec<Diag>) {
-    let own = own_toks(t, n);
+    let own = t.own_token_texts(n).collect::<Vec<_>>();
     if own.first() == Some(&"defparam") {
         return;
     }
@@ -828,7 +815,7 @@ fn params(ix: usize, t: &Tree, n: NodeId, header: bool, out: &mut Vec<Diag>) {
     }
     let decls: Vec<NodeId> = t.children(n).filter(|&c| t.kind(c) == Declarator).collect();
     for d in decls {
-        if !own_toks(t, d).contains(&"=") {
+        if !t.own_token_texts(d).collect::<Vec<_>>().contains(&"=") {
             let message = if header {
                 "local parameter is missing an initializer"
             } else {
@@ -853,13 +840,7 @@ fn supers_and_this<'a>(
     unique: &dyn Fn(&str) -> Option<&'a Class>,
     out: &mut Vec<Diag>,
 ) {
-    let mut parent = vec![u32::MAX; t.nodes.len()];
-    for n in t.preorder() {
-        for c in t.children(n) {
-            parent[c.0 as usize] = n.0;
-        }
-    }
-    let up = |n: NodeId| (parent[n.0 as usize] != u32::MAX).then(|| NodeId(parent[n.0 as usize]));
+    let up = |n: NodeId| t.parent(n);
     let in_dtype = |mut cur: Option<NodeId>| {
         while let Some(a) = cur {
             if t.kind(a) == DataType {
@@ -872,7 +853,7 @@ fn supers_and_this<'a>(
     for n in t.preorder() {
         match t.kind(n) {
             MemberExpr | ScopedExpr => {
-                let own = own_toks(t, n);
+                let own = t.own_token_texts(n).collect::<Vec<_>>();
                 let followed_by_member =
                     up(n).is_some_and(|p| t.kind(p) == MemberExpr && t.children(p).next() == Some(n));
                 if own.len() == 2 && own[1] == "super" && !followed_by_member {
@@ -897,11 +878,11 @@ fn supers_and_this<'a>(
                         WithClause | ConstraintBlock => break,
                         ClassDecl => {
                             let own_base = t.child(a, Header).and_then(|h| t.child(h, Extends)).is_some();
-                            class = Some((name_of(t, a), Some(own_base)));
+                            class = Some((t.decl_name(a).unwrap_or_default(), Some(own_base)));
                             break;
                         }
                         FunctionDecl | TaskDecl => {
-                            let nm = name_of(t, a);
+                            let nm = t.decl_name(a).unwrap_or_default();
                             if let Some((c, _)) = nm.split_once("::") {
                                 let c = c.trim().to_string();
                                 class = Some((c.clone(), unique(&c).map(|cls| cls.base.is_some())));
@@ -923,7 +904,10 @@ fn supers_and_this<'a>(
                 if let Some(p) = up(n) {
                     if t.kind(p) == BinaryExpr
                         && t.children(p).next() == Some(n)
-                        && own_toks(t, p).first().is_some_and(|op| crate::checks::is_assign_op(op))
+                        && t.own_token_texts(p)
+                            .collect::<Vec<_>>()
+                            .first()
+                            .is_some_and(|op| crate::checks::is_assign_op(op))
                     {
                         out.push(Diag { tree: ix, node: n, message: "cannot assign to 'this'".into() });
                     }
@@ -938,17 +922,17 @@ fn supers_and_this<'a>(
                             break;
                         }
                         FunctionDecl | TaskDecl => {
-                            let own = own_toks(t, a);
+                            let own = t.own_token_texts(a).collect::<Vec<_>>();
                             let kw = own.iter().position(|x| matches!(*x, "function" | "task"));
                             let is_static_fn =
                                 own.iter().position(|x| *x == "static").is_some_and(|s| kw.is_some_and(|k| s < k));
-                            let nm = name_of(t, a);
+                            let nm = t.decl_name(a).unwrap_or_default();
                             if let Some((c_raw, m_raw)) = nm.split_once("::") {
                                 let proto_static = unique(c_raw.trim())
                                     .and_then(|cls| cls.methods.get(m_raw.trim()))
                                     .is_some_and(|pm| {
                                         let pt = &trees[pm.tree];
-                                        let p_own = own_toks(pt, pm.node);
+                                        let p_own = pt.own_token_texts(pm.node).collect::<Vec<_>>();
                                         let p_kw = p_own.iter().position(|x| matches!(*x, "function" | "task"));
                                         p_own
                                             .iter()
@@ -1022,16 +1006,16 @@ fn statics(ix: usize, t: &Tree, class: NodeId, out: &mut Vec<Diag>) {
     for d in t.children(class) {
         match t.kind(d) {
             DataDecl => {
-                let own = own_toks(t, d);
+                let own = t.own_token_texts(d).collect::<Vec<_>>();
                 if own.contains(&"static") || own.contains(&"typedef") {
                     continue;
                 }
                 for x in t.children(d).filter(|&c| t.kind(c) == Declarator) {
-                    props.insert(name_of(t, x));
+                    props.insert(t.decl_name(x).unwrap_or_default());
                 }
             }
-            FunctionDecl | TaskDecl | MethodPrototype if name_of(t, d) == "randomize" => {
-                let own = own_toks(t, d);
+            FunctionDecl | TaskDecl | MethodPrototype if t.decl_name(d).unwrap_or_default() == "randomize" => {
+                let own = t.own_token_texts(d).collect::<Vec<_>>();
                 let kw = own.iter().position(|x| matches!(*x, "function" | "task"));
                 if own.iter().position(|x| *x == "static").is_some_and(|s| kw.is_some_and(|k| s < k)) {
                     has_static_randomize = true;
@@ -1043,7 +1027,7 @@ fn statics(ix: usize, t: &Tree, class: NodeId, out: &mut Vec<Diag>) {
     props.remove("");
     let mut bodies: Vec<NodeId> = Vec::new();
     for m in t.children(class) {
-        let own = own_toks(t, m);
+        let own = t.own_token_texts(m).collect::<Vec<_>>();
         match t.kind(m) {
             FunctionDecl | TaskDecl => {
                 let kw = own.iter().position(|x| matches!(*x, "function" | "task"));
@@ -1070,7 +1054,7 @@ fn statics(ix: usize, t: &Tree, class: NodeId, out: &mut Vec<Diag>) {
                     local.insert(t.bare_text(n));
                 }
                 LoopStmt => {
-                    local.extend(own_toks(t, n).into_iter().map(String::from));
+                    local.extend(t.own_token_texts(n).collect::<Vec<_>>().into_iter().map(String::from));
                 }
                 NameExpr => uses.push(n),
                 WithClause | ClassDecl | DataType => continue,
@@ -1133,12 +1117,12 @@ fn out_of_block<'a>(trees: &[Tree], unique: &dyn Fn(&str) -> Option<&'a Class>, 
         }
         for n in t.preorder() {
             if t.kind(n) == ConstraintDecl {
-                let full = name_of(t, n);
+                let full = t.decl_name(n).unwrap_or_default();
                 let Some((c, cname)) = full.split_once("::") else { continue };
                 let (c, cname) = (c.trim(), cname.trim());
                 let Some(class) = unique(c) else { continue };
                 if let Some(proto) = class.constraints.get(cname) {
-                    if proto.is_extern && override_specs(&own_toks(t, n)) != proto.specs {
+                    if proto.is_extern && override_specs(&t.own_token_texts(n).collect::<Vec<_>>()) != proto.specs {
                         let at = t.child(n, Name).unwrap_or(n);
                         out.push(Diag {
                             tree: ix,
@@ -1154,13 +1138,13 @@ fn out_of_block<'a>(trees: &[Tree], unique: &dyn Fn(&str) -> Option<&'a Class>, 
             if !matches!(t.kind(n), FunctionDecl | TaskDecl) {
                 continue;
             }
-            let full = name_of(t, n);
+            let full = t.decl_name(n).unwrap_or_default();
             let Some((c_raw, m)) = full.split_once("::") else { continue };
             let (c_raw, m) = (c_raw.trim(), m.trim());
             let c = c_raw.split('#').next().unwrap_or(c_raw).trim();
             let key = format!("{c_raw}::{m}");
             let at = t.child(n, Name).unwrap_or(n);
-            let own = own_toks(t, n);
+            let own = t.own_token_texts(n).collect::<Vec<_>>();
             if let Some(kw) = own.iter().position(|x| matches!(*x, "function" | "task")) {
                 if own[kw + 1..].contains(&"static") {
                     out.push(Diag {

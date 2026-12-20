@@ -1,3 +1,8 @@
+/// @file
+/// @brief Verification methodology and packaging static lint rules (`SVL-MTH-*`, `SVL-PKG-*`).
+///
+/// Invariant: uses shared scanners from `lint_scanners.cpp`.
+
 // Copyright 2026 svlang contributors
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -29,86 +34,6 @@ namespace sv::lint::detail {
 
 namespace {
 
-std::string_view Trim7(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) {
-    ++i;
-  }
-  s = s.substr(i);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string ReadIdent7(std::string_view s, size_t pos) {
-  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) {
-    ++pos;
-  }
-  const size_t st = pos;
-  while (pos < s.size() && IsIdentChar(s[pos])) {
-    ++pos;
-  }
-  return std::string(s.substr(st, pos - st));
-}
-
-size_t FindMatchingParen7(std::string_view s, size_t lp) noexcept {
-  if (lp >= s.size() || s[lp] != '(') {
-    return std::string_view::npos;
-  }
-  int depth = 0;
-  for (size_t i = lp; i < s.size(); ++i) {
-    if (s[i] == '(') {
-      ++depth;
-    } else if (s[i] == ')') {
-      --depth;
-      if (depth == 0) {
-        return i;
-      }
-    }
-  }
-  return std::string_view::npos;
-}
-
-size_t FindMatchingBrace7(std::string_view s, size_t lb) noexcept {
-  if (lb >= s.size() || s[lb] != '{') {
-    return std::string_view::npos;
-  }
-  int depth = 0;
-  for (size_t i = lb; i < s.size(); ++i) {
-    if (s[i] == '{') {
-      ++depth;
-    } else if (s[i] == '}') {
-      --depth;
-      if (depth == 0) {
-        return i;
-      }
-    }
-  }
-  return std::string_view::npos;
-}
-
-std::string CollapseWs7(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  bool prev_sp = true;
-  for (const char c : s) {
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-      if (!prev_sp) {
-        out.push_back(' ');
-        prev_sp = true;
-      }
-    } else {
-      out.push_back(c);
-      prev_sp = false;
-    }
-  }
-  if (!out.empty() && out.back() == ' ') {
-    out.pop_back();
-  }
-  return out;
-}
-
 bool ReadSiblingFile7(std::string_view main_filename, std::string_view inc_rel, std::string& out) {
   namespace fs = std::filesystem;
   const fs::path base = fs::path(main_filename).parent_path();
@@ -121,116 +46,6 @@ bool ReadSiblingFile7(std::string_view main_filename, std::string_view inc_rel, 
   ss << ifs.rdbuf();
   out = ss.str();
   return true;
-}
-
-struct ClassSpan7 {
-  std::string name;
-  std::string base;
-  size_t start = 0;
-  size_t end = 0;
-};
-
-std::vector<ClassSpan7> ScanClasses7(std::string_view masked) {
-  std::vector<ClassSpan7> out;
-  size_t pos = 0;
-  while ((pos = FindWord(masked, "class", pos)) != std::string_view::npos) {
-    const size_t ls = masked.rfind('\n', pos);
-    const std::string_view pre = masked.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                                               pos - (ls == std::string_view::npos ? 0 : ls + 1));
-    if (FindWord(pre, "typedef") != std::string_view::npos) {
-      pos += 5;
-      continue;
-    }
-    const size_t semi = masked.find(';', pos);
-    const size_t endc = FindWord(masked, "endclass", pos + 5);
-    if (semi == std::string_view::npos || endc == std::string_view::npos) {
-      pos += 5;
-      continue;
-    }
-    ClassSpan7 c;
-    c.name = ReadIdent7(masked, pos + 5);
-    c.start = pos;
-    c.end = endc;
-    const std::string_view hdr = masked.substr(pos, semi - pos);
-    if (const size_t ex = FindWord(hdr, "extends"); ex != std::string_view::npos) {
-      c.base = ReadIdent7(hdr, ex + 7);
-    }
-    out.push_back(std::move(c));
-    pos = endc + 8;
-  }
-  return out;
-}
-
-struct RoutineSpan7 {
-  bool is_func = false;
-  bool is_virtual = false;
-  bool is_pure = false;
-  std::string ret_type;
-  std::string name;
-  std::string params_raw;
-  size_t start = 0;
-  size_t body_start = 0;
-  size_t body_end = 0;
-};
-
-std::vector<RoutineSpan7> ScanRoutines7(std::string_view body) {
-  std::vector<RoutineSpan7> out;
-  size_t pos = 0;
-  while (pos < body.size()) {
-    const size_t pf = FindWord(body, "function", pos);
-    const size_t pt = FindWord(body, "task", pos);
-    const size_t st = std::min(pf, pt);
-    if (st == std::string_view::npos) {
-      break;
-    }
-    const bool is_fn = (st == pf);
-    const size_t ls = body.rfind('\n', st);
-    const std::string_view pre = body.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                                             st - (ls == std::string_view::npos ? 0 : ls + 1));
-    const size_t semi = body.find(';', st);
-    if (semi == std::string_view::npos) {
-      break;
-    }
-    RoutineSpan7 r;
-    r.is_func = is_fn;
-    r.is_virtual = (FindWord(pre, "virtual") != std::string_view::npos);
-    r.is_pure = (FindWord(pre, "pure") != std::string_view::npos);
-    r.start = st;
-    const std::string_view hdr = body.substr(st + (is_fn ? 8 : 4), semi - st - (is_fn ? 8 : 4));
-    const size_t lp = hdr.find('(');
-    const size_t rp =
-        (lp != std::string_view::npos) ? FindMatchingParen7(hdr, lp) : std::string_view::npos;
-    if (lp != std::string_view::npos && rp != std::string_view::npos) {
-      r.params_raw = std::string(hdr.substr(lp + 1, rp - lp - 1));
-      size_t e = lp;
-      while (e > 0 && !IsIdentChar(hdr[e - 1])) {
-        --e;
-      }
-      size_t b = e;
-      while (b > 0 && IsIdentChar(hdr[b - 1])) {
-        --b;
-      }
-      r.name = std::string(hdr.substr(b, e - b));
-      r.ret_type = CollapseWs7(hdr.substr(0, b));
-    }
-    if (r.is_pure || FindWord(pre, "extern") != std::string_view::npos) {
-      r.body_start = semi;
-      r.body_end = semi;
-      out.push_back(std::move(r));
-      pos = semi + 1;
-      continue;
-    }
-    const size_t en = FindWord(body, is_fn ? "endfunction" : "endtask", semi + 1);
-    if (en == std::string_view::npos) {
-      pos = semi + 1;
-      continue;
-    }
-    r.body_start = semi + 1;
-    r.body_end = en;
-    out.push_back(std::move(r));
-    pos = en + (is_fn ? 11 : 7);
-  }
-  return out;
 }
 
 struct PkgSpan7 {
@@ -248,7 +63,7 @@ std::vector<PkgSpan7> ScanPackages7(std::string_view masked) {
       break;
     }
     PkgSpan7 p;
-    p.name = ReadIdent7(masked, pos + 7);
+    p.name = ReadIdent(masked, pos + 7);
     p.start = pos;
     p.end = endp;
     out.push_back(std::move(p));
@@ -317,12 +132,12 @@ std::string NormalizeStmt7(std::string_view s) {
 }
 
 bool IsConstantMacroRhs7(std::string_view rhs) noexcept {
-  rhs = Trim7(rhs);
+  rhs = Trim(rhs);
   if (rhs.empty()) {
     return false;
   }
   if (rhs.starts_with('(') && rhs.ends_with(')')) {
-    rhs = Trim7(rhs.substr(1, rhs.size() - 2));
+    rhs = Trim(rhs.substr(1, rhs.size() - 2));
   }
   if (rhs.empty() || rhs == "'0" || rhs == "'1" || rhs == "'x" || rhs == "'z") {
     return false;
@@ -347,37 +162,8 @@ bool IsConstantMacroRhs7(std::string_view rhs) noexcept {
   return true;
 }
 
-// Extract the `nth` (0-based) comma-separated argument from `call(a0, a1, a2, ...)`.
-std::string_view GetCallArg7(std::string_view args, size_t idx) noexcept {
-  size_t cur = 0;
-  int pdepth = 0;
-  bool in_str = false;
-  size_t seg_start = 0;
-  for (size_t i = 0; i <= args.size(); ++i) {
-    if (i < args.size()) {
-      if (args[i] == '"') {
-        in_str = !in_str;
-      } else if (!in_str) {
-        if (args[i] == '(') {
-          ++pdepth;
-        } else if (args[i] == ')') {
-          --pdepth;
-        }
-      }
-    }
-    if (i == args.size() || (!in_str && pdepth == 0 && args[i] == ',')) {
-      if (cur == idx) {
-        return Trim7(args.substr(seg_start, i - seg_start));
-      }
-      ++cur;
-      seg_start = i + 1;
-    }
-  }
-  return {};
-}
-
 bool IsStringLiteral7(std::string_view s) noexcept {
-  s = Trim7(s);
+  s = Trim(s);
   return s.size() >= 2u && s.front() == '"' && s.back() == '"';
 }
 
@@ -390,11 +176,11 @@ void RunMethodologyRules(LintContext& ctx) {
   const std::string_view masked_ks = masked_ks_buf;
   const auto raw_lines = SplitLinesWithOffsets(ctx.content);
   const auto lines = SplitLinesWithOffsets(masked);
-  const auto classes = ScanClasses7(masked);
+  const auto classes = ScanClasses(masked);
   const auto pkgs = ScanPackages7(masked);
 
   // Build class inheritance & role lookup.
-  std::unordered_map<std::string, ClassSpan7> cls_map;
+  std::unordered_map<std::string, ClassSpan> cls_map;
   for (const auto& c : classes) {
     cls_map[c.name] = c;
   }
@@ -427,7 +213,7 @@ void RunMethodologyRules(LintContext& ctx) {
       if (endi == std::string_view::npos) {
         break;
       }
-      const std::string iname = ReadIdent7(masked, pos + 9);
+      const std::string iname = ReadIdent(masked, pos + 9);
       const std::string_view ibody = masked.substr(pos, endi - pos);
       if (!iname.empty() &&
           (FindWord(ibody, "clocking") != std::string_view::npos ||
@@ -449,7 +235,7 @@ void RunMethodologyRules(LintContext& ctx) {
   if (ctx.Enabled("SVL-MNT-002") || ctx.Enabled("SVL-MNT-003")) {
     int ifndef_depth = 0;
     for (size_t i = 0; i < raw_lines.size(); ++i) {
-      const std::string_view t = Trim7(raw_lines[i].first);
+      const std::string_view t = Trim(raw_lines[i].first);
       if (t.starts_with("`ifndef ") || t.starts_with("`ifdef ")) {
         ++ifndef_depth;
         continue;
@@ -470,11 +256,11 @@ void RunMethodologyRules(LintContext& ctx) {
         full.pop_back();
         full.push_back(' ');
         ++j;
-        full += Trim7(raw_lines[j].first);
+        full += Trim(raw_lines[j].first);
       }
       // Strip trailing comments from `full` using MaskComments(..., false).
       const std::string clean = MaskComments(full, /*mask_strings=*/false);
-      const std::string_view sv = Trim7(clean);
+      const std::string_view sv = Trim(clean);
       const size_t name_start = 8;
       size_t name_end = name_start;
       while (name_end < sv.size() && IsIdentChar(sv[name_end])) {
@@ -488,7 +274,7 @@ void RunMethodologyRules(LintContext& ctx) {
       const bool has_args = (name_end < sv.size() && sv[name_end] == '(');
       if (!has_args) {
         if (ctx.Enabled("SVL-MNT-002")) {
-          const std::string_view rhs = Trim7(sv.substr(name_end));
+          const std::string_view rhs = Trim(sv.substr(name_end));
           if (IsConstantMacroRhs7(rhs)) {
             ctx.Emit(
                 "SVL-MNT-002", LintSeverity::kWarning, static_cast<uint32_t>(i + 1), 9,
@@ -497,9 +283,9 @@ void RunMethodologyRules(LintContext& ctx) {
           }
         }
       } else if (ctx.Enabled("SVL-MNT-003")) {
-        const size_t rp = FindMatchingParen7(sv, name_end);
+        const size_t rp = FindMatchingParen(sv, name_end);
         if (rp != std::string_view::npos) {
-          const std::string_view body = Trim7(sv.substr(rp + 1));
+          const std::string_view body = Trim(sv.substr(rp + 1));
           const bool needs_pp = (body.find("`uvm_") != std::string_view::npos ||
                                  body.find("``") != std::string_view::npos ||
                                  body.find("`\"") != std::string_view::npos ||
@@ -529,7 +315,7 @@ void RunMethodologyRules(LintContext& ctx) {
         "VCS", "QUESTA", "MODEL_TECH", "XCELIUM", "INCA", "IUS", "VERILATOR", "SYNTHESIS",
     };
     for (size_t i = 0; i < raw_lines.size(); ++i) {
-      const std::string_view t = Trim7(raw_lines[i].first);
+      const std::string_view t = Trim(raw_lines[i].first);
       size_t kw_len = 0;
       if (t.starts_with("`ifdef ")) {
         kw_len = 7;
@@ -552,7 +338,7 @@ void RunMethodologyRules(LintContext& ctx) {
       if (!in_cls) {
         continue;
       }
-      const std::string sym = ReadIdent7(t, kw_len);
+      const std::string sym = ReadIdent(t, kw_len);
       if (!sym.empty() && !kShims.contains(sym) && !sym.starts_with("UVM_")) {
         ctx.Emit("SVL-MNT-004", LintSeverity::kWarning, static_cast<uint32_t>(i + 1), 1,
                  static_cast<uint32_t>(kw_len - 1),
@@ -569,11 +355,12 @@ void RunMethodologyRules(LintContext& ctx) {
   // ===========================================================================
   if (ctx.Enabled("SVL-MNT-005") || ctx.Enabled("SVL-MNT-008")) {
     // Collect `string` formal parameter names per routine.
-    const auto all_routines = ScanRoutines7(masked_ks);
+    const auto all_routines = ScanRoutines(masked_ks, /*include_extern_pure=*/true);
     // Collect base virtual methods for SVL-MNT-008 override exemption.
     std::unordered_set<std::string> base_virt_names;
     for (const auto& c : classes) {
-      for (const auto& r : ScanRoutines7(masked_ks.substr(c.start, c.end - c.start))) {
+      for (const auto& r :
+           ScanRoutines(masked_ks.substr(c.start, c.end - c.start), /*include_extern_pure=*/true)) {
         if (r.is_virtual) {
           base_virt_names.insert(r.name);
         }
@@ -586,7 +373,7 @@ void RunMethodologyRules(LintContext& ctx) {
       std::unordered_set<std::string> str_params;
       size_t sp = 0;
       while ((sp = FindWord(r.params_raw, "string", sp)) != std::string_view::npos) {
-        const std::string pn = ReadIdent7(r.params_raw, sp + 6);
+        const std::string pn = ReadIdent(r.params_raw, sp + 6);
         if (!pn.empty()) {
           str_params.insert(pn);
         }
@@ -643,12 +430,12 @@ void RunMethodologyRules(LintContext& ctx) {
         size_t cp = 0;
         while ((cp = FindWord(rbody, "case", cp)) != std::string_view::npos) {
           const size_t lp = rbody.find('(', cp);
-          const size_t rp = (lp != std::string_view::npos) ? FindMatchingParen7(rbody, lp)
+          const size_t rp = (lp != std::string_view::npos) ? FindMatchingParen(rbody, lp)
                                                            : std::string_view::npos;
           const size_t ec = FindWord(rbody, "endcase", cp + 4);
           if (lp != std::string_view::npos && rp != std::string_view::npos &&
               ec != std::string_view::npos && lp < cp + 8) {
-            const std::string sel = std::string(Trim7(rbody.substr(lp + 1, rp - lp - 1)));
+            const std::string sel = std::string(Trim(rbody.substr(lp + 1, rp - lp - 1)));
             const std::string_view cb = rbody.substr(rp + 1, ec - rp - 1);
             if (!sel.empty() && !str_params.contains(sel) &&
                 cb.find("\"RW\"") == std::string_view::npos &&
@@ -656,7 +443,7 @@ void RunMethodologyRules(LintContext& ctx) {
                 cb.find("\"W1C\"") == std::string_view::npos) {
               uint32_t lit_arms = 0;
               for (const auto& [cl, _] : SplitLinesWithOffsets(cb)) {
-                const std::string_view t = Trim7(cl);
+                const std::string_view t = Trim(cl);
                 if (t.starts_with('"') && t.find(':') != std::string_view::npos) {
                   ++lit_arms;
                 }
@@ -674,7 +461,7 @@ void RunMethodologyRules(LintContext& ctx) {
         // literals in the SAME if/else-if chain, not a param, not assigned from `.get_*()`).
         std::unordered_map<std::string, uint32_t> str_eq_cnt;
         for (const auto& [rl, roff] : SplitLinesWithOffsets(rbody)) {
-          const std::string_view t = Trim7(rl);
+          const std::string_view t = Trim(rl);
           if (t.starts_with("if") && (t.size() == 2 || !IsIdentChar(t[2]))) {
             str_eq_cnt.clear();
           } else if (!t.starts_with("else if") && !t.starts_with("else") &&
@@ -711,11 +498,11 @@ void RunMethodologyRules(LintContext& ctx) {
   if (ctx.Enabled("SVL-MNT-006")) {
     std::unordered_set<std::string> raw_vecs;
     for (const auto& [ln, _] : lines) {
-      const std::string_view t = Trim7(ln);
+      const std::string_view t = Trim(ln);
       if ((t.starts_with("logic [") || t.starts_with("bit [")) && t.ends_with(';')) {
         const size_t rb = t.find(']');
         if (rb != std::string_view::npos) {
-          const std::string vn = ReadIdent7(t, rb + 1);
+          const std::string vn = ReadIdent(t, rb + 1);
           if (!vn.empty()) {
             raw_vecs.insert(vn);
           }
@@ -755,7 +542,8 @@ void RunMethodologyRules(LintContext& ctx) {
   if (ctx.Enabled("SVL-MNT-007")) {
     std::unordered_set<std::string> pure_virt;
     for (const auto& c : classes) {
-      for (const auto& r : ScanRoutines7(masked.substr(c.start, c.end - c.start))) {
+      for (const auto& r :
+           ScanRoutines(masked.substr(c.start, c.end - c.start), /*include_extern_pure=*/true)) {
         if (r.is_pure || r.is_virtual) {
           pure_virt.insert(r.name);
         }
@@ -763,7 +551,7 @@ void RunMethodologyRules(LintContext& ctx) {
     }
     for (const auto& c : classes) {
       const std::string_view cbody = masked.substr(c.start, c.end - c.start);
-      for (const auto& r : ScanRoutines7(cbody)) {
+      for (const auto& r : ScanRoutines(cbody, /*include_extern_pure=*/true)) {
         if (!r.is_func || r.is_pure || r.ret_type != "void") {
           continue;
         }
@@ -786,7 +574,7 @@ void RunMethodologyRules(LintContext& ctx) {
   if (ctx.Enabled("SVL-MNT-018")) {
     for (const auto& c : classes) {
       const std::string_view cbody = masked.substr(c.start, c.end - c.start);
-      for (const auto& r : ScanRoutines7(cbody)) {
+      for (const auto& r : ScanRoutines(cbody, /*include_extern_pure=*/true)) {
         if (r.name == "new") {
           continue;
         }
@@ -797,8 +585,8 @@ void RunMethodologyRules(LintContext& ctx) {
         while (pp < pr.size()) {
           const size_t cm = pr.find(',', pp);
           const std::string_view seg =
-              Trim7(cm == std::string_view::npos ? pr.substr(pp) : pr.substr(pp, cm - pp));
-          const std::string ty = ReadIdent7(seg, 0);
+              Trim(cm == std::string_view::npos ? pr.substr(pp) : pr.substr(pp, cm - pp));
+          const std::string ty = ReadIdent(seg, 0);
           if (inherits_from(ty, "uvm_sequence_item")) {
             size_t e = seg.size();
             while (e > 0 && IsIdentChar(seg[e - 1])) {
@@ -820,7 +608,7 @@ void RunMethodologyRules(LintContext& ctx) {
             --ob;
           }
           const std::string obj(rbody.substr(ob, dp - ob));
-          const std::string fld = ReadIdent7(rbody, dp + 1);
+          const std::string fld = ReadIdent(rbody, dp + 1);
           const size_t after_fld = dp + 1 + fld.size();
           const bool is_call = (after_fld < rbody.size() && rbody[after_fld] == '(');
           if (!obj.empty() && !fld.empty() && obj != "this" && obj != "super" && !is_call &&
@@ -848,7 +636,7 @@ void RunMethodologyRules(LintContext& ctx) {
   // ===========================================================================
   // SVL-MNT-022: duplicated >= 4-statement sequence across two different routines (alpha-renamed).
   if (ctx.Enabled("SVL-MNT-022")) {
-    const auto all_r = ScanRoutines7(masked_ks);
+    const auto all_r = ScanRoutines(masked_ks, /*include_extern_pure=*/true);
     std::unordered_map<std::string, std::string> seen_windows;
     for (const auto& r : all_r) {
       if (r.name == "new") {
@@ -857,7 +645,7 @@ void RunMethodologyRules(LintContext& ctx) {
       const std::string_view rbody = masked_ks.substr(r.body_start, r.body_end - r.body_start);
       std::vector<std::string> norm_lines;
       for (const auto& [rl, _] : SplitLinesWithOffsets(rbody)) {
-        const std::string_view t = Trim7(rl);
+        const std::string_view t = Trim(rl);
         if (t.empty() || t == "begin" || t == "end") {
           continue;
         }
@@ -894,9 +682,9 @@ void RunMethodologyRules(LintContext& ctx) {
       while ((p = FindWord(cbody, "constraint", p)) != std::string_view::npos) {
         const size_t lb = cbody.find('{', p + 10);
         const size_t rb =
-            (lb != std::string_view::npos) ? FindMatchingBrace7(cbody, lb) : std::string_view::npos;
+            (lb != std::string_view::npos) ? FindMatchingBrace(cbody, lb) : std::string_view::npos;
         if (lb != std::string_view::npos && rb != std::string_view::npos) {
-          const std::string norm = CollapseWs7(cbody.substr(lb + 1, rb - lb - 1));
+          const std::string norm = CollapseWs(cbody.substr(lb + 1, rb - lb - 1));
           const auto semis = std::ranges::count(norm, ';');
           if (semis >= 2 && norm.size() >= 25u) {
             if (auto it = seen_c.find(norm); it != seen_c.end()) {
@@ -964,7 +752,7 @@ void RunMethodologyRules(LintContext& ctx) {
       const std::string_view pbody = masked_ks.substr(p.start, p.end - p.start);
       std::string sig;
       uint32_t rcount = 0;
-      for (const auto& r : ScanRoutines7(pbody)) {
+      for (const auto& r : ScanRoutines(pbody, /*include_extern_pure=*/true)) {
         const std::string_view rb = pbody.substr(r.body_start, r.body_end - r.body_start);
         sig += NormalizeStmt7(rb);
         sig.push_back(';');
@@ -1041,18 +829,18 @@ void RunMethodologyRules(LintContext& ctx) {
       const std::string_view pbody = masked.substr(p.start, p.end - p.start);
       auto& syms = pkg_syms[p.name];
       // Classes in package.
-      for (const auto& c : ScanClasses7(pbody)) {
+      for (const auto& c : ScanClasses(pbody)) {
         syms.insert(c.name);
       }
       // Functions/tasks in package.
-      for (const auto& r : ScanRoutines7(pbody)) {
+      for (const auto& r : ScanRoutines(pbody, /*include_extern_pure=*/true)) {
         syms.insert(r.name);
       }
       // Typedefs & enum literals.
       for (const auto& [pl, _] : SplitLinesWithOffsets(pbody)) {
-        const std::string_view t = Trim7(pl);
+        const std::string_view t = Trim(pl);
         if (t.starts_with("typedef ") && t.ends_with(';')) {
-          const std::string_view decl = Trim7(t.substr(0, t.size() - 1));
+          const std::string_view decl = Trim(t.substr(0, t.size() - 1));
           size_t e = decl.size();
           while (e > 0 && IsIdentChar(decl[e - 1])) {
             --e;
@@ -1070,7 +858,7 @@ void RunMethodologyRules(LintContext& ctx) {
             size_t ep = 0;
             while (ep < el.size()) {
               const size_t cm = el.find(',', ep);
-              const std::string em = ReadIdent7(
+              const std::string em = ReadIdent(
                   cm == std::string_view::npos ? el.substr(ep) : el.substr(ep, cm - ep), 0);
               if (!em.empty()) {
                 syms.insert(em);
@@ -1096,8 +884,8 @@ void RunMethodologyRules(LintContext& ctx) {
         const std::string_view stmt = scope_body.substr(ip + 6, semi - ip - 6);
         const size_t cc = stmt.find("::");
         if (cc != std::string_view::npos) {
-          const std::string pname = std::string(Trim7(stmt.substr(0, cc)));
-          const std::string item = std::string(Trim7(stmt.substr(cc + 2)));
+          const std::string pname = std::string(Trim(stmt.substr(0, cc)));
+          const std::string item = std::string(Trim(stmt.substr(cc + 2)));
           const std::string_view rest = scope_body.substr(semi + 1);
           if (pkg_syms.contains(pname)) {
             bool used = false;
@@ -1131,7 +919,7 @@ void RunMethodologyRules(LintContext& ctx) {
     for (const auto& p : pkgs) {
       const std::string_view pbody = masked.substr(p.start, p.end - p.start);
       int tier = 0;
-      for (const auto& c : ScanClasses7(pbody)) {
+      for (const auto& c : ScanClasses(pbody)) {
         if (c.name.starts_with("uvm_")) {
           tier = 0;
           break;
@@ -1151,7 +939,7 @@ void RunMethodologyRules(LintContext& ctx) {
       while ((ip = FindWord(pbody, "import", ip)) != std::string_view::npos) {
         const size_t cc = pbody.find("::", ip);
         if (cc != std::string_view::npos && cc < ip + 60) {
-          const std::string dep = std::string(Trim7(pbody.substr(ip + 6, cc - ip - 6)));
+          const std::string dep = std::string(Trim(pbody.substr(ip + 6, cc - ip - 6)));
           if (!dep.empty() && dep != p.name) {
             if (pkg_imports[p.name].insert(dep).second) {
               ++fan_in[dep];
@@ -1171,7 +959,7 @@ void RunMethodologyRules(LintContext& ctx) {
       while ((ip = FindWord(pbody, "import", ip)) != std::string_view::npos) {
         const size_t cc = pbody.find("::", ip);
         if (cc != std::string_view::npos && cc < ip + 60) {
-          const std::string dep = std::string(Trim7(pbody.substr(ip + 6, cc - ip - 6)));
+          const std::string dep = std::string(Trim(pbody.substr(ip + 6, cc - ip - 6)));
           if (ctx.Enabled("SVL-MNT-040") && my_tier >= 1 && pkg_tier[dep] > my_tier) {
             const auto [ln, col] = ctx.LineCol(p.start + ip);
             ctx.Emit("SVL-MNT-040", LintSeverity::kError, ln, col, 6,
@@ -1203,7 +991,7 @@ void RunMethodologyRules(LintContext& ctx) {
         if (raw_lines[i].second < p.start || raw_lines[i].second > p.end) {
           continue;
         }
-        const std::string_view t = Trim7(raw_lines[i].first);
+        const std::string_view t = Trim(raw_lines[i].first);
         if (!t.starts_with("`include ")) {
           continue;
         }
@@ -1235,7 +1023,7 @@ void RunMethodologyRules(LintContext& ctx) {
           }
           if (nxt == pc) {
             if (cdepth == 0) {
-              top_classes.push_back(ReadIdent7(inc_m, pc + 5));
+              top_classes.push_back(ReadIdent(inc_m, pc + 5));
             }
             ++cdepth;
             pos = pc + 5;
@@ -1283,7 +1071,7 @@ void RunMethodologyRules(LintContext& ctx) {
         }
       }
       if (!in_mod) {
-        const std::string_view after = Trim7(masked.substr(ep + 4));
+        const std::string_view after = Trim(masked.substr(ep + 4));
         if (after.starts_with('{')) {
           const auto [ln, col] = ctx.LineCol(ep);
           ctx.Emit("SVL-TYP-008", LintSeverity::kWarning, ln, col, 4,
@@ -1333,20 +1121,20 @@ void RunMethodologyRules(LintContext& ctx) {
       call.pos = pos;
       const size_t hp = masked_ks.find("#(", pos);
       if (hp != std::string_view::npos && hp < cc) {
-        const size_t hrp = FindMatchingParen7(masked_ks, hp + 1);
+        const size_t hrp = FindMatchingParen(masked_ks, hp + 1);
         if (hrp != std::string_view::npos && hrp < cc) {
-          call.type_arg = CollapseWs7(masked_ks.substr(hp + 2, hrp - hp - 2));
+          call.type_arg = CollapseWs(masked_ks.substr(hp + 2, hrp - hp - 2));
         }
       }
-      call.op = ReadIdent7(masked_ks, cc + 2);
+      call.op = ReadIdent(masked_ks, cc + 2);
       const size_t lp = masked_ks.find('(', cc + 2);
-      const size_t rp = (lp != std::string_view::npos) ? FindMatchingParen7(masked_ks, lp)
+      const size_t rp = (lp != std::string_view::npos) ? FindMatchingParen(masked_ks, lp)
                                                        : std::string_view::npos;
       if (lp != std::string_view::npos && rp != std::string_view::npos) {
         const std::string_view args = masked_ks.substr(lp + 1, rp - lp - 1);
-        call.path_arg = std::string(GetCallArg7(args, 1));
-        call.key_arg = std::string(GetCallArg7(args, 2));
-        call.val_arg = std::string(GetCallArg7(args, 3));
+        call.path_arg = std::string(GetCallArg(args, 1));
+        call.key_arg = std::string(GetCallArg(args, 2));
+        call.val_arg = std::string(GetCallArg(args, 3));
         cfg_calls.push_back(std::move(call));
         pos = rp + 1;
       } else {
@@ -1360,7 +1148,7 @@ void RunMethodologyRules(LintContext& ctx) {
     for (const auto& c : classes) {
       const std::string_view cbody = masked_ks.substr(c.start, c.end - c.start);
       const bool is_seq = inherits_from(c.name, "uvm_sequence");
-      for (const auto& r : ScanRoutines7(cbody)) {
+      for (const auto& r : ScanRoutines(cbody, /*include_extern_pure=*/true)) {
         const bool is_run =
             (r.name == "run_phase" || r.name == "main_phase" || r.name == "reset_phase" ||
              r.name == "configure_phase" || r.name == "shutdown_phase");
@@ -1378,7 +1166,7 @@ void RunMethodologyRules(LintContext& ctx) {
           // Flag only if `uvm_config_db` occurs inside a loop (`repeat`/`for`/`while`/`forever`).
           int loop_depth = 0;
           for (const auto& [rl, roff] : SplitLinesWithOffsets(rb)) {
-            const std::string_view t = Trim7(rl);
+            const std::string_view t = Trim(rl);
             if (t.starts_with("repeat") || t.starts_with("for ") || t.starts_with("for(") ||
                 t.starts_with("foreach") || t.starts_with("while") || t.starts_with("forever")) {
               if (t.find("begin") != std::string_view::npos) {
@@ -1403,7 +1191,7 @@ void RunMethodologyRules(LintContext& ctx) {
   if (ctx.Enabled("UVM-CFG-008")) {
     std::unordered_set<std::string> inc_keys;
     for (const auto& [rl, _] : raw_lines) {
-      const std::string_view t = Trim7(rl);
+      const std::string_view t = Trim(rl);
       if (!t.starts_with("`include ")) {
         continue;
       }
@@ -1428,10 +1216,10 @@ void RunMethodologyRules(LintContext& ctx) {
         const size_t cc = inc_sv.find("::", pos + 13);
         const size_t lp =
             (cc != std::string_view::npos) ? inc_sv.find('(', cc) : std::string_view::npos;
-        const size_t rp = (lp != std::string_view::npos) ? FindMatchingParen7(inc_sv, lp)
-                                                         : std::string_view::npos;
+        const size_t rp =
+            (lp != std::string_view::npos) ? FindMatchingParen(inc_sv, lp) : std::string_view::npos;
         if (lp != std::string_view::npos && rp != std::string_view::npos) {
-          const std::string_view key = GetCallArg7(inc_sv.substr(lp + 1, rp - lp - 1), 2);
+          const std::string_view key = GetCallArg(inc_sv.substr(lp + 1, rp - lp - 1), 2);
           if (IsStringLiteral7(key)) {
             inc_keys.emplace(key);
           }
@@ -1475,7 +1263,7 @@ void RunMethodologyRules(LintContext& ctx) {
       if (borrowed_cfgs.empty()) {
         continue;
       }
-      const auto rlist = ScanRoutines7(cbody);
+      const auto rlist = ScanRoutines(cbody, /*include_extern_pure=*/true);
       // Collect helper methods called directly by `build_phase`.
       std::unordered_set<std::string> build_helpers;
       for (const auto& r : rlist) {
@@ -1497,7 +1285,7 @@ void RunMethodologyRules(LintContext& ctx) {
         for (const std::string& h : borrowed_cfgs) {
           const std::string pref = h + ".";
           for (const auto& [rl, roff] : SplitLinesWithOffsets(rb)) {
-            const std::string_view t = Trim7(rl);
+            const std::string_view t = Trim(rl);
             const size_t hp = t.find(pref);
             const size_t eq = t.find('=');
             if (hp != std::string_view::npos && eq != std::string_view::npos && hp < eq &&
@@ -1605,7 +1393,7 @@ void RunMethodologyRules(LintContext& ctx) {
   {
     size_t mp = 0;
     while ((mp = FindWord(masked, "module", mp)) != std::string_view::npos) {
-      const std::string mn = ReadIdent7(masked, mp + 6);
+      const std::string mn = ReadIdent(masked, mp + 6);
       if (!mn.empty()) {
         mod_names.insert(mn);
       }
@@ -1625,7 +1413,7 @@ void RunMethodologyRules(LintContext& ctx) {
   for (const auto& c : classes) {
     const std::string_view cbody = masked.substr(c.start, c.end - c.start);
     const std::string_view cbody_ks = masked_ks.substr(c.start, c.end - c.start);
-    const auto rlist = ScanRoutines7(cbody_ks);
+    const auto rlist = ScanRoutines(cbody_ks, /*include_extern_pure=*/true);
 
     const bool is_obj_or_seq = (inherits_from(c.name, "uvm_sequence_item") ||
                                 inherits_from(c.name, "uvm_sequence") || c.base == "uvm_object");
@@ -1638,9 +1426,9 @@ void RunMethodologyRules(LintContext& ctx) {
     // UVM-CMP-006: data/sequence object holds a handle to a uvm_component/env/agent/scoreboard.
     if (ctx.Enabled("UVM-CMP-006") && is_obj_or_seq) {
       for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim7(cl);
+        const std::string_view t = Trim(cl);
         if (t.ends_with(';') && !t.starts_with("class ")) {
-          const std::string ty = ReadIdent7(t, 0);
+          const std::string ty = ReadIdent(t, 0);
           if (!ty.empty() && ty != c.name &&
               (inherits_from(ty, "uvm_env") || inherits_from(ty, "uvm_component") ||
                inherits_from(ty, "uvm_agent") || inherits_from(ty, "uvm_scoreboard"))) {
@@ -1662,7 +1450,7 @@ void RunMethodologyRules(LintContext& ctx) {
         }
         const std::string_view rb = cbody.substr(r.body_start, r.body_end - r.body_start);
         for (const auto& [rl, roff] : SplitLinesWithOffsets(rb)) {
-          const std::string_view t = Trim7(rl);
+          const std::string_view t = Trim(rl);
           const size_t eq = t.find(" = ");
           if (eq != std::string_view::npos) {
             const std::string_view lhs = t.substr(0, eq);
@@ -1723,7 +1511,7 @@ void RunMethodologyRules(LintContext& ctx) {
     if (ctx.Enabled("UVM-CMP-011")) {
       const std::string pat = "static " + c.name + " ";
       for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim7(cl);
+        const std::string_view t = Trim(cl);
         if (t.starts_with(pat) && t.find("function") == std::string_view::npos &&
             t.find('[') == std::string_view::npos) {
           const auto [ln, col] = ctx.LineCol(c.start + coff);
@@ -1767,7 +1555,7 @@ void RunMethodologyRules(LintContext& ctx) {
         inherits_from(c.name, "uvm_scoreboard")) {
       const auto clines = SplitLinesWithOffsets(cbody_ks);
       for (size_t i = 0; i < clines.size(); ++i) {
-        const std::string_view t = Trim7(clines[i].first);
+        const std::string_view t = Trim(clines[i].first);
         const bool is_mismatch_if =
             t.starts_with("if") && (t.find("!.compare(") != std::string_view::npos ||
                                     (t.find('!') != std::string_view::npos &&
@@ -1780,7 +1568,7 @@ void RunMethodologyRules(LintContext& ctx) {
         std::string window(t);
         for (size_t k = 1; k <= 2 && i + k < clines.size(); ++k) {
           window.push_back(' ');
-          window += Trim7(clines[i + k].first);
+          window += Trim(clines[i + k].first);
         }
         if (ctx.Enabled("UVM-CMP-015") && (window.find("`uvm_warning") != std::string::npos ||
                                            window.find("`uvm_info") != std::string::npos)) {
@@ -1799,7 +1587,7 @@ void RunMethodologyRules(LintContext& ctx) {
     // UVM-CMP-018: `uvm_driver` randomizing a sequence_item or starting a sequence.
     if (ctx.Enabled("UVM-CMP-018") && inherits_from(c.name, "uvm_driver")) {
       for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim7(cl);
+        const std::string_view t = Trim(cl);
         if (const size_t rh = t.find(".randomize("); rh != std::string_view::npos) {
           size_t ob = rh;
           while (ob > 0 && IsIdentChar(t[ob - 1])) {
@@ -1833,9 +1621,9 @@ void RunMethodologyRules(LintContext& ctx) {
     // UVM-CMP-020: `uvm_agent` holding a `uvm_scoreboard` field.
     if (ctx.Enabled("UVM-CMP-020") && inherits_from(c.name, "uvm_agent")) {
       for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim7(cl);
+        const std::string_view t = Trim(cl);
         if (t.ends_with(';')) {
-          const std::string ty = ReadIdent7(t, 0);
+          const std::string ty = ReadIdent(t, 0);
           if (!ty.empty() && inherits_from(ty, "uvm_scoreboard")) {
             const auto [ln, col] = ctx.LineCol(c.start + coff);
             ctx.Emit("UVM-CMP-020", LintSeverity::kWarning, ln, col,
@@ -1869,9 +1657,9 @@ void RunMethodologyRules(LintContext& ctx) {
     // UVM-CMP-022: `uvm_monitor` holding a `uvm_driver` or `uvm_sequencer` field.
     if (ctx.Enabled("UVM-CMP-022") && inherits_from(c.name, "uvm_monitor")) {
       for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim7(cl);
+        const std::string_view t = Trim(cl);
         if (t.ends_with(';')) {
-          const std::string ty = ReadIdent7(t, 0);
+          const std::string ty = ReadIdent(t, 0);
           if (!ty.empty() && (inherits_from(ty, "uvm_driver") || ty == "uvm_sequencer" ||
                               inherits_from(ty, "uvm_sequencer"))) {
             const auto [ln, col] = ctx.LineCol(c.start + coff);
@@ -1886,7 +1674,7 @@ void RunMethodologyRules(LintContext& ctx) {
     if (ctx.Enabled("UVM-CMP-023") &&
         (inherits_from(c.name, "uvm_scoreboard") || inherits_from(c.name, "uvm_subscriber"))) {
       for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim7(cl);
+        const std::string_view t = Trim(cl);
         if (t.starts_with("virtual ") && FindWord(t, "function") == std::string_view::npos &&
             FindWord(t, "task") == std::string_view::npos && t.ends_with(';')) {
           const auto [ln, col] = ctx.LineCol(c.start + coff);
@@ -1959,12 +1747,12 @@ void RunMethodologyRules(LintContext& ctx) {
         while ((fp = FindWord(rb, "for", fp)) != std::string_view::npos) {
           const size_t lp = rb.find('(', fp + 3);
           const size_t rp =
-              (lp != std::string_view::npos) ? FindMatchingParen7(rb, lp) : std::string_view::npos;
+              (lp != std::string_view::npos) ? FindMatchingParen(rb, lp) : std::string_view::npos;
           if (lp != std::string_view::npos && rp != std::string_view::npos && lp < fp + 8) {
             const std::string_view hdr = rb.substr(lp + 1, rp - lp - 1);
             const size_t lt = hdr.find('<');
             if (lt != std::string_view::npos) {
-              const std::string_view bound = Trim7(hdr.substr(lt + 1));
+              const std::string_view bound = Trim(hdr.substr(lt + 1));
               if (!bound.empty() && std::isdigit(static_cast<unsigned char>(bound[0])) != 0 &&
                   rb.substr(rp, std::min<size_t>(160, rb.size() - rp)).find("::type_id::create(") !=
                       std::string_view::npos) {
@@ -2030,7 +1818,7 @@ void RunMethodologyRules(LintContext& ctx) {
   if (ctx.Enabled("UVM-CMP-017")) {
     size_t pos = 0;
     while ((pos = masked_ks.find("`uvm_info(", pos)) != std::string_view::npos) {
-      const size_t rp = FindMatchingParen7(masked_ks, pos + 9);
+      const size_t rp = FindMatchingParen(masked_ks, pos + 9);
       if (rp != std::string_view::npos) {
         const std::string_view args = masked_ks.substr(pos + 10, rp - pos - 10);
         if (FindWord(args, "UVM_NONE") != std::string_view::npos) {
@@ -2050,11 +1838,11 @@ void RunMethodologyRules(LintContext& ctx) {
       size_t pos = 0;
       while ((pos = masked_ks.find(fn, pos)) != std::string_view::npos) {
         const size_t lp = pos + fn.size() - 1;
-        const size_t rp = FindMatchingParen7(masked_ks, lp);
+        const size_t rp = FindMatchingParen(masked_ks, lp);
         if (rp != std::string_view::npos) {
           const std::string_view args = masked_ks.substr(lp + 1, rp - lp - 1);
-          const std::string_view a0 = GetCallArg7(args, 0);
-          const std::string_view a1 = GetCallArg7(args, 1);
+          const std::string_view a0 = GetCallArg(args, 0);
+          const std::string_view a1 = GetCallArg(args, 1);
           if (IsStringLiteral7(a0) && IsStringLiteral7(a1)) {
             const auto [ln, col] = ctx.LineCol(pos);
             ctx.Emit("UVM-FAC-008", LintSeverity::kWarning, ln, col,

@@ -1,11 +1,10 @@
-// =============================================================================
-// sv/base/format.hpp — Zero-Dependency, -fno-exceptions String Formatting
-// =============================================================================
-//
-// Lightweight positional `{}` formatter used across `svlang/c++` (`sv::base`,
-// `sv::syntax`, `sv::sema`) so core libraries stay 100% pure C++23 STL with
-// zero third-party runtime dependencies and full `-fno-exceptions` safety.
-// =============================================================================
+/// @file
+/// @brief Zero-Dependency, -fno-exceptions String Formatting
+///
+///
+/// Lightweight positional `{}` formatter used across `svlang/c++` (`sv::base`,
+/// `sv::syntax`, `sv::sema`) so core libraries stay 100% pure C++23 STL with
+/// zero third-party runtime dependencies and full `-fno-exceptions` safety.
 
 #pragma once
 

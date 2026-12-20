@@ -1,3 +1,9 @@
+/// @file
+/// @brief Parser routines for modules, interfaces, packages, ports, parameters, nets, variables,
+/// and data types.
+///
+/// Invariant: part of `sv::syntax::detail::Parser`.
+
 #include <algorithm>
 #include <cstdlib>
 

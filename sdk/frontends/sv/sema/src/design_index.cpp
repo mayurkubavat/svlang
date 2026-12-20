@@ -1,3 +1,10 @@
+/// @file
+/// @brief Compilation-unit symbol index (`DesignIndex`) builder for packages, modules, classes, and
+/// typedefs.
+///
+/// Invariant: dense symbol IDs referencing non-owning AST declarations from the indexed
+/// `CompilationUnit`.
+
 #include "sv/sema/design_index.hpp"
 
 #include <cstdlib>

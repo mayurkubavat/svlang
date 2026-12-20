@@ -1,21 +1,20 @@
-// =============================================================================
-// sv/syntax/lexer.hpp — IEEE 1800-2023 §5 SystemVerilog Lexical Scanner
-// =============================================================================
-//
-// HOW THIS MODULE WORKS
-// ---------------------
-// `Lexer` transforms a single UTF-8 source buffer (identified by `file_id` in
-// `SourceManager`) into a flat vector of `Token`s.
-//
-// Highlights:
-//   - Correctly scans all IEEE 1800-2023 integer literal forms:
-//       * Unsized decimal: `42`, `1_000`
-//       * Sized & unsized based 4-state: `8'hA5`, `4'b10xz`, `12'sd100`, `'hFF`
-//       * Unbased unsized fill literals: `'0`, `'1`, `'x`, `'X`, `'z`, `'Z`
-//   - Distinguishes assignment-pattern opener `'{` from single tick `'` (casts).
-//   - Preserves `at_line_start` on every token for directive handling.
-//   - Handles escaped identifiers (`\foo.bar[0] `) per IEEE 1800 §5.6.1.
-// =============================================================================
+/// @file
+/// @brief IEEE 1800-2023 §5 SystemVerilog Lexical Scanner
+///
+///
+/// HOW THIS MODULE WORKS
+/// ---------------------
+/// `Lexer` transforms a single UTF-8 source buffer (identified by `file_id` in
+/// `SourceManager`) into a flat vector of `Token`s.
+///
+/// Highlights:
+///   - Correctly scans all IEEE 1800-2023 integer literal forms:
+///       * Unsized decimal: `42`, `1_000`
+///       * Sized & unsized based 4-state: `8'hA5`, `4'b10xz`, `12'sd100`, `'hFF`
+///       * Unbased unsized fill literals: `'0`, `'1`, `'x`, `'X`, `'z`, `'Z`
+///   - Distinguishes assignment-pattern opener `'{` from single tick `'` (casts).
+///   - Preserves `at_line_start` on every token for directive handling.
+///   - Handles escaped identifiers (`\foo.bar[0] `) per IEEE 1800 §5.6.1.
 
 #pragma once
 

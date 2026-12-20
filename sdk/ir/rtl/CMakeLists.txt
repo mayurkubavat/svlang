@@ -2,7 +2,10 @@ add_library(
   sv_ir_rtl STATIC
   src/netlist.cpp
   src/passes.cpp
-  src/lower.cpp
+  src/lower_hierarchy.cpp
+  src/lower_comb_seq.cpp
+  src/lower_stmt_exec.cpp
+  src/lower_expr.cpp
   src/emit.cpp)
 
 add_library(sv::ir_rtl ALIAS sv_ir_rtl)

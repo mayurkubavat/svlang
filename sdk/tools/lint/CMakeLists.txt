@@ -1,4 +1,5 @@
 add_library(sv_lint STATIC
+  src/lint_scanners.cpp
   src/linter.cpp
   src/rules_rtl.cpp
   src/rules_sva.cpp

@@ -11,9 +11,7 @@ use crate::syntax::Cst;
 
 use svlang::syntax::SyntaxKind::*;
 
-pub(crate) fn decl_name(c: &Cst, n: NodeId) -> String {
-    c.tree.child(n, Name).map(|x| c.tree.bare_text(x)).unwrap_or_default()
-}
+pub(crate) use crate::support::cst::decl_name;
 
 /// How many times slang's AST holds the code at `n`: the instances of its
 /// module (a module nothing instantiates is a top, once) times, for a

@@ -1,5 +1,17 @@
-//! Method bodies: calls (with what they call), assignments, timing controls
-//! and `super.new`, as slang's model reports them from the elaborated AST.
+//! Method body analysis for the class/UVM semantic model.
+//!
+//! # Responsibilities & Dataflow
+//!
+//! Walks subroutine bodies in a class or package specialization and extracts:
+//! - Resolved subroutine and method [`Call`]s (receiver type resolution across
+//!   class inheritance, virtual interfaces, structs, arrays, strings, enums, and
+//!   built-in `std` types).
+//! - LHS [`Assignment`] targets with root-kind classification (member, local,
+//!   argument, package/static).
+//! - Procedural timing controls and constructor `super.new` call metadata.
+//!
+//! Uses lightweight [`Ty`] inference scoped to the enclosing class specialization
+//! [`Env`] and lexical block stack without mutating elaborated RTL state.
 
 use crate::fx::FxMap as HashMap;
 

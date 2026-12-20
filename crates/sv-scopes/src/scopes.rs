@@ -8,7 +8,7 @@
 
 use crate::fx::{FxMap as HashMap, FxSet as HashSet};
 
-use sv_syntax::{Child, NodeId, SyntaxKind, Tree};
+use sv_syntax::{NodeId, SyntaxKind, Tree};
 use SyntaxKind::*;
 
 /// What a symbol is.
@@ -132,7 +132,7 @@ pub struct Scope {
     /// Dotted path from the root (`m`, `p.c`, `$unit.c.f`); `$root` for the
     /// root that holds the design units.
     pub path: String,
-    /// The enclosing scope; `None` only for the root.
+    /// The enclosing scope; `None` for `$root` ([`ROOT`]) and `$unit` ([`UNIT`]).
     pub parent: Option<usize>,
     /// The symbol that opens it (none for `$root` and `$unit`).
     pub symbol: Option<usize>,
@@ -200,14 +200,14 @@ pub fn build(trees: &[Tree]) -> Scopes {
         for n in t.preorder() {
             match t.kind(n) {
                 InterfaceDecl => {
-                    names.interfaces.insert(name_of(t, n));
-                    names.definitions.insert(name_of(t, n));
+                    names.interfaces.insert(t.decl_name(n).unwrap_or_default());
+                    names.definitions.insert(t.decl_name(n).unwrap_or_default());
                 }
                 ModuleDecl | ProgramDecl => {
-                    names.definitions.insert(name_of(t, n));
+                    names.definitions.insert(t.decl_name(n).unwrap_or_default());
                 }
                 NetTypeDecl => {
-                    names.nettypes.insert(name_of(t, n));
+                    names.nettypes.insert(t.decl_name(n).unwrap_or_default());
                 }
                 _ => {}
             }
@@ -263,22 +263,6 @@ struct Walker<'a, 't> {
     names: &'a Names,
     /// Bind directives: target definition and the instances to add there.
     binds: &'a mut Vec<(String, Vec<Symbol>)>,
-}
-
-fn name_of(t: &Tree, n: NodeId) -> String {
-    t.child(n, Name).map(|c| t.bare_text(c)).unwrap_or_default()
-}
-
-/// Texts of a node's own tokens (not its children's).
-fn toks(t: &Tree, n: NodeId) -> Vec<&str> {
-    t.node(n)
-        .children
-        .iter()
-        .filter_map(|c| match c {
-            Child::Token(i) => Some(&*t.tokens[*i as usize].text),
-            Child::Node(_) => None,
-        })
-        .collect()
 }
 
 fn first_tok(t: &Tree, n: NodeId) -> Option<&str> {
@@ -346,7 +330,7 @@ impl Walker<'_, '_> {
                     InterfaceDecl => SymKind::Interface,
                     _ => SymKind::Program,
                 };
-                let name = name_of(t, n);
+                let name = t.decl_name(n).unwrap_or_default();
                 if name.is_empty() {
                     return;
                 }
@@ -354,13 +338,13 @@ impl Walker<'_, '_> {
                 self.design_unit(s, n);
             }
             PackageDecl if ctx == Ctx::Unit => {
-                let s = self.open(ROOT, SymKind::Package, name_of(t, n), n);
+                let s = self.open(ROOT, SymKind::Package, t.decl_name(n).unwrap_or_default(), n);
                 for c in self.body_items(n) {
                     self.item(s, c, Ctx::Package);
                 }
             }
             ClassDecl => {
-                let s = self.open(scope, SymKind::Class, name_of(t, n), n);
+                let s = self.open(scope, SymKind::Class, t.decl_name(n).unwrap_or_default(), n);
                 if let Some(pl) = t.child(n, Header).and_then(|h| t.child(h, ParamList)) {
                     self.params(s, pl);
                 }
@@ -369,7 +353,7 @@ impl Walker<'_, '_> {
                 }
             }
             FunctionDecl | TaskDecl => {
-                let name = name_of(t, n);
+                let name = t.decl_name(n).unwrap_or_default();
                 // An out-of-block body (`c::f`) belongs to its class's prototype.
                 if name.is_empty() || name.contains("::") {
                     return;
@@ -379,16 +363,16 @@ impl Walker<'_, '_> {
                 self.subroutine(s, n);
             }
             MethodPrototype => {
-                let is_task = toks(t, n).contains(&"task");
+                let is_task = t.own_token_texts(n).any(|x| x == "task");
                 let kind = if is_task { SymKind::Task } else { SymKind::Function };
-                self.add(scope, kind, name_of(t, n), n);
+                self.add(scope, kind, t.decl_name(n).unwrap_or_default(), n);
             }
             DpiImport => {
-                let name = name_of(t, n);
+                let name = t.decl_name(n).unwrap_or_default();
                 if name.is_empty() {
                     return;
                 }
-                let is_task = toks(t, n).contains(&"task");
+                let is_task = t.own_token_texts(n).any(|x| x == "task");
                 let s = self.open(scope, if is_task { SymKind::Task } else { SymKind::Function }, name, n);
                 self.subroutine(s, n);
             }
@@ -397,7 +381,7 @@ impl Walker<'_, '_> {
             }
             TypedefDecl => {
                 self.enum_values(scope, n);
-                let name = name_of(t, n);
+                let name = t.decl_name(n).unwrap_or_default();
                 if !name.is_empty() {
                     let i = self.add(scope, SymKind::Typedef, name, n);
                     self.out.symbols[i].dtype = t.child(n, DataType);
@@ -406,7 +390,7 @@ impl Walker<'_, '_> {
             }
             DataDecl => self.data_decl(scope, n, ctx),
             ConstraintDecl | ConstraintPrototype => {
-                let name = name_of(t, n);
+                let name = t.decl_name(n).unwrap_or_default();
                 if !name.contains("::") {
                     self.add(scope, SymKind::Constraint, name, n);
                 }
@@ -414,7 +398,7 @@ impl Walker<'_, '_> {
             CovergroupDecl => {
                 // In a class it declares an anonymous type and a variable.
                 let kind = if ctx == Ctx::Class { SymKind::Variable } else { SymKind::Covergroup };
-                self.add(scope, kind, name_of(t, n), n);
+                self.add(scope, kind, t.decl_name(n).unwrap_or_default(), n);
             }
             ModportDecl => {
                 for d in t.children(n).filter(|&c| t.kind(c) == Declarator) {
@@ -424,16 +408,16 @@ impl Walker<'_, '_> {
                 }
             }
             ClockingDecl => {
-                let name = name_of(t, n);
+                let name = t.decl_name(n).unwrap_or_default();
                 // IEEE 1800 14.12: `default clocking cb;` names a block
                 // declared elsewhere in the scope; it declares nothing.
-                let designation = !toks(t, n).contains(&"endclocking");
+                let designation = !t.own_token_texts(n).any(|x| x == "endclocking");
                 if !name.is_empty() && !designation {
                     self.add(scope, SymKind::Clocking, name, n);
                 }
             }
             GenvarDecl => {
-                for tok in toks(t, n) {
+                for tok in t.own_token_texts(n) {
                     if tok != "genvar" && tok != "," && tok != ";" {
                         self.add(scope, SymKind::Genvar, tok.to_string(), n);
                     }
@@ -444,7 +428,7 @@ impl Walker<'_, '_> {
             LetDecl => self.named(scope, n, SymKind::Let),
             NetTypeDecl => {
                 self.enum_values(scope, n);
-                let name = name_of(t, n);
+                let name = t.decl_name(n).unwrap_or_default();
                 if !name.is_empty() {
                     let i = self.add(scope, SymKind::Nettype, name, n);
                     self.out.symbols[i].dtype = t.child(n, DataType);
@@ -453,7 +437,7 @@ impl Walker<'_, '_> {
             }
             SpecparamDecl => {
                 for d in t.children(n).filter(|&c| t.kind(c) == Declarator) {
-                    self.add(scope, SymKind::Specparam, name_of(t, d), d);
+                    self.add(scope, SymKind::Specparam, t.decl_name(d).unwrap_or_default(), d);
                 }
             }
             Instantiation => {
@@ -475,7 +459,7 @@ impl Walker<'_, '_> {
                 let target = t.child(n, NameExpr);
                 let ty = t.child(n, DataType).map(|d| t.bare_text(d));
                 if let (Some(target), Some(ty)) = (target, ty) {
-                    if !toks(t, n).contains(&":") && self.names.definitions.contains(&ty) {
+                    if !t.own_token_texts(n).any(|x| x == ":") && self.names.definitions.contains(&ty) {
                         let inst = t
                             .children(n)
                             .filter(|&c| t.kind(c) == Instance)
@@ -504,7 +488,7 @@ impl Walker<'_, '_> {
     }
 
     fn named(&mut self, scope: usize, n: NodeId, kind: SymKind) {
-        let name = name_of(self.t, n);
+        let name = self.t.decl_name(n).unwrap_or_default();
         if !name.is_empty() {
             self.add(scope, kind, name, n);
         }
@@ -536,7 +520,7 @@ impl Walker<'_, '_> {
         for &c in &items {
             if t.kind(c) == DataDecl && !self.has_direction(c) {
                 for d in t.children(c).filter(|&d| t.kind(d) == Declarator) {
-                    declared.insert(name_of(t, d));
+                    declared.insert(t.decl_name(d).unwrap_or_default());
                 }
             }
         }
@@ -544,7 +528,7 @@ impl Walker<'_, '_> {
             if t.kind(c) == DataDecl && self.has_direction(c) {
                 let kind = self.port_decl_kind(c);
                 for d in t.children(c).filter(|&d| t.kind(d) == Declarator) {
-                    let name = name_of(t, d);
+                    let name = t.decl_name(d).unwrap_or_default();
                     if !declared.contains(&name) {
                         self.add_typed(s, kind, name, t.child(c, DataType), d);
                     }
@@ -556,12 +540,12 @@ impl Walker<'_, '_> {
     }
 
     fn has_direction(&self, n: NodeId) -> bool {
-        toks(self.t, n).first().is_some_and(|f| DIRECTIONS.contains(f))
+        self.t.own_token_texts(n).next().is_some_and(|f| DIRECTIONS.contains(&f))
     }
 
     /// The internal symbol of a non-ANSI port declaration.
     fn port_decl_kind(&self, n: NodeId) -> SymKind {
-        let tk = toks(self.t, n);
+        let tk: Vec<&str> = self.t.own_token_texts(n).collect();
         if tk.iter().any(|x| NET_TYPES.contains(x)) {
             return SymKind::Net;
         }
@@ -577,7 +561,7 @@ impl Walker<'_, '_> {
             return true;
         };
         let kids: Vec<NodeId> = t.children(p).collect();
-        let bare = toks(t, p).is_empty() && kids.len() == 1 && t.kind(kids[0]) == Declarator && {
+        let bare = t.own_token_texts(p).next().is_none() && kids.len() == 1 && t.kind(kids[0]) == Declarator && {
             let d = kids[0];
             t.children(d).count() == 1 && t.child(d, Name).is_some()
         };
@@ -587,14 +571,14 @@ impl Walker<'_, '_> {
 
     fn non_ansi_port_name(&self, p: NodeId) -> Option<String> {
         let t = self.t;
-        if toks(t, p).first() == Some(&".") {
-            return Some(name_of(t, p));
+        if t.own_token_texts(p).next() == Some(".") {
+            return Some(t.decl_name(p).unwrap_or_default());
         }
         if first_tok(t, p) == Some("{") {
             return None;
         }
         let d = t.child(p, Declarator)?;
-        Some(name_of(t, d))
+        Some(t.decl_name(d).unwrap_or_default())
     }
 
     fn ansi_ports(&mut self, s: usize, pl: NodeId) {
@@ -604,16 +588,16 @@ impl Walker<'_, '_> {
         let mut kind = SymKind::Net;
         let mut cur_dt = None;
         for p in t.children(pl).filter(|&c| t.kind(c) == Port) {
-            let tk = toks(t, p);
+            let tk: Vec<&str> = t.own_token_texts(p).collect();
             let dt = t.child(p, DataType);
             let Some(d) = t.child(p, Declarator) else {
                 // `.name(expr)`: a port with no internal symbol.
                 if tk.first() == Some(&".") {
-                    self.add(s, SymKind::Port, name_of(t, p), p);
+                    self.add(s, SymKind::Port, t.decl_name(p).unwrap_or_default(), p);
                 }
                 continue;
             };
-            let name = name_of(t, d);
+            let name = t.decl_name(d).unwrap_or_default();
             let iface = tk.first() == Some(&"interface")
                 || (dt.is_none() && tk.get(1) == Some(&".") && !DIRECTIONS.contains(&tk[0]))
                 || (!tk.iter().any(|x| DIRECTIONS.contains(x))
@@ -654,7 +638,7 @@ impl Walker<'_, '_> {
     /// Declares a parameter declaration's names; returns whether they are types.
     fn param_decl(&mut self, s: usize, n: NodeId, prev_type: Option<bool>) -> bool {
         let t = self.t;
-        let tk = toks(t, n);
+        let tk: Vec<&str> = t.own_token_texts(n).collect();
         let ty = if tk.contains(&"type") {
             true
         } else if tk.iter().any(|&x| x == "parameter" || x == "localparam") || t.child(n, DataType).is_some() {
@@ -670,10 +654,10 @@ impl Walker<'_, '_> {
                     self.add(s, kind, t.bare_text(c), c);
                 }
                 Declarator if !ty => {
-                    self.add_typed(s, kind, name_of(t, c), t.child(n, DataType), c);
+                    self.add_typed(s, kind, t.decl_name(c).unwrap_or_default(), t.child(n, DataType), c);
                 }
                 Declarator => {
-                    self.add(s, kind, name_of(t, c), c);
+                    self.add(s, kind, t.decl_name(c).unwrap_or_default(), c);
                 }
                 _ => {}
             }
@@ -684,7 +668,7 @@ impl Walker<'_, '_> {
     fn data_decl(&mut self, s: usize, n: NodeId, ctx: Ctx) {
         let t = self.t;
         self.enum_values(s, n);
-        let tk = toks(t, n);
+        let tk: Vec<&str> = t.own_token_texts(n).collect();
         let kind = if ctx == Ctx::Subroutine && tk.first().is_some_and(|f| DIRECTIONS.contains(f)) {
             SymKind::Argument
         } else if tk.iter().any(|x| NET_TYPES.contains(x))
@@ -695,7 +679,7 @@ impl Walker<'_, '_> {
             SymKind::Variable
         };
         for d in t.children(n).filter(|&c| t.kind(c) == Declarator) {
-            let name = name_of(t, d);
+            let name = t.decl_name(d).unwrap_or_default();
             if !name.is_empty() {
                 self.add_typed(s, kind, name, t.child(n, DataType), d);
             }
@@ -710,11 +694,11 @@ impl Walker<'_, '_> {
             for p in t.children(pl).filter(|&c| t.kind(c) == Port) {
                 self.enum_values(s, p);
                 let dt = t.child(p, DataType);
-                if dt.is_some() || toks(t, p).iter().any(|x| DIRECTIONS.contains(x) || *x == "var") {
+                if dt.is_some() || t.own_token_texts(p).any(|x| DIRECTIONS.contains(&x) || x == "var") {
                     cur_dt = dt;
                 }
                 if let Some(d) = t.child(p, Declarator) {
-                    self.add_typed(s, SymKind::Argument, name_of(t, d), cur_dt, d);
+                    self.add_typed(s, SymKind::Argument, t.decl_name(d).unwrap_or_default(), cur_dt, d);
                 }
             }
         }
@@ -751,7 +735,7 @@ impl Walker<'_, '_> {
     /// `A`, or `A[2]` (A0, A1) and `A[1:3]` (A1, A2, A3).
     fn enum_value(&mut self, s: usize, d: NodeId, enum_type: NodeId) {
         let t = self.t;
-        let name = name_of(t, d);
+        let name = t.decl_name(d).unwrap_or_default();
         if let Some(dim) = t.child(d, Dim) {
             let nums: Vec<i64> =
                 t.token_range(dim).iter().filter_map(|&i| t.tokens[i as usize].text.parse().ok()).collect();

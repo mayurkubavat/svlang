@@ -1,3 +1,9 @@
+/// @file
+/// @brief Internal declarations for `bind` directives, instance arrays, and virtual interface
+/// canonicalization.
+///
+/// Invariant: internal to `sv::sema`; never installed as a public header.
+
 #pragma once
 
 #include <cstdint>
@@ -46,15 +52,6 @@ using ResolveBoundTypeFn =
 [[nodiscard]] Result<ResolvedArrayIndices> ResolveInstanceArrayIndices(
     const RangeDim& range, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc);
-
-/// Elaborates an instance array (`my_if #(.W(8)) ifs[4](clk);`) into `out.children` &
-/// `out.instance_arrays`.
-[[nodiscard]] Status ElaborateInstanceArray(
-    const ModuleInstDecl& node, const ModuleDecl& child_mod, const std::string& base_cname,
-    const std::unordered_map<std::string, ConstValue>& child_overrides, const ElabScopeEnv& env,
-    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
-    const std::shared_ptr<GenerateContext>& gen_ctx, uint32_t depth, ElaboratedInstance& out,
-    const ElaborateBoundModuleFn& elab_fn);
 
 /// Non-intrusively elaborates and attaches all IEEE 1800-2023 §23.11 `bind` statements
 /// (both module-type targets and hierarchical instance targets) into `design.roots`.

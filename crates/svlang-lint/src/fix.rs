@@ -33,29 +33,43 @@ impl FixSafety {
 /// A replacement of bytes `start..end` of the file at `path` with `text`.
 #[derive(Clone, Debug)]
 pub struct Fix {
+    /// Target file path.
     pub path: String,
+    /// Inclusive start byte offset in the file.
     pub start: u32,
+    /// Exclusive end byte offset in the file.
     pub end: u32,
+    /// Replacement UTF-8 text.
     pub text: String,
+    /// Human-readable description of what this fix changes.
     pub description: String,
+    /// Automatic application safety classification.
     pub safety: FixSafety,
 }
 
 /// One edit, for [`plan`].
 #[derive(Clone, Debug)]
 pub struct TextEdit {
+    /// Inclusive start byte offset.
     pub start: usize,
+    /// Exclusive end byte offset.
     pub end: usize,
+    /// Replacement UTF-8 text.
     pub text: String,
+    /// Rule ID that emitted this edit.
     pub rule: &'static str,
 }
 
 /// The result of applying a file's edits.
 #[derive(Default, Debug)]
 pub struct FilePlan {
+    /// File text after applying all accepted edits.
     pub updated: String,
+    /// Number of non-overlapping edits applied.
     pub applied: usize,
+    /// Number of duplicate edits collapsed.
     pub duplicates: usize,
+    /// Edits skipped due to out-of-bounds offsets or overlap with earlier edits.
     pub skipped: Vec<TextEdit>,
     /// A unified diff from the original ("" when unchanged).
     pub diff: String,
@@ -219,11 +233,13 @@ pub fn plan(original: &str, mut edits: Vec<TextEdit>, display: &str) -> FilePlan
         block.push_str(&original[pos..block_end]);
         p.updated.push_str(&block);
         cursor = block_end;
-        let last_l = last.min(old.len().saturating_sub(1));
-        let new_lines = split_lines(&block);
-        let same = last_l + 1 - first == new_lines.len() && new_lines[..] == old[first..=last_l];
-        if !same {
-            changes.push(Change { first, last: last_l, new_lines });
+        if !old.is_empty() {
+            let last_l = last.min(old.len() - 1);
+            let new_lines = split_lines(&block);
+            let same = last_l + 1 - first == new_lines.len() && new_lines[..] == old[first..=last_l];
+            if !same {
+                changes.push(Change { first, last: last_l, new_lines });
+            }
         }
         k = m + 1;
     }
@@ -281,11 +297,52 @@ mod tests {
         assert!(drops_macro_call("x = `W;", 4, 6, "8"));
         assert!(!drops_macro_call("x = `W;", 4, 6, "`W"));
     }
+
+    #[test]
+    fn insert_into_empty_file_does_not_panic() {
+        let p = plan("", vec![e(0, 0, "module m; endmodule\n")], "empty.sv");
+        assert_eq!(p.updated, "module m; endmodule\n");
+        assert_eq!(p.applied, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_preserves_symlinks() {
+        let dir = std::env::temp_dir().join(format!("svlang_lint_fix_sym_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.sv");
+        let link = dir.join("link.sv");
+        std::fs::write(&real, "a  \n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let finding = crate::Finding {
+            rule: "SVL-STY-001",
+            name: "trailing",
+            severity: crate::Severity::Style,
+            message: "trailing whitespace".into(),
+            loc: svlang_model::Loc::default(),
+            related: Vec::new(),
+            fixes: vec![Fix {
+                path: link.to_string_lossy().into_owned(),
+                start: 1,
+                end: 3,
+                text: String::new(),
+                description: "trim".into(),
+                safety: FixSafety::Safe,
+            }],
+        };
+        let res = apply(&[finding], &[], false, false, &std::collections::HashSet::new());
+        assert_eq!(res.changed_files, 1);
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "a\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// What one `--fix` (or `--fix-dry-run`) pass did.
 #[derive(Default, Debug)]
 pub struct PassResult {
+    /// Total number of edits applied (or previewed in dry-run mode).
     pub applied: usize,
     /// Files written, with a hash of their new text (to spot fixes that undo
     /// each other across passes).
@@ -294,6 +351,7 @@ pub struct PassResult {
     pub diffs: String,
     /// The summary line, empty when there was nothing to do.
     pub summary: String,
+    /// Number of files whose contents changed.
     pub changed_files: usize,
 }
 
@@ -370,18 +428,31 @@ pub fn apply(
             r.diffs.push_str(&p.diff);
             continue;
         }
-        // A sibling file renamed over the original: an interrupted run never
-        // leaves a half-written source.
-        let tmp = format!("{path}.svlang-lint-fix.tmp");
+        // Write through symlinks (preserving the symlink itself) using a
+        // process+counter unique temp path alongside the target so concurrent
+        // runs never collide and an interrupted run never leaves a half-written file.
+        let target = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                std::fs::canonicalize(&path).unwrap_or_else(|_| std::path::PathBuf::from(&path))
+            }
+            _ => std::path::PathBuf::from(&path),
+        };
+        static TMP_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = target.with_file_name(format!(
+            "{}.svlang-lint-fix.{}.{n}.tmp",
+            target.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+            std::process::id()
+        ));
         if std::fs::write(&tmp, &p.updated).is_err() {
             eprintln!("Warning: --fix: cannot write {display}");
             let _ = std::fs::remove_file(&tmp);
             continue;
         }
-        if let Ok(meta) = std::fs::metadata(&path) {
+        if let Ok(meta) = std::fs::metadata(&target) {
             let _ = std::fs::set_permissions(&tmp, meta.permissions());
         }
-        if let Err(e) = std::fs::rename(&tmp, &path) {
+        if let Err(e) = std::fs::rename(&tmp, &target) {
             eprintln!("Warning: --fix: cannot replace {display}: {e}");
             let _ = std::fs::remove_file(&tmp);
             continue;

@@ -1,5 +1,5 @@
 //! SVL-DED-017 (UnreferencedMacro): Uses the Preprocessor Event Table
-//! ([`svlang::syntax::Tree::macro_defs`] and [`svlang::syntax::Tree::cond_events`])
+//! ([`svlang::syntax::Tree::macro_defs`] and conditional compilation events)
 //! to flag file-local `` `define `` macros declared in `.sv` implementation
 //! files (excluding `.svh`/`.vh` headers, include guards, and feature flags
 //! queried by `` `ifdef ``/`` `ifndef ``) that are never expanded anywhere in

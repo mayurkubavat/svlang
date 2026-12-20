@@ -1,3 +1,9 @@
+/// @file
+/// @brief Internal `sv::syntax::detail::Parser` class declaration shared across all `parser_*.cpp`
+/// TUs.
+///
+/// Invariant: internal to `sv::syntax`; never installed as a public header.
+
 #pragma once
 
 #include <cstddef>
@@ -127,20 +133,14 @@ class Parser {
    public:
     SpanGuard(const Parser& parser, SourceSpan& out_span) noexcept
         : parser_(parser), start_(parser.MarkSpan()), out_(out_span) {}
-    ~SpanGuard() noexcept {
-      if (!dismissed_) {
-        out_ = parser_.SpanFrom(start_);
-      }
-    }
+    ~SpanGuard() noexcept { out_ = parser_.SpanFrom(start_); }
     SpanGuard(const SpanGuard&) = delete;
     SpanGuard& operator=(const SpanGuard&) = delete;
-    void Dismiss() noexcept { dismissed_ = true; }
 
    private:
     const Parser& parser_;
     SpanAnchor start_;
     SourceSpan& out_;
-    bool dismissed_ = false;
   };
 
   [[nodiscard]] ExprPtr MakeExpr(ExprVariant node, SpanAnchor start) const {
@@ -184,8 +184,6 @@ class Parser {
   Result<Token> Expect(TokenKind k, std::string_view what);
   Result<std::string> ExpectIdent(std::string_view context);
   Status CheckUnsupportedGuard() const;
-  [[nodiscard]] Status RequireEdition(LrmEdition min_edition, std::string_view construct,
-                                      SourceLoc loc) const;
   [[nodiscard]] Status RequireFeature(LrmFeature feature, std::string_view construct,
                                       SourceLoc loc) const;
   void ConsumeOptionalEndLabel();
@@ -199,7 +197,6 @@ class Parser {
   Status ParsePortList(std::vector<PortDecl>& out);
   Status ParseNonAnsiPortDecl(ModuleDecl& mod);
   Status ParseModuleItem(std::vector<ModuleItem>& items);
-  Status ParseSvaSeqSteps(CompactVector<SvaSeqStep>& out);
   Status ParseSvaDelayRange(uint32_t& d_min, uint32_t& d_max, ExprPtr& min_expr, ExprPtr& max_expr);
   Status ParseSvaRangeBounds(uint32_t& r_min, uint32_t& r_max, ExprPtr& min_expr,
                              ExprPtr& max_expr);
@@ -222,7 +219,6 @@ class Parser {
   [[nodiscard]] bool CheckIdentKw(std::string_view kw) const noexcept;
   [[nodiscard]] bool IsDriveStrengthAhead() const noexcept;
   Status TryParseStrength(DriveStrengthSpec& drive_out, ChargeStrength& charge_out);
-  Status TrySkipDriveStrength();
   [[nodiscard]] bool IsSwitchOrPullPrimitiveAhead() const noexcept;
   Status ParseSwitchOrPullInstDecl(std::vector<ModuleItem>& items);
   Status ParseGenerateCase(std::vector<ModuleItem>& items);

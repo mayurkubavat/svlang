@@ -1,22 +1,18 @@
-//! What the AST-walking C++ rules need from slang's semantic model, read off
-//! the native syntax tree and sv-semantic's checks.
+//! Semantic validity and binding facts over `sv-syntax` CSTs backed by
+//! [`crate::shared::sema_checks`].
 //!
-//! - [`ast_ok`]: slang's AST visitors (`VisitFlags::AllGood`) skip an
-//!   expression that failed to bind, and so all of the statement-level
-//!   expression around it. Here an expression is bad when it overlaps an
-//!   sv-semantic error (undeclared names, unknown types) or names a variable
-//!   whose declared type is one.
-//!
-//! Each tree is checked on its own (repo tests, sv-tests and uvm_pkg are
-//! each one tree); a name another tree declares then reads as undeclared,
-//! which only drops findings.
+//! - [`ast_ok`]: checks whether an expression or statement overlaps a semantic
+//!   error (undeclared name, unknown type, or variable of error type) so rules
+//!   skip broken subtrees instead of emitting noisy cascade findings.
+//! - Each compilation unit is checked independently; cross-tree declarations
+//!   that are absent simply suppress speculative findings.
 
 use std::collections::HashSet;
 use std::sync::Arc as Rc;
 
 use svlang::syntax::{NodeId, SyntaxKind, Tree};
 
-use crate::support::class_items::{kids, subtree};
+use crate::support::class_items::subtree;
 use crate::syntax::Cst;
 use svlang::syntax::SyntaxKind::*;
 
@@ -635,13 +631,8 @@ fn expr_ok_of(c: &Cst, i: &Info, top: NodeId) -> bool {
     })
 }
 
-#[allow(dead_code)]
-pub(crate) fn first_kid(c: &Cst, n: NodeId) -> Option<NodeId> {
-    kids(c, n).into_iter().next()
-}
-
-/// How often slang's AST visitor reaches this node: once, or once per
-/// specialization of the generic class around it (see [`svlang::semantic::spec_counts`]).
+/// Always returns `1`: native CST rules evaluate each declaration once in
+/// source order rather than multiplying findings per class specialization.
 pub(crate) fn visits(_c: &Cst, _n: NodeId) -> usize {
     1
 }

@@ -1,3 +1,9 @@
+/// @file
+/// @brief Extended SVA sequence/property expression grammar (delays, repetitions, `throughout`,
+/// `within`, `implies`).
+///
+/// Invariant: part of `sv::syntax::detail::Parser`.
+
 // =============================================================================
 // parser_sva_ext.cpp — IEEE 1800-2023 §16 Full SVA & §17 Checker Parser
 // =============================================================================

@@ -1,3 +1,9 @@
+/// @file
+/// @brief Parser routines for `clocking` blocks, `bind` directives, and interface modport
+/// declarations.
+///
+/// Invariant: part of `sv::syntax::detail::Parser`.
+
 // =============================================================================
 // parser_clocking_bind.cpp — IEEE 1800-2023 §14 Clocking, §23.11 Bind, §25 Modport
 // =============================================================================

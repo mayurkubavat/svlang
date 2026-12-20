@@ -1,22 +1,31 @@
-//! A Btor2 model as parsed lines: just enough structure to bit-blast it.
+//! Internal AST for a parsed Btor2 transition system.
+//!
+//! Stores sorts and operator lines in source order with a `BTreeMap` index by
+//! strictly increasing positive Btor2 line ID so [`crate::blast`] can resolve
+//! sort widths and node references in `O(log N)` time.
 
 use std::collections::BTreeMap;
 
-/// A sort: a bit-vector of a given width or an array between two sorts.
+/// A Btor2 sort: a bit-vector of width `w > 0` or an array between two sorts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sort {
+pub(crate) enum Sort {
     BitVec(u32),
-    Array { index: u32, element: u32 },
+    Array {
+        #[allow(dead_code)]
+        index: u32,
+        #[allow(dead_code)]
+        element: u32,
+    },
 }
 
 macro_rules! ops {
     ($($v:ident => $s:literal),* $(,)?) => {
         /// Every Btor2 operator except `sort`.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub enum Op { $($v),* }
+        pub(crate) enum Op { $($v),* }
         impl Op {
-            pub fn name(self) -> &'static str { match self { $(Op::$v => $s),* } }
-            pub fn from_name(s: &str) -> Option<Op> { match s { $($s => Some(Op::$v),)* _ => None } }
+            pub(crate) fn name(self) -> &'static str { match self { $(Op::$v => $s),* } }
+            pub(crate) fn from_name(s: &str) -> Option<Op> { match s { $($s => Some(Op::$v),)* _ => None } }
         }
     };
 }
@@ -39,58 +48,64 @@ ops! {
 /// How many fields of each kind a Btor2 operator takes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OpShape {
-    pub has_sort: bool,
-    pub args: usize,
-    pub nums: usize,
-    pub variadic: bool,
+    pub(crate) has_sort: bool,
+    pub(crate) args: usize,
+    pub(crate) nums: usize,
+    pub(crate) variadic: bool,
 }
 
 /// One non-sort Btor2 line. Arguments are signed: `-n` negates node `n`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Line {
-    pub id: u32,
-    pub op: Op,
-    pub sort: Option<u32>,
-    pub args: Vec<i64>,
+pub(crate) struct Line {
+    pub(crate) id: u32,
+    pub(crate) op: Op,
+    pub(crate) sort: Option<u32>,
+    pub(crate) args: Vec<i64>,
     /// Literal parameters: constant digits, slice bounds, extension width.
-    pub nums: Vec<String>,
-    pub symbol: Option<String>,
+    pub(crate) nums: Vec<String>,
+    pub(crate) symbol: Option<String>,
 }
 
 /// A model entry in file order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Entry {
-    Sort { id: u32, sort: Sort, symbol: Option<String> },
+pub(crate) enum Entry {
+    Sort {
+        #[allow(dead_code)]
+        id: u32,
+        sort: Sort,
+        #[allow(dead_code)]
+        symbol: Option<String>,
+    },
     Line(Line),
 }
 
 /// A word-level transition system in Btor2 form.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Model {
+pub(crate) struct Model {
     entries: Vec<Entry>,
     index: BTreeMap<u32, usize>,
 }
 
 impl Model {
-    pub fn last_id(&self) -> Option<u32> {
+    pub(crate) fn last_id(&self) -> Option<u32> {
         self.index.keys().next_back().copied()
     }
 
-    pub fn sort(&self, id: u32) -> Option<Sort> {
+    pub(crate) fn sort(&self, id: u32) -> Option<Sort> {
         match self.entries.get(*self.index.get(&id)?)? {
             Entry::Sort { sort, .. } => Some(*sort),
             Entry::Line(_) => None,
         }
     }
 
-    pub fn line(&self, id: u32) -> Option<&Line> {
+    pub(crate) fn line(&self, id: u32) -> Option<&Line> {
         match self.entries.get(*self.index.get(&id)?)? {
             Entry::Line(l) => Some(l),
             Entry::Sort { .. } => None,
         }
     }
 
-    pub fn lines(&self) -> impl Iterator<Item = &Line> {
+    pub(crate) fn lines(&self) -> impl Iterator<Item = &Line> {
         self.entries.iter().filter_map(|e| match e {
             Entry::Line(l) => Some(l),
             _ => None,
@@ -98,7 +113,7 @@ impl Model {
     }
 
     /// Lines with the given operator, in file order.
-    pub fn with_op(&self, op: Op) -> impl Iterator<Item = &Line> {
+    pub(crate) fn with_op(&self, op: Op) -> impl Iterator<Item = &Line> {
         self.lines().filter(move |l| l.op == op)
     }
 
@@ -113,7 +128,7 @@ impl Model {
     }
 
     /// Width in bits of a bit-vector sort, or `None` for arrays.
-    pub fn width(&self, sort: u32) -> Option<u32> {
+    pub(crate) fn width(&self, sort: u32) -> Option<u32> {
         match self.sort(sort)? {
             Sort::BitVec(w) => Some(w),
             Sort::Array { .. } => None,

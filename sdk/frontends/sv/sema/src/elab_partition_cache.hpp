@@ -1,3 +1,8 @@
+/// @file
+/// @brief Internal declarations for incremental elaboration partition caching.
+///
+/// Invariant: internal to `sv::sema`; never installed as a public header.
+
 // =============================================================================
 // elab_partition_cache.hpp — Partitioned Incremental Elaboration Cache Helpers
 // =============================================================================

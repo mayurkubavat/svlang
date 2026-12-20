@@ -1,3 +1,9 @@
+/// @file
+/// @brief Word-level RTL `Netlist` arena operations, SSA node constructors, and `VerifyTopology()`
+/// checker.
+///
+/// Invariant: dense 0-based `ValueId`/`StateId`/`MemId` indices with topological DAG validation.
+
 #include "sv/ir_rtl/netlist.hpp"
 
 #include <algorithm>

@@ -1,5 +1,5 @@
 //! SVL-PRF-003 (DynArrayIncrementalResizeInLoop): Growing dynamic arrays
-//! incrementally inside loops with new[arr.size()+1](arr) causes O(N^2) memory
+//! incrementally inside loops with `new[arr.size()+1](arr)` causes O(N^2) memory
 //! reallocation bottlenecks.
 
 use crate::support::ast::Ast;

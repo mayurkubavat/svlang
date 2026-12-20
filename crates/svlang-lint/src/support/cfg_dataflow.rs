@@ -1,5 +1,8 @@
-//! Intra-procedural control-flow and definite-assignment dataflow over CST
-//! subroutine bodies (`SVL-COR-015`, `SVL-COR-016`, `SVL-COR-017`).
+//! Intra-procedural control-flow and definite-assignment dataflow analyzer over
+//! CST subroutine bodies (`SVL-COR-015`, `SVL-COR-016`, `SVL-COR-017`).
+//!
+//! Models sequential blocks, `if`/`else`, `case`, loops, and early `return`
+//! exits to detect reads before definite initialization and missing return paths.
 
 use std::collections::HashSet;
 

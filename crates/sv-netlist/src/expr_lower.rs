@@ -1,4 +1,15 @@
 //! Lowering of bound [`ExprArena`] trees into word-level [`NetBuilder`] nodes.
+//!
+//! # Architecture & Invariants
+//!
+//! - Maps IEEE 1800-2023 expressions (arithmetic, bitwise, logical, shifts,
+//!   comparisons, concatenations, dynamic/constant slices, system functions,
+//!   streaming operators, and function calls via [`FuncInliner`]) onto [`NetOp`]s.
+//! - Normalizes all packed vectors, structs, and arrays to physical `0`-based
+//!   LSB bit offsets regardless of declaration range direction.
+//! - Tracks `four_state` provenance on every node; out-of-bounds dynamic reads
+//!   return `X` (4-state) or `0` (2-state), and out-of-bounds dynamic writes are
+//!   masked via `coerce_two_state_en` (`CastFourState { four_state: false }`).
 
 use sv_semantic::expr::StreamingLhs;
 use sv_semantic::fx::FxMap;
@@ -52,7 +63,7 @@ impl ObjVal {
 }
 
 /// Flattens a packed or fixed-size unpacked [`ObjVal`] into a single packed [`ValueId`] (MSB-first).
-pub(crate) fn pack_obj_val(builder: &mut NetBuilder, val: &ObjVal, loc: Loc) -> Option<ValueId> {
+fn pack_obj_val(builder: &mut NetBuilder, val: &ObjVal, loc: Loc) -> Option<ValueId> {
     match val {
         ObjVal::Packed(v) => Some(*v),
         ObjVal::Struct(fields) => {
@@ -860,7 +871,9 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
             });
         }
 
-        // Exact 4-state bit-level matching via `NetOp::CaseEq` (`===`) + `NetOp::CountOnes`.
+        // Exact 4-state bit-level matching via `NetOp::CaseEq` (`===`) when 4-state ops
+        // are enabled, or 2-state `NetOp::Eq` otherwise (`x`/`z` controls were already rejected).
+        let bit_cmp_op = if self.config.allow_four_state_ops { NetOp::CaseEq } else { NetOp::Eq };
         let mut const_targets: Vec<ValueId> = Vec::new();
         if want_zero {
             const_targets.push(builder.alloc_const(CVal::new(1, false, 0), true, loc));
@@ -883,7 +896,7 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
             };
             let mut hit: Option<ValueId> = None;
             for &target in const_targets.iter().chain(dyn_ctrls.iter()) {
-                let eq = builder.alloc_op(NetOp::CaseEq, vec![bit_i, target], 1, false, false, loc);
+                let eq = builder.alloc_op(bit_cmp_op.clone(), vec![bit_i, target], 1, false, false, loc);
                 hit = Some(match hit {
                     None => eq,
                     Some(prev) => builder.alloc_op(NetOp::Or, vec![prev, eq], 1, false, false, loc),
@@ -985,7 +998,7 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
 }
 
 /// Returns the source location of the first `SysFunc::IsUnknown` call reachable from `id`.
-pub(crate) fn expr_has_isunknown(arena: &ExprArena, id: ExprId) -> Option<Loc> {
+fn expr_has_isunknown(arena: &ExprArena, id: ExprId) -> Option<Loc> {
     let e = arena.get(id);
     match &e.kind {
         ExprKind::SysCall { func: SysFunc::IsUnknown, .. } => Some(e.loc),
@@ -1050,12 +1063,12 @@ pub(crate) fn extract_lsb_bit0(builder: &mut NetBuilder, val: ValueId, loc: Loc)
     }
 }
 
-/// Coerces an enable condition to a 2-state 1-bit `ValueId` (`CaseEq(b, 1'b1)` when 4-state) so `X`/`Z` never enables a write.
+/// Coerces an enable condition to a 2-state 1-bit `ValueId` (`CastFourState { four_state: false }`
+/// when 4-state) so `X`/`Z` converts to `0` and never enables a write.
 pub(crate) fn coerce_two_state_en(builder: &mut NetBuilder, cond: ValueId, loc: Loc) -> ValueId {
     let b = builder.alloc_bool(cond, loc);
     if builder.node_shape(b).2 {
-        let one = builder.alloc_const(CVal::new(1, false, 1), false, loc);
-        builder.alloc_op(NetOp::CaseEq, vec![b, one], 1, false, false, loc)
+        builder.alloc_op(NetOp::CastFourState { four_state: false }, vec![b], 1, false, false, loc)
     } else {
         b
     }

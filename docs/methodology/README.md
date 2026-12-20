@@ -53,7 +53,7 @@ svlang lint --conformance --json report.json -f files.f
 
 With guideline selection or `--conformance`, the console summary ends with a pass/fail line per guideline and a tally per chapter, and the JSON report gains a `conformance` array. Every finding in the JSON report also lists the guidelines its rule enforces.
 
-The mapping from guidelines to rules is declared on each rule in `crates/svlang-lint/src/rules/` and generated into `crates/svlang-lint/src/catalog.rs` by `tools/codegen/gen_guidelines.py`. `tests/test_guidelines.py` checks that every rule named there exists and that the chapter pages list the same rules.
+The mapping from guidelines to rules is declared on each rule in `crates/svlang-lint/src/rules/` and generated into `crates/svlang-lint/src/guidelines.rs` by `tools/codegen/gen_guidelines.py`. `tests/test_guidelines.py` checks that every rule named there exists and that the chapter pages list the same rules.
 
 ## Turning a principle into a rule
 

@@ -128,3 +128,8 @@ add_executable(sv_uvm2020_elaboration_test uvm2020_elaboration_test.cpp)
 target_link_libraries(sv_uvm2020_elaboration_test PRIVATE sv::sema)
 svlang_apply_strict_cxx(sv_uvm2020_elaboration_test)
 add_test(NAME sv_uvm2020_elaboration_test COMMAND sv_uvm2020_elaboration_test)
+
+add_executable(sv_hardening_regression_test hardening_regression_test.cpp)
+target_link_libraries(sv_hardening_regression_test PRIVATE sv::sdk)
+svlang_apply_strict_cxx(sv_hardening_regression_test)
+add_test(NAME sv_hardening_regression_test COMMAND sv_hardening_regression_test)

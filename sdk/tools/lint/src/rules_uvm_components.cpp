@@ -1,3 +1,9 @@
+/// @file
+/// @brief UVM component lifecycle, phase, factory, and `config_db` lint rules (`UVM-CMP-*`,
+/// `UVM-FAC-*`, `UVM-CFG-*`).
+///
+/// Invariant: uses shared class/routine/argument scanners from `lint_scanners.cpp`.
+
 // Copyright 2026 svlang contributors
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -26,222 +32,9 @@ namespace sv::lint::detail {
 
 namespace {
 
-std::string_view Trim8A(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) {
-    ++i;
-  }
-  s = s.substr(i);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string ReadIdent8A(std::string_view s, size_t pos) {
-  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) {
-    ++pos;
-  }
-  const size_t st = pos;
-  while (pos < s.size() && IsIdentChar(s[pos])) {
-    ++pos;
-  }
-  return std::string(s.substr(st, pos - st));
-}
-
-size_t FindMatchingParen8A(std::string_view s, size_t lp) noexcept {
-  if (lp >= s.size() || s[lp] != '(') {
-    return std::string_view::npos;
-  }
-  int depth = 0;
-  for (size_t i = lp; i < s.size(); ++i) {
-    if (s[i] == '(') {
-      ++depth;
-    } else if (s[i] == ')') {
-      --depth;
-      if (depth == 0) {
-        return i;
-      }
-    }
-  }
-  return std::string_view::npos;
-}
-
-std::string CollapseWs8A(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  bool prev_sp = true;
-  for (const char c : s) {
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-      if (!prev_sp) {
-        out.push_back(' ');
-        prev_sp = true;
-      }
-    } else {
-      out.push_back(c);
-      prev_sp = false;
-    }
-  }
-  if (!out.empty() && out.back() == ' ') {
-    out.pop_back();
-  }
-  return out;
-}
-
-std::string_view GetCallArg8A(std::string_view args, size_t idx) noexcept {
-  size_t cur = 0;
-  int pdepth = 0;
-  bool in_str = false;
-  size_t seg_start = 0;
-  for (size_t i = 0; i <= args.size(); ++i) {
-    if (i < args.size()) {
-      if (args[i] == '"') {
-        in_str = !in_str;
-      } else if (!in_str) {
-        if (args[i] == '(') {
-          ++pdepth;
-        } else if (args[i] == ')') {
-          --pdepth;
-        }
-      }
-    }
-    if (i == args.size() || (!in_str && pdepth == 0 && args[i] == ',')) {
-      if (cur == idx) {
-        return Trim8A(args.substr(seg_start, i - seg_start));
-      }
-      ++cur;
-      seg_start = i + 1;
-    }
-  }
-  return {};
-}
-
 bool IsStringLiteral8A(std::string_view s) noexcept {
-  s = Trim8A(s);
+  s = Trim(s);
   return s.size() >= 2u && s.front() == '"' && s.back() == '"';
-}
-
-struct ClassSpan8A {
-  std::string name;
-  std::string base;
-  bool is_virtual = false;
-  bool is_parameterized = false;
-  std::unordered_set<std::string> type_params;
-  size_t start = 0;
-  size_t end = 0;
-};
-
-std::vector<ClassSpan8A> ScanClasses8A(std::string_view masked) {
-  std::vector<ClassSpan8A> out;
-  size_t pos = 0;
-  while ((pos = FindWord(masked, "class", pos)) != std::string_view::npos) {
-    const size_t ls = masked.rfind('\n', pos);
-    const std::string_view pre = masked.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                                               pos - (ls == std::string_view::npos ? 0 : ls + 1));
-    if (FindWord(pre, "typedef") != std::string_view::npos) {
-      pos += 5;
-      continue;
-    }
-    const size_t semi = masked.find(';', pos);
-    const size_t endc = FindWord(masked, "endclass", pos + 5);
-    if (semi == std::string_view::npos || endc == std::string_view::npos) {
-      pos += 5;
-      continue;
-    }
-    ClassSpan8A c;
-    c.name = ReadIdent8A(masked, pos + 5);
-    c.is_virtual = (FindWord(pre, "virtual") != std::string_view::npos);
-    c.start = pos;
-    c.end = endc;
-    const std::string_view hdr = masked.substr(pos, semi - pos);
-    const size_t ex = FindWord(hdr, "extends");
-    const size_t hp = hdr.find("#(");
-    if (hp != std::string_view::npos && (ex == std::string_view::npos || hp < ex)) {
-      c.is_parameterized = true;
-      const size_t hrp = FindMatchingParen8A(hdr, hp + 1);
-      if (hrp != std::string_view::npos) {
-        const std::string_view pl = hdr.substr(hp + 2, hrp - hp - 2);
-        size_t tp = 0;
-        while ((tp = FindWord(pl, "type", tp)) != std::string_view::npos) {
-          const std::string nm = ReadIdent8A(pl, tp + 4);
-          if (!nm.empty()) {
-            c.type_params.insert(nm);
-          }
-          tp += 4;
-        }
-      }
-    }
-    if (ex != std::string_view::npos) {
-      c.base = ReadIdent8A(hdr, ex + 7);
-    }
-    out.push_back(std::move(c));
-    pos = endc + 8;
-  }
-  return out;
-}
-
-struct RoutineSpan8A {
-  bool is_func = false;
-  std::string name;
-  std::string params_raw;
-  size_t start = 0;
-  size_t body_start = 0;
-  size_t body_end = 0;
-};
-
-std::vector<RoutineSpan8A> ScanRoutines8A(std::string_view body) {
-  std::vector<RoutineSpan8A> out;
-  size_t pos = 0;
-  while (pos < body.size()) {
-    const size_t pf = FindWord(body, "function", pos);
-    const size_t pt = FindWord(body, "task", pos);
-    const size_t st = std::min(pf, pt);
-    if (st == std::string_view::npos) {
-      break;
-    }
-    const bool is_fn = (st == pf);
-    const size_t ls = body.rfind('\n', st);
-    const std::string_view pre = body.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                                             st - (ls == std::string_view::npos ? 0 : ls + 1));
-    const size_t semi = body.find(';', st);
-    if (semi == std::string_view::npos) {
-      break;
-    }
-    if (FindWord(pre, "extern") != std::string_view::npos ||
-        FindWord(pre, "pure") != std::string_view::npos) {
-      pos = semi + 1;
-      continue;
-    }
-    const size_t en = FindWord(body, is_fn ? "endfunction" : "endtask", semi + 1);
-    if (en == std::string_view::npos) {
-      pos = semi + 1;
-      continue;
-    }
-    RoutineSpan8A r;
-    r.is_func = is_fn;
-    r.start = st;
-    r.body_start = semi + 1;
-    r.body_end = en;
-    const std::string_view hdr = body.substr(st + (is_fn ? 8 : 4), semi - st - (is_fn ? 8 : 4));
-    const size_t lp = hdr.find('(');
-    const size_t rp =
-        (lp != std::string_view::npos) ? FindMatchingParen8A(hdr, lp) : std::string_view::npos;
-    if (lp != std::string_view::npos && rp != std::string_view::npos) {
-      r.params_raw = std::string(hdr.substr(lp + 1, rp - lp - 1));
-      size_t e = lp;
-      while (e > 0 && !IsIdentChar(hdr[e - 1])) {
-        --e;
-      }
-      size_t b = e;
-      while (b > 0 && IsIdentChar(hdr[b - 1])) {
-        --b;
-      }
-      r.name = std::string(hdr.substr(b, e - b));
-    }
-    out.push_back(std::move(r));
-    pos = en + (is_fn ? 11 : 7);
-  }
-  return out;
 }
 
 bool IsFuncPhase8A(std::string_view name) noexcept {
@@ -269,9 +62,9 @@ void RunUvmComponentsRules(LintContext& ctx) {
   const std::string masked_ks_buf = MaskComments(ctx.content, /*mask_strings=*/false);
   const std::string_view masked = masked_buf;
   const std::string_view masked_ks = masked_ks_buf;
-  const auto classes = ScanClasses8A(masked);
+  const auto classes = ScanClasses(masked);
 
-  std::unordered_map<std::string, ClassSpan8A> cls_map;
+  std::unordered_map<std::string, ClassSpan> cls_map;
   for (const auto& c : classes) {
     cls_map[c.name] = c;
   }
@@ -334,20 +127,20 @@ void RunUvmComponentsRules(LintContext& ctx) {
       call.pos = pos;
       const size_t hp = masked_ks.find("#(", pos);
       if (hp != std::string_view::npos && hp < cc) {
-        const size_t hrp = FindMatchingParen8A(masked_ks, hp + 1);
+        const size_t hrp = FindMatchingParen(masked_ks, hp + 1);
         if (hrp != std::string_view::npos && hrp < cc) {
-          call.type_arg = CollapseWs8A(masked_ks.substr(hp + 2, hrp - hp - 2));
+          call.type_arg = CollapseWs(masked_ks.substr(hp + 2, hrp - hp - 2));
         }
       }
-      call.op = ReadIdent8A(masked_ks, cc + 2);
+      call.op = ReadIdent(masked_ks, cc + 2);
       const size_t lp = masked_ks.find('(', cc + 2);
-      const size_t rp = (lp != std::string_view::npos) ? FindMatchingParen8A(masked_ks, lp)
+      const size_t rp = (lp != std::string_view::npos) ? FindMatchingParen(masked_ks, lp)
                                                        : std::string_view::npos;
       if (lp != std::string_view::npos && rp != std::string_view::npos) {
         const std::string_view args = masked_ks.substr(lp + 1, rp - lp - 1);
-        call.ctx_arg = std::string(GetCallArg8A(args, 0));
-        call.path_arg = std::string(GetCallArg8A(args, 1));
-        call.key_arg = std::string(GetCallArg8A(args, 2));
+        call.ctx_arg = std::string(GetCallArg(args, 0));
+        call.path_arg = std::string(GetCallArg(args, 1));
+        call.key_arg = std::string(GetCallArg(args, 2));
         for (const auto& c : classes) {
           if (pos >= c.start && pos <= c.end) {
             call.owner_cls = c.name;
@@ -428,8 +221,8 @@ void RunUvmComponentsRules(LintContext& ctx) {
     if (ctx.Enabled("UVM-CFG-004") && call.op == "get") {
       const size_t ls = masked_ks.rfind('\n', call.pos);
       const std::string_view pre =
-          Trim8A(masked_ks.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                                  call.pos - (ls == std::string_view::npos ? 0 : ls + 1)));
+          Trim(masked_ks.substr(ls == std::string_view::npos ? 0 : ls + 1,
+                                call.pos - (ls == std::string_view::npos ? 0 : ls + 1)));
       if (pre.empty()) {
         ctx.Emit("UVM-CFG-004", LintSeverity::kWarning, ln, col, 13,
                  "uvm_config_db::get() return value is ignored");
@@ -459,11 +252,11 @@ void RunUvmComponentsRules(LintContext& ctx) {
     while ((pos = masked.find("uvm_callbacks#", pos)) != std::string_view::npos) {
       const size_t lp = masked.find('(', pos);
       const size_t rp =
-          (lp != std::string_view::npos) ? FindMatchingParen8A(masked, lp) : std::string_view::npos;
+          (lp != std::string_view::npos) ? FindMatchingParen(masked, lp) : std::string_view::npos;
       if (lp != std::string_view::npos && rp != std::string_view::npos) {
         const std::string_view args = masked.substr(lp + 1, rp - lp - 1);
-        const std::string comp_t(GetCallArg8A(args, 0));
-        const std::string cb_t(GetCallArg8A(args, 1));
+        const std::string comp_t(GetCallArg(args, 0));
+        const std::string cb_t(GetCallArg(args, 1));
         if (!comp_t.empty() && !cb_t.empty()) {
           if (auto it = cls_map.find(comp_t); it != cls_map.end()) {
             const std::string_view cbody =
@@ -509,12 +302,12 @@ void RunUvmComponentsRules(LintContext& ctx) {
       }
       const std::string orig(masked.substr(ob, pos - ob));
       const size_t lp = pos + 28;
-      const size_t rp = FindMatchingParen8A(masked, lp);
+      const size_t rp = FindMatchingParen(masked, lp);
       if (!orig.empty() && rp != std::string_view::npos) {
-        const std::string_view arg = Trim8A(masked.substr(lp + 1, rp - lp - 1));
+        const std::string_view arg = Trim(masked.substr(lp + 1, rp - lp - 1));
         const size_t cc = arg.find("::");
         if (cc != std::string_view::npos) {
-          const std::string repl(Trim8A(arg.substr(0, cc)));
+          const std::string repl(Trim(arg.substr(0, cc)));
           if (!repl.empty() && cls_map.contains(orig) && cls_map.contains(repl) &&
               !inherits_from(repl, orig)) {
             const auto [ln, col] = ctx.LineCol(ob);
@@ -538,9 +331,9 @@ void RunUvmComponentsRules(LintContext& ctx) {
       }
       const std::string ty(masked_ks.substr(tb, pos - tb));
       const size_t lp = pos + 17;
-      const size_t rp = FindMatchingParen8A(masked_ks, lp);
+      const size_t rp = FindMatchingParen(masked_ks, lp);
       if (rp != std::string_view::npos && is_uvm_comp(ty)) {
-        const std::string_view parent_arg = GetCallArg8A(masked_ks.substr(lp + 1, rp - lp - 1), 1);
+        const std::string_view parent_arg = GetCallArg(masked_ks.substr(lp + 1, rp - lp - 1), 1);
         if (parent_arg == "null") {
           const auto [ln, col] = ctx.LineCol(tb);
           ctx.Emit(
@@ -562,7 +355,7 @@ void RunUvmComponentsRules(LintContext& ctx) {
     const bool comp = is_uvm_comp(c.name);
     const bool obj = is_uvm_obj(c.name);
     const bool is_test = inherits_from(c.name, "uvm_test");
-    const auto rlist = ScanRoutines8A(cbody_ks);
+    const auto rlist = ScanRoutines(cbody_ks);
     const auto [cls_ln, cls_col] = ctx.LineCol(c.start);
 
     // UVM-FAC-002 (utils macro mismatch), UVM-FAC-003 (missing utils on concrete component),
@@ -642,10 +435,10 @@ void RunUvmComponentsRules(LintContext& ctx) {
           const auto [ln, col] = ctx.LineCol(c.start + hit);
           std::optional<LintFix> fix;
           const size_t open_p = hit + fn.size() - 1;
-          const size_t close_p = FindMatchingParen8A(cbody_ks, open_p);
+          const size_t close_p = FindMatchingParen(cbody_ks, open_p);
           if (close_p != std::string_view::npos) {
             const std::string_view args =
-                Trim8A(ctx.content.substr(c.start + open_p + 1, close_p - open_p - 1));
+                Trim(ctx.content.substr(c.start + open_p + 1, close_p - open_p - 1));
             const std::string msg_expr = args.empty() ? "\"\"" : sv::Format("$sformatf({})", args);
             size_t end_off = close_p + 1;
             if (end_off < cbody_ks.size() && cbody_ks[end_off] == ';') {
@@ -668,11 +461,11 @@ void RunUvmComponentsRules(LintContext& ctx) {
     if (ctx.Enabled("UVM-CMP-013")) {
       size_t rp_pos = 0;
       while ((rp_pos = cbody_ks.find("uvm_report_info(", rp_pos)) != std::string_view::npos) {
-        const size_t close = FindMatchingParen8A(cbody_ks, rp_pos + 15);
+        const size_t close = FindMatchingParen(cbody_ks, rp_pos + 15);
         if (close != std::string_view::npos) {
           const std::string_view args = cbody_ks.substr(rp_pos + 16, close - rp_pos - 16);
-          const std::string_view id_a = GetCallArg8A(args, 0);
-          const std::string_view verb_a = GetCallArg8A(args, 2);
+          const std::string_view id_a = GetCallArg(args, 0);
+          const std::string_view verb_a = GetCallArg(args, 2);
           if ((id_a.find("DEBUG") != std::string_view::npos ||
                id_a.find("DBG") != std::string_view::npos ||
                args.find("Tracing") != std::string_view::npos) &&
@@ -689,7 +482,7 @@ void RunUvmComponentsRules(LintContext& ctx) {
     // UVM-CMP-029: `uvm_monitor` driving virtual interface (`vif.sig =` / `vif.sig <=`).
     if (ctx.Enabled("UVM-CMP-029") && inherits_from(c.name, "uvm_monitor")) {
       for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim8A(cl);
+        const std::string_view t = Trim(cl);
         const size_t vp = t.find("vif.");
         const size_t eq = t.find('=');
         if (vp != std::string_view::npos && eq != std::string_view::npos && vp < eq &&
@@ -705,11 +498,11 @@ void RunUvmComponentsRules(LintContext& ctx) {
     // Collect virtual interface member names for UVM-PHS-013.
     std::unordered_set<std::string> vif_names;
     for (const auto& [cl, _] : SplitLinesWithOffsets(cbody)) {
-      const std::string_view t = Trim8A(cl);
+      const std::string_view t = Trim(cl);
       if (t.starts_with("virtual ") && t.ends_with(';') &&
           FindWord(t, "function") == std::string_view::npos &&
           FindWord(t, "task") == std::string_view::npos) {
-        const std::string_view decl = Trim8A(t.substr(0, t.size() - 1));
+        const std::string_view decl = Trim(t.substr(0, t.size() - 1));
         size_t e = decl.size();
         while (e > 0 && IsIdentChar(decl[e - 1])) {
           --e;
@@ -750,10 +543,10 @@ void RunUvmComponentsRules(LintContext& ctx) {
       // instead of `name` to `super.new(...)`.
       if (ctx.Enabled("UVM-CMP-027") && comp && r.name == "new") {
         if (const size_t sn = rb_ks.find("super.new("); sn != std::string_view::npos) {
-          const size_t close = FindMatchingParen8A(rb_ks, sn + 9);
+          const size_t close = FindMatchingParen(rb_ks, sn + 9);
           if (close != std::string_view::npos) {
             const std::string_view args_sv = rb_ks.substr(sn + 10, close - sn - 10);
-            const std::string_view a0 = GetCallArg8A(args_sv, 0);
+            const std::string_view a0 = GetCallArg(args_sv, 0);
             if (IsStringLiteral8A(a0)) {
               const auto [ln, col] = ctx.LineCol(c.start + r.body_start + sn);
               const size_t a0_abs = c.start + r.body_start + sn + 10 +
@@ -788,7 +581,7 @@ void RunUvmComponentsRules(LintContext& ctx) {
         if (ctx.Enabled("UVM-PHS-001") && sb == std::string_view::npos) {
           size_t ins_off = c.start + r.body_start;
           for (const auto& [bl, boff] : SplitLinesWithOffsets(rb)) {
-            const std::string_view t = Trim8A(bl);
+            const std::string_view t = Trim(bl);
             if (t.empty()) {
               continue;
             }
@@ -808,7 +601,7 @@ void RunUvmComponentsRules(LintContext& ctx) {
         if (ctx.Enabled("UVM-PHS-005") && sb != std::string_view::npos) {
           const std::string_view before = rb.substr(0, sb);
           for (const auto& [bl, _] : SplitLinesWithOffsets(before)) {
-            const std::string_view t = Trim8A(bl);
+            const std::string_view t = Trim(bl);
             if (!t.empty() && t.find('=') != std::string_view::npos && !t.starts_with("int ") &&
                 !t.starts_with("bit ") && !t.starts_with("string ") && !t.starts_with("uvm_")) {
               const auto [ln, col] = ctx.LineCol(c.start + r.body_start + sb);
@@ -834,7 +627,7 @@ void RunUvmComponentsRules(LintContext& ctx) {
         // UVM-PHS-013: driving virtual interface signal inside `build_phase`.
         if (ctx.Enabled("UVM-PHS-013") && !vif_names.empty()) {
           for (const auto& [bl, boff] : SplitLinesWithOffsets(rb)) {
-            const std::string_view t = Trim8A(bl);
+            const std::string_view t = Trim(bl);
             for (const std::string& vn : vif_names) {
               const size_t hit = t.find(vn + ".");
               const size_t eq = t.find('=');
@@ -855,7 +648,7 @@ void RunUvmComponentsRules(LintContext& ctx) {
       // UVM-PHS-002 & UVM-PHS-008: time-consuming `#` / `@(` / `wait(` inside function phase.
       if (comp && IsFuncPhase8A(r.name)) {
         for (const auto& [bl, boff] : SplitLinesWithOffsets(rb)) {
-          const std::string_view t = Trim8A(bl);
+          const std::string_view t = Trim(bl);
           if (t.starts_with('#') || t.find(" #") != std::string_view::npos || t.starts_with("@(") ||
               t.starts_with("wait(")) {
             const auto [ln, col] = ctx.LineCol(c.start + r.body_start + boff);
@@ -885,7 +678,7 @@ void RunUvmComponentsRules(LintContext& ctx) {
       if (ctx.Enabled("UVM-PHS-012") && comp && (IsFuncPhase8A(r.name) || IsTaskPhase8A(r.name))) {
         size_t sp = 0;
         while ((sp = rb.find("super.", sp)) != std::string_view::npos) {
-          const std::string called = ReadIdent8A(rb, sp + 6);
+          const std::string called = ReadIdent(rb, sp + 6);
           if (!called.empty() && called != r.name &&
               (IsFuncPhase8A(called) || IsTaskPhase8A(called))) {
             const auto [ln, col] = ctx.LineCol(c.start + r.body_start + sp);
@@ -910,7 +703,7 @@ void RunUvmComponentsRules(LintContext& ctx) {
       if (ctx.Enabled("UVM-CFG-013") && r.name == "run_phase") {
         int loop_d = 0;
         for (const auto& [bl, boff] : SplitLinesWithOffsets(rb)) {
-          const std::string_view t = Trim8A(bl);
+          const std::string_view t = Trim(bl);
           if (t.starts_with("for ") || t.starts_with("for(") || t.starts_with("while") ||
               t.starts_with("forever") || t.starts_with("repeat")) {
             if (t.find("begin") != std::string_view::npos) {
@@ -953,7 +746,7 @@ void RunUvmComponentsRules(LintContext& ctx) {
         if (ctx.Enabled("UVM-OBJ-002")) {
           int loop_d = 0;
           for (const auto& [bl, boff] : SplitLinesWithOffsets(rb)) {
-            const std::string_view t = Trim8A(bl);
+            const std::string_view t = Trim(bl);
             if (t.starts_with("for ") || t.starts_with("for(") || t.starts_with("while") ||
                 t.starts_with("forever") || t.starts_with("repeat") || t.starts_with("foreach")) {
               if (t.find("begin") != std::string_view::npos) {
@@ -984,7 +777,7 @@ void RunUvmComponentsRules(LintContext& ctx) {
           } else if (has_raise && has_drop) {
             bool raised = false;
             for (const auto& [bl, boff] : SplitLinesWithOffsets(rb)) {
-              const std::string_view t = Trim8A(bl);
+              const std::string_view t = Trim(bl);
               if (t.find("raise_objection") != std::string_view::npos) {
                 raised = true;
               } else if (t.find("drop_objection") != std::string_view::npos) {
@@ -1021,10 +814,10 @@ void RunUvmComponentsRules(LintContext& ctx) {
             size_t op = 0;
             while ((op = rb_ks.find(fn, op)) != std::string_view::npos) {
               const size_t lp = op + fn.size() - 1;
-              const size_t rp = FindMatchingParen8A(rb_ks, lp);
+              const size_t rp = FindMatchingParen(rb_ks, lp);
               if (rp != std::string_view::npos) {
                 const std::string_view args = rb_ks.substr(lp + 1, rp - lp - 1);
-                const std::string_view desc = GetCallArg8A(args, 1);
+                const std::string_view desc = GetCallArg(args, 1);
                 if (desc.empty() || desc == "\"\"") {
                   const auto [ln, col] = ctx.LineCol(c.start + r.body_start + op + 1);
                   ctx.Emit("UVM-OBJ-005", LintSeverity::kInfo, ln, col,

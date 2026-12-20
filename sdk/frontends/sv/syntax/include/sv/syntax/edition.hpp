@@ -1,28 +1,27 @@
-// =============================================================================
-// sv/syntax/edition.hpp — Table-Driven IEEE 1364/1800 Edition Policy & Features
-// =============================================================================
-//
-// DESIGN PATTERN ARCHITECTURE
-// ---------------------------
-// Supporting IEEE 1364-1995 through IEEE 1800-2023 while allowing any older
-// edition to be disabled cleanly (at compile time OR at runtime) uses three
-// cooperating clean-room patterns:
-//
-//   1. Declarative Descriptor Table + Composable Delta Bitmasks (Flyweight):
-//      Every edition is described once in `EditionDescriptor` with composable
-//      keyword-group bitmasks (`KeywordGroupMask`) and 64-bit capability masks
-//      (`LrmFeatureMask`). No lexer, preprocessor, parser, or elaboration file
-//      duplicates keyword sets or hardcodes ad-hoc version arithmetic.
-//   2. Value-Type Strategy / Policy Object (`EditionPolicy`):
-//      Passed cleanly across Preprocessor, Lexer, Parser, and Sema with zero
-//      virtual dispatch (`-fno-exceptions -fno-rtti` safe). Retiring older
-//      editions at runtime is a single call (`EditionPolicy::MinEdition(...)`,
-//      `EditionPolicy::Only(...)`, or `policy.Disable(...)`).
-//   3. Compile-Time Floor Stripping (`SV_MIN_IEEE_EDITION`):
-//      Setting `-DSVLANG_MIN_IEEE_EDITION=2012` (or `2005`, `2009`, `2017`,
-//      `2023`) enforces a monotonic compile-time floor via `if constexpr` so
-//      disabled legacy editions cannot be re-enabled at runtime.
-// =============================================================================
+/// @file
+/// @brief Table-Driven IEEE 1364/1800 Edition Policy & Features
+///
+///
+/// DESIGN PATTERN ARCHITECTURE
+/// ---------------------------
+/// Supporting IEEE 1364-1995 through IEEE 1800-2023 while allowing any older
+/// edition to be disabled cleanly (at compile time OR at runtime) uses three
+/// cooperating clean-room patterns:
+///
+///   1. Declarative Descriptor Table + Composable Delta Bitmasks (Flyweight):
+///      Every edition is described once in `EditionDescriptor` with composable
+///      keyword-group bitmasks (`KeywordGroupMask`) and 64-bit capability masks
+///      (`LrmFeatureMask`). No lexer, preprocessor, parser, or elaboration file
+///      duplicates keyword sets or hardcodes ad-hoc version arithmetic.
+///   2. Value-Type Strategy / Policy Object (`EditionPolicy`):
+///      Passed cleanly across Preprocessor, Lexer, Parser, and Sema with zero
+///      virtual dispatch (`-fno-exceptions -fno-rtti` safe). Retiring older
+///      editions at runtime is a single call (`EditionPolicy::MinEdition(...)`,
+///      `EditionPolicy::Only(...)`, or `policy.Disable(...)`).
+///   3. Compile-Time Floor Stripping (`SV_MIN_IEEE_EDITION`):
+///      Setting `-DSVLANG_MIN_IEEE_EDITION=2012` (or `2005`, `2009`, `2017`,
+///      `2023`) enforces a monotonic compile-time floor via `if constexpr` so
+///      disabled legacy editions cannot be re-enabled at runtime.
 
 #pragma once
 
@@ -31,6 +30,7 @@
 #include <string_view>
 
 #ifndef SV_MIN_IEEE_EDITION
+/// Preprocessor macro `SV_MIN_IEEE_EDITION`.
 #define SV_MIN_IEEE_EDITION 1364
 #endif
 
@@ -169,8 +169,10 @@ enum class KeywordGroup : uint8_t {
   kSv1800_2012 = 1u << 6u,
 };
 
+/// Type alias `KeywordGroupMask`.
 using KeywordGroupMask = uint16_t;
 
+/// Bit.
 [[nodiscard]] constexpr KeywordGroupMask Bit(KeywordGroup g) noexcept {
   return static_cast<KeywordGroupMask>(g);
 }
@@ -213,20 +215,29 @@ enum class LrmFeature : uint32_t {
   kSv2023TypeOperatorExpr = uint32_t{1} << 27u,
 };
 
+/// Type alias `LrmFeatureMask`.
 using LrmFeatureMask = uint64_t;
 
+/// Feature bit.
 [[nodiscard]] constexpr LrmFeatureMask FeatureBit(LrmFeature f) noexcept {
   return static_cast<LrmFeatureMask>(f);
 }
 
 /// Static flyweight descriptor for a single IEEE edition.
 struct EditionDescriptor {
+  /// Edition.
   LrmEdition edition = LrmEdition::kSv2023;
+  /// Floor bucket.
   uint16_t floor_bucket = 2023;
+  /// Canonical name.
   std::string_view canonical_name = "IEEE 1800-2023";
+  /// Specifier.
   std::string_view specifier = "1800-2023";
+  /// Keyword groups.
   KeywordGroupMask keyword_groups = 0;
+  /// Features.
   LrmFeatureMask features = 0;
+  /// Deprecated features.
   LrmFeatureMask deprecated_features = 0;
 };
 
@@ -284,6 +295,7 @@ struct EditionDescriptor {
 /// Bitmask over `LrmEditionOrdinal(edition)` for O(1) edition policy evaluation.
 using EditionMask = uint16_t;
 
+/// Edition bit.
 [[nodiscard]] constexpr EditionMask EditionBit(LrmEdition edition) noexcept {
   return static_cast<EditionMask>(1u << LrmEditionOrdinal(edition));
 }
@@ -291,10 +303,14 @@ using EditionMask = uint16_t;
 /// Pluggable Strategy/Policy governing which IEEE 1364/1800 editions and legacy features are
 /// enabled at compile time (`SV_MIN_IEEE_EDITION`) and runtime.
 struct EditionPolicy {
+  /// Constant `kCompileTimeMinBucket` (compile time min bucket).
   static constexpr uint16_t kCompileTimeMinBucket = static_cast<uint16_t>(SV_MIN_IEEE_EDITION);
 
+  /// Enabled editions.
   EditionMask enabled_editions = CompileTimeEnabledMask();
+  /// Default edition.
   LrmEdition default_edition = LrmEdition::kSv2023;
+  /// Disabled features.
   LrmFeatureMask disabled_features = 0;
 
   /// Compile-time minimum enabled edition enforced by `SV_MIN_IEEE_EDITION`.
@@ -411,6 +427,7 @@ struct EditionPolicy {
     return IsKeywordInEdition(active_edition, word);
   }
 
+  /// Equality comparison operator.
   constexpr bool operator==(const EditionPolicy&) const noexcept = default;
 };
 

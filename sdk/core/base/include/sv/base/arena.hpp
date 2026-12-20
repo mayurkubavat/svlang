@@ -1,16 +1,15 @@
-// =============================================================================
-// sv/base/arena.hpp — Contiguous Bump-Pointer Arena for Compiler AST & IR
-// =============================================================================
-//
-// `sv::Arena` allocates fixed-minimum 4 MiB slabs (or larger slabs for
-// oversized allocations) and hands out aligned slices in O(1) via a single
-// pointer bump. Only trivially destructible types are allowed via `Alloc<T>`
-// (enforced by a C++20 `requires` constraint), guaranteeing O(1) teardown when
-// the `Arena` is destroyed or `Reset()`.
-//
-// Thread-safety: NOT thread-safe for concurrent writes. Each parser worker owns
-// its own `Arena`; frozen arenas are safe for lock-free concurrent reads.
-// =============================================================================
+/// @file
+/// @brief Contiguous Bump-Pointer Arena for Compiler AST & IR
+///
+///
+/// `sv::Arena` allocates fixed-minimum 4 MiB slabs (or larger slabs for
+/// oversized allocations) and hands out aligned slices in O(1) via a single
+/// pointer bump. Only trivially destructible types are allowed via `Alloc<T>`
+/// (enforced by a C++20 `requires` constraint), guaranteeing O(1) teardown when
+/// the `Arena` is destroyed or `Reset()`.
+///
+/// Thread-safety: NOT thread-safe for concurrent writes. Each parser worker owns
+/// its own `Arena`; frozen arenas are safe for lock-free concurrent reads.
 
 #pragma once
 
@@ -28,14 +27,18 @@ namespace sv {
 /// Monotonic bump-pointer allocator for trivially destructible AST/IR nodes.
 class Arena {
  public:
+  /// Constant `kDefaultChunkBytes` (default chunk bytes).
   static constexpr size_t kDefaultChunkBytes = size_t{4} * 1024u * 1024u;  // 4 MiB slabs.
 
+  /// Constructs a `Arena` instance.
   explicit Arena(size_t chunk_bytes = kDefaultChunkBytes) noexcept;
   ~Arena() = default;
 
   Arena(const Arena&) = delete;
   Arena& operator=(const Arena&) = delete;
+  /// Default constructor for `Arena`.
   Arena(Arena&&) noexcept = default;
+  /// Overloaded `=` operator.
   Arena& operator=(Arena&&) noexcept = default;
 
   /// Allocates `bytes` aligned to `alignment` (must be a power of two).

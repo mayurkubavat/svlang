@@ -1,3 +1,8 @@
+/// @file
+/// @brief Correctness and concurrency static lint rules (`SVL-COR-*`, `SVL-CON-*`).
+///
+/// Invariant: uses shared scanners from `lint_scanners.cpp`.
+
 // Copyright 2026 svlang contributors
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -23,198 +28,6 @@
 namespace sv::lint::detail {
 
 namespace {
-
-std::string_view Trim5(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) {
-    ++i;
-  }
-  s = s.substr(i);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string_view TrimAll5(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
-    ++i;
-  }
-  s = s.substr(i);
-  while (!s.empty() &&
-         (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string ReadIdent5(std::string_view s, size_t pos) {
-  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) {
-    ++pos;
-  }
-  const size_t st = pos;
-  while (pos < s.size() && IsIdentChar(s[pos])) {
-    ++pos;
-  }
-  return std::string(s.substr(st, pos - st));
-}
-
-size_t FindMatchingParen5(std::string_view s, size_t lp) noexcept {
-  if (lp >= s.size() || s[lp] != '(') {
-    return std::string_view::npos;
-  }
-  int depth = 0;
-  for (size_t i = lp; i < s.size(); ++i) {
-    if (s[i] == '(') {
-      ++depth;
-    } else if (s[i] == ')') {
-      --depth;
-      if (depth == 0) {
-        return i;
-      }
-    }
-  }
-  return std::string_view::npos;
-}
-
-std::string CollapseWs5(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  bool prev_sp = true;
-  for (const char c : s) {
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-      if (!prev_sp) {
-        out.push_back(' ');
-        prev_sp = true;
-      }
-    } else {
-      out.push_back(c);
-      prev_sp = false;
-    }
-  }
-  if (!out.empty() && out.back() == ' ') {
-    out.pop_back();
-  }
-  return out;
-}
-
-struct RoutineSpan5 {
-  bool is_func = false;
-  bool is_automatic = false;
-  bool is_extern = false;
-  std::string ret_type;
-  std::string name;
-  std::string params_raw;
-  size_t header_start = 0;
-  size_t body_start = 0;
-  size_t body_end = 0;
-};
-
-std::vector<RoutineSpan5> ScanRoutines5(std::string_view masked) {
-  std::vector<RoutineSpan5> out;
-  size_t pos = 0;
-  while (pos < masked.size()) {
-    const size_t pf = FindWord(masked, "function", pos);
-    const size_t pt = FindWord(masked, "task", pos);
-    const size_t st = std::min(pf, pt);
-    if (st == std::string_view::npos) {
-      break;
-    }
-    const bool is_fn = (st == pf);
-    const size_t ls = masked.rfind('\n', st);
-    const std::string_view pre = masked.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                                               st - (ls == std::string_view::npos ? 0 : ls + 1));
-    const size_t semi = masked.find(';', st);
-    if (semi == std::string_view::npos) {
-      break;
-    }
-    const bool is_ext = (FindWord(pre, "extern") != std::string_view::npos ||
-                         FindWord(pre, "pure") != std::string_view::npos ||
-                         FindWord(pre, "import") != std::string_view::npos);
-    if (is_ext) {
-      pos = semi + 1;
-      continue;
-    }
-    const size_t en = FindWord(masked, is_fn ? "endfunction" : "endtask", semi + 1);
-    if (en == std::string_view::npos) {
-      pos = semi + 1;
-      continue;
-    }
-    RoutineSpan5 r;
-    r.is_func = is_fn;
-    r.header_start = st;
-    r.body_start = semi + 1;
-    r.body_end = en;
-    const std::string_view hdr = masked.substr(st + (is_fn ? 8 : 4), semi - st - (is_fn ? 8 : 4));
-    r.is_automatic = (FindWord(hdr, "automatic") != std::string_view::npos);
-    const size_t lp = hdr.find('(');
-    const size_t rp =
-        (lp != std::string_view::npos) ? FindMatchingParen5(hdr, lp) : std::string_view::npos;
-    if (lp != std::string_view::npos && rp != std::string_view::npos) {
-      r.params_raw = std::string(hdr.substr(lp + 1, rp - lp - 1));
-      size_t e = lp;
-      while (e > 0 && !IsIdentChar(hdr[e - 1])) {
-        --e;
-      }
-      size_t b = e;
-      while (b > 0 && IsIdentChar(hdr[b - 1])) {
-        --b;
-      }
-      r.name = std::string(hdr.substr(b, e - b));
-      r.ret_type = CollapseWs5(hdr.substr(0, b));
-    } else {
-      const std::string_view th = Trim5(hdr);
-      size_t e = th.size();
-      while (e > 0 && IsIdentChar(th[e - 1])) {
-        --e;
-      }
-      r.name = std::string(th.substr(e));
-      r.ret_type = CollapseWs5(th.substr(0, e));
-    }
-    out.push_back(std::move(r));
-    pos = en + (is_fn ? 11 : 7);
-  }
-  return out;
-}
-
-struct ClassSpan5 {
-  std::string name;
-  std::string base;
-  size_t start = 0;
-  size_t end = 0;
-};
-
-std::vector<ClassSpan5> ScanClasses5(std::string_view masked) {
-  std::vector<ClassSpan5> out;
-  size_t pos = 0;
-  while ((pos = FindWord(masked, "class", pos)) != std::string_view::npos) {
-    const size_t ls = masked.rfind('\n', pos);
-    const std::string_view pre = masked.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                                               pos - (ls == std::string_view::npos ? 0 : ls + 1));
-    if (FindWord(pre, "typedef") != std::string_view::npos) {
-      pos += 5;
-      continue;
-    }
-    const size_t semi = masked.find(';', pos);
-    const size_t endc = FindWord(masked, "endclass", pos + 5);
-    if (semi == std::string_view::npos || endc == std::string_view::npos) {
-      pos += 5;
-      continue;
-    }
-    ClassSpan5 c;
-    c.name = ReadIdent5(masked, pos + 5);
-    c.start = pos;
-    c.end = endc;
-    const std::string_view hdr = masked.substr(pos, semi - pos);
-    if (const size_t ex = FindWord(hdr, "extends"); ex != std::string_view::npos) {
-      c.base = ReadIdent5(hdr, ex + 7);
-    }
-    out.push_back(std::move(c));
-    pos = endc + 8;
-  }
-  return out;
-}
 
 // Find matching `end` for a `begin` at `beg_pos`.
 size_t FindMatchingEnd5(std::string_view s, size_t beg_pos) noexcept {
@@ -264,9 +77,8 @@ bool FindMatchingJoin5(std::string_view s, size_t fork_pos, ForkSpan5& out) {
     if (nxt == pf) {
       // Ignore `wait fork` and `disable fork`.
       const size_t ls = s.rfind('\n', pf);
-      const std::string_view pre =
-          Trim5(s.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                         pf - (ls == std::string_view::npos ? 0 : ls + 1)));
+      const std::string_view pre = Trim(s.substr(ls == std::string_view::npos ? 0 : ls + 1,
+                                                 pf - (ls == std::string_view::npos ? 0 : ls + 1)));
       if (!pre.ends_with("wait") && !pre.ends_with("disable")) {
         ++depth;
       }
@@ -295,14 +107,14 @@ bool FindMatchingJoin5(std::string_view s, size_t fork_pos, ForkSpan5& out) {
 }
 
 int64_t TimescaleToFs5(std::string_view tok) noexcept {
-  tok = Trim5(tok);
+  tok = Trim(tok);
   int64_t num = 0;
   size_t i = 0;
   while (i < tok.size() && std::isdigit(static_cast<unsigned char>(tok[i])) != 0) {
     num = (num * 10) + (tok[i] - '0');
     ++i;
   }
-  const std::string_view unit = Trim5(tok.substr(i));
+  const std::string_view unit = Trim(tok.substr(i));
   int64_t mult = 0;
   if (unit == "fs") {
     mult = 1;
@@ -326,8 +138,8 @@ int64_t TimescaleToFs5(std::string_view tok) noexcept {
 void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
                            std::string_view masked_keep_str) {
   const auto lines = SplitLinesWithOffsets(masked);
-  const auto routines = ScanRoutines5(masked);
-  const auto classes = ScanClasses5(masked);
+  const auto routines = ScanRoutines(masked);
+  const auto classes = ScanClasses(masked);
 
   // SVL-COR-001 (tautological member compare) & SVL-COR-004 (simple self comparison).
   if (ctx.Enabled("SVL-COR-001") || ctx.Enabled("SVL-COR-004")) {
@@ -384,11 +196,11 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
   // SVL-COR-002: non-short-circuit bitwise `&` / `|` combining relational comparisons in condition.
   if (ctx.Enabled("SVL-COR-002")) {
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim5(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       if (t.starts_with("if") || t.starts_with("while") || t.starts_with("else if")) {
         const size_t lp = t.find('(');
         const size_t rp =
-            (lp != std::string_view::npos) ? FindMatchingParen5(t, lp) : std::string_view::npos;
+            (lp != std::string_view::npos) ? FindMatchingParen(t, lp) : std::string_view::npos;
         if (lp != std::string_view::npos && rp != std::string_view::npos) {
           const std::string_view cond = t.substr(lp + 1, rp - lp - 1);
           for (size_t k = 1; k + 1 < cond.size(); ++k) {
@@ -424,7 +236,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
   // SVL-COR-003 (assignment in condition) & SVL-COR-006 (embedded assignment sub-expression).
   if (ctx.Enabled("SVL-COR-003") || ctx.Enabled("SVL-COR-006")) {
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim5(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       if (t.starts_with("for ") || t.starts_with("for(") || t.starts_with("function ") ||
           t.starts_with("task ")) {
         continue;
@@ -433,9 +245,9 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
       if (ctx.Enabled("SVL-COR-006")) {
         size_t p = 0;
         while ((p = t.find('(', p)) != std::string_view::npos) {
-          const size_t rp = FindMatchingParen5(t, p);
+          const size_t rp = FindMatchingParen(t, p);
           if (rp != std::string_view::npos) {
-            const std::string_view inner = Trim5(t.substr(p + 1, rp - p - 1));
+            const std::string_view inner = Trim(t.substr(p + 1, rp - p - 1));
             bool is_single_assign = false;
             for (size_t k = 1; k + 1 < inner.size(); ++k) {
               if (inner[k] == '=' && inner[k - 1] != '=' && inner[k - 1] != '!' &&
@@ -447,7 +259,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
             if (is_single_assign) {
               // Must be nested inside a larger expression (preceded by `(` or `=` or followed by
               // an operator).
-              const std::string_view after = Trim5(t.substr(rp + 1));
+              const std::string_view after = Trim(t.substr(rp + 1));
               const bool nested =
                   (p > 0 &&
                    (t[p - 1] == '(' || t.substr(0, p).find('=') != std::string_view::npos)) ||
@@ -470,9 +282,9 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
           (t.starts_with("if") || t.starts_with("else if") || t.starts_with("while"))) {
         const size_t lp = t.find('(');
         const size_t rp =
-            (lp != std::string_view::npos) ? FindMatchingParen5(t, lp) : std::string_view::npos;
+            (lp != std::string_view::npos) ? FindMatchingParen(t, lp) : std::string_view::npos;
         if (lp != std::string_view::npos && rp != std::string_view::npos) {
-          const std::string_view cond = Trim5(t.substr(lp + 1, rp - lp - 1));
+          const std::string_view cond = Trim(t.substr(lp + 1, rp - lp - 1));
           int pdepth = 0;
           for (size_t k = 1; k + 1 < cond.size(); ++k) {
             if (cond[k] == '(') {
@@ -502,7 +314,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
     while ((pos = FindWord(masked, "for", pos)) != std::string_view::npos) {
       const size_t lp = masked.find('(', pos + 3);
       const size_t rp =
-          (lp != std::string_view::npos) ? FindMatchingParen5(masked, lp) : std::string_view::npos;
+          (lp != std::string_view::npos) ? FindMatchingParen(masked, lp) : std::string_view::npos;
       if (lp != std::string_view::npos && rp != std::string_view::npos && lp < pos + 8) {
         const std::string_view hdr = masked.substr(lp + 1, rp - lp - 1);
         const size_t eq = hdr.find('=');
@@ -585,7 +397,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
         if (ep == std::string_view::npos) {
           break;
         }
-        const std::string norm = CollapseWs5(cbody.substr(bp + 5, ep - bp - 5));
+        const std::string norm = CollapseWs(cbody.substr(bp + 5, ep - bp - 5));
         if (norm.size() >= 12 && !seen_arms.insert(norm).second) {
           const auto [ln, col] = ctx.LineCol(pos + bp);
           ctx.Emit("SVL-COR-008", LintSeverity::kWarning, ln, col, 5,
@@ -598,7 +410,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
     // (b) Check `if (...) begin ... end else begin ... end` with >= 2 statements.
     pos = 0;
     while ((pos = FindWord(masked_keep_str, "else", pos)) != std::string_view::npos) {
-      const std::string_view after = TrimAll5(masked_keep_str.substr(pos + 4));
+      const std::string_view after = TrimAll(masked_keep_str.substr(pos + 4));
       if (after.starts_with("begin") && (after.size() == 5 || !IsIdentChar(after[5]))) {
         const size_t eb = FindWord(masked_keep_str, "begin", pos + 4);
         const size_t ee = (eb != std::string_view::npos) ? FindMatchingEnd5(masked_keep_str, eb)
@@ -613,8 +425,8 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
           // Walk backwards to matching `begin`.
           size_t tb = masked_keep_str.rfind("begin", pe - 3);
           if (tb != std::string_view::npos) {
-            const std::string then_b = CollapseWs5(masked_keep_str.substr(tb + 5, pe - 3 - tb - 5));
-            const std::string else_b = CollapseWs5(masked_keep_str.substr(eb + 5, ee - eb - 5));
+            const std::string then_b = CollapseWs(masked_keep_str.substr(tb + 5, pe - 3 - tb - 5));
+            const std::string else_b = CollapseWs(masked_keep_str.substr(eb + 5, ee - eb - 5));
             const auto semis = std::ranges::count(then_b, ';');
             if (semis >= 2 && then_b == else_b) {
               const auto [ln, col] = ctx.LineCol(pos);
@@ -632,13 +444,13 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
   if (ctx.Enabled("SVL-COR-009")) {
     std::unordered_set<std::string> chain_conds;
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim5(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       if (t.starts_with("else if")) {
         const size_t lp = t.find('(');
         const size_t rp =
-            (lp != std::string_view::npos) ? FindMatchingParen5(t, lp) : std::string_view::npos;
+            (lp != std::string_view::npos) ? FindMatchingParen(t, lp) : std::string_view::npos;
         if (lp != std::string_view::npos && rp != std::string_view::npos) {
-          const std::string cond = CollapseWs5(t.substr(lp + 1, rp - lp - 1));
+          const std::string cond = CollapseWs(t.substr(lp + 1, rp - lp - 1));
           if (cond.find("$urandom") == std::string::npos &&
               cond.find("$random") == std::string::npos && !chain_conds.insert(cond).second) {
             ctx.Emit("SVL-COR-009", LintSeverity::kError, static_cast<uint32_t>(i + 1),
@@ -650,9 +462,9 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
         chain_conds.clear();
         const size_t lp = t.find('(');
         const size_t rp =
-            (lp != std::string_view::npos) ? FindMatchingParen5(t, lp) : std::string_view::npos;
+            (lp != std::string_view::npos) ? FindMatchingParen(t, lp) : std::string_view::npos;
         if (lp != std::string_view::npos && rp != std::string_view::npos) {
-          const std::string cond = CollapseWs5(t.substr(lp + 1, rp - lp - 1));
+          const std::string cond = CollapseWs(t.substr(lp + 1, rp - lp - 1));
           if (cond.find("$urandom") == std::string::npos &&
               cond.find("$random") == std::string::npos) {
             chain_conds.insert(cond);
@@ -667,17 +479,17 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
   // SVL-COR-010: unqualified self-assignment `x = x;` (skip `this.x = x;`).
   if (ctx.Enabled("SVL-COR-010")) {
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim5(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       const size_t eq = t.find('=');
       if (eq == std::string_view::npos || (eq + 1 < t.size() && t[eq + 1] == '=') ||
           (eq > 0 && (t[eq - 1] == '!' || t[eq - 1] == '<' || t[eq - 1] == '>'))) {
         continue;
       }
-      const std::string_view lhs = Trim5(t.substr(0, eq));
-      std::string_view rhs = Trim5(t.substr(eq + 1));
+      const std::string_view lhs = Trim(t.substr(0, eq));
+      std::string_view rhs = Trim(t.substr(eq + 1));
       if (rhs.ends_with(';')) {
         rhs.remove_suffix(1);
-        rhs = Trim5(rhs);
+        rhs = Trim(rhs);
       }
       if (!lhs.empty() && lhs == rhs && lhs.find('.') == std::string_view::npos &&
           lhs.find(' ') == std::string_view::npos && std::ranges::all_of(lhs, IsIdentChar)) {
@@ -714,17 +526,17 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
           // Check `fieldA = obj.fieldB` and `fieldA == obj.fieldB`.
           size_t dp = 0;
           while ((dp = rl.find('.', dp)) != std::string_view::npos) {
-            const std::string rhs_f = ReadIdent5(rl, dp + 1);
+            const std::string rhs_f = ReadIdent(rl, dp + 1);
             if (field_set.contains(rhs_f)) {
               // Walk left across `obj` and `=` / `==` to find LHS field.
               size_t ob = dp;
               while (ob > 0 && IsIdentChar(rl[ob - 1])) {
                 --ob;
               }
-              const std::string_view before_obj = Trim5(rl.substr(0, ob));
+              const std::string_view before_obj = Trim(rl.substr(0, ob));
               if (before_obj.ends_with("==") || before_obj.ends_with('=')) {
                 const size_t oplen = before_obj.ends_with("==") ? 2u : 1u;
-                std::string_view lhs_part = Trim5(before_obj.substr(0, before_obj.size() - oplen));
+                std::string_view lhs_part = Trim(before_obj.substr(0, before_obj.size() - oplen));
                 size_t le = lhs_part.size();
                 size_t lb = le;
                 while (lb > 0 && IsIdentChar(lhs_part[lb - 1])) {
@@ -751,10 +563,10 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
   if (ctx.Enabled("SVL-COR-012") || ctx.Enabled("SVL-COR-013")) {
     std::unordered_set<std::string> real_vars;
     for (const auto& [ln, _] : lines) {
-      const std::string_view t = Trim5(ln);
+      const std::string_view t = Trim(ln);
       if (t.starts_with("real ") || t.starts_with("shortreal ")) {
         const size_t sp = t.find(' ');
-        const std::string v = ReadIdent5(t, sp + 1);
+        const std::string v = ReadIdent(t, sp + 1);
         if (!v.empty()) {
           real_vars.insert(v);
         }
@@ -764,7 +576,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
     for (const auto& r : routines) {
       size_t p = 0;
       while ((p = FindWord(r.params_raw, "real", p)) != std::string_view::npos) {
-        const std::string v = ReadIdent5(r.params_raw, p + 4);
+        const std::string v = ReadIdent(r.params_raw, p + 4);
         if (!v.empty()) {
           real_vars.insert(v);
         }
@@ -774,7 +586,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
       const auto rlines = SplitLinesWithOffsets(rbody);
       const bool ret_real = (r.ret_type == "real" || r.ret_type == "shortreal");
       for (const auto& [rl, off] : rlines) {
-        const std::string_view t = Trim5(rl);
+        const std::string_view t = Trim(rl);
         // SVL-COR-012: `<real_var> = a / b;` or `return a / b;` in real function.
         if (ctx.Enabled("SVL-COR-012")) {
           const size_t sl = t.find(" / ");
@@ -784,7 +596,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
             if (!to_real) {
               const size_t eq = t.find('=');
               if (eq != std::string_view::npos && eq < sl) {
-                const std::string lhs(Trim5(t.substr(0, eq)));
+                const std::string lhs(Trim(t.substr(0, eq)));
                 to_real = real_vars.contains(lhs);
               }
             }
@@ -809,8 +621,8 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
                 --lb;
               }
               const std::string lhs(t.substr(lb, le - lb));
-              const std::string_view rhs_raw = Trim5(t.substr(op_pos + 2));
-              const std::string rhs = ReadIdent5(rhs_raw, 0);
+              const std::string_view rhs_raw = Trim(t.substr(op_pos + 2));
+              const std::string rhs = ReadIdent(rhs_raw, 0);
               const bool rhs_zero = (rhs_raw.starts_with("0.0") || rhs_raw.starts_with("0;") ||
                                      rhs_raw.starts_with("0)"));
               if (!rhs_zero && (real_vars.contains(lhs) || real_vars.contains(rhs))) {
@@ -838,9 +650,9 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
       while (p < pr.size()) {
         const size_t cm = pr.find(',', p);
         std::string_view seg =
-            Trim5(cm == std::string_view::npos ? pr.substr(p) : pr.substr(p, cm - p));
+            Trim(cm == std::string_view::npos ? pr.substr(p) : pr.substr(p, cm - p));
         if (const size_t eq = seg.find('='); eq != std::string_view::npos) {
-          seg = Trim5(seg.substr(0, eq));
+          seg = Trim(seg.substr(0, eq));
         }
         size_t e = seg.size();
         while (e > 0 && IsIdentChar(seg[e - 1])) {
@@ -861,7 +673,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
       size_t pos = 0;
       while ((pos = masked.find(call_pat, pos)) != std::string_view::npos) {
         const size_t lp = pos + call_pat.size() - 1;
-        const size_t rp = FindMatchingParen5(masked, lp);
+        const size_t rp = FindMatchingParen(masked, lp);
         if (rp != std::string_view::npos) {
           const std::string_view alist = masked.substr(lp + 1, rp - lp - 1);
           if (alist.find('.') == std::string_view::npos) {  // Skip named args `.a(x)`.
@@ -870,7 +682,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
             while (p < alist.size()) {
               const size_t cm = alist.find(',', p);
               actuals.emplace_back(
-                  Trim5(cm == std::string_view::npos ? alist.substr(p) : alist.substr(p, cm - p)));
+                  Trim(cm == std::string_view::npos ? alist.substr(p) : alist.substr(p, cm - p)));
               if (cm == std::string_view::npos) {
                 break;
               }
@@ -910,8 +722,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
           FindWord(r.ret_type, "void") != std::string_view::npos) {
         continue;
       }
-      const std::string_view body =
-          TrimAll5(masked.substr(r.body_start, r.body_end - r.body_start));
+      const std::string_view body = TrimAll(masked.substr(r.body_start, r.body_end - r.body_start));
       if (body.empty() || FindWord(body, "return") == std::string_view::npos) {
         continue;
       }
@@ -938,23 +749,23 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
       const std::string_view body = masked.substr(r.body_start, r.body_end - r.body_start);
       const auto rlines = SplitLinesWithOffsets(body);
       for (size_t i = 0; i < rlines.size(); ++i) {
-        const std::string_view t = Trim5(rlines[i].first);
+        const std::string_view t = Trim(rlines[i].first);
         if (t.find('=') != std::string_view::npos || t.find('[') != std::string_view::npos ||
             !t.ends_with(';')) {
           continue;
         }
         for (const std::string_view ty : {"int ", "bit ", "logic ", "byte ", "real "}) {
           if (t.starts_with(ty)) {
-            std::string v = ReadIdent5(t, ty.size());
+            std::string v = ReadIdent(t, ty.size());
             if (v == "unsigned" || v == "signed") {
-              v = ReadIdent5(t, ty.size() + v.size() + 1);
+              v = ReadIdent(t, ty.size() + v.size() + 1);
             }
             if (v.empty()) {
               continue;
             }
             // Inspect first subsequent line mentioning `v`.
             for (size_t j = i + 1; j < rlines.size(); ++j) {
-              const std::string_view nt = Trim5(rlines[j].first);
+              const std::string_view nt = Trim(rlines[j].first);
               if (FindWord(nt, v) == std::string_view::npos) {
                 continue;
               }
@@ -968,7 +779,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
                 if (vpos == std::string_view::npos) {
                   return false;
                 }
-                const std::string_view after = Trim5(nt.substr(vpos + v.size()));
+                const std::string_view after = Trim(nt.substr(vpos + v.size()));
                 if (after.starts_with(".randomize")) {
                   return true;
                 }
@@ -1048,7 +859,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
       while (p < pr.size()) {
         const size_t cm = pr.find(',', p);
         const std::string_view seg =
-            Trim5(cm == std::string_view::npos ? pr.substr(p) : pr.substr(p, cm - p));
+            Trim(cm == std::string_view::npos ? pr.substr(p) : pr.substr(p, cm - p));
         if (FindWord(seg, "output") != std::string_view::npos) {
           cur_out = true;
         } else if (FindWord(seg, "input") != std::string_view::npos ||
@@ -1100,7 +911,7 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
       const std::string_view body = masked.substr(r.body_start, r.body_end - r.body_start);
       const auto rlines = SplitLinesWithOffsets(body);
       for (const auto& [rl, off] : rlines) {
-        const std::string_view t = Trim5(rl);
+        const std::string_view t = Trim(rl);
         if (const size_t nba = t.find("<=");
             nba != std::string_view::npos && FindWord(t, "if") == std::string_view::npos &&
             FindWord(t, "while") == std::string_view::npos &&
@@ -1124,9 +935,9 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
   if (ctx.Enabled("SVL-COR-026")) {
     const auto raw_lines = SplitLinesWithOffsets(ctx.content);
     for (size_t i = 0; i < raw_lines.size(); ++i) {
-      const std::string_view t = Trim5(raw_lines[i].first);
+      const std::string_view t = Trim(raw_lines[i].first);
       if (t.starts_with("`timescale ")) {
-        const std::string_view rest = Trim5(t.substr(11));
+        const std::string_view rest = Trim(t.substr(11));
         const size_t sl = rest.find('/');
         if (sl != std::string_view::npos) {
           const int64_t unit_fs = TimescaleToFs5(rest.substr(0, sl));
@@ -1144,11 +955,11 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
   if (ctx.Enabled("SVL-PRF-014")) {
     std::unordered_set<std::string> assoc_vars;
     for (const auto& [ln, _] : lines) {
-      const std::string_view t = Trim5(ln);
+      const std::string_view t = Trim(ln);
       const size_t lb = t.find('[');
       const size_t rb = (lb != std::string_view::npos) ? t.find(']', lb) : std::string_view::npos;
       if (lb != std::string_view::npos && rb != std::string_view::npos && t.ends_with(';')) {
-        const std::string_view key = Trim5(t.substr(lb + 1, rb - lb - 1));
+        const std::string_view key = Trim(t.substr(lb + 1, rb - lb - 1));
         if (!key.empty() && key != "$" && key.find(':') == std::string_view::npos &&
             std::isdigit(static_cast<unsigned char>(key[0])) == 0 &&
             (key == "int" || key == "string" || key == "bit" || key == "longint" || key == "*")) {
@@ -1180,9 +991,9 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
             const size_t ls = body.rfind('\n', hit);
             const size_t le = body.find('\n', hit);
             const std::string_view lnv =
-                Trim5(body.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                                  (le == std::string_view::npos ? body.size() : le) -
-                                      (ls == std::string_view::npos ? 0 : ls + 1)));
+                Trim(body.substr(ls == std::string_view::npos ? 0 : ls + 1,
+                                 (le == std::string_view::npos ? body.size() : le) -
+                                     (ls == std::string_view::npos ? 0 : ls + 1)));
             const size_t eq = lnv.find(" = ");
             const size_t ah = lnv.find(a + "[");
             const bool pure_write = (eq != std::string_view::npos && ah < eq &&
@@ -1226,14 +1037,14 @@ void CheckCorrectnessRules(LintContext& ctx, std::string_view masked,
 // =============================================================================
 void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
   const auto lines = SplitLinesWithOffsets(masked);
-  const auto routines = ScanRoutines5(masked);
-  const auto classes = ScanClasses5(masked);
+  const auto routines = ScanRoutines(masked);
+  const auto classes = ScanClasses(masked);
 
   // SVL-CON-003: unbounded mailbox instantiation `mb = new();`.
   if (ctx.Enabled("SVL-CON-003")) {
     std::unordered_set<std::string> mboxes;
     for (const auto& [ln, _] : lines) {
-      const std::string_view t = Trim5(ln);
+      const std::string_view t = Trim(ln);
       if (t.starts_with("mailbox")) {
         size_t semi = t.find(';');
         if (const size_t eq = t.find('='); eq != std::string_view::npos && eq < semi) {
@@ -1268,7 +1079,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
   // SVL-CON-004: `try_get(...)` called as standalone statement ignoring return value.
   if (ctx.Enabled("SVL-CON-004")) {
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim5(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       if (t.find(".try_get(") != std::string_view::npos &&
           FindWord(t, "if") == std::string_view::npos &&
           FindWord(t, "while") == std::string_view::npos && t.find('=') == std::string_view::npos &&
@@ -1289,8 +1100,8 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
       while ((p = FindWord(body, "fork", p)) != std::string_view::npos) {
         const size_t ls = body.rfind('\n', p);
         const std::string_view pre =
-            Trim5(body.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                              p - (ls == std::string_view::npos ? 0 : ls + 1)));
+            Trim(body.substr(ls == std::string_view::npos ? 0 : ls + 1,
+                             p - (ls == std::string_view::npos ? 0 : ls + 1)));
         if (!pre.ends_with("wait") && !pre.ends_with("disable")) {
           has_spawn = true;
           break;
@@ -1317,12 +1128,12 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
   // SVL-CON-007: `wait(var)` inside loop where `var` is never modified anywhere in file.
   if (ctx.Enabled("SVL-CON-007")) {
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim5(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       if (t.starts_with("wait(") || t.starts_with("wait (")) {
         const size_t lp = t.find('(');
-        const size_t rp = FindMatchingParen5(t, lp);
+        const size_t rp = FindMatchingParen(t, lp);
         if (lp != std::string_view::npos && rp != std::string_view::npos) {
-          const std::string_view arg = Trim5(t.substr(lp + 1, rp - lp - 1));
+          const std::string_view arg = Trim(t.substr(lp + 1, rp - lp - 1));
           if (!arg.empty() && std::ranges::all_of(arg, IsIdentChar) &&
               std::isdigit(static_cast<unsigned char>(arg[0])) == 0) {
             const std::string v(arg);
@@ -1344,7 +1155,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
     while ((pos = FindWord(masked, "for", pos)) != std::string_view::npos) {
       const size_t lp = masked.find('(', pos + 3);
       const size_t rp =
-          (lp != std::string_view::npos) ? FindMatchingParen5(masked, lp) : std::string_view::npos;
+          (lp != std::string_view::npos) ? FindMatchingParen(masked, lp) : std::string_view::npos;
       if (lp != std::string_view::npos && rp != std::string_view::npos && lp < pos + 8) {
         const std::string_view hdr = masked.substr(lp + 1, rp - lp - 1);
         const size_t eq = hdr.find('=');
@@ -1370,7 +1181,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
               // Ignore `automatic <type> k = <lvar>;` declarations (parent-thread snapshot copy).
               bool captured = false;
               for (const auto& [fl, _] : SplitLinesWithOffsets(fbody)) {
-                const std::string_view ft = Trim5(fl);
+                const std::string_view ft = Trim(fl);
                 if (ft.starts_with("automatic ")) {
                   continue;
                 }
@@ -1400,7 +1211,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
                           sv::Format("\n{}  automatic int {} = {};", indent, copy_name, lvar),
                   });
                   for (const auto& [fl, foff] : SplitLinesWithOffsets(fbody)) {
-                    const std::string_view ft = Trim5(fl);
+                    const std::string_view ft = Trim(fl);
                     if (ft.starts_with("automatic ")) {
                       continue;
                     }
@@ -1475,7 +1286,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
       const std::string_view body = masked.substr(c.start, c.end - c.start);
       size_t pos = 0;
       while ((pos = FindWord(body, "disable", pos)) != std::string_view::npos) {
-        const std::string tgt = ReadIdent5(body, pos + 7);
+        const std::string tgt = ReadIdent(body, pos + 7);
         if (!tgt.empty() && tgt != "fork") {
           const auto [ln, col] = ctx.LineCol(c.start + pos);
           ctx.Emit("SVL-CON-010", LintSeverity::kError, ln, col,
@@ -1497,7 +1308,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
         continue;
       }
       const std::string_view cbody = masked.substr(c.start, c.end - c.start);
-      for (const auto& r : ScanRoutines5(cbody)) {
+      for (const auto& r : ScanRoutines(cbody)) {
         if (r.is_func || r.name.find("timeout") != std::string::npos) {
           continue;
         }
@@ -1506,7 +1317,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
         const auto rlines = SplitLinesWithOffsets(body);
         int fork_depth = 0;
         for (const auto& [rl, off] : rlines) {
-          const std::string_view t = Trim5(rl);
+          const std::string_view t = Trim(rl);
           if (FindWord(t, "fork") != std::string_view::npos &&
               FindWord(t, "wait") == std::string_view::npos &&
               FindWord(t, "disable") == std::string_view::npos) {
@@ -1552,7 +1363,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
         if (at != std::string_view::npos) {
           const size_t rp = fbody.find(')', at + 2);
           if (rp != std::string_view::npos) {
-            const std::string ev = std::string(Trim5(fbody.substr(at + 2, rp - at - 2)));
+            const std::string ev = std::string(Trim(fbody.substr(at + 2, rp - at - 2)));
             if (!ev.empty() && std::ranges::all_of(ev, IsIdentChar)) {
               const std::string_view after = masked.substr(
                   fsp.join_pos + 9, std::min<size_t>(120, masked.size() - (fsp.join_pos + 9)));
@@ -1577,9 +1388,9 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
   if (ctx.Enabled("SVL-CON-013")) {
     std::unordered_set<std::string> dyn_vars;
     for (const auto& [ln, _] : lines) {
-      const std::string_view t = Trim5(ln);
+      const std::string_view t = Trim(ln);
       if (t.starts_with("string ")) {
-        const std::string v = ReadIdent5(t, 7);
+        const std::string v = ReadIdent(t, 7);
         if (!v.empty()) {
           dyn_vars.insert(v);
         }
@@ -1628,7 +1439,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
       while (p < pr.size()) {
         const size_t cm = pr.find(',', p);
         const std::string_view seg =
-            Trim5(cm == std::string_view::npos ? pr.substr(p) : pr.substr(p, cm - p));
+            Trim(cm == std::string_view::npos ? pr.substr(p) : pr.substr(p, cm - p));
         if (FindWord(seg, "ref") != std::string_view::npos) {
           size_t e = seg.size();
           while (e > 0 && IsIdentChar(seg[e - 1])) {
@@ -1714,7 +1525,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
   // break; end`).
   if (ctx.Enabled("SVL-CON-017")) {
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim5(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       if (t.starts_with("while") && t.find('#') != std::string_view::npos &&
           t.find('@') == std::string_view::npos && t.find("begin") == std::string_view::npos) {
         ctx.Emit("SVL-CON-017", LintSeverity::kWarning, static_cast<uint32_t>(i + 1), 1, 5,
@@ -1763,7 +1574,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
         continue;
       }
       const std::string_view cbody = masked.substr(c.start, c.end - c.start);
-      for (const auto& r : ScanRoutines5(cbody)) {
+      for (const auto& r : ScanRoutines(cbody)) {
         const std::string_view rbody = cbody.substr(r.body_start, r.body_end - r.body_start);
         size_t fp = 0;
         while ((fp = FindWord(rbody, "fork", fp)) != std::string_view::npos) {
@@ -1780,7 +1591,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
                   uint32_t w = 0;
                   size_t p = 0;
                   while ((p = FindWord(s, f, p)) != std::string_view::npos) {
-                    const std::string_view rest = Trim5(s.substr(p + f.size()));
+                    const std::string_view rest = Trim(s.substr(p + f.size()));
                     if (rest.starts_with("++") || rest.starts_with("--") ||
                         (rest.starts_with('=') && !rest.starts_with("=="))) {
                       ++w;
@@ -1819,7 +1630,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
       while ((pos = FindWord(body, "repeat", pos)) != std::string_view::npos) {
         const size_t lp = body.find('(', pos + 6);
         const size_t rp =
-            (lp != std::string_view::npos) ? FindMatchingParen5(body, lp) : std::string_view::npos;
+            (lp != std::string_view::npos) ? FindMatchingParen(body, lp) : std::string_view::npos;
         const size_t beg = (rp != std::string_view::npos) ? FindWord(body, "begin", rp + 1)
                                                           : std::string_view::npos;
         if (beg != std::string_view::npos && beg < rp + 12) {
@@ -1925,7 +1736,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
   // SVL-CON-025: discarded return value of `.try_put(`.
   if (ctx.Enabled("SVL-CON-025")) {
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim5(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       if (t.find(".try_put(") != std::string_view::npos &&
           (t.find("void'(") != std::string_view::npos ||
            (t.find('=') == std::string_view::npos && FindWord(t, "if") == std::string_view::npos &&
@@ -1972,7 +1783,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
       const auto rlines = SplitLinesWithOffsets(body);
       bool held = false;
       for (size_t i = 0; i < rlines.size(); ++i) {
-        const std::string_view t = Trim5(rlines[i].first);
+        const std::string_view t = Trim(rlines[i].first);
         if (t.find(".try_get(") != std::string_view::npos) {
           held = true;
           continue;  // `if (!sem.try_get()) return;` is the failed-acquire early exit.
@@ -1987,7 +1798,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
             FindWord(t, "unlock") != std::string_view::npos) {
           // If the next non-empty line is `return;`, this release covers that return.
           if (i + 1 < rlines.size() &&
-              FindWord(Trim5(rlines[i + 1].first), "return") != std::string_view::npos) {
+              FindWord(Trim(rlines[i + 1].first), "return") != std::string_view::npos) {
             ++i;
             continue;
           }
@@ -2025,7 +1836,7 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
       const std::string_view body = masked.substr(r.body_start, r.body_end - r.body_start);
       bool has_local = false;
       for (const auto& [rl, _] : SplitLinesWithOffsets(body)) {
-        const std::string_view t = Trim5(rl);
+        const std::string_view t = Trim(rl);
         for (const std::string_view ty : {"int ", "bit ", "logic ", "byte ", "string ", "real "}) {
           if (t.starts_with(ty)) {
             has_local = true;
@@ -2058,9 +1869,9 @@ void CheckConcurrencyRules(LintContext& ctx, std::string_view masked) {
             // Check if a semaphore variable's `.get(` throttles spawns inside the loop.
             bool throttled = false;
             for (const auto& [ln, _] : lines) {
-              const std::string_view t = Trim5(ln);
+              const std::string_view t = Trim(ln);
               if (t.starts_with("semaphore ")) {
-                const std::string sname = ReadIdent5(t, 10);
+                const std::string sname = ReadIdent(t, 10);
                 if (!sname.empty() && fbody.find(sname + ".get(") != std::string_view::npos) {
                   throttled = true;
                   break;

@@ -1,3 +1,9 @@
+/// @file
+/// @brief Macro-aware transactional `AtomicChange` preview, overlap/macro-drop guard, and diff
+/// generator.
+///
+/// Invariant: all-or-nothing commit semantics with optional speculative re-parse verification.
+
 #include "sv/refactor/atomic_change.hpp"
 
 #include <algorithm>
@@ -12,6 +18,7 @@
 
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/format.hpp"
+#include "sv/base/json.hpp"
 #include "sv/syntax/parser.hpp"
 #include "sv/syntax/preprocessor.hpp"
 #include "sv/syntax/source.hpp"
@@ -20,47 +27,7 @@ namespace sv::refactor {
 
 namespace {
 
-std::string EscapeJson(std::string_view text) {
-  std::string out;
-  out.reserve(text.size() + 8);
-  out.push_back('"');
-  for (const char ch : text) {
-    const auto byte = static_cast<unsigned char>(ch);
-    switch (ch) {
-      case '"':
-        out.append("\\\"");
-        break;
-      case '\\':
-        out.append("\\\\");
-        break;
-      case '\b':
-        out.append("\\b");
-        break;
-      case '\f':
-        out.append("\\f");
-        break;
-      case '\n':
-        out.append("\\n");
-        break;
-      case '\r':
-        out.append("\\r");
-        break;
-      case '\t':
-        out.append("\\t");
-        break;
-      default:
-        if (byte < 0x20u) {
-          out.append("\\u00");
-          out.append(sv::FormatHex2(byte));
-        } else {
-          out.push_back(ch);
-        }
-        break;
-    }
-  }
-  out.push_back('"');
-  return out;
-}
+using sv::base::EscapeJson;
 
 std::vector<std::string_view> SplitLines(std::string_view text) {
   std::vector<std::string_view> lines;

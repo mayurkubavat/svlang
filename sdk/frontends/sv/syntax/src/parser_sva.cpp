@@ -1,3 +1,8 @@
+/// @file
+/// @brief Core SVA concurrent assertion, property, and sequence declaration parser.
+///
+/// Invariant: part of `sv::syntax::detail::Parser`.
+
 #include <algorithm>
 #include <cstdlib>
 
@@ -5,40 +10,6 @@
 #include "sv/base/format.hpp"
 
 namespace sv::syntax::detail {
-
-Status Parser::ParseSvaSeqSteps(CompactVector<SvaSeqStep>& out) {
-  auto parse_one_step = [&](uint32_t min_d, uint32_t max_d, ExprPtr min_e,
-                            ExprPtr max_e) -> Status {
-    SV_ASSIGN_OR_RETURN(ExprPtr e, ParseExpr());
-    SvaSeqStep step;
-    step.min_delay = min_d;
-    step.max_delay = max_d;
-    step.min_delay_expr = std::move(min_e);
-    step.max_delay_expr = std::move(max_e);
-    step.expr = std::move(e);
-    out.push_back(std::move(step));
-    return OkStatus();
-  };
-
-  uint32_t init_min = 0;
-  uint32_t init_max = 0;
-  ExprPtr init_min_e;
-  ExprPtr init_max_e;
-  if (Match(TokenKind::kDoubleHash)) {
-    SV_RETURN_IF_ERROR(ParseSvaDelayRange(init_min, init_max, init_min_e, init_max_e));
-  }
-  SV_RETURN_IF_ERROR(
-      parse_one_step(init_min, init_max, std::move(init_min_e), std::move(init_max_e)));
-  while (Match(TokenKind::kDoubleHash)) {
-    uint32_t d_min = 0;
-    uint32_t d_max = 0;
-    ExprPtr min_e;
-    ExprPtr max_e;
-    SV_RETURN_IF_ERROR(ParseSvaDelayRange(d_min, d_max, min_e, max_e));
-    SV_RETURN_IF_ERROR(parse_one_step(d_min, d_max, std::move(min_e), std::move(max_e)));
-  }
-  return OkStatus();
-}
 
 Result<SvaPropertyExpr> Parser::ParseSvaPropertyExpr() {
   SvaPropertyExpr prop;

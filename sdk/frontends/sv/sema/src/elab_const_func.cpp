@@ -1,3 +1,9 @@
+/// @file
+/// @brief Elaboration-time constant function interpreter, aggregate evaluation, and
+/// assignment-pattern evaluator.
+///
+/// Invariant: enforces step/depth caps and rejects negative or overflowing constant replications.
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -10,6 +16,7 @@
 
 #include "elab_eval.hpp"
 #include "sv/base/format.hpp"
+#include "sv/base/range_span.hpp"
 
 namespace sv::sema::detail {
 
@@ -1546,35 +1553,6 @@ Result<ConstValue> EvalElabAssignPattern(
   return ConstValue{std::move(out)};
 }
 
-Result<std::vector<ConstValue>> EvalElabArrayParam(
-    const ParamDecl& p, const ResolvedType& elem_rt, const ElabScopeEnv& env,
-    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
-  std::vector<ConstValue> elems;
-  if (p.default_value == nullptr) {
-    return elems;
-  }
-  SV_ASSIGN_OR_RETURN(std::vector<ResolvedUnpackedDim> udims,
-                      ResolveUnpackedDimsElab(p.unpacked_dims, env, pkg_envs));
-  SV_ASSIGN_OR_RETURN(AggregateConstValue agg,
-                      EvalElabAggregateConst(*p.default_value, env, pkg_envs, &elem_rt,
-                                             udims.empty() ? nullptr : &udims));
-  if (const auto* arr = agg.AsArray(); arr != nullptr) {
-    elems.reserve(arr->elements.size());
-    for (const AggregateConstValue& el : arr->elements) {
-      if (auto sc = ToConstValue(el); sc.has_value()) {
-        elems.push_back(std::move(*sc));
-      } else {
-        elems.emplace_back(Logic4::Zero(32u, false));
-      }
-    }
-    return elems;
-  }
-  if (auto sc = ToConstValue(agg); sc.has_value()) {
-    elems.push_back(std::move(*sc));
-  }
-  return elems;
-}
-
 Result<ConstValue> EvalElabComplexExpr(
     const Expr& e, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, ElabScopeEnv* mut_env) {
@@ -1607,9 +1585,22 @@ Result<ConstValue> EvalElabComplexExpr(
     return ConstValue{std::move(out)};
   }
   if (const auto* rep = std::get_if<ReplicateExpr>(&e.node); rep != nullptr) {
+    if (rep->count == nullptr) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "missing replication count expression", e.loc));
+    }
     SV_ASSIGN_OR_RETURN(const int64_t cnt, EvalElabConstI64(*rep->count, env, pkg_envs));
+    if (cnt < 0) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration,
+                      sv::Format("negative replication multiplier {} is illegal (IEEE 1800-2023 "
+                                 "§11.4.12.1)",
+                                 cnt),
+                      e.loc));
+    }
+    constexpr uint64_t kMaxReplicateBits = 1u << 20u;
     std::vector<Logic4> parts;
-    uint32_t inner_w = 0;
+    uint64_t inner_w = 0;
     for (const ExprPtr& el : rep->elements) {
       if (el == nullptr) {
         continue;
@@ -1622,13 +1613,26 @@ Result<ConstValue> EvalElabComplexExpr(
                                            "non-integral element in constant replication", e.loc));
       }
       inner_w += lv->Width();
+      if (inner_w > kMaxReplicateBits) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kInvalidWidth, "constant replication inner width exceeds maximum", e.loc));
+      }
       parts.push_back(*lv);
     }
-    const uint32_t n = static_cast<uint32_t>(std::max<int64_t>(0, cnt));
-    const uint32_t total_w = std::max<uint32_t>(1u, inner_w * n);
+    const auto n = static_cast<uint64_t>(cnt);
+    if (inner_w > 0u && n > kMaxReplicateBits / inner_w) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kInvalidWidth,
+          sv::Format("constant replication width ({} * {}) exceeds maximum", n, inner_w), e.loc));
+    }
+    const auto prod_w = static_cast<uint32_t>(inner_w * n);
+    const uint32_t total_w = std::max<uint32_t>(1u, prod_w);
     Logic4 out = Logic4::Zero(total_w, false);
-    uint32_t cursor = inner_w * n;
-    for (uint32_t r = 0; r < n; ++r) {
+    if (prod_w == 0u || parts.empty()) {
+      return ConstValue{std::move(out)};
+    }
+    uint32_t cursor = prod_w;
+    for (uint32_t r = 0; r < static_cast<uint32_t>(n); ++r) {
       for (const Logic4& p : parts) {
         cursor -= p.Width();
         PackBitsAt(out, p, cursor, p.Width());
@@ -1659,7 +1663,12 @@ Result<ConstValue> EvalElabComplexExpr(
     uint32_t width = 1;
     if (sl->kind == SliceKind::kConstRange) {
       lsb = static_cast<uint32_t>(std::max<int64_t>(0, std::min(lhs_v, rhs_v)));
-      width = static_cast<uint32_t>(std::abs(lhs_v - rhs_v) + 1);
+      const auto span = sv::base::CheckedRangeSpan(lhs_v, rhs_v);
+      if (!span.has_value()) {
+        return std::unexpected(Error::Make(ErrorCode::kInvalidWidth,
+                                           "constant slice range exceeds maximum width", e.loc));
+      }
+      width = *span;
     } else if (sl->kind == SliceKind::kIndexedPlus) {
       lsb = static_cast<uint32_t>(std::max<int64_t>(0, lhs_v));
       width = static_cast<uint32_t>(std::max<int64_t>(1, rhs_v));

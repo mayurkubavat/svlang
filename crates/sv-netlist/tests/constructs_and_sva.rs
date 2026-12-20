@@ -2760,3 +2760,36 @@ endmodule
     s.tick_posedge("clk");
     assert_eq!(s.out_i("q_arst"), 5);
 }
+
+#[test]
+fn repeat_loop_rejects_huge_65bit_count_without_truncation() {
+    let huge_src = r#"
+module m (input logic [7:0] a, output logic [7:0] y);
+    localparam logic [127:0] HUGE = (128'd1 << 64) | 128'd2;
+    always_comb begin
+        y = a;
+        repeat (HUGE) y = y + 8'd1;
+    end
+endmodule
+"#;
+    match lower_src(huge_src) {
+        LowerOutcome::Unsupported(ds) => {
+            assert!(ds.iter().any(|d| d.message.contains("max_loop_iters")), "{ds:?}");
+        }
+        other => panic!("expected Unsupported on 65-bit repeat count, got {other:?}"),
+    }
+
+    // Negative signed repeat count executes 0 times cleanly per IEEE 1800 §12.7.2.
+    let neg_src = r#"
+module m (input logic [7:0] a, output logic [7:0] y);
+    always_comb begin
+        y = a;
+        repeat (-3) y = y + 8'd1;
+    end
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(neg_src));
+    let mut s = NetlistSim::new(&nl);
+    s.set_u("a", 42);
+    assert_eq!(s.out_i("y"), 42);
+}

@@ -82,9 +82,7 @@ pub(crate) struct Classes {
     pub(crate) by_name: HashMap<String, usize>,
 }
 
-pub(crate) fn decl_name(c: &Cst, n: NodeId) -> String {
-    c.tree.child(n, Name).map(|x| c.tree.bare_text(x)).unwrap_or_default()
-}
+pub(crate) use crate::support::cst::decl_name;
 
 pub(crate) fn name_tok(c: &Cst, n: NodeId) -> Option<u32> {
     c.tree.child(n, Name).and_then(|x| c.first_tok(x))

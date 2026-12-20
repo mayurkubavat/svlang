@@ -1,0 +1,108 @@
+# Doxyfile — Public C11 & C++23 API Reference for svlang-sdk
+# Run from the repository root: `doxygen sdk/docs/Doxyfile`
+
+PROJECT_NAME           = "svlang-sdk"
+PROJECT_NUMBER         = "0.10.4"
+PROJECT_BRIEF          = "Pure C++23 & C11 ABI SystemVerilog / EDA SDK"
+OUTPUT_DIRECTORY       = sdk/build/docs/public
+CREATE_SUBDIRS         = NO
+ALLOW_UNICODE_NAMES    = YES
+OUTPUT_LANGUAGE        = English
+BRIEF_MEMBER_DESC      = YES
+REPEAT_BRIEF           = YES
+JAVADOC_AUTOBRIEF      = YES
+QT_AUTOBRIEF           = NO
+MULTILINE_CPP_IS_BRIEF = NO
+INHERIT_DOCS           = YES
+MARKDOWN_SUPPORT       = YES
+TOC_INCLUDE_HEADINGS   = 3
+AUTOLINK_SUPPORT       = YES
+BUILTIN_STL_SUPPORT    = YES
+
+EXTRACT_ALL            = NO
+EXTRACT_PRIVATE        = NO
+EXTRACT_PRIV_VIRTUAL   = NO
+EXTRACT_PACKAGE        = NO
+EXTRACT_STATIC         = NO
+EXTRACT_LOCAL_CLASSES  = NO
+EXTRACT_ANON_NSPACES   = NO
+HIDE_UNDOC_MEMBERS     = NO
+HIDE_UNDOC_CLASSES     = NO
+HIDE_FRIEND_COMPOUNDS  = YES
+HIDE_IN_BODY_DOCS      = YES
+CASE_SENSE_NAMES       = YES
+SORT_MEMBER_DOCS       = NO
+SORT_BRIEF_DOCS        = NO
+
+QUIET                  = YES
+WARNINGS               = YES
+WARN_IF_UNDOCUMENTED   = YES
+WARN_IF_DOC_ERROR      = YES
+WARN_IF_INCOMPLETE_DOC = YES
+WARN_NO_PARAMDOC       = NO
+WARN_IF_UNDOC_ENUM_VAL = NO
+WARN_AS_ERROR          = YES
+WARN_FORMAT            = "$file:$line: $text"
+
+INPUT                  = sdk/docs/mainpage.md \
+                         sdk/core/base/include \
+                         sdk/core/query/include \
+                         sdk/core/spine/include \
+                         sdk/core/refactor/include \
+                         sdk/core/plugin/include \
+                         sdk/frontends/sv/syntax/include \
+                         sdk/frontends/sv/sema/include \
+                         sdk/frontends/upf/include \
+                         sdk/frontends/systemc/include \
+                         sdk/frontends/sdc/include \
+                         sdk/frontends/rdl/include \
+                         sdk/analysis/include \
+                         sdk/ir/rtl/include \
+                         sdk/ir/kdb/include \
+                         sdk/ir/svdb/include \
+                         sdk/ir/views/include \
+                         sdk/tools/lint/include \
+                         sdk/tools/lsp/include \
+                         sdk/tools/mcp/include \
+                         sdk/tools/dap_wcp/include \
+                         sdk/abi/c/include \
+                         sdk/bindings/cpp/include
+INPUT_ENCODING         = UTF-8
+FILE_PATTERNS          = *.h *.hpp *.md
+RECURSIVE              = YES
+EXCLUDE_SYMBOLS        = *::detail *::detail::* *::pp_detail *::pp_detail::*
+USE_MDFILE_AS_MAINPAGE = sdk/docs/mainpage.md
+
+SOURCE_BROWSER         = YES
+INLINE_SOURCES         = NO
+STRIP_CODE_COMMENTS    = YES
+REFERENCED_BY_RELATION = NO
+REFERENCES_RELATION    = NO
+
+GENERATE_HTML          = YES
+HTML_OUTPUT            = html
+GENERATE_LATEX         = NO
+GENERATE_MAN           = NO
+GENERATE_RTF           = NO
+GENERATE_XML           = NO
+
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = YES
+EXPAND_ONLY_PREDEF     = YES
+PREDEFINED             = SVSDK_API= \
+                         SVSDK_BUILDING_DLL=1 \
+                         __cplusplus=202302L
+
+HAVE_DOT               = YES
+CLASS_GRAPH            = YES
+COLLABORATION_GRAPH    = NO
+GROUP_GRAPHS           = YES
+UML_LOOK               = NO
+INCLUDE_GRAPH          = YES
+INCLUDED_BY_GRAPH      = NO
+CALL_GRAPH             = NO
+CALLER_GRAPH           = NO
+GRAPHICAL_HIERARCHY    = YES
+DIRECTORY_GRAPH        = YES
+DOT_IMAGE_FORMAT       = svg
+DOT_NUM_THREADS        = 4

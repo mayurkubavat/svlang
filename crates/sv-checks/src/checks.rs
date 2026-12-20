@@ -35,23 +35,8 @@ use SyntaxKind::*;
 use crate::names::Diag;
 use crate::scopes::{Scopes, SymKind, ROOT, UNIT};
 
-fn toks(t: &Tree, n: NodeId) -> Vec<&str> {
-    t.node(n)
-        .children
-        .iter()
-        .filter_map(|c| match c {
-            Child::Token(i) => Some(&*t.tokens[*i as usize].text),
-            Child::Node(_) => None,
-        })
-        .collect()
-}
-
 fn first_tok(t: &Tree, n: NodeId) -> Option<&str> {
     t.token_bounds(n).map(|(f, _)| &*t.tokens[f as usize].text)
-}
-
-fn name_of(t: &Tree, n: NodeId) -> String {
-    t.child(n, Name).map(|c| t.bare_text(c)).unwrap_or_default()
 }
 
 const ASSIGN_OPS: &[&str] = &["=", "<=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "<<<=", ">>>="];
@@ -76,8 +61,21 @@ pub fn is_assign_op(s: &str) -> bool {
 
 const REAL_TYPES: &[&str] = &["real", "shortreal", "realtime"];
 const TWO_STATE_TYPES: &[&str] = &["bit", "byte", "shortint", "int", "longint"];
-const BUILTIN_NET_KWS: &[&str] =
-    &["wire", "tri", "wand", "wor", "triand", "trior", "tri0", "tri1", "trireg", "uwire", "supply0", "supply1"];
+const BUILTIN_NET_KWS: &[&str] = &[
+    "wire",
+    "tri",
+    "wand",
+    "wor",
+    "triand",
+    "trior",
+    "tri0",
+    "tri1",
+    "trireg",
+    "uwire",
+    "supply0",
+    "supply1",
+    "interconnect",
+];
 const PROCEDURAL: &[&str] = &["initial", "always", "always_ff", "always_comb", "always_latch", "final"];
 
 fn norm_ident(s: &str) -> &str {
@@ -165,7 +163,7 @@ fn dt_is_two_state(
     two_state_typedefs: &HashMap<String, bool>,
     nettypes: &crate::fx::FxSet<String>,
 ) -> bool {
-    let own = toks(t, dt);
+    let own = t.own_token_texts(dt).collect::<Vec<_>>();
     let Some(&first) = own.first() else { return false };
     if TWO_STATE_TYPES.contains(&first) {
         return true;
@@ -325,44 +323,44 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
         for n in t.preorder() {
             match t.kind(n) {
                 CheckerDecl => {
-                    let nm = name_of(t, n);
+                    let nm = t.decl_name(n).unwrap_or_default();
                     if !nm.is_empty() {
                         checkers.insert(nm);
                     }
                 }
                 ProgramDecl => {
-                    let nm = name_of(t, n);
+                    let nm = t.decl_name(n).unwrap_or_default();
                     if !nm.is_empty() {
                         programs.insert(nm);
                     }
                 }
                 ModuleDecl | InterfaceDecl => {
-                    let nm = name_of(t, n);
+                    let nm = t.decl_name(n).unwrap_or_default();
                     if !nm.is_empty() {
                         design_defs.insert(nm);
                     }
                 }
                 UdpDecl => {
-                    let nm = name_of(t, n);
+                    let nm = t.decl_name(n).unwrap_or_default();
                     if !nm.is_empty() {
                         udps.insert(nm);
                     }
                 }
                 NetTypeDecl => {
-                    let nm = name_of(t, n);
+                    let nm = t.decl_name(n).unwrap_or_default();
                     if !nm.is_empty() {
                         nettypes.insert(nm);
                     }
                 }
                 FunctionDecl => {
-                    let fnm = name_of(t, n);
+                    let fnm = t.decl_name(n).unwrap_or_default();
                     if !fnm.is_empty() {
                         if let Some(pl) =
                             t.child(n, PortList).or_else(|| t.child(n, Header).and_then(|h| t.child(h, PortList)))
                         {
                             let mut cur_out = false;
                             for p in t.children(pl).filter(|&c| t.kind(c) == Port) {
-                                let own = toks(t, p);
+                                let own = t.own_token_texts(p).collect::<Vec<_>>();
                                 if let Some(&d) =
                                     own.iter().find(|&&x| matches!(x, "input" | "output" | "inout" | "ref"))
                                 {
@@ -376,7 +374,7 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
                         }
                     }
                 }
-                ClockingDecl if toks(t, n).contains(&"global") => {
+                ClockingDecl if t.own_token_texts(n).collect::<Vec<_>>().contains(&"global") => {
                     has_global_clocking = true;
                 }
                 _ => {}
@@ -388,20 +386,20 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
     let mut net_udnt: HashMap<(usize, NodeId, String), Option<String>> = HashMap::default();
     let mut clocking_inputs: crate::fx::FxSet<(usize, NodeId, String, String)> = Default::default();
     for (ix, t) in trees.iter().enumerate() {
-        let parent = parents(t);
+        let parent = t.parents();
         let container_of = |start: NodeId| -> NodeId {
-            let mut cur = up(&parent, start);
+            let mut cur = up(parent, start);
             while let Some(anc) = cur {
                 if matches!(t.kind(anc), ModuleDecl | InterfaceDecl | ProgramDecl | CheckerDecl | PackageDecl) {
                     return anc;
                 }
-                cur = up(&parent, anc);
+                cur = up(parent, anc);
             }
             t.root
         };
         for n in t.preorder() {
             if t.kind(n) == ClassDecl {
-                classes.entry(name_of(t, n)).or_default().push((ix, n));
+                classes.entry(t.decl_name(n).unwrap_or_default()).or_default().push((ix, n));
             }
             if t.kind(n) == Instantiation {
                 if let Some(dt) = t.child(n, DataType) {
@@ -415,14 +413,14 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
                     let anc = container_of(n);
                     if checkers.contains(target) {
                         for inst in t.children(n).filter(|&c| t.kind(c) == Instance) {
-                            let inm = name_of(t, inst);
+                            let inm = t.decl_name(inst).unwrap_or_default();
                             if !inm.is_empty() {
                                 checker_insts.insert((ix, anc, inm));
                             }
                         }
                     } else if programs.contains(target) {
                         for inst in t.children(n).filter(|&c| t.kind(c) == Instance) {
-                            let inm = name_of(t, inst);
+                            let inm = t.decl_name(inst).unwrap_or_default();
                             if !inm.is_empty() {
                                 program_insts.insert((ix, anc, inm));
                             }
@@ -431,7 +429,7 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
                 }
             }
             if t.kind(n) == DataDecl {
-                let own = toks(t, n);
+                let own = t.own_token_texts(n).collect::<Vec<_>>();
                 let anc = container_of(n);
                 let dt_name = t.child(n, DataType).map(|dt| t.bare_text(dt));
                 let is_builtin_net = own.iter().any(|&k| {
@@ -454,7 +452,7 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
                 if let Some(ref dtn) = dt_name {
                     if nettypes.contains(dtn.trim()) {
                         for decl in t.children(n).filter(|&c| t.kind(c) == Declarator) {
-                            let vnm = name_of(t, decl);
+                            let vnm = t.decl_name(decl).unwrap_or_default();
                             if !vnm.is_empty() {
                                 net_udnt.insert((ix, anc, vnm), Some(dtn.trim().to_string()));
                             }
@@ -468,7 +466,7 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
                         }
                     }
                     for decl in t.children(n).filter(|&c| t.kind(c) == Declarator) {
-                        let vnm = name_of(t, decl);
+                        let vnm = t.decl_name(decl).unwrap_or_default();
                         if !vnm.is_empty() {
                             net_udnt.entry((ix, anc, vnm)).or_insert(None);
                         }
@@ -476,14 +474,14 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
                 }
             }
             if t.kind(n) == ClockingDecl {
-                let cb_nm = name_of(t, n);
+                let cb_nm = t.decl_name(n).unwrap_or_default();
                 if !cb_nm.is_empty() {
                     let anc = container_of(n);
                     for ci in t.children(n).filter(|&c| t.kind(c) == ClockingItem) {
-                        let c_own = toks(t, ci);
+                        let c_own = t.own_token_texts(ci).collect::<Vec<_>>();
                         if c_own.contains(&"input") && !c_own.contains(&"output") && !c_own.contains(&"inout") {
                             for decl in t.children(ci).filter(|&c| t.kind(c) == Declarator) {
-                                let snm = name_of(t, decl);
+                                let snm = t.decl_name(decl).unwrap_or_default();
                                 if !snm.is_empty() {
                                     clocking_inputs.insert((ix, anc, cb_nm.clone(), snm));
                                 }
@@ -492,25 +490,27 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
                     }
                 }
             }
-            if matches!(t.kind(n), DataDecl | Port) && toks(t, n).contains(&"interconnect") {
-                let mut cur = up(&parent, n);
+            if matches!(t.kind(n), DataDecl | Port)
+                && t.own_token_texts(n).collect::<Vec<_>>().contains(&"interconnect")
+            {
+                let mut cur = up(parent, n);
                 while let Some(anc) = cur {
                     if matches!(t.kind(anc), ModuleDecl | InterfaceDecl) {
                         for d in t.children(n).filter(|&c| t.kind(c) == Declarator) {
-                            let nm = name_of(t, d);
+                            let nm = t.decl_name(d).unwrap_or_default();
                             if !nm.is_empty() {
                                 interconnects.insert((ix, anc, nm));
                             }
                         }
                         break;
                     }
-                    cur = up(&parent, anc);
+                    cur = up(parent, anc);
                 }
             }
             if t.kind(n) != TypedefDecl {
                 continue;
             }
-            let name = name_of(t, n);
+            let name = t.decl_name(n).unwrap_or_default();
             let dt = t.child(n, DataType);
             let first = dt.and_then(|d| first_tok(t, d)).unwrap_or("");
             let dims = t.child(n, Dim).is_some();
@@ -524,12 +524,12 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
             if t.kind(n) != TypedefDecl {
                 continue;
             }
-            let name = norm_ident(&name_of(t, n)).to_string();
+            let name = norm_ident(&t.decl_name(n).unwrap_or_default()).to_string();
             if name.is_empty() {
                 continue;
             }
             let Some(dt) = t.child(n, DataType) else { continue };
-            let dt_own = toks(t, dt);
+            let dt_own = t.own_token_texts(dt).collect::<Vec<_>>();
             // Skip forward typedef declarations (`typedef struct foo;`, `typedef class C;`).
             if matches!(dt_own.first().copied(), Some("struct" | "union" | "enum")) && !dt_own.contains(&"{") {
                 continue;
@@ -575,9 +575,9 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
     let mut out = Vec::new();
     cx.check_dpi(&mut out);
     for (ix, t) in trees.iter().enumerate() {
-        let parent = parents(t);
+        let parent = t.parents();
         for n in t.preorder() {
-            cx.node(ix, t, n, &parent, &mut out);
+            cx.node(ix, t, n, parent, &mut out);
         }
     }
     out
@@ -585,7 +585,7 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
 
 /// Width of an integral type written with literal bounds only.
 fn literal_width(t: &Tree, dt: NodeId) -> Option<u64> {
-    let tk = toks(t, dt);
+    let tk = t.own_token_texts(dt).collect::<Vec<_>>();
     let mut w: u64 = match tk.first().copied()? {
         "int" | "integer" => 32,
         "shortint" => 16,
@@ -606,7 +606,7 @@ fn literal_width(t: &Tree, dt: NodeId) -> Option<u64> {
 
 /// `[a:b]` or `[n]` with literal numbers.
 fn literal_range(t: &Tree, d: NodeId) -> Option<(i64, i64)> {
-    let tk = toks(t, d);
+    let tk = t.own_token_texts(d).collect::<Vec<_>>();
     let nums: Vec<i64> = t
         .children(d)
         .map(|c| (t.kind(c) == Literal).then(|| t.bare_text(c).parse::<i64>().ok()).flatten())
@@ -627,7 +627,7 @@ fn array_pattern(t: &Tree, n: NodeId, parent: &[u32], err: &mut impl FnMut(NodeI
     }
     let Some(dim) = t.children(d).find(|&c| t.kind(c) == Dim) else { return };
     let Some((a, b)) = literal_range(t, dim) else { return };
-    let own = toks(t, n);
+    let own = t.own_token_texts(n).collect::<Vec<_>>();
     if own.contains(&":") || own.len() != t.children(n).count() + 1 {
         // Keyed, `default:`, or a replication `'{n{...}}`.
         return;
@@ -635,18 +635,8 @@ fn array_pattern(t: &Tree, n: NodeId, parent: &[u32], err: &mut impl FnMut(NodeI
     let count = t.children(n).count() as u64;
     let want = a.abs_diff(b) + 1;
     if count != want {
-        err(n, format!("array '{}' has {want} elements, not {count}", name_of(t, d)));
+        err(n, format!("array '{}' has {want} elements, not {count}", t.decl_name(d).unwrap_or_default()));
     }
-}
-
-fn parents(t: &Tree) -> Vec<u32> {
-    let mut parent = vec![u32::MAX; t.nodes.len()];
-    for n in t.preorder() {
-        for c in t.children(n) {
-            parent[c.0 as usize] = n.0;
-        }
-    }
-    parent
 }
 
 fn up(parent: &[u32], n: NodeId) -> Option<NodeId> {
@@ -666,7 +656,10 @@ impl Ctx<'_> {
                 let Some(dd) = up(parent, p) else { return };
                 t.child(dd, DataType).and_then(|dt| literal_width(t, dt))
             }
-            BinaryExpr if toks(t, p).first() == Some(&"=") && t.children(p).nth(1) == Some(n) => {
+            BinaryExpr
+                if t.own_token_texts(p).collect::<Vec<_>>().first() == Some(&"=")
+                    && t.children(p).nth(1) == Some(n) =>
+            {
                 let Some(lhs) = t.children(p).next() else { return };
                 self.name_decl(ix, t, lhs, parent)
                     .filter(|d| d.unpacked_dims == 0)
@@ -726,7 +719,9 @@ impl Ctx<'_> {
             // A block's own declarations, or a loop's.
             if !matches!(t.kind(a), ModuleDecl | InterfaceDecl | ProgramDecl | PackageDecl | ClassDecl) {
                 for d in t.children(a).filter(|&c| t.kind(c) == DataDecl) {
-                    if let Some(x) = t.children(d).find(|&x| t.kind(x) == Declarator && name_of(t, x) == name) {
+                    if let Some(x) =
+                        t.children(d).find(|&x| t.kind(x) == Declarator && t.decl_name(x).unwrap_or_default() == name)
+                    {
                         return Some(Decl {
                             kind: SymKind::Variable,
                             tree: ix,
@@ -833,7 +828,7 @@ impl Ctx<'_> {
                 }
             }
             EventExpr => {
-                let tk = toks(t, n);
+                let tk = t.own_token_texts(n).collect::<Vec<_>>();
                 if tk.iter().any(|x| matches!(*x, "posedge" | "negedge" | "edge")) {
                     for e in t.children(n) {
                         if self.name_decl(ix, t, e, parent).is_some_and(|d| self.is_real(&d)) {
@@ -842,8 +837,8 @@ impl Ctx<'_> {
                     }
                 }
             }
-            DataType if matches!(toks(t, n).first(), Some(&"struct" | &"union")) => {
-                let tk = toks(t, n);
+            DataType if matches!(t.own_token_texts(n).collect::<Vec<_>>().first(), Some(&"struct" | &"union")) => {
+                let tk = t.own_token_texts(n).collect::<Vec<_>>();
                 let is_union = tk.first() == Some(&"union");
                 let is_packed = tk.contains(&"packed") || (is_union && tk.contains(&"soft"));
                 let check_equal_widths = is_packed && is_union && !tk.contains(&"tagged") && !tk.contains(&"soft");
@@ -858,14 +853,23 @@ impl Ctx<'_> {
                             None
                         };
                         for d in t.children(m).filter(|&c| t.kind(c) == Declarator) {
-                            if toks(t, d).contains(&"=") {
+                            if t.own_token_texts(d).collect::<Vec<_>>().contains(&"=") {
                                 if is_packed {
                                     err(
                                         d,
-                                        format!("packed {kind_word} member '{}' cannot have a default", name_of(t, d)),
+                                        format!(
+                                            "packed {kind_word} member '{}' cannot have a default",
+                                            t.decl_name(d).unwrap_or_default()
+                                        ),
                                     );
                                 } else {
-                                    err(d, format!("union member '{}' cannot have a default", name_of(t, d)));
+                                    err(
+                                        d,
+                                        format!(
+                                            "union member '{}' cannot have a default",
+                                            t.decl_name(d).unwrap_or_default()
+                                        ),
+                                    );
                                 }
                             }
                             if check_equal_widths && !reported_mismatch && t.child(d, Dim).is_none() {
@@ -877,7 +881,7 @@ impl Ctx<'_> {
                                                 d,
                                                 format!(
                                                     "member '{}' of width {w} does not match packed union width {fw}",
-                                                    name_of(t, d)
+                                                    t.decl_name(d).unwrap_or_default()
                                                 ),
                                             );
                                             reported_mismatch = true;
@@ -896,7 +900,7 @@ impl Ctx<'_> {
             Dim | ElabTask | IfGenerate | CaseGenerate | LoopGenerate => {
                 self.constant_context(ix, t, n, parent, &mut err)
             }
-            ConcatExpr if matches!(toks(t, n).get(1).copied(), Some("<<" | ">>")) => {
+            ConcatExpr if matches!(t.own_token_texts(n).collect::<Vec<_>>().get(1).copied(), Some("<<" | ">>")) => {
                 self.stream_into(ix, t, n, parent, &mut err)
             }
             AssignPattern => array_pattern(t, n, parent, &mut err),
@@ -910,7 +914,13 @@ impl Ctx<'_> {
                 let d = Decl { kind: SymKind::Variable, tree: ix, dtype: t.child(p, DataType), unpacked_dims: 0 };
                 if self.is_enum(&d) {
                     if let Some(v) = t.children(n).find(|&c| t.kind(c) == Literal) {
-                        err(v, format!("cannot assign an integer to enum '{}' without a cast", name_of(t, n)));
+                        err(
+                            v,
+                            format!(
+                                "cannot assign an integer to enum '{}' without a cast",
+                                t.decl_name(n).unwrap_or_default()
+                            ),
+                        );
                     }
                 }
             }
@@ -922,7 +932,8 @@ impl Ctx<'_> {
                 let legal_rhs = match up(parent, n) {
                     Some(p) if t.kind(p) == Declarator => true,
                     Some(p) if t.kind(p) == BinaryExpr => {
-                        toks(t, p).first() == Some(&"=") && t.children(p).nth(1) == Some(n)
+                        t.own_token_texts(p).collect::<Vec<_>>().first() == Some(&"=")
+                            && t.children(p).nth(1) == Some(n)
                     }
                     _ => false,
                 };
@@ -974,7 +985,7 @@ impl Ctx<'_> {
                 }
             }
             ParamDecl => {
-                if toks(t, n).first() == Some(&"defparam") {
+                if t.own_token_texts(n).collect::<Vec<_>>().first() == Some(&"defparam") {
                     let kids: Vec<NodeId> = t.children(n).filter(|&k| t.kind(k) != Attribute).collect();
                     for pair in kids.chunks_exact(2) {
                         let target = pair[0];
@@ -994,7 +1005,11 @@ impl Ctx<'_> {
                             if dc.kind == SymKind::Specparam {
                                 err(
                                     e,
-                                    format!("parameter '{}' cannot use specparam '{}'", name_of(t, d), t.bare_text(e)),
+                                    format!(
+                                        "parameter '{}' cannot use specparam '{}'",
+                                        t.decl_name(d).unwrap_or_default(),
+                                        t.bare_text(e)
+                                    ),
                                 );
                             }
                         }
@@ -1009,14 +1024,14 @@ impl Ctx<'_> {
                 ];
                 if let Some(pl) = t.child(n, PortList) {
                     for p in t.children(pl).filter(|&c| t.kind(c) == Port) {
-                        if toks(t, p).iter().any(|k| NET_KWS.contains(k)) {
+                        if t.own_token_texts(p).collect::<Vec<_>>().iter().any(|k| NET_KWS.contains(k)) {
                             err(p, "subroutine port cannot have a net type".into());
                         }
                     }
                 }
                 if let Some(body) = t.child(n, Body) {
                     for d in t.children(body).filter(|&c| t.kind(c) == DataDecl) {
-                        let own = toks(t, d);
+                        let own = t.own_token_texts(d).collect::<Vec<_>>();
                         if own.first().is_some_and(|k| matches!(*k, "input" | "output" | "inout" | "ref"))
                             && own.iter().any(|k| NET_KWS.contains(k))
                         {
@@ -1027,7 +1042,7 @@ impl Ctx<'_> {
             }
             CovergroupDecl => {
                 if let Some(wc) = t.child(n, WithClause) {
-                    let own = toks(t, wc);
+                    let own = t.own_token_texts(wc).collect::<Vec<_>>();
                     if let Some(fpos) = own.iter().position(|&k| k == "function") {
                         let fn_name = own.get(fpos + 1).copied().unwrap_or("");
                         if fn_name != "sample" {
@@ -1037,7 +1052,11 @@ impl Ctx<'_> {
                             None => err(wc, "covergroup 'with function sample' requires a port list".into()),
                             Some(pl) => {
                                 for p in t.children(pl).filter(|&c| t.kind(c) == Port) {
-                                    if toks(t, p).iter().any(|&k| matches!(k, "output" | "inout")) {
+                                    if t.own_token_texts(p)
+                                        .collect::<Vec<_>>()
+                                        .iter()
+                                        .any(|&k| matches!(k, "output" | "inout"))
+                                    {
                                         err(p, "covergroup sample argument cannot be 'output' or 'inout'".into());
                                     }
                                 }
@@ -1050,7 +1069,7 @@ impl Ctx<'_> {
             ConstraintDecl => self.randc(t, n, parent, &mut err),
             NetTypeDecl => self.check_nettype_decl(ix, t, n, parent, &mut err),
             DataDecl | Port => {
-                let own = toks(t, n);
+                let own = t.own_token_texts(n).collect::<Vec<_>>();
                 if own.contains(&"interconnect") {
                     self.check_interconnect_decl(t, n, &mut err);
                 } else if own.iter().any(|k| BUILTIN_NET_KWS.contains(k)) {
@@ -1060,7 +1079,7 @@ impl Ctx<'_> {
                     self.check_implicit_static_init(t, n, parent, &mut err);
                 }
             }
-            LoopStmt | ConstraintItem if toks(t, n).first() == Some(&"foreach") => {
+            LoopStmt | ConstraintItem if t.own_token_texts(n).collect::<Vec<_>>().first() == Some(&"foreach") => {
                 self.check_foreach_decl(t, n, &mut err);
             }
             ClockingDecl => self.check_default_clocking_ref(t, n, parent, &mut err),
@@ -1099,13 +1118,13 @@ impl Ctx<'_> {
                 self.check_udp_udnt(ix, t, n, parent, &mut err);
                 if let Some(pl) = t.child(n, DataType).and_then(|dt| t.child(dt, ParamList)) {
                     let al = t.child(pl, ArgList).unwrap_or(pl);
-                    if toks(t, al).contains(&",") {
+                    if t.own_token_texts(al).collect::<Vec<_>>().contains(&",") {
                         let args: Vec<NodeId> = t.children(al).filter(|&a| t.kind(a) == Arg).collect();
                         if args.is_empty()
                             || args.iter().any(|&a| {
-                                toks(t, a).first() != Some(&".")
+                                t.own_token_texts(a).collect::<Vec<_>>().first() != Some(&".")
                                     && t.children(a).all(|c| t.kind(c) == Attribute)
-                                    && toks(t, a).is_empty()
+                                    && t.own_token_texts(a).collect::<Vec<_>>().is_empty()
                             })
                         {
                             err(pl, "empty positional parameter assignment is not allowed".into());
@@ -1137,9 +1156,12 @@ impl Ctx<'_> {
             "event",
         ];
         let dt_is_non_net = |dt: Option<NodeId>| -> bool {
-            dt.and_then(|d| toks(t, d).first().copied()).is_some_and(|kw| NON_NET_TYPES.contains(&kw))
+            dt.and_then(|d| t.own_token_texts(d).collect::<Vec<_>>().first().copied())
+                .is_some_and(|kw| NON_NET_TYPES.contains(&kw))
         };
-        let dt_is_reg = |dt: Option<NodeId>| -> bool { dt.and_then(|d| toks(t, d).first().copied()) == Some("reg") };
+        let dt_is_reg = |dt: Option<NodeId>| -> bool {
+            dt.and_then(|d| t.own_token_texts(d).collect::<Vec<_>>().first().copied()) == Some("reg")
+        };
         let is_net_kw = |k: &str| {
             matches!(
                 k,
@@ -1164,7 +1186,7 @@ impl Ctx<'_> {
             let mut cur_dir: Option<&str> = None;
             let mut cur_bad = false;
             for p in t.children(pl).filter(|&c| t.kind(c) == Port) {
-                let own = toks(t, p);
+                let own = t.own_token_texts(p).collect::<Vec<_>>();
                 let dt = t.child(p, DataType);
                 let new_dir = own.iter().copied().find(|k| matches!(*k, "input" | "output" | "inout" | "ref"));
                 let has_var = own.iter().any(|&k| k == "var" || k == "reg");
@@ -1173,8 +1195,9 @@ impl Ctx<'_> {
                     if let Some(d) = new_dir {
                         cur_dir = Some(d);
                     }
-                    let is_udnt =
-                        dt.and_then(|d| toks(t, d).last().copied()).is_some_and(|nm| self.nettypes.contains(nm));
+                    let is_udnt = dt
+                        .and_then(|d| t.own_token_texts(d).collect::<Vec<_>>().last().copied())
+                        .is_some_and(|nm| self.nettypes.contains(nm));
                     cur_bad = cur_dir == Some("inout")
                         && !is_udnt
                         && (has_var || (!has_net && dt_is_reg(dt)) || dt_is_non_net(dt));
@@ -1190,18 +1213,19 @@ impl Ctx<'_> {
         {
             let mut non_ansi_inouts: crate::fx::FxSet<String> = crate::fx::FxSet::default();
             for d in t.children(body).filter(|&c| t.kind(c) == DataDecl) {
-                let own = toks(t, d);
+                let own = t.own_token_texts(d).collect::<Vec<_>>();
                 if own.first().copied() == Some("inout") {
                     let dt = t.child(d, DataType);
                     let has_var = own.iter().any(|&k| k == "var" || k == "reg");
                     let has_net = own.iter().any(|&k| is_net_kw(k));
-                    let is_udnt =
-                        dt.and_then(|dn| toks(t, dn).last().copied()).is_some_and(|nm| self.nettypes.contains(nm));
+                    let is_udnt = dt
+                        .and_then(|dn| t.own_token_texts(dn).collect::<Vec<_>>().last().copied())
+                        .is_some_and(|nm| self.nettypes.contains(nm));
                     if !is_udnt && (has_var || (!has_net && dt_is_reg(dt)) || dt_is_non_net(dt)) {
                         err(d, "inout port must be a net type, not a variable or two-state type".into());
                     } else {
                         for decl_item in t.children(d).filter(|&c| t.kind(c) == Declarator) {
-                            let nm = name_of(t, decl_item);
+                            let nm = t.decl_name(decl_item).unwrap_or_default();
                             if !nm.is_empty() {
                                 non_ansi_inouts.insert(nm);
                             }
@@ -1211,18 +1235,19 @@ impl Ctx<'_> {
             }
             if !non_ansi_inouts.is_empty() {
                 for d in t.children(body).filter(|&c| t.kind(c) == DataDecl) {
-                    let own = toks(t, d);
+                    let own = t.own_token_texts(d).collect::<Vec<_>>();
                     if own.first().is_some_and(|k| matches!(*k, "input" | "output" | "inout" | "ref")) {
                         continue;
                     }
                     let dt = t.child(d, DataType);
                     let has_var = own.iter().any(|&k| k == "var" || k == "reg");
                     let has_net = own.iter().any(|&k| is_net_kw(k));
-                    let is_udnt =
-                        dt.and_then(|dn| toks(t, dn).last().copied()).is_some_and(|nm| self.nettypes.contains(nm));
+                    let is_udnt = dt
+                        .and_then(|dn| t.own_token_texts(dn).collect::<Vec<_>>().last().copied())
+                        .is_some_and(|nm| self.nettypes.contains(nm));
                     if !is_udnt && (has_var || (!has_net && dt_is_reg(dt)) || dt_is_non_net(dt)) {
                         for decl_item in t.children(d).filter(|&c| t.kind(c) == Declarator) {
-                            let nm = name_of(t, decl_item);
+                            let nm = t.decl_name(decl_item).unwrap_or_default();
                             if non_ansi_inouts.contains(&nm) {
                                 err(
                                     decl_item,
@@ -1240,7 +1265,7 @@ impl Ctx<'_> {
     /// inside a static procedural block, task, or function must explicitly
     /// declare its lifetime (`static` or `automatic`).
     fn check_implicit_static_init(&self, t: &Tree, n: NodeId, parent: &[u32], err: &mut impl FnMut(NodeId, String)) {
-        let own = toks(t, n);
+        let own = t.own_token_texts(n).collect::<Vec<_>>();
         if own.iter().any(|&k| {
             matches!(
                 k,
@@ -1262,8 +1287,10 @@ impl Ctx<'_> {
         if t.child(n, DataType).is_some_and(|dt| first_tok(t, dt) == Some("const")) {
             return;
         }
-        let init_decls: Vec<NodeId> =
-            t.children(n).filter(|&c| t.kind(c) == Declarator && toks(t, c).contains(&"=")).collect();
+        let init_decls: Vec<NodeId> = t
+            .children(n)
+            .filter(|&c| t.kind(c) == Declarator && t.own_token_texts(c).collect::<Vec<_>>().contains(&"="))
+            .collect();
         if init_decls.is_empty() {
             return;
         }
@@ -1289,7 +1316,7 @@ impl Ctx<'_> {
                     if t.child(a, Name).is_some_and(|nm| t.bare_text(nm).contains("::")) {
                         return;
                     }
-                    let sub_toks = toks(t, a);
+                    let sub_toks = t.own_token_texts(a).collect::<Vec<_>>();
                     if sub_toks.contains(&"automatic") {
                         return;
                     }
@@ -1304,11 +1331,11 @@ impl Ctx<'_> {
                     if !in_proc_or_sub {
                         return;
                     }
-                    if !explicit_sub_static && toks(t, a).contains(&"automatic") {
+                    if !explicit_sub_static && t.own_token_texts(a).collect::<Vec<_>>().contains(&"automatic") {
                         return;
                     }
                     for d in init_decls {
-                        let nm = name_of(t, d);
+                        let nm = t.decl_name(d).unwrap_or_default();
                         err(
                             d,
                             format!(
@@ -1324,7 +1351,7 @@ impl Ctx<'_> {
         }
         if in_proc_or_sub {
             for d in init_decls {
-                let nm = name_of(t, d);
+                let nm = t.decl_name(d).unwrap_or_default();
                 err(
                     d,
                     format!(
@@ -1339,7 +1366,7 @@ impl Ctx<'_> {
     /// operand of `++` / `--`, a system subroutine's output argument
     /// (11.4.1, 11.4.2, 21.3).
     fn lvalues(&self, ix: usize, t: &Tree, n: NodeId, parent: &[u32], err: &mut impl FnMut(NodeId, String)) {
-        let op = toks(t, n).first().copied().unwrap_or("");
+        let op = t.own_token_texts(n).collect::<Vec<_>>().first().copied().unwrap_or("");
         let kids: Vec<NodeId> = t.children(n).collect();
         let targets: Vec<NodeId> = match t.kind(n) {
             // `a <= b` is a comparison unless it is the statement itself.
@@ -1401,7 +1428,7 @@ impl Ctx<'_> {
         let pk = p.map(|p| t.kind(p));
         let exprs: Vec<NodeId> = match t.kind(n) {
             ParamDecl => {
-                if toks(t, n).first() == Some(&"defparam")
+                if t.own_token_texts(n).collect::<Vec<_>>().first() == Some(&"defparam")
                     || self.within(t, n, parent, &[CheckerDecl, SequenceDecl, PropertyDecl, CovergroupDecl])
                 {
                     return;
@@ -1428,7 +1455,7 @@ impl Ctx<'_> {
                 .filter(|&c| t.kind(c) == Literal || format!("{:?}", t.kind(c)).ends_with("Expr"))
                 .collect(),
             // ANSI port defaults; unpacked struct member defaults.
-            Declarator if toks(t, n).contains(&"=") => {
+            Declarator if t.own_token_texts(n).collect::<Vec<_>>().contains(&"=") => {
                 let port = pk == Some(Port)
                     && p.and_then(|p| up(parent, p)).and_then(|l| up(parent, l)).is_some_and(|h| {
                         t.kind(h) == Header
@@ -1437,7 +1464,8 @@ impl Ctx<'_> {
                     });
                 let member = pk == Some(DataDecl)
                     && p.and_then(|p| up(parent, p)).is_some_and(|d| {
-                        t.kind(d) == DataType && matches!(toks(t, d).first(), Some(&"struct" | &"union"))
+                        t.kind(d) == DataType
+                            && matches!(t.own_token_texts(d).collect::<Vec<_>>().first(), Some(&"struct" | &"union"))
                     });
                 if !port && !member {
                     return;
@@ -1544,7 +1572,7 @@ impl Ctx<'_> {
     /// other than an assignment, `?:`, a call, or a parameter, enum value
     /// or specparam.
     fn not_assignable(&self, ix: usize, t: &Tree, e: NodeId, parent: &[u32]) -> bool {
-        let op = toks(t, e).first().copied().unwrap_or("");
+        let op = t.own_token_texts(e).collect::<Vec<_>>().first().copied().unwrap_or("");
         match t.kind(e) {
             ParenExpr => t.children(e).next().is_some_and(|c| self.not_assignable(ix, t, c, parent)),
             Literal | CondExpr | CallExpr => true,
@@ -1562,7 +1590,7 @@ impl Ctx<'_> {
         if t.kind(e) != BinaryExpr {
             return;
         }
-        let op = toks(t, e).first().copied().unwrap_or("");
+        let op = t.own_token_texts(e).collect::<Vec<_>>().first().copied().unwrap_or("");
         if !ASSIGN_OPS.contains(&op) {
             return;
         }
@@ -1573,7 +1601,11 @@ impl Ctx<'_> {
         let (lhs, rhs) = (kids[0], kids[1]);
         // `a = b = c`: the inner assignment needs parentheses.
         for side in [lhs, rhs] {
-            if t.kind(side) == BinaryExpr && toks(t, side).first().is_some_and(|o| ASSIGN_OPS.contains(o) && *o != "<=")
+            if t.kind(side) == BinaryExpr
+                && t.own_token_texts(side)
+                    .collect::<Vec<_>>()
+                    .first()
+                    .is_some_and(|o| ASSIGN_OPS.contains(o) && *o != "<=")
             {
                 err(side, "an assignment inside an expression must be in parentheses".into());
                 return;
@@ -1585,7 +1617,8 @@ impl Ctx<'_> {
         while let Some(a) = cur {
             match t.kind(a) {
                 ProceduralBlock => {
-                    procedural = toks(t, a).first().is_some_and(|k| PROCEDURAL.contains(k));
+                    procedural =
+                        t.own_token_texts(a).collect::<Vec<_>>().first().is_some_and(|k| PROCEDURAL.contains(k));
                     break;
                 }
                 FunctionDecl | TaskDecl => {
@@ -1605,7 +1638,7 @@ impl Ctx<'_> {
             }
         }
         if procedural && t.kind(target) == MemberExpr {
-            let m_own = toks(t, target);
+            let m_own = t.own_token_texts(target).collect::<Vec<_>>();
             if m_own.len() == 2 && m_own[0] == "." {
                 if let Some(base) = t.children(target).next() {
                     if t.kind(base) == NameExpr {
@@ -1674,7 +1707,10 @@ impl Ctx<'_> {
         for d in t.children(n).filter(|&c| t.kind(c) == Declarator) {
             let Some(value) = t.children(d).find(|&c| !matches!(t.kind(c), Name | Dim)) else {
                 if prev_xz {
-                    err(d, format!("enum name '{}' after an x/z value needs a value", name_of(t, d)));
+                    err(
+                        d,
+                        format!("enum name '{}' after an x/z value needs a value", t.decl_name(d).unwrap_or_default()),
+                    );
                 }
                 continue;
             };
@@ -1692,7 +1728,13 @@ impl Ctx<'_> {
             let lit = (t.kind(value) == Literal).then(|| t.bare_text(value));
             let Some(lit) = lit else {
                 if any_xz && two_state {
-                    err(d, format!("enum '{}' has an x/z value but a two-state base type", name_of(t, d)));
+                    err(
+                        d,
+                        format!(
+                            "enum '{}' has an x/z value but a two-state base type",
+                            t.decl_name(d).unwrap_or_default()
+                        ),
+                    );
                 }
                 prev_xz = any_xz;
                 continue;
@@ -1705,12 +1747,21 @@ impl Ctx<'_> {
             let body = digits.get(1..).unwrap_or("");
             let xz = body.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?'));
             if xz && two_state {
-                err(d, format!("enum '{}' has an x/z value but a two-state base type", name_of(t, d)));
+                err(
+                    d,
+                    format!("enum '{}' has an x/z value but a two-state base type", t.decl_name(d).unwrap_or_default()),
+                );
             }
             prev_xz = xz;
             if let (Ok(size), Some(w)) = (size.trim().parse::<u64>(), width) {
                 if size != w {
-                    err(d, format!("enum value '{}' is {size} bits wide, the base type {w}", name_of(t, d)));
+                    err(
+                        d,
+                        format!(
+                            "enum value '{}' is {size} bits wide, the base type {w}",
+                            t.decl_name(d).unwrap_or_default()
+                        ),
+                    );
                 }
             }
         }
@@ -1719,14 +1770,16 @@ impl Ctx<'_> {
     /// A class that is not virtual must implement every pure constraint
     /// it inherits (18.5.2). Only for a chain of plain class names.
     fn pure_constraints(&self, t: &Tree, class: NodeId, err: &mut impl FnMut(NodeId, String)) {
-        let tk = toks(t, class);
+        let tk = t.own_token_texts(class).collect::<Vec<_>>();
         if tk.contains(&"virtual") || tk.contains(&"interface") {
             return;
         }
         let constraints = |t: &Tree, c: NodeId| -> Vec<(String, bool)> {
             t.children(c)
                 .filter(|&x| matches!(t.kind(x), ConstraintDecl | ConstraintPrototype))
-                .map(|x| (name_of(t, x), toks(t, x).contains(&"pure")))
+                .map(|x| {
+                    (t.decl_name(x).unwrap_or_default(), t.own_token_texts(x).collect::<Vec<_>>().contains(&"pure"))
+                })
                 .collect()
         };
         let mut defined: Vec<String> = constraints(t, class).into_iter().map(|c| c.0).collect();
@@ -1747,7 +1800,13 @@ impl Ctx<'_> {
         }
         for p in pure {
             if !defined.contains(&p) {
-                err(class, format!("class '{}' does not implement pure constraint '{p}'", name_of(t, class)));
+                err(
+                    class,
+                    format!(
+                        "class '{}' does not implement pure constraint '{p}'",
+                        t.decl_name(class).unwrap_or_default()
+                    ),
+                );
             }
         }
     }
@@ -1767,7 +1826,7 @@ impl Ctx<'_> {
     /// Retain ordinary declarations as well: they can hide an inherited randc.
     fn randc(&self, t: &Tree, c: NodeId, parent: &[u32], err: &mut impl FnMut(NodeId, String)) {
         let Some(name) = t.child(c, Name) else { return };
-        let (mut ct, mut class) = match toks(t, name).as_slice() {
+        let (mut ct, mut class) = match t.own_token_texts(name).collect::<Vec<_>>().as_slice() {
             [owner, "::", _] => match self.classes.get(*owner).map(Vec::as_slice) {
                 Some([(ix, class)]) => (&self.trees[*ix], *class),
                 _ => return,
@@ -1783,10 +1842,10 @@ impl Ctx<'_> {
         for depth in 0..32 {
             let fields = if depth == 0 { &mut own } else { &mut inherited };
             for d in ct.children(class).filter(|&n| ct.kind(n) == DataDecl) {
-                let qualifiers = toks(ct, d);
+                let qualifiers = ct.own_token_texts(d).collect::<Vec<_>>();
                 let cyclic = qualifiers.contains(&"randc") && (depth == 0 || !qualifiers.contains(&"local"));
                 for var in ct.children(d).filter(|&n| ct.kind(n) == Declarator) {
-                    fields.entry(name_of(ct, var)).or_insert(cyclic);
+                    fields.entry(ct.decl_name(var).unwrap_or_default()).or_insert(cyclic);
                 }
             }
             let Some(base) = self.base_class(ct, class) else { break };
@@ -1829,7 +1888,7 @@ impl Ctx<'_> {
                 }
                 MemberExpr => {
                     let base = t.children(e).next()?;
-                    let x = *toks(t, e).last()?;
+                    let x = *t.own_token_texts(e).collect::<Vec<_>>().last()?;
                     is_randc(e, Some(&t.bare_text(base)), x).then(|| x.to_owned())
                 }
                 _ => None,
@@ -1839,7 +1898,7 @@ impl Ctx<'_> {
             match t.kind(item) {
                 ConstraintItem if first_tok(t, item) == Some("solve") => {
                     // Solve lists consist of direct tokens, not expression nodes.
-                    let tk = toks(t, item);
+                    let tk = t.own_token_texts(item).collect::<Vec<_>>();
                     for (i, &x) in tk.iter().enumerate().skip(1) {
                         let receiver = if tk[i - 1] == "." && i >= 2 { Some(tk[i - 2]) } else { None };
                         if is_randc(item, receiver, x) {
@@ -1854,7 +1913,7 @@ impl Ctx<'_> {
                         }
                     }
                 }
-                ExprOrDist if toks(t, item).contains(&"dist") => {
+                ExprOrDist if t.own_token_texts(item).collect::<Vec<_>>().contains(&"dist") => {
                     if let Some(e) = t.children(item).next() {
                         if let Some(x) = field(e) {
                             err(e, format!("randc variable '{x}' cannot have a distribution"));
@@ -1868,7 +1927,7 @@ impl Ctx<'_> {
 
     /// IEEE 1800-2023 §6.6.7: `nettype data_type id [with resolve_func];`.
     fn check_nettype_decl(&self, ix: usize, t: &Tree, n: NodeId, parent: &[u32], err: &mut impl FnMut(NodeId, String)) {
-        let nt_name = name_of(t, n);
+        let nt_name = t.decl_name(n).unwrap_or_default();
         if let Some(dt) = t.child(n, DataType) {
             if let Some(ft) = first_tok(t, dt) {
                 if matches!(ft, "string" | "chandle" | "event" | "virtual") {
@@ -1878,7 +1937,8 @@ impl Ctx<'_> {
             }
             // Unpacked dimensions on nettype must not be dynamic/queue/associative.
             for d in t.children(dt).filter(|&c| t.kind(c) == Dim) {
-                let inner: Vec<&str> = toks(t, d).into_iter().filter(|&x| !matches!(x, "[" | "]")).collect();
+                let inner: Vec<&str> =
+                    t.own_token_texts(d).collect::<Vec<_>>().into_iter().filter(|&x| !matches!(x, "[" | "]")).collect();
                 if inner.is_empty() || inner.contains(&"$") || inner == ["*"] || t.child(d, DataType).is_some() {
                     err(d, format!("nettype '{nt_name}' cannot use dynamically-sized array dimensions"));
                     return;
@@ -1895,7 +1955,7 @@ impl Ctx<'_> {
                     .collect()
             })
             .unwrap_or_default();
-        if toks(t, n).contains(&"with") {
+        if t.own_token_texts(n).collect::<Vec<_>>().contains(&"with") {
             let Some(fn_node) = t.children(n).find(|&c| !matches!(t.kind(c), Attribute | DataType | Name)) else {
                 return;
             };
@@ -2050,7 +2110,7 @@ impl Ctx<'_> {
                                 );
                             } else {
                                 let p0 = ports[0];
-                                let p_own = toks(ft, p0);
+                                let p_own = ft.own_token_texts(p0).collect::<Vec<_>>();
                                 if p_own.iter().any(|&k| matches!(k, "output" | "inout" | "ref")) {
                                     err(
                                         fn_node,
@@ -2076,7 +2136,11 @@ impl Ctx<'_> {
                                     let dims: Vec<NodeId> =
                                         ft.children(decl_n).filter(|&d| ft.kind(d) == Dim).collect();
                                     let is_1d_dyn = dims.len() == 1
-                                        && toks(ft, dims[0]).into_iter().all(|x| matches!(x, "[" | "]"));
+                                        && ft
+                                            .own_token_texts(dims[0])
+                                            .collect::<Vec<_>>()
+                                            .into_iter()
+                                            .all(|x| matches!(x, "[" | "]"));
                                     if !is_1d_dyn {
                                         err(
                                             fn_node,
@@ -2104,13 +2168,13 @@ impl Ctx<'_> {
 
     /// IEEE 1800-2023 §6.6.8: `interconnect` nets/ports cannot declare an explicit data type or `var`.
     fn check_interconnect_decl(&self, t: &Tree, n: NodeId, err: &mut impl FnMut(NodeId, String)) {
-        let tk = toks(t, n);
+        let tk = t.own_token_texts(n).collect::<Vec<_>>();
         if tk.contains(&"var") {
             err(n, "interconnect net or port cannot be declared 'var'".into());
             return;
         }
         if let Some(dt) = t.child(n, DataType) {
-            let dt_own = toks(t, dt);
+            let dt_own = t.own_token_texts(dt).collect::<Vec<_>>();
             let only_signing = dt_own.iter().all(|&x| matches!(x, "signed" | "unsigned"));
             let has_named_or_kw_type =
                 !only_signing || t.children(dt).any(|c| t.kind(c) != Dim && t.kind(c) != Attribute);
@@ -2125,7 +2189,7 @@ impl Ctx<'_> {
         if self.within(t, n, parent, &[FunctionDecl, TaskDecl, MethodPrototype]) {
             return;
         }
-        let own = toks(t, n);
+        let own = t.own_token_texts(n).collect::<Vec<_>>();
         let Some(&net_kw) = own.iter().find(|k| BUILTIN_NET_KWS.contains(k)) else { return };
         let Some(dt) = t.child(n, DataType) else { return };
         // `check_inout_ports` already reports built-in two-state keywords on `inout` ports.
@@ -2170,7 +2234,7 @@ impl Ctx<'_> {
             match t.kind(anc) {
                 FunctionDecl | TaskDecl | ClassDecl | ModuleDecl | InterfaceDecl | ProgramDecl | PackageDecl
                 | CheckerDecl => return,
-                LoopStmt if toks(t, anc).first() == Some(&"foreach") => {
+                LoopStmt if t.own_token_texts(anc).collect::<Vec<_>>().first() == Some(&"foreach") => {
                     if foreach_loop_vars(t, anc).is_some_and(|vars| vars.iter().any(|v| v == ident)) {
                         err(base, format!("cannot assign to foreach loop variable '{ident}'"));
                         return;
@@ -2178,7 +2242,9 @@ impl Ctx<'_> {
                 }
                 SeqBlock | LoopStmt => {
                     let shadowed = t.children(anc).filter(|&c| t.kind(c) == DataDecl).any(|dd| {
-                        t.children(dd).filter(|&d| t.kind(d) == Declarator).any(|d| norm_ident(&name_of(t, d)) == ident)
+                        t.children(dd)
+                            .filter(|&d| t.kind(d) == Declarator)
+                            .any(|d| norm_ident(&t.decl_name(d).unwrap_or_default()) == ident)
                     });
                     if shadowed {
                         return;
@@ -2192,11 +2258,11 @@ impl Ctx<'_> {
 
     /// IEEE 1800-2023 §14.12: `default clocking <name>;` must name a clocking block declared in scope.
     fn check_default_clocking_ref(&self, t: &Tree, n: NodeId, parent: &[u32], err: &mut impl FnMut(NodeId, String)) {
-        let own = toks(t, n);
+        let own = t.own_token_texts(n).collect::<Vec<_>>();
         if !own.contains(&"default") || own.contains(&"endclocking") || t.child(n, TimingControl).is_some() {
             return;
         }
-        let nm = name_of(t, n);
+        let nm = t.decl_name(n).unwrap_or_default();
         let clean = norm_ident(&nm);
         if clean.is_empty() {
             return;
@@ -2204,9 +2270,9 @@ impl Ctx<'_> {
         let has_cb_def = |scope_node: NodeId| -> bool {
             let check_container = |cont: NodeId| -> bool {
                 t.children(cont).filter(|&c| t.kind(c) == ClockingDecl).any(|cd| {
-                    let c_own = toks(t, cd);
+                    let c_own = t.own_token_texts(cd).collect::<Vec<_>>();
                     (c_own.contains(&"endclocking") || t.child(cd, TimingControl).is_some())
-                        && norm_ident(&name_of(t, cd)) == clean
+                        && norm_ident(&t.decl_name(cd).unwrap_or_default()) == clean
                 })
             };
             check_container(scope_node) || t.child(scope_node, Body).is_some_and(check_container)
@@ -2257,13 +2323,15 @@ impl Ctx<'_> {
                 }
                 if matches!(t.kind(anc), SeqBlock | LoopStmt) {
                     let decl_hit = t.children(anc).filter(|&c| t.kind(c) == DataDecl).any(|dd| {
-                        t.children(dd).filter(|&d| t.kind(d) == Declarator).any(|d| norm_ident(&name_of(t, d)) == ident)
+                        t.children(dd)
+                            .filter(|&d| t.kind(d) == Declarator)
+                            .any(|d| norm_ident(&t.decl_name(d).unwrap_or_default()) == ident)
                     });
                     if decl_hit {
                         return true;
                     }
                     if t.kind(anc) == LoopStmt
-                        && toks(t, anc).first() == Some(&"foreach")
+                        && t.own_token_texts(anc).collect::<Vec<_>>().first() == Some(&"foreach")
                         && foreach_loop_vars(t, anc).is_some_and(|vs| vs.iter().any(|v| v == ident))
                     {
                         return true;
@@ -2284,7 +2352,7 @@ impl Ctx<'_> {
                     FunctionDecl | TaskDecl | ClassDecl | ProcAssign | Attribute | AttrSpec | ConcurrentAssert
                     | AssertStmt => continue,
                     BinaryExpr => {
-                        let own = toks(t, cur);
+                        let own = t.own_token_texts(cur).collect::<Vec<_>>();
                         if let Some(&op) = own.first() {
                             if ASSIGN_OPS.contains(&op)
                                 && (op != "<=" || up(parent, cur).is_some_and(|p| t.kind(p) == ExprStmt))
@@ -2304,7 +2372,7 @@ impl Ctx<'_> {
                         }
                     }
                     PrefixExpr | PostfixExpr => {
-                        let own = toks(t, cur);
+                        let own = t.own_token_texts(cur).collect::<Vec<_>>();
                         if own.first().is_some_and(|op| matches!(*op, "++" | "--")) {
                             if let Some(lhs) = t.children(cur).next() {
                                 if t.kind(lhs) == NameExpr && !t.token_bounds(lhs).is_none_or_multi() {
@@ -2365,16 +2433,18 @@ impl Ctx<'_> {
                 Instantiation | GateInst | NetAlias | BindDirective | SpecifyBlock | Attribute | ClassDecl => return,
                 SeqBlock | LoopStmt => {
                     let shadowed = t.children(anc).filter(|&c| matches!(t.kind(c), DataDecl | ParamDecl)).any(|dd| {
-                        t.children(dd).filter(|&d| t.kind(d) == Declarator).any(|d| norm_ident(&name_of(t, d)) == ident)
+                        t.children(dd)
+                            .filter(|&d| t.kind(d) == Declarator)
+                            .any(|d| norm_ident(&t.decl_name(d).unwrap_or_default()) == ident)
                     }) || (t.kind(anc) == LoopStmt
-                        && toks(t, anc).first() == Some(&"foreach")
+                        && t.own_token_texts(anc).collect::<Vec<_>>().first() == Some(&"foreach")
                         && foreach_loop_vars(t, anc).is_some_and(|vs| vs.iter().any(|v| v == ident)));
                     if shadowed {
                         return;
                     }
                 }
                 FunctionDecl | TaskDecl => {
-                    if norm_ident(&name_of(t, anc)) == ident {
+                    if norm_ident(&t.decl_name(anc).unwrap_or_default()) == ident {
                         return;
                     }
                     let port_shadow = t
@@ -2382,10 +2452,10 @@ impl Ctx<'_> {
                         .or_else(|| t.child(anc, Header).and_then(|h| t.child(h, PortList)))
                         .is_some_and(|pl| {
                             t.children(pl).filter(|&p| t.kind(p) == Port).any(|p| {
-                                norm_ident(&name_of(t, p)) == ident
+                                norm_ident(&t.decl_name(p).unwrap_or_default()) == ident
                                     || t.children(p)
                                         .filter(|&d| t.kind(d) == Declarator)
-                                        .any(|d| norm_ident(&name_of(t, d)) == ident)
+                                        .any(|d| norm_ident(&t.decl_name(d).unwrap_or_default()) == ident)
                             })
                         });
                     let body_node = t.child(anc, Body).unwrap_or(anc);
@@ -2393,7 +2463,7 @@ impl Ctx<'_> {
                         t.children(body_node).filter(|&c| matches!(t.kind(c), DataDecl | ParamDecl)).any(|dd| {
                             t.children(dd)
                                 .filter(|&d| t.kind(d) == Declarator)
-                                .any(|d| norm_ident(&name_of(t, d)) == ident)
+                                .any(|d| norm_ident(&t.decl_name(d).unwrap_or_default()) == ident)
                         });
                     if port_shadow || body_shadow {
                         return;
@@ -2424,7 +2494,7 @@ impl Ctx<'_> {
     /// IEEE 1800-2023 §30.4: parallel module path `(src => dst)` requires equal bit widths.
     fn check_specify_path(&self, ix: usize, t: &Tree, n: NodeId, parent: &[u32], err: &mut impl FnMut(NodeId, String)) {
         let Some(ps) = t.child(n, PathSpec) else { return };
-        let ps_toks = toks(t, ps);
+        let ps_toks = t.own_token_texts(ps).collect::<Vec<_>>();
         let is_parallel = ps_toks.contains(&"=>")
             || (ps_toks.contains(&"+=") && ps_toks.contains(&">"))
             || (ps_toks.contains(&"-=") && ps_toks.contains(&">"));
@@ -2462,7 +2532,7 @@ impl Ctx<'_> {
                         return Some(w);
                     }
                     // Implicit type with packed dimensions (`input wire [3:0] a`).
-                    let own = toks(dt_tree, dt);
+                    let own = dt_tree.own_token_texts(dt).collect::<Vec<_>>();
                     if own.iter().all(|&x| matches!(x, "signed" | "unsigned")) {
                         let mut w = 1u64;
                         for dm in dt_tree.children(dt) {
@@ -2516,7 +2586,7 @@ impl Ctx<'_> {
 
     /// IEEE 1800-2023 §28.11: drive strength pairs cannot be `(highz0, highz1)` or share polarity.
     fn check_drive_strength(&self, t: &Tree, n: NodeId, err: &mut impl FnMut(NodeId, String)) {
-        let own = toks(t, n);
+        let own = t.own_token_texts(n).collect::<Vec<_>>();
         let is_s0 = |s: &str| matches!(s, "supply0" | "strong0" | "pull0" | "weak0" | "highz0");
         let is_s1 = |s: &str| matches!(s, "supply1" | "strong1" | "pull1" | "weak1" | "highz1");
         let mut i = 0;
@@ -2544,7 +2614,7 @@ impl Ctx<'_> {
     fn check_clocking_scope(&self, t: &Tree, scope_node: NodeId, err: &mut impl FnMut(NodeId, String)) {
         let mut seen = false;
         for cd in t.children(scope_node).filter(|&c| t.kind(c) == ClockingDecl) {
-            if toks(t, cd).contains(&"global") {
+            if t.own_token_texts(cd).collect::<Vec<_>>().contains(&"global") {
                 if seen {
                     err(cd, "duplicate 'global clocking' declaration in the same scope".into());
                 }
@@ -2556,7 +2626,7 @@ impl Ctx<'_> {
     /// IEEE 1800-2023 §17.2 & §24.3: disallow hierarchical references into checkers, and disallow
     /// references from design elements (`module` / `interface` / `package`) into `program` items.
     fn check_hier_member(&self, ix: usize, t: &Tree, n: NodeId, parent: &[u32], err: &mut impl FnMut(NodeId, String)) {
-        let m_own = toks(t, n);
+        let m_own = t.own_token_texts(n).collect::<Vec<_>>();
         if m_own.len() != 2 || m_own[0] != "." {
             return;
         }
@@ -2585,7 +2655,7 @@ impl Ctx<'_> {
             }
             anc_opt = up(parent, anc);
         }
-        let same_checker = in_checker.is_some_and(|chk| name_of(t, chk) == bname);
+        let same_checker = in_checker.is_some_and(|chk| t.decl_name(chk).unwrap_or_default() == bname);
         if !same_checker
             && (self.checkers.contains(&bname)
                 || self.checker_insts.contains(&(ix, container, bname.clone()))
@@ -2622,7 +2692,7 @@ impl Ctx<'_> {
                     }
                     let is_cg = t.child(c, DataType).is_some_and(|dt| local_cgs.contains(t.bare_text(dt).trim()));
                     for d in t.children(c).filter(|&x| t.kind(x) == Declarator) {
-                        let vnm = name_of(t, d);
+                        let vnm = t.decl_name(d).unwrap_or_default();
                         if !vnm.is_empty() {
                             if is_cg {
                                 local_cgs.insert(vnm);
@@ -2633,7 +2703,7 @@ impl Ctx<'_> {
                     }
                 }
                 CovergroupDecl => {
-                    let cnm = name_of(t, c);
+                    let cnm = t.decl_name(c).unwrap_or_default();
                     if !cnm.is_empty() {
                         local_cgs.insert(cnm);
                     }
@@ -2660,7 +2730,7 @@ impl Ctx<'_> {
             }
             if t.kind(sub) == ExprStmt {
                 if let Some(be) = t.children(sub).next().filter(|&e| t.kind(e) == BinaryExpr) {
-                    let op = toks(t, be).first().copied().unwrap_or("");
+                    let op = t.own_token_texts(be).collect::<Vec<_>>().first().copied().unwrap_or("");
                     let kids: Vec<NodeId> = t.children(be).collect();
                     if ASSIGN_OPS.contains(&op)
                         && kids.len() == 2
@@ -2832,7 +2902,7 @@ impl Ctx<'_> {
                 let mut dir = "input".to_string();
                 let mut dty = "logic".to_string();
                 for p in t.children(pl).filter(|&c| t.kind(c) == Port) {
-                    let own = toks(t, p);
+                    let own = t.own_token_texts(p).collect::<Vec<_>>();
                     let exp_dir = own.iter().find(|&&x| matches!(x, "input" | "output" | "inout" | "ref")).copied();
                     let dt = t.child(p, DataType);
                     match (exp_dir, dt) {
@@ -2926,7 +2996,7 @@ impl Ctx<'_> {
                 let mut dir = "input";
                 let mut dt_first = "logic";
                 for p in t.children(pl).filter(|&c| t.kind(c) == Port) {
-                    let own = toks(t, p);
+                    let own = t.own_token_texts(p).collect::<Vec<_>>();
                     let exp_dir = own.iter().find(|&&x| matches!(x, "input" | "output" | "inout" | "ref")).copied();
                     let dt = t.child(p, DataType);
                     match (exp_dir, dt) {
@@ -2966,21 +3036,21 @@ impl Ctx<'_> {
         let mut exported_in_scope: crate::fx::FxSet<(usize, NodeId, String)> = Default::default();
 
         for (ix, t) in self.trees.iter().enumerate() {
-            let parent = parents(t);
+            let parent = t.parents();
             let scope_node_of = |n: NodeId| -> NodeId {
-                let mut cur = up(&parent, n);
+                let mut cur = up(parent, n);
                 while let Some(a) = cur {
                     if matches!(t.kind(a), ModuleDecl | InterfaceDecl | ProgramDecl | PackageDecl | ClassDecl) {
                         return a;
                     }
-                    cur = up(&parent, a);
+                    cur = up(parent, a);
                 }
                 t.root
             };
             for n in t.preorder() {
                 match t.kind(n) {
                     DpiImport => {
-                        let own = toks(t, n);
+                        let own = t.own_token_texts(n).collect::<Vec<_>>();
                         let spec = own.iter().find(|s| s.starts_with('"')).copied().unwrap_or("");
                         if spec == "\"DPI\"" {
                             out.push(Diag {
@@ -3000,7 +3070,7 @@ impl Ctx<'_> {
                         if is_pure && is_task {
                             out.push(Diag { tree: ix, node: n, message: "DPI task cannot be declared 'pure'".into() });
                         }
-                        let sv_name = name_of(t, n);
+                        let sv_name = t.decl_name(n).unwrap_or_default();
                         let c_id = if let Some(eq_pos) = own.iter().position(|&x| x == "=") {
                             own.get(eq_pos.wrapping_sub(1)).copied().unwrap_or("")
                         } else {
@@ -3028,7 +3098,7 @@ impl Ctx<'_> {
                         }
                     }
                     DpiExport => {
-                        let own = toks(t, n);
+                        let own = t.own_token_texts(n).collect::<Vec<_>>();
                         let spec = own.iter().find(|s| s.starts_with('"')).copied().unwrap_or("");
                         if spec == "\"DPI\"" {
                             out.push(Diag {
@@ -3068,12 +3138,16 @@ impl Ctx<'_> {
                         let mut found_node: Option<NodeId> = None;
                         for ch in t.children(container) {
                             match t.kind(ch) {
-                                FunctionDecl | TaskDecl | DpiImport if name_of(t, ch) == sv_name => {
+                                FunctionDecl | TaskDecl | DpiImport
+                                    if t.decl_name(ch).unwrap_or_default() == sv_name =>
+                                {
                                     found_node = Some(ch);
                                     break;
                                 }
                                 DataDecl | ParamDecl
-                                    if t.children(ch).any(|d| t.kind(d) == Declarator && name_of(t, d) == sv_name) =>
+                                    if t.children(ch).any(|d| {
+                                        t.kind(d) == Declarator && t.decl_name(d).unwrap_or_default() == sv_name
+                                    }) =>
                                 {
                                     found_node = Some(ch);
                                     break;
@@ -3202,5 +3276,25 @@ impl PreorderOf for Tree {
             stack.extend(kids.into_iter().rev());
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interconnect_recognized_as_builtin_net() {
+        assert!(BUILTIN_NET_KWS.contains(&"interconnect"));
+        let src = "module top; interconnect ic; initial ic = 1'b0; endmodule\n";
+        let tree = sv_syntax::parse_source(src, "ic.sv", Default::default());
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let trees = [tree];
+        let scopes = crate::scopes::build(&trees);
+        let diags = check(&trees, &scopes);
+        assert!(
+            diags.iter().any(|d| d.message.contains("procedural") || d.message.contains("net")),
+            "expected procedural assignment to interconnect net diagnostic, got {diags:?}"
+        );
     }
 }

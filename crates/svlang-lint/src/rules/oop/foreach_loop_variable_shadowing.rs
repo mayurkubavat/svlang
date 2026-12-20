@@ -1,5 +1,5 @@
 //! SVL-OOP-020 (ForeachLoopVariableShadowing): Flags loop index variables in
-//! 'foreach (arr[i])' loops that shadow an existing class property or routine
+//! `foreach (arr[i])` loops that shadow an existing class property or routine
 //! local variable.
 
 use crate::support::class_items::{class_items, declarators, kids};

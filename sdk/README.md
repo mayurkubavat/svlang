@@ -1,9 +1,9 @@
 # `svlang-sdk` — Pure C++23 & Frozen C11/Arrow Multi-Domain Hardware/EDA Compiler SDK
 
-`svlang-sdk` (`v0.7.0`) is a zero-dependency, pure-C++23 (`-std=c++23 -fno-exceptions -fno-rtti`) multi-domain Hardware/EDA compiler spine and binary-stable C11 SDK unifying **IEEE 1800-2023 SystemVerilog/SVA**, **IEEE 1801-2024 (UPF 3.1)** power intent, **IEEE 1666-2023 SystemC 3.0 & TLM-2.0**, **Synopsys SDC** multi-mode timing constraints, and **Accellera SystemRDL 2.0 / IEEE 1685 IP-XACT** register maps over one dense `EntityId` graph. It powers Salsa-style incremental queries with epoch-scoped memory, OpenUSD-style non-destructive domain overlays (`ExplainValueSource`), word-level SSA RTL netlists, immutable `.svdb` v2 snapshots, Hydra-style merging views, macro-aware transactional refactoring (`AtomicChange`), a 6-SPI plugin microkernel, a zero-copy Apache Arrow C Data Interface data plane (`libsvlang_sdk_c`), official C++23 / Python / Safe Rust / TypeScript bindings, and uniform LSP 3.17, native MCP 2026-07-28, DAP v1.71, and Surfer WCP servers.
+`svlang-sdk` (`v0.10.4`) is a zero-dependency, pure-C++23 (`-std=c++23 -fno-exceptions -fno-rtti`) multi-domain Hardware/EDA compiler spine and binary-stable C11 SDK unifying **IEEE 1800-2023 SystemVerilog/SVA**, **IEEE 1801-2024 (UPF 3.1)** power intent, **IEEE 1666-2023 SystemC 3.0 & TLM-2.0**, **Synopsys SDC** multi-mode timing constraints, and **Accellera SystemRDL 2.0 / IEEE 1685 IP-XACT** register maps over one dense `EntityId` graph. It powers Salsa-style incremental queries with epoch-scoped memory, parallel post-elaboration IEEE 1800-2023 static analysis (`sv::analysis`), OpenUSD-style non-destructive domain overlays (`ExplainValueSource`), word-level SSA RTL netlists, immutable `.svdb` v2 snapshots, Hydra-style merging views, macro-aware transactional refactoring (`AtomicChange`), a 6-SPI plugin microkernel, a zero-copy Apache Arrow C Data Interface data plane (`libsvlang_sdk_c`), official C++23 / Python / Safe Rust / TypeScript bindings, and uniform LSP 3.17, native MCP 2026-07-28, DAP v1.71, and Surfer WCP servers.
 
 - **Zero third-party runtime dependencies** — pure C++23 STL + strict C11 headers (`svsdk/{c_api,arrow_abi,plugin_abi}.h`).
-- **Frozen v1.1 C11 ABI firewall** — `libsvlang_sdk_c` exports *only* 39 `svsdk_*` C symbols (zero leaked C++ `_Z*` symbols, enforced by [`scripts/abi_gate.sh`](scripts/abi_gate.sh)).
+- **Frozen v1.2 C11 ABI firewall** — `libsvlang_sdk_c` exports *only* 49 `svsdk_*` C symbols (zero leaked C++ `_Z*` symbols, enforced by [`scripts/abi_gate.sh`](scripts/abi_gate.sh)).
 - **Polyglot bindings without C++ ABI lock-in** — official [C++23 RAII](bindings/cpp/README.md) (`<svsdk/session.hpp>`), [Python PyCapsule](bindings/python/README.md) (`svlang-sdk`), [Safe Rust](bindings/rust/README.md) (`svlang-sdk`), and [TypeScript/Node.js](bindings/ts/README.md) (`@svlang/sdk`).
 - **Zero-copy columnar data plane** — exports `DesignGraph` entity tables directly via the header-only Apache Arrow C Data Interface (`ARROW_C_DATA_INTERFACE`) for PyArrow, DuckDB, Polars, or `arrow-rs`.
 - **Host-isolated microkernel** — zero direct filesystem I/O or `dlopen`/`system`/`popen` in core libraries; external dynamic plugins load exclusively via host-injected callbacks.
@@ -31,15 +31,15 @@ cmake --install build/release --prefix /usr/local
 
 ### CMake (`find_package`)
 
-`cmake --install` publishes both `svlang-sdk` (`0.7`) and `svlang` (`0.6`) package configs exporting the `sv::` target namespace:
+`cmake --install` publishes both `svlang-sdk` (`0.10`) and `svlang` (`0.10`) package configs exporting the `sv::` target namespace:
 
 ```cmake
 # Recommended: ABI-stable C++23 RAII facade (or link sv::sdk_c directly for C11)
-find_package(svlang-sdk 0.7 CONFIG REQUIRED)
+find_package(svlang-sdk 0.10 CONFIG REQUIRED)
 target_link_libraries(my_tool PRIVATE sv::sdk_cpp)
 
-# Or full internal C++23 compiler spine (also supports legacy find_package(svlang 0.6 CONFIG REQUIRED))
-find_package(svlang 0.6 CONFIG REQUIRED)
+# Or full internal C++23 compiler spine (also supports legacy find_package(svlang 0.10 CONFIG REQUIRED))
+find_package(svlang 0.10 CONFIG REQUIRED)
 target_link_libraries(my_compiler PRIVATE sv::sdk)
 ```
 
@@ -193,15 +193,16 @@ with Host() as host:
 
 ## Architecture
 
-Strict 5-layer acyclic dependency graph enforced by [`scripts/gate.sh`](scripts/gate.sh) and `CMAKE_VERIFY_INTERFACE_HEADER_SETS=ON`:
+Strict 6-layer acyclic dependency graph enforced by [`scripts/gate.sh`](scripts/gate.sh) and `CMAKE_VERIFY_INTERFACE_HEADER_SETS=ON`:
 
 | Layer | Directory | CMake Targets | Responsibility |
 | --- | --- | --- | --- |
-| **Layer 0 — Core Foundation** | [`core/base/`](core/base/README.md), [`core/query/`](core/query/README.md) | `sv::base`, `sv::query` | Strong IDs, `Result<T>`, `Arena`/`EpochArena`, `SideTable`, `Logic4`, `VfsOverlay`/`VfsSnapshot`, `CancellationToken`, and Salsa-style `AnalysisHost`/`AnalysisSnapshot`. |
+| **Layer 0 — Core Foundation** | [`core/base/`](core/base/README.md), [`core/query/`](core/query/README.md) | `sv::base`, `sv::query` | Strong IDs, `Result<T>`, `Arena`/`EpochArena`, `SideTable`, `Logic4`, RFC 8259 JSON, `CheckedRangeSpan`, `WorkPool`, `VfsOverlay`/`VfsSnapshot`, `CancellationToken`, and Salsa-style `AnalysisHost`/`AnalysisSnapshot`. |
 | **Layer 1 — Frontends** | [`frontends/sv/`](frontends/sv/README.md), [`frontends/upf/`](frontends/upf/README.md), [`frontends/systemc/`](frontends/systemc/README.md), [`frontends/sdc/`](frontends/sdc/README.md), [`frontends/rdl/`](frontends/rdl/README.md) | `sv::syntax`, `sv::sema`, `sv::ir_power`, `sv::ir_sc`, `sv::ir_sdc`, `sv::ir_rdl` | IEEE 1800-2023 SV parser/elaborator, IEEE 1801-2024 (UPF 3.1) low-power parser/checker, IEEE 1666-2023 SystemC 3.0 & TLM-2.0, Synopsys SDC multi-mode timing overlays, and SystemRDL 2.0 / IEEE 1685 IP-XACT register maps. |
+| **Layer 1.5 — Static Analysis** | [`analysis/`](analysis/README.md) | `sv::analysis` | Parallel post-elaboration IEEE 1800-2023 static analysis (`AnalysisManager`, bit-range LSP driver tracking, CFG definite-assignment & latch analysis, unique/priority case & assertion checking). |
 | **Layer 2 — IR, Views & Persistence** | [`ir/rtl/`](ir/rtl/README.md), [`ir/svdb/`](ir/svdb/README.md), [`ir/views/`](ir/views/README.md), [`ir/kdb/`](ir/kdb/README.md), [`core/spine/`](core/spine/README.md), [`core/plugin/`](core/plugin/README.md) | `sv::ir_rtl`, `sv::db`, `sv::views`, `sv::kdb`, `sv::spine`, `sv::plugin` | Word-level SSA `Netlist` + `PassManager`, opt-in immutable content-addressed `.svdb` v2 container + causal traces/sidecars, Hydra 2.0 `MergingViewIndex` / `UiBridge` / DICE `ArtifactCache`, legacy `.svkdb` v1, multi-domain `DesignGraph` + layered overlays, and 6-SPI `PluginRegistry`. |
-| **Layer 3 — ABI & Bindings** | [`abi/c/`](abi/c/README.md), [`bindings/cpp/`](bindings/cpp/README.md), [`bindings/python/`](bindings/python/README.md), [`bindings/rust/`](bindings/rust/README.md), [`bindings/ts/`](bindings/ts/README.md) | `sv::sdk_c`, `sv::c_api`, `sv::sdk_cpp`, `sv::sdk`, Python `svlang-sdk`, Rust `svlang-sdk`, TypeScript `@svlang/sdk` | Frozen v1.1 C11 ABI (`libsvlang_sdk_c`, 39 `svsdk_*` symbols), Apache Arrow C Data Interface, C11 plugin SPI, C++23 RAII, Python PyCapsule, Safe Rust, and TypeScript/Node.js MCP+WCP bindings. |
-| **Layer 4 — Tools, MCP, DAP/WCP & CLI** | [`tools/lint/`](tools/lint/README.md), [`tools/lsp/`](tools/lsp/README.md), [`tools/mcp/`](tools/mcp/README.md), [`tools/dap_wcp/`](tools/dap_wcp/README.md), [`core/refactor/`](core/refactor/README.md), `apps/cli/` | `sv::lint`, `sv::lsp`, `sv::mcp`, `sv::dap_wcp`, `sv::refactor`, `svlang-cpp` | Static SV/UVM linter + `--fix`, LSP 3.17 server, native MCP 2026-07-28 server SDK (`TaskStore`, 15 DB-free tools, `RegisterTool`), DAP v1.71 + Surfer-compatible WCP servers, macro-aware transactional `AtomicChange`, and `svlang-cpp` CLI (`check`, `lint`, `lsp`, `mcp`, ...). |
+| **Layer 3 — ABI & Bindings** | [`abi/c/`](abi/c/README.md), [`bindings/cpp/`](bindings/cpp/README.md), [`bindings/python/`](bindings/python/README.md), [`bindings/rust/`](bindings/rust/README.md), [`bindings/ts/`](bindings/ts/README.md) | `sv::sdk_c`, `sv::c_api`, `sv::sdk_cpp`, `sv::sdk`, Python `svlang-sdk`, Rust `svlang-sdk`, TypeScript `@svlang/sdk` | Frozen v1.2 C11 ABI (`libsvlang_sdk_c`, 49 `svsdk_*` symbols), Apache Arrow C Data Interface, C11 plugin SPI, C++23 RAII, Python PyCapsule, Safe Rust, and TypeScript/Node.js MCP+WCP bindings. |
+| **Layer 4 — Tools, MCP, DAP/WCP & CLI** | [`tools/lint/`](tools/lint/README.md), [`tools/lsp/`](tools/lsp/README.md), [`tools/mcp/`](tools/mcp/README.md), [`tools/dap_wcp/`](tools/dap_wcp/README.md), [`core/refactor/`](core/refactor/README.md), [`apps/`](apps/README.md) | `sv::lint`, `sv::lsp`, `sv::mcp`, `sv::dap_wcp`, `sv::refactor`, `svlang-cpp` | Static SV/UVM linter + `--fix`, LSP 3.17 server, native MCP 2026-07-28 server SDK (`TaskStore`, 15 DB-free tools, `RegisterTool`), DAP v1.71 + Surfer-compatible WCP servers, macro-aware transactional `AtomicChange`, and `svlang-cpp` CLI (`check`, `lint`, `lsp`, `mcp`, ...). |
 
 ---
 
@@ -219,6 +220,7 @@ Strict 5-layer acyclic dependency graph enforced by [`scripts/gate.sh`](scripts/
   - [`frontends/systemc/README.md`](frontends/systemc/README.md) — `sv::ir_sc` (IEEE 1666-2023 SystemC 3.0 & TLM-2.0 frontend/emitter)
   - [`frontends/sdc/README.md`](frontends/sdc/README.md) — `sv::ir_sdc` (Synopsys SDC multi-mode timing constraint parser & overlays)
   - [`frontends/rdl/README.md`](frontends/rdl/README.md) — `sv::ir_rdl` (SystemRDL 2.0 & IEEE 1685 IP-XACT register-map frontend)
+- **Static Analysis ([`analysis/README.md`](analysis/README.md))** — `sv::analysis` (parallel post-elaboration LSP driver tracking, CFG dataflow/latch analysis, case/assertion checking)
 - **IR, Views & Persistence ([`ir/README.md`](ir/README.md))**
   - [`ir/rtl/README.md`](ir/rtl/README.md) — `sv::ir_rtl` (word-level SSA `Netlist`, `PassManager`, emitters)
   - [`ir/svdb/README.md`](ir/svdb/README.md) — `sv::db` (opt-in immutable `.svdb` v2 snapshots, causal traces, sidecars)
@@ -229,13 +231,15 @@ Strict 5-layer acyclic dependency graph enforced by [`scripts/gate.sh`](scripts/
   - [`tools/lsp/README.md`](tools/lsp/README.md) — `sv::lsp` (LSP 3.17 JSON-RPC server)
   - [`tools/mcp/README.md`](tools/mcp/README.md) — `sv::mcp` (extensible native MCP 2026-07-28 server SDK + `TaskStore`)
   - [`tools/dap_wcp/README.md`](tools/dap_wcp/README.md) — `sv::dap_wcp` (DAP v1.71 trace stepper & Surfer-compatible WCP server)
+- **CLI Applications ([`apps/README.md`](apps/README.md))** — `svlang-cpp` standalone parity CLI
 - **ABI & Language Bindings ([`abi/README.md`](abi/README.md), [`bindings/README.md`](bindings/README.md))**
-  - [`abi/c/README.md`](abi/c/README.md) — `sv::sdk_c` & `sv::c_api` (frozen v1.1 C11 ABI, Arrow C Data Interface, C plugin SPI)
+  - [`abi/c/README.md`](abi/c/README.md) — `sv::sdk_c` & `sv::c_api` (frozen v1.2 C11 ABI, Arrow C Data Interface, C plugin SPI)
   - [`bindings/cpp/README.md`](bindings/cpp/README.md) — `sv::sdk_cpp` (header-only C++23 RAII `<svsdk/session.hpp>`)
   - [`bindings/python/README.md`](bindings/python/README.md) — Python `svlang-sdk` (`ctypes` + Arrow PyCapsule)
   - [`bindings/rust/README.md`](bindings/rust/README.md) — Rust `svlang-sdk-sys` + `svlang-sdk` (safe RAII, zero external crates)
   - [`bindings/ts/README.md`](bindings/ts/README.md) — TypeScript/Node.js `@svlang/sdk` (MCP 2026-07-28 + `AbortSignal` + WCP)
-- **Examples, Agent Skills & Metadata**
+- **Examples, API Docs, Agent Skills & Metadata**
+  - [`docs/Doxyfile`](docs/Doxyfile) & [`docs/Doxyfile.internals`](docs/Doxyfile.internals) — Doxygen public API (`WARN_AS_ERROR = YES`) and full internals reference generators
   - [`examples/README.md`](examples/README.md) — standalone C11 examples, fixtures, and deep-dive roadmap
   - [`skills/svlang-sdk/SKILL.md`](skills/svlang-sdk/SKILL.md) — AI agent engineering skill & topic references
   - [`llms.txt`](llms.txt) — machine-readable sitemap for LLM/agent ingestion
@@ -247,7 +251,8 @@ Strict 5-layer acyclic dependency graph enforced by [`scripts/gate.sh`](scripts/
 
 ```bash
 ./scripts/gate.sh                                    # 7-stage gate: fmt/DAG, dev+headers, clang-tidy, ASan/UBSan, TSan, Release, abi_gate, install+examples
-./scripts/abi_gate.sh                                # Strict C11/C++23 header hygiene + libsvlang_sdk_c symbol export firewall (39 svsdk_* / 0 _Z*)
+./scripts/abi_gate.sh                                # Strict C11/C++23 header hygiene + libsvlang_sdk_c symbol export firewall (49 svsdk_* / 0 _Z*)
+(cd .. && doxygen sdk/docs/Doxyfile)                 # Public API reference (run from repo root; 0 warnings under WARN_AS_ERROR = YES)
 python3 ./scripts/lint_parity_gate.py --all          # Paired bad.sv/good.sv lint fixture & --fix parity (428/428)
 python3 ./scripts/diff_rust_gate.py                  # Differential parity vs Rust svlang + lossless trivia check
 ```

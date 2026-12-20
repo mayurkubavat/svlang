@@ -1,3 +1,9 @@
+/// @file
+/// @brief Top-level recursive-descent driver (`ParseTokens`, `ParseSourceString`) and
+/// error-recovery synchronization.
+///
+/// Invariant: guarantees forward token progress in recovering mode to avoid infinite error loops.
+
 #include <algorithm>
 #include <cstdlib>
 
@@ -450,24 +456,6 @@ Status Parser::CheckUnsupportedGuard() const {
                    "or built with SVPP_ENABLE_FC4SC=OFF)",
                    t.text),
         t.loc));
-  }
-  return OkStatus();
-}
-
-Status Parser::RequireEdition(LrmEdition min_edition, std::string_view construct,
-                              SourceLoc loc) const {
-  if (!features_.edition_policy.IsEditionEnabled(features_.edition)) {
-    return std::unexpected(Error::Make(
-        ErrorCode::kUnsupportedConstruct,
-        sv::Format("{} is disabled by the active EditionPolicy", LrmEditionName(features_.edition)),
-        loc));
-  }
-  if (static_cast<uint16_t>(features_.edition) < static_cast<uint16_t>(min_edition)) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kUnsupportedConstruct,
-                    sv::Format("{} requires {} or later (active edition: {})", construct,
-                               LrmEditionName(min_edition), LrmEditionName(features_.edition)),
-                    loc));
   }
   return OkStatus();
 }

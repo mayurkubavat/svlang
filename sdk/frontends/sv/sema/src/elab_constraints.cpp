@@ -1,3 +1,9 @@
+/// @file
+/// @brief IEEE 1800-2023 §18.5 class constraint semantic validation (out-of-block parity,
+/// pure/static rules).
+///
+/// Invariant: runs after `DesignIndex` links out-of-block constraint bodies and base classes.
+
 // IEEE 1800-2023 §18.5 class constraint declarations and randc restrictions.
 #include <algorithm>
 #include <string>

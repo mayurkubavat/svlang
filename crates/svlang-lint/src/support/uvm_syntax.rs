@@ -12,14 +12,7 @@ pub(crate) fn case_keyword(c: &Cst, n: NodeId) -> Option<u32> {
     c.toks(n).find(|&t| matches!(c.text_of(t), "case" | "casex" | "casez"))
 }
 
-pub(crate) fn subtree(c: &Cst, n: NodeId) -> Vec<NodeId> {
-    c.tree.subtree(n)
-}
-
-/// A declaration's name (`cls.name`, a routine's last name token).
-pub(crate) fn decl_name(c: &Cst, n: NodeId) -> String {
-    c.tree.child(n, Name).map(|x| c.tree.bare_text(x)).unwrap_or_default()
-}
+pub(crate) use crate::support::cst::{decl_name, subtree};
 
 /// The Name node of a declaration.
 pub(crate) fn name_node(c: &Cst, n: NodeId) -> Option<NodeId> {

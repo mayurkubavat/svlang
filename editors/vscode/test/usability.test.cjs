@@ -4,17 +4,34 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { buildSync } = require('esbuild');
 
-// Exercise the real command handlers without activating VS Code or starting a server.
+// Exercise the real command handlers and helpers without activating VS Code or starting a server.
 const src = path.resolve(__dirname, '../src');
 const bundle = buildSync({
     stdin: {
-        contents: readFileSync(path.join(src, 'extension.ts'), 'utf8') + `
-            export { runUpdateBaseline, runQuickLinterSetup, importSimulatorCommand, LintTriageProvider, mergeQuickFixes };
-            export function connect(fake) { client = fake; }
+        contents: `
+            export { runUpdateBaseline, runQuickLinterSetup, importSimulatorCommand, runProjectLint, runLintNow } from './commands';
+            export { LintTriageProvider } from './views';
+            export { mergeQuickFixes } from './quickFixes';
+            export { isPathWithinRoot } from './config';
+            export { PRESETS, HOVER_TRUSTED_COMMANDS } from './types';
+            export {
+                setClient as connect,
+                getLatestStatus,
+                patchLatestStatus,
+                scopeHoverTrust,
+                registerMacroDoc,
+                evictMacroDoc,
+                macroDocCount,
+                disposeResources
+            } from './client';
         `,
-        resolveDir: src, loader: 'ts'
+        resolveDir: src,
+        loader: 'ts'
     },
-    platform: 'node', format: 'cjs', bundle: true, write: false,
+    platform: 'node',
+    format: 'cjs',
+    bundle: true,
+    write: false,
     external: ['vscode', 'vscode-languageclient/node']
 });
 const load = new Function('module', 'require', bundle.outputFiles[0].text);
@@ -26,10 +43,23 @@ function kind(value) {
     return { value, contains: other => other.value === value || other.value.startsWith(value + '.') };
 }
 
-function session(picks = [], trigger = 'off', legacy = false) {
+function session(picks = [], trigger = 'off', legacy = false, opts = {}) {
     const requests = [], updates = [], warnings = [];
     const vscode = {
-        EventEmitter: class { fire() {} },
+        EventEmitter: class {
+            constructor() { this.disposed = false; }
+            fire() {}
+            dispose() { this.disposed = true; }
+        },
+        MarkdownString: class {
+            constructor(value, supportThemeIcons) {
+                this.value = value ?? '';
+                this.supportThemeIcons = Boolean(supportThemeIcons);
+            }
+        },
+        Uri: {
+            parse: s => ({ toString: () => s, fsPath: s.replace(/^file:\/\//, '') })
+        },
         TreeItem: class { constructor(label) { this.label = label; } },
         TreeItemCollapsibleState: { None: 0 },
         ThemeIcon: class {},
@@ -70,13 +100,16 @@ function session(picks = [], trigger = 'off', legacy = false) {
         } } },
         async sendRequest(method, params) {
             requests.push([method, params]);
+            if (opts.failMethod === method) {
+                throw new Error(`simulated failure in ${method}`);
+            }
             if (method === 'svlang/initProject') {
                 return { ok: false, conflicts: ['/demo/.svlang/project.json'], error: 'project.json already exists' };
             }
             if (method === 'svlang/lintProject') return clean;
         }
     });
-    return { ...mod.exports, requests, updates, warnings, docs: vscode.workspace.textDocuments };
+    return { ...mod.exports, requests, updates, warnings, docs: vscode.workspace.textDocuments, vscode };
 }
 
 for (const trigger of ['off', 'onType', 'onSave']) {
@@ -121,7 +154,6 @@ test('triage distinguishes a stale clean result from a fresh run', () => {
     assert.match(visible(), /changed|stale/i);
     assert.match(visible(), /rerun/i);
     assert.ok(triage.getChildren().some(item => item.command?.command === 'svlang.rerunProjectLint'));
-    // Completing a scan started before the edit must not clear the stale indicator.
     triage.setResult(clean, 'soundness', start);
     assert.match(visible(), /changed|stale/i);
     triage.setResult(clean, 'soundness');
@@ -158,7 +190,6 @@ test('source.fixAll returns only the server fix', () => {
     const actions = mergeQuickFixes([fix], document, { diagnostics, only: kind('source.fixAll') });
     assert.deepEqual(actions, [fix]);
 });
-
 
 test('older servers cannot silently persist files, mislabel an audit or replace a baseline', async () => {
     const s = session(['soundness', 'inMemory', 'soundness', 'saveAndAudit'], 'off', true);
@@ -206,4 +237,62 @@ test('an unsaved editor in the scanned project prevents a false clean rerun', ()
     assert.match(triage.getChildren()[0].label, /changed since scan/i);
     triage.setResult({ ...clean, root: '/demo' });
     assert.doesNotMatch(triage.getChildren()[0].label, /unsaved|changed/i);
+});
+
+test('isPathWithinRoot rejects sibling directories sharing a string prefix', () => {
+    const { isPathWithinRoot } = session();
+    assert.equal(isPathWithinRoot('/demo', '/demo/rtl/top.sv'), true);
+    assert.equal(isPathWithinRoot('/demo', '/demo'), true);
+    assert.equal(isPathWithinRoot('/demo', '/demo-sibling/top.sv'), false);
+    assert.equal(isPathWithinRoot('', '/demo/top.sv'), false);
+});
+
+test('runLintNow resets linting spinner state even when request throws', async () => {
+    const s = session([], 'off', false, { failMethod: 'svlang/lintNow' });
+    s.patchLatestStatus({ state: 'ready' });
+    await s.runLintNow({});
+    assert.equal(s.getLatestStatus().state, 'ready');
+    assert.equal(s.warnings.length, 1);
+    assert.match(s.warnings[0], /simulated failure/);
+});
+
+test('runProjectLint catches server failures without throwing', async () => {
+    const s = session([], 'off', false, { failMethod: 'svlang/lintProject' });
+    await s.runProjectLint({});
+    assert.equal(s.warnings.length, 1);
+    assert.match(s.warnings[0], /simulated failure/);
+});
+
+test('PRESETS includes security, advisory, and guide presets', () => {
+    const { PRESETS } = session();
+    const values = new Set(PRESETS.map(p => p.value));
+    for (const expected of ['security', 'advisory', 'guide', 'formal-ready', 'all', '']) {
+        assert.ok(values.has(expected), `missing preset: ${expected}`);
+    }
+});
+
+test('scopeHoverTrust restricts isTrusted to explicit svlang command allowlist', () => {
+    const { scopeHoverTrust, HOVER_TRUSTED_COMMANDS, vscode } = session();
+    const hover = scopeHoverTrust({ contents: [new vscode.MarkdownString('**sig**')] });
+    const ms = hover.contents[0];
+    assert.notEqual(ms.isTrusted, true);
+    assert.deepEqual(ms.isTrusted, { enabledCommands: [...HOVER_TRUSTED_COMMANDS] });
+});
+
+test('macro virtual docs are evicted on close and cleared on disposeResources', () => {
+    const { registerMacroDoc, evictMacroDoc, macroDocCount, disposeResources } = session();
+    const u1 = registerMacroDoc('MY_MAC', '// expanded 1');
+    const u2 = registerMacroDoc('MY_MAC', '// expanded 2');
+    assert.equal(macroDocCount(), 2);
+    assert.equal(evictMacroDoc(u1.toString()), true);
+    assert.equal(macroDocCount(), 1);
+    disposeResources();
+    assert.equal(macroDocCount(), 0);
+    assert.equal(evictMacroDoc(u2.toString()), false);
+});
+
+test('package.json uses lowercase $(call-incoming) codicon', () => {
+    const pkg = readFileSync(path.resolve(__dirname, '../package.json'), 'utf8');
+    assert.doesNotMatch(pkg, /\$\(CallIncoming\)/);
+    assert.match(pkg, /\$\(call-incoming\)/);
 });

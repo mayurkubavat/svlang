@@ -1,3 +1,9 @@
+/// @file
+/// @brief IEEE 1800-2023 expression type inference (`TypeResolver::TypeOf`).
+///
+/// Invariant: follows §11.8.1 Table 11-21 widths (including self-determined LHS width for `**`) and
+/// guards replication widths.
+
 #include <algorithm>
 #include <cstdlib>
 #include <type_traits>
@@ -5,6 +11,7 @@
 #include <variant>
 
 #include "sv/base/logic4.hpp"
+#include "sv/base/range_span.hpp"
 #include "sv/sema/type_format.hpp"
 #include "sv/sema/type_resolver.hpp"
 
@@ -314,7 +321,7 @@ ExprTypeResult TypeResolver::TypeOf(const syntax::Expr& expr, const ScopeContext
             base_res.type.packed_dims.erase(base_res.type.packed_dims.begin());
             uint32_t w = 1;
             for (const auto& [hi, lo] : base_res.type.packed_dims) {
-              w *= static_cast<uint32_t>(std::abs(hi - lo) + 1);
+              w *= sv::base::ClampedRangeSpan(hi, lo);
             }
             base_res.type.width = w;
             base_res.type.msb = base_res.type.packed_dims.front().first;
@@ -343,7 +350,7 @@ ExprTypeResult TypeResolver::TypeOf(const syntax::Expr& expr, const ScopeContext
             const auto rhs_v = TryEvalConstInt(*node.rhs, ctx);
             if (node.kind == syntax::SliceKind::kConstRange && lhs_v.has_value() &&
                 rhs_v.has_value()) {
-              w = static_cast<uint32_t>(std::abs(*lhs_v - *rhs_v) + 1);
+              w = sv::base::ClampedRangeSpan(*lhs_v, *rhs_v);
             } else if (node.kind != syntax::SliceKind::kConstRange && rhs_v.has_value() &&
                        *rhs_v > 0) {
               w = static_cast<uint32_t>(*rhs_v);
@@ -440,6 +447,17 @@ ExprTypeResult TypeResolver::TypeOf(const syntax::Expr& expr, const ScopeContext
                                    both_short),
                 both_short ? "shortreal" : "real");
           }
+          if (node.op == syntax::BinaryOp::kPow) {
+            // IEEE 1800-2023 §11.8.1 Table 11-21: exponentiation `lhs ** rhs` has the
+            // self-determined width and signedness of `lhs` (4-state if either operand is).
+            ExprTypeResult res = lhs;
+            const bool promoted_four = !lhs.type.four_state && rhs.type.four_state;
+            res.type.four_state = lhs.type.four_state || rhs.type.four_state;
+            if (res.type.four_state && res.type.kind == syntax::BaseTypeKind::kBit) {
+              res.type.kind = syntax::BaseTypeKind::kLogic;
+            }
+            return promoted_four ? MakeExprResult(res.type) : res;
+          }
           const uint32_t w = std::max(lhs.type.width, rhs.type.width);
           const bool sg = lhs.type.is_signed && rhs.type.is_signed;
           const bool four = lhs.type.four_state || rhs.type.four_state;
@@ -512,7 +530,7 @@ ExprTypeResult TypeResolver::TypeOf(const syntax::Expr& expr, const ScopeContext
         } else if constexpr (std::is_same_v<T, syntax::ReplicateExpr>) {
           const int64_t cnt =
               node.count != nullptr ? TryEvalConstInt(*node.count, ctx).value_or(1) : 1;
-          uint32_t elem_w = 0;
+          uint64_t elem_w = 0;
           bool four = false;
           for (const syntax::ExprPtr& el : node.elements) {
             if (el == nullptr) {
@@ -522,8 +540,16 @@ ExprTypeResult TypeResolver::TypeOf(const syntax::Expr& expr, const ScopeContext
             elem_w += er.is_valid ? er.type.width : 1u;
             four = four || er.type.four_state;
           }
-          const uint32_t w =
-              static_cast<uint32_t>(std::max<int64_t>(1, cnt)) * std::max<uint32_t>(1u, elem_w);
+          constexpr uint64_t kMaxReplicateWidth = 1u << 26u;
+          uint32_t w = 0;
+          if (cnt > 0 && elem_w > 0) {
+            const auto ucnt = static_cast<uint64_t>(cnt);
+            if (ucnt > kMaxReplicateWidth / elem_w) {
+              w = static_cast<uint32_t>(kMaxReplicateWidth);
+            } else {
+              w = static_cast<uint32_t>(ucnt * elem_w);
+            }
+          }
           return MakeExprResult(MakeSimpleExprType(
               four ? syntax::BaseTypeKind::kLogic : syntax::BaseTypeKind::kBit, w, false, four));
         } else if constexpr (std::is_same_v<T, syntax::AssignExpr>) {

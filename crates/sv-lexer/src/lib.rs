@@ -12,6 +12,8 @@
 //! assert_eq!(toks.iter().map(|t| t.text(src)).collect::<String>(), src);
 //! ```
 
+#![warn(missing_docs)]
+
 mod edition;
 mod keywords;
 pub use edition::{
@@ -202,7 +204,7 @@ impl<'a> Lexer<'a> {
             self.eat_while(is_based_digit);
             return Kind::VectorDigits;
         }
-        if !matches!(c, b' ' | b'\t') {
+        if !matches!(c, b' ' | b'\t' | 0x0B | 0x0C | b'\r' | b'\n') {
             self.pending_digits = false;
         }
         match c {
@@ -345,7 +347,7 @@ impl<'a> Lexer<'a> {
             // Digits may follow after white space, a newline included
             // (IEEE 1800 5.7.1): 8'h FF.
             let mut j = k + 1;
-            while matches!(self.peek(j), b' ' | b'\t' | b'\r' | b'\n') {
+            while matches!(self.peek(j), b' ' | b'\t' | 0x0B | 0x0C | b'\r' | b'\n') {
                 j += 1;
             }
             // A macro may give the digits: 32'h`ADDR.
@@ -575,6 +577,25 @@ mod tests {
                 (Kind::Identifier, "g"),
                 (Kind::Punct, "!=?"),
                 (Kind::Identifier, "h"),
+            ]
+        );
+    }
+
+    #[test]
+    fn based_literal_digits_across_newlines() {
+        use Kind::*;
+        assert_eq!(
+            kinds("8'h\nFF 8'h\r\n0A 4'b \n 1010"),
+            [
+                (IntegerLiteral, "8"),
+                (IntegerBase, "'h"),
+                (VectorDigits, "FF"),
+                (IntegerLiteral, "8"),
+                (IntegerBase, "'h"),
+                (VectorDigits, "0A"),
+                (IntegerLiteral, "4"),
+                (IntegerBase, "'b"),
+                (VectorDigits, "1010"),
             ]
         );
     }

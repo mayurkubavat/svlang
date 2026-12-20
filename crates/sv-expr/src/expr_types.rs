@@ -151,11 +151,30 @@ pub fn literal_type(text: &str) -> Option<TypeInfo> {
             return None;
         }
         let rest = t[q + 1..].to_ascii_lowercase();
-        let signed = rest.starts_with('s');
-        let digits = rest.trim_start_matches('s');
-        let digits = &digits[1.min(digits.len())..];
+        let (signed, rest) = match rest.strip_prefix('s') {
+            Some(r) => (true, r),
+            None => (false, rest.as_str()),
+        };
+        let mut chars = rest.chars();
+        let base = chars.next()?;
+        if !matches!(base, 'b' | 'o' | 'd' | 'h') {
+            return None;
+        }
+        let digits = chars.as_str();
         let f = digits.contains(['x', 'z', '?']);
         return Some(ranged(size, signed, f));
+    }
+    let time_body = t
+        .strip_suffix("fs")
+        .or_else(|| t.strip_suffix("ps"))
+        .or_else(|| t.strip_suffix("ns"))
+        .or_else(|| t.strip_suffix("us"))
+        .or_else(|| t.strip_suffix("ms"))
+        .or_else(|| t.strip_suffix('s'));
+    if let Some(num) = time_body {
+        if !num.is_empty() && num.parse::<f64>().is_ok() {
+            return Some(TypeInfo::other("realtime"));
+        }
     }
     if t.contains('.') || (t.contains(['e', 'E']) && t.parse::<f64>().is_ok()) {
         return Some(TypeInfo::other("real"));
@@ -164,9 +183,6 @@ pub fn literal_type(text: &str) -> Option<TypeInfo> {
         let mut ti = vector(32, true, false);
         ti.text = "int".to_string();
         return Some(ti);
-    }
-    if t.ends_with('s') {
-        return Some(TypeInfo::other("realtime"));
     }
     None
 }
@@ -203,8 +219,36 @@ pub fn syscall_type(name: &str, arg0_integral: Option<(u32, bool, bool)>) -> Opt
             let (w, s, f) = arg0_integral?;
             Some(vector(w, s, f))
         }
-        "$time" | "$stime" => Some(named(64, false, true, "time")),
+        "$time" => Some(named(64, false, true, "time")),
+        "$stime" => Some(named(32, false, false, "int unsigned")),
         "$realtime" | "$itor" | "$bitstoreal" => Some(TypeInfo::other("real")),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_type_handles_utf8_malformed_and_double_signed() {
+        assert_eq!(literal_type("8'é"), None);
+        assert_eq!(literal_type("'sssb1"), None);
+        assert_eq!(literal_type("8'sb1010").and_then(|t| t.integral), Some((8, true, false)));
+    }
+
+    #[test]
+    fn literal_type_fractional_time_is_realtime_and_stime_is_32bit_unsigned() {
+        assert_eq!(literal_type("1.5ns").map(|t| t.text), Some("realtime".to_string()));
+        assert_eq!(literal_type("10ps").map(|t| t.text), Some("realtime".to_string()));
+        assert_eq!(literal_type("1.5").map(|t| t.text), Some("real".to_string()));
+
+        let stime = syscall_type("$stime", None).expect("$stime type");
+        assert_eq!(stime.text, "int unsigned");
+        assert_eq!(stime.integral, Some((32, false, false)));
+
+        let time = syscall_type("$time", None).expect("$time type");
+        assert_eq!(time.text, "time");
+        assert_eq!(time.integral, Some((64, false, true)));
     }
 }

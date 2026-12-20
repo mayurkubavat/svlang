@@ -1,3 +1,8 @@
+/// @file
+/// @brief Internal declaration of the `CanonicalInstanceBody` flyweight specialization cache.
+///
+/// Invariant: internal to `sv::sema`; never installed as a public header.
+
 // =============================================================================
 // elab_body_cache.hpp — Flyweight Canonical Module-Body Cache Helpers
 // =============================================================================

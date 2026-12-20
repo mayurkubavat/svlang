@@ -1,20 +1,19 @@
-// =============================================================================
-// sv/query/host.hpp — Salsa-Style Incremental Query Host & Memoized Snapshots
-// =============================================================================
-//
-// `sv::query` provides a zero-dependency, `-fno-exceptions -fno-rtti`,
-// thread-safe incremental computation engine layered directly over `sv::base`:
-//   1. `AnalysisHost` owns the mutable `VfsOverlay`, monotonic `Revision`,
-//      durability watermarks (`kLow`, `kMedium`, `kHigh`), active `EpochArena`,
-//      and cooperative `CancellationSource`.
-//   2. `AnalysisSnapshot` is a cheaply copyable immutable view pinned to one
-//      revision that evaluates memoized queries with O(1) durability validation,
-//      input-hash early cutoff, and `changed_at` backdating when semantic hashes
-//      remain unchanged across edits.
-//   3. Committing a real change cancels in-flight readers with
-//      `CancelReason::kPendingWrite` and rotates the `EpochArena` so memory from
-//      superseded revisions reclaims as soon as readers release old snapshots.
-// =============================================================================
+/// @file
+/// @brief Salsa-Style Incremental Query Host & Memoized Snapshots
+///
+///
+/// `sv::query` provides a zero-dependency, `-fno-exceptions -fno-rtti`,
+/// thread-safe incremental computation engine layered directly over `sv::base`:
+///   1. `AnalysisHost` owns the mutable `VfsOverlay`, monotonic `Revision`,
+///      durability watermarks (`kLow`, `kMedium`, `kHigh`), active `EpochArena`,
+///      and cooperative `CancellationSource`.
+///   2. `AnalysisSnapshot` is a cheaply copyable immutable view pinned to one
+///      revision that evaluates memoized queries with O(1) durability validation,
+///      input-hash early cutoff, and `changed_at` backdating when semantic hashes
+///      remain unchanged across edits.
+///   3. Committing a real change cancels in-flight readers with
+///      `CancelReason::kPendingWrite` and rotates the `EpochArena` so memory from
+///      superseded revisions reclaims as soon as readers release old snapshots.
 
 #pragma once
 
@@ -42,29 +41,44 @@ namespace sv::query {
 
 /// Cumulative telemetry counters for an `AnalysisHost` and its snapshots.
 struct QueryStats {
+  /// Total queries.
   uint64_t total_queries = 0;
+  /// Cache hits.
   uint64_t cache_hits = 0;
+  /// Early cutoffs.
   uint64_t early_cutoffs = 0;
+  /// Recomputations.
   uint64_t recomputations = 0;
+  /// Cancelled queries.
   uint64_t cancelled_queries = 0;
+  /// Revisions committed.
   uint64_t revisions_committed = 0;
 };
 
 /// Single virtual file mutation applied atomically via `AnalysisHost::ApplyChange`.
 struct FileDelta {
+  /// File or hierarchical canonical path.
   std::string path;
   std::optional<std::string> content;  ///< `std::nullopt` removes the file.
+  /// Durability.
   Durability durability = Durability::kLow;
 };
 
 /// Type-erased memoized query record stored in the shared query database.
 struct MemoEntry {
+  /// Payload.
   std::shared_ptr<const void> payload;
+  /// Type id.
   uint64_t type_id = 0;
+  /// Semantic hash.
   uint64_t semantic_hash = 0;
+  /// Input hash.
   uint64_t input_hash = 0;
+  /// Min durability.
   Durability min_durability = Durability::kLow;
+  /// Verified at.
   Revision verified_at = 0;
+  /// Changed at.
   Revision changed_at = 0;
 };
 
@@ -119,17 +133,27 @@ class AnalysisHost;
 /// Cheaply copyable immutable workspace view pinned to a single `Revision`.
 class AnalysisSnapshot {
  public:
+  /// Default constructor for `AnalysisSnapshot`.
   AnalysisSnapshot(const AnalysisSnapshot&) = default;
+  /// Overloaded `=` operator.
   AnalysisSnapshot& operator=(const AnalysisSnapshot&) = default;
+  /// Default constructor for `AnalysisSnapshot`.
   AnalysisSnapshot(AnalysisSnapshot&&) noexcept = default;
+  /// Overloaded `=` operator.
   AnalysisSnapshot& operator=(AnalysisSnapshot&&) noexcept = default;
   ~AnalysisSnapshot() = default;
 
+  /// Get revision.
   [[nodiscard]] Revision GetRevision() const noexcept { return revision_; }
+  /// Vfs.
   [[nodiscard]] const VfsSnapshot& Vfs() const noexcept { return *vfs_; }
+  /// Vfs ptr.
   [[nodiscard]] const std::shared_ptr<const VfsSnapshot>& VfsPtr() const noexcept { return vfs_; }
+  /// Arena.
   [[nodiscard]] const EpochArena& Arena() const noexcept { return arena_; }
+  /// Arena.
   [[nodiscard]] EpochArena& Arena() noexcept { return arena_; }
+  /// Cancel token.
   [[nodiscard]] const CancellationToken& CancelToken() const noexcept { return cancel_; }
 
   /// Returns `OkStatus()` if active, or `ErrorCode::kCancelled` if superseded/cancelled.
@@ -238,6 +262,7 @@ class AnalysisSnapshot {
 /// durability watermarks, snapshot epochs, and cooperative reader cancellation.
 class AnalysisHost {
  public:
+  /// Constructs a `AnalysisHost` instance.
   explicit AnalysisHost(size_t arena_chunk_bytes = Arena::kDefaultChunkBytes);
   ~AnalysisHost() = default;
 
@@ -250,6 +275,14 @@ class AnalysisHost {
   /// cancels active readers (`CancelReason::kPendingWrite`), updates durability
   /// watermarks, and rotates `EpochArena` if at least one file changed.
   Revision ApplyChange(std::span<const FileDelta> deltas);
+
+  /// Atomically applies `deltas` only if `CurrentRevision() == expected_revision`.
+  ///
+  /// @param expected_revision Expected workspace revision captured when computing `deltas`.
+  /// @param deltas Batch of file updates/removals to commit.
+  /// @return Resulting `Revision` on success, or `std::nullopt` if another write intervened.
+  [[nodiscard]] std::optional<Revision> ApplyChangeIfRevision(Revision expected_revision,
+                                                              std::span<const FileDelta> deltas);
 
   /// Convenience single-file upsert; returns the resulting `Revision`.
   Revision SetFile(std::string_view path, std::string content,

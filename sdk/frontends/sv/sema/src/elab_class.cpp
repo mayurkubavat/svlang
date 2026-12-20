@@ -1,3 +1,8 @@
+/// @file
+/// @brief Parameterized class specialization discovery and method/property elaboration helpers.
+///
+/// Invariant: canonicalizes class parameter argument keys to deduplicate identical specializations.
+
 #include "elab_class.hpp"
 
 #include <algorithm>
@@ -5,6 +10,7 @@
 #include <unordered_set>
 
 #include "sv/base/format.hpp"
+#include "sv/base/range_span.hpp"
 
 namespace sv::sema {
 
@@ -284,7 +290,7 @@ class SpecDiscoverer {
       const auto hi = EvalElabConstI64(*dt.packed_dims[0].msb, unit_scope_, pkg_envs_);
       const auto lo = EvalElabConstI64(*dt.packed_dims[0].lsb, unit_scope_, pkg_envs_);
       if (hi.has_value() && lo.has_value()) {
-        rt.width = static_cast<uint32_t>(std::abs(*hi - *lo) + 1);
+        rt.width = sv::base::ClampedRangeSpan(*hi, *lo);
         rt.msb = static_cast<int32_t>(*hi);
         rt.lsb = static_cast<int32_t>(*lo);
       }

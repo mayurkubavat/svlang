@@ -6,12 +6,11 @@
 //! `defines`).
 //!
 //! A Python config (`.svlang-lint/config.py`) is evaluated by the svlang-lint
-//! Python SDK (`python3 -m svlang_lint.config_runner`), as the C++ engine does,
-//! into the same JSON a `.json` config holds. Integer and boolean rule
-//! options and the `style` and `naming` blocks go to [`crate::options`];
-//! what the native rules cannot apply (other option types, a header or
-//! naming pattern that is a regex) is named in [`Config::unapplied`] so the
-//! caller can say so.
+//! Python SDK (`python3 -m svlang_lint.config_runner`) into the same JSON a
+//! `.json` config holds. Integer, boolean, string, and string-list rule options
+//! along with the `style` and `naming` blocks go to [`crate::options`]; any
+//! option types or patterns that cannot be applied are named in
+//! [`Config::unapplied`] so the caller can report them.
 
 use std::path::{Path, PathBuf};
 
@@ -67,14 +66,23 @@ pub fn resolve_collateral_file(root: &Path, filename: &str) -> PathBuf {
 /// A named build/verification target declared in `.svlang/project.json` (`rtl`, `dv:<tb>`, `fpv:<name>`).
 #[derive(Clone, Debug, Default)]
 pub struct ConfiguredTarget {
+    /// Target name (e.g. `"rtl"`, `"dv:dma_tb"`, `"fpv"`).
     pub name: String,
+    /// Target kind (`"rtl"`, `"dv"`, `"fpv"`).
     pub kind: String,
+    /// Optional top module or test name.
     pub top: Option<String>,
+    /// Optional rule preset overriding the project default.
     pub preset: Option<String>,
+    /// Expanded compiler arguments for this target.
     pub compile_args: Vec<String>,
+    /// Configured filelists (relative to project root).
     pub filelists: Vec<String>,
+    /// Configured top-level source files.
     pub sources: Vec<String>,
+    /// Configured include search directories.
     pub include_dirs: Vec<String>,
+    /// Configured preprocessor defines.
     pub defines: Vec<String>,
 }
 
@@ -125,17 +133,22 @@ impl Pattern {
 }
 
 fn normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+    use std::path::Component;
+    let mut out: Vec<Component<'_>> = Vec::new();
     for c in p.components() {
         match c {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::CurDir => {}
-            c => out.push(c),
+            Component::CurDir => {}
+            Component::ParentDir => match out.last() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(Component::ParentDir),
+            },
+            other => out.push(other),
         }
     }
-    out
+    out.into_iter().collect()
 }
 
 fn expand_env(s: &str) -> Option<String> {
@@ -386,10 +399,13 @@ pub struct Config {
     pub default_target: Option<String>,
     /// Named multi-TB / RTL / FPV targets declared under `"targets"`.
     pub targets: Vec<ConfiguredTarget>,
-    /// Optional non-SV hardware collateral paths (`rdl`, `ipxact`, `sdc`, `upf`).
+    /// Configured SystemRDL 2.0 collateral paths.
     pub collaterals_rdl: Vec<String>,
+    /// Configured IEEE 1685 IP-XACT XML collateral paths.
     pub collaterals_ipxact: Vec<String>,
+    /// Configured Synopsys Design Constraints (`.sdc`) collateral paths.
     pub collaterals_sdc: Vec<String>,
+    /// Configured IEEE 1801 UPF/CPF collateral paths.
     pub collaterals_upf: Vec<String>,
 }
 
@@ -434,7 +450,8 @@ pub fn find(explicit: Option<&str>, first_source: Option<&str>) -> Option<PathBu
     search(cwd.clone()).or_else(|| {
         let src = Path::new(first_source?);
         let abs = if src.is_relative() { cwd.join(src) } else { src.to_path_buf() };
-        search(abs.parent()?.to_path_buf())
+        let start = if abs.is_dir() { abs } else { abs.parent()?.to_path_buf() };
+        search(start)
     })
 }
 
@@ -642,8 +659,7 @@ impl Config {
         }
         // Compile settings.
         for s in strings(root.get("filelists")) {
-            // Paths in the list are relative to it, as svlang-lint reads config file
-            // lists (slang `processCommandFiles(makeRelative = true)`, i.e. -F).
+            // Paths inside config filelists are resolved relative to the filelist (`-F`).
             c.compile_args.extend(["-F".to_string(), anchor(&s, &base)]);
         }
         for s in strings(root.get("include_dirs")) {
@@ -1068,5 +1084,13 @@ mod tests {
             "explicit CLI --library with unset var must still warn: {:?}",
             cli_cfg.warnings
         );
+    }
+
+    #[test]
+    fn normalize_preserves_leading_parent_dirs_on_relative_paths() {
+        assert_eq!(normalize(Path::new("../foo/bar")), PathBuf::from("../foo/bar"));
+        assert_eq!(normalize(Path::new("a/../../b")), PathBuf::from("../b"));
+        assert_eq!(normalize(Path::new("a/./b/../c")), PathBuf::from("a/c"));
+        assert_eq!(normalize(Path::new("/a/../../b")), PathBuf::from("/b"));
     }
 }

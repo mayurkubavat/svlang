@@ -1,20 +1,19 @@
-// =============================================================================
-// sv/base/diagnostic.hpp — Multi-Diagnostic Engine, Filtering & Renderers
-// =============================================================================
-//
-// Provides rich, multi-error compiler diagnostics across `svlang/c++` and
-// downstream tools (`sv++`, `svcc`, `systemc-lp`):
-//   1. Structured `Diagnostic` entries carry `DiagnosticSeverity`,
-//      `DiagnosticCode` (ID + slug), `DiagnosticSpan`, secondary/macro-expansion
-//      `DiagnosticNote` stacks, and `DidYouMean` Levenshtein suggestions.
-//   2. `DiagnosticBag` collects multiple diagnostics with `-Werror`,
-//      `-Werror=<slug|group>`, `-Wno-<slug|group>`, and `-W<slug|group>`
-//      warning group/code filtering.
-//   3. Zero-dependency renderers emit:
-//        - `RenderHuman(...)`: source snippets + `~~~^` carets + notes
-//        - `RenderJson(...)` : structured JSON (configurable schema name)
-//        - `RenderSarif(...)`: OASIS SARIF v2.1.0 for CI & IDE code scanning
-// =============================================================================
+/// @file
+/// @brief Multi-Diagnostic Engine, Filtering & Renderers
+///
+///
+/// Provides rich, multi-error compiler diagnostics across `svlang/c++` and
+/// downstream tools (`sv++`, `svcc`, `systemc-lp`):
+///   1. Structured `Diagnostic` entries carry `DiagnosticSeverity`,
+///      `DiagnosticCode` (ID + slug), `DiagnosticSpan`, secondary/macro-expansion
+///      `DiagnosticNote` stacks, and `DidYouMean` Levenshtein suggestions.
+///   2. `DiagnosticBag` collects multiple diagnostics with `-Werror`,
+///      `-Werror=<slug|group>`, `-Wno-<slug|group>`, and `-W<slug|group>`
+///      warning group/code filtering.
+///   3. Zero-dependency renderers emit:
+///        - `RenderHuman(...)`: source snippets + `~~~^` carets + notes
+///        - `RenderJson(...)` : structured JSON (configurable schema name)
+///        - `RenderSarif(...)`: OASIS SARIF v2.1.0 for CI & IDE code scanning
 
 #pragma once
 
@@ -133,16 +132,23 @@ enum class DiagnosticCode : uint16_t {
 
 /// Half-open byte/location span anchored to `SourceLoc` start/end positions.
 struct SourceSpan {
+  /// Inclusive start offset or line.
   SourceLoc start = SourceLoc::Unknown();
+  /// Exclusive or inclusive end offset or line.
   SourceLoc end = SourceLoc::Unknown();
+  /// Start offset.
   uint32_t start_offset = 0;
+  /// End offset.
   uint32_t end_offset = 0;
 
+  /// Returns `true` when is known.
   [[nodiscard]] constexpr bool IsKnown() const noexcept { return start.IsKnown(); }
+  /// Byte length.
   [[nodiscard]] constexpr uint32_t ByteLength() const noexcept {
     return end_offset >= start_offset ? (end_offset - start_offset) : 0u;
   }
 
+  /// Equality comparison operator.
   constexpr bool operator==(const SourceSpan&) const noexcept = default;
 };
 
@@ -154,13 +160,16 @@ struct DiagnosticSpan {
   uint32_t column = 0;    ///< 1-based start column (`0` = unknown).
   uint32_t length = 1;    ///< Highlight span length in characters (>= 1).
   uint32_t end_line = 0;  ///< Optional 1-based end line (`0` = same as `line`).
+  /// End column.
   uint32_t end_column = 0;
   std::string label;  ///< Optional inline note printed beside the caret.
 
+  /// Returns `true` when is known.
   [[nodiscard]] bool IsKnown() const noexcept {
     return (file_id != 0 || !file_path.empty()) && line != 0;
   }
 
+  /// From source loc.
   [[nodiscard]] static DiagnosticSpan FromSourceLoc(SourceLoc loc, uint32_t len = 1,
                                                     std::string lbl = {}) {
     return DiagnosticSpan{
@@ -178,41 +187,60 @@ struct DiagnosticSpan {
 
 /// Secondary note or macro-expansion backtrace frame attached to a `Diagnostic`.
 struct DiagnosticNote {
+  /// Human-readable diagnostic or status message.
   std::string message;
+  /// Source byte and line/column span.
   DiagnosticSpan span;
 };
 
 /// Single macro expansion frame used to construct a macro-expansion note stack.
 struct MacroExpansionFrame {
+  /// Macro name.
   std::string macro_name;
+  /// Call site.
   DiagnosticSpan call_site;
+  /// Def site.
   DiagnosticSpan def_site;
 };
 
 /// Full structured compiler/CLI diagnostic.
 struct Diagnostic {
+  /// Diagnostic severity level.
   DiagnosticSeverity severity = DiagnosticSeverity::kError;
+  /// Structured machine-readable status or diagnostic code.
   DiagnosticCode code = DiagnosticCode::kParseUnexpectedToken;
+  /// Human-readable diagnostic or status message.
   std::string message;
+  /// Source byte and line/column span.
   DiagnosticSpan span;
+  /// Notes.
   std::vector<DiagnosticNote> notes;
+  /// Suggestions.
   std::vector<std::string> suggestions;
+  /// Promoted from warning.
   bool promoted_from_warning = false;
 
+  /// Make error.
   [[nodiscard]] static Diagnostic MakeError(DiagnosticCode code, std::string message,
                                             DiagnosticSpan span = {});
+  /// Make warning.
   [[nodiscard]] static Diagnostic MakeWarning(DiagnosticCode code, std::string message,
                                               DiagnosticSpan span = {});
+  /// From error.
   [[nodiscard]] static Diagnostic FromError(const Error& err, uint32_t span_len = 1);
 
+  /// With note.
   [[nodiscard]] Diagnostic WithNote(std::string note_msg, DiagnosticSpan note_span = {}) &&;
+  /// With suggestions.
   [[nodiscard]] Diagnostic WithSuggestions(std::vector<std::string> hints) &&;
+  /// Attach macro stack.
   void AttachMacroStack(std::span<const MacroExpansionFrame> frames);
 };
 
 /// Filter configuration implementing `-Werror`, `-Werror=<target>`, `-Wno-<target>`, and
 /// `-W<target>` warning group/code policies.
 struct DiagnosticFilter {
+  /// Enumeration `RuleAction`.
   enum class RuleAction : uint8_t {
     kSuppress = 0,
     kEnable = 1,
@@ -220,21 +248,34 @@ struct DiagnosticFilter {
     kDemoteFromError = 3,
   };
 
+  /// Represents `Rule` (rule).
   struct Rule {
+    /// Target.
     std::string target;
+    /// Action.
     RuleAction action = RuleAction::kSuppress;
   };
 
+  /// Warnings as errors.
   bool warnings_as_errors = false;
+  /// Suppressed warnings.
   std::vector<std::string> suppressed_warnings;
+  /// Promoted errors.
   std::vector<std::string> promoted_errors;
+  /// Rules.
   std::vector<Rule> rules;
 
+  /// Add suppress.
   void AddSuppress(std::string id);
+  /// Add enable.
   void AddEnable(std::string id);
+  /// Add promote to error.
   void AddPromoteToError(std::string id);
+  /// Add demote from error.
   void AddDemoteFromError(std::string id);
+  /// Returns `true` when is suppressed.
   [[nodiscard]] bool IsSuppressed(DiagnosticCode code) const noexcept;
+  /// Returns `true` when is promoted to error.
   [[nodiscard]] bool IsPromotedToError(DiagnosticCode code) const noexcept;
 };
 
@@ -251,7 +292,9 @@ enum class DiagnosticFormat : uint8_t {
 /// Callback adapter supplying file paths and 1-based source lines without coupling
 /// `sv::base` to any higher-layer `SourceManager`.
 struct SourceLookup {
+  /// File path.
   std::function<std::string_view(uint32_t file_id)> file_path;
+  /// Line text.
   std::function<std::string_view(uint32_t file_id, uint32_t line)> line_text;
 };
 
@@ -259,36 +302,59 @@ struct SourceLookup {
 class DiagnosticBag {
  public:
   DiagnosticBag() = default;
+  /// Constructs a `DiagnosticBag` instance.
   explicit DiagnosticBag(DiagnosticFilter filter) : filter_(std::move(filter)) {}
 
+  /// Set filter.
   void SetFilter(DiagnosticFilter filter) { filter_ = std::move(filter); }
+  /// Filter.
   [[nodiscard]] const DiagnosticFilter& Filter() const noexcept { return filter_; }
 
+  /// Suppress group.
   void SuppressGroup(std::string_view group);
+  /// Promote group to error.
   void PromoteGroupToError(std::string_view group);
+  /// Promote code to error.
   void PromoteCodeToError(std::string_view code_or_slug);
+  /// Apply warning flag.
   bool ApplyWarningFlag(std::string_view flag);
 
+  /// Set max errors.
   void SetMaxErrors(size_t max_errors) noexcept { max_errors_ = max_errors; }
+  /// Max errors.
   [[nodiscard]] size_t MaxErrors() const noexcept { return max_errors_; }
 
+  /// Emit.
   void Emit(Diagnostic diag);
+  /// Emit error.
   void EmitError(DiagnosticCode code, std::string message, DiagnosticSpan span = {},
                  std::vector<std::string> suggestions = {});
+  /// Emit warning.
   void EmitWarning(DiagnosticCode code, std::string message, DiagnosticSpan span = {},
                    std::vector<std::string> suggestions = {});
+  /// Merge from.
   void MergeFrom(const DiagnosticBag& other);
 
+  /// Returns `true` when has errors.
   [[nodiscard]] bool HasErrors() const noexcept { return error_count_ > 0; }
+  /// Error count.
   [[nodiscard]] size_t ErrorCount() const noexcept { return error_count_; }
+  /// Warning count.
   [[nodiscard]] size_t WarningCount() const noexcept { return warning_count_; }
+  /// Suppressed count.
   [[nodiscard]] size_t SuppressedCount() const noexcept { return suppressed_count_; }
+  /// Size.
   [[nodiscard]] size_t Size() const noexcept { return diagnostics_.size(); }
+  /// Returns `true` when empty.
   [[nodiscard]] bool Empty() const noexcept { return diagnostics_.empty(); }
+  /// Truncated.
   [[nodiscard]] bool Truncated() const noexcept { return truncated_; }
 
+  /// Diagnostics.
   [[nodiscard]] const std::vector<Diagnostic>& Diagnostics() const noexcept { return diagnostics_; }
+  /// Mutable diagnostics.
   [[nodiscard]] std::vector<Diagnostic>& MutableDiagnostics() noexcept { return diagnostics_; }
+  /// Clear.
   void Clear() noexcept;
 
   /// Resolves the semantic CLI exit code (`0..5`) for all collected diagnostics.

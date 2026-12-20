@@ -1,13 +1,12 @@
-// =============================================================================
-// sv/dap_wcp/dap.hpp — Debug Adapter Protocol (DAP v1.71) for Sim & Formal Traces
-// =============================================================================
-//
-// Pure zero-dependency JSON-RPC DAP handler stepping interactively forward and
-// backward over any `sv::db::CausalTrace` (`origin == "sim"` simulation waveforms
-// or `origin == "formal"` BTOR2/SMT counterexamples). Resolves live signal
-// values via `sv::views::MergingViewIndex::ResolveValueAtTime` and optionally
-// auto-syncs a `sv::views::UiBridge` cursor and causal cone on every step.
-// =============================================================================
+/// @file
+/// @brief Debug Adapter Protocol (DAP v1.71) for Sim & Formal Traces
+///
+///
+/// Pure zero-dependency JSON-RPC DAP handler stepping interactively forward and
+/// backward over any `sv::db::CausalTrace` (`origin == "sim"` simulation waveforms
+/// or `origin == "formal"` BTOR2/SMT counterexamples). Resolves live signal
+/// values via `sv::views::MergingViewIndex::ResolveValueAtTime` and optionally
+/// auto-syncs a `sv::views::UiBridge` cursor and causal cone on every step.
 
 #pragma once
 

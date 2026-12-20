@@ -298,6 +298,30 @@ def test_registers(comp):
     assert reg == nl.registers()[0] and len({reg, nl.registers()[0]}) == 1
 
 
+def test_states_preserve_signedness():
+    src = (
+        "module sr(\n"
+        "  input logic clk,\n"
+        "  input logic signed [7:0] d_s,\n"
+        "  input logic [7:0] d_u,\n"
+        "  output logic signed [7:0] q_s,\n"
+        "  output logic [7:0] q_u\n"
+        ");\n"
+        "  always_ff @(posedge clk) begin\n"
+        "    q_s <= d_s;\n"
+        "    q_u <= d_u;\n"
+        "  end\n"
+        "endmodule\n"
+    )
+    nl = pysvlang.Compilation.from_source(src, "sr.sv").lower_netlist()
+    by_state = {s.name: s for s in nl.states}
+    by_reg = {r.name: r for r in nl.registers()}
+    assert by_state["sr.q_s"].signed is True
+    assert by_state["sr.q_u"].signed is False
+    for name, state in by_state.items():
+        assert state.signed == by_reg[name].signed
+
+
 def test_async_reset_and_latch():
     src = (
         "module r(input logic clk, rst_n, en, d, output logic q, l);\n"

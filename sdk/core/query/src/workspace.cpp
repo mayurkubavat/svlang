@@ -1,3 +1,9 @@
+/// @file
+/// @brief High-level workspace helper coordinating filelist ingestion with `AnalysisHost`.
+///
+/// Invariant: zero hidden global state; all queries run against pinned `AnalysisSnapshot`
+/// instances.
+
 #include "sv/query/workspace.hpp"
 
 #include <algorithm>

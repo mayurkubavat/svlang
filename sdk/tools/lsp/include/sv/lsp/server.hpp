@@ -1,11 +1,10 @@
-// =============================================================================
-// sv/lsp/server.hpp — Pure-C++23 LSP 3.17 Language Server over `sv::syntax`/`sv::lint`
-// =============================================================================
-// Zero third-party dependencies (`-std=c++23 -fno-exceptions -fno-rtti`).
-// Provides an incremental per-URI document cache, live diagnostics publishing,
-// `textDocument/documentSymbol`, `textDocument/definition`, `textDocument/hover`,
-// `textDocument/codeAction` (safe `--fix`), and `svlang/status`.
-// =============================================================================
+/// @file
+/// @brief Pure-C++23 LSP 3.17 Language Server over `sv::syntax`/`sv::lint`
+///
+/// Zero third-party dependencies (`-std=c++23 -fno-exceptions -fno-rtti`).
+/// Provides an incremental per-URI document cache, live diagnostics publishing,
+/// `textDocument/documentSymbol`, `textDocument/definition`, `textDocument/hover`,
+/// `textDocument/codeAction` (safe `--fix`), and `svlang/status`.
 
 #pragma once
 
@@ -20,20 +19,29 @@
 
 namespace sv::lsp {
 
+/// Represents `IndexedSymbol` (indexed symbol).
 struct IndexedSymbol {
+  /// Identifier name.
   std::string name;
   std::string detail;      ///< e.g. "module", "class extends uvm_component", "function"
   uint32_t lsp_kind = 13;  ///< LSP SymbolKind (2=Module, 5=Class, 12=Function, 13=Variable).
+  /// Uri.
   std::string uri;
   uint32_t line = 0;    ///< 0-based LSP line.
   uint32_t column = 0;  ///< 0-based LSP column.
 };
 
+/// Represents `DocumentEntry` (document entry).
 struct DocumentEntry {
+  /// Uri.
   std::string uri;
+  /// Text.
   std::string text;
+  /// Format or semantic version.
   int32_t version = 0;
+  /// Symbols.
   std::vector<IndexedSymbol> symbols;
+  /// Lint result.
   lint::LintResult lint_result;
 };
 
@@ -50,7 +58,9 @@ class LspServer {
   /// Runs the standard `Content-Length` framed JSON-RPC stdio loop until `exit` or EOF.
   int RunStdio(std::FILE* in = stdin, std::FILE* out = stdout);
 
+  /// Should exit.
   [[nodiscard]] bool ShouldExit() const noexcept { return exit_requested_; }
+  /// Open document count.
   [[nodiscard]] size_t OpenDocumentCount() const noexcept { return docs_.size(); }
 
  private:

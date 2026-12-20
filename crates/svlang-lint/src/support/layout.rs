@@ -2,19 +2,15 @@
 //! per tree via [`crate::shared::tree_layout`] to power formatting, macro
 //! hygiene, and include-hygiene rules without re-lexing source buffers.
 
-#![allow(dead_code)]
-
 use svlang::syntax::{IncludeEdge, MacroDef, Origin, Tree};
 
 /// Per-line layout metadata (0-indexed in `FileLayout::lines` for 1-based line `l`).
 #[derive(Clone, Debug)]
 pub(crate) struct LineLayout {
     pub(crate) start: u32,
-    pub(crate) end: u32,
     /// Visual indentation width in columns (space = 1, tab = 4).
     pub(crate) indent_cols: u32,
     pub(crate) has_leading_tab: bool,
-    pub(crate) blank_or_comment: bool,
     pub(crate) in_define_or_skipped: bool,
     /// First non-macro token originating on this line, if any.
     pub(crate) first_token: Option<u32>,
@@ -84,8 +80,7 @@ impl TreeLayout {
                 let starts_define = !in_block_comment && trimmed.starts_with("`define");
                 let in_def = in_multiline_define || starts_define;
 
-                // Track block comments and blank/comment-only status on this line.
-                let mut blank_or_comment = true;
+                // Track block comments across lines so `` `define `` inside `/* ... */` is ignored.
                 let mut k = ws_bytes;
                 let sb = slice.as_bytes();
                 while k < sb.len() {
@@ -101,10 +96,7 @@ impl TreeLayout {
                     } else if k + 1 < sb.len() && sb[k] == b'/' && sb[k + 1] == b'*' {
                         in_block_comment = true;
                         k += 2;
-                    } else if sb[k].is_ascii_whitespace() {
-                        k += 1;
                     } else {
-                        blank_or_comment = false;
                         k += 1;
                     }
                 }
@@ -116,10 +108,8 @@ impl TreeLayout {
 
                 lines.push(LineLayout {
                     start: ls,
-                    end: le,
                     indent_cols,
                     has_leading_tab,
-                    blank_or_comment,
                     in_define_or_skipped: in_def || skipped,
                     first_token: None,
                 });
@@ -172,7 +162,6 @@ impl TreeLayout {
     }
 
     /// Top-level `` `include `` directives in main files of `tree`.
-    #[allow(dead_code)]
     pub(crate) fn main_includes<'t>(&self, tree: &'t Tree) -> Vec<&'t IncludeEdge> {
         tree.includes.iter().filter(|e| tree.mains.contains(&e.origin.file)).collect()
     }

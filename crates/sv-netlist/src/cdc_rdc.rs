@@ -1,9 +1,9 @@
 //! Multi-clock / reset domain analysis and CDC/RDC metastability-injection lowering.
 //!
 //! Identifies clock-domain crossings (CDC) and asynchronous reset-domain crossings (RDC) across
-//! sequential [`State`] elements in a [`Netlist`] and optionally injects symbolic non-deterministic
-//! metastability multiplexers (`meta_sel ? prev_src : cur_src`) at crossing boundaries for sound
-//! multi-clock formal verification.
+//! sequential [`crate::State`] elements in a [`Netlist`] and optionally injects symbolic
+//! non-deterministic metastability multiplexers (`meta_sel ? prev_src : cur_src`) at crossing
+//! boundaries for sound multi-clock formal verification.
 
 use std::collections::{HashMap, HashSet};
 
@@ -327,15 +327,15 @@ impl Netlist {
 
             // Allocate shadow register holding the previous sampled value of `src_st.out` in `dst`'s clock domain.
             let prev_name = format!("{}._meta_prev_{idx}", dst_st.name);
-            let (prev_sid, prev_out) = self.alloc_state_out(
-                prev_name,
-                src_st.width,
-                src_st.signed,
-                src_st.four_state,
-                Some(dst_clk),
-                src_st.init.clone(),
-                dst_st.loc,
-            );
+            let (prev_sid, prev_out) = self.alloc_state_out(crate::abstraction::StateSpec {
+                name: prev_name,
+                width: src_st.width,
+                signed: src_st.signed,
+                four_state: src_st.four_state,
+                clock: Some(dst_clk),
+                init: src_st.init.clone(),
+                loc: dst_st.loc,
+            });
             self.states[prev_sid.0 as usize].next = src_st.out;
 
             // Allocate 1-bit non-deterministic `AnySeq` selector input.
@@ -409,6 +409,8 @@ impl Netlist {
         report
     }
 
+    /// Clones the combinational cone rooted at `root`, substituting `target` with `replacement`
+    /// using an explicit heap work-stack so arbitrarily deep cones never overflow the stack.
     fn clone_cone_subst(
         &mut self,
         root: ValueId,
@@ -422,55 +424,114 @@ impl Netlist {
         if let Some(&cached) = memo.get(&root) {
             return cached;
         }
-        let node = self.value(root).clone();
-        let new_id = match node.kind {
-            ValueKind::Op { op, args } => {
-                let mut changed = false;
-                let mut new_args = Vec::with_capacity(args.len());
-                for a in args {
-                    let na = self.clone_cone_subst(a, target, replacement, memo);
-                    if na != a {
-                        changed = true;
+        let mut stack: Vec<(ValueId, bool)> = vec![(root, false)];
+        while let Some((cur, post)) = stack.pop() {
+            if cur == target || memo.contains_key(&cur) {
+                continue;
+            }
+            if !post {
+                stack.push((cur, true));
+                match &self.values[cur.0 as usize].kind {
+                    ValueKind::Op { args, .. } => {
+                        for &a in args.iter().rev() {
+                            if a != target && !memo.contains_key(&a) {
+                                stack.push((a, false));
+                            }
+                        }
                     }
-                    new_args.push(na);
+                    ValueKind::MemRead { addr, .. } => {
+                        let a = *addr;
+                        if a != target && !memo.contains_key(&a) {
+                            stack.push((a, false));
+                        }
+                    }
+                    _ => {}
                 }
-                if !changed {
-                    root
-                } else {
-                    let id = ValueId(self.values.len() as u32);
-                    self.values.push(ValueNode {
-                        id,
-                        width: node.width,
-                        signed: node.signed,
-                        four_state: node.four_state,
-                        kind: ValueKind::Op { op, args: new_args },
-                        name: None,
-                        loc: node.loc,
-                    });
-                    id
-                }
+            } else {
+                let node = self.values[cur.0 as usize].clone();
+                let new_id = match node.kind {
+                    ValueKind::Op { op, args } => {
+                        let mut changed = false;
+                        let mut new_args = Vec::with_capacity(args.len());
+                        for a in args {
+                            let na = if a == target { replacement } else { memo.get(&a).copied().unwrap_or(a) };
+                            if na != a {
+                                changed = true;
+                            }
+                            new_args.push(na);
+                        }
+                        if !changed {
+                            cur
+                        } else {
+                            let id = ValueId(self.values.len() as u32);
+                            self.values.push(ValueNode {
+                                id,
+                                width: node.width,
+                                signed: node.signed,
+                                four_state: node.four_state,
+                                kind: ValueKind::Op { op, args: new_args },
+                                name: None,
+                                loc: node.loc,
+                            });
+                            id
+                        }
+                    }
+                    ValueKind::MemRead { mem, addr } => {
+                        let na = if addr == target { replacement } else { memo.get(&addr).copied().unwrap_or(addr) };
+                        if na == addr {
+                            cur
+                        } else {
+                            let id = ValueId(self.values.len() as u32);
+                            self.values.push(ValueNode {
+                                id,
+                                width: node.width,
+                                signed: node.signed,
+                                four_state: node.four_state,
+                                kind: ValueKind::MemRead { mem, addr: na },
+                                name: None,
+                                loc: node.loc,
+                            });
+                            id
+                        }
+                    }
+                    _ => cur,
+                };
+                memo.insert(cur, new_id);
             }
-            ValueKind::MemRead { mem, addr } => {
-                let na = self.clone_cone_subst(addr, target, replacement, memo);
-                if na == addr {
-                    root
-                } else {
-                    let id = ValueId(self.values.len() as u32);
-                    self.values.push(ValueNode {
-                        id,
-                        width: node.width,
-                        signed: node.signed,
-                        four_state: node.four_state,
-                        kind: ValueKind::MemRead { mem, addr: na },
-                        name: None,
-                        loc: node.loc,
-                    });
-                    id
-                }
-            }
-            _ => root,
-        };
-        memo.insert(root, new_id);
-        new_id
+        }
+        memo.get(&root).copied().unwrap_or(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lower_trees, LowerConfig};
+    use sv_semantic::{CVal, Loc};
+
+    #[test]
+    fn clone_cone_subst_handles_deep_cone_iteratively() {
+        let src = "\
+module deep(input logic clk1, clk2, input logic d, output logic q2);
+    logic q1;
+    always_ff @(posedge clk1) q1 <= d;
+    always_ff @(posedge clk2) q2 <= q1;
+endmodule
+";
+        let tree = sv_syntax::parse_source(src, "deep.sv", Default::default());
+        let mut nl = lower_trees(&[tree], &[], &[], &LowerConfig::default()).unwrap_netlist();
+        // Build a 6,000-node combinational NOT chain between q1 and q2.next to exercise iterative cloning.
+        let q1_out = nl.states.iter().find(|s| s.name.ends_with(".q1")).unwrap().out;
+        let q2_idx = nl.states.iter().position(|s| s.name.ends_with(".q2")).unwrap();
+        let mut cur = q1_out;
+        let one = nl.push_const(CVal::new(1, false, 1), false, Loc::default());
+        for _ in 0..6000 {
+            cur = nl.push_op(NetOp::Xor, vec![cur, one], 1, false, false, Loc::default());
+        }
+        nl.states[q2_idx].next = cur;
+        nl.toposort();
+
+        let report = nl.inject_cdc_rdc_metastability(&MetastabilityConfig::default());
+        assert_eq!(report.injected.len(), 1);
     }
 }

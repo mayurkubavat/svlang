@@ -1,3 +1,9 @@
+/// @file
+/// @brief Procedural statement parser (`begin/end`, `if`, `case`, loops, `fork/join`, assignments,
+/// event controls).
+///
+/// Invariant: part of `sv::syntax::detail::Parser`.
+
 #include <algorithm>
 #include <cstdlib>
 

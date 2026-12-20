@@ -1,16 +1,21 @@
-//! Btor2 reader.
+//! Btor2 text parser producing an internal [`Model`].
 //!
-//! Format reference: Niemetz, Preiner, Wolf, Biere, "Btor2, BtorMC and
-//! Boolector 3.0", CAV 2018. Every line is `<id> <op> ...`; a negative
-//! argument `-n` means the bitwise negation of node `n`.
+//! # Invariants Enforced During Parsing
+//!
+//! - Line IDs are positive and strictly increasing.
+//! - Every sort reference names a previously declared `sort` line.
+//! - Every node reference (positive or negated `-id`) names a previously
+//!   declared non-sort node within `u32` range.
+//! - Every operator receives its exact expected sort, operand, and numeric
+//!   parameter counts.
 
 use crate::model::{Line, Model, Op, OpShape, Sort};
 
 /// Error raised while reading a Btor2 file. `line` is 1-based.
 #[derive(Debug, PartialEq, Eq)]
-pub struct ParseError {
-    pub line: usize,
-    pub msg: String,
+pub(crate) struct ParseError {
+    pub(crate) line: usize,
+    pub(crate) msg: String,
 }
 
 impl std::fmt::Display for ParseError {
@@ -25,10 +30,8 @@ fn err<T>(line: usize, msg: impl Into<String>) -> Result<T, ParseError> {
     Err(ParseError { line, msg: msg.into() })
 }
 
-/// Parse Btor2 text into a [`Model`]. Checks that ids are unique and
-/// increasing, every reference points at an earlier line, every sort
-/// argument names a sort, and every node argument names a node.
-pub fn parse(text: &str) -> Result<Model, ParseError> {
+/// Parses Btor2 text into a [`Model`].
+pub(crate) fn parse(text: &str) -> Result<Model, ParseError> {
     let mut model = Model::default();
     for (idx, raw) in text.lines().enumerate() {
         let lno = idx + 1;

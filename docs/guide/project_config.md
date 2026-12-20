@@ -1,8 +1,10 @@
 # Project Configuration
 
 A project config tells svlang-lint which code is yours and how each rule should
-behave. It is written in Python as ordinary classes, so a team can keep a
-shared base config and each block can override just what it needs.
+behave. For multi-target declarative manifests (`rtl`, `dv`, `fpv`), see
+[Project Manifest (`.svlang/project.json`)](project_manifest.md). When you need
+programmable inheritance, per-rule options, or reusable waiver classes, write
+the configuration in Python under `.svlang/config.py` or `.svlang-lint/config.py`.
 
 ```bash
 # Auto-discover sources/filelists/UVM and write .svlang-lint/config.py + baseline.json
@@ -13,17 +15,18 @@ svlang lint --dump-config .svlang-lint/config.py
 ```
 
 svlang-lint looks for configuration files in the working directory and its parents (first hit wins):
-1. `.svlang-lint/config.py`
-2. `.svlang-lint/config.json`
-3. `svlang_lint_config.py`
-4. `.svlang-lint.py`
-5. `.svlang-lint.json`
-6. `svlang-lint.json`
+1. `.svlang/project.json` (declarative multi-target manifest; see [Project Manifest](project_manifest.md))
+2. `.svlang/config.py` / `.svlang-lint/config.py`
+3. `.svlang/config.json` / `.svlang-lint/config.json`
+4. `svlang_lint_config.py`
+5. `.svlang-lint.py`
+6. `.svlang-lint.json`
+7. `svlang-lint.json`
 
 You can also specify `--config <file>` explicitly. A config that fails to load stops the run with exit
 code 2 instead of silently linting with defaults.
 
-In addition, `.svlang-lint/waivers.json` and `.svlang-lint/baseline.json` are automatically discovered if present.
+In addition, `.svlang/waivers.json` / `.svlang-lint/waivers.json` and `.svlang/baseline.json` / `.svlang-lint/baseline.json` are automatically discovered if present.
 
 ## Example
 
@@ -161,7 +164,7 @@ Unknown rule names produce a warning so typos do not go unnoticed.
 ### Path globs
 
 * Relative paths are relative to the config file, or to the project root (the
-  folder holding `.svlang-lint/`) for a config inside `.svlang-lint/`. `--library` /
+  folder holding `.svlang/` or `.svlang-lint/`) for a config inside `.svlang/` or `.svlang-lint/`. `--library` /
   `--exclude` on the command line are relative to the working directory.
 * `*` and `?` match within one folder name, `**` matches any number of folders.
 * A pattern naming a folder covers everything under it (`"ip/vip"` = `"ip/vip/**"`).

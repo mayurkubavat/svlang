@@ -155,29 +155,57 @@ pub struct LibMap {
     pub decls: Vec<LibMapDecl>,
 }
 
+/// Strips `//` and `/* ... */` comments from a library map source while
+/// preserving UTF-8 characters and quoted string paths.
 fn strip_libmap_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let prev_is_delim = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\r' | b'\n' | b';' | b',');
-        if prev_is_delim && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+    let mut chars = src.char_indices().peekable();
+    let mut prev_is_delim = true;
+    let mut in_quotes = false;
+    while let Some((idx, ch)) = chars.next() {
+        if in_quotes {
+            out.push(ch);
+            if ch == '"' {
+                in_quotes = false;
+                prev_is_delim = false;
             }
-        } else if prev_is_delim && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            if i + 1 < bytes.len() {
-                i += 2;
-            }
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
+            continue;
         }
+        if ch == '"' {
+            in_quotes = true;
+            out.push(ch);
+            prev_is_delim = false;
+            continue;
+        }
+        if prev_is_delim && ch == '/' {
+            if let Some(&(_, '/')) = chars.peek() {
+                chars.next();
+                for (_, c) in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                        prev_is_delim = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if let Some(&(_, '*')) = chars.peek() {
+                chars.next();
+                let mut prev = '\0';
+                for (_, c) in chars.by_ref() {
+                    if prev == '*' && c == '/' {
+                        break;
+                    }
+                    prev = c;
+                }
+                out.push(' ');
+                prev_is_delim = true;
+                continue;
+            }
+        }
+        let _ = idx;
+        out.push(ch);
+        prev_is_delim = matches!(ch, ' ' | '\t' | '\r' | '\n' | ';' | ',');
     }
     out
 }
@@ -260,13 +288,18 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Recursively collects regular files under `dir`, guarding against symlink
+/// cycles via canonicalized directory paths in `visited`.
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>, visited: &mut HashSet<PathBuf>) {
+    if !visited.insert(canon(dir)) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut sorted: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     sorted.sort();
     for p in sorted {
         if p.is_dir() {
-            collect_files_recursive(&p, out);
+            collect_files_recursive(&p, out, visited);
         } else if p.is_file() {
             out.push(p);
         }
@@ -281,14 +314,16 @@ fn expand_spec(spec: &str) -> Vec<PathBuf> {
     // Find the longest static directory prefix before the first wildcard.
     let first_wc = spec.find(['*', '?']).into_iter().chain(spec.find("...")).min().unwrap_or(spec.len());
     let prefix = &spec[..first_wc];
+    let tail = &spec[first_wc..];
     let root = match prefix.rfind(['/', '\\']) {
         Some(idx) if idx > 0 => PathBuf::from(&prefix[..idx]),
         Some(_) => PathBuf::from("/"),
         None => PathBuf::from("."),
     };
     let mut all = Vec::new();
-    if spec.contains("...") {
-        collect_files_recursive(&root, &mut all);
+    if spec.contains("...") || tail.contains(['/', '\\']) {
+        let mut visited = HashSet::new();
+        collect_files_recursive(&root, &mut all, &mut visited);
     } else if let Ok(entries) = std::fs::read_dir(&root) {
         for e in entries.flatten() {
             let p = e.path();
@@ -1478,4 +1513,34 @@ impl LogicalLibraryStore {
 
 fn sanitize_lib_segment(lib: &str) -> String {
     lib.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_libmap_comments_is_utf8_safe_and_handles_unterminated_block() {
+        let src = "library café /* block // comment */ \"dir/é.sv\"; // line\n/* unclosed";
+        let stripped = strip_libmap_comments(src);
+        assert!(stripped.contains("café"), "{stripped:?}");
+        assert!(stripped.contains("\"dir/é.sv\""), "{stripped:?}");
+        assert!(!stripped.contains("unclosed"), "{stripped:?}");
+    }
+
+    #[test]
+    fn expand_spec_handles_directory_globs_and_symlink_cycles() {
+        let dir = std::env::temp_dir().join(format!("sv-lib-glob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("rtl/sub")).unwrap();
+        std::fs::write(dir.join("rtl/sub/top.sv"), "module top; endmodule\n").unwrap();
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(dir.join("rtl"), dir.join("rtl/sub/loop_dir"));
+
+        let spec = format!("{}/rtl/*/top.sv", dir.display());
+        let found = expand_spec(&spec);
+        assert_eq!(found, vec![dir.join("rtl/sub/top.sv")]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

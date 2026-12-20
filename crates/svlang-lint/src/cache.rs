@@ -43,6 +43,7 @@ impl Default for Hasher {
 impl Hasher {
     const PRIME: u64 = 1_099_511_628_211;
 
+    /// Feeds byte slice `s` into both FNV-1a lanes.
     pub fn add(&mut self, s: &[u8]) {
         self.a ^= s.len() as u64;
         self.a = self.a.wrapping_mul(Self::PRIME);
@@ -55,6 +56,7 @@ impl Hasher {
         }
     }
 
+    /// Formats the 128-bit digest as 32 lowercase hexadecimal characters.
     pub fn hex(&self) -> String {
         format!("{:016x}{:016x}", self.a, self.b)
     }
@@ -86,9 +88,13 @@ pub struct Cache {
 /// A replayed run: the file table, the rules' findings, and how many
 /// findings inline waiver comments had dropped.
 pub struct Hit {
+    /// Cached file path table indexed by finding `Loc::file`.
     pub files: Vec<String>,
+    /// Cached findings prior to project/waiver/baseline filtering.
     pub found: Vec<Finding>,
+    /// Count of findings dropped by inline waiver comments.
     pub inline_waived: usize,
+    /// Number of compilation units cached.
     pub units: usize,
 }
 
@@ -106,9 +112,10 @@ impl Cache {
         }
         h.add(b"|");
         let mut files = Vec::new();
+        let mut visited_dirs = std::collections::HashSet::new();
         for f in inputs {
             if f.is_dir() {
-                py_files(f, &mut files);
+                py_files(f, &mut files, &mut visited_dirs);
             } else {
                 files.push(f.clone());
             }
@@ -222,12 +229,16 @@ pub fn clear(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-fn py_files(d: &Path, out: &mut Vec<PathBuf>) {
+fn py_files(d: &Path, out: &mut Vec<PathBuf>, visited: &mut std::collections::HashSet<PathBuf>) {
+    let canon = std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
+    if !visited.insert(canon) {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(d) else { return };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
-            py_files(&p, out);
+            py_files(&p, out, visited);
         } else if p.extension().is_some_and(|x| x == "py") {
             out.push(p);
         }
@@ -245,7 +256,15 @@ fn write_atomic(path: &Path, body: &str) -> bool {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
-    std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, path).is_ok()
+    if std::fs::write(&tmp, body).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
 }
 
 fn write_loc(l: Loc) -> Json {
@@ -305,7 +324,7 @@ fn intern(s: &str) -> &'static str {
             return k;
         }
     }
-    Box::leak(s.to_string().into_boxed_str())
+    crate::plugins::intern_str(s)
 }
 
 pub(crate) fn severity_of(s: &str) -> Option<Severity> {
@@ -394,6 +413,22 @@ mod tests {
         assert!(Cache::new(&d.join("cache"), &["b.sv".to_string()], &[]).load().is_none());
         std::fs::write(&src, "module a; wire w; endmodule\n").unwrap();
         assert!(Cache::new(&d.join("cache"), &args, &[]).load().is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn py_files_breaks_cyclic_directory_symlinks() {
+        let d = tmp("symlink_cycle");
+        let sub = d.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("rule.py"), "# rule\n").unwrap();
+        std::os::unix::fs::symlink(&d, sub.join("loop")).unwrap();
+        let mut out = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        py_files(&d, &mut out, &mut visited);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].ends_with("rule.py"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

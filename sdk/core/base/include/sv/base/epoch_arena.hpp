@@ -1,13 +1,12 @@
-// =============================================================================
-// sv/base/epoch_arena.hpp — Snapshot-Scoped Epoch Arena (Zero Immortal Leaks)
-// =============================================================================
-//
-// `EpochArena` implements snapshot-scoped epoch reclamation by binding a
-// region/arena allocator to a refcounted generation-tagged snapshot epoch.
-// Long-lived interactive daemons (LSP/MCP) never retain stale interned nodes
-// across edits: once the last reader referencing an epoch finishes, its memory
-// slabs are reclaimed immediately in O(1).
-// =============================================================================
+/// @file
+/// @brief Snapshot-Scoped Epoch Arena (Zero Immortal Leaks)
+///
+///
+/// `EpochArena` implements snapshot-scoped epoch reclamation by binding a
+/// region/arena allocator to a refcounted generation-tagged snapshot epoch.
+/// Long-lived interactive daemons (LSP/MCP) never retain stale interned nodes
+/// across edits: once the last reader referencing an epoch finishes, its memory
+/// slabs are reclaimed immediately in O(1).
 
 #pragma once
 
@@ -23,11 +22,15 @@ namespace sv {
 /// Refcounted, generation-tagged arena whose lifetime matches an immutable snapshot.
 class EpochArena {
  public:
+  /// Constructs a `EpochArena` instance.
   explicit EpochArena(uint64_t epoch_id = 0, size_t chunk_bytes = Arena::kDefaultChunkBytes)
       : state_(std::make_shared<State>(epoch_id, chunk_bytes)) {}
 
+  /// Epoch id.
   [[nodiscard]] uint64_t EpochId() const noexcept { return state_ != nullptr ? state_->epoch : 0u; }
+  /// Get arena.
   [[nodiscard]] Arena& GetArena() noexcept { return state_->arena; }
+  /// Get arena.
   [[nodiscard]] const Arena& GetArena() const noexcept { return state_->arena; }
 
   /// Total live `EpochArena` backing states across the process (for leak verification tests).

@@ -1,3 +1,9 @@
+/// @file
+/// @brief Internal shared `LintContext`, comment masking, assignment finder, and scanner
+/// declarations for `sv::lint`.
+///
+/// Invariant: internal to `sv::lint`; never installed as a public header.
+
 // =============================================================================
 // lint_internal.hpp — Internal Shared Context & Helpers for `sv::lint` Rules
 // =============================================================================
@@ -9,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -318,6 +325,72 @@ inline AssignOpMatch FindAssignOp(std::string_view t) noexcept {
   }
   return {};
 }
+
+/// Scanned `class ... endclass` region in comment-masked SystemVerilog source.
+struct ClassSpan {
+  std::string name;
+  std::string base;
+  std::string base_param;
+  std::string type_param_name;
+  std::string type_param_default;
+  bool is_virtual = false;
+  bool is_parameterized = false;
+  std::unordered_set<std::string> type_params;
+  size_t start = 0;
+  size_t end = 0;
+  uint32_t start_line = 1;
+};
+
+/// Scanned `function`/`task` routine span in comment-masked SystemVerilog source.
+struct RoutineSpan {
+  bool is_func = false;
+  bool is_automatic = false;
+  bool is_virtual = false;
+  bool is_pure = false;
+  bool is_extern = false;
+  std::string ret_type;
+  std::string name;
+  std::string params_raw;
+  size_t start = 0;
+  size_t header_start = 0;
+  size_t body_start = 0;
+  size_t body_end = 0;
+};
+
+/// Trims leading horizontal whitespace (` `, `\t`, `\r`).
+[[nodiscard]] std::string_view TrimLeft(std::string_view s) noexcept;
+
+/// Trims leading and trailing horizontal whitespace (` `, `\t`, `\r`).
+[[nodiscard]] std::string_view Trim(std::string_view s) noexcept;
+
+/// Trims leading and trailing whitespace including newlines (` `, `\t`, `\r`, `\n`).
+[[nodiscard]] std::string_view TrimAll(std::string_view s) noexcept;
+
+/// Reads an ASCII identifier starting at or after horizontal whitespace from `pos`.
+[[nodiscard]] std::string ReadIdent(std::string_view s, size_t pos);
+
+/// Finds the matching `)` for `s[lp] == '('`, or `std::string_view::npos`.
+[[nodiscard]] size_t FindMatchingParen(std::string_view s, size_t lp) noexcept;
+
+/// Finds the matching `}` for `s[lb] == '{'`, or `std::string_view::npos`.
+[[nodiscard]] size_t FindMatchingBrace(std::string_view s, size_t lb) noexcept;
+
+/// Collapses runs of ASCII whitespace into single spaces and trims ends.
+[[nodiscard]] std::string CollapseWs(std::string_view s);
+
+/// Parses a decimal or SystemVerilog-based (`'h`, `'b`, `'d`) signed integer.
+[[nodiscard]] bool ParseInt(std::string_view s, int64_t& out) noexcept;
+
+/// Extracts the `idx`-th top-level comma-separated argument from a call argument list.
+[[nodiscard]] std::string_view GetCallArg(std::string_view args, size_t idx) noexcept;
+
+/// Scans non-typedef `class ... endclass` blocks in comment-masked source.
+[[nodiscard]] std::vector<ClassSpan> ScanClasses(std::string_view masked,
+                                                 const LintContext* ctx = nullptr);
+
+/// Scans `function`/`task` definitions (and optionally `extern`/`pure` prototypes).
+[[nodiscard]] std::vector<RoutineSpan> ScanRoutines(std::string_view masked,
+                                                    bool include_extern_pure = false);
 
 /// Modular rule-family entry points.
 void RunRtlRules(LintContext& ctx);

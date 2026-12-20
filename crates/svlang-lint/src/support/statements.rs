@@ -1,12 +1,6 @@
-//! Statement shapes (if, case, for, blocks), assignments, calls and per-file
-//! compile counts, for the design, dead-code and metrics rules.
-//!
-//! The C++ rules walk slang's AST. Here they walk the sv-syntax tree, with a
-//! statement view ([`stmt`]) that names the slang statement each node stands
-//! for, and a class index ([`crate::support::class_index`]) that plays the
-//! part of slang's class symbols. Code inside a module that is instantiated
-//! `n` times is reported `n` times, as slang visits each instance body
-//! ([`Units::times`]).
+//! Statement classification ([`stmt`]), branch/case/loop decomposition,
+//! assignment/call extraction, and per-unit elaboration counts ([`Units`])
+//! shared across design, dead-code, and metrics rules.
 
 use svlang::semantic::fx::FxMap as HashMap;
 
@@ -97,9 +91,7 @@ pub(crate) fn stmt(c: &Cst, n: NodeId) -> Option<St> {
     })
 }
 
-pub(crate) fn is_stmt(c: &Cst, n: NodeId) -> bool {
-    stmt(c, n).is_some_and(|s| s != St::Decl)
-}
+pub(crate) use crate::support::cst::{call_args, if_parts, is_stmt, subtree};
 
 /// Child nodes that are statements or declarations: a block's or routine
 /// body's list, in order.
@@ -115,15 +107,6 @@ pub(crate) fn sub_stmts(c: &Cst, n: NodeId) -> Vec<NodeId> {
 /// Expression children (not statements, labels or declarations).
 pub(crate) fn exprs(c: &Cst, n: NodeId) -> Vec<NodeId> {
     c.items(n).into_iter().filter(|&x| stmt(c, x).is_none()).collect()
-}
-
-/// An if statement: condition, then-branch, else-branch.
-pub(crate) fn if_parts(c: &Cst, n: NodeId) -> (Option<NodeId>, Option<NodeId>, Option<NodeId>) {
-    let items = c.items(n);
-    let cond = items.iter().copied().find(|&x| stmt(c, x).is_none() && c.kind(x) != ElseClause);
-    let then = items.iter().copied().find(|&x| is_stmt(c, x));
-    let els = items.iter().copied().find(|&x| c.kind(x) == ElseClause).and_then(|e| sub_stmts(c, e).into_iter().next());
-    (cond, then, els)
 }
 
 /// A case statement's selector, items (labels and statement) and default.
@@ -270,12 +253,7 @@ pub(crate) fn ident<'t>(c: &Cst<'t>, e: NodeId) -> Option<&'t str> {
     Some(s)
 }
 
-/// Every node under `n` (itself included), in source order.
-pub(crate) fn subtree(c: &Cst, n: NodeId) -> Vec<NodeId> {
-    c.tree.subtree(n)
-}
-
-/// The node's first token location, as slang's `sourceRange.start()`.
+/// The node's first token location.
 pub(crate) fn start(c: &Cst, n: NodeId) -> svlang_model::Loc {
     c.first_tok(n).map(|t| c.loc(t)).unwrap_or_default()
 }
@@ -295,14 +273,6 @@ pub(crate) fn call_name<'a>(c: &'a Cst, call: NodeId) -> Option<&'a str> {
         CallExpr => call_name(c, callee),
         _ => None,
     }
-}
-
-/// A call's arguments, in order (the Arg nodes' expressions).
-pub(crate) fn call_args(c: &Cst, call: NodeId) -> Vec<Option<NodeId>> {
-    let Some(list) = c.tree.child(call, ArgList) else {
-        return Vec::new();
-    };
-    c.tree.children(list).filter(|&a| c.kind(a) == Arg).map(|a| c.tree.children(a).next()).collect()
 }
 
 /// File name a token was written in.

@@ -1,3 +1,9 @@
+/// @file
+/// @brief SystemC-to-UVM TLM/wrapper skeleton code emitter.
+///
+/// Invariant: generates self-contained SystemVerilog/UVM interface glue without
+/// `clocking`/`modport`.
+
 #include <cstddef>
 #include <cstdint>
 #include <string>

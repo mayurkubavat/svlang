@@ -267,3 +267,64 @@ fn tristate_bus_and_inout_emit_valid_yosys_json() {
         assert!(out.status.success(), "yosys read_json failed: {}", String::from_utf8_lossy(&out.stderr));
     }
 }
+
+#[test]
+fn partial_undriven_slice_does_not_hide_full_trace() {
+    let j = json(
+        "module u (input logic [3:0] hi, output logic [7:0] out);\n\
+           logic [7:0] foo;\n\
+           assign foo[7:4] = hi;\n\
+           assign out = foo;\n\
+         endmodule\n",
+    );
+    assert!(j.contains("\"u.foo[3:0]\""), "partial slice should keep [3:0] suffix:\n{j}");
+    assert!(j.contains("\"u.foo\""), "full 8-bit trace should remain visible:\n{j}");
+}
+
+#[test]
+fn uncompiled_concurrent_assumption_is_rejected() {
+    let nl = netlist(
+        "module a (input logic clk, x);\n\
+           a_req: assume property (@(posedge clk) x);\n\
+         endmodule\n",
+    );
+    let err = write(&nl, &Options::default()).unwrap_err();
+    assert!(matches!(err, Fail::Unsupported(ref msg) if msg.contains("assume")), "{err}");
+}
+
+#[test]
+fn multi_clock_checks_emit_edge_triggered_check_cells() {
+    let j = json(
+        "module mc (input logic clk1, clk2, a, b, output logic q);\n\
+           always_ff @(posedge clk1) q <= a;\n\
+           always @(posedge clk1) p_pos: assert (q);\n\
+           always @(negedge clk2) p_neg: assume (b);\n\
+         endmodule\n",
+    );
+    assert_eq!(cells(&j, "$check"), 2, "{j}");
+    assert!(j.contains("\"FLAVOR\": \"assert\""), "{j}");
+    assert!(j.contains("\"FLAVOR\": \"assume\""), "{j}");
+    assert!(j.contains("\"TRG_POLARITY\": \"1\""), "{j}");
+    assert!(j.contains("\"TRG_POLARITY\": \"0\""), "{j}");
+    if let Some(yosys) = yosys() {
+        let dir = std::env::temp_dir().join(format!("sv-yosys-mc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let json_path = dir.join("mc.json");
+        std::fs::write(&json_path, &j).unwrap();
+        let script = format!("read_json {}; hierarchy -top mc; clk2fflogic; check", json_path.display());
+        let out = Command::new(&yosys).args(["-q", "-p", &script]).output().unwrap();
+        assert!(out.status.success(), "yosys clk2fflogic failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
+fn wide_pow_exponent_is_not_truncated() {
+    let nl = netlist(
+        "module p (input logic [7:0] a, output logic [7:0] y);\n\
+           localparam logic [135:0] HUGE = (136'd1 << 128) | 136'd2;\n\
+           assign y = a ** HUGE;\n\
+         endmodule\n",
+    );
+    let err = write(&nl, &Options::default()).unwrap_err();
+    assert!(matches!(err, Fail::Unsupported(ref msg) if msg.contains("exponent")), "{err}");
+}

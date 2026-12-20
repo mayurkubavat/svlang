@@ -749,6 +749,197 @@ add_pst_state S_ORPHAN -pst NO_SUCH_PST -state {ON}
                             self.assertIsInstance(arr, pa.StructArray)
                             self.assertEqual(len(arr), graph.entity_count)
 
+    def test_entities_arrow_error_no_double_free(self) -> None:
+        """Verify Graph.entities_arrow destroys out_err exactly once on failure."""
+        destroyed_errors: list[int] = []
+        destroyed_graphs: list[int] = []
+
+        class FakeLib:
+            def svsdk_graph_destroy(self, handle: int) -> None:
+                destroyed_graphs.append(handle)
+
+            def svsdk_graph_export_entities_arrow(
+                self, handle: int, schema_p, array_p, err_out_p
+            ) -> int:
+                err_out_p._obj.value = 0xDEADBEEF
+                return int(StatusCode.INTERNAL)
+
+            def svsdk_error_code(self, err: int) -> int:
+                return int(StatusCode.INTERNAL)
+
+            def svsdk_error_message(self, err: int) -> bytes:
+                return b"synthetic arrow export failure"
+
+            def svsdk_error_destroy(self, err: int) -> None:
+                destroyed_errors.append(err)
+
+        with Graph(1234, lib=FakeLib()) as graph:  # type: ignore[arg-type]
+            with self.assertRaises(SdkError) as ctx:
+                graph.entities_arrow()
+            self.assertEqual(ctx.exception.code, StatusCode.INTERNAL)
+            self.assertIn("synthetic arrow export failure", ctx.exception.message)
+        self.assertEqual(destroyed_errors, [0xDEADBEEF])
+        self.assertEqual(destroyed_graphs, [1234])
+
+    def test_entities_arrow_exception_cleans_up_arrow_pair(self) -> None:
+        """Verify Graph.entities_arrow frees raw Arrow structs on unexpected exception."""
+        destroyed_errors: list[int] = []
+
+        class FailingLib:
+            def svsdk_graph_destroy(self, handle: int) -> None:
+                pass
+
+            def svsdk_graph_export_entities_arrow(
+                self, handle: int, schema_p, array_p, err_out_p
+            ) -> int:
+                err_out_p._obj.value = 0xCAFEBABE
+                raise RuntimeError("boom during export")
+
+            def svsdk_error_destroy(self, err: int) -> None:
+                destroyed_errors.append(err)
+
+        with Graph(5678, lib=FailingLib()) as graph:  # type: ignore[arg-type]
+            with self.assertRaisesRegex(RuntimeError, "boom during export"):
+                graph.entities_arrow()
+        self.assertEqual(destroyed_errors, [0xCAFEBABE])
+
+    def test_arrow_to_pylist_offset_nulls_and_null_buffer_guard(self) -> None:
+        """Verify ArrowEntityTable.to_pylist respects offsets, validity bitmaps, and null buffers."""
+        from svlang_sdk.arrow import alloc_arrow_pair
+
+        # Build a synthetic StructArray with 2 columns: id ("I") and name ("u"),
+        # length=3, with child_array.offset=1 and validity bitmaps marking row 1 null.
+        # Underlying logical elements (indices 0..3):
+        #   ids   = [999, 10, 20, 30]  with offset=1 -> [10, 20, 30]; bit 2 (row 1) = 0 -> [10, None, 30]
+        #   names = ["skip", "alpha", "beta", "gamma"] with offset=1 -> ["alpha", "beta", "gamma"];
+        #           bit 1 (row 0) = 0 -> [None, "beta", "gamma"]
+        id_vals = (ctypes.c_uint32 * 4)(999, 10, 20, 30)
+        # Bits for indices 0,1,2,3: 1, 1, 0, 1 -> 0b1011 = 0x0B
+        id_valid = (ctypes.c_uint8 * 1)(0b00001011)
+        id_bufs = (ctypes.c_void_p * 2)(
+            ctypes.addressof(id_valid), ctypes.addressof(id_vals)
+        )
+
+        raw_str = b"skipalphabetagamma"
+        str_buf = ctypes.create_string_buffer(raw_str)
+        str_offsets = (ctypes.c_int32 * 5)(0, 4, 9, 13, 18)
+        # Bits for indices 0,1,2,3: 1, 0, 1, 1 -> 0b1101 = 0x0D
+        str_valid = (ctypes.c_uint8 * 1)(0b00001101)
+        str_bufs = (ctypes.c_void_p * 3)(
+            ctypes.addressof(str_valid),
+            ctypes.addressof(str_offsets),
+            ctypes.addressof(str_buf),
+        )
+
+        schema_ptr, array_ptr = alloc_arrow_pair()
+        child_s0 = ArrowSchema(format=b"I", name=b"id")
+        child_s1 = ArrowSchema(format=b"u", name=b"name")
+        child_s_ptrs = (ctypes.POINTER(ArrowSchema) * 2)(
+            ctypes.pointer(child_s0), ctypes.pointer(child_s1)
+        )
+        child_a0 = ArrowArray(
+            length=3, null_count=1, offset=1, n_buffers=2, buffers=id_bufs
+        )
+        child_a1 = ArrowArray(
+            length=3, null_count=1, offset=1, n_buffers=3, buffers=str_bufs
+        )
+        child_a_ptrs = (ctypes.POINTER(ArrowArray) * 2)(
+            ctypes.pointer(child_a0), ctypes.pointer(child_a1)
+        )
+
+        root_schema = ctypes.cast(schema_ptr, ctypes.POINTER(ArrowSchema)).contents
+        root_schema.format = b"+s"
+        root_schema.name = b"entities"
+        root_schema.n_children = 2
+        root_schema.children = child_s_ptrs
+
+        root_array = ctypes.cast(array_ptr, ctypes.POINTER(ArrowArray)).contents
+        root_array.length = 3
+        root_array.n_children = 2
+        root_array.children = child_a_ptrs
+
+        with ArrowEntityTable(schema_ptr, array_ptr) as tbl:
+            rows = tbl.to_pylist()
+            self.assertEqual(
+                rows,
+                [
+                    {"id": 10, "name": None},
+                    {"id": None, "name": "beta"},
+                    {"id": 30, "name": "gamma"},
+                ],
+            )
+
+        # Verify NULL buffers[1] raises ValueError rather than segfaulting.
+        schema_ptr2, array_ptr2 = alloc_arrow_pair()
+        bad_bufs = (ctypes.c_void_p * 2)(0, 0)
+        bad_s0 = ArrowSchema(format=b"I", name=b"broken")
+        bad_s_ptrs = (ctypes.POINTER(ArrowSchema) * 1)(ctypes.pointer(bad_s0))
+        bad_a0 = ArrowArray(
+            length=1, null_count=0, offset=0, n_buffers=2, buffers=bad_bufs
+        )
+        bad_a_ptrs = (ctypes.POINTER(ArrowArray) * 1)(ctypes.pointer(bad_a0))
+
+        rs2 = ctypes.cast(schema_ptr2, ctypes.POINTER(ArrowSchema)).contents
+        rs2.format = b"+s"
+        rs2.n_children = 1
+        rs2.children = bad_s_ptrs
+
+        ra2 = ctypes.cast(array_ptr2, ctypes.POINTER(ArrowArray)).contents
+        ra2.length = 1
+        ra2.n_children = 1
+        ra2.children = bad_a_ptrs
+
+        with ArrowEntityTable(schema_ptr2, array_ptr2) as bad_tbl:
+            with self.assertRaisesRegex(ValueError, "null data buffer"):
+                bad_tbl.to_pylist()
+
+        # Verify negative UTF-8 offset raises ValueError (no OOB ctypes read).
+        schema_ptr3, array_ptr3 = alloc_arrow_pair()
+        neg_offsets = (ctypes.c_int32 * 2)(-4, 2)
+        neg_data = ctypes.create_string_buffer(b"ab")
+        neg_bufs = (ctypes.c_void_p * 3)(
+            0, ctypes.addressof(neg_offsets), ctypes.addressof(neg_data)
+        )
+        neg_s0 = ArrowSchema(format=b"u", name=b"bad_str")
+        neg_s_ptrs = (ctypes.POINTER(ArrowSchema) * 1)(ctypes.pointer(neg_s0))
+        neg_a0 = ArrowArray(
+            length=1, null_count=0, offset=0, n_buffers=3, buffers=neg_bufs
+        )
+        neg_a_ptrs = (ctypes.POINTER(ArrowArray) * 1)(ctypes.pointer(neg_a0))
+        rs3 = ctypes.cast(schema_ptr3, ctypes.POINTER(ArrowSchema)).contents
+        rs3.format = b"+s"
+        rs3.n_children = 1
+        rs3.children = neg_s_ptrs
+        ra3 = ctypes.cast(array_ptr3, ctypes.POINTER(ArrowArray)).contents
+        ra3.length = 1
+        ra3.n_children = 1
+        ra3.children = neg_a_ptrs
+        with ArrowEntityTable(schema_ptr3, array_ptr3) as neg_tbl:
+            with self.assertRaisesRegex(ValueError, "invalid UTF-8 offsets"):
+                neg_tbl.to_pylist()
+
+        # Verify NULL UTF-8 data buffer with non-empty slice raises ValueError.
+        schema_ptr4, array_ptr4 = alloc_arrow_pair()
+        pos_offsets = (ctypes.c_int32 * 2)(0, 2)
+        null_str_bufs = (ctypes.c_void_p * 3)(0, ctypes.addressof(pos_offsets), 0)
+        ns_s0 = ArrowSchema(format=b"u", name=b"null_str")
+        ns_s_ptrs = (ctypes.POINTER(ArrowSchema) * 1)(ctypes.pointer(ns_s0))
+        ns_a0 = ArrowArray(
+            length=1, null_count=0, offset=0, n_buffers=3, buffers=null_str_bufs
+        )
+        ns_a_ptrs = (ctypes.POINTER(ArrowArray) * 1)(ctypes.pointer(ns_a0))
+        rs4 = ctypes.cast(schema_ptr4, ctypes.POINTER(ArrowSchema)).contents
+        rs4.format = b"+s"
+        rs4.n_children = 1
+        rs4.children = ns_s_ptrs
+        ra4 = ctypes.cast(array_ptr4, ctypes.POINTER(ArrowArray)).contents
+        ra4.length = 1
+        ra4.n_children = 1
+        ra4.children = ns_a_ptrs
+        with ArrowEntityTable(schema_ptr4, array_ptr4) as ns_tbl:
+            with self.assertRaisesRegex(ValueError, "null data buffer"):
+                ns_tbl.to_pylist()
+
 
 if __name__ == "__main__":
     unittest.main()

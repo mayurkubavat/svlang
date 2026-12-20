@@ -254,11 +254,17 @@ pub fn parse_guideline_selectors(raw: &[String]) -> Result<Vec<String>, String> 
 /// Per-guideline conformance summary row (`--conformance` / `--guideline`).
 #[derive(Clone, Debug)]
 pub struct ConformanceRow {
+    /// Guideline identifier (e.g. `"G-UVM-01"`).
     pub guideline: &'static str,
+    /// Chapter identifier within the guideline standard.
     pub chapter: &'static str,
+    /// Human-readable chapter title.
     pub chapter_title: &'static str,
+    /// Requirement level (`"mandatory"`, `"recommended"`, ...).
     pub level: &'static str,
+    /// Number of active findings mapped to this guideline.
     pub findings: usize,
+    /// Active rule IDs backing this guideline.
     pub rules: Vec<&'static str>,
 }
 

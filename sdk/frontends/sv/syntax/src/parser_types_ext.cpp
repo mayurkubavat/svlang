@@ -1,3 +1,9 @@
+/// @file
+/// @brief Extended data-type parser (structs, unions, enums, `nettype`, virtual interfaces, type
+/// operators).
+///
+/// Invariant: part of `sv::syntax::detail::Parser`.
+
 // =============================================================================
 // libs/svpp_lang/src/parser_types_ext.cpp — IEEE 1800 §7.3/§7.12/§11.4.14/§11.9
 //                                           & Upstream UVM 1.2 Parser Extensions

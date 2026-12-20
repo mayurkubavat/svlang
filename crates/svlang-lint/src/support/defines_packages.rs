@@ -1,9 +1,8 @@
-//! `define macros, user types, imports and the package import graph read off
-//! the source text, and the UVM API pack of the compiled UVM version.
+//! Preprocessor `` `define `` macro inventory, user type/import extraction,
+//! package import graph construction, and active UVM API pack detection.
 //!
-//! The C++ rules read slang's macro list and directive trivia; here each
-//! file of a tree is lexed again and the preprocessor's skipped ranges say
-//! which directives were live.
+//! Uses [`crate::shared::raw_lex`] together with the preprocessor's skipped
+//! conditional ranges to inspect live directives without re-lexing per rule.
 
 use std::collections::{HashMap, HashSet};
 

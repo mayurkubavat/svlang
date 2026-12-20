@@ -8,18 +8,9 @@ use svlang::syntax::{NodeId, SyntaxKind as K, Tree};
 
 use crate::index::SymKind;
 use crate::json::{obj, Json};
+use crate::proto::ws_range_json as range_json;
 use crate::text::{path_to_uri, uri_to_path, word_at};
 use crate::workspace::{SymRef, Workspace};
-
-fn range_json(ws: &Workspace, f: usize, a: u32, b: u32) -> Json {
-    let file = ws.file(f);
-    let (l0, c0) = file.position(a);
-    let (l1, c1) = file.position(b.max(a));
-    obj(vec![
-        ("start", obj(vec![("line", l0.into()), ("character", c0.into())])),
-        ("end", obj(vec![("line", l1.into()), ("character", c1.into())])),
-    ])
-}
 
 fn bare_module_name(raw: &str) -> &str {
     let no_params = raw.split('#').next().unwrap_or(raw).trim();
@@ -212,6 +203,7 @@ enum Role {
     Bidirectional,
 }
 
+/// Handles `svlang/traceSignal`, returning driver and load sites for the signal under the cursor.
 pub fn trace_signal(ws: &Workspace, p: &Json) -> Json {
     let Some(uri) = p.at(&["textDocument", "uri"]).as_str() else {
         return Json::Null;

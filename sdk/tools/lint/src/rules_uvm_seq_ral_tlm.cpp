@@ -1,3 +1,9 @@
+/// @file
+/// @brief UVM sequence, RAL, and TLM connectivity lint rules (`UVM-SEQ-*`, `UVM-RAL-*`,
+/// `UVM-TLM-*`).
+///
+/// Invariant: uses shared class/routine/argument scanners from `lint_scanners.cpp`.
+
 // Copyright 2026 svlang contributors
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -25,162 +31,6 @@ namespace sv::lint::detail {
 
 namespace {
 
-std::string_view Trim8B(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) {
-    ++i;
-  }
-  s = s.substr(i);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string_view TrimAll8B(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
-    ++i;
-  }
-  s = s.substr(i);
-  while (!s.empty() &&
-         (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string ReadIdent8B(std::string_view s, size_t pos) {
-  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) {
-    ++pos;
-  }
-  const size_t st = pos;
-  while (pos < s.size() && IsIdentChar(s[pos])) {
-    ++pos;
-  }
-  return std::string(s.substr(st, pos - st));
-}
-
-size_t FindMatchingParen8B(std::string_view s, size_t lp) noexcept {
-  if (lp >= s.size() || s[lp] != '(') {
-    return std::string_view::npos;
-  }
-  int depth = 0;
-  for (size_t i = lp; i < s.size(); ++i) {
-    if (s[i] == '(') {
-      ++depth;
-    } else if (s[i] == ')') {
-      --depth;
-      if (depth == 0) {
-        return i;
-      }
-    }
-  }
-  return std::string_view::npos;
-}
-
-std::string_view GetCallArg8B(std::string_view args, size_t idx) noexcept {
-  size_t cur = 0;
-  int pdepth = 0;
-  bool in_str = false;
-  size_t seg_start = 0;
-  for (size_t i = 0; i <= args.size(); ++i) {
-    if (i < args.size()) {
-      if (args[i] == '"') {
-        in_str = !in_str;
-      } else if (!in_str) {
-        if (args[i] == '(') {
-          ++pdepth;
-        } else if (args[i] == ')') {
-          --pdepth;
-        }
-      }
-    }
-    if (i == args.size() || (!in_str && pdepth == 0 && args[i] == ',')) {
-      if (cur == idx) {
-        return Trim8B(args.substr(seg_start, i - seg_start));
-      }
-      ++cur;
-      seg_start = i + 1;
-    }
-  }
-  return {};
-}
-
-bool ParseInt8B(std::string_view s, int64_t& out) noexcept {
-  s = Trim8B(s);
-  if (s.empty()) {
-    return false;
-  }
-  bool neg = false;
-  if (s[0] == '-') {
-    neg = true;
-    s.remove_prefix(1);
-    s = Trim8B(s);
-  }
-  if (s.empty()) {
-    return false;
-  }
-  if (const size_t q = s.find('\''); q != std::string_view::npos && q + 2 <= s.size()) {
-    const char base = static_cast<char>(std::tolower(static_cast<unsigned char>(s[q + 1])));
-    const std::string_view digits = s.substr(q + 2);
-    int64_t v = 0;
-    const int64_t rad = (base == 'h') ? 16 : ((base == 'b') ? 2 : 10);
-    for (const char c : digits) {
-      if (c == '_') {
-        continue;
-      }
-      int d = -1;
-      if (c >= '0' && c <= '9') {
-        d = c - '0';
-      } else if (rad == 16 && c >= 'a' && c <= 'f') {
-        d = 10 + (c - 'a');
-      } else if (rad == 16 && c >= 'A' && c <= 'F') {
-        d = 10 + (c - 'A');
-      } else {
-        return false;
-      }
-      v = (v * rad) + d;
-    }
-    out = neg ? -v : v;
-    return true;
-  }
-  if (s.starts_with("0x") || s.starts_with("0X")) {
-    s.remove_prefix(2);
-    int64_t v = 0;
-    for (const char c : s) {
-      if (c == '_') {
-        continue;
-      }
-      int d = -1;
-      if (c >= '0' && c <= '9') {
-        d = c - '0';
-      } else if (c >= 'a' && c <= 'f') {
-        d = 10 + (c - 'a');
-      } else if (c >= 'A' && c <= 'F') {
-        d = 10 + (c - 'A');
-      } else {
-        return false;
-      }
-      v = (v * 16) + d;
-    }
-    out = neg ? -v : v;
-    return true;
-  }
-  int64_t v = 0;
-  for (const char c : s) {
-    if (c == '_') {
-      continue;
-    }
-    if (std::isdigit(static_cast<unsigned char>(c)) == 0) {
-      return false;
-    }
-    v = (v * 10) + (c - '0');
-  }
-  out = neg ? -v : v;
-  return true;
-}
-
 uint32_t CountWord8B(std::string_view text, std::string_view word) noexcept {
   uint32_t n = 0;
   size_t pos = 0;
@@ -191,133 +41,6 @@ uint32_t CountWord8B(std::string_view text, std::string_view word) noexcept {
   return n;
 }
 
-struct ClassSpan8B {
-  std::string name;
-  std::string base;
-  std::string base_param;
-  std::string type_param_name;
-  std::string type_param_default;
-  size_t start = 0;
-  size_t end = 0;
-};
-
-std::vector<ClassSpan8B> ScanClasses8B(std::string_view masked) {
-  std::vector<ClassSpan8B> out;
-  size_t pos = 0;
-  while ((pos = FindWord(masked, "class", pos)) != std::string_view::npos) {
-    const size_t ls = masked.rfind('\n', pos);
-    const std::string_view pre = masked.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                                               pos - (ls == std::string_view::npos ? 0 : ls + 1));
-    if (FindWord(pre, "typedef") != std::string_view::npos) {
-      pos += 5;
-      continue;
-    }
-    const size_t semi = masked.find(';', pos);
-    const size_t endc = FindWord(masked, "endclass", pos + 5);
-    if (semi == std::string_view::npos || endc == std::string_view::npos) {
-      pos += 5;
-      continue;
-    }
-    ClassSpan8B c;
-    c.name = ReadIdent8B(masked, pos + 5);
-    c.start = pos;
-    c.end = endc;
-    const std::string_view hdr = masked.substr(pos, semi - pos);
-    const size_t ex = FindWord(hdr, "extends");
-    // Class type parameter `#(type T = Def)`.
-    const size_t chp = hdr.find("#(");
-    if (chp != std::string_view::npos && (ex == std::string_view::npos || chp < ex)) {
-      const size_t crp = FindMatchingParen8B(hdr, chp + 1);
-      if (crp != std::string_view::npos) {
-        const std::string_view pl = hdr.substr(chp + 2, crp - chp - 2);
-        if (const size_t tp = FindWord(pl, "type"); tp != std::string_view::npos) {
-          c.type_param_name = ReadIdent8B(pl, tp + 4);
-          if (const size_t eq = pl.find('=', tp); eq != std::string_view::npos) {
-            c.type_param_default = ReadIdent8B(pl, eq + 1);
-          }
-        }
-      }
-    }
-    if (ex != std::string_view::npos) {
-      c.base = ReadIdent8B(hdr, ex + 7);
-      const size_t bhp = hdr.find("#(", ex);
-      if (bhp != std::string_view::npos) {
-        const size_t brp = FindMatchingParen8B(hdr, bhp + 1);
-        if (brp != std::string_view::npos) {
-          c.base_param = ReadIdent8B(hdr, bhp + 2);
-        }
-      }
-    }
-    out.push_back(std::move(c));
-    pos = endc + 8;
-  }
-  return out;
-}
-
-struct RoutineSpan8B {
-  bool is_func = false;
-  std::string name;
-  std::string params_raw;
-  size_t start = 0;
-  size_t body_start = 0;
-  size_t body_end = 0;
-};
-
-std::vector<RoutineSpan8B> ScanRoutines8B(std::string_view body) {
-  std::vector<RoutineSpan8B> out;
-  size_t pos = 0;
-  while (pos < body.size()) {
-    const size_t pf = FindWord(body, "function", pos);
-    const size_t pt = FindWord(body, "task", pos);
-    const size_t st = std::min(pf, pt);
-    if (st == std::string_view::npos) {
-      break;
-    }
-    const bool is_fn = (st == pf);
-    const size_t ls = body.rfind('\n', st);
-    const std::string_view pre = body.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                                             st - (ls == std::string_view::npos ? 0 : ls + 1));
-    const size_t semi = body.find(';', st);
-    if (semi == std::string_view::npos) {
-      break;
-    }
-    if (FindWord(pre, "extern") != std::string_view::npos ||
-        FindWord(pre, "pure") != std::string_view::npos) {
-      pos = semi + 1;
-      continue;
-    }
-    const size_t en = FindWord(body, is_fn ? "endfunction" : "endtask", semi + 1);
-    if (en == std::string_view::npos) {
-      pos = semi + 1;
-      continue;
-    }
-    RoutineSpan8B r;
-    r.is_func = is_fn;
-    r.start = st;
-    r.body_start = semi + 1;
-    r.body_end = en;
-    const std::string_view hdr = body.substr(st + (is_fn ? 8 : 4), semi - st - (is_fn ? 8 : 4));
-    const size_t lp = hdr.find('(');
-    const size_t rp =
-        (lp != std::string_view::npos) ? FindMatchingParen8B(hdr, lp) : std::string_view::npos;
-    if (lp != std::string_view::npos && rp != std::string_view::npos) {
-      r.params_raw = std::string(hdr.substr(lp + 1, rp - lp - 1));
-      size_t e = lp;
-      while (e > 0 && !IsIdentChar(hdr[e - 1])) {
-        --e;
-      }
-      size_t b = e;
-      while (b > 0 && IsIdentChar(hdr[b - 1])) {
-        --b;
-      }
-      r.name = std::string(hdr.substr(b, e - b));
-    }
-    out.push_back(std::move(r));
-    pos = en + (is_fn ? 11 : 7);
-  }
-  return out;
-}
-
 }  // namespace
 
 void RunUvmSeqRalTlmRules(LintContext& ctx) {
@@ -325,9 +48,9 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
   const std::string masked_ks_buf = MaskComments(ctx.content, /*mask_strings=*/false);
   const std::string_view masked = masked_buf;
   const std::string_view masked_ks = masked_ks_buf;
-  const auto classes = ScanClasses8B(masked);
+  const auto classes = ScanClasses(masked);
 
-  std::unordered_map<std::string, ClassSpan8B> cls_map;
+  std::unordered_map<std::string, ClassSpan> cls_map;
   bool has_test_class = false;
   for (const auto& c : classes) {
     cls_map[c.name] = c;
@@ -397,10 +120,10 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
     if (inherits_from(c.name, "uvm_reg") && !inherits_from(c.name, "uvm_reg_block")) {
       const std::string_view cbody = masked_ks.substr(c.start, c.end - c.start);
       if (const size_t sn = cbody.find("super.new("); sn != std::string_view::npos) {
-        const size_t rp = FindMatchingParen8B(cbody, sn + 9);
+        const size_t rp = FindMatchingParen(cbody, sn + 9);
         if (rp != std::string_view::npos) {
           int64_t nb = 0;
-          if (ParseInt8B(GetCallArg8B(cbody.substr(sn + 10, rp - sn - 10), 1), nb) && nb > 0) {
+          if (ParseInt(GetCallArg(cbody.substr(sn + 10, rp - sn - 10), 1), nb) && nb > 0) {
             reg_bytes_by_cls[c.name] = nb;
           }
         }
@@ -427,7 +150,7 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
   for (const auto& c : classes) {
     const std::string_view cbody = masked.substr(c.start, c.end - c.start);
     const std::string_view cbody_ks = masked_ks.substr(c.start, c.end - c.start);
-    const auto rlist = ScanRoutines8B(cbody_ks);
+    const auto rlist = ScanRoutines(cbody_ks);
 
     // UVM-RAL-001: `<reg>.set(...)` in sequence `body()` without `.update(` or `.write(`.
     if (ctx.Enabled("UVM-RAL-001") && inherits_from(c.name, "uvm_sequence")) {
@@ -476,12 +199,12 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
       std::unordered_map<std::string, int64_t> field_bytes;
       std::unordered_set<std::string> reg_fields;
       for (const auto& [cl, _] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim8B(cl);
+        const std::string_view t = Trim(cl);
         if (!t.ends_with(';') || t.starts_with("class ") || t.starts_with("function ")) {
           continue;
         }
-        const std::string ty = ReadIdent8B(t, 0);
-        const std::string nm = ReadIdent8B(t, ty.size());
+        const std::string ty = ReadIdent(t, 0);
+        const std::string nm = ReadIdent(t, ty.size());
         if (!ty.empty() && !nm.empty() &&
             (inherits_from(ty, "uvm_reg") || ty.find("reg") != std::string::npos) &&
             ty != "uvm_reg_map" && ty != "uvm_reg_block") {
@@ -500,11 +223,10 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
         for (const std::string& rf : reg_fields) {
           const std::string pat = rf + " = new(";
           if (const size_t np = rb.find(pat); np != std::string_view::npos) {
-            const size_t rp = FindMatchingParen8B(rb, np + pat.size() - 1);
+            const size_t rp = FindMatchingParen(rb, np + pat.size() - 1);
             if (rp != std::string_view::npos) {
               int64_t nb = 0;
-              if (ParseInt8B(GetCallArg8B(rb.substr(np + pat.size(), rp - np - pat.size()), 1),
-                             nb) &&
+              if (ParseInt(GetCallArg(rb.substr(np + pat.size(), rp - np - pat.size()), 1), nb) &&
                   nb > 0) {
                 field_bytes[rf] = nb;
               }
@@ -522,14 +244,14 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
         std::unordered_set<std::string> mapped_names;
         size_t ap = 0;
         while ((ap = rb.find(".add_reg(", ap)) != std::string_view::npos) {
-          const size_t rp = FindMatchingParen8B(rb, ap + 8);
+          const size_t rp = FindMatchingParen(rb, ap + 8);
           if (rp != std::string_view::npos) {
             const std::string_view args = rb.substr(ap + 9, rp - ap - 9);
-            const std::string rname(GetCallArg8B(args, 0));
-            const std::string_view off_s = GetCallArg8B(args, 1);
+            const std::string rname(GetCallArg(args, 0));
+            const std::string_view off_s = GetCallArg(args, 1);
             mapped_names.insert(rname);
             int64_t off = 0;
-            if (ParseInt8B(off_s, off)) {
+            if (ParseInt(off_s, off)) {
               const int64_t width = field_bytes.contains(rname) ? field_bytes[rname] : 1;
               const int64_t hi = off + width - 1;
               for (const auto& prev : mapped) {
@@ -578,13 +300,12 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
         std::vector<std::pair<int64_t, int64_t>> slices;
         size_t cp = 0;
         while ((cp = rb.find(".configure(", cp)) != std::string_view::npos) {
-          const size_t rp = FindMatchingParen8B(rb, cp + 10);
+          const size_t rp = FindMatchingParen(rb, cp + 10);
           if (rp != std::string_view::npos) {
             const std::string_view args = rb.substr(cp + 11, rp - cp - 11);
             int64_t sz = 0;
             int64_t lsb = 0;
-            if (ParseInt8B(GetCallArg8B(args, 1), sz) && ParseInt8B(GetCallArg8B(args, 2), lsb) &&
-                sz > 0) {
+            if (ParseInt(GetCallArg(args, 1), sz) && ParseInt(GetCallArg(args, 2), lsb) && sz > 0) {
               const int64_t msb = lsb + sz - 1;
               for (const auto& [plo, phi] : slices) {
                 if (plo <= msb && lsb <= phi) {
@@ -607,9 +328,9 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
     // `connect_phase`.
     if (ctx.Enabled("UVM-RAL-009") && inherits_from(c.name, "uvm_env")) {
       for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim8B(cl);
+        const std::string_view t = Trim(cl);
         if (t.starts_with("uvm_reg_predictor") && t.ends_with(';')) {
-          const std::string_view decl = Trim8B(t.substr(0, t.size() - 1));
+          const std::string_view decl = Trim(t.substr(0, t.size() - 1));
           size_t e = decl.size();
           while (e > 0 && IsIdentChar(decl[e - 1])) {
             --e;
@@ -635,9 +356,9 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
   for (const auto& c : classes) {
     const std::string_view cbody = masked.substr(c.start, c.end - c.start);
     if (const size_t dp = cbody.find("`uvm_declare_p_sequencer("); dp != std::string_view::npos) {
-      const size_t rp = FindMatchingParen8B(cbody, dp + 24);
+      const size_t rp = FindMatchingParen(cbody, dp + 24);
       if (rp != std::string_view::npos) {
-        p_seqr_of_seq[c.name] = std::string(Trim8B(cbody.substr(dp + 25, rp - dp - 25)));
+        p_seqr_of_seq[c.name] = std::string(Trim(cbody.substr(dp + 25, rp - dp - 25)));
       }
     }
   }
@@ -645,7 +366,7 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
   for (const auto& c : classes) {
     const std::string_view cbody = masked.substr(c.start, c.end - c.start);
     const std::string_view cbody_ks = masked_ks.substr(c.start, c.end - c.start);
-    const auto rlist = ScanRoutines8B(cbody_ks);
+    const auto rlist = ScanRoutines(cbody_ks);
     const bool is_seq = inherits_from(c.name, "uvm_sequence");
     const bool is_item = inherits_from(c.name, "uvm_sequence_item");
     const auto [cls_ln, cls_col] = ctx.LineCol(c.start);
@@ -653,7 +374,7 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
     // UVM-SEQ-001: `virtual <iface>` inside `uvm_sequence`.
     if (ctx.Enabled("UVM-SEQ-001") && is_seq) {
       for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim8B(cl);
+        const std::string_view t = Trim(cl);
         if (t.starts_with("virtual ") && t.ends_with(';') &&
             FindWord(t, "function") == std::string_view::npos &&
             FindWord(t, "task") == std::string_view::npos) {
@@ -674,7 +395,7 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
           const auto [ln, col] = ctx.LineCol(c.start + r.start);
           std::optional<LintFix> fix;
           const size_t lp = cbody.find('(', r.start);
-          const size_t rp = (lp != std::string_view::npos) ? FindMatchingParen8B(cbody, lp)
+          const size_t rp = (lp != std::string_view::npos) ? FindMatchingParen(cbody, lp)
                                                            : std::string_view::npos;
           if (lp != std::string_view::npos && rp != std::string_view::npos && rp < r.body_start) {
             fix = MakeFix("Add default constructor string argument", c.start + rp, 0,
@@ -717,9 +438,9 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
     if (ctx.Enabled("UVM-SEQ-016") && is_seq) {
       size_t pos = 0;
       while ((pos = cbody.find("uvm_config_db#(", pos)) != std::string_view::npos) {
-        const size_t rp = FindMatchingParen8B(cbody, pos + 14);
+        const size_t rp = FindMatchingParen(cbody, pos + 14);
         if (rp != std::string_view::npos) {
-          const std::string ty = std::string(Trim8B(cbody.substr(pos + 15, rp - pos - 15)));
+          const std::string ty = std::string(Trim(cbody.substr(pos + 15, rp - pos - 15)));
           if (inherits_from(ty, "uvm_sequencer")) {
             const auto [ln, col] = ctx.LineCol(c.start + pos);
             ctx.Emit("UVM-SEQ-016", LintSeverity::kWarning, ln, col, 13,
@@ -736,12 +457,12 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
     // sub-sequencer field is never assigned via `.<field> =` anywhere in the file.
     if (ctx.Enabled("UVM-SEQ-019") && inherits_from(c.name, "uvm_sequencer")) {
       for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim8B(cl);
+        const std::string_view t = Trim(cl);
         if (!t.ends_with(';') || t.starts_with("class ") || t.starts_with("function ")) {
           continue;
         }
-        const std::string ty = ReadIdent8B(t, 0);
-        const std::string nm = ReadIdent8B(t, ty.size());
+        const std::string ty = ReadIdent(t, 0);
+        const std::string nm = ReadIdent(t, ty.size());
         if (!ty.empty() && !nm.empty() && ty != c.name && inherits_from(ty, "uvm_sequencer")) {
           if (masked.find("." + nm + " =") == std::string_view::npos &&
               masked.find("." + nm + "=") == std::string_view::npos) {
@@ -761,7 +482,7 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
 
       if (is_seq) {
         // UVM-SEQ-005: empty `body()` task.
-        if (ctx.Enabled("UVM-SEQ-005") && r.name == "body" && TrimAll8B(rb).empty()) {
+        if (ctx.Enabled("UVM-SEQ-005") && r.name == "body" && TrimAll(rb).empty()) {
           ctx.Emit("UVM-SEQ-005", LintSeverity::kWarning, r_ln, r_col, 4,
                    sv::Format("sequence '{}::body()' is empty", c.name));
         }
@@ -771,7 +492,7 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
         if (ctx.Enabled("UVM-SEQ-004") && r.name != "start_item" && r.name != "finish_item") {
           bool started = false;
           for (const auto& [bl, boff] : SplitLinesWithOffsets(rb)) {
-            const std::string_view t = Trim8B(bl);
+            const std::string_view t = Trim(bl);
             if (t.find("start_item(") != std::string_view::npos &&
                 t.find("super.start_item(") == std::string_view::npos) {
               started = true;
@@ -860,14 +581,14 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
         std::unordered_map<std::string, std::string> var_types;
         auto scan_decls = [&](std::string_view src) {
           for (const auto& [dl, _] : SplitLinesWithOffsets(src)) {
-            const std::string_view t = Trim8B(dl);
+            const std::string_view t = Trim(dl);
             if (!t.ends_with(';') || t.starts_with("class ") || t.starts_with("function ") ||
                 t.starts_with("task ")) {
               continue;
             }
-            const std::string ty = ReadIdent8B(t, 0);
+            const std::string ty = ReadIdent(t, 0);
             if (cls_map.contains(ty)) {
-              const std::string vn = ReadIdent8B(t, ty.size());
+              const std::string vn = ReadIdent(t, ty.size());
               if (!vn.empty()) {
                 var_types[vn] = ty;
               }
@@ -884,11 +605,11 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
             --ob;
           }
           const std::string seq_var(rb.substr(ob, sp - ob));
-          const size_t rp = FindMatchingParen8B(rb, sp + 6);
+          const size_t rp = FindMatchingParen(rb, sp + 6);
           if (rp != std::string_view::npos) {
             const std::string_view args = rb.substr(sp + 7, rp - sp - 7);
-            const std::string_view sqr_arg = GetCallArg8B(args, 0);
-            const std::string_view prio_arg = GetCallArg8B(args, 2);
+            const std::string_view sqr_arg = GetCallArg(args, 0);
+            const std::string_view prio_arg = GetCallArg(args, 2);
             const auto [ln, col] = ctx.LineCol(c.start + r.body_start + sp);
             if (ctx.Enabled("UVM-SEQ-012") && sqr_arg == "null") {
               ctx.Emit("UVM-SEQ-012", LintSeverity::kError, ln, col, 6,
@@ -896,7 +617,7 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
             }
             if (ctx.Enabled("UVM-SEQ-007") && !prio_arg.empty()) {
               int64_t pv = 0;
-              if (ParseInt8B(prio_arg, pv) && pv < -1) {
+              if (ParseInt(prio_arg, pv) && pv < -1) {
                 ctx.Emit("UVM-SEQ-007", LintSeverity::kError, ln, col, 6,
                          sv::Format("invalid negative sequence priority {} in .start()", pv));
               }
@@ -929,21 +650,21 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
     for (const auto& c : classes) {
       const std::string_view cbody = masked.substr(c.start, c.end - c.start);
       for (const auto& [cl, _] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim8B(cl);
+        const std::string_view t = Trim(cl);
         if (!t.ends_with(';') || t.starts_with("class ")) {
           continue;
         }
-        const std::string ty = ReadIdent8B(t, 0);
+        const std::string ty = ReadIdent(t, 0);
         std::string param;
         size_t after_ty = ty.size();
         if (const size_t hp = t.find("#("); hp != std::string_view::npos && hp < ty.size() + 3) {
-          const size_t rp = FindMatchingParen8B(t, hp + 1);
+          const size_t rp = FindMatchingParen(t, hp + 1);
           if (rp != std::string_view::npos) {
-            param = ReadIdent8B(t, hp + 2);
+            param = ReadIdent(t, hp + 2);
             after_ty = rp + 1;
           }
         }
-        const std::string mname = ReadIdent8B(t, after_ty);
+        const std::string mname = ReadIdent(t, after_ty);
         if (mname.empty()) {
           continue;
         }
@@ -991,12 +712,12 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
             --o1;
           }
           const std::string lhs_obj(cbody.substr(o1, p1 - 1 - o1));
-          const size_t rp = FindMatchingParen8B(cbody, cp + 8);
+          const size_t rp = FindMatchingParen(cbody, cp + 8);
           if (rp != std::string_view::npos) {
-            const std::string_view rhs = Trim8B(cbody.substr(cp + 9, rp - cp - 9));
+            const std::string_view rhs = Trim(cbody.substr(cp + 9, rp - cp - 9));
             if (const size_t rd = rhs.find('.'); rd != std::string_view::npos) {
               const std::string rhs_obj(rhs.substr(0, rd));
-              const std::string rhs_port = ReadIdent8B(rhs, rd + 1);
+              const std::string rhs_port = ReadIdent(rhs, rd + 1);
               const std::string lt = resolve_port_type(c.name, lhs_obj, lhs_port);
               const std::string rt = resolve_port_type(c.name, rhs_obj, rhs_port);
               if (!lt.empty() && !rt.empty() && lt != rt) {
@@ -1019,24 +740,24 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
   // ===========================================================================
   for (const auto& c : classes) {
     const std::string_view cbody = masked.substr(c.start, c.end - c.start);
-    const auto rlist = ScanRoutines8B(cbody);
+    const auto rlist = ScanRoutines(cbody);
 
     // UVM-TLM-001 (unconnected analysis/TLM port) & UVM-TLM-003 (unconnected driver pull port) &
     // UVM-TLM-005 (connected analysis FIFO never drained).
     for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-      const std::string_view t = Trim8B(cl);
+      const std::string_view t = Trim(cl);
       if (!t.ends_with(';') || t.starts_with("class ")) {
         continue;
       }
-      const std::string ty = ReadIdent8B(t, 0);
+      const std::string ty = ReadIdent(t, 0);
       size_t after = ty.size();
       if (const size_t hp = t.find("#("); hp != std::string_view::npos && hp < ty.size() + 3) {
-        const size_t rp = FindMatchingParen8B(t, hp + 1);
+        const size_t rp = FindMatchingParen(t, hp + 1);
         if (rp != std::string_view::npos) {
           after = rp + 1;
         }
       }
-      const std::string pname = ReadIdent8B(t, after);
+      const std::string pname = ReadIdent(t, after);
       if (pname.empty()) {
         continue;
       }
@@ -1083,7 +804,7 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
     // UVM-TLM-002: unchecked `fifo.try_get(...)` standalone statement.
     if (ctx.Enabled("UVM-TLM-002")) {
       for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim8B(cl);
+        const std::string_view t = Trim(cl);
         if (t.find(".try_get(") != std::string_view::npos &&
             t.find("void'(") == std::string_view::npos &&
             FindWord(t, "if") == std::string_view::npos &&
@@ -1117,7 +838,7 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
         }
         const std::string_view rb = cbody.substr(r.body_start, r.body_end - r.body_start);
         for (const auto& [bl, boff] : SplitLinesWithOffsets(rb)) {
-          const std::string_view t = Trim8B(bl);
+          const std::string_view t = Trim(bl);
           const size_t hit = FindWord(t, arg);
           const size_t eq = t.find('=');
           if (hit != std::string_view::npos && hit + arg.size() < t.size() &&
@@ -1139,13 +860,13 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
         const std::string_view rb = cbody.substr(r.body_start, r.body_end - r.body_start);
         size_t wp = 0;
         while ((wp = rb.find(".write(", wp)) != std::string_view::npos) {
-          const size_t rp = FindMatchingParen8B(rb, wp + 6);
+          const size_t rp = FindMatchingParen(rb, wp + 6);
           if (rp != std::string_view::npos) {
-            const std::string tr = std::string(Trim8B(rb.substr(wp + 7, rp - wp - 7)));
+            const std::string tr = std::string(Trim(rb.substr(wp + 7, rp - wp - 7)));
             if (!tr.empty() && std::ranges::all_of(tr, IsIdentChar)) {
               const std::string_view after = rb.substr(rp + 1);
               for (const auto& [al, aoff] : SplitLinesWithOffsets(after)) {
-                const std::string_view t = Trim8B(al);
+                const std::string_view t = Trim(al);
                 if (t.find(tr + " = ") != std::string_view::npos) {
                   break;  // Re-allocated / reassigned handle.
                 }
@@ -1200,7 +921,7 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
     if (inherits_from(c.name, "uvm_scoreboard")) {
       std::vector<std::string> queues;
       for (const auto& [cl, _] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim8B(cl);
+        const std::string_view t = Trim(cl);
         if (t.find("[$];") != std::string_view::npos) {
           const size_t lb = t.find('[');
           size_t e = lb;
@@ -1219,7 +940,7 @@ void RunUvmSeqRalTlmRules(LintContext& ctx) {
       }
       if (ctx.Enabled("UVM-TLM-010")) {
         for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-          const std::string_view t = Trim8B(cl);
+          const std::string_view t = Trim(cl);
           if (t.starts_with("if") && t.find(".size() == 0") != std::string_view::npos &&
               FindWord(t, "return") != std::string_view::npos &&
               t.find("uvm_error") == std::string_view::npos &&

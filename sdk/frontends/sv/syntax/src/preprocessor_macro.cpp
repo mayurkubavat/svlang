@@ -1,3 +1,9 @@
+/// @file
+/// @brief Macro definition parsing, formal argument substitution, stringification, and token
+/// pasting.
+///
+/// Invariant: tracks active macro call stack to reject recursive macro expansion cycles.
+
 // =============================================================================
 // libs/svpp_lang/src/preprocessor_macro.cpp — Macro Definition & Substitution
 // =============================================================================

@@ -8,11 +8,11 @@ Full pure-C++23 SystemVerilog frontend split into two strictly acyclic libraries
 ## CMake Targets & Dependencies
 
 - **`sv::syntax`** (`sv_syntax`, static): depends publicly on `sv::base`.
-  - Public headers (`syntax/include/sv/syntax/`): `ast.hpp`, `lexer.hpp`, `parser.hpp`, `preprocessor.hpp`, `source.hpp`, `token.hpp`
+  - Public headers (`syntax/include/sv/syntax/`): `ast.hpp`, `edition.hpp`, `lexer.hpp`, `parser.hpp`, `preprocessor.hpp`, `protect.hpp`, `rewriter.hpp`, `source.hpp`, `token.hpp`, `workspace_driver.hpp`
   - Acyclic invariant: must not depend on `sv::sema` or any higher layer.
 - **`sv::sema`** (`sv_sema`, static): depends publicly on `sv::syntax`, `sv::base`.
-  - Public header (`sema/include/sv/sema/`): `elab.hpp`
-  - Acyclic invariant: must not depend on `sv::ir_rtl`, `sv::ir_power`, `sv::spine`, or tools.
+  - Public headers (`sema/include/sv/sema/`): `design_index.hpp`, `elab.hpp`, `elab_const_value.hpp`, `sdf_annotator.hpp`, `type_format.hpp`, `type_resolver.hpp`
+  - Acyclic invariant: must not depend on `sv::analysis`, `sv::ir_rtl`, `sv::ir_power`, `sv::spine`, or tools.
 
 ## Key Types & Functions
 

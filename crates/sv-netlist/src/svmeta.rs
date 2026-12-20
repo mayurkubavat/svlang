@@ -521,12 +521,24 @@ fn extract_monotone_phases(nl: &Netlist) -> Vec<PhaseHint> {
             continue;
         };
         if init_bit == 0 {
+            // An asynchronous reset that can drive the state back to 0 breaks 0 -> 1 monotonicity.
+            if let Some(ar) = st.async_reset {
+                if !is_const_bit(nl, ar.value, 1) {
+                    continue;
+                }
+            }
             let sticky_or = matches!(op, NetOp::Or | NetOp::LogOr) && args.contains(&st.out);
             let sticky_mux = *op == NetOp::Mux && args.len() == 3 && args[0] == st.out && is_const_bit(nl, args[1], 1);
             if sticky_or || sticky_mux {
                 out.push(PhaseHint { path: st.name.clone(), state_id: st.id.0, kind: PhaseKind::Monotone0To1 });
             }
         } else if init_bit == 1 {
+            // An asynchronous reset that can drive the state back to 1 breaks 1 -> 0 monotonicity.
+            if let Some(ar) = st.async_reset {
+                if !is_const_bit(nl, ar.value, 0) {
+                    continue;
+                }
+            }
             let sticky_and = matches!(op, NetOp::And | NetOp::LogAnd) && args.contains(&st.out);
             let sticky_mux = *op == NetOp::Mux && args.len() == 3 && args[0] == st.out && is_const_bit(nl, args[2], 0);
             if sticky_and || sticky_mux {
@@ -538,9 +550,32 @@ fn extract_monotone_phases(nl: &Netlist) -> Vec<PhaseHint> {
 }
 
 fn forward_reachable_states(nl: &Netlist, x_sources: &[u32], fanout: &HashMap<u32, Vec<u32>>) -> Vec<u32> {
-    let mut next_vid_to_states: HashMap<u32, Vec<StateId>> = HashMap::new();
+    let mut vid_to_states: HashMap<u32, Vec<StateId>> = HashMap::new();
     for st in &nl.states {
-        next_vid_to_states.entry(st.next.0).or_default().push(st.id);
+        vid_to_states.entry(st.next.0).or_default().push(st.id);
+        if let Some(ar) = st.async_reset {
+            vid_to_states.entry(ar.signal.0).or_default().push(st.id);
+            vid_to_states.entry(ar.value.0).or_default().push(st.id);
+        }
+        if let Some(le) = st.latch_enable {
+            vid_to_states.entry(le.0).or_default().push(st.id);
+        }
+    }
+    // Propagate reachability across memory write ports into all `MemRead` outputs of that memory.
+    let mut mem_reads: HashMap<u32, Vec<u32>> = HashMap::new();
+    for vn in &nl.values {
+        if let ValueKind::MemRead { mem, .. } = vn.kind {
+            mem_reads.entry(mem.0).or_default().push(vn.id.0);
+        }
+    }
+    let mut mem_write_to_reads: HashMap<u32, Vec<u32>> = HashMap::new();
+    for mem in &nl.memories {
+        let Some(reads) = mem_reads.get(&mem.id.0) else { continue };
+        for wp in &mem.writes {
+            for src in [wp.addr.0, wp.data.0, wp.enable.0] {
+                mem_write_to_reads.entry(src).or_default().extend(reads.iter().copied());
+            }
+        }
     }
 
     let mut visited_vids: HashSet<u32> = HashSet::new();
@@ -564,7 +599,14 @@ fn forward_reachable_states(nl: &Netlist, x_sources: &[u32], fanout: &HashMap<u3
                 }
             }
         }
-        if let Some(sids) = next_vid_to_states.get(&u) {
+        if let Some(rids) = mem_write_to_reads.get(&u) {
+            for &rv in rids {
+                if visited_vids.insert(rv) {
+                    queue.push_back(rv);
+                }
+            }
+        }
+        if let Some(sids) = vid_to_states.get(&u) {
             for &sid in sids {
                 reached_states.insert(sid.0);
                 let out_vid = nl.states[sid.0 as usize].out.0;

@@ -1,33 +1,32 @@
-// =============================================================================
-// sv/syntax/parser.hpp — Recursive-Descent + Pratt Parser for IEEE 1800-2023 SV
-// =============================================================================
-//
-// HOW THIS MODULE WORKS
-// ---------------------
-// `ParseTokens` consumes the preprocessed `PreprocessOutput` token stream and
-// builds a `CompilationUnit` AST.
-//
-// Expression precedence follows IEEE 1800-2023 Table 11-2 exactly via Pratt
-// precedence climbing (lowest to highest):
-//   1. `?:` (right-associative ternary)
-//   2. `||`
-//   3. `&&`
-//   4. `|`
-//   5. `^`, `~^`, `^~`
-//   6. `&`
-//   7. `==`, `!=`, `===`, `!==`, `==?`, `!=?`
-//   8. `<`, `<=`, `>`, `>=`, `inside`
-//   9. `<<`, `>>`, `<<<`, `>>>`
-//  10. `+`, `-`
-//  11. `*`, `/`, `%`
-//  12. `**` (left-associative in IEEE 1800 §11.3.2)
-//  13. Unary prefix (`+`, `-`, `!`, `~`, `&`, `~&`, `|`, `~|`, `^`, `~^`, `++`, `--`)
-//  14. Postfix (`.member`, `[idx]`, `[hi:lo]`, `[b+:w]`, `[b-:w]`, `(args)`, `++`, `--`, `'(expr)`)
-//
-// Simulation-only scope guardrail:
-//   `rand`, `randc`, `constraint`, and `covergroup` are recognized explicitly
-//   and rejected with `ErrorCode::kUnsupportedConstruct` (CLI exit code 4).
-// =============================================================================
+/// @file
+/// @brief Recursive-Descent + Pratt Parser for IEEE 1800-2023 SV
+///
+///
+/// HOW THIS MODULE WORKS
+/// ---------------------
+/// `ParseTokens` consumes the preprocessed `PreprocessOutput` token stream and
+/// builds a `CompilationUnit` AST.
+///
+/// Expression precedence follows IEEE 1800-2023 Table 11-2 via Pratt
+/// precedence climbing (lowest to highest):
+/// - 1: `?:` (right-associative ternary)
+/// - 2: `||`
+/// - 3: `&&`
+/// - 4: `|`
+/// - 5: `^`, `~^`, `^~`
+/// - 6: `&`
+/// - 7: `==`, `!=`, `===`, `!==`, `==?`, `!=?`
+/// - 8: `<`, `<=`, `>`, `>=`, `inside`
+/// - 9: `<<`, `>>`, `<<<`, `>>>`
+/// - 10: `+`, `-`
+/// - 11: `*`, `/`, `%`
+/// - 12: `**` (left-associative in IEEE 1800 §11.3.2)
+/// - 13: Unary prefix (`+`, `-`, `!`, `~`, `&`, `~&`, `|`, `~|`, `^`, `~^`, `++`, `--`)
+/// - 14: Postfix (member, `[idx]`, `[hi:lo]`, `[b+:w]`, `[b-:w]`, `(args)`, `++`, `--`, `'(expr)`)
+///
+/// Simulation-only scope guardrail:
+///   `rand`, `randc`, `constraint`, and `covergroup` are recognized explicitly
+///   and rejected with `ErrorCode::kUnsupportedConstruct` (CLI exit code 4).
 
 #pragma once
 
@@ -50,15 +49,21 @@ namespace sv::syntax {
 /// and `--sim-only` invocations continue to reject `rand`/`constraint`/`covergroup`
 /// with `ErrorCode::kUnsupportedConstruct` (CLI exit code 4).
 struct FeatureFlags {
+  /// Flag indicating whether enable crv.
   bool enable_crv = false;
+  /// Flag indicating whether enable coverage.
   bool enable_coverage = false;
+  /// Edition.
   LrmEdition edition = LrmEdition::kSv2023;
+  /// Edition policy.
   EditionPolicy edition_policy = EditionPolicy::All();
 };
 
 /// Best-effort partial parse result produced by `ParseTokensRecovering`.
 struct RecoveringParseResult {
+  /// Unit.
   CompilationUnit unit;
+  /// Had errors.
   bool had_errors = false;
 };
 

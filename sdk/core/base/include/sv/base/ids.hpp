@@ -1,14 +1,13 @@
-// =============================================================================
-// sv/base/ids.hpp — Strong Dense 32-Bit Index Types for Zero-Pointer-Chasing IR
-// =============================================================================
-//
-// Every dense table index across `svlang/c++` and downstream EDA consumers
-// (`sv++`, `svcc`, `systemc-lp`) is wrapped in a distinct, zero-overhead
-// `StrongId<Tag>`. Benefits:
-//   1. Type safety: `SignalId` and `ProcessId` cannot be swapped accidentally.
-//   2. Cache-friendly SoA & `SideTable<Id, V>` storage (compact 4-byte index).
-//   3. Zero runtime overhead: trivially copyable, standard layout, `constexpr`.
-// =============================================================================
+/// @file
+/// @brief Strong Dense 32-Bit Index Types for Zero-Pointer-Chasing IR
+///
+///
+/// Every dense table index across `svlang/c++` and downstream EDA consumers
+/// (`sv++`, `svcc`, `systemc-lp`) is wrapped in a distinct, zero-overhead
+/// `StrongId<Tag>`. Benefits:
+///   1. Type safety: `SignalId` and `ProcessId` cannot be swapped accidentally.
+///   2. Cache-friendly SoA & `SideTable<Id, V>` storage (compact 4-byte index).
+///   3. Zero runtime overhead: trivially copyable, standard layout, `constexpr`.
 
 #pragma once
 
@@ -23,18 +22,26 @@ namespace sv {
 /// CRTP-free strong 32-bit dense index wrapper parameterized by a phantom tag.
 template <typename Tag>
 struct StrongId {
+  /// Constant `kInvalid` (invalid).
   static constexpr uint32_t kInvalid = std::numeric_limits<uint32_t>::max();
 
+  /// Underlying raw numeric value.
   uint32_t raw = kInvalid;
 
   constexpr StrongId() noexcept = default;
+  /// Constructs a `StrongId` instance.
   constexpr explicit StrongId(uint32_t index) noexcept : raw(index) {}
 
+  /// Invalid.
   [[nodiscard]] static constexpr StrongId Invalid() noexcept { return StrongId{}; }
+  /// Returns `true` when is valid.
   [[nodiscard]] constexpr bool IsValid() const noexcept { return raw != kInvalid; }
+  /// Index.
   [[nodiscard]] constexpr size_t Index() const noexcept { return static_cast<size_t>(raw); }
 
+  /// Equality comparison operator.
   constexpr bool operator==(const StrongId&) const noexcept = default;
+  /// Less-than ordering operator.
   constexpr auto operator<=>(const StrongId&) const noexcept = default;
 };
 
@@ -95,7 +102,9 @@ using Revision = uint64_t;
 
 }  // namespace sv
 
+/// `std::hash` specialization for `std::hash< sv::StrongId< Tag > >`.
 template <typename Tag>
 struct std::hash<sv::StrongId<Tag>> {
+  /// Overloaded `` operator.
   size_t operator()(sv::StrongId<Tag> id) const noexcept { return std::hash<uint32_t>{}(id.raw); }
 };

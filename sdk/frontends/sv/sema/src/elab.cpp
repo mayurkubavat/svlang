@@ -1,3 +1,10 @@
+/// @file
+/// @brief IEEE 1800-2023 hierarchical elaborator (`Elaborate`), parameter specialization, and
+/// generate expansion.
+///
+/// Invariant: enforces recursion depth caps, caches canonical bodies, and applies `bind` directives
+/// post-elaboration.
+
 #include "sv/sema/elab.hpp"
 
 #include <algorithm>
@@ -14,6 +21,7 @@
 #include "elab_partition_cache.hpp"
 #include "elab_program_checker.hpp"
 #include "sv/base/format.hpp"
+#include "sv/base/range_span.hpp"
 #include "sv/sema/design_index.hpp"
 
 namespace sv::sema {
@@ -2163,7 +2171,12 @@ class Elaborator {
         if (d.kind == RangeDim::Kind::kRange && d.msb != nullptr && d.lsb != nullptr) {
           SV_ASSIGN_OR_RETURN(const int64_t hi, EvalConstI64(*d.msb, env));
           SV_ASSIGN_OR_RETURN(const int64_t lo, EvalConstI64(*d.lsb, env));
-          const auto span = static_cast<uint32_t>(std::abs(hi - lo) + 1);
+          const auto span_opt = sv::base::CheckedRangeSpan(hi, lo);
+          if (!span_opt.has_value()) {
+            return std::unexpected(Error::Make(ErrorCode::kInvalidWidth,
+                                               "packed dimension range exceeds maximum width"));
+          }
+          const uint32_t span = *span_opt;
           packed_mult *= span;
           rt.packed_dims.emplace_back(static_cast<int32_t>(hi), static_cast<int32_t>(lo));
           if (i == 0) {
@@ -2259,7 +2272,12 @@ class Elaborator {
         SV_ASSIGN_OR_RETURN(const int64_t r, EvalConstI64(*d.lsb, env));
         rd.left = static_cast<int32_t>(l);
         rd.right = static_cast<int32_t>(r);
-        rd.count = static_cast<uint32_t>(std::abs(l - r) + 1);
+        const auto span_opt = sv::base::CheckedRangeSpan(l, r);
+        if (!span_opt.has_value()) {
+          return std::unexpected(Error::Make(ErrorCode::kInvalidWidth,
+                                             "unpacked dimension range exceeds maximum size"));
+        }
+        rd.count = *span_opt;
       } else if (d.kind == RangeDim::Kind::kSize && d.msb != nullptr) {
         auto sz_res = EvalConstI64(*d.msb, env);
         if (!sz_res.has_value()) {

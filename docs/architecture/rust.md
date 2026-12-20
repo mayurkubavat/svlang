@@ -2,10 +2,11 @@
 
 This is the map of the Rust workspace (`Cargo.toml` at the repository root,
 crates in `crates/`): what each crate does, how a SystemVerilog compile flows
-through them, and where to start when changing something.
-[rust-history.md](rust-history.md) has the build commands, tool usage and the history
-of each stage with its measurements; `cargo doc --workspace --no-deps --open`
-has the API of every crate.
+through them, and where to start when changing something. See
+[netlist-and-formal.md](netlist-and-formal.md) for RTL/SVA lowering internals,
+[sdk-cpp.md](sdk-cpp.md) for the multi-domain C++23 SDK, and
+[rust-history.md](rust-history.md) for historical stage measurements;
+`cargo doc --workspace --no-deps --open` has the API of every crate.
 
 ## The pipeline
 
@@ -67,9 +68,9 @@ external CLI oracles for differential compiler testing; see
 | `sv-btor2` / `sv-aiger` / `sv-yosys` | lib | Back-end writers emitting Btor2, bit-blasted AIGER, and Yosys word-level JSON from `sv-netlist`. |
 | `svlang` | lib | Public umbrella SDK re-exporting `source`, `lexer`, `preprocessor`, `syntax`, `semantic`, `netlist`, `btor2`, `aiger`, and `yosys`, plus top-level `Driver` and `Compilation` APIs. |
 | `svlang-model` | lib | Owned UVM/RAL design model: classes, UVM roles (`UvmKind`), UVM phases (`PhaseKind`), properties, methods, body facts, and RAL register maps (`ral`). |
-| `svlang-lint` | lib | Static analysis and auto-fix engine: 446+ rules run in parallel over `svlang-model` and `sv-syntax` trees, with waivers, baselines, SARIF/HTML/JSON reports, and Python config/rule support. |
+| `svlang-lint` | lib | Static analysis and auto-fix engine: 478 rules run in parallel over `svlang-model` and `sv-syntax` trees, with waivers, baselines, SARIF/HTML/JSON reports, and Python config/rule support. |
 | `svlang-lsp` | lib | Language Server Protocol engine: code browsing (symbols, definition, references, hover, completion) on `svlang::syntax`, and live lint diagnostics with quick fixes from `svlang-lint`. |
-| `svlang-cli` | bin (`svlang`) | The single unified CLI: `check`, `lint`, `lsp`, `filelist`, `map`, `preprocess`, `hier`, `cst`, `netlist`, `btor2`, `aiger`, `yosys`, and `stages` (plus `argv[0]` dispatch when symlinked as `svlang-lint`). |
+| `svlang-cli` | bin (`svlang`) | The single unified CLI: `check`, `lint`, `lsp`, `filelist`, `map`, `preprocess`, `hier`, `cst`, `netlist`, `btor2`, `aiger`, `yosys`, `stages`, and `tia` (plus `argv[0]` dispatch when symlinked as `svlang-lint`). |
 
 Dependencies point strictly upward: `sv-lexer` ← `sv-preprocessor` ← `sv-syntax` ←
 `sv-semantic` ← `sv-netlist` ← `svlang` ← `svlang-model` ← `svlang-lint` ← `svlang-lsp` ← `svlang-cli`.
@@ -181,7 +182,7 @@ files change.
 Verification is split into three tiers (`tools/gates/prepush.sh`):
 
 1. **Tier 1 — Fast pure-Rust inner loop** (`cargo test --locked`, `tools/gates/rust_gate.sh`, `tools/gates/hygiene.sh`):
-   Runs unit tests, all 475 `testdata/rules/` fixtures, `DOM-GRP-NNN` catalog invariants, distilled IEEE 1800 / regex regression vectors (`testdata/conformance/`, `testdata/regex/vectors.tsv`), `gen_guidelines.py --check`, `cargo fmt --check`, and Clippy (`-D warnings`).
+   Runs unit tests, all 478 `testdata/rules/` fixtures, `DOM-GRP-NNN` catalog invariants, distilled IEEE 1800 / regex regression vectors (`testdata/conformance/`, `testdata/regex/vectors.tsv`), `gen_guidelines.py --check`, `cargo fmt --check`, and Clippy (`-D warnings`).
 2. **Tier 2 — Integration & corpus ratchet** (`tools/gates/prepush.sh`, `.github/workflows/rust.yml`):
    Runs `netlist_gate.py`, `gen_rule_docs.py --check`, all 12 end-to-end Python CLI / `--fix` mutation / SDK suites (`tests/test_*.py`, `python/tests/test_python_rules.py`), release tarball `smoke.sh`, and `tools/quality/error_budget.py` against IEEE UVM `2020.3.1`.
 3. **Tier 3 — Optional Slang & `std::regex` differential oracles** (`tools/gates/prepush.sh --oracles`, `cmake --preset oracles && cmake --build build -j 4`):

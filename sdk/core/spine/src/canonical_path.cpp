@@ -1,3 +1,9 @@
+/// @file
+/// @brief Canonical slash-delimited `CanonicalPath` parser, normalizer, and glob matcher.
+///
+/// Invariant: normalizes dotted SV paths (`a.b.c`) and slash paths into `/a/b/c` with optional
+/// `.prop` and `@domain`.
+
 #include "sv/spine/canonical_path.hpp"
 
 #include <algorithm>

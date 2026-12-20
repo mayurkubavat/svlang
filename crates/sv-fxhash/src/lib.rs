@@ -1,5 +1,14 @@
 //! A fast, non-cryptographic hasher for internal maps whose keys no input
 //! controls the distribution of (node ids, names, cache keys).
+//!
+//! # Design
+//!
+//! [`FxHasher`] mixes 64-bit little-endian chunks with a rotate-XOR-multiply
+//! step using a fixed odd constant. It trades cryptographic DoS resistance for
+//! minimal instruction count on integer keys and short identifiers used across
+//! the compiler's internal tables.
+
+#![warn(missing_docs)]
 
 use std::hash::{BuildHasherDefault, Hasher};
 

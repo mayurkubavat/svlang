@@ -51,22 +51,54 @@
 //! assert_eq!(nl.properties.len(), 1);
 //! ```
 
+//! # Architecture & Dataflow
+//!
+//! ```text
+//! sv_syntax::Tree[] + sv_semantic::ElaboratedDesign
+//!        │  lower::lower_design
+//!        ├── lower::mem_prescan      (classify array memories vs scalarized FFs)
+//!        ├── lower::{ports_and_assigns, gates_udp, tristate, sva_attach}
+//!        ├── proc::{stmt, lhs, async_reset} + loops_sub + expr_lower
+//!        ├── drivers::resolve_all_signals (bit-interval multi-driver & tri-state resolution)
+//!        └── builder::NetBuilder::finalize (slice forwarding, false-loop breaking, Tarjan SCC, toposort)
+//!        ▼
+//! Netlist (topologically sorted word-level DAG + states + memories + checks + SVA properties)
+//!   ├── ir_passes   : blast_memories, black_box_*, add_*_covers, add_tristate_checks, toposort
+//!   ├── sva/sva_nfa : compile_properties (bounded Matcher + Glushkov/subset-construction automata)
+//!   ├── dual_rail   : lower_dual_rail (exact 2-state (v, u) 4-state lowering)
+//!   ├── cdc_rdc     : analyze_domains, inject_cdc_rdc_metastability
+//!   ├── abstraction : cut_signal, abstract_memory
+//!   ├── sec_miter   : build_sec_miter
+//!   └── svmeta      : extract_svmeta (svmeta/v1 JSON metadata)
+//! ```
+
+#![warn(missing_docs)]
+
+/// Formal abstraction metadata, cutpoint insertion, and memory abstraction passes.
 pub mod abstraction;
 mod builder;
+/// Multi-clock / reset domain analysis and CDC/RDC metastability injection.
 pub mod cdc_rdc;
 mod comb_loop;
 mod drivers;
+/// Dual-rail `(v, u)` four-state lowering pass (`Netlist -> Netlist`).
 pub mod dual_rail;
+/// Deterministic human-readable text dumper for [`Netlist`].
 pub mod dump;
 mod expr_lower;
+/// Core format-neutral word-level RTL netlist IR types.
 pub mod ir;
+mod ir_passes;
 mod loops_sub;
 mod lower;
 mod proc;
+/// Sequential equivalence checking (SEC) miter construction and retiming state maps.
 pub mod sec_miter;
+/// Concurrent SVA property compilation into safety checks and liveness obligations.
 pub mod sva;
 mod sva_locals;
 mod sva_nfa;
+/// Semantic RTL metadata (`svmeta/v1`) extraction for formal solver hints.
 pub mod svmeta;
 
 pub use abstraction::{AbstractionEntry, AbstractionKind, AbstractionManifest, MemoryAbstractMode};

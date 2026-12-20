@@ -1,14 +1,13 @@
-// =============================================================================
-// sv/syntax/workspace_driver.hpp — Incremental Multi-File SV Workspace Driver
-// =============================================================================
-//
-// Layer 1 (`sv::syntax`, depends on `sv::query` and `sv::base`):
-//   Connects `sv::query::AnalysisHost`, `sv::query::FilelistResult`, and
-//   `sv::query::CompilationGraph` with the SystemVerilog preprocessor and parser.
-//   Provides memoized `ParseUnit`, deterministic stratum-parallel topological
-//   `ParseAll`, and incremental `ApplyFileEdit` with header & package-interface
-//   invalidation.
-// =============================================================================
+/// @file
+/// @brief Incremental Multi-File SV Workspace Driver
+///
+///
+/// Layer 1 (`sv::syntax`, depends on `sv::query` and `sv::base`):
+///   Connects `sv::query::AnalysisHost`, `sv::query::FilelistResult`, and
+///   `sv::query::CompilationGraph` with the SystemVerilog preprocessor and parser.
+///   Provides memoized `ParseUnit`, deterministic stratum-parallel topological
+///   `ParseAll`, and incremental `ApplyFileEdit` with header & package-interface
+///   invalidation.
 
 #pragma once
 
@@ -45,14 +44,23 @@ struct WorkspaceParseOptions {
 
 /// Memoized per-unit parse result cached inside `sv::query::AnalysisHost`.
 struct ParsedUnitArtifact {
+  /// File or hierarchical canonical path.
   std::string path;
+  /// Unit.
   CompilationUnit unit;
+  /// Collected compiler diagnostics.
   std::vector<Diagnostic> diagnostics;
+  /// Had errors.
   bool had_errors = false;
+  /// Included files.
   std::vector<std::string> included_files;
+  /// Macro defs.
   std::vector<MacroDef> macro_defs;
+  /// Macro refs.
   std::vector<MacroRef> macro_refs;
+  /// Inactive ranges.
   std::vector<InactiveRange> inactive_ranges;
+  /// Interface hash.
   uint64_t interface_hash = 0;
 };
 
@@ -60,6 +68,7 @@ struct ParsedUnitArtifact {
 /// memoized preprocessing/parsing, and dependency-graph invalidation.
 class WorkspaceDriver {
  public:
+  /// Constructs a `WorkspaceDriver` instance.
   explicit WorkspaceDriver(sv::query::AnalysisHost& host, FeatureFlags features = {},
                            PreprocessOptions pp_opts = {});
 
@@ -84,11 +93,17 @@ class WorkspaceDriver {
   std::vector<std::string> ApplyFileEdit(std::string_view path, std::optional<std::string> content,
                                          Durability durability = Durability::kLow);
 
+  /// Graph.
   [[nodiscard]] const sv::query::CompilationGraph& Graph() const noexcept { return graph_; }
+  /// Graph.
   [[nodiscard]] sv::query::CompilationGraph& Graph() noexcept { return graph_; }
+  /// Filelist.
   [[nodiscard]] const sv::query::FilelistResult& Filelist() const noexcept { return filelist_; }
+  /// Host.
   [[nodiscard]] sv::query::AnalysisHost& Host() noexcept { return host_; }
+  /// Features.
   [[nodiscard]] const FeatureFlags& Features() const noexcept { return features_; }
+  /// Preprocess opts.
   [[nodiscard]] const PreprocessOptions& PreprocessOpts() const noexcept { return pp_opts_; }
 
  private:
@@ -104,13 +119,17 @@ class WorkspaceDriver {
 /// Single `library <name> <file_path_spec>, ... [-incdir <dir>, ...];` entry in an
 /// IEEE 1800-2023 §33.3 library map file (`lib.map`).
 struct LibMapDecl {
+  /// Identifier name.
   std::string name;
+  /// File specs.
   std::vector<std::string> file_specs;
+  /// Incdirs.
   std::vector<std::string> incdirs;
 };
 
 /// Parsed IEEE 1800-2023 §33.3 library map (`lib.map`).
 struct LibMap {
+  /// Decls.
   std::vector<LibMapDecl> decls;
 
   /// Returns the logical library name matching `path`, or `std::nullopt` if unmapped.
@@ -118,10 +137,14 @@ struct LibMap {
 
   /// Expands all file path specifications into `{library_name, file_path, incdirs}` tuples.
   struct ExpandedFile {
+    /// Library.
     std::string library;
+    /// File or hierarchical canonical path.
     std::string path;
+    /// Incdirs.
     std::vector<std::string> incdirs;
   };
+  /// Expand files.
   [[nodiscard]] std::vector<ExpandedFile> ExpandFiles() const;
 };
 

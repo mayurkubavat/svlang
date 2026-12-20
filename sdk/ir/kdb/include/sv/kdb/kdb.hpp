@@ -1,16 +1,15 @@
-// =============================================================================
-// sv/kdb/kdb.hpp — `.svkdb` v1 Compiled Knowledge DB & `informal` Artifact Bridge
-// =============================================================================
-// Provides:
-//   1. Versioned, FNV-1a checksummed `.svkdb` v1 binary persistence for
-//      `sv::ir_rtl::Netlist` + optional `sv::ir_power::PowerIntent`.
-//   2. Zero-FFI `informal` compiled formal artifact bundle emission
-//      (`design.btor2`, `design.aag`, `design.svkdb`, `power_intent.json`,
-//       `manifest.json`).
-//   3. BTOR2 counterexample witness parser (`ParseBtor2Witness`) and
-//      deterministic SystemVerilog/`sv++` replay testbench emitter
-//      (`EmitReplayTestbench`) for closed-loop formal->simulation CEX debug.
-// =============================================================================
+/// @file
+/// @brief `.svkdb` v1 Compiled Knowledge DB & `informal` Artifact Bridge
+///
+/// Provides:
+///   1. Versioned, FNV-1a checksummed `.svkdb` v1 binary persistence for
+///      `sv::ir_rtl::Netlist` + optional `sv::ir_power::PowerIntent`.
+///   2. Zero-FFI `informal` compiled formal artifact bundle emission
+///      (`design.btor2`, `design.aag`, `design.svkdb`, `power_intent.json`,
+///       `manifest.json`).
+///   3. BTOR2 counterexample witness parser (`ParseBtor2Witness`) and
+///      deterministic SystemVerilog/`sv++` replay testbench emitter
+///      (`EmitReplayTestbench`) for closed-loop formal->simulation CEX debug.
 
 #pragma once
 
@@ -28,13 +27,18 @@
 
 namespace sv::kdb {
 
+/// Constant `kSvkdbFormatVersion` (svkdb format version).
 inline constexpr uint32_t kSvkdbFormatVersion = 1u;
 
 /// Compiled design knowledge database snapshot (`.svkdb` v1).
 struct KdbSnapshot {
+  /// Binary container format version.
   uint32_t format_version = kSvkdbFormatVersion;
+  /// Tool/version string that generated this artifact.
   std::string producer = "svlang/c++ 0.6.2";
+  /// Netlist.
   ir_rtl::Netlist netlist;
+  /// Power intent.
   std::optional<ir_power::PowerIntent> power_intent;
 };
 
@@ -46,14 +50,20 @@ struct KdbSnapshot {
 
 /// Convenience helpers for disk persistence.
 [[nodiscard]] Status SaveKdbFile(const KdbSnapshot& snapshot, const std::filesystem::path& path);
+/// Load kdb file.
 [[nodiscard]] Result<KdbSnapshot> LoadKdbFile(const std::filesystem::path& path);
 
 /// Summary of an emitted `informal` compiled formal artifact bundle directory.
 struct InformalBundleResult {
+  /// Btor2 path.
   std::filesystem::path btor2_path;
+  /// Aiger path.
   std::filesystem::path aiger_path;
+  /// Kdb path.
   std::filesystem::path kdb_path;
+  /// Manifest path.
   std::filesystem::path manifest_path;
+  /// Power json path.
   std::optional<std::filesystem::path> power_json_path;
 };
 
@@ -64,6 +74,7 @@ struct InformalBundleResult {
 
 /// Single cycle frame parsed from a BTOR2 counterexample witness (`@k` / `#k`).
 struct WitnessFrame {
+  /// Cycle.
   uint32_t cycle = 0;
   std::vector<std::pair<std::string, std::string>> inputs;  ///< `(port_name, binary_bits)`
   std::vector<std::pair<std::string, std::string>> states;  ///< `(state_name, binary_bits)`
@@ -72,6 +83,7 @@ struct WitnessFrame {
 /// Parsed formal counterexample witness trace (BTOR2 `sat` format).
 struct WitnessTrace {
   std::string property_tag;  ///< e.g. "b0"
+  /// Frames.
   std::vector<WitnessFrame> frames;
 };
 

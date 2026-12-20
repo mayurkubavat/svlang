@@ -21,6 +21,12 @@ from ._ffi import (
 
 
 def _load_libc() -> ctypes.CDLL:
+    """Load the C runtime library and bind ``calloc`` and ``free``.
+
+    Returns:
+        Configured ``ctypes.CDLL`` handle for the process C library.
+
+    """
     if sys.platform in ("win32", "cygwin"):
         libc = ctypes.CDLL("msvcrt")
     else:
@@ -77,6 +83,16 @@ def _release_schema_ptr(
     _release_fn=ARROW_SCHEMA_RELEASE_FN,
     _free=_LIBC.free,
 ) -> None:
+    """Invoke ``ArrowSchema.release`` if non-null and free the heap struct.
+
+    Args:
+        ptr: Raw memory address of a heap-allocated ``ArrowSchema``.
+        _cast: Bound ``ctypes.cast`` kept alive for interpreter shutdown.
+        _p_schema: Bound pointer type for ``ArrowSchema``.
+        _release_fn: Bound release callback prototype.
+        _free: Bound ``libc.free`` function.
+
+    """
     if not ptr:
         return
     schema_p = _cast(ptr, _p_schema)
@@ -94,6 +110,16 @@ def _release_array_ptr(
     _release_fn=ARROW_ARRAY_RELEASE_FN,
     _free=_LIBC.free,
 ) -> None:
+    """Invoke ``ArrowArray.release`` if non-null and free the heap struct.
+
+    Args:
+        ptr: Raw memory address of a heap-allocated ``ArrowArray``.
+        _cast: Bound ``ctypes.cast`` kept alive for interpreter shutdown.
+        _p_array: Bound pointer type for ``ArrowArray``.
+        _release_fn: Bound release callback prototype.
+        _free: Bound ``libc.free`` function.
+
+    """
     if not ptr:
         return
     array_p = _cast(ptr, _p_array)
@@ -111,6 +137,16 @@ def _schema_capsule_destructor(
     _err_clear=_PyErr_Clear,
     _release_schema=_release_schema_ptr,
 ) -> None:
+    """Release an unconsumed ``arrow_schema`` PyCapsule during deallocation.
+
+    Args:
+        capsule_ptr: Raw ``PyObject*`` address of the dying PyCapsule.
+        _get_name: Bound ``PyCapsule_GetName`` function.
+        _get_pointer: Bound ``PyCapsule_GetPointer`` function.
+        _err_clear: Bound ``PyErr_Clear`` function.
+        _release_schema: Bound schema release helper.
+
+    """
     if not capsule_ptr:
         return
     name_ptr = _get_name(capsule_ptr)
@@ -129,6 +165,16 @@ def _array_capsule_destructor(
     _err_clear=_PyErr_Clear,
     _release_array=_release_array_ptr,
 ) -> None:
+    """Release an unconsumed ``arrow_array`` PyCapsule during deallocation.
+
+    Args:
+        capsule_ptr: Raw ``PyObject*`` address of the dying PyCapsule.
+        _get_name: Bound ``PyCapsule_GetName`` function.
+        _get_pointer: Bound ``PyCapsule_GetPointer`` function.
+        _err_clear: Bound ``PyErr_Clear`` function.
+        _release_array: Bound array release helper.
+
+    """
     if not capsule_ptr:
         return
     name_ptr = _get_name(capsule_ptr)
@@ -140,7 +186,15 @@ def _array_capsule_destructor(
 
 
 def alloc_arrow_pair() -> tuple[int, int]:
-    """Allocate zero-initialized heap ``ArrowSchema`` and ``ArrowArray`` structs."""
+    """Allocate zero-initialized heap ``ArrowSchema`` and ``ArrowArray`` structs.
+
+    Returns:
+        Tuple of ``(schema_ptr, array_ptr)`` heap addresses.
+
+    Raises:
+        MemoryError: If ``libc.calloc`` fails for either allocation.
+
+    """
     schema_ptr = _LIBC.calloc(1, ctypes.sizeof(ArrowSchema))
     if not schema_ptr:
         raise MemoryError("Failed to allocate ArrowSchema via libc.calloc")
@@ -151,12 +205,34 @@ def alloc_arrow_pair() -> tuple[int, int]:
     return int(schema_ptr), int(array_ptr)
 
 
-def free_raw_arrow_pair(schema_ptr: Optional[int], array_ptr: Optional[int]) -> None:
-    """Release (if initialized) and free a heap-allocated ArrowSchema/ArrowArray pair."""
+def free_raw_arrow_pair(
+    schema_ptr: Optional[int], array_ptr: Optional[int]
+) -> None:
+    """Release (if initialized) and free a heap-allocated Arrow struct pair.
+
+    Args:
+        schema_ptr: Optional raw address of a heap-allocated ``ArrowSchema``.
+        array_ptr: Optional raw address of a heap-allocated ``ArrowArray``.
+
+    """
     if array_ptr:
         _release_array_ptr(array_ptr)
     if schema_ptr:
         _release_schema_ptr(schema_ptr)
+
+
+def _is_bit_valid(validity_buf: Any, bit_index: int) -> bool:
+    """Check whether ``bit_index`` is set in an Arrow LSB-first validity bitmap.
+
+    Args:
+        validity_buf: ``ctypes.POINTER(ctypes.c_uint8)`` pointing to ``buffers[0]``.
+        bit_index: Zero-based logical bit position including array offset.
+
+    Returns:
+        ``True`` if the value at ``bit_index`` is non-null, ``False`` if null.
+
+    """
+    return bool((validity_buf[bit_index >> 3] >> (bit_index & 7)) & 1)
 
 
 class ArrowEntityTable:
@@ -174,17 +250,26 @@ class ArrowEntityTable:
     """
 
     def __init__(self, schema_ptr: int, array_ptr: int) -> None:
+        """Take ownership of a heap-allocated Arrow schema/array pair.
+
+        Args:
+            schema_ptr: Raw address of an initialized ``ArrowSchema``.
+            array_ptr: Raw address of an initialized ``ArrowArray``.
+
+        """
         self._schema_ptr: Optional[int] = int(schema_ptr) if schema_ptr else None
         self._array_ptr: Optional[int] = int(array_ptr) if array_ptr else None
 
     def __enter__(self) -> ArrowEntityTable:
+        """Enter context manager and return this table."""
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        """Exit context manager and release any unexported resources."""
         self.close()
 
     def close(self) -> None:
-        """Release any unexported Arrow schema/array resources."""
+        """Release any unexported Arrow schema and array resources."""
         array_ptr = self._array_ptr
         schema_ptr = self._schema_ptr
         self._array_ptr = None
@@ -195,6 +280,7 @@ class ArrowEntityTable:
             _release_schema_ptr(schema_ptr)
 
     def __del__(self) -> None:
+        """Release any remaining Arrow resources on garbage collection."""
         try:
             self.close()
         except Exception:
@@ -202,12 +288,12 @@ class ArrowEntityTable:
 
     @property
     def is_valid(self) -> bool:
-        """Return True if both schema and array are still owned and unexported."""
+        """Return ``True`` if both schema and array are still owned and unexported."""
         return self._schema_ptr is not None and self._array_ptr is not None
 
     @property
     def row_count(self) -> int:
-        """Number of entity rows (0 if already exported or closed)."""
+        """Return the number of entity rows (0 if already exported or closed)."""
         if self._array_ptr is None:
             return 0
         arr = ctypes.cast(self._array_ptr, _P_ARRAY).contents
@@ -215,7 +301,7 @@ class ArrowEntityTable:
 
     @property
     def column_count(self) -> int:
-        """Number of struct columns (0 if already exported or closed)."""
+        """Return the number of struct columns (0 if already exported or closed)."""
         if self._schema_ptr is None:
             return 0
         schema = ctypes.cast(self._schema_ptr, _P_SCHEMA).contents
@@ -223,7 +309,7 @@ class ArrowEntityTable:
 
     @property
     def column_names(self) -> list[str]:
-        """Ordered names of the exported Arrow struct columns."""
+        """Return the ordered names of the exported Arrow struct columns."""
         if self._schema_ptr is None:
             return []
         schema = ctypes.cast(self._schema_ptr, _P_SCHEMA).contents
@@ -235,7 +321,7 @@ class ArrowEntityTable:
 
     @property
     def column_formats(self) -> list[str]:
-        """Ordered Arrow C Data Interface format strings for each column."""
+        """Return the ordered Arrow C Data Interface format strings."""
         if self._schema_ptr is None:
             return []
         schema = ctypes.cast(self._schema_ptr, _P_SCHEMA).contents
@@ -246,7 +332,22 @@ class ArrowEntityTable:
         return formats
 
     def to_pylist(self) -> list[dict[str, Any]]:
-        """Pure-Python materialization of entity rows (works without ``pyarrow``)."""
+        """Materialize entity rows into pure-Python dicts without ``pyarrow``.
+
+        Respects both parent and child ``ArrowArray.offset`` values, honors
+        ``buffers[0]`` null validity bitmaps when ``null_count != 0``, and
+        validates non-null data/offset buffers before dereferencing.
+
+        Returns:
+            List of dictionaries mapping column names to Python values (or
+            ``None`` for null cells).
+
+        Raises:
+            RuntimeError: If this table has already been exported or closed.
+            ValueError: If a required non-null data or offset buffer is missing.
+            NotImplementedError: If a column uses an unsupported Arrow format.
+
+        """
         if self._schema_ptr is None or self._array_ptr is None:
             raise RuntimeError(
                 "ArrowEntityTable has already been exported or closed"
@@ -259,36 +360,104 @@ class ArrowEntityTable:
         if n_rows <= 0 or n_cols <= 0:
             return []
 
+        parent_offset = int(array.offset)
         columns: list[tuple[str, list[Any]]] = []
         for col_idx in range(n_cols):
             child_schema = schema.children[col_idx].contents
             child_array = array.children[col_idx].contents
-            col_name = child_schema.name.decode("utf-8") if child_schema.name else f"col_{col_idx}"
-            col_fmt = child_schema.format.decode("utf-8") if child_schema.format else ""
+            col_name = (
+                child_schema.name.decode("utf-8")
+                if child_schema.name
+                else f"col_{col_idx}"
+            )
+            col_fmt = (
+                child_schema.format.decode("utf-8") if child_schema.format else ""
+            )
+
+            child_offset = parent_offset + int(child_array.offset)
+            has_buffers = bool(child_array.buffers)
+            n_buffers = int(child_array.n_buffers)
+
+            validity_buf = None
+            if (
+                child_array.null_count != 0
+                and has_buffers
+                and n_buffers >= 1
+                and child_array.buffers[0]
+            ):
+                validity_buf = ctypes.cast(
+                    child_array.buffers[0], ctypes.POINTER(ctypes.c_uint8)
+                )
+
+            buf1_addr = (
+                child_array.buffers[1]
+                if has_buffers and n_buffers >= 2
+                else None
+            )
 
             if col_fmt == "I":
-                buf = ctypes.cast(
-                    child_array.buffers[1], ctypes.POINTER(ctypes.c_uint32)
+                uint_buf = (
+                    ctypes.cast(buf1_addr, ctypes.POINTER(ctypes.c_uint32))
+                    if buf1_addr
+                    else None
                 )
-                values: list[Any] = [int(buf[row]) for row in range(n_rows)]
+                values: list[Any] = []
+                for row in range(n_rows):
+                    pos = child_offset + row
+                    if validity_buf is not None and not _is_bit_valid(
+                        validity_buf, pos
+                    ):
+                        values.append(None)
+                        continue
+                    if uint_buf is None:
+                        raise ValueError(
+                            f"Arrow column '{col_name}' has null data buffer"
+                        )
+                    values.append(int(uint_buf[pos]))
             elif col_fmt == "u":
-                offsets = ctypes.cast(
-                    child_array.buffers[1], ctypes.POINTER(ctypes.c_int32)
+                offsets = (
+                    ctypes.cast(buf1_addr, ctypes.POINTER(ctypes.c_int32))
+                    if buf1_addr
+                    else None
                 )
-                data_addr = int(child_array.buffers[2] or 0)
+                data_addr = (
+                    int(child_array.buffers[2] or 0)
+                    if has_buffers and n_buffers >= 3
+                    else 0
+                )
                 values = []
                 for row in range(n_rows):
-                    begin = int(offsets[row])
-                    end = int(offsets[row + 1])
-                    if end > begin and data_addr:
-                        values.append(
-                            ctypes.string_at(data_addr + begin, end - begin).decode("utf-8")
+                    pos = child_offset + row
+                    if validity_buf is not None and not _is_bit_valid(
+                        validity_buf, pos
+                    ):
+                        values.append(None)
+                        continue
+                    if offsets is None:
+                        raise ValueError(
+                            f"Arrow column '{col_name}' has null offsets buffer"
                         )
+                    begin = int(offsets[pos])
+                    end = int(offsets[pos + 1])
+                    if begin < 0 or end < begin:
+                        raise ValueError(
+                            f"Arrow column '{col_name}' has invalid UTF-8 offsets "
+                            f"[{begin}, {end})"
+                        )
+                    if end > begin:
+                        if not data_addr:
+                            raise ValueError(
+                                f"Arrow column '{col_name}' has null data buffer "
+                                f"for non-empty slice [{begin}, {end})"
+                            )
+                        raw = ctypes.string_at(data_addr + begin, end - begin)
+                        values.append(raw.decode("utf-8"))
                     else:
                         values.append("")
             else:
                 raise NotImplementedError(
-                    f"Unsupported Arrow column format '{col_fmt}' for column '{col_name}'"
+                    f"Unsupported Arrow column format '{col_fmt}' "
+                    f"for column '{col_name}'"
                 )
             columns.append((col_name, values))
 
@@ -302,7 +471,15 @@ class ArrowEntityTable:
     # -----------------------------------------------------------------------
 
     def __arrow_c_schema__(self) -> Any:
-        """Export an owning ``PyCapsule('arrow_schema')`` via move semantics."""
+        """Export an owning ``PyCapsule('arrow_schema')`` via move semantics.
+
+        Returns:
+            ``PyCapsule`` owning the underlying ``ArrowSchema``.
+
+        Raises:
+            RuntimeError: If the schema has already been exported or closed.
+
+        """
         if self._schema_ptr is None:
             raise RuntimeError(
                 "ArrowEntityTable schema has already been exported or closed"
@@ -320,10 +497,23 @@ class ArrowEntityTable:
             raise
 
     def __arrow_c_array__(self, requested_schema: Any = None) -> tuple[Any, Any]:
-        """Export ``(PyCapsule('arrow_schema'), PyCapsule('arrow_array'))`` via move semantics."""
+        """Export schema and array PyCapsules via move semantics.
+
+        Args:
+            requested_schema: Unsupported optional target schema for casting.
+
+        Returns:
+            Tuple of ``(PyCapsule('arrow_schema'), PyCapsule('arrow_array'))``.
+
+        Raises:
+            NotImplementedError: If ``requested_schema`` is provided.
+            RuntimeError: If the table has already been exported or closed.
+
+        """
         if requested_schema is not None:
             raise NotImplementedError(
-                "ArrowEntityTable.__arrow_c_array__ does not support requested_schema casting"
+                "ArrowEntityTable.__arrow_c_array__ does not support "
+                "requested_schema casting"
             )
         if self._schema_ptr is None or self._array_ptr is None:
             raise RuntimeError(

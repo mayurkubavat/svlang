@@ -631,7 +631,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             ValueKind::Sampled(si) => self.lower_sampled(*si, orig_id),
-            ValueKind::Op { op, args } => self.lower_op(orig_id, op, args, w, s, four, loc),
+            ValueKind::Op { op, args } => self.lower_op(orig_id, op, args, (w, s, four), loc),
         }
     }
 
@@ -752,17 +752,9 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn lower_op(
-        &mut self,
-        orig_id: ValueId,
-        op: &NetOp,
-        args: &[ValueId],
-        w: u32,
-        s: bool,
-        four: bool,
-        loc: Loc,
-    ) -> Rail {
+    /// Lowers one [`NetOp`] node to its exact dual-rail `(v, u)` circuit over 2-state ops.
+    fn lower_op(&mut self, orig_id: ValueId, op: &NetOp, args: &[ValueId], shape: (u32, bool, bool), loc: Loc) -> Rail {
+        let (w, s, four) = shape;
         match op {
             // ---- Explicit 4-state operators (always lowered to pure 2-state NetOps)
             NetOp::IsUnknown => {
@@ -773,7 +765,6 @@ impl<'a> Lowerer<'a> {
             NetOp::CaseEq | NetOp::CaseNeq => {
                 let a = self.rail(args[0]);
                 let b = self.rail(args[1]);
-                let aw = self.val_width(a.v);
                 let eq_v = self.eq2(a.v, b.v, loc);
                 let eq_u = match (a.u, b.u) {
                     (None, None) => self.ones(1, loc),
@@ -787,7 +778,6 @@ impl<'a> Lowerer<'a> {
                     }
                     (Some(au), Some(bu)) => self.eq2(au, bu, loc),
                 };
-                let _ = aw;
                 let same = self.and(eq_v, eq_u, loc);
                 let res = if matches!(op, NetOp::CaseEq) { same } else { self.not(same, loc) };
                 Rail { v: res, u: None }
@@ -1066,7 +1056,7 @@ impl<'a> Lowerer<'a> {
             }
 
             // ---- Mux (distinguishing ternary `Mux` vs procedural `BranchMux`)
-            NetOp::Mux => self.lower_mux(orig_id, args[0], args[1], args[2], w, s, loc),
+            NetOp::Mux => self.lower_mux(orig_id, [args[0], args[1], args[2]], (w, s), loc),
 
             // ---- Structural vector ops (preserve `(v, u)` bit-for-bit, including `Z`)
             NetOp::Concat => {
@@ -1229,17 +1219,10 @@ impl<'a> Lowerer<'a> {
         Rail { v: rv, u: self.norm_u(ru) }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn lower_mux(
-        &mut self,
-        orig_id: ValueId,
-        c_orig: ValueId,
-        t_orig: ValueId,
-        e_orig: ValueId,
-        w: u32,
-        s: bool,
-        loc: Loc,
-    ) -> Rail {
+    /// Lowers a ternary or procedural `BranchMux` according to [`DualRailConfig::branch_mode`].
+    fn lower_mux(&mut self, orig_id: ValueId, args: [ValueId; 3], shape: (u32, bool), loc: Loc) -> Rail {
+        let [c_orig, t_orig, e_orig] = args;
+        let (w, s) = shape;
         let branch_info = self.branch_map.get(&orig_id.0).copied();
         let c = match branch_info {
             Some(bm) if bm.origin == BranchOrigin::Case && self.cfg.branch_mode != BranchXMode::IeeeOptimistic => {
@@ -1314,6 +1297,7 @@ impl<'a> Lowerer<'a> {
             let next_r = self.rail(st.next);
             let next_u = self.u_val(next_r, st.width, st.loc);
 
+            let next_v = if su_opt.is_none() { self.coerce_two_state(next_r, st.loc) } else { next_r.v };
             let (ar_v, ar_u) = match st.async_reset {
                 None => (None, None),
                 Some(ar) => {
@@ -1332,9 +1316,10 @@ impl<'a> Lowerer<'a> {
                             (active, true)
                         }
                     };
+                    let val_v = if su_opt.is_none() { self.coerce_two_state(val_r, st.loc) } else { val_r.v };
                     let val_u = self.u_val(val_r, st.width, st.loc);
                     (
-                        Some(AsyncReset { signal: rst_sig, active_high, value: val_r.v }),
+                        Some(AsyncReset { signal: rst_sig, active_high, value: val_v }),
                         Some(AsyncReset { signal: rst_sig, active_high, value: val_u }),
                     )
                 }
@@ -1345,7 +1330,7 @@ impl<'a> Lowerer<'a> {
                 sv.clock = clk;
                 sv.async_reset = ar_v;
                 sv.latch_enable = le;
-                sv.next = next_r.v;
+                sv.next = next_v;
             }
             if let Some(su_id) = su_opt {
                 let su = &mut self.out.states[su_id.0 as usize];
@@ -1353,6 +1338,18 @@ impl<'a> Lowerer<'a> {
                 su.async_reset = ar_u;
                 su.latch_enable = le;
                 su.next = next_u;
+            }
+        }
+    }
+
+    /// Coerces a dual-rail value `(v, u)` to a 2-state value by masking `v & !u` so `Z = (1, 1)`
+    /// converts to `0` per IEEE 1800-2023 §6.22.4 (matching `CastFourState { four_state: false }`).
+    fn coerce_two_state(&mut self, r: Rail, loc: Loc) -> ValueId {
+        match r.u {
+            None => r.v,
+            Some(nu) => {
+                let not_u = self.not(nu, loc);
+                self.and(r.v, not_u, loc)
             }
         }
     }
@@ -1374,7 +1371,8 @@ impl<'a> Lowerer<'a> {
                         self.and(en_known, not_au, wp.loc)
                     }
                 };
-                v_writes.push(MemWritePort { clock: clk, addr: ar.v, data: dr.v, enable: eff_en, loc: wp.loc });
+                let data_v = if mu_opt.is_none() { self.coerce_two_state(dr, wp.loc) } else { dr.v };
+                v_writes.push(MemWritePort { clock: clk, addr: ar.v, data: data_v, enable: eff_en, loc: wp.loc });
                 if mu_opt.is_some() {
                     let du = self.u_val(dr, mem.width, wp.loc);
                     u_writes.push(MemWritePort { clock: clk, addr: ar.v, data: du, enable: eff_en, loc: wp.loc });
@@ -1395,7 +1393,7 @@ impl<'a> Lowerer<'a> {
             let ew = self.val_width(er.v);
             let clk = sn.clock.map(|c| ClockSpec { signal: self.rail(c.signal).v, edge: c.edge });
             let gate = sn.gate.map(|g| self.known_true_1b(self.rail(g), sn.loc));
-            self.out.sampled[sv_idx].expr = er.v;
+            self.out.sampled[sv_idx].expr = if su_opt.is_none() { self.coerce_two_state(er, sn.loc) } else { er.v };
             self.out.sampled[sv_idx].clock = clk;
             self.out.sampled[sv_idx].gate = gate;
             if let Some(su_idx) = su_opt {
@@ -1413,12 +1411,13 @@ impl<'a> Lowerer<'a> {
         for o in &self.src.outputs {
             let r = self.rail(o.value);
             if !self.needs_dual(o.four_state) {
+                let val_v = self.coerce_two_state(r, o.loc);
                 self.out.outputs.push(PortOutput {
                     name: o.name.clone(),
                     width: o.width,
                     signed: o.signed,
                     four_state: false,
-                    value: r.v,
+                    value: val_v,
                     loc: o.loc,
                 });
             } else {
@@ -1474,21 +1473,23 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn lower_traces(&mut self) {
-        for tr in &self.src.traces {
+    fn lower_trace_list(&mut self, list: &[TraceSignal]) -> Vec<TraceSignal> {
+        let mut out = Vec::with_capacity(list.len());
+        for tr in list {
             let r = self.rail(tr.value);
             if !self.needs_dual(tr.four_state) {
-                self.out.traces.push(TraceSignal {
+                let val_v = self.coerce_two_state(r, tr.loc);
+                out.push(TraceSignal {
                     name: tr.name.clone(),
                     width: tr.width,
                     signed: tr.signed,
                     four_state: false,
-                    value: r.v,
+                    value: val_v,
                     loc: tr.loc,
                 });
             } else {
                 let uv = self.u_val(r, tr.width, tr.loc);
-                self.out.traces.push(TraceSignal {
+                out.push(TraceSignal {
                     name: format!("{}$v", tr.name),
                     width: tr.width,
                     signed: tr.signed,
@@ -1496,7 +1497,7 @@ impl<'a> Lowerer<'a> {
                     value: r.v,
                     loc: tr.loc,
                 });
-                self.out.traces.push(TraceSignal {
+                out.push(TraceSignal {
                     name: format!("{}$u", tr.name),
                     width: tr.width,
                     signed: false,
@@ -1506,37 +1507,12 @@ impl<'a> Lowerer<'a> {
                 });
             }
         }
-        for tw in &self.src.table_words {
-            let r = self.rail(tw.value);
-            if !self.needs_dual(tw.four_state) {
-                self.out.table_words.push(TraceSignal {
-                    name: tw.name.clone(),
-                    width: tw.width,
-                    signed: tw.signed,
-                    four_state: false,
-                    value: r.v,
-                    loc: tw.loc,
-                });
-            } else {
-                let uv = self.u_val(r, tw.width, tw.loc);
-                self.out.table_words.push(TraceSignal {
-                    name: format!("{}$v", tw.name),
-                    width: tw.width,
-                    signed: tw.signed,
-                    four_state: false,
-                    value: r.v,
-                    loc: tw.loc,
-                });
-                self.out.table_words.push(TraceSignal {
-                    name: format!("{}$u", tw.name),
-                    width: tw.width,
-                    signed: false,
-                    four_state: false,
-                    value: uv,
-                    loc: tw.loc,
-                });
-            }
-        }
+        out
+    }
+
+    fn lower_traces(&mut self) {
+        self.out.traces = self.lower_trace_list(&self.src.traces);
+        self.out.table_words = self.lower_trace_list(&self.src.table_words);
     }
 
     fn lower_tristates(&mut self) {
@@ -1568,13 +1544,13 @@ impl<'a> Lowerer<'a> {
     }
 }
 
-/// Pure word-parallel 16-bit dual-rail bitwise NOT matching [`Lowerer::lower_op`] (`NetOp::Not`).
+/// Pure word-parallel 16-bit dual-rail bitwise NOT matching `Lowerer::lower_op` (`NetOp::Not`).
 #[inline]
 pub const fn dual_rail_not_u16(av: u16, au: u16) -> (u16, u16) {
     ((!av) & (!au), au)
 }
 
-/// Pure word-parallel 16-bit dual-rail bitwise AND matching [`Lowerer::bitwise_and4`].
+/// Pure word-parallel 16-bit dual-rail bitwise AND matching `Lowerer::bitwise_and4`.
 #[inline]
 pub const fn dual_rail_and_u16(av: u16, au: u16, bv: u16, bu: u16) -> (u16, u16) {
     let a0 = (!av) & (!au);
@@ -1587,7 +1563,7 @@ pub const fn dual_rail_and_u16(av: u16, au: u16, bv: u16, bu: u16) -> (u16, u16)
     (known_one, !known_any)
 }
 
-/// Pure word-parallel 16-bit dual-rail bitwise OR matching [`Lowerer::bitwise_or4`].
+/// Pure word-parallel 16-bit dual-rail bitwise OR matching `Lowerer::bitwise_or4`.
 #[inline]
 pub const fn dual_rail_or_u16(av: u16, au: u16, bv: u16, bu: u16) -> (u16, u16) {
     let a0 = (!av) & (!au);
@@ -1600,7 +1576,7 @@ pub const fn dual_rail_or_u16(av: u16, au: u16, bv: u16, bu: u16) -> (u16, u16) 
     (known_one, !known_any)
 }
 
-/// Pure word-parallel 16-bit dual-rail bitwise XOR matching [`Lowerer::lower_op`] (`NetOp::Xor`).
+/// Pure word-parallel 16-bit dual-rail bitwise XOR matching `Lowerer::lower_op` (`NetOp::Xor`).
 #[inline]
 pub const fn dual_rail_xor_u16(av: u16, au: u16, bv: u16, bu: u16) -> (u16, u16) {
     let ru = au | bu;
@@ -1608,7 +1584,7 @@ pub const fn dual_rail_xor_u16(av: u16, au: u16, bv: u16, bu: u16) -> (u16, u16)
     (rv, ru)
 }
 
-/// Pure word-parallel 16-bit dual-rail branch mux matching [`Lowerer::lower_mux`] under
+/// Pure word-parallel 16-bit dual-rail branch mux matching `Lowerer::lower_mux` under
 /// [`BranchXMode::IeeeOptimistic`], [`BranchXMode::TMerge`], and [`BranchXMode::XMerge`].
 #[inline]
 pub const fn dual_rail_mux_u16(

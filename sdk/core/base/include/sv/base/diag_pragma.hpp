@@ -1,11 +1,10 @@
-// =============================================================================
-// sv/base/diag_pragma.hpp — Portable Scoped Compiler Diagnostic Controls
-// =============================================================================
-//
-// Provides narrow, explicitly scoped push/pop/ignore macros so low-level ABI,
-// bit-manipulation, or platform code can suppress a single verified warning
-// without weakening project-wide `-Werror` or `.clang-tidy` policy.
-// =============================================================================
+/// @file
+/// @brief Portable Scoped Compiler Diagnostic Controls
+///
+///
+/// Provides narrow, explicitly scoped push/pop/ignore macros so low-level ABI,
+/// bit-manipulation, or platform code can suppress a single verified warning
+/// without weakening project-wide `-Werror` or `.clang-tidy` policy.
 
 #pragma once
 
@@ -30,9 +29,14 @@
 #define SV_DIAG_IGNORE_GCC(flag)
 #define SV_DIAG_IGNORE_MSVC(code) __pragma(warning(disable : code))
 #else
+/// Preprocessor macro `SV_DIAG_PUSH`.
 #define SV_DIAG_PUSH()
+/// Preprocessor macro `SV_DIAG_POP`.
 #define SV_DIAG_POP()
+/// Preprocessor macro `SV_DIAG_IGNORE_CLANG`.
 #define SV_DIAG_IGNORE_CLANG(flag)
+/// Preprocessor macro `SV_DIAG_IGNORE_GCC`.
 #define SV_DIAG_IGNORE_GCC(flag)
+/// Preprocessor macro `SV_DIAG_IGNORE_MSVC`.
 #define SV_DIAG_IGNORE_MSVC(code)
 #endif

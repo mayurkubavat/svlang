@@ -1,3 +1,9 @@
+/// @file
+/// @brief IEEE 1800-2023 §23.11 `bind` directive attachment, instance-array index resolution, and
+/// clocking validation.
+///
+/// Invariant: validates array range spans with `CheckedRangeSpan` before allocating index lists.
+
 // =============================================================================
 // elab_clocking_bind.cpp — Elaboration for §14 Clocking, §23.11 Bind, §25 Interface/Modport
 // =============================================================================
@@ -11,6 +17,7 @@
 #include <utility>
 
 #include "sv/base/format.hpp"
+#include "sv/base/range_span.hpp"
 
 namespace sv::sema::detail {
 
@@ -692,8 +699,9 @@ Result<ResolvedArrayIndices> ResolveInstanceArrayIndices(
   if (range.kind == RangeDim::Kind::kRange && range.msb != nullptr && range.lsb != nullptr) {
     SV_ASSIGN_OR_RETURN(const int64_t l, EvalElabConstI64(*range.msb, env, pkg_envs));
     SV_ASSIGN_OR_RETURN(const int64_t r, EvalElabConstI64(*range.lsb, env, pkg_envs));
-    const int64_t count = std::abs(l - r) + 1;
-    if (count <= 0 || count > kMaxInstanceArrayElems) {
+    const auto span =
+        sv::base::CheckedRangeSpan(l, r, static_cast<uint32_t>(kMaxInstanceArrayElems));
+    if (!span.has_value()) {
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration,
                       sv::Format("invalid instance array range [{}:{}] (expected 1..{} elements)",
@@ -702,7 +710,7 @@ Result<ResolvedArrayIndices> ResolveInstanceArrayIndices(
     }
     res.left = static_cast<int32_t>(l);
     res.right = static_cast<int32_t>(r);
-    res.indices.reserve(static_cast<size_t>(count));
+    res.indices.reserve(static_cast<size_t>(*span));
     const int64_t step = (l <= r) ? 1 : -1;
     for (int64_t cur = l;; cur += step) {
       res.indices.push_back(static_cast<int32_t>(cur));
@@ -714,40 +722,6 @@ Result<ResolvedArrayIndices> ResolveInstanceArrayIndices(
   }
   return std::unexpected(
       Error::Make(ErrorCode::kElaboration, "unsupported instance array dimension syntax", loc));
-}
-
-Status ElaborateInstanceArray(const ModuleInstDecl& node, const ModuleDecl& child_mod,
-                              const std::string& base_cname,
-                              const std::unordered_map<std::string, ConstValue>& child_overrides,
-                              const ElabScopeEnv& env,
-                              const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
-                              const std::shared_ptr<GenerateContext>& gen_ctx, uint32_t depth,
-                              ElaboratedInstance& out, const ElaborateBoundModuleFn& elab_fn) {
-  if (!node.array_range.has_value()) {
-    return OkStatus();
-  }
-  SV_ASSIGN_OR_RETURN(const auto arr_idx,
-                      ResolveInstanceArrayIndices(*node.array_range, env, pkg_envs, node.loc));
-  InstanceArrayInfo arr_info{.base_name = base_cname,
-                             .left = arr_idx.left,
-                             .right = arr_idx.right,
-                             .is_interface = child_mod.is_interface,
-                             .elem_inst_names = {}};
-  arr_info.elem_inst_names.reserve(arr_idx.indices.size());
-  const auto total = static_cast<uint32_t>(arr_idx.indices.size());
-  for (const int32_t idx : arr_idx.indices) {
-    const std::string ename = sv::Format("{}[{}]", base_cname, idx);
-    const std::string epath = out.full_path + "." + ename;
-    SV_ASSIGN_OR_RETURN(ElaboratedInstance elem, elab_fn(child_mod, ename, epath, child_overrides,
-                                                         nullptr, &node, depth + 1));
-    elem.gen_ctx = gen_ctx;
-    elem.array_elem_index = idx;
-    elem.array_total_elems = total;
-    arr_info.elem_inst_names.push_back(ename);
-    out.children.push_back(std::move(elem));
-  }
-  out.instance_arrays.push_back(std::move(arr_info));
-  return OkStatus();
 }
 
 Status ApplyBindDirectives(ElaboratedDesign& design,

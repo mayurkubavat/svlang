@@ -1,3 +1,9 @@
+/// @file
+/// @brief Salsa-style incremental `AnalysisHost` and `AnalysisSnapshot` memoization database.
+///
+/// Invariant: writer commits atomically bump revision, cancel active snapshots, and rotate
+/// `EpochArena`.
+
 #include "sv/query/host.hpp"
 
 #include <array>
@@ -377,6 +383,64 @@ Revision AnalysisHost::ApplyChange(std::span<const FileDelta> deltas) {
   {
     std::unique_lock lock(host_mu_);
     const Revision cur = current_revision_.load(std::memory_order_relaxed);
+    const Revision next_rev = cur + 1u;
+    bool any_changed = false;
+    Durability max_touched = Durability::kLow;
+
+    auto record_touched = [&](Durability d) noexcept {
+      if (!any_changed || DurabilityIndex(d) > DurabilityIndex(max_touched)) {
+        max_touched = d;
+      }
+      any_changed = true;
+    };
+
+    for (const auto& delta : deltas) {
+      const auto existing = vfs_.GetEntry(delta.path);
+      if (delta.content.has_value()) {
+        if (vfs_.SetFile(delta.path, *delta.content, delta.durability, next_rev)) {
+          record_touched(delta.durability);
+          if (existing.has_value()) {
+            record_touched(existing->durability);
+          }
+        }
+      } else {
+        if (vfs_.RemoveFile(delta.path)) {
+          if (existing.has_value()) {
+            record_touched(existing->durability);
+          } else {
+            record_touched(delta.durability);
+          }
+        }
+      }
+    }
+
+    if (!any_changed) {
+      return cur;
+    }
+
+    CommitRevisionLocked(next_rev, max_touched, old_vfs, old_arena);
+    resulting_rev = next_rev;
+  }
+
+  return resulting_rev;
+}
+
+std::optional<Revision> AnalysisHost::ApplyChangeIfRevision(Revision expected_revision,
+                                                            std::span<const FileDelta> deltas) {
+  std::shared_ptr<const VfsSnapshot> old_vfs;
+  std::optional<EpochArena> old_arena;
+  Revision resulting_rev = 0;
+
+  {
+    std::unique_lock lock(host_mu_);
+    const Revision cur = current_revision_.load(std::memory_order_relaxed);
+    if (cur != expected_revision) {
+      return std::nullopt;
+    }
+    if (deltas.empty()) {
+      return cur;
+    }
+
     const Revision next_rev = cur + 1u;
     bool any_changed = false;
     Durability max_touched = Durability::kLow;

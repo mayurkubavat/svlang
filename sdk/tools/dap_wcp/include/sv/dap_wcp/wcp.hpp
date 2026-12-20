@@ -1,21 +1,20 @@
-// =============================================================================
-// sv/dap_wcp/wcp.hpp — Surfer-Compatible Waveform Control Protocol (WCP) Server
-// =============================================================================
-//
-// Zero-dependency pure JSON WCP message handler driving a `sv::views::UiBridge`
-// and an optional `const sv::spine::DesignGraph*` for signal-path validation.
-//
-// Supported commands:
-//   - `greeting`
-//   - `get_item_list`
-//   - `add_variables` (validates against `DesignGraph` when attached)
-//   - `remove_items`
-//   - `set_cursor`
-//   - `focus_time`
-//   - `highlight_cone`
-//   - `add_annotation`
-//   - `get_state` (returns `UiState::ToJson()`)
-// =============================================================================
+/// @file
+/// @brief Surfer-Compatible Waveform Control Protocol (WCP) Server
+///
+///
+/// Zero-dependency pure JSON WCP message handler driving a `sv::views::UiBridge`
+/// and an optional `const sv::spine::DesignGraph*` for signal-path validation.
+///
+/// Supported commands:
+///   - `greeting`
+///   - `get_item_list`
+///   - `add_variables` (validates against `DesignGraph` when attached)
+///   - `remove_items`
+///   - `set_cursor`
+///   - `focus_time`
+///   - `highlight_cone`
+///   - `add_annotation`
+///   - `get_state` (returns `UiState::ToJson()`)
 
 #pragma once
 

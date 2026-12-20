@@ -27,6 +27,7 @@ fn int_width(k: &str) -> (u32, bool) {
 }
 
 impl<'t> Builder<'t> {
+    /// Returns the text of every token leaf under `n`, in source order.
     pub(crate) fn toks_of(&self, n: NodeRef) -> Vec<&'t str> {
         let t = self.tree(n);
         match t.token_bounds(n.node) {
@@ -220,6 +221,7 @@ impl<'t> Builder<'t> {
         Some((w, s))
     }
 
+    /// Splits a qualified type path (`pkg::cls#(P)::t`) into `(segment_name, optional_param_list)` pairs.
     pub(crate) fn type_path_segments(&self, dt: NodeRef) -> Vec<(&str, Option<NodeRef>)> {
         let t = self.tree(dt);
         match self.kind(dt) {
@@ -305,6 +307,7 @@ impl<'t> Builder<'t> {
         }
     }
 
+    /// Resolves a `DataType` reference from `scope` under `env`, returning the target declaration and its specialization [`Env`].
     pub(crate) fn lookup_type_with_env(&self, dt: NodeRef, scope: usize, env: &Env) -> Option<(Found, Env)> {
         let segs = self.type_path_segments(dt);
         match segs.len() {
@@ -369,10 +372,12 @@ impl<'t> Builder<'t> {
         }
     }
 
+    /// Resolves a `DataType` reference from `scope` using an empty type-parameter environment.
     pub(crate) fn lookup_type_pub(&self, dt: NodeRef, scope: usize) -> Option<Found> {
         self.lookup_type(dt, scope)
     }
 
+    /// Resolves a `DataType` reference from `scope` (typedef, class, or type parameter).
     pub(crate) fn lookup_type(&self, dt: NodeRef, scope: usize) -> Option<Found> {
         let segs = self.type_path_segments(dt);
         if !segs.is_empty() {
@@ -421,10 +426,12 @@ impl<'t> Builder<'t> {
         false
     }
 
+    /// Evaluates a packed or unpacked dimension `[left:right]` or `[size]` to `(left, right)` bounds.
     pub(crate) fn dim_range(&self, d: NodeRef, scope: usize, env: &Env) -> Option<(i128, i128)> {
         self.dim_range_depth(d, scope, env, 0)
     }
 
+    /// Evaluates a dimension node to `(left, right)` bounds with an explicit recursion depth budget.
     pub(crate) fn dim_range_depth(&self, d: NodeRef, scope: usize, env: &Env, depth: usize) -> Option<(i128, i128)> {
         if depth > MAX_EVAL_DEPTH || !self.dim_visiting.borrow_mut().insert(d) {
             return None;
@@ -1633,14 +1640,9 @@ impl<'t> Builder<'t> {
                 if kw == Some("string") {
                     return Some(lit.to_string());
                 }
-                // A string literal is an integral value, 8 bits a character.
-                let body = &lit[1..lit.len() - 1];
-                let mut val = Int::from(0);
-                for c in body.bytes() {
-                    val = val.shl(8).or(&Int::from(c as i128));
-                }
-                let w = (body.len().max(1) * 8) as u32;
-                let c = CVal::new(w, false, val);
+                // A string literal is an integral value, 8 bits a character (handles
+                // both `"..."` and `"""..."""`, escape sequences, and guards malformed `"`).
+                let c = string_value(lit)?;
                 let c = match dtype.and_then(|d| self.int_shape(d, scope, env, 0)) {
                     Some((w, s)) => c.cast(w, s),
                     None => c,
@@ -1908,6 +1910,7 @@ impl<'t> Builder<'t> {
     }
 }
 
+/// Returns `true` when `k` is an expression CST node kind.
 pub(crate) fn is_expr(k: SyntaxKind) -> bool {
     body_is_expr(k)
 }
@@ -1936,6 +1939,7 @@ fn is_context_op(op: &str) -> bool {
     )
 }
 
+/// Evaluates a binary constant operator (`op`) on two [`CVal`] operands.
 pub(crate) fn binary_op(op: &str, a: CVal, b: CVal) -> Option<CVal> {
     binary(op, a, b)
 }

@@ -6,9 +6,7 @@ use crate::syntax::Cst;
 
 use svlang::syntax::SyntaxKind::*;
 
-pub(crate) fn kids(c: &Cst, n: NodeId) -> Vec<NodeId> {
-    c.tree.children(n).collect()
-}
+pub(crate) use crate::support::cst::kids;
 
 /// A call's arguments as slang counts them: one per comma-separated slot,
 /// `None` for an empty one; none at all for `()`.

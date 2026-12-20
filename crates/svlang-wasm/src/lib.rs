@@ -6,6 +6,8 @@
 //! it gets from [`svlang_alloc`], and reads the result as a 4-byte little-endian length
 //! followed by that many bytes of UTF-8 JSON.
 
+#![warn(missing_docs)]
+
 use std::fmt::Write as _;
 
 use svlang::netlist::{PropertyOptions, PropertyOutcome};
@@ -53,6 +55,7 @@ pub fn run(command: &str, source: &str, top: &str) -> String {
             r.ok = !r.has_errors();
         }
         "cst" => {
+            r.diagnostics = comp.diagnostics();
             r.output = comp.trees().iter().map(svlang::Tree::debug_dump).collect();
             r.ok = !comp.has_syntax_errors();
         }
@@ -219,12 +222,18 @@ pub extern "C" fn svlang_alloc(len: usize) -> *mut u8 {
 
 /// Gives back memory from [`svlang_alloc`] or [`svlang_run`].
 ///
+/// Passing a null pointer is a safe no-op.
+///
 /// # Safety
 ///
-/// `ptr` and `len` must be what `svlang_alloc` was called with and returned, or a pointer
-/// `svlang_run` returned with its result's length plus 4, and must not be used again.
+/// If `ptr` is non-null, `ptr` and `len` must be what `svlang_alloc` was called with and
+/// returned, or a pointer `svlang_run` returned with its result's length plus 4, and must
+/// not be used again.
 #[no_mangle]
 pub unsafe extern "C" fn svlang_free(ptr: *mut u8, len: usize) {
+    if ptr.is_null() {
+        return;
+    }
     drop(Vec::from_raw_parts(ptr, 0, len.max(1)));
 }
 
@@ -301,6 +310,22 @@ mod tests {
         let r = run("netlist", "module m; assign x = 1; endmodule", "");
         assert!(r.starts_with("{\"ok\": false") && r.contains("undeclared"), "{r}");
         assert!(run("frob", COUNTER, "").contains("unknown command 'frob'"));
+    }
+
+    #[test]
+    fn cst_populates_diagnostics_on_syntax_error() {
+        let r = run("cst", "module m;\n  assign x = ;\nendmodule\n", "");
+        assert!(r.starts_with("{\"ok\": false, "), "{r}");
+        assert!(r.contains("\"diagnostics\": [{\"line\": 2, \"column\": 14"), "{r}");
+        assert!(r.contains("SourceFile"), "{r}");
+    }
+
+    #[test]
+    fn svlang_free_ignores_null_pointer() {
+        unsafe {
+            svlang_free(std::ptr::null_mut(), 0);
+            svlang_free(std::ptr::null_mut(), 64);
+        }
     }
 
     #[test]

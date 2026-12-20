@@ -1,3 +1,9 @@
+/// @file
+/// @brief IEEE 1800-2023 §22 preprocessor driver handling directives, conditionals, and include
+/// stacks.
+///
+/// Invariant: enforces `max_include_depth`, `max_macro_expansions`, and `max_expanded_bytes` caps.
+
 #include "sv/syntax/preprocessor.hpp"
 
 #include <algorithm>
@@ -100,7 +106,7 @@ bool IsBasedDigitStr(std::string_view s) noexcept {
 }
 
 /// Detects a dangling sized/unsized based-literal prefix right before a macro invocation
-/// (e.g. `32'h`BOOT_ADDR`, `'h`MASK`, or `16'h00`LOW_MASK`, IEEE 1800-2023 §22.5.1).
+/// (e.g. "32'h`BOOT_ADDR", "'h`MASK", or "16'h00`LOW_MASK", IEEE 1800-2023 §22.5.1).
 /// Returns the start index within `text` of the prefix, or `pos` if none.
 size_t FindDanglingBasedPrefix(std::string_view text, size_t chunk_start, size_t pos) noexcept {
   auto is_based_digit = [](char c) noexcept {

@@ -1,5 +1,5 @@
 //! SVL-MNT-006 (ManualBitFieldSlicing): Flags a vector that is cut into three or
-//! more different fixed part-selects (hdr[7:0], hdr[15:8], hdr[31:16]).
+//! more different fixed part-selects (`hdr[7:0]`, `hdr[15:8]`, `hdr[31:16]`).
 
 use crate::support::class_roles::{Index, Typedefs};
 use crate::support::string_codes::{referenced, typedef_base, user_routines, Sym, SymInfo};

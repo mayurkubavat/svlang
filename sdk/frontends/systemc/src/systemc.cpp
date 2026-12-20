@@ -1,3 +1,9 @@
+/// @file
+/// @brief SystemC (`SC_MODULE`, `sc_in`/`sc_out`, TLM-2.0 sockets) structural extractor and graph
+/// projector.
+///
+/// Invariant: lightweight token-level parser with zero external SystemC header dependencies.
+
 #include "sv/ir_sc/systemc.hpp"
 
 #include <algorithm>

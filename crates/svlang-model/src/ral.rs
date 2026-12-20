@@ -9,32 +9,52 @@
 use std::collections::HashMap;
 use svlang::syntax::{NodeId, SyntaxKind, Tree};
 
+/// Extracted UVM RAL field specification from a `uvm_reg_field::configure` call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RalFieldSpec {
+    /// Field identifier.
     pub name: String,
+    /// Least-significant bit position within the enclosing register.
     pub lsb: u32,
+    /// Field bit width.
     pub width: u32,
+    /// UVM access policy string (e.g. `"RW"`, `"RO"`, `"W1C"`).
     pub access: String,
+    /// Whether the field is marked volatile.
     pub volatile: bool,
+    /// Reset value configured for the field.
     pub reset: u64,
+    /// `true` when `has_reset` was enabled in `configure(...)`.
     pub has_reset: bool,
 }
 
+/// Extracted UVM RAL register specification from a `uvm_reg` subclass and `add_reg` call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RalRegSpec {
+    /// Register instance name within its `uvm_reg_block`.
     pub name: String,
+    /// SystemVerilog class name extending `uvm_reg`.
     pub class_name: String,
+    /// Byte offset relative to the enclosing map's base address.
     pub offset: u64,
+    /// Register bit width from `super.new(name, n_bits, ...)`.
     pub n_bits: u32,
+    /// Access rights passed to `add_reg` (e.g. `"RW"`, `"RO"`).
     pub rights: String,
+    /// Extracted bitfields declared inside this register.
     pub fields: Vec<RalFieldSpec>,
 }
 
+/// Extracted UVM RAL register block specification from a `uvm_reg_block` subclass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RalBlockSpec {
+    /// Register block class or map name.
     pub name: String,
+    /// Base byte address passed to `create_map`.
     pub base_addr: u64,
+    /// Address unit width in bytes passed to `create_map`.
     pub addr_unit_bytes: u32,
+    /// Registers registered via `add_reg` in declaration order.
     pub registers: Vec<RalRegSpec>,
 }
 

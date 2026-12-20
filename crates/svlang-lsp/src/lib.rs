@@ -2,6 +2,20 @@
 //! native front end (`sv-syntax`) and live lint diagnostics/quick fixes
 //! (`svlang-lint`) over stdio.
 //!
+//! # Architecture
+//! - `server`: LSP stdio transport framing, document sync, request dispatch,
+//!   and lock-safe background indexing.
+//! - `workspace`: Multi-file symbol table, scope/inheritance resolution, and
+//!   cross-file jump engines.
+//! - `index`: Per-file CST symbol/reference/macro/bind/include indexer.
+//! - `lint`: Asynchronous debounced `svlang-lint` runner and code-action cache.
+//! - `collaterals`: Live SystemRDL 2.0, IP-XACT XML, SDC 2.1, and UPF/CPF
+//!   diagnostics, outlines, hovers, and cross-domain jumps.
+//! - `links`, `hierarchy`, `rtl_trace`, `project_rpc`, `semantic_tokens`:
+//!   Specialized LSP feature providers.
+//! - `proto`, `text`, [`json`]: Shared protocol builders, UTF-16 position/URI
+//!   helpers, and unified RFC 8259 JSON support.
+//!
 //! Invoked via the unified CLI as:
 //!
 //! ```text
@@ -9,13 +23,17 @@
 //! svlang lsp --index DIR...  # index and print a summary (for testing)
 //! ```
 
+#![warn(missing_docs)]
+
+pub use svlang_lint::json;
+
 mod collaterals;
 mod hierarchy;
 mod index;
-mod json;
 mod links;
 mod lint;
 mod project_rpc;
+mod proto;
 mod rtl_trace;
 mod semantic_tokens;
 mod server;

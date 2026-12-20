@@ -1,18 +1,14 @@
-// =============================================================================
-// sv/analysis/dataflow.hpp — Intra-Procedural CFG & Lattice Dataflow Engine
-// =============================================================================
-//
-// Layer 1.5 (`sv::analysis`): depends strictly on `sv::base`, `sv::syntax`, and
-// `sv::sema`. Implements a reusable Template-Method forward lattice dataflow
-// walker (`ProceduralFlowWalker`) and a concrete definite-assignment analyzer
-// (`DefiniteAssignAnalyzer`) supporting:
-//   - IEEE 1800-2023 §9.2.2.2   Inferred latch detection in `always_comb`
-//                               (`ANL-LAT-001`)
-//   - IEEE 1800-2023 §6.8       Uninitialized procedural local read detection
-//                               (`ANL-DFW-001`)
-//   - IEEE 1800-2023 §9.2.2.2.1 Implicit sensitivity set extraction with
-//                               bounded pure module-local function inlining
-// =============================================================================
+/// @file
+/// @brief Intra-procedural CFG and CRTP lattice dataflow engine (`sv::analysis`).
+///
+/// Layer 1.5 (`sv::analysis`): depends strictly on `sv::base`, `sv::syntax`, and
+/// `sv::sema`. Implements a reusable Template-Method forward lattice dataflow
+/// walker (`ProceduralFlowWalker`) and a concrete definite-assignment analyzer
+/// (`DefiniteAssignAnalyzer`) supporting:
+///   - IEEE 1800-2023 §9.2.2.2   Inferred latch detection in `always_comb` (`ANL-LAT-001`)
+///   - IEEE 1800-2023 §6.8       Uninitialized procedural local read detection (`ANL-DFW-001`)
+///   - IEEE 1800-2023 §9.2.2.2.1 Implicit sensitivity set extraction with bounded pure
+///                               module-local function inlining.
 
 #pragma once
 
@@ -67,15 +63,21 @@ class ProceduralFlowWalker {
   }
 
  protected:
+  /// Default-constructs the CRTP base walker (only callable by subclasses).
   ProceduralFlowWalker() = default;
+  /// Non-virtual destructor (CRTP static dispatch only).
   ~ProceduralFlowWalker() = default;
 
+  /// Returns a mutable reference to the concrete CRTP subclass.
   [[nodiscard]] Derived& Self() noexcept { return *static_cast<Derived*>(this); }
+  /// Returns a const reference to the concrete CRTP subclass.
   [[nodiscard]] const Derived& Self() const noexcept { return *static_cast<const Derived*>(this); }
 
-  // Default Template-Method hooks (overridden via static dispatch in `Derived`).
+  /// Returns `true` if analysis has been cooperatively cancelled.
   [[nodiscard]] bool IsCancelled() const noexcept { return false; }
 
+  /// Returns `true` if `stmt` covers all selector values (default checks for a `default` arm).
+  /// @param stmt Case statement under inspection.
   [[nodiscard]] bool IsExhaustiveCase(const syntax::CaseStmt& stmt) const {
     for (const syntax::CaseItem& item : stmt.items) {
       if (item.is_default) {
@@ -85,36 +87,66 @@ class ProceduralFlowWalker {
     return false;
   }
 
+  /// Returns `true` if `for` loop is statically guaranteed to execute at least one iteration.
   [[nodiscard]] bool IsLoopGuaranteedNonEmpty(const syntax::ForStmt&) const { return false; }
+  /// Returns `true` if `repeat` loop is statically guaranteed to execute at least one iteration.
   [[nodiscard]] bool IsLoopGuaranteedNonEmpty(const syntax::RepeatStmt&) const { return false; }
+  /// Returns `true` if `foreach` loop is statically guaranteed to execute at least one iteration.
   [[nodiscard]] bool IsLoopGuaranteedNonEmpty(const syntax::ForeachStmt&) const { return false; }
+  /// Maximum number of fixpoint iterations performed per loop construct.
   [[nodiscard]] uint32_t MaxLoopFixpointSteps() const noexcept { return 8u; }
+  /// Equality predicate used to detect loop fixpoint convergence.
   [[nodiscard]] bool StatesEqual(const State& lhs, const State& rhs) const { return lhs == rhs; }
 
+  /// Hook invoked upon entering a `begin ... end` block.
   void OnBlockEnter(const syntax::BlockStmt&, State&) {}
+  /// Hook invoked upon exiting a `begin ... end` block.
   void OnBlockExit(const syntax::BlockStmt&, State&) {}
+  /// Hook invoked upon entering a `fork ... join*` statement.
   void OnForkEnter(const syntax::ForkStmt&, State&) {}
+  /// Hook invoked upon exiting a `fork ... join*` statement.
   void OnForkExit(const syntax::ForkStmt&, State&) {}
+  /// Hook invoked upon entering a loop's lexical scope.
   void OnLoopScopeEnter(State&) {}
+  /// Hook invoked upon exiting a loop's lexical scope.
   void OnLoopScopeExit(State&) {}
+  /// Hook invoked upon entering a single `case` arm.
   void OnCaseArmEnter(const syntax::CaseStmt&, const syntax::CaseItem&, State&) {}
+  /// Hook invoked upon exiting a single `case` arm.
   void OnCaseArmExit(const syntax::CaseStmt&, const syntax::CaseItem&, State&) {}
+  /// Hook invoked for each procedural local variable declaration.
   void OnLocalVarDecl(const syntax::VarDecl&, State&) {}
+  /// Hook invoked for each `foreach` loop index variable declaration.
   void OnForeachLoopVar(const std::string&, SourceLoc, State&) {}
+  /// Hook invoked when an expression is read (e.g., branch condition, selector, return value).
   void OnExprRead(const syntax::Expr&, State&) {}
+  /// Hook invoked for blocking/nonblocking/compound procedural assignments.
   void OnAssign(const syntax::AssignStmt&, SourceLoc, State&) {}
+  /// Hook invoked for procedural `force` / `release` statements.
   void OnForceRelease(const syntax::ForceReleaseStmt&, SourceLoc, State&) {}
+  /// Hook invoked for standalone expression / call statements.
   void OnExprStmt(const syntax::ExprStmt&, SourceLoc, State&) {}
+  /// Hook invoked for `return` statements.
   void OnReturn(const syntax::ReturnStmt&, SourceLoc, State&) {}
+  /// Hook invoked for `wait(...)` statements.
   void OnWait(const syntax::WaitStmt&, SourceLoc, State&) {}
+  /// Hook invoked for `wait_order(...)` statements.
   void OnWaitOrder(const syntax::WaitOrderStmt&, SourceLoc, State&) {}
+  /// Hook invoked for procedural `expect` statements.
   void OnExpect(const syntax::ExpectStmt&, SourceLoc, State&) {}
+  /// Hook invoked for procedural checker instantiations.
   void OnCheckerInst(const syntax::CheckerInstStmt&, SourceLoc, State&) {}
+  /// Hook invoked for `@(...)` event-control statements.
   void OnEventCtrl(const syntax::EventCtrlStmt&, SourceLoc, State&) {}
+  /// Hook invoked for `#delay` statements.
   void OnDelay(const syntax::DelayStmt&, SourceLoc, State&) {}
+  /// Hook invoked for `##N` cycle-delay statements.
   void OnCycleDelay(const syntax::CycleDelayStmt&, SourceLoc, State&) {}
+  /// Hook invoked for `->` / `->>` event trigger statements.
   void OnTrigger(const syntax::TriggerStmt&, SourceLoc, State&) {}
+  /// Hook invoked for immediate/deferred assertion statements.
   void OnImmediateAssert(const syntax::ImmediateAssertStmt&, SourceLoc, State&) {}
+  /// Hook invoked for `disable` statements.
   void OnDisable(const syntax::DisableStmt&, SourceLoc, State&) {}
 
  private:
@@ -621,10 +653,12 @@ class ProceduralFlowWalker {
 /// Abstract lattice state for definite-assignment, inferred-latch, and implicit
 /// sensitivity analysis.
 struct AssignState {
-  std::unordered_set<std::string> must_assigned;
-  std::unordered_set<std::string> may_assigned;
-  std::unordered_set<std::string> read_before_write;
+  std::unordered_set<std::string> must_assigned;  ///< Variables definitely written on all paths.
+  std::unordered_set<std::string> may_assigned;   ///< Variables written on at least one path.
+  std::unordered_set<std::string>
+      read_before_write;  ///< Variables read before definite assignment.
 
+  /// Component-wise lattice state equality check for loop fixpoint convergence.
   [[nodiscard]] bool operator==(const AssignState& rhs) const {
     return must_assigned == rhs.must_assigned && may_assigned == rhs.may_assigned &&
            read_before_write == rhs.read_before_write;
@@ -633,17 +667,17 @@ struct AssignState {
 
 /// Post-analysis summary for a single procedural block in an elaborated instance.
 struct ProcedureFlowSummary {
-  uint32_t process_index = 0u;
-  syntax::ProcessKind kind = syntax::ProcessKind::kInitial;
-  std::vector<std::string> sensitivity_reads;
-  std::vector<std::string> definite_writes;
-  std::vector<std::string> partial_writes;
+  uint32_t process_index = 0u;                               ///< 0-based process index in instance.
+  syntax::ProcessKind kind = syntax::ProcessKind::kInitial;  ///< Procedural block kind.
+  std::vector<std::string> sensitivity_reads;  ///< Extracted implicit sensitivity inputs.
+  std::vector<std::string> definite_writes;    ///< Signals written along every path.
+  std::vector<std::string> partial_writes;     ///< Signals written on some (not all) paths.
 };
 
 /// Aggregate intra-procedural dataflow summary for all processes of an instance.
 struct InstanceDataflowSummary {
-  std::string instance_path;
-  std::vector<ProcedureFlowSummary> procedures;
+  std::string instance_path;                     ///< Hierarchical instance path.
+  std::vector<ProcedureFlowSummary> procedures;  ///< Per-process summaries in source order.
 };
 
 /// Concrete forward lattice dataflow analyzer implementing IEEE 1800-2023
@@ -651,12 +685,21 @@ struct InstanceDataflowSummary {
 /// §9.2.2.2.1 implicit sensitivity extraction with bounded pure function inlining.
 class DefiniteAssignAnalyzer : public ProceduralFlowWalker<DefiniteAssignAnalyzer, AssignState> {
  public:
+  /// Maximum recursive call depth when inlining pure module-local functions.
   static constexpr uint32_t kMaxFunctionInlineDepth = 16u;
 
+  /// Constructs an analyzer bound to elaborated instance `inst`.
+  /// @param inst Borrowed elaborated module instance (must outlive analyzer).
+  /// @param opts Analysis configuration and cancellation token.
+  /// @param findings Output vector receiving emitted `ANL-LAT-001` / `ANL-DFW-001` findings.
   DefiniteAssignAnalyzer(const sema::ElaboratedInstance& inst, const AnalysisOptions& opts,
                          std::vector<AnalysisFinding>& findings);
 
   /// Runs definite-assignment, latch, and sensitivity analysis on `proc`.
+  /// @param process_index 0-based process index within `inst`.
+  /// @param proc Procedural block AST node to analyze.
+  /// @param gen_ctx Optional enclosing generate-block context.
+  /// @return Per-procedure summary of sensitivity reads and definite/partial writes.
   [[nodiscard]] ProcedureFlowSummary AnalyzeProcess(uint32_t process_index,
                                                     const syntax::ProcessDecl& proc,
                                                     const sema::GenerateContext* gen_ctx = nullptr);
@@ -665,39 +708,69 @@ class DefiniteAssignAnalyzer : public ProceduralFlowWalker<DefiniteAssignAnalyze
   ///   - `must_assigned`     = intersection(lhs, rhs)
   ///   - `may_assigned`      = union(lhs, rhs)
   ///   - `read_before_write` = union(lhs, rhs)
+  /// @param lhs First branch post-state.
+  /// @param rhs Second branch post-state.
+  /// @return Joined lattice state.
   [[nodiscard]] AssignState Join(const AssignState& lhs, const AssignState& rhs) const;
 
-  // Walker hook overrides (static CRTP dispatch).
+  /// Returns `true` if analysis has been cancelled via `AnalysisOptions`.
   [[nodiscard]] bool IsCancelled() const noexcept;
+  /// Returns `true` if `stmt` exhaustively covers its enum/2-state/default domain.
   [[nodiscard]] bool IsExhaustiveCase(const syntax::CaseStmt& stmt) const;
+  /// Returns `true` if `for` loop executes at least once based on constant bounds.
   [[nodiscard]] bool IsLoopGuaranteedNonEmpty(const syntax::ForStmt& stmt) const;
+  /// Returns `true` if `repeat` loop count evaluates to a positive constant.
   [[nodiscard]] bool IsLoopGuaranteedNonEmpty(const syntax::RepeatStmt& stmt) const;
+  /// Returns `true` if `foreach` target array has a non-empty constant dimension.
   [[nodiscard]] bool IsLoopGuaranteedNonEmpty(const syntax::ForeachStmt& stmt) const;
+  /// Returns configured maximum loop fixpoint iteration count.
   [[nodiscard]] uint32_t MaxLoopFixpointSteps() const noexcept;
 
+  /// Pushes a lexical scope upon entering `block`.
   void OnBlockEnter(const syntax::BlockStmt& block, AssignState& state);
+  /// Pops the lexical scope upon exiting `block`.
   void OnBlockExit(const syntax::BlockStmt& block, AssignState& state);
+  /// Pushes a lexical scope upon entering `fork_stmt`.
   void OnForkEnter(const syntax::ForkStmt& fork_stmt, AssignState& state);
+  /// Pops the lexical scope upon exiting `fork_stmt`.
   void OnForkExit(const syntax::ForkStmt& fork_stmt, AssignState& state);
+  /// Pushes a lexical scope for loop-local variables.
   void OnLoopScopeEnter(AssignState& state);
+  /// Pops the loop-local lexical scope.
   void OnLoopScopeExit(AssignState& state);
+  /// Hook on entering a `case` arm.
   void OnCaseArmEnter(const syntax::CaseStmt& stmt, const syntax::CaseItem& item,
                       AssignState& state);
+  /// Hook on exiting a `case` arm.
   void OnCaseArmExit(const syntax::CaseStmt& stmt, const syntax::CaseItem& item,
                      AssignState& state);
+  /// Registers procedural local variable `decl` and processes its initializer if present.
   void OnLocalVarDecl(const syntax::VarDecl& decl, AssignState& state);
+  /// Registers `foreach` index variable `name` as definitely initialized.
   void OnForeachLoopVar(const std::string& name, SourceLoc loc, AssignState& state);
+  /// Walks `expr` recording read-before-write references and sensitivity inputs.
   void OnExprRead(const syntax::Expr& expr, AssignState& state);
+  /// Processes RHS reads, LHS index reads, and LHS target writes for `stmt`.
   void OnAssign(const syntax::AssignStmt& stmt, SourceLoc loc, AssignState& state);
+  /// Processes procedural `force`/`release` expression reads and target writes.
   void OnForceRelease(const syntax::ForceReleaseStmt& stmt, SourceLoc loc, AssignState& state);
+  /// Processes expression statements including bounded pure local function inlining.
   void OnExprStmt(const syntax::ExprStmt& stmt, SourceLoc loc, AssignState& state);
+  /// Records return-path lattice state for `return` statements.
   void OnReturn(const syntax::ReturnStmt& stmt, SourceLoc loc, AssignState& state);
+  /// Processes `wait` condition expression reads.
   void OnWait(const syntax::WaitStmt& stmt, SourceLoc loc, AssignState& state);
+  /// Processes `wait_order` event arguments.
   void OnWaitOrder(const syntax::WaitOrderStmt& stmt, SourceLoc loc, AssignState& state);
+  /// Processes `@(...)` event control expression reads.
   void OnEventCtrl(const syntax::EventCtrlStmt& stmt, SourceLoc loc, AssignState& state);
+  /// Processes `#delay` expression reads.
   void OnDelay(const syntax::DelayStmt& stmt, SourceLoc loc, AssignState& state);
+  /// Processes `##N` cycle-delay expression reads.
   void OnCycleDelay(const syntax::CycleDelayStmt& stmt, SourceLoc loc, AssignState& state);
+  /// Processes `->` event trigger target reads.
   void OnTrigger(const syntax::TriggerStmt& stmt, SourceLoc loc, AssignState& state);
+  /// Processes immediate assertion condition expression reads.
   void OnImmediateAssert(const syntax::ImmediateAssertStmt& stmt, SourceLoc loc,
                          AssignState& state);
 

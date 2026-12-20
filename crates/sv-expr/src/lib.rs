@@ -7,6 +7,8 @@
 //! `sv-semantic` re-exports both modules as `sv_semantic::expr` and
 //! `sv_semantic::expr_types`.
 
+#![warn(missing_docs)]
+
 use sv_bigint as bigint;
 use sv_fxhash as fx;
 use sv_ir::{elab_ir, Locator};

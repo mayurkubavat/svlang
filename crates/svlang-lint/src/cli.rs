@@ -14,24 +14,43 @@ use crate::{Finding, Severity};
 /// The options, as given.
 #[derive(Default, Debug, Clone)]
 pub struct Extra {
+    /// `--explain <RULE>`: print detailed documentation for one rule and exit.
     pub explain: Option<String>,
+    /// `--changed-since <REV>`: restrict findings to lines changed since git revision `REV`.
     pub changed_since: Option<String>,
+    /// `--strict-new-files`: fail if any file added since `--changed-since` has findings.
     pub strict_new_files: bool,
+    /// `--waiver-report`: print waiver usage and hygiene statistics.
     pub waiver_report: bool,
+    /// `--report-unused-waivers`: list waivers and inline comments that matched nothing.
     pub report_unused_waivers: bool,
+    /// `--strict-waivers`: fail on unused or expired waivers and stale baseline entries.
     pub strict_waivers: bool,
+    /// `--no-cache`: bypass the on-disk result cache.
     pub no_cache: bool,
+    /// `--cache-dir <DIR>`: override the result cache directory.
     pub cache_dir: Option<String>,
+    /// `--clear-cache`: remove the cache directory before running.
     pub clear_cache: bool,
+    /// `--map <FMT>`: emit a UVM testbench topology map (`dot`, `json`, `mermaid`, ...).
     pub map: Option<String>,
+    /// `--init`: discover project layout and scaffold configuration files.
     pub init: bool,
+    /// `--init-json`: scaffold pure-JSON `.svlang/project.json` configuration.
     pub init_json: bool,
+    /// `--python-rules <PATH>`: run custom Python SDK rules alongside native rules.
     pub python_rules: Option<String>,
+    /// `--guideline <ID>`: select rules mapped to one or more guideline chapters.
     pub guidelines: Vec<String>,
+    /// `--conformance`: emit a per-guideline conformance table.
     pub conformance: bool,
+    /// `--dump-config <FMT>`: dump the resolved project configuration and exit.
     pub dump_config: Option<String>,
+    /// `--library <GLOB>`: mark matching paths as third-party library code.
     pub library_globs: Vec<String>,
+    /// `--exclude <GLOB>`: exclude matching paths from reporting.
     pub exclude_globs: Vec<String>,
+    /// `--target <NAME>`: select a named target from `.svlang/project.json`.
     pub target: Option<String>,
 }
 

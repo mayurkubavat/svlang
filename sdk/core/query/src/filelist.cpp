@@ -1,3 +1,8 @@
+/// @file
+/// @brief EDA `-f` / `-F` / `+incdir+` / `+define+` filelist parser and resolver.
+///
+/// Invariant: enforces include-cycle detection and depth caps when expanding nested filelists.
+
 #include "sv/query/filelist.hpp"
 
 #include <algorithm>

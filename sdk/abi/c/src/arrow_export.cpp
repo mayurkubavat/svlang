@@ -1,3 +1,9 @@
+/// @file
+/// @brief Zero-copy Apache Arrow C Data Interface exporter for `DesignGraph` entity tables.
+///
+/// Invariant: exported `ArrowSchema`/`ArrowArray` buffers are kept alive by `std::shared_ptr`
+/// private_data until their release callbacks fire.
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -223,9 +229,9 @@ svsdk_status_t svsdk_graph_export_entities_arrow(const svsdk_graph_t* graph,
   }
 
   const size_t n = g->EntityCount();
-  if (n > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+  if (n > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
     sv::c_api_detail::SetErrorOut(out_err, SVSDK_ERR_INTERNAL,
-                                  "entity count exceeds Arrow int64 length limit");
+                                  "entity count exceeds uint32_t EntityId limit");
     return SVSDK_ERR_INTERNAL;
   }
 

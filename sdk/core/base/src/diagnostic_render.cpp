@@ -1,53 +1,22 @@
+/// @file
+/// @brief Human-readable terminal, JSON, and SARIF renderers for `DiagnosticBag`.
+///
+/// Invariant: delegates all JSON string escaping to `sv::base::AppendEscapedJson`.
+
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <unordered_set>
 
 #include "sv/base/diagnostic.hpp"
+#include "sv/base/json.hpp"
 
 namespace sv {
 
 namespace {
 
 void AppendJsonString(std::string& out, std::string_view text) {
-  static constexpr std::string_view kHex = "0123456789abcdef";
-  out.push_back('"');
-  for (const char ch : text) {
-    const uint32_t u = static_cast<unsigned char>(ch);
-    switch (ch) {
-      case '"':
-        out.append("\\\"");
-        break;
-      case '\\':
-        out.append("\\\\");
-        break;
-      case '\b':
-        out.append("\\b");
-        break;
-      case '\f':
-        out.append("\\f");
-        break;
-      case '\n':
-        out.append("\\n");
-        break;
-      case '\r':
-        out.append("\\r");
-        break;
-      case '\t':
-        out.append("\\t");
-        break;
-      default:
-        if (u < 0x20u) {
-          out.append("\\u00");
-          out.push_back(kHex[(u >> 4u) & 0x0Fu]);
-          out.push_back(kHex[u & 0x0Fu]);
-        } else {
-          out.push_back(ch);
-        }
-        break;
-    }
-  }
-  out.push_back('"');
+  sv::base::AppendEscapedJson(out, text);
 }
 
 void AppendJsonKey(std::string& out, std::string_view key, bool& first) {

@@ -1,5 +1,5 @@
 //! SVL-MNT-056 (DuplicateMacroRedefinition): Uses the Preprocessor Event Table
-//! ([`svlang::syntax::Tree::macro_defs`] and [`svlang::syntax::Tree::cond_events`])
+//! ([`svlang::syntax::Tree::macro_defs`] and conditional compilation events)
 //! to flag silently redefining an already-defined user macro in the same file
 //! with a different replacement body without an intervening `` `undef `` or
 //! mutually exclusive conditional compilation guard (IEEE 1800 §22.5.1).

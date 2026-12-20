@@ -120,7 +120,7 @@ echo "  OK: ${SVSDK_COUNT} exported svsdk_* symbols, 0 leaked C++/_Z* symbols"
 
 echo "==> [ABI 3/3] Checking libabigail (abidiff)"
 if command -v abidiff >/dev/null 2>&1; then
-  BASELINE_ABI="${ROOT_DIR}/libs/sv_c_api/abi/libsvlang_sdk_c.abixml"
+  BASELINE_ABI="${ROOT_DIR}/abi/c/libsvlang_sdk_c.abixml"
   if [[ -f "${BASELINE_ABI}" ]]; then
     abidiff "${BASELINE_ABI}" "${LIB_PATH}"
     echo "  OK: abidiff against ${BASELINE_ABI} passed"

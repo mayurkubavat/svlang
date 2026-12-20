@@ -6,6 +6,8 @@
 //!
 //! `sv-semantic` re-exports the module as `sv_semantic::sva_ir`.
 
+#![warn(missing_docs)]
+
 use sv_expr::{expr, LocalBinding};
 use sv_fxhash as fx;
 use sv_ir::{elab_ir, Locator, RtlType};

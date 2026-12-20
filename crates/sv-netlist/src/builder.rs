@@ -1,6 +1,19 @@
 //! Internal mutable graph builder (`NetBuilder`) with placeholder stitching,
-//! 4-state constant folding, algebraic mux/slice simplification, and Tarjan SCC
-//! combinational loop detection.
+//! 4-state constant folding, algebraic mux/slice simplification, false-loop
+//! breaking, and Tarjan SCC combinational loop detection.
+//!
+//! # Architecture & Invariants
+//!
+//! - Nodes are allocated with dense [`ValueId`] indices; forward references to
+//!   signals are represented as `BuildKind::Placeholder` and later stitched to
+//!   their resolved drivers via `BuildKind::Alias`.
+//! - `NetBuilder::alloc_op` performs algebraic constant/identity folding while
+//!   preserving `Mux(c, t, t)` when `preserve_four_state_mux` is enabled and `c`
+//!   is 4-state (so `BranchXMode::XMerge` sees `X ? t : t -> X`).
+//! - `NetBuilder::finalize` runs bit-level slice forwarding, bounded cycle
+//!   splitting (keyed by `(src, hi, lo, four_state)`), ROBDD false-loop breaking,
+//!   Tarjan SCC reporting, canonical alias resolution via
+//!   [`Netlist::visit_value_ids_mut`], and topological compaction.
 
 use sv_semantic::{BoundProperty, CVal, ExprArena, Loc, SampledKind};
 
@@ -48,9 +61,12 @@ pub(crate) struct NetBuilder {
     pub tristate_buses: Vec<TristateBus>,
     pub branch_muxes: Vec<BranchMux>,
     pub diags: Vec<NetlistDiag>,
-    /// Slices made while splitting reads on a cycle, by `(source, hi, lo)`: the same
-    /// bits of the same value are one node however many reads come down to them.
-    split_slices: sv_semantic::fx::FxMap<(u32, u32, u32), ValueId>,
+    /// Slices made while splitting reads on a cycle, by `(source, hi, lo, four_state)`:
+    /// the same bits of the same value and four-state polarity share one node.
+    split_slices: sv_semantic::fx::FxMap<(u32, u32, u32, bool), ValueId>,
+    /// When `true`, `Mux(c, t, t)` with a 4-state selector `c` is preserved rather than
+    /// folded to `t`, because `BranchXMode::XMerge` maps `X ? t : t` to all-X.
+    pub preserve_four_state_mux: bool,
 }
 
 impl NetBuilder {
@@ -71,6 +87,7 @@ impl NetBuilder {
             branch_muxes: Vec::new(),
             diags: Vec::new(),
             split_slices: Default::default(),
+            preserve_four_state_mux: false,
         }
     }
 
@@ -114,6 +131,7 @@ impl NetBuilder {
             branch_muxes: nl.branch_muxes.clone(),
             diags: Vec::new(),
             split_slices: Default::default(),
+            preserve_four_state_mux: false,
         }
     }
 
@@ -294,17 +312,17 @@ impl NetBuilder {
             (NetOp::Mux, &[c, t, e]) => {
                 let (_, ts, tf) = self.node_shape(t);
                 let (_, es, ef) = self.node_shape(e);
-                if t == e && ts == signed && tf == four_state {
+                let c_four = self.node_shape(c).2;
+                if t == e && ts == signed && tf == four_state && !(c_four && self.preserve_four_state_mux) {
                     return t;
                 }
                 if let Some(cc) = self.const_cval(c) {
                     if cc.known() {
                         let chosen = if cc.is_true() { t } else { e };
-                        let (cw, cs, cf) = if cc.is_true() { (width, ts, tf) } else { (width, es, ef) };
+                        let (cs, cf) = if cc.is_true() { (ts, tf) } else { (es, ef) };
                         if cs == signed && cf == four_state {
                             return chosen;
                         }
-                        let _ = cw;
                         return self.alloc_op(
                             NetOp::Slice { hi: width - 1, lo: 0 },
                             vec![chosen],
@@ -318,12 +336,12 @@ impl NetBuilder {
             }
             (NetOp::And, &[a, b]) => {
                 if let Some(ca) = self.const_cval(a) {
-                    if ca.known() && ca.i() == 0 && width == 1 && !self.node_shape(b).2 {
+                    if ca.known() && ca.v.is_zero() && width == 1 && !self.node_shape(b).2 {
                         return self.alloc_const(CVal::new(1, signed, 0), false, loc);
                     }
                     if ca.known()
                         && width == 1
-                        && ca.i() == 1
+                        && !ca.v.is_zero()
                         && self.node_shape(b).1 == signed
                         && self.node_shape(b).2 == four_state
                     {
@@ -333,7 +351,7 @@ impl NetBuilder {
                 if let Some(cb) = self.const_cval(b) {
                     if cb.known()
                         && width == 1
-                        && cb.i() == 1
+                        && !cb.v.is_zero()
                         && self.node_shape(a).1 == signed
                         && self.node_shape(a).2 == four_state
                     {
@@ -501,9 +519,9 @@ impl NetBuilder {
         mut self,
         sva_arena: ExprArena,
         properties: Vec<BoundProperty>,
-        mut prop_expr_values: Vec<Option<ValueId>>,
-        mut property_enables: Vec<Option<ValueId>>,
-        mut symbol_values: Vec<(sv_semantic::SymbolId, ValueId)>,
+        prop_expr_values: Vec<Option<ValueId>>,
+        property_enables: Vec<Option<ValueId>>,
+        symbol_values: Vec<(sv_semantic::SymbolId, ValueId)>,
     ) -> Result<Netlist, Vec<NetlistDiag>> {
         if !self.diags.is_empty() {
             return Err(self.diags);
@@ -543,15 +561,12 @@ impl NetBuilder {
                 break;
             }
             let before = self.nodes.len();
-            let kinds_before: Vec<String> =
-                cycles.iter().flatten().map(|&i| format!("{:?}", self.nodes[i].kind)).collect();
+            let mut rewritten = false;
             for &i in cycles.iter().flatten() {
-                self.forward_slice(i, true);
+                if self.forward_slice(i, true) {
+                    rewritten = true;
+                }
             }
-            // A split may rewrite a node in place without adding any (a slice that only
-            // copies bits of existing values): that is progress too.
-            let rewritten =
-                cycles.iter().flatten().zip(&kinds_before).any(|(&i, k)| format!("{:?}", self.nodes[i].kind) != *k);
             if self.nodes.len() == before && !rewritten {
                 if self.break_false_boolean_loops(&cycles) {
                     cycles = self.combinational_cycles();
@@ -599,10 +614,8 @@ impl NetBuilder {
                 BuildKind::Input(pi) => ValueKind::Input(*pi),
                 BuildKind::Const(cv) => ValueKind::Const(cv.clone()),
                 BuildKind::StateOut(sid) => ValueKind::StateOut(*sid),
-                BuildKind::Op { op, args } => {
-                    ValueKind::Op { op: op.clone(), args: args.iter().map(|a| resolved[a.0 as usize]).collect() }
-                }
-                BuildKind::MemRead { mem, addr } => ValueKind::MemRead { mem: *mem, addr: resolved[addr.0 as usize] },
+                BuildKind::Op { op, args } => ValueKind::Op { op: op.clone(), args: args.clone() },
+                BuildKind::MemRead { mem, addr } => ValueKind::MemRead { mem: *mem, addr: *addr },
                 BuildKind::Sampled(si) => ValueKind::Sampled(*si),
                 BuildKind::Undriven(ui) => ValueKind::Undriven(*ui),
             };
@@ -615,79 +628,6 @@ impl NetBuilder {
                 name: bn.name.clone(),
                 loc: bn.loc,
             });
-        }
-
-        let map_r = |v: &mut ValueId| *v = resolved[v.0 as usize];
-        for p in &mut self.inputs {
-            map_r(&mut p.value);
-        }
-        for o in &mut self.outputs {
-            map_r(&mut o.value);
-        }
-        for s in &mut self.states {
-            if let Some(clk) = &mut s.clock {
-                map_r(&mut clk.signal);
-            }
-            if let Some(ar) = &mut s.async_reset {
-                map_r(&mut ar.signal);
-                map_r(&mut ar.value);
-            }
-            if let Some(le) = &mut s.latch_enable {
-                map_r(le);
-            }
-            map_r(&mut s.next);
-            map_r(&mut s.out);
-        }
-        for m in &mut self.memories {
-            for wp in &mut m.writes {
-                if let Some(clk) = &mut wp.clock {
-                    map_r(&mut clk.signal);
-                }
-                map_r(&mut wp.addr);
-                map_r(&mut wp.data);
-                map_r(&mut wp.enable);
-            }
-        }
-        for sn in &mut self.sampled {
-            map_r(&mut sn.expr);
-            if let Some(clk) = &mut sn.clock {
-                map_r(&mut clk.signal);
-            }
-            if let Some(g) = &mut sn.gate {
-                map_r(g);
-            }
-            map_r(&mut sn.out);
-        }
-        for c in &mut self.checks {
-            map_r(&mut c.enable);
-            map_r(&mut c.expr);
-            if let Some(clk) = &mut c.clock {
-                map_r(&mut clk.signal);
-            }
-        }
-        for u in &mut self.undriven {
-            map_r(&mut u.value);
-        }
-        for tr in &mut self.traces {
-            map_r(&mut tr.value);
-        }
-        for pv in prop_expr_values.iter_mut().flatten() {
-            map_r(pv);
-        }
-        for pv in property_enables.iter_mut().flatten() {
-            map_r(pv);
-        }
-        for (_, sv) in &mut symbol_values {
-            map_r(sv);
-        }
-        for tb in &mut self.tristate_buses {
-            map_r(&mut tb.any_enable);
-            if let Some(conf) = &mut tb.conflict {
-                map_r(conf);
-            }
-        }
-        for bm in &mut self.branch_muxes {
-            map_r(&mut bm.value);
         }
 
         let mut netlist = Netlist {
@@ -717,6 +657,7 @@ impl NetBuilder {
             x_sources: XSourceManifest::default(),
             abstractions: crate::abstraction::AbstractionManifest::default(),
         };
+        netlist.visit_value_ids_mut(|v| *v = resolved[v.0 as usize]);
         netlist.toposort();
         Ok(netlist)
     }
@@ -768,108 +709,109 @@ impl NetBuilder {
         }
     }
 
-    fn forward_slice(&mut self, i: usize, split: bool) {
-        {
-            let BuildKind::Op { op: NetOp::Slice { hi, lo }, args } = &self.nodes[i].kind else { return };
-            let (mut hi, mut lo, mut src) = (*hi, *lo, args[0]);
-            let mut moved = false;
-            for _ in 0..64 {
-                let node = &self.nodes[src.0 as usize];
-                let next = match &node.kind {
-                    BuildKind::Alias(target) if self.nodes[target.0 as usize].width == node.width => {
-                        Some((hi, lo, *target))
-                    }
-                    // Bits below the width of what was extended are its own bits.
-                    BuildKind::Op { op: NetOp::ZeroExt { .. } | NetOp::SignExt { .. }, args }
-                        if hi < self.nodes[args[0].0 as usize].width =>
-                    {
-                        Some((hi, lo, args[0]))
-                    }
-                    BuildKind::Op { op: NetOp::Slice { lo: inner_lo, .. }, args } => {
-                        Some((hi + inner_lo, lo + inner_lo, args[0]))
-                    }
-                    BuildKind::Op { op: NetOp::LShr, args } => self
-                        .const_cval(args[1])
-                        .filter(|k| k.known() && k.i() >= 0 && k.i() < i128::from(u32::MAX))
-                        .map(|k| k.i() as u32)
-                        .filter(|k| {
-                            hi.checked_add(*k).is_some_and(|top| top < self.nodes[args[0].0 as usize].width)
-                                && self.nodes[args[0].0 as usize].width == node.width
-                        })
-                        .map(|k| (hi + k, lo + k, args[0])),
-                    BuildKind::Op { op: NetOp::Concat, args } => {
-                        // Parts are listed from the most significant; walk up from bit 0.
-                        let total: u64 = args.iter().map(|a| u64::from(self.nodes[a.0 as usize].width)).sum();
-                        let mut found = None;
-                        if total == u64::from(node.width) {
-                            let mut base = 0u32;
-                            for part in args.iter().rev() {
-                                let w = self.nodes[part.0 as usize].width;
-                                if base <= lo && hi < base + w {
-                                    found = Some((hi - base, lo - base, *part));
-                                    break;
-                                }
-                                base += w;
-                            }
-                        }
-                        found
-                    }
-                    _ => None,
-                };
-                let Some((h, l, s)) = next else { break };
-                if s.0 as usize == i {
-                    break;
-                }
-                (hi, lo, src) = (h, l, s);
-                moved = true;
-            }
-            // Bits from several parts of a concatenation: one slice per part, joined again.
-            let mut pieces: Vec<(ValueId, u32, u32)> = Vec::new();
+    /// Forwards or splits slice node `i` through aliases/concats/muxes/bitwise ops.
+    /// Returns `true` iff `self.nodes[i].kind` was rewritten.
+    fn forward_slice(&mut self, i: usize, split: bool) -> bool {
+        let BuildKind::Op { op: NetOp::Slice { hi, lo }, args } = &self.nodes[i].kind else { return false };
+        let (mut hi, mut lo, mut src) = (*hi, *lo, args[0]);
+        let mut moved = false;
+        for _ in 0..64 {
             let node = &self.nodes[src.0 as usize];
-            if let BuildKind::Op { op: NetOp::Concat, args } = &node.kind {
-                let total: u64 = args.iter().map(|a| u64::from(self.nodes[a.0 as usize].width)).sum();
-                if total == u64::from(node.width) && hi < node.width {
-                    let mut base = 0u32;
-                    for part in args.iter().rev() {
-                        let w = self.nodes[part.0 as usize].width;
-                        let (from, to) = (lo.max(base), hi.min(base + w - 1));
-                        if from <= to {
-                            pieces.push((*part, to - base, from - base));
-                        }
-                        base += w;
-                    }
+            let next = match &node.kind {
+                BuildKind::Alias(target) if self.nodes[target.0 as usize].width == node.width => {
+                    Some((hi, lo, *target))
                 }
-            }
-            // Bits of a choice between two values are a choice between their bits: a
-            // struct assigned a field at a time under `if` is a multiplexer of whole
-            // structs, and a field read back must not depend on the other fields.
-            let mux_arms = match &self.nodes[src.0 as usize].kind {
-                BuildKind::Op { op: NetOp::Mux, args }
-                    if split
-                        && args.len() == 3
-                        && args[1..].iter().all(|a| {
-                            self.nodes[a.0 as usize].width == self.nodes[src.0 as usize].width && a.0 as usize != i
-                        }) =>
+                // Bits below the width of what was extended are its own bits.
+                BuildKind::Op { op: NetOp::ZeroExt { .. } | NetOp::SignExt { .. }, args }
+                    if hi < self.nodes[args[0].0 as usize].width =>
                 {
-                    Some((args[0], args[1], args[2]))
+                    Some((hi, lo, args[0]))
+                }
+                BuildKind::Op { op: NetOp::Slice { lo: inner_lo, .. }, args } => {
+                    Some((hi + inner_lo, lo + inner_lo, args[0]))
+                }
+                BuildKind::Op { op: NetOp::LShr, args } => self
+                    .const_cval(args[1])
+                    .filter(|k| k.known() && k.i() >= 0 && k.i() < i128::from(u32::MAX))
+                    .map(|k| k.i() as u32)
+                    .filter(|k| {
+                        hi.checked_add(*k).is_some_and(|top| top < self.nodes[args[0].0 as usize].width)
+                            && self.nodes[args[0].0 as usize].width == node.width
+                    })
+                    .map(|k| (hi + k, lo + k, args[0])),
+                BuildKind::Op { op: NetOp::Concat, args } => {
+                    // Parts are listed from the most significant; walk up from bit 0.
+                    let total: u64 = args.iter().map(|a| u64::from(self.nodes[a.0 as usize].width)).sum();
+                    let mut found = None;
+                    if total == u64::from(node.width) {
+                        let mut base = 0u32;
+                        for part in args.iter().rev() {
+                            let w = self.nodes[part.0 as usize].width;
+                            if base <= lo && hi < base + w {
+                                found = Some((hi - base, lo - base, *part));
+                                break;
+                            }
+                            base += w;
+                        }
+                    }
+                    found
                 }
                 _ => None,
             };
-            if let Some((sel, a, b)) = mux_arms {
-                let (four, loc) = (self.nodes[i].four_state, self.nodes[i].loc);
-                let arm = |this: &mut Self, v: ValueId| this.split_slice(v, hi, lo, four, loc);
-                let (sa, sb) = (arm(self, a), arm(self, b));
-                self.nodes[i].kind = BuildKind::Op { op: NetOp::Mux, args: vec![sel, sa, sb] };
-                if let Some(src_bm) = self.branch_muxes.iter().find(|bm| bm.value == src).copied() {
-                    self.branch_muxes.push(BranchMux { value: ValueId(i as u32), ..src_bm });
-                }
-                return;
+            let Some((h, l, s)) = next else { break };
+            if s.0 as usize == i {
+                break;
             }
-            // Bits of a bitwise operation are that operation on the same bits of its
-            // operands. Vectorized code ORs or ANDs shifted copies of a vector into one
-            // wider value (`{a, 1'b0} | {1'b0, b}`); a read of one bit of the result must
-            // depend only on that bit of each operand, not on the whole operation.
-            let bitwise = match &self.nodes[src.0 as usize].kind {
+            (hi, lo, src) = (h, l, s);
+            moved = true;
+        }
+        // Bits from several parts of a concatenation: one slice per part, joined again.
+        let mut pieces: Vec<(ValueId, u32, u32)> = Vec::new();
+        let node = &self.nodes[src.0 as usize];
+        if let BuildKind::Op { op: NetOp::Concat, args } = &node.kind {
+            let total: u64 = args.iter().map(|a| u64::from(self.nodes[a.0 as usize].width)).sum();
+            if total == u64::from(node.width) && hi < node.width {
+                let mut base = 0u32;
+                for part in args.iter().rev() {
+                    let w = self.nodes[part.0 as usize].width;
+                    let (from, to) = (lo.max(base), hi.min(base + w - 1));
+                    if from <= to {
+                        pieces.push((*part, to - base, from - base));
+                    }
+                    base += w;
+                }
+            }
+        }
+        // Bits of a choice between two values are a choice between their bits: a
+        // struct assigned a field at a time under `if` is a multiplexer of whole
+        // structs, and a field read back must not depend on the other fields.
+        let mux_arms = match &self.nodes[src.0 as usize].kind {
+            BuildKind::Op { op: NetOp::Mux, args }
+                if split
+                    && args.len() == 3
+                    && args[1..].iter().all(|a| {
+                        self.nodes[a.0 as usize].width == self.nodes[src.0 as usize].width && a.0 as usize != i
+                    }) =>
+            {
+                Some((args[0], args[1], args[2]))
+            }
+            _ => None,
+        };
+        if let Some((sel, a, b)) = mux_arms {
+            let (four, loc) = (self.nodes[i].four_state, self.nodes[i].loc);
+            let arm = |this: &mut Self, v: ValueId| this.split_slice(v, hi, lo, four, loc);
+            let (sa, sb) = (arm(self, a), arm(self, b));
+            self.nodes[i].kind = BuildKind::Op { op: NetOp::Mux, args: vec![sel, sa, sb] };
+            if let Some(src_bm) = self.branch_muxes.iter().find(|bm| bm.value == src).copied() {
+                self.branch_muxes.push(BranchMux { value: ValueId(i as u32), ..src_bm });
+            }
+            return true;
+        }
+        // Bits of a bitwise operation are that operation on the same bits of its
+        // operands. Vectorized code ORs or ANDs shifted copies of a vector into one
+        // wider value (`{a, 1'b0} | {1'b0, b}`); a read of one bit of the result must
+        // depend only on that bit of each operand, not on the whole operation.
+        let bitwise = match &self.nodes[src.0 as usize].kind {
                 BuildKind::Op { op: op @ (NetOp::And | NetOp::Or | NetOp::Xor | NetOp::Xnor | NetOp::Not), args }
                     // Only a strict part of the value: a slice of all its bits is the value
                     // itself, and splitting it again would only add copies.
@@ -883,55 +825,58 @@ impl NetBuilder {
                 }
                 _ => None,
             };
-            if let Some((op, args)) = bitwise {
+        if let Some((op, args)) = bitwise {
+            let (four, loc) = (self.nodes[i].four_state, self.nodes[i].loc);
+            let parts: Vec<ValueId> = args.into_iter().map(|a| self.split_slice(a, hi, lo, four, loc)).collect();
+            self.nodes[i].kind = BuildKind::Op { op, args: parts };
+            return true;
+        }
+        // A slice that reads other bits of itself through the concatenation it is part
+        // of (`T = {A[15:0], n}` with `A = T`: bits 23:16 of T are bits 15:8 of A, which
+        // are bits 15:8 of T again, and so on down to `n`). Each bit is followed to the
+        // value that really drives it; only a bit that comes back to itself is a loop.
+        if split && pieces.len() > 1 && pieces.iter().any(|(part, _, _)| part.0 as usize == i) {
+            if let Some(bits) = self.resolve_self_bits(i, src, hi, lo) {
                 let (four, loc) = (self.nodes[i].four_state, self.nodes[i].loc);
-                let parts: Vec<ValueId> = args.into_iter().map(|a| self.split_slice(a, hi, lo, four, loc)).collect();
-                self.nodes[i].kind = BuildKind::Op { op, args: parts };
-                return;
-            }
-            // A slice that reads other bits of itself through the concatenation it is part
-            // of (`T = {A[15:0], n}` with `A = T`: bits 23:16 of T are bits 15:8 of A, which
-            // are bits 15:8 of T again, and so on down to `n`). Each bit is followed to the
-            // value that really drives it; only a bit that comes back to itself is a loop.
-            if split && pieces.len() > 1 && pieces.iter().any(|(part, _, _)| part.0 as usize == i) {
-                if let Some(bits) = self.resolve_self_bits(i, src, hi, lo) {
-                    let (four, loc) = (self.nodes[i].four_state, self.nodes[i].loc);
-                    // Runs of consecutive bits of one value become one slice, most significant first.
-                    let mut runs: Vec<(ValueId, u32, u32)> = Vec::new();
-                    for (v, b) in bits {
-                        match runs.last_mut() {
-                            Some((rv, rhi, _)) if *rv == v && *rhi + 1 == b => *rhi = b,
-                            _ => runs.push((v, b, b)),
-                        }
+                // Runs of consecutive bits of one value become one slice, most significant first.
+                let mut runs: Vec<(ValueId, u32, u32)> = Vec::new();
+                for (v, b) in bits {
+                    match runs.last_mut() {
+                        Some((rv, rhi, _)) if *rv == v && *rhi + 1 == b => *rhi = b,
+                        _ => runs.push((v, b, b)),
                     }
-                    let mut parts: Vec<ValueId> = runs
-                        .into_iter()
-                        .map(|(v, h, l)| {
-                            if l == 0 && h + 1 == self.nodes[v.0 as usize].width {
-                                v
-                            } else {
-                                self.split_slice(v, h, l, four, loc)
-                            }
-                        })
-                        .collect();
-                    parts.reverse();
-                    self.nodes[i].kind = if parts.len() == 1 {
-                        BuildKind::Alias(parts[0])
-                    } else {
-                        BuildKind::Op { op: NetOp::Concat, args: parts }
-                    };
-                    return;
                 }
-            }
-            if split && pieces.len() > 1 && pieces.iter().all(|(part, _, _)| part.0 as usize != i) {
-                let (four, loc) = (self.nodes[i].four_state, self.nodes[i].loc);
-                let mut parts: Vec<ValueId> =
-                    pieces.into_iter().map(|(part, h, l)| self.split_slice(part, h, l, four, loc)).collect();
+                let mut parts: Vec<ValueId> = runs
+                    .into_iter()
+                    .map(|(v, h, l)| {
+                        if l == 0 && h + 1 == self.nodes[v.0 as usize].width {
+                            v
+                        } else {
+                            self.split_slice(v, h, l, four, loc)
+                        }
+                    })
+                    .collect();
                 parts.reverse();
-                self.nodes[i].kind = BuildKind::Op { op: NetOp::Concat, args: parts };
-            } else if moved {
-                self.nodes[i].kind = BuildKind::Op { op: NetOp::Slice { hi, lo }, args: vec![src] };
+                self.nodes[i].kind = if parts.len() == 1 {
+                    BuildKind::Alias(parts[0])
+                } else {
+                    BuildKind::Op { op: NetOp::Concat, args: parts }
+                };
+                return true;
             }
+        }
+        if split && pieces.len() > 1 && pieces.iter().all(|(part, _, _)| part.0 as usize != i) {
+            let (four, loc) = (self.nodes[i].four_state, self.nodes[i].loc);
+            let mut parts: Vec<ValueId> =
+                pieces.into_iter().map(|(part, h, l)| self.split_slice(part, h, l, four, loc)).collect();
+            parts.reverse();
+            self.nodes[i].kind = BuildKind::Op { op: NetOp::Concat, args: parts };
+            true
+        } else if moved {
+            self.nodes[i].kind = BuildKind::Op { op: NetOp::Slice { hi, lo }, args: vec![src] };
+            true
+        } else {
+            false
         }
     }
 
@@ -998,9 +943,9 @@ impl NetBuilder {
         Some(out)
     }
 
-    /// Bits `hi:lo` of `src`, as one shared node.
+    /// Bits `hi:lo` of `src`, as one shared node keyed by `(src, hi, lo, four_state)`.
     fn split_slice(&mut self, src: ValueId, hi: u32, lo: u32, four: bool, loc: Loc) -> ValueId {
-        if let Some(&v) = self.split_slices.get(&(src.0, hi, lo)) {
+        if let Some(&v) = self.split_slices.get(&(src.0, hi, lo, four)) {
             return v;
         }
         let v = self.alloc_raw(
@@ -1011,7 +956,7 @@ impl NetBuilder {
             None,
             loc,
         );
-        self.split_slices.insert((src.0, hi, lo), v);
+        self.split_slices.insert((src.0, hi, lo, four), v);
         v
     }
 

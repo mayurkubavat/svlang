@@ -1,3 +1,8 @@
+/// @file
+/// @brief Simulation performance and design-hygiene lint rules (`SVL-PRF-*`, `SVL-DES-*`).
+///
+/// Invariant: uses shared scanners from `lint_scanners.cpp`.
+
 // =============================================================================
 // rules_perf_design.cpp — Performance, Deadcode & Design Canonical Rules (48 rules):
 //   performance (14), deadcode (17), design (17)
@@ -24,46 +29,6 @@ namespace sv::lint::detail {
 
 namespace {
 
-std::string_view TrimL4(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) {
-    ++i;
-  }
-  return s.substr(i);
-}
-
-std::string_view Trim4(std::string_view s) noexcept {
-  s = TrimL4(s);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string_view TrimAll4(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
-    ++i;
-  }
-  s = s.substr(i);
-  while (!s.empty() &&
-         (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string ReadIdent4(std::string_view s, size_t pos) {
-  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) {
-    ++pos;
-  }
-  const size_t st = pos;
-  while (pos < s.size() && IsIdentChar(s[pos])) {
-    ++pos;
-  }
-  return std::string(s.substr(st, pos - st));
-}
-
 uint32_t CountWordOccurrences(std::string_view text, std::string_view word) {
   if (word.empty()) {
     return 0;
@@ -75,49 +40,6 @@ uint32_t CountWordOccurrences(std::string_view text, std::string_view word) {
     pos += word.size();
   }
   return n;
-}
-
-struct ClassInfo4 {
-  std::string name;
-  std::string base;
-  size_t start = 0;
-  size_t end = 0;
-  uint32_t start_line = 1;
-};
-
-std::vector<ClassInfo4> ScanClasses4(std::string_view masked, const LintContext& ctx) {
-  std::vector<ClassInfo4> out;
-  size_t pos = 0;
-  while ((pos = FindWord(masked, "class", pos)) != std::string_view::npos) {
-    const size_t ls = masked.rfind('\n', pos);
-    const std::string_view pre = masked.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                                               pos - (ls == std::string_view::npos ? 0 : ls + 1));
-    if (FindWord(pre, "typedef") != std::string_view::npos) {
-      pos += 5;
-      continue;
-    }
-    const std::string cname = ReadIdent4(masked, pos + 5);
-    const size_t semi = masked.find(';', pos);
-    const size_t ec = FindWord(masked, "endclass", pos);
-    if (semi == std::string_view::npos || ec == std::string_view::npos) {
-      pos += 5;
-      continue;
-    }
-    std::string base;
-    const std::string_view hdr = masked.substr(pos, semi - pos);
-    if (const size_t ext = FindWord(hdr, "extends"); ext != std::string_view::npos) {
-      base = ReadIdent4(hdr, ext + 7);
-    }
-    out.push_back(ClassInfo4{
-        .name = cname,
-        .base = base,
-        .start = pos,
-        .end = ec + 8,
-        .start_line = ctx.LineCol(pos).first,
-    });
-    pos = ec + 8;
-  }
-  return out;
 }
 
 // =============================================================================
@@ -149,7 +71,7 @@ void CheckPerformanceRules(LintContext& ctx, std::string_view masked,
         while (p < plist.size()) {
           const size_t cm = plist.find(',', p);
           const std::string_view arg =
-              Trim4(cm == std::string_view::npos ? plist.substr(p) : plist.substr(p, cm - p));
+              Trim(cm == std::string_view::npos ? plist.substr(p) : plist.substr(p, cm - p));
           if ((arg.find("[]") != std::string_view::npos ||
                arg.find("[$]") != std::string_view::npos) &&
               FindWord(arg, "ref") == std::string_view::npos) {
@@ -182,7 +104,7 @@ void CheckPerformanceRules(LintContext& ctx, std::string_view masked,
     for (const std::string_view meth : {".sum()", ".product()"}) {
       size_t pos = 0;
       while ((pos = masked.find(meth, pos)) != std::string_view::npos) {
-        const std::string_view after = TrimL4(masked.substr(pos + meth.size()));
+        const std::string_view after = TrimLeft(masked.substr(pos + meth.size()));
         if (!after.starts_with("with")) {
           const auto [ln, col] = ctx.LineCol(pos);
           ctx.Emit("SVL-PRF-002", LintSeverity::kWarning, ln, col,
@@ -312,10 +234,10 @@ void CheckPerformanceRules(LintContext& ctx, std::string_view masked,
   if (ctx.Enabled("SVL-PRF-007")) {
     for (size_t i = 0; i < lines.size(); ++i) {
       const std::string_view raw_ln = lines[i].first;
-      const std::string_view t = Trim4(raw_ln);
+      const std::string_view t = Trim(raw_ln);
       const size_t eq = t.find("= {");
       if (eq != std::string_view::npos) {
-        const std::string lhs = ReadIdent4(t, 0);
+        const std::string lhs = ReadIdent(t, 0);
         const std::string_view rhs = t.substr(eq + 3);
         if (!lhs.empty() && FindWord(rhs, lhs) != std::string_view::npos &&
             rhs.find(',') != std::string_view::npos &&
@@ -325,8 +247,8 @@ void CheckPerformanceRules(LintContext& ctx, std::string_view masked,
           const size_t cm = rhs.find(',');
           if (rb != std::string_view::npos && cm != std::string_view::npos && cm < rb &&
               rhs.find(',', cm + 1) > rb) {
-            const std::string_view a = Trim4(rhs.substr(0, cm));
-            const std::string_view b = Trim4(rhs.substr(cm + 1, rb - cm - 1));
+            const std::string_view a = Trim(rhs.substr(0, cm));
+            const std::string_view b = Trim(rhs.substr(cm + 1, rb - cm - 1));
             const size_t stmt_start =
                 lines[i].second + static_cast<size_t>(t.data() - raw_ln.data());
             const size_t stmt_len = eq + 3 + rb + 1;
@@ -357,11 +279,11 @@ void CheckPerformanceRules(LintContext& ctx, std::string_view masked,
       size_t ls = masked.rfind('\n', pos);
       ls = (ls == std::string_view::npos) ? 0 : ls + 1;
       const std::string_view prefix = masked.substr(ls, pos - ls);
-      const std::string_view pt = Trim4(prefix);
+      const std::string_view pt = Trim(prefix);
       const size_t eq = pt.find('=');
       if (eq != std::string_view::npos) {
-        const std::string lhs = ReadIdent4(pt, 0);
-        const std::string rhs = ReadIdent4(Trim4(pt.substr(eq + 1)), 0);
+        const std::string lhs = ReadIdent(pt, 0);
+        const std::string rhs = ReadIdent(Trim(pt.substr(eq + 1)), 0);
         if (!lhs.empty() && lhs == rhs) {
           const size_t stmt_start = ls + static_cast<size_t>(pt.data() - prefix.data());
           const size_t stmt_end = pos + 5;
@@ -379,11 +301,11 @@ void CheckPerformanceRules(LintContext& ctx, std::string_view masked,
 
   // SVL-PRF-009: nonblocking assignment `<=` on class property.
   if (ctx.Enabled("SVL-PRF-009")) {
-    for (const ClassInfo4& cls : ScanClasses4(masked, ctx)) {
+    for (const ClassSpan& cls : ScanClasses(masked, &ctx)) {
       const std::string_view body = masked.substr(cls.start, cls.end - cls.start);
       const auto blines = SplitLinesWithOffsets(body);
       for (const auto& [bl, off] : blines) {
-        const std::string_view t = Trim4(bl);
+        const std::string_view t = Trim(bl);
         const size_t nba = t.find("<=");
         if (nba != std::string_view::npos && FindWord(t, "if") == std::string_view::npos &&
             FindWord(t, "for") == std::string_view::npos &&
@@ -494,10 +416,10 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
       const std::string_view body = masked.substr(start, end - start);
       const auto blines = SplitLinesWithOffsets(body);
       for (size_t i = 1; i < blines.size(); ++i) {
-        const std::string_view t = Trim4(blines[i].first);
+        const std::string_view t = Trim(blines[i].first);
         for (const std::string_view ty : {"int ", "bit ", "logic ", "byte ", "string ", "real "}) {
           if (t.starts_with(ty)) {
-            const std::string vname = ReadIdent4(t, ty.size());
+            const std::string vname = ReadIdent(t, ty.size());
             if (!vname.empty() && vname != "unsigned" && vname != "signed" &&
                 CountWordOccurrences(body, vname) == 1u) {
               const auto [ln, col] = ctx.LineCol(start + blines[i].second);
@@ -515,10 +437,10 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
   // SVL-DED-002: unreachable statement immediately after `return ...;`.
   if (ctx.Enabled("SVL-DED-002")) {
     for (size_t i = 0; i + 1 < lines.size(); ++i) {
-      const std::string_view cur = Trim4(lines[i].first);
+      const std::string_view cur = Trim(lines[i].first);
       if (cur.starts_with("return ") || cur == "return;") {
         for (size_t j = i + 1; j < lines.size(); ++j) {
-          const std::string_view nxt = Trim4(lines[j].first);
+          const std::string_view nxt = Trim(lines[j].first);
           if (nxt.empty()) {
             continue;
           }
@@ -536,7 +458,7 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
   // SVL-DED-003: accidental empty conditional `if (...);` (not intentional `if (...) ; else`).
   if (ctx.Enabled("SVL-DED-003")) {
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim4(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       if (t.starts_with("if") && (t.size() == 2 || !IsIdentChar(t[2]))) {
         const size_t lp = t.find('(');
         if (lp != std::string_view::npos) {
@@ -554,9 +476,9 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
             }
           }
           if (rp != std::string_view::npos) {
-            const std::string_view after = Trim4(t.substr(rp + 1));
+            const std::string_view after = Trim(t.substr(rp + 1));
             if (after.starts_with(';')) {
-              const std::string_view rest = Trim4(after.substr(1));
+              const std::string_view rest = Trim(after.substr(1));
               if (!rest.starts_with("else")) {
                 ctx.Emit("SVL-DED-003", LintSeverity::kError, static_cast<uint32_t>(i + 1), 1, 2,
                          "accidental empty semicolon ';' immediately after 'if (...)'");
@@ -573,7 +495,7 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
     std::string prev_lhs;
     size_t prev_line = 0;
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim4(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       if (t.empty()) {
         continue;
       }
@@ -582,7 +504,7 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
           FindWord(t, "for") == std::string_view::npos &&
           FindWord(t, "int") == std::string_view::npos &&
           FindWord(t, "localparam") == std::string_view::npos) {
-        const std::string lhs = std::string(Trim4(t.substr(0, eq)));
+        const std::string lhs = std::string(Trim(t.substr(0, eq)));
         const std::string_view rhs = t.substr(eq + 3);
         if (!lhs.empty() && lhs == prev_lhs && FindWord(rhs, lhs) == std::string_view::npos) {
           ctx.Emit("SVL-DED-004", LintSeverity::kWarning, static_cast<uint32_t>(prev_line), 1,
@@ -635,7 +557,7 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
       return false;
     };
 
-    for (const ClassInfo4& cls : ScanClasses4(masked, ctx)) {
+    for (const ClassSpan& cls : ScanClasses(masked, &ctx)) {
       const std::string_view body = masked.substr(cls.start, cls.end - cls.start);
       const auto blines = SplitLinesWithOffsets(body);
 
@@ -669,13 +591,13 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
           bool has_read = false;
 
           auto scan_frag = [&](std::string_view frag) {
-            frag = Trim4(frag);
+            frag = Trim(frag);
             if (frag.empty() || FindWord(frag, f.name) == std::string_view::npos) {
               return;
             }
             const AssignOpMatch assign = FindAssignOp(frag);
             if (assign.Found()) {
-              const std::string_view lhs = Trim4(frag.substr(0, assign.op_pos));
+              const std::string_view lhs = Trim(frag.substr(0, assign.op_pos));
               const std::string_view rhs = frag.substr(assign.rhs_start);
               if (FindWord(rhs, f.name) != std::string_view::npos) {
                 has_read = true;
@@ -843,7 +765,7 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
   // statement).
   if (ctx.Enabled("SVL-DED-007")) {
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim4(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       if ((t.starts_with("$sformatf(") || t.starts_with("$clog2(") || t.starts_with("$bits(") ||
            t.starts_with("$countones(") || t.starts_with("$signed(") ||
            t.starts_with("$unsigned(") || t.find(".size();") != std::string_view::npos) &&
@@ -874,7 +796,7 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
       while ((pos = FindWord(masked, kw, pos)) != std::string_view::npos) {
         const size_t beg = FindWord(masked, "begin", pos);
         if (beg != std::string_view::npos && beg < pos + 40) {
-          const std::string_view after_beg = TrimAll4(masked.substr(beg + 5));
+          const std::string_view after_beg = TrimAll(masked.substr(beg + 5));
           if (after_beg.starts_with("end") &&
               (after_beg.size() == 3 || !IsIdentChar(after_beg[3]))) {
             const auto [ln, col] = ctx.LineCol(pos);
@@ -891,7 +813,7 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
   if (ctx.Enabled("SVL-DED-010")) {
     size_t pos = 0;
     while ((pos = FindWord(masked, "fork", pos)) != std::string_view::npos) {
-      const std::string_view after = TrimAll4(masked.substr(pos + 4));
+      const std::string_view after = TrimAll(masked.substr(pos + 4));
       if (after.starts_with("join")) {
         const auto [ln, col] = ctx.LineCol(pos);
         size_t jlen = 4;
@@ -933,7 +855,7 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
       if (FindWord(pre, "virtual") == std::string_view::npos &&
           FindWord(pre, "extern") == std::string_view::npos &&
           FindWord(masked.substr(start, semi - start), "new") == std::string_view::npos) {
-        const std::string_view body = TrimAll4(masked.substr(semi + 1, end - semi - 1));
+        const std::string_view body = TrimAll(masked.substr(semi + 1, end - semi - 1));
         if (body.empty()) {
           const auto [ln, col] = ctx.LineCol(start);
           ctx.Emit("SVL-DED-011", LintSeverity::kWarning, ln, col, is_fn ? 8u : 4u,
@@ -947,7 +869,7 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
   // SVL-DED-012: unreferenced `localparam` / `parameter`.
   if (ctx.Enabled("SVL-DED-012")) {
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim4(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       if (t.starts_with("localparam ")) {
         const size_t eq = t.find('=');
         if (eq != std::string_view::npos) {
@@ -1002,9 +924,9 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
         while (p < plist.size()) {
           const size_t cm = plist.find(',', p);
           std::string_view seg =
-              Trim4(cm == std::string_view::npos ? plist.substr(p) : plist.substr(p, cm - p));
+              Trim(cm == std::string_view::npos ? plist.substr(p) : plist.substr(p, cm - p));
           if (const size_t eq = seg.find('='); eq != std::string_view::npos) {
-            seg = Trim4(seg.substr(0, eq));
+            seg = Trim(seg.substr(0, eq));
           }
           size_t e = seg.size();
           while (e > 0 && IsIdentChar(seg[e - 1])) {
@@ -1031,11 +953,11 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
 
   // SVL-DED-014: unused `local function` / `local task` inside a class.
   if (ctx.Enabled("SVL-DED-014")) {
-    for (const ClassInfo4& cls : ScanClasses4(masked, ctx)) {
+    for (const ClassSpan& cls : ScanClasses(masked, &ctx)) {
       const std::string_view body = masked.substr(cls.start, cls.end - cls.start);
       size_t pos = 0;
       while ((pos = FindWord(body, "local", pos)) != std::string_view::npos) {
-        const std::string next = ReadIdent4(body, pos + 5);
+        const std::string next = ReadIdent(body, pos + 5);
         if (next == "function" || next == "task") {
           const size_t lp = body.find('(', pos);
           if (lp != std::string_view::npos) {
@@ -1092,7 +1014,7 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
           continue;
         }
         saw_use = true;
-        const std::string_view after = Trim4(masked.substr(pos));
+        const std::string_view after = Trim(masked.substr(pos));
         if (after.starts_with("#(")) {
           const size_t lp = after.find('(');
           int depth = 0;
@@ -1115,9 +1037,9 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
             while (a < args.size()) {
               const size_t cm = args.find(',', a);
               const std::string_view seg =
-                  Trim4(cm == std::string_view::npos ? args.substr(a) : args.substr(a, cm - a));
+                  Trim(cm == std::string_view::npos ? args.substr(a) : args.substr(a, cm - a));
               if (seg.starts_with('.')) {
-                const std::string nm = ReadIdent4(seg, 1);
+                const std::string nm = ReadIdent(seg, 1);
                 for (size_t idx = 0; idx < cls->params.size(); ++idx) {
                   if (cls->params[idx].name == nm) {
                     overridden[idx] = true;
@@ -1173,11 +1095,11 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
   if (ctx.Enabled("SVL-DED-017")) {
     const auto raw_lines = SplitLinesWithOffsets(ctx.content);
     for (size_t i = 0; i < raw_lines.size(); ++i) {
-      const std::string_view t = Trim4(raw_lines[i].first);
+      const std::string_view t = Trim(raw_lines[i].first);
       if (!t.starts_with("`define ")) {
         continue;
       }
-      const std::string mname = ReadIdent4(t, 8);
+      const std::string mname = ReadIdent(t, 8);
       if (mname.empty() || mname.ends_with("_SVH") || mname.ends_with("_INCLUDED")) {
         continue;
       }
@@ -1195,7 +1117,7 @@ void CheckDeadcodeRules(LintContext& ctx, std::string_view masked) {
 // 3. Design (17 rules): SVL-MNT-009..017, 019, 020, 026, SVL-OOP-021, UVM-CMP-001..004
 // =============================================================================
 void CheckDesignRules(LintContext& ctx, std::string_view masked, std::string_view masked_keep_str) {
-  const auto classes = ScanClasses4(masked, ctx);
+  const auto classes = ScanClasses(masked, &ctx);
 
   // Build inheritance map for SVL-MNT-012 (inheritance depth > 3 user levels).
   std::unordered_map<std::string, std::string> parent_of;
@@ -1261,7 +1183,7 @@ void CheckDesignRules(LintContext& ctx, std::string_view masked, std::string_vie
         fields.push_back(f.name);
       }
       // Find raw class span for method bodies.
-      const ClassInfo4* span = nullptr;
+      const ClassSpan* span = nullptr;
       for (const auto& ci : classes) {
         if (ci.name == cls->name) {
           span = &ci;
@@ -1387,14 +1309,14 @@ void CheckDesignRules(LintContext& ctx, std::string_view masked, std::string_vie
             --b;
           }
           const std::string mname(body.substr(b, e - b));
-          std::string_view mbody = TrimAll4(body.substr(semi + 1, en - semi - 1));
+          std::string_view mbody = TrimAll(body.substr(semi + 1, en - semi - 1));
           base_nonempty[c.name][mname] = !mbody.empty();
           if (mname != "new" && !c.base.empty()) {
             // Strip optional outer `begin ... end` wrapper for SVL-MNT-013.
             std::string_view inner = mbody;
             if (inner.starts_with("begin") && (inner.size() == 5 || !IsIdentChar(inner[5])) &&
                 inner.ends_with("end")) {
-              inner = TrimAll4(inner.substr(5, inner.size() - 8));
+              inner = TrimAll(inner.substr(5, inner.size() - 8));
             }
             // SVL-MNT-013: body contains ONLY `super.<mname>(...);` with unmodified args.
             if (ctx.Enabled("SVL-MNT-013") &&
@@ -1585,7 +1507,7 @@ void CheckDesignRules(LintContext& ctx, std::string_view masked, std::string_vie
         while (p < plist.size()) {
           const size_t cm = plist.find(',', p);
           std::string_view seg =
-              Trim4(cm == std::string_view::npos ? plist.substr(p) : plist.substr(p, cm - p));
+              Trim(cm == std::string_view::npos ? plist.substr(p) : plist.substr(p, cm - p));
           size_t e = seg.size();
           while (e > 0 && IsIdentChar(seg[e - 1])) {
             --e;
@@ -1728,9 +1650,9 @@ void CheckDesignRules(LintContext& ctx, std::string_view masked, std::string_vie
     std::string cur_pkg;
     std::unordered_map<std::string, std::string> inc_owner;
     for (size_t i = 0; i < raw_lines.size(); ++i) {
-      const std::string_view t = Trim4(raw_lines[i].first);
+      const std::string_view t = Trim(raw_lines[i].first);
       if (t.starts_with("package ")) {
-        cur_pkg = ReadIdent4(t, 8);
+        cur_pkg = ReadIdent(t, 8);
       } else if (t.starts_with("endpackage")) {
         cur_pkg.clear();
       } else if (!cur_pkg.empty() && t.starts_with("`include ")) {

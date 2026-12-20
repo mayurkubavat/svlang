@@ -1,0 +1,1171 @@
+//! Symbolic procedural execution for `always_ff`, `always_comb`, `always_latch`,
+//! `always @(...)`, and `always @*` blocks (IEEE 1800-2023 Clauses 9, 10, 12).
+//!
+//! # Architecture & Submodules
+//!
+//! - `mod.rs`: procedural context ([`ProcCtx`]), block entrypoints (`always_comb`,
+//!   `always_latch`, `always_ff`), clocked state finalization, and expression binding helpers.
+//! - `stmt.rs`: statement execution (`if`, `case`/`casez`/`casex`/`inside`, branch merging,
+//!   immediate assertions, blocking/non-blocking assignments, `return`).
+//! - `lhs.rs`: LHS decomposition and packed/unpacked/memory read-modify-write lowering.
+//! - `async_reset.rs`: sensitivity-list parsing and asynchronous reset / synchronous clear
+//!   pattern extraction.
+
+mod async_reset;
+mod lhs;
+mod stmt;
+
+pub(crate) use async_reset::unwrap_single_if_stmt;
+
+use sv_semantic::fx::FxMap;
+use sv_semantic::{
+    CVal, ElabItem, ExprArena, ExprBinder, ExprId, InstanceId, Int, Loc, LocalBinding, LocalId, RtlType, SymbolId,
+};
+use sv_syntax::{Child, NodeId, SyntaxKind, Tree};
+
+use crate::builder::{BuildKind, NetBuilder};
+use crate::drivers::DriverKind;
+use crate::expr_lower::{coerce_two_state_en, extract_lsb_bit0, ExprLowerer, ObjSlot, ObjVal};
+use crate::ir::{AsyncReset, BranchOrigin, ClockSpec, DecisionModifier, Edge, NetOp, State, StateId, ValueId};
+use crate::lower::{own_first_tok, subtree_preorder, DesignLowerer};
+
+use async_reset::{
+    event_edge, extract_root_symbol, has_edge_kw, match_async_reset_or_sync_clear, top_if_else_stmt,
+    unwrap_if_or_async_ternary, AsyncBranch, AsyncTop,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcKind {
+    Clocked,
+    AlwaysComb,
+    AlwaysLatch,
+    LegacyComb,
+    Subroutine,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SlotWriteState {
+    /// Current blocking-read value for this slot inside the procedural block.
+    pub cur_val: ValueId,
+    /// Staged next-state / combinational output value for this slot.
+    pub next_val: ValueId,
+    /// Per-bit flag: `true` if any statement in this block ever wrote bit `b`.
+    pub ever_written: Vec<bool>,
+    /// Per-bit syntactic definite-assignment flag (for `always_comb` latch checking).
+    pub def_written: Vec<bool>,
+    /// Per-bit runtime write-enable condition (for `always_latch` enable extraction).
+    pub write_cond: Vec<ValueId>,
+    /// Source location of the first write to this slot in the block.
+    pub first_loc: Loc,
+    /// Whether any blocking (`=`) assignment targeted this slot in the current clocked block.
+    pub has_blocking: bool,
+    /// Whether any non-blocking (`<=`) assignment targeted this slot in the current clocked block.
+    pub has_nba: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProcCtx {
+    pub inst_id: InstanceId,
+    pub scope_prefix: String,
+    pub gen_consts: Vec<(String, CVal)>,
+    pub kind: ProcKind,
+    pub active_clock: Option<ClockSpec>,
+    pub path_cond: ValueId,
+    pub returned_cond: ValueId,
+    pub break_cond: ValueId,
+    pub continue_cond: ValueId,
+    pub cur_syms: FxMap<SymbolId, ObjVal>,
+    pub cur_locals: FxMap<LocalId, ObjVal>,
+    pub local_decls: FxMap<String, LocalBinding>,
+    pub local_typedefs: FxMap<String, RtlType>,
+    pub slot_writes: FxMap<usize, SlotWriteState>,
+    pub ret_local: Option<(LocalId, RtlType)>,
+    pub def_gated: bool,
+    pub unconditional_lids: Vec<LocalId>,
+    pub in_initial: bool,
+    pub loop_depth: u32,
+    pub mem_writes_start: Vec<usize>,
+}
+
+impl ProcCtx {
+    pub fn new(
+        builder: &mut NetBuilder,
+        inst_id: InstanceId,
+        scope_prefix: String,
+        gen_consts: Vec<(String, CVal)>,
+        kind: ProcKind,
+        active_clock: Option<ClockSpec>,
+        loc: Loc,
+    ) -> Self {
+        let one = builder.alloc_const(CVal::new(1, false, 1), false, loc);
+        let zero = builder.alloc_const(CVal::new(1, false, 0), false, loc);
+        let mem_writes_start = builder.memories.iter().map(|m| m.writes.len()).collect();
+        Self {
+            inst_id,
+            scope_prefix,
+            gen_consts,
+            kind,
+            active_clock,
+            path_cond: one,
+            returned_cond: zero,
+            break_cond: zero,
+            continue_cond: zero,
+            cur_syms: FxMap::default(),
+            cur_locals: FxMap::default(),
+            local_decls: FxMap::default(),
+            local_typedefs: FxMap::default(),
+            slot_writes: FxMap::default(),
+            ret_local: None,
+            def_gated: false,
+            unconditional_lids: Vec::new(),
+            in_initial: false,
+            loop_depth: 0,
+            mem_writes_start,
+        }
+    }
+
+    pub fn jump_is_clean(&self, builder: &NetBuilder) -> bool {
+        if self.def_gated {
+            return false;
+        }
+        for &c in &[self.returned_cond, self.break_cond, self.continue_cond] {
+            let is_zero = builder.const_cval(c).is_some_and(|cv| cv.known() && !cv.is_true());
+            if !is_zero {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn local_reach(&self, builder: &mut NetBuilder, loc: Loc) -> ValueId {
+        let not_ret = builder.alloc_not1(self.returned_cond, loc);
+        let not_brk = builder.alloc_not1(self.break_cond, loc);
+        let not_cnt = builder.alloc_not1(self.continue_cond, loc);
+        let a = builder.alloc_and1(not_ret, not_brk, loc);
+        builder.alloc_and1(a, not_cnt, loc)
+    }
+
+    pub fn effective_reach(&self, builder: &mut NetBuilder, loc: Loc) -> ValueId {
+        let lr = self.local_reach(builder, loc);
+        builder.alloc_and1(self.path_cond, lr, loc)
+    }
+
+    pub fn restore_scope(
+        &mut self,
+        builder: &NetBuilder,
+        mut saved_decls: FxMap<String, LocalBinding>,
+        saved_tdefs: FxMap<String, RtlType>,
+    ) {
+        for lb in saved_decls.values_mut() {
+            if let Some(ov) = self.cur_locals.get(&lb.id) {
+                lb.cval = ov.as_packed().and_then(|v| builder.const_cval(v).cloned());
+            }
+        }
+        self.local_decls = saved_decls;
+        self.local_typedefs = saved_tdefs;
+    }
+
+    pub fn is_statically_unreachable(&self, builder: &NetBuilder) -> bool {
+        if let Some(cv) = builder.const_cval(self.path_cond) {
+            if cv.known() && !cv.is_true() {
+                return true;
+            }
+        }
+        for &c in &[self.returned_cond, self.break_cond, self.continue_cond] {
+            if let Some(cv) = builder.const_cval(c) {
+                if cv.known() && cv.is_true() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Projection step from a root `SymbolId` or `LocalId` on an assignment LHS.
+#[derive(Clone, Debug)]
+pub(super) enum LhsStep {
+    StructField(String),
+    PackedConstSlice {
+        lo: u32,
+        width: u32,
+        slice_total_w: u32,
+        rhs_lo: u32,
+    },
+    PackedDynSlice {
+        in_bounds: ValueId,
+        bit_lo: ValueId,
+        slice_w: u32,
+    },
+    PackedIndexedSlice {
+        idx_val: ValueId,
+        idx_signed: bool,
+        bounds: (i128, i128),
+        elem_w: u32,
+        count: u32,
+        ascending: bool,
+    },
+    ArrayElem {
+        idx_val: ValueId,
+        idx_signed: bool,
+        dim: (i128, i128),
+        elem_ty: RtlType,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ResetTarget {
+    Symbol(SymbolId),
+    Member { base: Box<ResetTarget>, field: String },
+    Bit { base: Box<ResetTarget>, index: i128 },
+}
+
+pub(super) enum ConstCasePat {
+    Exact { val: CVal, cw: u32, cs: bool },
+    Wild { val: CVal, wild_mask: Int, cw: u32, cs: bool },
+    Range { lo: CVal, hi: CVal, cw: u32, cs: bool },
+}
+
+impl ConstCasePat {
+    pub(super) fn matches_two_state(&self, sv: u32, dom_w: u32, dom_s: bool) -> bool {
+        match self {
+            ConstCasePat::Exact { val, cw, cs } => {
+                if !val.known() {
+                    return false;
+                }
+                let sv_ext = CVal::new(dom_w, dom_s && *cs, sv as i128).cast(*cw, *cs);
+                sv_ext.bits_v() == val.bits_v()
+            }
+            ConstCasePat::Wild { val, wild_mask, cw, cs } => {
+                let sv_ext = CVal::new(dom_w, dom_s && *cs, sv as i128).cast(*cw, *cs);
+                let keep = wild_mask.not().trunc((*cw).max(1), false);
+                sv_ext.bits_v().and(&keep) == val.bits_v().and(&keep)
+            }
+            ConstCasePat::Range { lo, hi, cw, cs } => {
+                if !lo.known() || !hi.known() {
+                    return false;
+                }
+                let sv_ext = CVal::new(dom_w, dom_s && *cs, sv as i128).cast(*cw, *cs);
+                lo.v <= sv_ext.v && sv_ext.v <= hi.v
+            }
+        }
+    }
+}
+
+pub(super) fn cval_z_mask(cv: &CVal) -> Int {
+    cv.u.and(&cv.bits_v()).trunc(cv.w.max(1), false)
+}
+
+pub(super) fn cval_x_only_mask(cv: &CVal) -> Int {
+    cv.u.and(&cv.bits_v().not()).trunc(cv.w.max(1), false)
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum LhsRoot {
+    Symbol(SymbolId),
+    Local(LocalId, RtlType),
+}
+
+impl<'a> DesignLowerer<'a> {
+    pub(crate) fn lower_procedural_block(&mut self, inst_id: InstanceId, item: &ElabItem) {
+        self.cur_proc_root = Some((item.tree, item.node, inst_id, item.scope_prefix.clone(), item.gen_consts.clone()));
+        self.lower_procedural_block_inner(inst_id, item);
+        self.cur_proc_root = None;
+    }
+
+    fn lower_procedural_block_inner(&mut self, inst_id: InstanceId, item: &ElabItem) {
+        let t = &self.trees[item.tree];
+        let kw = own_first_tok(t, item.node).unwrap_or("");
+        match kw {
+            "initial" | "final" => {}
+            "always_comb" => {
+                let Some(body) = t.children(item.node).find(|&c| t.kind(c) != SyntaxKind::Attribute) else { return };
+                self.run_comb_or_latch_block(inst_id, item, body, ProcKind::AlwaysComb);
+            }
+            "always_latch" => {
+                let Some(body) = t.children(item.node).find(|&c| t.kind(c) != SyntaxKind::Attribute) else { return };
+                self.run_comb_or_latch_block(inst_id, item, body, ProcKind::AlwaysLatch);
+            }
+            "always_ff" => {
+                let Some(timed) = t.child(item.node, SyntaxKind::TimedStmt) else {
+                    self.builder.err(item.loc, "always_ff requires an edge-triggered @(posedge/negedge ...) control");
+                    return;
+                };
+                self.run_clocked_block(inst_id, item, timed, true);
+            }
+            "always" => {
+                let Some(child) = t.children(item.node).find(|&c| t.kind(c) != SyntaxKind::Attribute) else { return };
+                if t.kind(child) != SyntaxKind::TimedStmt {
+                    self.builder.unsup(item.loc, "always block without sensitivity list is not synthesizable");
+                    return;
+                }
+                let Some(tc) = t.child(child, SyntaxKind::TimingControl) else { return };
+                let events: Vec<NodeId> = t.children(tc).filter(|&c| t.kind(c) == SyntaxKind::EventExpr).collect();
+                let is_star = events.is_empty() && t.bare_text(tc).contains('*');
+                let all_level = !events.is_empty()
+                    && events.iter().all(|&ev| {
+                        let inner = t.child(ev, SyntaxKind::EventExpr).unwrap_or(ev);
+                        !has_edge_kw(t, inner)
+                    });
+                if is_star || all_level {
+                    // Verify every signal in explicit sensitivity list `@(a or b)` resolves fail-closed!
+                    for ev in &events {
+                        let inner = t.child(*ev, SyntaxKind::EventExpr).unwrap_or(*ev);
+                        if let Some(sig) = t.children(inner).find(|&c| t.kind(c) != SyntaxKind::Attribute) {
+                            let mut arena = ExprArena::new();
+                            let mut binder = ExprBinder::new(
+                                self.trees,
+                                self.design,
+                                inst_id,
+                                &item.scope_prefix,
+                                &item.gen_consts,
+                                &mut arena,
+                            );
+                            let _ = binder.bind_self(item.tree, sig);
+                            self.flush_expr_diags(binder.diags);
+                        }
+                    }
+                    let Some(body) = t
+                        .children(child)
+                        .find(|&c| !matches!(t.kind(c), SyntaxKind::Attribute | SyntaxKind::TimingControl))
+                    else {
+                        return;
+                    };
+                    self.run_comb_or_latch_block(inst_id, item, body, ProcKind::LegacyComb);
+                } else {
+                    self.run_clocked_block(inst_id, item, child, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn lower_module_immediate_assert(&mut self, inst_id: InstanceId, item: &ElabItem) {
+        let mut ctx = ProcCtx::new(
+            &mut self.builder,
+            inst_id,
+            item.scope_prefix.clone(),
+            item.gen_consts.clone(),
+            ProcKind::AlwaysComb,
+            None,
+            item.loc,
+        );
+        self.exec_stmt(item.tree, item.node, &mut ctx);
+    }
+
+    fn run_comb_or_latch_block(&mut self, inst_id: InstanceId, item: &ElabItem, body: NodeId, kind: ProcKind) {
+        if self.has_embedded_timing_control(item.tree, body) {
+            self.builder.unsup(item.loc, "intra-block timing control ('#', '@', 'wait') is not synthesizable");
+            return;
+        }
+        let mut ctx = ProcCtx::new(
+            &mut self.builder,
+            inst_id,
+            item.scope_prefix.clone(),
+            item.gen_consts.clone(),
+            kind,
+            None,
+            item.loc,
+        );
+        self.exec_stmt(item.tree, body, &mut ctx);
+
+        // Emit combinational or latch drivers for every written bit interval!
+        let mut sidxs: Vec<usize> = ctx.slot_writes.keys().copied().collect();
+        sidxs.sort_unstable();
+        for sidx in sidxs {
+            let sw = &ctx.slot_writes[&sidx];
+            let runs = contiguous_runs(&sw.ever_written);
+            for (lo, hi) in runs {
+                let slice_w = (hi - lo) + 1;
+                let any_incomplete = (lo..=hi).any(|b| !sw.def_written[b as usize]);
+                if kind == ProcKind::AlwaysComb && any_incomplete {
+                    let bits = if slice_w == self.slots[sidx].width {
+                        String::new()
+                    } else if lo == hi {
+                        format!("[{lo}]")
+                    } else {
+                        format!("[{hi}:{lo}]")
+                    };
+                    self.builder.err(
+                        sw.first_loc,
+                        format!(
+                            "inferred latch for '{}{bits}' in always_comb block (not assigned on all paths)",
+                            self.slots[sidx].name
+                        ),
+                    );
+                    continue;
+                }
+                if kind == ProcKind::AlwaysLatch || (kind == ProcKind::LegacyComb && any_incomplete) {
+                    // Create a transparent latch `State` (`clock: None`, `latch_enable: Some(en)`).
+                    let mut en = sw.write_cond[lo as usize];
+                    for b in (lo + 1)..=hi {
+                        en = self.builder.alloc_or1(en, sw.write_cond[b as usize], sw.first_loc);
+                    }
+                    let state_id = StateId(self.builder.states.len() as u32);
+                    let s_signed = lo == 0 && slice_w == self.slots[sidx].width && self.slots[sidx].signed;
+                    let s_four = self.slots[sidx].four_state;
+                    let state_name = if lo == 0 && slice_w == self.slots[sidx].width {
+                        self.slots[sidx].name.clone()
+                    } else {
+                        format!("{}[{hi}:{lo}]", self.slots[sidx].name)
+                    };
+                    let out_val = self.builder.alloc_raw(
+                        slice_w,
+                        s_signed,
+                        s_four,
+                        BuildKind::StateOut(state_id),
+                        Some(state_name.clone()),
+                        sw.first_loc,
+                    );
+                    let data_slice = self.builder.alloc_op(
+                        NetOp::Slice { hi, lo },
+                        vec![sw.next_val],
+                        slice_w,
+                        s_signed,
+                        s_four,
+                        sw.first_loc,
+                    );
+                    let init_cv = self.slots[sidx].init.as_ref().map(|c| c.slice(lo, slice_w, s_signed));
+                    self.builder.states.push(State {
+                        id: state_id,
+                        name: state_name,
+                        width: slice_w,
+                        signed: s_signed,
+                        four_state: s_four,
+                        clock: None,
+                        async_reset: None,
+                        latch_enable: Some(en),
+                        init: init_cv,
+                        next: data_slice,
+                        out: out_val,
+                        loc: sw.first_loc,
+                    });
+                    self.slots[sidx].add_driver(lo, hi, out_val, DriverKind::AlwaysLatch, sw.first_loc);
+                } else {
+                    let s_signed = lo == 0 && slice_w == self.slots[sidx].width && self.slots[sidx].signed;
+                    let s_four = self.slots[sidx].four_state;
+                    let val = self.builder.alloc_op(
+                        NetOp::Slice { hi, lo },
+                        vec![sw.next_val],
+                        slice_w,
+                        s_signed,
+                        s_four,
+                        sw.first_loc,
+                    );
+                    self.slots[sidx].add_driver(lo, hi, val, DriverKind::AlwaysComb, sw.first_loc);
+                }
+            }
+        }
+    }
+
+    fn run_clocked_block(&mut self, inst_id: InstanceId, item: &ElabItem, timed: NodeId, is_always_ff: bool) {
+        let t = &self.trees[item.tree];
+        let Some(tc) = t.child(timed, SyntaxKind::TimingControl) else { return };
+        let Some(body) =
+            t.children(timed).find(|&c| !matches!(t.kind(c), SyntaxKind::Attribute | SyntaxKind::TimingControl))
+        else {
+            return;
+        };
+        if self.has_embedded_timing_control(item.tree, body) {
+            self.builder.unsup(
+                item.loc,
+                "intra-block timing control ('#', '@', 'wait') inside clocked block is not synthesizable",
+            );
+            return;
+        }
+
+        let events: Vec<NodeId> = t.children(tc).filter(|&c| t.kind(c) == SyntaxKind::EventExpr).collect();
+        if events.is_empty() {
+            // Bare `@clk` or `@cb` (e.g. checker `event clk = $inferred_clock` or named clocking block).
+            let mut arena = ExprArena::new();
+            let resolved = {
+                let mut sb = sv_semantic::SvaBinder::new(self.trees, self.design, &mut arena);
+                let out = sb.resolve_timing_control_clock(item.tree, tc, inst_id, &item.scope_prefix, &item.gen_consts);
+                self.flush_expr_diags(sb.diags);
+                out
+            };
+            if let Some(sva_clk) = resolved {
+                let edge = match sva_clk.edge {
+                    sv_semantic::SvaEdge::Posedge => Edge::Posedge,
+                    sv_semantic::SvaEdge::Negedge => Edge::Negedge,
+                    sv_semantic::SvaEdge::AnyEdge => {
+                        self.builder
+                            .err(item.loc, "clocked procedural block event must specify 'posedge' or 'negedge'");
+                        return;
+                    }
+                };
+                if let Some(sig_val) = self.eval_comb_expr(&arena, sva_clk.signal).and_then(|o| o.as_packed()) {
+                    let lsb_sig = extract_lsb_bit0(&mut self.builder, sig_val, item.loc);
+                    let clk = ClockSpec { signal: lsb_sig, edge };
+                    let mut ctx = ProcCtx::new(
+                        &mut self.builder,
+                        inst_id,
+                        item.scope_prefix.clone(),
+                        item.gen_consts.clone(),
+                        ProcKind::Clocked,
+                        Some(clk),
+                        item.loc,
+                    );
+                    self.exec_stmt(item.tree, body, &mut ctx);
+                    self.finalize_clocked_states(&ctx.slot_writes, None, clk);
+                }
+                return;
+            }
+            self.builder.err(item.loc, "missing clock event in sensitivity list");
+            return;
+        }
+        let mut parsed_events: Vec<(Edge, ValueId, Option<ResetTarget>, Loc)> = Vec::new();
+        for ev in events {
+            let inner = t.child(ev, SyntaxKind::EventExpr).unwrap_or(ev);
+            let edge_opt = event_edge(t, inner);
+            let Some(edge) = edge_opt else {
+                // `@(clk)` where `clk` is a checker `event` port or `clocking` block.
+                if parsed_events.is_empty() {
+                    let mut arena = ExprArena::new();
+                    let resolved = {
+                        let mut sb = sv_semantic::SvaBinder::new(self.trees, self.design, &mut arena);
+                        let out = sb.resolve_timing_control_clock(
+                            item.tree,
+                            tc,
+                            inst_id,
+                            &item.scope_prefix,
+                            &item.gen_consts,
+                        );
+                        self.flush_expr_diags(sb.diags);
+                        out
+                    };
+                    if let Some(sva_clk) = resolved {
+                        if let Some(resolved_edge) = match sva_clk.edge {
+                            sv_semantic::SvaEdge::Posedge => Some(Edge::Posedge),
+                            sv_semantic::SvaEdge::Negedge => Some(Edge::Negedge),
+                            sv_semantic::SvaEdge::AnyEdge => None,
+                        } {
+                            if let Some(sig_val) =
+                                self.eval_comb_expr(&arena, sva_clk.signal).and_then(|o| o.as_packed())
+                            {
+                                let lsb_sig = extract_lsb_bit0(&mut self.builder, sig_val, item.loc);
+                                parsed_events.push((resolved_edge, lsb_sig, None, item.loc));
+                                continue;
+                            }
+                            return;
+                        }
+                    }
+                }
+                self.builder.err(item.loc, "clocked procedural block event must specify 'posedge' or 'negedge'");
+                return;
+            };
+            if t.node(inner)
+                .children
+                .iter()
+                .any(|c| matches!(*c, Child::Token(i) if &*t.tokens[i as usize].text == "iff"))
+            {
+                self.builder.unsup(item.loc, "clocking event 'iff' qualifier on procedural block is not supported");
+                return;
+            }
+            let Some(sig_node) = t.children(inner).find(|&c| t.kind(c) != SyntaxKind::Attribute) else {
+                continue;
+            };
+            let mut arena = ExprArena::new();
+            let mut binder =
+                ExprBinder::new(self.trees, self.design, inst_id, &item.scope_prefix, &item.gen_consts, &mut arena);
+            let ev_loc = binder.loc_of(item.tree, inner);
+            let Some(eid) = binder.bind_self(item.tree, sig_node) else {
+                self.flush_expr_diags(binder.diags);
+                return;
+            };
+            self.flush_expr_diags(binder.diags);
+            let root_sym = extract_root_symbol(&arena, eid);
+            let Some(sig_val) = self.eval_comb_expr(&arena, eid).and_then(|o| o.as_packed()) else {
+                return;
+            };
+            let lsb_sig = extract_lsb_bit0(&mut self.builder, sig_val, ev_loc);
+            parsed_events.push((edge, lsb_sig, root_sym, ev_loc));
+        }
+
+        if parsed_events.len() > 2 {
+            self.builder
+                .unsup(item.loc, "clocked procedural block with more than 2 sensitivity events is not synthesizable");
+            return;
+        }
+
+        // Single-event synchronous block: `@(posedge clk)` / `@(negedge clk)`.
+        if parsed_events.len() == 1 {
+            let (edge, clk_sig, _, _) = parsed_events[0];
+            let clk = ClockSpec { signal: clk_sig, edge };
+            let mut ctx = ProcCtx::new(
+                &mut self.builder,
+                inst_id,
+                item.scope_prefix.clone(),
+                item.gen_consts.clone(),
+                ProcKind::Clocked,
+                Some(clk),
+                item.loc,
+            );
+            self.exec_stmt(item.tree, body, &mut ctx);
+            self.finalize_clocked_states(&ctx.slot_writes, None, clk);
+            return;
+        }
+
+        // Two-event async-reset block: `@(posedge clk or posedge/negedge rst) if (rst_cond) ... else ...`
+        // or single async-reset ternary assignment `lhs <= rst_cond ? rst_val : sync_val;`.
+        let _ = is_always_ff;
+        let Some((block_decls, top_if_or_tern)) = unwrap_if_or_async_ternary(t, body) else {
+            self.builder
+                .err(item.loc, "two-event clocked block must have top-level 'if (reset) ... else ...' structure");
+            return;
+        };
+        let (cond_node, branch_action) = match top_if_or_tern {
+            AsyncTop::If(top_if) => {
+                let if_kids: Vec<NodeId> = t.children(top_if).filter(|&c| t.kind(c) != SyntaxKind::Attribute).collect();
+                let Some(&cond_node) = if_kids.first() else { return };
+                let Some(&rst_stmt) = if_kids.get(1) else { return };
+                let clk_stmt_opt = top_if_else_stmt(t, top_if, &if_kids);
+                (cond_node, AsyncBranch::Stmts { rst_stmt, clk_stmt_opt })
+            }
+            AsyncTop::Ternary { lhs, op, cond, rst_val, sync_val, loc_node } => {
+                (cond, AsyncBranch::Ternary { lhs, op, rst_val, sync_val, loc_node })
+            }
+        };
+
+        let mut cond_arena = ExprArena::new();
+        let mut cond_binder =
+            ExprBinder::new(self.trees, self.design, inst_id, &item.scope_prefix, &item.gen_consts, &mut cond_arena);
+        let cond_loc = cond_binder.loc_of(item.tree, cond_node);
+        let Some(cond_eid) = cond_binder.bind_condition(item.tree, cond_node) else {
+            self.flush_expr_diags(cond_binder.diags);
+            return;
+        };
+        self.flush_expr_diags(cond_binder.diags);
+
+        let Some((rst_idx, active_high, sync_clear_eids)) =
+            match_async_reset_or_sync_clear(&cond_arena, cond_eid, &parsed_events)
+        else {
+            self.builder.err(
+                cond_loc,
+                "asynchronous reset 'if' condition does not match sensitivity list signal or edge polarity",
+            );
+            return;
+        };
+        let clk_idx = 1 - rst_idx;
+        let (clk_edge, clk_sig, _, _) = parsed_events[clk_idx];
+        let (_, rst_sig, _, _) = parsed_events[rst_idx];
+        let clk = ClockSpec { signal: clk_sig, edge: clk_edge };
+
+        let rst_asserted = if active_high { rst_sig } else { self.builder.alloc_not1(rst_sig, cond_loc) };
+        let rst_deasserted = self.builder.alloc_not1(rst_asserted, cond_loc);
+
+        // Execute reset branch to gather asynchronous reset values and gate immediate checks.
+        let mut rst_ctx = ProcCtx::new(
+            &mut self.builder,
+            inst_id,
+            item.scope_prefix.clone(),
+            item.gen_consts.clone(),
+            ProcKind::Clocked,
+            Some(clk),
+            cond_loc,
+        );
+        let rst_mem_marks: Vec<usize> = self.builder.memories.iter().map(|m| m.writes.len()).collect();
+        let rst_check_mark = self.builder.checks.len();
+        let rst_assert_mark = self.proc_assert_enables.len();
+        let rst_unrolled_mark = self.proc_unrolled_asserts.len();
+        // The block's own declarations are in scope in both branches.
+        for &d in &block_decls {
+            self.exec_stmt(item.tree, d, &mut rst_ctx);
+        }
+        match branch_action {
+            AsyncBranch::Stmts { rst_stmt, .. } => self.exec_stmt(item.tree, rst_stmt, &mut rst_ctx),
+            AsyncBranch::Ternary { lhs, op, rst_val, loc_node, .. } => {
+                let loc = self.stmt_loc(item.tree, loc_node, &rst_ctx);
+                self.exec_assignment(item.tree, lhs, op, Some(rst_val), &mut rst_ctx, loc);
+            }
+        }
+        for ai in rst_assert_mark..self.proc_assert_enables.len() {
+            let (old_en, aloc) = (self.proc_assert_enables[ai].3, self.proc_assert_enables[ai].2);
+            self.proc_assert_enables[ai].3 = self.builder.alloc_and1(rst_asserted, old_en, aloc);
+        }
+        for ui in rst_unrolled_mark..self.proc_unrolled_asserts.len() {
+            let (old_en, uloc) = (self.proc_unrolled_asserts[ui].reach, self.proc_unrolled_asserts[ui].loc);
+            self.proc_unrolled_asserts[ui].reach = self.builder.alloc_and1(rst_asserted, old_en, uloc);
+        }
+        for (mi, &old_len) in rst_mem_marks.iter().enumerate() {
+            if self.builder.memories[mi].writes.len() > old_len {
+                let wloc = self.builder.memories[mi].writes[old_len].loc;
+                self.builder.memories[mi].writes.truncate(old_len);
+                self.builder.unsup(wloc, "memory write inside asynchronous reset branch is not supported");
+            }
+        }
+        for ci in rst_check_mark..self.builder.checks.len() {
+            let old_en = self.builder.checks[ci].enable;
+            let cloc = self.builder.checks[ci].loc;
+            self.builder.checks[ci].enable = self.builder.alloc_and1(rst_asserted, old_en, cloc);
+        }
+
+        // Execute synchronous `else` branch, guarding memory writes and checks by `rst_deasserted`.
+        let mut sync_ctx = ProcCtx::new(
+            &mut self.builder,
+            inst_id,
+            item.scope_prefix.clone(),
+            item.gen_consts.clone(),
+            ProcKind::Clocked,
+            Some(clk),
+            item.loc,
+        );
+        let mem_write_marks: Vec<usize> = self.builder.memories.iter().map(|m| m.writes.len()).collect();
+        let check_mark = self.builder.checks.len();
+        let assert_mark = self.proc_assert_enables.len();
+        let unrolled_mark = self.proc_unrolled_asserts.len();
+        if sync_clear_eids.is_empty() {
+            match branch_action {
+                AsyncBranch::Stmts { clk_stmt_opt: Some(clk_stmt), .. } => {
+                    for &d in &block_decls {
+                        self.exec_stmt(item.tree, d, &mut sync_ctx);
+                    }
+                    self.exec_stmt(item.tree, clk_stmt, &mut sync_ctx);
+                }
+                AsyncBranch::Stmts { clk_stmt_opt: None, .. } => {}
+                AsyncBranch::Ternary { lhs, op, sync_val, loc_node, .. } => {
+                    for &d in &block_decls {
+                        self.exec_stmt(item.tree, d, &mut sync_ctx);
+                    }
+                    let loc = self.stmt_loc(item.tree, loc_node, &sync_ctx);
+                    self.exec_assignment(item.tree, lhs, op, Some(sync_val), &mut sync_ctx, loc);
+                }
+            }
+        } else {
+            for &d in &block_decls {
+                self.exec_stmt(item.tree, d, &mut sync_ctx);
+            }
+            let mut sync_cond_opt: Option<ValueId> = None;
+            for &seid in &sync_clear_eids {
+                let sloc = cond_arena.get(seid).loc;
+                let Some(pv) = self.lower_in_proc(&cond_arena, seid, &sync_ctx).and_then(|v| v.as_packed()) else {
+                    return;
+                };
+                let bv = self.builder.alloc_bool(pv, sloc);
+                sync_cond_opt = Some(match sync_cond_opt {
+                    None => bv,
+                    Some(acc) => self.builder.alloc_or1(acc, bv, sloc),
+                });
+            }
+            let sync_cond = sync_cond_opt.expect("sync_clear_eids is non-empty");
+            let reach = sync_ctx.effective_reach(&mut self.builder, cond_loc);
+            let then_path = self.builder.alloc_and1(reach, sync_cond, cond_loc);
+            let not_cond = self.builder.alloc_not1(sync_cond, cond_loc);
+            let else_path = self.builder.alloc_and1(reach, not_cond, cond_loc);
+
+            let mut then_ctx = sync_ctx.clone();
+            then_ctx.path_cond = then_path;
+            let mut else_ctx = sync_ctx.clone();
+            else_ctx.path_cond = else_path;
+
+            let has_else = match branch_action {
+                AsyncBranch::Stmts { rst_stmt, clk_stmt_opt } => {
+                    self.exec_stmt(item.tree, rst_stmt, &mut then_ctx);
+                    if let Some(clk_stmt) = clk_stmt_opt {
+                        self.exec_stmt(item.tree, clk_stmt, &mut else_ctx);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                AsyncBranch::Ternary { lhs, op, rst_val, sync_val, loc_node, .. } => {
+                    let loc = self.stmt_loc(item.tree, loc_node, &sync_ctx);
+                    self.exec_assignment(item.tree, lhs, op, Some(rst_val), &mut then_ctx, loc);
+                    self.exec_assignment(item.tree, lhs, op, Some(sync_val), &mut else_ctx, loc);
+                    true
+                }
+            };
+            let saved_path_cond = sync_ctx.path_cond;
+            let mut merged = self.merge_branch_ctxs(
+                sync_cond,
+                then_ctx,
+                else_ctx,
+                has_else,
+                BranchOrigin::If,
+                DecisionModifier::None,
+                cond_loc,
+            );
+            merged.path_cond = saved_path_cond;
+            sync_ctx = merged;
+        }
+        for ai in assert_mark..self.proc_assert_enables.len() {
+            let (old_en, aloc) = (self.proc_assert_enables[ai].3, self.proc_assert_enables[ai].2);
+            self.proc_assert_enables[ai].3 = self.builder.alloc_and1(rst_deasserted, old_en, aloc);
+        }
+        for ui in unrolled_mark..self.proc_unrolled_asserts.len() {
+            let (old_en, uloc) = (self.proc_unrolled_asserts[ui].reach, self.proc_unrolled_asserts[ui].loc);
+            self.proc_unrolled_asserts[ui].reach = self.builder.alloc_and1(rst_deasserted, old_en, uloc);
+        }
+        for (mi, &old_len) in mem_write_marks.iter().enumerate() {
+            let writes_len = self.builder.memories[mi].writes.len();
+            for wi in old_len..writes_len {
+                let old_en = self.builder.memories[mi].writes[wi].enable;
+                let wloc = self.builder.memories[mi].writes[wi].loc;
+                let gated_en = self.builder.alloc_and1(rst_deasserted, old_en, wloc);
+                let two_state_en = coerce_two_state_en(&mut self.builder, gated_en, wloc);
+                self.builder.memories[mi].writes[wi].enable = two_state_en;
+            }
+        }
+        for ci in check_mark..self.builder.checks.len() {
+            let old_en = self.builder.checks[ci].enable;
+            let cloc = self.builder.checks[ci].loc;
+            self.builder.checks[ci].enable = self.builder.alloc_and1(rst_deasserted, old_en, cloc);
+        }
+
+        self.finalize_clocked_states(
+            &sync_ctx.slot_writes,
+            Some((rst_sig, active_high, rst_asserted, &rst_ctx.slot_writes)),
+            clk,
+        );
+    }
+
+    fn finalize_clocked_states(
+        &mut self,
+        sync_writes: &FxMap<usize, SlotWriteState>,
+        async_rst: Option<(ValueId, bool, ValueId, &FxMap<usize, SlotWriteState>)>,
+        clk: ClockSpec,
+    ) {
+        let mut all_sidxs: Vec<usize> = sync_writes.keys().copied().collect();
+        if let Some((_, _, _, rw)) = async_rst {
+            for &k in rw.keys() {
+                if !all_sidxs.contains(&k) {
+                    all_sidxs.push(k);
+                }
+            }
+        }
+        all_sidxs.sort_unstable();
+
+        for sidx in all_sidxs {
+            let w = self.slots[sidx].width as usize;
+            let mut combined_ever = vec![false; w];
+            let mut loc = self.slots[sidx].loc;
+            let mut any_blk = false;
+            let mut any_nba = false;
+            let mut already_mixed_in_single_branch = false;
+            if let Some(sw) = sync_writes.get(&sidx) {
+                loc = sw.first_loc;
+                any_blk |= sw.has_blocking;
+                any_nba |= sw.has_nba;
+                already_mixed_in_single_branch |= sw.has_blocking && sw.has_nba;
+                for (i, &b) in sw.ever_written.iter().enumerate() {
+                    combined_ever[i] |= b;
+                }
+            }
+            if let Some((_, _, _, rw_map)) = async_rst {
+                if let Some(rw) = rw_map.get(&sidx) {
+                    if !sync_writes.contains_key(&sidx) {
+                        loc = rw.first_loc;
+                    }
+                    any_blk |= rw.has_blocking;
+                    any_nba |= rw.has_nba;
+                    already_mixed_in_single_branch |= rw.has_blocking && rw.has_nba;
+                    for (i, &b) in rw.ever_written.iter().enumerate() {
+                        combined_ever[i] |= b;
+                    }
+                }
+            }
+            if any_blk && any_nba && !already_mixed_in_single_branch {
+                self.builder.err(
+                    loc,
+                    format!(
+                        "mixing blocking ('=') and non-blocking ('<=') assignments to '{}' in one clocked block is illegal",
+                        self.slots[sidx].name
+                    ),
+                );
+            }
+
+            // Split runs whenever async-reset presence changes across bits of the same variable!
+            let rst_mask: Vec<bool> = match async_rst {
+                Some((_, _, _, rw_map)) => {
+                    rw_map.get(&sidx).map(|rw| rw.ever_written.clone()).unwrap_or_else(|| vec![false; w])
+                }
+                None => vec![false; w],
+            };
+            let runs = contiguous_runs_with_tag(&combined_ever, &rst_mask);
+            for (lo, hi, has_rst) in runs {
+                let slice_w = (hi - lo) + 1;
+                let s_signed = lo == 0 && slice_w == self.slots[sidx].width && self.slots[sidx].signed;
+                let s_four = self.slots[sidx].four_state;
+                let state_id = StateId(self.builder.states.len() as u32);
+                let state_name = if lo == 0 && slice_w == self.slots[sidx].width {
+                    self.slots[sidx].name.clone()
+                } else {
+                    format!("{}[{hi}:{lo}]", self.slots[sidx].name)
+                };
+                let out_val = self.builder.alloc_raw(
+                    slice_w,
+                    s_signed,
+                    s_four,
+                    BuildKind::StateOut(state_id),
+                    Some(state_name.clone()),
+                    loc,
+                );
+
+                let raw_sync_next = match sync_writes.get(&sidx) {
+                    Some(sw) => self.builder.alloc_op(
+                        NetOp::Slice { hi, lo },
+                        vec![sw.next_val],
+                        slice_w,
+                        s_signed,
+                        s_four,
+                        loc,
+                    ),
+                    None => out_val,
+                };
+
+                let (ar_spec, final_next) = match async_rst {
+                    Some((rst_sig, active_high, _rst_asserted, rw_map)) if has_rst => {
+                        let rw = &rw_map[&sidx];
+                        let rst_val = self.builder.alloc_op(
+                            NetOp::Slice { hi, lo },
+                            vec![rw.next_val],
+                            slice_w,
+                            s_signed,
+                            s_four,
+                            rw.first_loc,
+                        );
+                        (Some(AsyncReset { signal: rst_sig, active_high, value: rst_val }), raw_sync_next)
+                    }
+                    Some((_, _, rst_asserted, _)) => {
+                        // Unreset register inside `else` of `if (rst)`: hold `out_val` when `rst_asserted`!
+                        let held = self.builder.alloc_op(
+                            NetOp::Mux,
+                            vec![rst_asserted, out_val, raw_sync_next],
+                            slice_w,
+                            s_signed,
+                            s_four,
+                            loc,
+                        );
+                        (None, held)
+                    }
+                    None => (None, raw_sync_next),
+                };
+
+                let init_cv = self.slots[sidx].init.as_ref().map(|c| c.slice(lo, slice_w, s_signed));
+                self.builder.states.push(State {
+                    id: state_id,
+                    name: state_name,
+                    width: slice_w,
+                    signed: s_signed,
+                    four_state: s_four,
+                    clock: Some(clk),
+                    async_reset: ar_spec,
+                    latch_enable: None,
+                    init: init_cv,
+                    next: final_next,
+                    out: out_val,
+                    loc,
+                });
+                self.slots[sidx].add_driver(lo, hi, out_val, DriverKind::AlwaysFf, loc);
+            }
+        }
+    }
+
+    pub(crate) fn read_symbol_current_in_proc(&mut self, slot: &ObjSlot, ctx: &ProcCtx, loc: Loc) -> ObjVal {
+        match slot {
+            ObjSlot::Packed(sidx) => {
+                let v = ctx.slot_writes.get(sidx).map_or(self.slot_placeholders[*sidx], |sw| sw.cur_val);
+                ObjVal::Packed(v)
+            }
+            ObjSlot::Const(cv, four) => ObjVal::Packed(self.builder.alloc_const(cv.clone(), *four, loc)),
+            ObjSlot::Struct(fields) => ObjVal::Struct(
+                fields.iter().map(|(n, fs)| (n.clone(), self.read_symbol_current_in_proc(fs, ctx, loc))).collect(),
+            ),
+            ObjSlot::Elems { left, right, elems } => ObjVal::Elems {
+                left: *left,
+                right: *right,
+                elems: elems.iter().map(|es| self.read_symbol_current_in_proc(es, ctx, loc)).collect(),
+            },
+            ObjSlot::Memory(mid) => ObjVal::Memory(*mid),
+        }
+    }
+
+    pub(crate) fn make_proc_binder<'b>(&'b self, ctx: &'b ProcCtx, arena: &'b mut ExprArena) -> ExprBinder<'b> {
+        let mut binder =
+            ExprBinder::new(self.trees, self.design, ctx.inst_id, &ctx.scope_prefix, &ctx.gen_consts, arena);
+        binder.locals = ctx.local_decls.clone();
+        binder.local_typedefs = ctx.local_typedefs.clone();
+        binder
+    }
+
+    pub(crate) fn bind_in_proc(
+        &mut self,
+        tree_idx: usize,
+        node: NodeId,
+        ctx: &ProcCtx,
+        arena: &mut ExprArena,
+        as_cond: bool,
+    ) -> Option<ExprId> {
+        let mut binder = self.make_proc_binder(ctx, arena);
+        let res = if as_cond { binder.bind_condition(tree_idx, node) } else { binder.bind_self(tree_idx, node) };
+        self.flush_expr_diags(binder.diags);
+        res
+    }
+
+    pub(crate) fn lower_in_proc(&mut self, arena: &ExprArena, eid: ExprId, ctx: &ProcCtx) -> Option<ObjVal> {
+        let sym_slots = std::rc::Rc::clone(&self.sym_slots);
+        let placeholders = std::rc::Rc::clone(&self.slot_placeholders);
+        let config = self.config;
+        let mut builder = std::mem::replace(&mut self.builder, NetBuilder::new(String::new(), Vec::new()));
+        let mut lowerer = ExprLowerer {
+            arena,
+            config,
+            active_clock: ctx.active_clock,
+            sym_slots: &sym_slots,
+            slot_placeholders: &placeholders,
+            cur_syms: &ctx.cur_syms,
+            cur_locals: &ctx.cur_locals,
+            inliner: self,
+        };
+        let res = lowerer.lower_any(&mut builder, eid);
+        self.builder = builder;
+        res
+    }
+
+    pub(crate) fn eval_proc_cond(&mut self, tree_idx: usize, node: NodeId, ctx: &ProcCtx) -> Option<ValueId> {
+        let mut arena = ExprArena::new();
+        let eid = self.bind_in_proc(tree_idx, node, ctx, &mut arena, true)?;
+        let loc = arena.get(eid).loc;
+        let pv = self.lower_in_proc(&arena, eid, ctx)?.as_packed()?;
+        Some(self.builder.alloc_bool(pv, loc))
+    }
+
+    pub(crate) fn stmt_loc(&mut self, tree_idx: usize, node: NodeId, ctx: &ProcCtx) -> Loc {
+        let mut arena = ExprArena::new();
+        let mut binder = self.make_proc_binder(ctx, &mut arena);
+        binder.loc_of(tree_idx, node)
+    }
+
+    pub(crate) fn has_embedded_timing_control(&self, tree_idx: usize, root: NodeId) -> bool {
+        let t = &self.trees[tree_idx];
+        for n in subtree_preorder(t, root) {
+            if matches!(
+                t.kind(n),
+                SyntaxKind::TimedStmt | SyntaxKind::WaitStmt | SyntaxKind::TimedExpr | SyntaxKind::EventTrigger
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// A call of a system task that only reports or controls the simulator, so it leaves no
+/// trace in a netlist: `$display("...")`, `$error`, `$finish`.
+pub(crate) fn is_report_task_call(t: &Tree, expr: NodeId) -> bool {
+    let name_node = match t.kind(expr) {
+        SyntaxKind::CallExpr => t.child(expr, SyntaxKind::NameExpr),
+        SyntaxKind::NameExpr => Some(expr),
+        _ => None,
+    };
+    let Some(name_node) = name_node else { return false };
+    matches!(
+        t.bare_text(name_node).trim(),
+        "$display"
+            | "$displayb"
+            | "$displayh"
+            | "$displayo"
+            | "$write"
+            | "$writeb"
+            | "$writeh"
+            | "$writeo"
+            | "$strobe"
+            | "$monitor"
+            | "$monitoron"
+            | "$monitoroff"
+            | "$info"
+            | "$warning"
+            | "$error"
+            | "$fatal"
+            | "$finish"
+            | "$stop"
+            | "$fflush"
+            | "$timeformat"
+            | "$printtimescale"
+            | "$dumpfile"
+            | "$dumpvars"
+            | "$dumpon"
+            | "$dumpoff"
+            | "$dumpall"
+            | "$dumpflush"
+            | "$dumplimit"
+            | "$asserton"
+            | "$assertoff"
+            | "$assertkill"
+            | "$assertcontrol"
+    )
+}
+
+pub(crate) fn own_toks(t: &Tree, node: NodeId) -> Vec<&str> {
+    t.node(node)
+        .children
+        .iter()
+        .filter_map(|c| match *c {
+            Child::Token(i) if !t.tokens[i as usize].kind.is_trivia() => Some(&*t.tokens[i as usize].text),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn extract_decision_modifier(t: &Tree, stmt: NodeId) -> DecisionModifier {
+    extract_decision_modifier_from_toks(&own_toks(t, stmt))
+}
+
+pub(super) fn extract_decision_modifier_from_toks(toks: &[&str]) -> DecisionModifier {
+    for &tok in toks {
+        match tok {
+            "unique" => return DecisionModifier::Unique,
+            "unique0" => return DecisionModifier::Unique0,
+            "priority" => return DecisionModifier::Priority,
+            _ => {}
+        }
+    }
+    DecisionModifier::None
+}
+
+pub(super) fn contiguous_runs(mask: &[bool]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < mask.len() {
+        if !mask[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i + 1 < mask.len() && mask[i + 1] {
+            i += 1;
+        }
+        out.push((start as u32, i as u32));
+        i += 1;
+    }
+    out
+}
+
+pub(super) fn contiguous_runs_with_tag(mask: &[bool], tag: &[bool]) -> Vec<(u32, u32, bool)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < mask.len() {
+        if !mask[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let t = tag[i];
+        while i + 1 < mask.len() && mask[i + 1] && tag[i + 1] == t {
+            i += 1;
+        }
+        out.push((start as u32, i as u32, t));
+        i += 1;
+    }
+    out
+}
+
+pub(crate) fn is_assign_op(op: &str) -> bool {
+    matches!(op, "=" | "<=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "<<<=" | ">>>=")
+}
+
+pub(crate) fn extract_stmt_label(t: &Tree, stmt: NodeId) -> Option<String> {
+    t.child(stmt, SyntaxKind::StmtLabel)
+        .map(|l| t.bare_text(l).trim_end_matches(':').trim().to_string())
+        .filter(|s| !s.is_empty())
+}

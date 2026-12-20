@@ -1,11 +1,10 @@
-// =============================================================================
-// sv/base/context.hpp — Per-Session Compiler Context (Zero Mutable Globals)
-// =============================================================================
-//
-// `sv::Context` owns the session-scoped `Arena` and `DiagnosticBag` so every
-// `svlang/c++` library remains thread-isolated, re-entrant, and ABI-ready with
-// zero process-global mutable singletons.
-// =============================================================================
+/// @file
+/// @brief Per-Session Compiler Context (Zero Mutable Globals)
+///
+///
+/// `sv::Context` owns the session-scoped `Arena` and `DiagnosticBag` so every
+/// `svlang/c++` library remains thread-isolated, re-entrant, and ABI-ready with
+/// zero process-global mutable singletons.
 
 #pragma once
 
@@ -19,19 +18,26 @@ namespace sv {
 /// Per-compilation session container owning an `Arena` and `DiagnosticBag`.
 class Context {
  public:
+  /// Constructs a `Context` instance.
   explicit Context(size_t arena_chunk_bytes = Arena::kDefaultChunkBytes) noexcept
       : arena_(arena_chunk_bytes) {}
 
   Context(const Context&) = delete;
   Context& operator=(const Context&) = delete;
+  /// Default constructor for `Context`.
   Context(Context&&) noexcept = default;
+  /// Overloaded `=` operator.
   Context& operator=(Context&&) noexcept = default;
   ~Context() = default;
 
+  /// Get arena.
   [[nodiscard]] Arena& GetArena() noexcept { return arena_; }
+  /// Get arena.
   [[nodiscard]] const Arena& GetArena() const noexcept { return arena_; }
 
+  /// Diagnostics.
   [[nodiscard]] DiagnosticBag& Diagnostics() noexcept { return diagnostics_; }
+  /// Diagnostics.
   [[nodiscard]] const DiagnosticBag& Diagnostics() const noexcept { return diagnostics_; }
 
   /// Resets the arena cursors and clears collected diagnostics for reuse.

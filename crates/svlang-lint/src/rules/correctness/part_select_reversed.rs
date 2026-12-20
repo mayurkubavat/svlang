@@ -1,5 +1,5 @@
 //! RTL-DAT-006 (PartSelectReversed): Detects reversed or inverted part-select
-//! slicing on vectors (e.g. vec[0:7] on logic [7:0] vec).
+//! slicing on vectors (e.g. `vec[0:7]` on `logic [7:0] vec`).
 
 use crate::support::literal_values::int_value;
 use crate::syntax::Cst;

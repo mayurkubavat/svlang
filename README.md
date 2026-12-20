@@ -7,12 +7,12 @@
 [![Open VSX](https://img.shields.io/open-vsx/v/svlang/svlang?label=Open%20VSX)](https://open-vsx.org/extension/svlang/svlang)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Pure-Rust **IEEE 1800-2023 SystemVerilog** and **IEEE 1800.2 UVM** compiler SDK, word-level RTL/SVA netlist lowerer, 475-rule static linter, and Language Server (`svlang`). Self-contained with zero C++ build or runtime dependencies.
+Pure-Rust **IEEE 1800-2023 SystemVerilog** and **IEEE 1800.2 UVM** compiler SDK, word-level RTL/SVA netlist lowerer, 478-rule static linter, and Language Server (`svlang`). Self-contained with zero C++ build or runtime dependencies.
 
 - **IDE Extension ([`svlang.svlang`](editors/vscode/README.md))**: VS Code, Cursor & Antigravity — compiler-backed semantic highlighting, `` `ifdef `` dimming, RTL hierarchy & signal driver/load tracing, live syntax/semantic checks (`CMP-ERR-001`), and on-demand or on-save static linting with one-click quick fixes.
-- **Unified CLI ([`svlang-cli`](crates/svlang-cli/README.md))**: one native `svlang` binary for `check`, `lint`, `lsp`, `filelist`, `map`, `hier`, `cst`, `netlist`, `btor2`, `aiger`, and `yosys`.
+- **Unified CLI ([`svlang-cli`](crates/svlang-cli/README.md))**: one native `svlang` binary for `check`, `lint`, `lsp`, `filelist`, `map`, `hier`, `cst`, `netlist`, `btor2`, `aiger`, `yosys`, `stages`, and `tia`.
 - **Compiler & Netlist SDK ([`svlang`](crates/svlang/README.md) / [`pysvlang`](crates/svlang-py/README.md))**: simulator filelists, preprocessing, lossless CSTs, elaboration, IEEE 1800 §11.6/§11.8 expression typing, SVA automata, and word-level RTL netlists from Rust or Python.
-- **Multi-Domain C++23 & Frozen C11/Arrow SDK ([`svlang-sdk`](sdk/README.md))**: zero-dependency C++23 (`-fno-exceptions -fno-rtti`) hardware compiler spine unifying SystemVerilog 1800-2023, UPF 3.1, SystemC 3.0/TLM-2.0, SDC, and SystemRDL 2.0/IP-XACT over one `EntityId` graph with OpenUSD-style overlays, `.svdb` v2 snapshots, native MCP 2026-07-28, and a frozen 39-symbol C11/Apache Arrow ABI with C++23, Python, Safe Rust, and TypeScript bindings.
+- **Multi-Domain C++23 & Frozen C11/Arrow SDK ([`svlang-sdk`](sdk/README.md))**: zero-dependency C++23 (`-fno-exceptions -fno-rtti`) hardware compiler spine unifying SystemVerilog 1800-2023, UPF 3.1, SystemC 3.0/TLM-2.0, SDC, and SystemRDL 2.0/IP-XACT over one `EntityId` graph with OpenUSD-style overlays, `.svdb` v2 snapshots, native MCP 2026-07-28, and a frozen 49-symbol C11/Apache Arrow ABI (v1.2) with C++23, Python, Safe Rust, and TypeScript bindings.
 
 ---
 
@@ -95,12 +95,12 @@ See [`crates/svlang/README.md`](crates/svlang/README.md), [`crates/svlang/exampl
 
 ## Lint Rule Taxonomy (`DOM-GRP-NNN`)
 
-`svlang lint` organizes **475 rules and sub-rules** across **5 top-level EDA domains**, **34 3-letter groups**, and **18 categories** using a strict **`DOM-GRP-NNN`** (`3-3-3`) signature scheme:
+`svlang lint` organizes **478 rules and sub-rules** across **5 top-level EDA domains**, **34 3-letter groups**, and **18 categories** using a strict **`DOM-GRP-NNN`** (`3-3-3`) signature scheme:
 
 | Domain | Selector | Groups (`DOM-GRP`) | Rules | Focus |
 | :--- | :--- | :--- | ---: | :--- |
 | **Compiler** | `CMP-*` | `CMP-ERR` | 2 | Preprocessor, parser, elaboration, and IEEE 1800 type diagnostics |
-| **RTL Design** | `RTL-*` | `RTL-SYN`, `RTL-FSM`, `RTL-CDC`, `RTL-DAT` | 17 | Synthesizable RTL, resets, latches, FSM deadlocks/reachability, CDC, X-optimism & width hazards |
+| **RTL Design** | `RTL-*` | `RTL-SYN`, `RTL-FSM`, `RTL-CDC`, `RTL-DAT` | 20 | Synthesizable RTL, resets, latches, FSM deadlocks/reachability, CDC, X-optimism, 4-state/2-state & width hazards |
 | **SystemVerilog** | `SVL-*` | `SVL-COR`, `SVL-TYP`, `SVL-OOP`, `SVL-CON`, `SVL-RND`, `SVL-COV`, `SVL-PRF`, `SVL-DED`, `SVL-MNT`, `SVL-WVR`, `SVL-PRT`, `SVL-DPI`, `SVL-SEC`, `SVL-DEP`, `SVL-STY`, `SVL-NAM` | 296 | Language correctness, OOP, concurrency/races, solver constraints, coverage, performance, dead code, smells, DPI-C, security, style & naming |
 | **Assertions & Formal** | `SVA-*` | `SVA-PRP`, `SVA-FPV` | 21 | Concurrent/immediate SVA clocks, resets, action blocks, vacuity, and pre-FPV formal readiness (`--preset formal-ready`) |
 | **IEEE 1800.2 UVM** | `UVM-*` | `UVM-FAC`, `UVM-PHS`, `UVM-OBJ`, `UVM-CFG`, `UVM-SEQ`, `UVM-TLM`, `UVM-CMP`, `UVM-RAL`, `UVM-DEP`, `UVM-PRT`, `UVM-NAM` | 139 | Factory, phasing, inter-procedural objection CFG, `uvm_config_db`, sequences, TLM/scoreboards, component roles, RAL register maps & UVM naming |
@@ -123,7 +123,7 @@ See [`crates/svlang/README.md`](crates/svlang/README.md), [`crates/svlang/exampl
 | Semantic & SVA | [`sv-checks`](crates/sv-checks/), [`sv-expr`](crates/sv-expr/), [`sv-sva`](crates/sv-sva/), [`sv-semantic`](crates/sv-semantic/) | Clause-by-clause semantic checks, 4-state constant eval, elaboration, IEEE 1800 §11.6/§11.8 expression typing, and bound SVA trees |
 | RTL Lowering | [`sv-netlist`](crates/sv-netlist/), [`sv-btor2`](crates/sv-btor2/), [`sv-aiger`](crates/sv-aiger/), [`sv-yosys`](crates/sv-yosys/) | Word-level RTL & SVA NFA/DFA lowering, memory blasting, Btor2, AIGER, and Yosys JSON backends |
 | Umbrella & Bindings | [`svlang`](crates/svlang/), [`pysvlang`](crates/svlang-py/), [`svlang-wasm`](crates/svlang-wasm/) | Unified Rust `Driver`/`Compilation` API, Python wheels, and WebAssembly playground |
-| Model, Lint, LSP & CLI | [`svlang-model`](crates/svlang-model/), [`svlang-lint`](crates/svlang-lint/), [`svlang-lsp`](crates/svlang-lsp/), [`svlang-cli`](crates/svlang-cli/) | Owned SV/UVM/RAL model, parallel 475-rule linter & autofix engine, LSP server, and unified `svlang` CLI |
+| Model, Lint, LSP & CLI | [`svlang-model`](crates/svlang-model/), [`svlang-lint`](crates/svlang-lint/), [`svlang-lsp`](crates/svlang-lsp/), [`svlang-cli`](crates/svlang-cli/) | Owned SV/UVM/RAL model, parallel 478-rule linter & autofix engine, LSP server, and unified `svlang` CLI |
 
 ### Conformance & Verification Gates
 
@@ -143,7 +143,7 @@ python3 python/tests/test_python_rules.py          # Python rule SDK tests
 
 ## Documentation & CI Integration
 
-- **Documentation Index**: [docs/README.md](docs/README.md) ([Architecture](docs/architecture/rust.md), [Linter Guide](docs/guide/svlang-lint.md), [Project Config](docs/guide/project_config.md), [Python Rule SDK](docs/guide/python_rule_sdk.md), [VS Code Extension](editors/vscode/README.md)).
+- **Documentation Portal**: [docs/README.md](docs/README.md) — Diátaxis documentation site configured in [`zensical.toml`](zensical.toml) (`zensical serve` / `zensical build --strict`), covering [Tutorials](docs/tutorials/01-cli-quickstart.md), [User Guides](docs/guide/svlang-lint.md), [Project Manifests](docs/guide/project_manifest.md), [Architecture](docs/architecture/rust.md), [CLI Reference](docs/reference/cli.md), and [API Portals](docs/api/index.md).
 - **GitHub Action & pre-commit**: Use [`action.yml`](action.yml) for PR changed-line gating + SARIF upload and [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml) for local commit hooks; see [CI, pre-commit and editor](docs/guide/svlang-lint.md#ci-pre-commit-and-editor).
 - **Design Walkthrough**: [Building svlang: A Pure-Rust SystemVerilog Front End for DV, Formal and AI Tools](https://dvhandbook.blogspot.com/2026/11/building-svlang-pure-rust-systemverilog.html) on [Architecture & Design Verification](https://dvhandbook.blogspot.com/).
 

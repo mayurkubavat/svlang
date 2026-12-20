@@ -1,3 +1,9 @@
+/// @file
+/// @brief Style, deprecated-construct, security, DPI, and safety lint rules (`SVL-STY-*`,
+/// `SVL-SEC-*`, `SVL-DPI-*`).
+///
+/// Invariant: safe `--fix` rewrites preserve SystemVerilog simulation behavior.
+
 // =============================================================================
 // rules_style_security.cpp — Canonical Style, Deprecated, Naming, Security, DPI,
 //                       Portability, Safety & Antipattern Rules (52 rules)
@@ -35,33 +41,6 @@ std::string ToLowerAscii(std::string_view s) {
     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   }
   return out;
-}
-
-std::string_view TrimLeft(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) {
-    ++i;
-  }
-  return s.substr(i);
-}
-
-std::string_view Trim(std::string_view s) noexcept {
-  s = TrimLeft(s);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string ReadIdentAt(std::string_view s, size_t pos) {
-  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) {
-    ++pos;
-  }
-  const size_t start = pos;
-  while (pos < s.size() && IsIdentChar(s[pos])) {
-    ++pos;
-  }
-  return std::string(s.substr(start, pos - start));
 }
 
 bool IsUpperSnake(std::string_view s) noexcept {
@@ -528,7 +507,7 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
     for (size_t i = 0; i < raw_lines.size(); ++i) {
       const std::string_view t = Trim(raw_lines[i].first);
       if (StartsWith(t, "`undef ")) {
-        const std::string uname = ReadIdentAt(t, 7);
+        const std::string uname = ReadIdent(t, 7);
         seen_macros.erase(uname);
         continue;
       }
@@ -716,7 +695,7 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
                                                        : std::string_view::npos;
       if (eq != std::string_view::npos && q1 != std::string_view::npos &&
           q2 != std::string_view::npos && q1 < pos + 40) {
-        const std::string lhs = ReadIdentAt(prefix, 0);
+        const std::string lhs = ReadIdent(prefix, 0);
         const std::string_view arg_name = masked_keep_strings.substr(q1 + 1, q2 - q1 - 1);
         if (!lhs.empty() && !arg_name.empty() && lhs != arg_name) {
           const auto [ln, col] = ctx.LineCol(q1);
@@ -791,7 +770,7 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
                 stack.emplace_back(std::string(close_kw), nm);
               }
             } else {
-              const std::string nm = ReadIdentAt(after, 0);
+              const std::string nm = ReadIdent(after, 0);
               if (!nm.empty()) {
                 stack.emplace_back(std::string(close_kw), nm);
               }
@@ -813,7 +792,7 @@ void CheckNamingAndStyleRules(LintContext& ctx, std::string_view masked,
             while (got_start < t.size() && (t[got_start] == ' ' || t[got_start] == '\t')) {
               ++got_start;
             }
-            const std::string got = ReadIdentAt(t, got_start);
+            const std::string got = ReadIdent(t, got_start);
             if (!got.empty() && got != expected) {
               const size_t abs_got = masked_lines[i].second +
                                      static_cast<size_t>(t.data() - masked_lines[i].first.data()) +

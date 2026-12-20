@@ -1,3 +1,9 @@
+/// @file
+/// @brief Merged multi-domain viewport projection combining `DesignGraph`, overlays, and
+/// `CausalTrace`.
+///
+/// Invariant: honors `budget_bytes`, pagination cursors, and `CancellationToken`.
+
 #include "sv/views/merging_view.hpp"
 
 #include <algorithm>
@@ -15,6 +21,7 @@
 #include "sv/base/error.hpp"
 #include "sv/base/format.hpp"
 #include "sv/base/ids.hpp"
+#include "sv/base/json.hpp"
 #include "sv/db/svdb.hpp"
 #include "sv/spine/canonical_path.hpp"
 #include "sv/spine/design_graph.hpp"
@@ -25,42 +32,7 @@ namespace sv::views {
 namespace {
 
 void AppendEscapedJsonString(std::string& out, std::string_view s) {
-  out.push_back('"');
-  for (const char ch : s) {
-    const auto u = static_cast<unsigned char>(ch);
-    switch (ch) {
-      case '"':
-        out.append("\\\"");
-        break;
-      case '\\':
-        out.append("\\\\");
-        break;
-      case '\b':
-        out.append("\\b");
-        break;
-      case '\f':
-        out.append("\\f");
-        break;
-      case '\n':
-        out.append("\\n");
-        break;
-      case '\r':
-        out.append("\\r");
-        break;
-      case '\t':
-        out.append("\\t");
-        break;
-      default:
-        if (u < 0x20u) {
-          out.append("\\u00");
-          out.append(sv::FormatHex2(u));
-        } else {
-          out.push_back(ch);
-        }
-        break;
-    }
-  }
-  out.push_back('"');
+  sv::base::AppendEscapedJson(out, s);
 }
 
 void AppendOptString(std::string& out, const std::optional<std::string>& opt) {

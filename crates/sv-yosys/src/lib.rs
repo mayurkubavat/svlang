@@ -1,8 +1,33 @@
 //! A svlang [`Netlist`] written in the JSON netlist format of
 //! [Yosys](https://yosyshq.net/yosys/) (`read_json` / `write_json`), using
-//! Yosys's own word-level cells (`$add`, `$mux`, `$dff`, ...). Yosys can then
-//! synthesize it, prove it equivalent to another netlist, draw it, or hand it
-//! to SymbiYosys.
+//! Yosys word-level RTLIL cells (`$add`, `$mux`, `$dff`, ...).
+//!
+//! # Architecture & Dataflow
+//!
+//! ```text
+//! sv_netlist::Netlist
+//!        │  Writer::value   (combinational cells, wiring, sampled-value chains)
+//!        │  Writer::registers ($dff / $adff / $aldff / $dlatch / $adlatch)
+//!        │  Writer::histories (clocked $dff / $dffe stages for $past / $rose / ...)
+//!        │  Writer::checks   ($assert / $assume / $cover, or clocked $check)
+//!        ▼
+//! Flat Yosys JSON module (ports, cells, netnames)
+//! ```
+//!
+//! # Invariants
+//!
+//! - Netlist values are visited in topological order (`0..nl.values.len()`), so
+//!   every combinational operand has its wire bits allocated before use.
+//! - Bit indices `0` and `1` are reserved by Yosys for constants; fresh wire
+//!   bits start at `2`.
+//! - Slices, concatenations, and sign/zero extensions emit pure wire aliasing
+//!   with zero cells.
+//! - Uncompiled concurrent assumptions (`assume property` / `restrict property`)
+//!   are rejected with [`Fail::Unsupported`] when [`Options::checks`] is enabled
+//!   so the emitted formal model is never silently weaker than the RTL.
+//! - Memories must be expanded into registers first
+//!   ([`LowerConfig::blast_memories_up_to`](sv_netlist::LowerConfig::blast_memories_up_to));
+//!   anything that cannot be represented with exact semantics returns [`Fail`].
 //!
 //! ```
 //! use sv_netlist::{lower_trees, LowerConfig};
@@ -19,36 +44,14 @@
 //! assert!(model.json.contains("\"$dff\""));
 //! // yosys -p 'read_json cnt.json; synth; stat'
 //! ```
-//!
-//! The netlist is flat, so the file holds one module, named after the top
-//! module, with the top module's ports. What is written:
-//!
-//! - every operator as the Yosys cell of the same meaning; slices,
-//!   concatenations and extensions are wiring and make no cell;
-//! - a register as `$dff`, with an asynchronous reset `$adff` (constant reset
-//!   value) or `$aldff` (any value), a latch as `$dlatch` or `$adlatch`; an
-//!   initial value is the `init` attribute of the register's wire;
-//! - `$past` and the other sampled-value functions as registers on their clock;
-//! - `(* anyconst *)` as `$anyconst`, `(* anyseq *)`, cut points and black-box
-//!   outputs as `$anyseq`; an undriven bit is left undriven, and an X or Z
-//!   constant bit is the constant `x` or `z`;
-//! - a check as a `$assert`, `$assume` or `$cover` cell, named by its label;
-//!   concurrent properties through the checks `Netlist::compile_properties`
-//!   made; the others, and liveness obligations (`s_eventually`), are left out
-//!   and [`Model::notes`] says how many;
-//! - registers and the design's named signals as wires under their
-//!   hierarchical names (`top.u0.count`), and the source location of each
-//!   cell as its `src` attribute.
-//!
-//! Memories must be expanded into registers first
-//! ([`LowerConfig::blast_memories_up_to`](sv_netlist::LowerConfig)). Anything
-//! that cannot be written with its exact meaning is a [`Fail`].
+
+#![warn(missing_docs)]
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use sv_netlist::{CheckKind, ClockSpec, Edge, FreeKind, NetOp, Netlist, ValueId, ValueKind};
-use sv_semantic::{BitState, CVal, Loc, SampledKind};
+use sv_semantic::{BitState, CVal, Loc, PropKind, SampledKind};
 
 /// Why a netlist could not be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +124,8 @@ enum Param {
     Int(u32),
     /// A bit string, most significant bit first.
     Bits(String),
+    /// A string-valued Yosys cell parameter (encoded as a JSON string).
+    Str(&'static str),
 }
 
 struct Cell {
@@ -319,6 +324,7 @@ impl<'n> Writer<'n> {
         count
     }
 
+    /// Lowers a combinational [`NetOp`] node to Yosys cells or pure wire slicing.
     fn netop(&mut self, op: &NetOp, ids: &[ValueId], w: u32, loc: Loc) -> Result<Bits, Fail> {
         use NetOp::*;
         let a: Vec<Bits> = ids.iter().map(|&i| self.get(i)).collect();
@@ -335,11 +341,16 @@ impl<'n> Writer<'n> {
                 let ValueKind::Const(c) = &self.nl.value(ids[1]).kind else {
                     return unsupported("non-constant power");
                 };
-                if !c.known() || c.i() < 0 || c.i() > 4096 {
+                let exp = if !c.known() || c.v.is_neg() || c.v.active_bits() > 13 {
+                    None
+                } else {
+                    c.v.to_i128().filter(|&e| (0..=4096).contains(&e))
+                };
+                let Some(exp) = exp else {
                     return unsupported("power with a negative, unknown or large exponent");
-                }
+                };
                 let mut r = number(1, w);
-                for _ in 0..c.i() {
+                for _ in 0..exp {
                     r = self.binary("$mul", r, arg(0), false, w, loc);
                 }
                 r
@@ -465,6 +476,30 @@ impl<'n> Writer<'n> {
         })
     }
 
+    /// Returns the full declared bit width of `signal` when present in the netlist's
+    /// traces, states, or top-level ports.
+    fn parent_signal_width(&self, signal: &str) -> Option<u32> {
+        let nl = self.nl;
+        nl.traces
+            .iter()
+            .find(|t| t.name == signal)
+            .map(|t| t.width)
+            .or_else(|| nl.states.iter().find(|s| s.name == signal).map(|s| s.width))
+            .or_else(|| {
+                nl.inputs
+                    .iter()
+                    .find(|p| p.name == signal || format!("{}.{}", nl.top, p.name) == signal)
+                    .map(|p| p.width)
+            })
+            .or_else(|| {
+                nl.outputs
+                    .iter()
+                    .find(|p| p.name == signal || format!("{}.{}", nl.top, p.name) == signal)
+                    .map(|p| p.width)
+            })
+    }
+
+    /// Lowers one DAG value node to its wire bits (allocating cells as needed).
     fn value(&mut self, id: ValueId) -> Result<Bits, Fail> {
         let nl = self.nl;
         let v = nl.value(id);
@@ -474,8 +509,10 @@ impl<'n> Writer<'n> {
             ValueKind::Const(c) => const_bits(c, w),
             ValueKind::Undriven(i) => {
                 let u = &nl.undriven[*i];
-                let whole =
-                    u.lo == 0 && u.hi + 1 == w && nl.undriven.iter().filter(|x| x.signal == u.signal).count() == 1;
+                let parent_w = self.parent_signal_width(&u.signal);
+                let whole = u.lo == 0
+                    && parent_w.is_none_or(|pw| u.hi + 1 == pw)
+                    && nl.undriven.iter().filter(|x| x.signal == u.signal).count() == 1;
                 let base = if whole { u.signal.clone() } else { format!("{}[{}:{}]", u.signal, u.hi, u.lo) };
                 let ty = match u.free {
                     FreeKind::AnyConst => Some("$anyconst"),
@@ -509,6 +546,7 @@ impl<'n> Writer<'n> {
         (self.get(c.signal), Param::Int((c.edge == Edge::Posedge).into()))
     }
 
+    /// Emits sequential state cells (`$dff`, `$adff`, `$aldff`, `$dlatch`, `$adlatch`).
     fn registers(&mut self) -> Result<(), Fail> {
         let nl = self.nl;
         for st in &nl.states {
@@ -581,6 +619,7 @@ impl<'n> Writer<'n> {
         Ok(())
     }
 
+    /// Materializes delayed-value history registers queued during [`Self::sampled`].
     fn histories(&mut self) {
         for h in std::mem::take(&mut self.history) {
             let d = match h.d {
@@ -607,7 +646,11 @@ impl<'n> Writer<'n> {
         }
     }
 
-    fn checks(&mut self) {
+    /// Emits formal check cells (`$assert`/`$assume`/`$cover` in single-clock designs,
+    /// or edge-triggered `$check` cells when multiple clocks or edge polarities coexist).
+    /// Rejects uncompiled concurrent assumptions (`assume`/`restrict property`) when
+    /// [`Options::checks`] is enabled.
+    fn checks(&mut self) -> Result<(), Fail> {
         let nl = self.nl;
         let live = nl.liveness.len();
         if live > 0 {
@@ -620,24 +663,42 @@ impl<'n> Writer<'n> {
             nl.property_checks.get(i).copied().flatten().is_some()
                 || nl.property_liveness.get(i).copied().flatten().is_some()
         };
-        let left_out = (0..nl.properties.len()).filter(|&i| !compiled(i)).count();
-        if left_out > 0 {
+        let left_out: Vec<&sv_semantic::BoundProperty> =
+            nl.properties.iter().enumerate().filter(|(i, _)| !compiled(*i)).map(|(_, p)| p).collect();
+        if self.opts.checks && left_out.iter().any(|p| matches!(p.kind, PropKind::Assume | PropKind::Restrict)) {
+            return unsupported(
+                "concurrent assumptions in the RTL (assume or restrict property) that are not compiled to checks: leaving them out would make the model weaker than the design says",
+            );
+        }
+        if !left_out.is_empty() {
             self.notes.push(format!(
-                "{left_out} concurrent propert{} not written (not compiled by Netlist::compile_properties)",
-                if left_out == 1 { "y is" } else { "ies are" }
+                "{} concurrent propert{} not written (not compiled by Netlist::compile_properties)",
+                left_out.len(),
+                if left_out.len() == 1 { "y is" } else { "ies are" }
             ));
         }
         if !self.opts.checks {
             if !nl.checks.is_empty() {
                 self.notes.push(format!("{} check(s) left out (Options::checks is off)", nl.checks.len()));
             }
-            return;
+            return Ok(());
         }
+        // Determine whether multiple distinct clock specs (signal or edge polarity) exist
+        // across states and checks; when they do, clocked checks must emit edge-triggered
+        // `$check` cells so Yosys preserves each check's clock domain and edge polarity.
+        let mut distinct_clocks: HashSet<ClockSpec> =
+            nl.states.iter().filter(|st| !self.cut(&st.name)).filter_map(|st| st.clock).collect();
         for c in &nl.checks {
-            let ty = match c.kind {
-                CheckKind::Assert => "$assert",
-                CheckKind::Assume => "$assume",
-                CheckKind::Cover => "$cover",
+            if let Some(clk) = c.clock {
+                distinct_clocks.insert(clk);
+            }
+        }
+        let multi_clock = distinct_clocks.len() > 1;
+        for c in &nl.checks {
+            let (ty, flavor) = match c.kind {
+                CheckKind::Assert => ("$assert", "assert"),
+                CheckKind::Assume => ("$assume", "assume"),
+                CheckKind::Cover => ("$cover", "cover"),
             };
             let (a, en) = (self.get(c.expr), self.get(c.enable));
             let (a, en) = (self.truth(a, c.loc), self.truth(en, c.loc));
@@ -645,6 +706,33 @@ impl<'n> Writer<'n> {
                 Some(l) => self.unique(l),
                 None => format!("{ty}${}", self.cells.len()),
             };
+            if multi_clock {
+                if let Some(clock) = c.clock {
+                    let clk_bits = self.get(clock.signal);
+                    let pol = if clock.edge == Edge::Posedge { "1" } else { "0" };
+                    self.cells.push(Cell {
+                        name,
+                        ty: "$check",
+                        params: vec![
+                            ("ARGS_WIDTH", Param::Int(0)),
+                            ("FLAVOR", Param::Str(flavor)),
+                            ("FORMAT", Param::Str(" ")),
+                            ("PRIORITY", Param::Int(0)),
+                            ("TRG_ENABLE", Param::Int(1)),
+                            ("TRG_POLARITY", Param::Bits(pol.to_owned())),
+                            ("TRG_WIDTH", Param::Int(1)),
+                        ],
+                        ports: vec![
+                            ("A", false, a),
+                            ("ARGS", false, Vec::new()),
+                            ("EN", false, en),
+                            ("TRG", false, clk_bits),
+                        ],
+                        loc: c.loc,
+                    });
+                    continue;
+                }
+            }
             self.cells.push(Cell {
                 name,
                 ty,
@@ -653,8 +741,10 @@ impl<'n> Writer<'n> {
                 loc: c.loc,
             });
         }
+        Ok(())
     }
 
+    /// Runs the full lowering pipeline over values, registers, history stages, checks, and traces.
     fn run(&mut self) -> Result<(), Fail> {
         let nl = self.nl;
         for p in nl.inputs.iter().map(|p| &p.name).chain(nl.outputs.iter().map(|p| &p.name)) {
@@ -666,7 +756,7 @@ impl<'n> Writer<'n> {
         }
         self.registers()?;
         self.histories();
-        self.checks();
+        self.checks()?;
         // The design's own names for its signals.
         for t in &nl.traces {
             if self.names.contains(&t.name) {
@@ -722,6 +812,7 @@ impl<'n> Writer<'n> {
                 .map(|(n, p)| match p {
                     Param::Int(v) => format!("\"{n}\": \"{v:032b}\""),
                     Param::Bits(b) => format!("\"{n}\": \"{b}\""),
+                    Param::Str(v) => format!("\"{n}\": {}", json_string(v)),
                 })
                 .collect();
             let dirs: Vec<String> = c

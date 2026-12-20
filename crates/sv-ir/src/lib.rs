@@ -9,6 +9,8 @@
 //! (`sv_semantic::elab_ir`, `sv_semantic::CVal`, `sv_semantic::Loc`,
 //! `sv_semantic::Locator`, `sv_semantic::oracle::TypeInfo`).
 
+#![warn(missing_docs)]
+
 use sv_bigint as bigint;
 use sv_fxhash as fx;
 

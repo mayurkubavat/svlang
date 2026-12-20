@@ -1,6 +1,6 @@
 //! Rule options from the project configuration (`rules.<RULE>.options`),
-//! as the C++ rules read them with `swe::ruleOption`: an integer per rule
-//! and key, the rule's own default when the config does not set it.
+//! keyed by rule ID and option name, falling back to each rule's default when
+//! unset.
 //!
 //! The values live in the run's [`Session`](crate::Session); the setters
 //! here change the process's own session.
@@ -46,23 +46,24 @@ pub(crate) fn get(id: &str, key: &str, default: i64) -> i64 {
 }
 
 /// String option `key` of rule `id`, else `default`.
-#[allow(dead_code)]
-pub(crate) fn get_str(id: &str, key: &str, default: &str) -> String {
+pub fn get_str(id: &str, key: &str, default: &str) -> String {
     session::with(|s| s.str_options.get(&(id.to_string(), key.to_string())).cloned())
         .unwrap_or_else(|| default.to_string())
 }
 
 /// String-list option `key` of rule `id`, else empty.
-#[allow(dead_code)]
-pub(crate) fn get_list(id: &str, key: &str) -> Vec<String> {
+pub fn get_list(id: &str, key: &str) -> Vec<String> {
     session::with(|s| s.list_options.get(&(id.to_string(), key.to_string())).cloned()).unwrap_or_default()
 }
 
 /// A `style` setting from the project configuration.
 #[derive(Clone, Debug)]
 pub enum StyleValue {
+    /// Boolean style flag.
     Bool(bool),
+    /// Integer style parameter (e.g. `max_line_length`).
     Int(i64),
+    /// String style parameter (e.g. `file_header_pattern`).
     Str(String),
 }
 
@@ -99,11 +100,17 @@ pub(crate) fn style_str(key: &str, default: &str) -> String {
 /// One `naming.<Target>` block: the keys it sets.
 #[derive(Clone, Debug, Default)]
 pub struct NamingOverride {
+    /// Required name prefix, if configured.
     pub prefix: Option<String>,
+    /// Required name suffix, if configured.
     pub suffix: Option<String>,
+    /// Regular expression pattern override, if configured.
     pub pattern: Option<String>,
+    /// Naming case convention (`snake_case`, `camelCase`, ...), if configured.
     pub casing: Option<String>,
+    /// Diagnostic severity override, if configured.
     pub severity: Option<String>,
+    /// Explicit enable/disable toggle for this naming target.
     pub enabled: Option<bool>,
 }
 

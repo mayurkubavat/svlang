@@ -1,3 +1,9 @@
+/// @file
+/// @brief DataType-to-`ResolvedType` resolution (typedefs, enums, structs, unions, packed/unpacked
+/// dims).
+///
+/// Invariant: cycle-safe typedef resolution using `ClampedRangeSpan` for dimension widths.
+
 #include "sv/sema/type_resolver.hpp"
 
 #include <algorithm>
@@ -7,6 +13,7 @@
 #include <variant>
 
 #include "sv/base/logic4.hpp"
+#include "sv/base/range_span.hpp"
 #include "sv/sema/type_format.hpp"
 
 namespace sv::sema {
@@ -282,7 +289,7 @@ ResolvedUnpackedDim TypeResolver::ResolveUnpackedDim(const syntax::RangeDim& dim
     if (hi.has_value() && lo.has_value()) {
       out.left = static_cast<int32_t>(*hi);
       out.right = static_cast<int32_t>(*lo);
-      out.count = static_cast<uint32_t>(std::abs(*hi - *lo) + 1);
+      out.count = sv::base::ClampedRangeSpan(*hi, *lo);
     }
   } else if (dim.kind == syntax::RangeDim::Kind::kSize && dim.msb != nullptr) {
     if (const auto sz = TryEvalConstInt(*dim.msb, ctx); sz.has_value() && *sz > 0) {
@@ -578,7 +585,7 @@ TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataT
         }
       }
       if (hi.has_value() && lo.has_value()) {
-        const auto span = static_cast<uint32_t>(std::abs(*hi - *lo) + 1);
+        const uint32_t span = sv::base::ClampedRangeSpan(*hi, *lo);
         packed_mult *= span;
         rt.packed_dims.emplace_back(static_cast<int32_t>(*hi), static_cast<int32_t>(*lo));
         if (i == 0u) {

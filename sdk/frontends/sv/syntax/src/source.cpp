@@ -1,3 +1,9 @@
+/// @file
+/// @brief `SourceManager` buffer storage, line-offset index, and include-file resolution (VFS +
+/// disk).
+///
+/// Invariant: 1-based file IDs (`0` = unknown); line indices are computed lazily/deterministically.
+
 #include "sv/syntax/source.hpp"
 
 #include <algorithm>

@@ -8,6 +8,8 @@
 //! [`load`], [`load_with_trees`], [`design_of`], or [`Design::from_sv`];
 //! [`Design::from_parts`] lets another front end populate the exact same types.
 
+#![warn(missing_docs)]
+
 pub mod overlay;
 pub mod ral;
 pub mod rdl;

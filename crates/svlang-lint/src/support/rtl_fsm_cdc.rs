@@ -1,5 +1,10 @@
-//! RTL, FSM, Clock/Reset, and CDC semantic analyzer (`RTL-FSM-002`, `RTL-FSM-003`,
-//! `RTL-CDC-001`, `RTL-SYN-001`, `RTL-SYN-002`, `RTL-SYN-003`, `RTL-SYN-004`).
+//! RTL, FSM, clock/reset, and clock-domain-crossing (CDC) semantic analyzer
+//! backing `RTL-FSM-002`, `RTL-FSM-003`, `RTL-CDC-001`, and `RTL-SYN-001..004`.
+//!
+//! Walks `always_ff` / `always_comb` / `always_latch` procedural blocks,
+//! extracts clock/reset sensitivity edges, tracks enum state registers and
+//! next-state transitions, and flags cross-domain signal transfers lacking
+//! multi-flop synchronizers.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 

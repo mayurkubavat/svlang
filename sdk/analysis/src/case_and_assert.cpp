@@ -1,3 +1,10 @@
+/// @file
+/// @brief IEEE 1800-2023 case-decision, overlap/completeness, comparison, and assertion static
+/// checks.
+///
+/// Invariant: deterministic findings sorted by source location; supports both 2-state and 4-state
+/// coverage modes.
+
 // =============================================================================
 // case_and_assert.cpp — 4-State Case Decision, SVA Clock & Compare Analyzers
 // =============================================================================

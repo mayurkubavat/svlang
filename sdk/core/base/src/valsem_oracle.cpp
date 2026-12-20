@@ -1,3 +1,8 @@
+/// @file
+/// @brief Value-semantics oracle helpers for IEEE 1800-2023 4-state expression verification.
+///
+/// Invariant: pure deterministic evaluation with zero global mutable state.
+
 #include "sv/base/valsem_oracle.hpp"
 
 #include <algorithm>

@@ -1,3 +1,9 @@
+/// @file
+/// @brief Word-level RTL `Netlist` emitters for BTOR2, JSON, and DOT graph visualizations.
+///
+/// Invariant: deterministic SSA value ordering; delegates JSON string escaping to
+/// `sv::base::EscapeJson`.
+
 #include "sv/ir_rtl/emit.hpp"
 
 #include <algorithm>
@@ -8,6 +14,7 @@
 #include <vector>
 
 #include "sv/base/format.hpp"
+#include "sv/base/json.hpp"
 
 namespace sv::ir_rtl {
 
@@ -17,25 +24,7 @@ std::string FormatTypeTag(uint32_t width, bool is_signed) {
   return sv::Format("{}{}", is_signed ? "s" : "u", width);
 }
 
-std::string EscapeJson(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8);
-  out.push_back('"');
-  for (char c : s) {
-    if (c == '"' || c == '\\') {
-      out.push_back('\\');
-      out.push_back(c);
-    } else if (c == '\n') {
-      out.append("\\n");
-    } else if (c == '\t') {
-      out.append("\\t");
-    } else {
-      out.push_back(c);
-    }
-  }
-  out.push_back('"');
-  return out;
-}
+using sv::base::EscapeJson;
 
 std::string Logic4ToBinaryMsb(const Logic4& v) {
   std::string out;

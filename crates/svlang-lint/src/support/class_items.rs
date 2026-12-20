@@ -7,9 +7,7 @@ use crate::syntax::Cst;
 
 use svlang::syntax::SyntaxKind::*;
 
-pub(crate) fn kids(c: &Cst, n: NodeId) -> Vec<NodeId> {
-    c.tree.children(n).collect()
-}
+pub(crate) use crate::support::cst::{decl_name_tok as decl_name, kids, subtree};
 
 /// The first direct token's text ("" when none): a binary operator, a
 /// statement keyword.
@@ -22,21 +20,9 @@ pub(crate) fn own<'t>(c: &Cst<'t>, n: NodeId) -> Vec<&'t str> {
     c.toks(n).map(|t| c.text_of(t)).collect()
 }
 
-/// `n` and every node below it, in pre-order.
-pub(crate) fn subtree(c: &Cst, n: NodeId) -> Vec<NodeId> {
-    c.tree.subtree(n)
-}
-
-/// Trims what C++'s `find_first_not_of(" \t\r\n")` trims.
+/// Trims ASCII whitespace (`" \t\r\n"`).
 pub(crate) fn trim(s: &str) -> &str {
     s.trim_matches([' ', '\t', '\r', '\n'])
-}
-
-/// A declaration's name: the last token of its Name child.
-pub(crate) fn decl_name(c: &Cst, n: NodeId) -> Option<(String, u32)> {
-    let name = c.tree.child(n, Name)?;
-    let (_, last) = c.tree.token_bounds(name)?;
-    Some((c.text_of(last).to_string(), last))
 }
 
 /// A class declaration with a parameter port list (a generic class, which

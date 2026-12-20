@@ -1,5 +1,5 @@
-//! Line buffers, comments, banners, end labels and define ranges, for the
-//! style rules.
+//! Source-buffer line views (`Buffers`), comment/banner extraction, end-label
+//! matching and fix-it builders, and `` `define `` range helpers for style rules.
 
 use svlang::semantic::fx::FxMap as HashMap;
 

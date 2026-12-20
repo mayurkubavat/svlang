@@ -1,12 +1,11 @@
-// =============================================================================
-// sv/query/workspace.hpp — Incremental Compilation Unit Dependency Graph
-// =============================================================================
-//
-// Layer 0 (`sv::query`, depends ONLY on `sv::base`):
-//   Tracks per-unit include, package-definition, and package-import edges,
-//   computes transitive blast-radius sets (`AffectedUnits`), and produces
-//   deterministic package-dependency compilation order (`PackageTopologicalOrder`).
-// =============================================================================
+/// @file
+/// @brief Incremental Compilation Unit Dependency Graph
+///
+///
+/// Layer 0 (`sv::query`, depends ONLY on `sv::base`):
+///   Tracks per-unit include, package-definition, and package-import edges,
+///   computes transitive blast-radius sets (`AffectedUnits`), and produces
+///   deterministic package-dependency compilation order (`PackageTopologicalOrder`).
 
 #pragma once
 
@@ -23,11 +22,17 @@ namespace sv::query {
 
 /// Dependency and interface summary for one parsed compilation unit.
 struct UnitDepSummary {
+  /// File or hierarchical canonical path.
   std::string path;
+  /// Included files.
   std::vector<std::string> included_files;
+  /// Defined packages.
   std::vector<std::string> defined_packages;
+  /// Imported packages.
   std::vector<std::string> imported_packages;
+  /// Defined units.
   std::vector<std::string> defined_units;
+  /// Interface hash.
   uint64_t interface_hash = 0;
 };
 

@@ -35,19 +35,12 @@ fn first_tokens(tree: &Tree, n: NodeId, k: usize) -> Vec<&str> {
     tree.token_range(n).into_iter().take(k).map(|t| text(tree, t)).collect()
 }
 
-fn child_nodes(tree: &Tree, n: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-    tree.node(n).children.iter().filter_map(|c| match *c {
-        Child::Node(x) => Some(x),
-        Child::Token(_) => None,
-    })
-}
-
 /// `endmodule : other` names something else.
 fn end_label(tree: &Tree, n: NodeId, out: &mut Vec<SyntaxError>) {
-    let labels: Vec<NodeId> = child_nodes(tree, n).filter(|&c| tree.kind(c) == EndLabel).collect();
+    let labels: Vec<NodeId> = tree.children(n).filter(|&c| tree.kind(c) == EndLabel).collect();
     let Some(&end) = labels.last() else { return };
     let Some(label) = last_token(tree, end) else { return };
-    let name = match child_nodes(tree, n).find(|&c| tree.kind(c) == Name) {
+    let name = match tree.child(n, Name) {
         // A declaration: the label repeats its name (the method name of
         // `C::f`).
         Some(name) => last_token(tree, name),
@@ -66,11 +59,11 @@ fn end_label(tree: &Tree, n: NodeId, out: &mut Vec<SyntaxError>) {
 }
 
 fn task_return_type(tree: &Tree, n: NodeId, out: &mut Vec<SyntaxError>) {
-    let is_task = tree.node(n).children.iter().any(|c| matches!(*c, Child::Token(t) if text(tree, t) == "task"));
+    let is_task = tree.own_token_texts(n).any(|s| s == "task");
     if !is_task {
         return;
     }
-    if let Some(r) = child_nodes(tree, n).find(|&c| tree.kind(c) == ReturnType) {
+    if let Some(r) = tree.child(n, ReturnType) {
         if let Some(&t) = tree.token_range(r).first() {
             out.push(SyntaxError { token: t, message: "a task cannot have a return type".into() });
         }
@@ -104,13 +97,13 @@ fn cross_items(tree: &Tree, n: NodeId, out: &mut Vec<SyntaxError>) {
 
 /// In a constructor, `super.new(...)` must come before other statements.
 fn super_new(tree: &Tree, n: NodeId, out: &mut Vec<SyntaxError>) {
-    let Some(name) = child_nodes(tree, n).find(|&c| tree.kind(c) == Name) else { return };
+    let Some(name) = tree.child(n, Name) else { return };
     if last_token(tree, name).map(|t| text(tree, t)) != Some("new") {
         return;
     }
-    let Some(body) = child_nodes(tree, n).find(|&c| tree.kind(c) == Body) else { return };
+    let Some(body) = tree.child(n, Body) else { return };
     let mut statements = 0;
-    for s in child_nodes(tree, body) {
+    for s in tree.children(body) {
         match tree.kind(s) {
             DataDecl | ParamDecl | TypedefDecl | ImportDecl | LetDecl | ForwardTypedef => {}
             ExprStmt if first_tokens(tree, s, 3) == ["super", ".", "new"] => {

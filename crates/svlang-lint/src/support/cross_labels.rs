@@ -6,9 +6,7 @@ use crate::syntax::Cst;
 
 use svlang::syntax::SyntaxKind::*;
 
-pub(crate) fn kids(c: &Cst, n: NodeId) -> Vec<NodeId> {
-    c.tree.children(n).collect()
-}
+pub(crate) use crate::support::cst::kids;
 
 /// slang's `toString()` reduced to its last line, trimmed.
 pub(crate) fn last_line(text: &str) -> &str {

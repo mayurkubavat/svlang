@@ -490,11 +490,9 @@ pub fn encrypt_protect_envelope(
             env.push('\n');
         }
         ProtectEncoding::Raw => {
-            // Raw encoding stores hex-escaped or ISO-8859-1-safe bytes? For UTF-8 Rust strings,
-            // raw mode uses hex pairs when non-ASCII or direct ASCII; we store raw hex cleanly if
-            // non-UTF8, or wait: raw mode in tests passes ASCII-safe raw payloads directly.
-            // To guarantee lossless round-trip in UTF-8 `str` buffers, encode raw bytes as `hex:`
-            // when not valid UTF-8, or emit raw UTF-8 text directly when valid UTF-8.
+            // Emit raw ciphertext directly when valid UTF-8, or lowercase hex
+            // pairs when the ciphertext contains non-UTF-8 bytes so it
+            // round-trips losslessly through UTF-8 source buffers.
             match std::str::from_utf8(&ct) {
                 Ok(s) => {
                     env.push_str(s);
@@ -514,20 +512,24 @@ pub fn encrypt_protect_envelope(
 }
 
 /// Decodes `raw_block` according to `encoding`.
+///
+/// For [`ProtectEncoding::Raw`], only the single trailing newline delimiter
+/// before the closing `` `pragma `` directive is stripped; leading and trailing
+/// whitespace bytes belonging to the payload itself are preserved.
 pub fn decode_block_payload(encoding: ProtectEncoding, raw_block: &str) -> Result<Vec<u8>, String> {
     match encoding {
         ProtectEncoding::Base64 => base64_decode(raw_block),
         ProtectEncoding::Raw => {
-            let trimmed = raw_block.trim();
-            if trimmed.len() >= 64 && trimmed.len() % 2 == 0 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                let mut out = Vec::with_capacity(trimmed.len() / 2);
-                for pair in trimmed.as_bytes().chunks_exact(2) {
+            let body = raw_block.strip_suffix("\r\n").or_else(|| raw_block.strip_suffix('\n')).unwrap_or(raw_block);
+            if body.len() >= 64 && body.len() % 2 == 0 && body.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let mut out = Vec::with_capacity(body.len() / 2);
+                for pair in body.as_bytes().chunks_exact(2) {
                     let s = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
                     out.push(u8::from_str_radix(s, 16).map_err(|e| e.to_string())?);
                 }
                 Ok(out)
             } else {
-                Ok(trimmed.as_bytes().to_vec())
+                Ok(body.as_bytes().to_vec())
             }
         }
     }
@@ -548,11 +550,29 @@ pub(crate) struct ProtectParserState {
 }
 
 impl ProtectParserState {
+    /// Builds a [`ProtectEnvelopeInfo`] snapshot from the active envelope state.
+    pub fn to_envelope_info(&self, file: u32, end_offset: u32, decrypted: bool) -> ProtectEnvelopeInfo {
+        ProtectEnvelopeInfo {
+            file,
+            start_offset: self.start_offset,
+            end_offset,
+            token_start: u32::MAX,
+            token_end: u32::MAX,
+            key_owner: self.key_owner.clone(),
+            key_name: self.key_name.clone(),
+            key_method: self.key_method.clone(),
+            data_method: self.data_method.clone(),
+            encoding: self.encoding,
+            rights: self.rights.clone(),
+            decrypted,
+        }
+    }
+
     /// Applies key/value attributes from the remainder of a `` `pragma protect <rest> `` line.
     pub fn apply_pragma_line(&mut self, rest: &str) {
         let trimmed = rest.trim();
-        // Handle `viewport = (object = "...", access = "...")`.
-        if let Some(vp_pos) = trimmed.find("viewport") {
+        // Handle `viewport = (object = "...", access = "...")` outside quoted strings.
+        if let Some(vp_pos) = find_unquoted_keyword(trimmed, "viewport") {
             let after = &trimmed[vp_pos + "viewport".len()..];
             if let (Some(lp), Some(rp)) = (after.find('('), after.rfind(')')) {
                 if rp > lp {
@@ -597,12 +617,68 @@ impl ProtectParserState {
     }
 }
 
+/// Finds the first occurrence of identifier `kw` outside double-quoted string values.
+fn find_unquoted_keyword(line: &str, kw: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let kbytes = kw.as_bytes();
+    let mut i = 0;
+    let mut in_quotes = false;
+    while i < bytes.len() {
+        if in_quotes {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_quotes = true;
+            i += 1;
+            continue;
+        }
+        if i + kbytes.len() <= bytes.len() && &bytes[i..i + kbytes.len()] == kbytes {
+            let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let end = i + kbytes.len();
+            let right_ok = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if left_ok && right_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts the value of attribute `key = <val>` from a pragma line, skipping
+/// occurrences inside double-quoted string literals so embedded strings cannot
+/// spoof IEEE 1735 rights directives.
 fn extract_attr(line: &str, key: &str) -> Option<String> {
     let bytes = line.as_bytes();
     let kbytes = key.as_bytes();
     let mut i = 0;
-    while i + kbytes.len() <= bytes.len() {
-        if &bytes[i..i + kbytes.len()] == kbytes {
+    let mut in_quotes = false;
+    while i < bytes.len() {
+        if in_quotes {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_quotes = true;
+            i += 1;
+            continue;
+        }
+        if i + kbytes.len() <= bytes.len() && &bytes[i..i + kbytes.len()] == kbytes {
             let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let mut j = i + kbytes.len();
             let right_ok = j == bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');

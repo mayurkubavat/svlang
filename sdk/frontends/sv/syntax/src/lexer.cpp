@@ -1,3 +1,9 @@
+/// @file
+/// @brief IEEE 1800-2023 SystemVerilog lexer producing tokens with exact byte offsets and optional
+/// trivia.
+///
+/// Invariant: never mutates source buffers; preserves exact UTF-8 byte offsets for refactoring/LSP.
+
 #include "sv/syntax/lexer.hpp"
 
 #include <algorithm>

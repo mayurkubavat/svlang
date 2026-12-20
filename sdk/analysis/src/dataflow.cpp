@@ -1,3 +1,9 @@
+/// @file
+/// @brief Concrete intra-procedural CRTP lattice dataflow analyzer (`DefiniteAssignAnalyzer`).
+///
+/// Invariant: bounded pure function inlining (`kMaxFunctionInlineDepth`) and loop fixpoint
+/// iteration guarantee termination.
+
 // =============================================================================
 // sv/analysis/dataflow.cpp — Intra-Procedural CFG & Lattice Dataflow Engine
 // =============================================================================

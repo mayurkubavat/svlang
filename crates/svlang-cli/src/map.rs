@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::process::ExitCode;
 
+use svlang_lint::json::quote_str;
 use svlang_model::{Class, Design};
 
 struct Opts {
@@ -39,19 +40,6 @@ fn parse(raw_args: &[String]) -> Result<Opts, Option<String>> {
     Ok(o)
 }
 
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn tree_text(d: &Design, c: &Class, inst: &str, depth: usize, seen: &mut HashSet<u32>, out: &mut String) {
     out.push_str(&format!(
         "{}{} : {} ({}) {}:{}\n",
@@ -80,16 +68,18 @@ fn tree_json(d: &Design, c: &Class, inst: &str, seen: &mut HashSet<u32>) -> Stri
         seen.remove(&c.id);
     }
     format!(
-        "{{\"instance\":\"{}\",\"class\":\"{}\",\"role\":\"{}\",\"file\":\"{}\",\"line\":{},\"children\":[{}]}}",
-        esc(inst),
-        esc(&c.name),
+        "{{\"instance\":{},\"class\":{},\"role\":\"{}\",\"file\":{},\"line\":{},\"children\":[{}]}}",
+        quote_str(inst),
+        quote_str(&c.name),
         c.uvm.as_str(),
-        esc(d.file_name(c.loc)),
+        quote_str(d.file_name(c.loc)),
         c.loc.line,
         kids.join(",")
     )
 }
 
+/// Executes the `svlang map` subcommand to print a UVM testbench component tree
+/// as text or JSON, or run `--bench N` timing measurements.
 pub fn run(raw_args: &[String]) -> ExitCode {
     let o = match parse(raw_args) {
         Ok(o) => o,
@@ -144,6 +134,54 @@ pub fn run(raw_args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn median_f64(mut v: Vec<f64>) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+fn fmt_json_f64(val: f64, prec: usize) -> String {
+    if val.is_finite() {
+        format!("{val:.prec$}")
+    } else {
+        "null".into()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_bench_json(
+    runs: usize,
+    classes: usize,
+    members: usize,
+    parse: f64,
+    elab: f64,
+    model: f64,
+    copy: f64,
+    wall: f64,
+) -> String {
+    let cpp = parse + elab + model;
+    let (copy_pct, wall_over_cpp_pct) =
+        if cpp > 0.0 && cpp.is_finite() { (copy / cpp * 100.0, (wall - cpp) / cpp * 100.0) } else { (0.0, 0.0) };
+    format!(
+        "{{\"runs\":{},\"classes\":{},\"members\":{},\"parse_ms\":{},\"elaborate_ms\":{},\"model_ms\":{},\
+\"copy_ms\":{},\"setup_ms\":{},\"wall_ms\":{},\"cpp_ms\":{},\"copy_pct\":{},\"wall_over_cpp_pct\":{}}}",
+        runs,
+        classes,
+        members,
+        fmt_json_f64(parse, 1),
+        fmt_json_f64(elab, 1),
+        fmt_json_f64(model, 1),
+        fmt_json_f64(copy, 2),
+        fmt_json_f64(wall - cpp - copy, 1),
+        fmt_json_f64(wall, 1),
+        fmt_json_f64(cpp, 1),
+        fmt_json_f64(copy_pct, 2),
+        fmt_json_f64(wall_over_cpp_pct, 2)
+    )
+}
+
 fn bench(o: &Opts) -> ExitCode {
     type Row = (svlang_model::Timings, f64, usize, usize);
     let mut rows: Vec<Row> = Vec::new();
@@ -161,32 +199,38 @@ fn bench(o: &Opts) -> ExitCode {
         let members: usize = d.classes().iter().map(|c| c.properties.len() + c.methods.len()).sum();
         rows.push((t, wall, d.classes().len(), members));
     }
-    let med = |f: &dyn Fn(&Row) -> f64| {
-        let mut v: Vec<f64> = rows.iter().map(f).collect();
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        v[v.len() / 2]
-    };
+    let med = |f: &dyn Fn(&Row) -> f64| median_f64(rows.iter().map(f).collect());
     let parse = med(&|r| r.0.parse_ms);
     let elab = med(&|r| r.0.elaborate_ms);
     let model = med(&|r| r.0.model_ms);
     let copy = med(&|r| r.0.copy_ms);
     let wall = med(&|r| r.1);
-    let cpp = parse + elab + model;
-    println!(
-        "{{\"runs\":{},\"classes\":{},\"members\":{},\"parse_ms\":{:.1},\"elaborate_ms\":{:.1},\"model_ms\":{:.1},\
-\"copy_ms\":{:.2},\"setup_ms\":{:.1},\"wall_ms\":{:.1},\"cpp_ms\":{:.1},\"copy_pct\":{:.2},\"wall_over_cpp_pct\":{:.2}}}",
-        o.bench,
-        rows[0].2,
-        rows[0].3,
-        parse,
-        elab,
-        model,
-        copy,
-        wall - cpp - copy,
-        wall,
-        cpp,
-        copy / cpp * 100.0,
-        (wall - cpp) / cpp * 100.0
-    );
+    println!("{}", format_bench_json(o.bench, rows[0].2, rows[0].3, parse, elab, model, copy, wall));
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_handles_nan_without_panicking() {
+        let m = median_f64(vec![f64::NAN, 1.0, 2.0]);
+        assert!(m.is_finite());
+    }
+
+    #[test]
+    fn bench_json_guards_zero_cpp_and_non_finite_values() {
+        let zero = format_bench_json(1, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.5);
+        assert!(!zero.contains("NaN") && !zero.contains("inf"), "invalid JSON on cpp == 0: {zero}");
+        let parsed = svlang_lint::json::parse(&zero).expect("zero-cpp bench JSON must parse");
+        assert_eq!(parsed.get("copy_pct"), &svlang_lint::json::Json::Num(0.0));
+        assert_eq!(parsed.get("wall_over_cpp_pct"), &svlang_lint::json::Json::Num(0.0));
+
+        let non_finite = format_bench_json(1, 0, 0, f64::NAN, 0.0, 0.0, f64::INFINITY, 1.0);
+        assert!(!non_finite.contains("NaN") && !non_finite.contains("inf"), "invalid JSON: {non_finite}");
+        let parsed2 = svlang_lint::json::parse(&non_finite).expect("non-finite bench JSON must parse");
+        assert!(parsed2.get("parse_ms").is_null());
+        assert!(parsed2.get("copy_ms").is_null());
+    }
 }

@@ -218,11 +218,11 @@ pub fn build_sec_miter(spec: &Netlist, impl_nl: &Netlist, cfg: &SecMiterConfig) 
     }
 
     if four_state_mode && cfg.constrain_known_inputs {
-        let one = miter.alloc_const(CVal::new(1, false, 1), false, Loc::default());
+        let one = miter.push_const(CVal::new(1, false, 1), false, Loc::default());
         for inp in miter.inputs.clone() {
             if inp.name.ends_with("$u") {
-                let zero = miter.alloc_const(CVal::new(inp.width, false, 0), false, Loc::default());
-                let known = miter.alloc_op(NetOp::Eq, vec![inp.value, zero], 1, false, false, Loc::default());
+                let zero = miter.push_const(CVal::new(inp.width, false, 0), false, Loc::default());
+                let known = miter.push_op(NetOp::Eq, vec![inp.value, zero], 1, false, false, Loc::default());
                 miter.checks.push(Check {
                     kind: CheckKind::Assume,
                     label: Some(format!("sec.known_in_{}", inp.name.trim_end_matches("$u"))),
@@ -247,19 +247,19 @@ pub fn build_sec_miter(spec: &Netlist, impl_nl: &Netlist, cfg: &SecMiterConfig) 
     }
 
     // Build warmup enable gate (`1` once `warmup_cycles` clock edges have elapsed).
-    let mut compare_enable = miter.alloc_const(CVal::new(1, false, 1), false, Loc::default());
+    let mut compare_enable = miter.push_const(CVal::new(1, false, 1), false, Loc::default());
     if let (Some(clk), true) = (align_clock, warmup_cycles > 0) {
         let mut stage_in = compare_enable;
         for step in 0..warmup_cycles {
-            let (sid, out_val) = miter.alloc_state_out(
-                format!("sec._warmup_{step}"),
-                1,
-                false,
-                false,
-                Some(clk),
-                Some(CVal::new(1, false, 0)),
-                Loc::default(),
-            );
+            let (sid, out_val) = miter.alloc_state_out(crate::abstraction::StateSpec {
+                name: format!("sec._warmup_{step}"),
+                width: 1,
+                signed: false,
+                four_state: false,
+                clock: Some(clk),
+                init: Some(CVal::new(1, false, 0)),
+                loc: Loc::default(),
+            });
             miter.states[sid.0 as usize].next = stage_in;
             stage_in = out_val;
         }
@@ -270,15 +270,15 @@ pub fn build_sec_miter(spec: &Netlist, impl_nl: &Netlist, cfg: &SecMiterConfig) 
         let Some(clk) = clk else { return v };
         let node = m.value(v).clone();
         for s in 0..stages {
-            let (sid, out_val) = m.alloc_state_out(
-                format!("sec._delay_{prefix}_{s}"),
-                node.width,
-                node.signed,
-                false,
-                Some(clk),
-                Some(CVal::new(node.width, node.signed, 0)),
-                Loc::default(),
-            );
+            let (sid, out_val) = m.alloc_state_out(crate::abstraction::StateSpec {
+                name: format!("sec._delay_{prefix}_{s}"),
+                width: node.width,
+                signed: node.signed,
+                four_state: false,
+                clock: Some(clk),
+                init: Some(CVal::new(node.width, node.signed, 0)),
+                loc: Loc::default(),
+            });
             m.states[sid.0 as usize].next = v;
             v = out_val;
         }
@@ -306,21 +306,21 @@ pub fn build_sec_miter(spec: &Netlist, impl_nl: &Netlist, cfg: &SecMiterConfig) 
             let mismatch_vec = match cfg.mode {
                 SecComparisonMode::XAsDontCare => {
                     // `mismatch = (~spec$u) & (impl$u | (spec$v ^ impl$v))`
-                    let care_mask = miter.alloc_op(NetOp::Not, vec![su], w, false, false, Loc::default());
-                    let val_diff = miter.alloc_op(NetOp::Xor, vec![sv, iv], w, false, false, Loc::default());
-                    let impl_bad = miter.alloc_op(NetOp::Or, vec![iu, val_diff], w, false, false, Loc::default());
-                    miter.alloc_op(NetOp::And, vec![care_mask, impl_bad], w, false, false, Loc::default())
+                    let care_mask = miter.push_op(NetOp::Not, vec![su], w, false, false, Loc::default());
+                    let val_diff = miter.push_op(NetOp::Xor, vec![sv, iv], w, false, false, Loc::default());
+                    let impl_bad = miter.push_op(NetOp::Or, vec![iu, val_diff], w, false, false, Loc::default());
+                    miter.push_op(NetOp::And, vec![care_mask, impl_bad], w, false, false, Loc::default())
                 }
                 SecComparisonMode::StrictFourState => {
                     // `mismatch = (spec$v ^ impl$v) | (spec$u ^ impl$u)`
-                    let v_diff = miter.alloc_op(NetOp::Xor, vec![sv, iv], w, false, false, Loc::default());
-                    let u_diff = miter.alloc_op(NetOp::Xor, vec![su, iu], w, false, false, Loc::default());
-                    miter.alloc_op(NetOp::Or, vec![v_diff, u_diff], w, false, false, Loc::default())
+                    let v_diff = miter.push_op(NetOp::Xor, vec![sv, iv], w, false, false, Loc::default());
+                    let u_diff = miter.push_op(NetOp::Xor, vec![su, iu], w, false, false, Loc::default());
+                    miter.push_op(NetOp::Or, vec![v_diff, u_diff], w, false, false, Loc::default())
                 }
                 SecComparisonMode::TwoState => unreachable!(),
             };
-            let zero = miter.alloc_const(CVal::new(w, false, 0), false, Loc::default());
-            miter.alloc_op(NetOp::Eq, vec![mismatch_vec, zero], 1, false, false, Loc::default())
+            let zero = miter.push_const(CVal::new(w, false, 0), false, Loc::default());
+            miter.push_op(NetOp::Eq, vec![mismatch_vec, zero], 1, false, false, Loc::default())
         } else {
             let mut sv = spec_out_map[port];
             let mut iv = impl_out_map[port];
@@ -330,7 +330,7 @@ pub fn build_sec_miter(spec: &Netlist, impl_nl: &Netlist, cfg: &SecMiterConfig) 
             if cfg.spec_latency_offset > 0 {
                 iv = delay_val(&mut miter, iv, cfg.spec_latency_offset, &format!("impl_{port}"), align_clock);
             }
-            miter.alloc_op(NetOp::Eq, vec![sv, iv], 1, false, false, Loc::default())
+            miter.push_op(NetOp::Eq, vec![sv, iv], 1, false, false, Loc::default())
         };
 
         miter.outputs.push(PortOutput {
@@ -355,7 +355,7 @@ pub fn build_sec_miter(spec: &Netlist, impl_nl: &Netlist, cfg: &SecMiterConfig) 
 
     let mut all_eq = per_port_eqs[0];
     for &eq in &per_port_eqs[1..] {
-        all_eq = miter.alloc_op(NetOp::And, vec![all_eq, eq], 1, false, false, Loc::default());
+        all_eq = miter.push_op(NetOp::And, vec![all_eq, eq], 1, false, false, Loc::default());
     }
     miter.outputs.push(PortOutput {
         name: "equiv".into(),

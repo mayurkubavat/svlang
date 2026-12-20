@@ -128,6 +128,8 @@ pub struct Tree {
     pub(crate) spans: Vec<Option<(u32, u32)>>,
     /// [`Tree::preorder`], computed on first use.
     pub(crate) preorder_cache: std::sync::OnceLock<Preorder>,
+    /// [`Tree::parents`], computed on first use.
+    pub(crate) parents_cache: std::sync::OnceLock<Vec<u32>>,
     /// [`Tree::line_starts`], computed on first use.
     pub(crate) line_starts_cache: std::sync::OnceLock<Vec<Vec<u32>>>,
 }
@@ -192,6 +194,48 @@ impl Tree {
     /// The first sub-node of `id` of kind `kind`.
     pub fn child(&self, id: NodeId, kind: SyntaxKind) -> Option<NodeId> {
         self.children(id).find(|&c| self.kind(c) == kind)
+    }
+
+    /// Parent node index for every node in [`Self::nodes`], computed once on
+    /// first use. The root (and any unreachable node) holds `u32::MAX`.
+    pub fn parents(&self) -> &[u32] {
+        self.parents_cache.get_or_init(|| {
+            let mut parents = vec![u32::MAX; self.nodes.len()];
+            for &n in &self.preorder_index().order {
+                for c in self.children(n) {
+                    if let Some(slot) = parents.get_mut(c.0 as usize) {
+                        *slot = n.0;
+                    }
+                }
+            }
+            parents
+        })
+    }
+
+    /// Direct parent of `id`, or `None` for the root (or an unreachable node).
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.parents().get(id.0 as usize).copied().filter(|&p| p != u32::MAX).map(NodeId)
+    }
+
+    /// Direct token leaves owned immediately by `id` (sub-nodes skipped), in
+    /// source order.
+    pub fn own_tokens(&self, id: NodeId) -> impl Iterator<Item = &Token> + '_ {
+        self.node(id).children.iter().filter_map(|c| match *c {
+            Child::Token(t) => Some(&self.tokens[t as usize]),
+            Child::Node(_) => None,
+        })
+    }
+
+    /// Text slices of the direct token leaves owned immediately by `id`
+    /// (sub-nodes skipped), in source order.
+    pub fn own_token_texts(&self, id: NodeId) -> impl Iterator<Item = &str> + '_ {
+        self.own_tokens(id).map(|t| &*t.text)
+    }
+
+    /// Declared name of `id` (the trivia-free text of its first [`SyntaxKind::Name`]
+    /// child), if present.
+    pub fn decl_name(&self, id: NodeId) -> Option<String> {
+        self.child(id, SyntaxKind::Name).map(|c| self.bare_text(c))
     }
 
     /// Token indices under a node, in order.
@@ -463,4 +507,23 @@ pub(crate) struct Preorder {
     order: Vec<NodeId>,
     pos: Vec<u32>,
     end: Vec<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{parse_source, SyntaxKind};
+
+    #[test]
+    fn tree_cst_helpers_parents_own_tokens_and_decl_name() {
+        let tree = parse_source("module top; logic a; endmodule\n", "t.sv", Default::default());
+        assert!(tree.errors.is_empty());
+        assert_eq!(tree.parent(tree.root), None);
+        let module = tree.child(tree.root, SyntaxKind::ModuleDecl).expect("module node");
+        assert_eq!(tree.parent(module), Some(tree.root));
+        assert_eq!(tree.parents()[module.0 as usize], tree.root.0);
+        assert_eq!(tree.decl_name(module).as_deref(), Some("top"));
+        let own: Vec<&str> = tree.own_token_texts(module).collect();
+        assert!(own.contains(&"module") && own.contains(&"endmodule"), "{own:?}");
+        assert_eq!(tree.own_tokens(module).count(), own.len());
+    }
 }

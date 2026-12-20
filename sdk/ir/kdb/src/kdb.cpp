@@ -1,3 +1,10 @@
+/// @file
+/// @brief Checksummed `.svkdb` v1 knowledge-database serializer, hardened deserializer, and query
+/// helpers.
+///
+/// Invariant: verifies FNV-1a checksum, bounds-checks counts before `.reserve()`, caps `Logic4`
+/// width, and validates all enum tags.
+
 #include "sv/kdb/kdb.hpp"
 
 #include <algorithm>
@@ -14,6 +21,7 @@
 #include <vector>
 
 #include "sv/base/format.hpp"
+#include "sv/base/json.hpp"
 #include "sv/ir_rtl/emit.hpp"
 
 namespace sv::kdb {
@@ -21,6 +29,56 @@ namespace sv::kdb {
 namespace {
 
 constexpr std::array<uint8_t, 8> kMagic = {'S', 'V', 'K', 'D', 'B', '\x01', '\x00', '\x00'};
+constexpr uint32_t kMaxKdbLogicWidth = 1u << 20u;
+constexpr uint32_t kMaxKdbRecordCount = 1u << 24u;
+
+Result<ir_rtl::ValueKind> DecodeValueKind(uint8_t raw) {
+  if (raw > static_cast<uint8_t>(ir_rtl::ValueKind::kAnyConst)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, sv::Format("invalid .svkdb ValueKind tag {}", raw)));
+  }
+  return static_cast<ir_rtl::ValueKind>(raw);
+}
+
+Result<ir_rtl::NetOp> DecodeNetOp(uint8_t raw) {
+  if (raw > static_cast<uint8_t>(ir_rtl::NetOp::kIsUnknown)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, sv::Format("invalid .svkdb NetOp tag {}", raw)));
+  }
+  return static_cast<ir_rtl::NetOp>(raw);
+}
+
+Result<ir_rtl::Edge> DecodeEdge(uint8_t raw) {
+  if (raw > static_cast<uint8_t>(ir_rtl::Edge::kNegedge)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, sv::Format("invalid .svkdb Edge tag {}", raw)));
+  }
+  return static_cast<ir_rtl::Edge>(raw);
+}
+
+Result<syntax::PortDir> DecodePortDir(uint8_t raw) {
+  if (raw > static_cast<uint8_t>(syntax::PortDir::kRef)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, sv::Format("invalid .svkdb PortDir tag {}", raw)));
+  }
+  return static_cast<syntax::PortDir>(raw);
+}
+
+Result<ir_rtl::CheckKind> DecodeCheckKind(uint8_t raw) {
+  if (raw > static_cast<uint8_t>(ir_rtl::CheckKind::kCover)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, sv::Format("invalid .svkdb CheckKind tag {}", raw)));
+  }
+  return static_cast<ir_rtl::CheckKind>(raw);
+}
+
+Result<ir_power::ClampValue> DecodeClampValue(uint8_t raw) {
+  if (raw > static_cast<uint8_t>(ir_power::ClampValue::kAny)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, sv::Format("invalid .svkdb ClampValue tag {}", raw)));
+  }
+  return static_cast<ir_power::ClampValue>(raw);
+}
 
 uint64_t Fnv1a64(const uint8_t* data, size_t len) noexcept {
   uint64_t h = 0xcbf29ce484222325ULL;
@@ -121,19 +179,47 @@ class Reader {
     pos_ += n;
     return out;
   }
+  [[nodiscard]] size_t Remaining() const noexcept { return len_ - pos_; }
+
+  Status CheckCount(uint32_t count, size_t min_bytes_per_elem, std::string_view what) const {
+    if (count > kMaxKdbRecordCount ||
+        (min_bytes_per_elem > 0u &&
+         static_cast<size_t>(count) > Remaining() / min_bytes_per_elem)) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kIo,
+          sv::Format("corrupted .svkdb {} count {} exceeds stream bounds", what, count)));
+    }
+    return OkStatus();
+  }
+
   Result<Logic4> Logic() {
     SV_ASSIGN_OR_RETURN(uint32_t w, U32());
+    if (w > kMaxKdbLogicWidth) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kIo,
+          sv::Format(".svkdb Logic4 width {} exceeds maximum {}", w, kMaxKdbLogicWidth)));
+    }
     SV_ASSIGN_OR_RETURN(bool is_s, Bool());
     SV_ASSIGN_OR_RETURN(std::string bits, Str());
-    Logic4 lv = Logic4::Zero(w == 0 ? 1u : w, is_s);
-    for (uint32_t i = 0; i < bits.size() && i < lv.Width(); ++i) {
+    const uint32_t eff_w = (w == 0u) ? 1u : w;
+    if (bits.size() > eff_w) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, ".svkdb Logic4 bit payload exceeds declared width"));
+    }
+    Logic4 lv = Logic4::Zero(eff_w, is_s);
+    for (uint32_t i = 0; i < bits.size(); ++i) {
       Bit4 b = Bit4::kZero;
-      if (bits[i] == '1') {
+      if (bits[i] == '0') {
+        b = Bit4::kZero;
+      } else if (bits[i] == '1') {
         b = Bit4::kOne;
       } else if (bits[i] == 'x') {
         b = Bit4::kX;
       } else if (bits[i] == 'z') {
         b = Bit4::kZ;
+      } else {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, ".svkdb Logic4 contains invalid 4-state bit character"));
       }
       lv.SetBit(i, b);
     }
@@ -146,23 +232,7 @@ class Reader {
   size_t pos_ = 0;
 };
 
-std::string EscapeJson(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8);
-  out.push_back('"');
-  for (char c : s) {
-    if (c == '"' || c == '\\') {
-      out.push_back('\\');
-      out.push_back(c);
-    } else if (c == '\n') {
-      out.append("\\n");
-    } else {
-      out.push_back(c);
-    }
-  }
-  out.push_back('"');
-  return out;
-}
+using sv::base::EscapeJson;
 
 std::string_view Trim(std::string_view s) {
   while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {
@@ -347,18 +417,20 @@ Result<KdbSnapshot> DeserializeKdb(const std::vector<uint8_t>& bytes) {
   SV_ASSIGN_OR_RETURN(snap.netlist.top_name, r.Str());
 
   SV_ASSIGN_OR_RETURN(uint32_t nvals, r.U32());
+  SV_RETURN_IF_ERROR(r.CheckCount(nvals, 36u, "values"));
   snap.netlist.values.reserve(nvals);
   for (uint32_t i = 0; i < nvals; ++i) {
     ir_rtl::ValueNode vn;
     SV_ASSIGN_OR_RETURN(uint8_t k, r.U8());
     SV_ASSIGN_OR_RETURN(uint8_t op, r.U8());
-    vn.kind = static_cast<ir_rtl::ValueKind>(k);
-    vn.op = static_cast<ir_rtl::NetOp>(op);
+    SV_ASSIGN_OR_RETURN(vn.kind, DecodeValueKind(k));
+    SV_ASSIGN_OR_RETURN(vn.op, DecodeNetOp(op));
     SV_ASSIGN_OR_RETURN(vn.width, r.U32());
     SV_ASSIGN_OR_RETURN(vn.is_signed, r.Bool());
     SV_ASSIGN_OR_RETURN(vn.four_state, r.Bool());
     SV_ASSIGN_OR_RETURN(vn.const_val, r.Logic());
     SV_ASSIGN_OR_RETURN(uint32_t nargs, r.U32());
+    SV_RETURN_IF_ERROR(r.CheckCount(nargs, 4u, "value args"));
     vn.args.reserve(nargs);
     for (uint32_t a = 0; a < nargs; ++a) {
       SV_ASSIGN_OR_RETURN(uint32_t raw, r.U32());
@@ -373,6 +445,7 @@ Result<KdbSnapshot> DeserializeKdb(const std::vector<uint8_t>& bytes) {
   }
 
   SV_ASSIGN_OR_RETURN(uint32_t nstates, r.U32());
+  SV_RETURN_IF_ERROR(r.CheckCount(nstates, 22u, "states"));
   snap.netlist.states.reserve(nstates);
   for (uint32_t i = 0; i < nstates; ++i) {
     ir_rtl::State st;
@@ -385,8 +458,8 @@ Result<KdbSnapshot> DeserializeKdb(const std::vector<uint8_t>& bytes) {
     if (has_clk) {
       SV_ASSIGN_OR_RETURN(uint32_t csig, r.U32());
       SV_ASSIGN_OR_RETURN(uint8_t cedge, r.U8());
-      st.clock = ir_rtl::ClockSpec{.signal = ir_rtl::ValueId(csig),
-                                   .edge = static_cast<ir_rtl::Edge>(cedge)};
+      SV_ASSIGN_OR_RETURN(ir_rtl::Edge edge, DecodeEdge(cedge));
+      st.clock = ir_rtl::ClockSpec{.signal = ir_rtl::ValueId(csig), .edge = edge};
     }
     SV_ASSIGN_OR_RETURN(bool has_arst, r.Bool());
     if (has_arst) {
@@ -406,6 +479,7 @@ Result<KdbSnapshot> DeserializeKdb(const std::vector<uint8_t>& bytes) {
   }
 
   SV_ASSIGN_OR_RETURN(uint32_t nmems, r.U32());
+  SV_RETURN_IF_ERROR(r.CheckCount(nmems, 20u, "memories"));
   snap.netlist.memories.reserve(nmems);
   for (uint32_t i = 0; i < nmems; ++i) {
     ir_rtl::Memory m;
@@ -414,6 +488,7 @@ Result<KdbSnapshot> DeserializeKdb(const std::vector<uint8_t>& bytes) {
     SV_ASSIGN_OR_RETURN(m.data_width, r.U32());
     SV_ASSIGN_OR_RETURN(m.depth, r.U32());
     SV_ASSIGN_OR_RETURN(uint32_t nw, r.U32());
+    SV_RETURN_IF_ERROR(r.CheckCount(nw, 13u, "memory write ports"));
     m.writes.reserve(nw);
     for (uint32_t j = 0; j < nw; ++j) {
       ir_rtl::MemWritePort wp;
@@ -421,8 +496,8 @@ Result<KdbSnapshot> DeserializeKdb(const std::vector<uint8_t>& bytes) {
       if (has_clk) {
         SV_ASSIGN_OR_RETURN(uint32_t csig, r.U32());
         SV_ASSIGN_OR_RETURN(uint8_t cedge, r.U8());
-        wp.clock = ir_rtl::ClockSpec{.signal = ir_rtl::ValueId(csig),
-                                     .edge = static_cast<ir_rtl::Edge>(cedge)};
+        SV_ASSIGN_OR_RETURN(ir_rtl::Edge edge, DecodeEdge(cedge));
+        wp.clock = ir_rtl::ClockSpec{.signal = ir_rtl::ValueId(csig), .edge = edge};
       }
       SV_ASSIGN_OR_RETURN(wp.enable.raw, r.U32());
       SV_ASSIGN_OR_RETURN(wp.addr.raw, r.U32());
@@ -433,12 +508,13 @@ Result<KdbSnapshot> DeserializeKdb(const std::vector<uint8_t>& bytes) {
   }
 
   SV_ASSIGN_OR_RETURN(uint32_t nports, r.U32());
+  SV_RETURN_IF_ERROR(r.CheckCount(nports, 15u, "ports"));
   snap.netlist.ports.reserve(nports);
   for (uint32_t i = 0; i < nports; ++i) {
     ir_rtl::TopPort p;
     SV_ASSIGN_OR_RETURN(p.name, r.Str());
     SV_ASSIGN_OR_RETURN(uint8_t d, r.U8());
-    p.dir = static_cast<syntax::PortDir>(d);
+    SV_ASSIGN_OR_RETURN(p.dir, DecodePortDir(d));
     SV_ASSIGN_OR_RETURN(p.width, r.U32());
     SV_ASSIGN_OR_RETURN(p.is_signed, r.Bool());
     SV_ASSIGN_OR_RETURN(p.four_state, r.Bool());
@@ -447,18 +523,19 @@ Result<KdbSnapshot> DeserializeKdb(const std::vector<uint8_t>& bytes) {
   }
 
   SV_ASSIGN_OR_RETURN(uint32_t nchecks, r.U32());
+  SV_RETURN_IF_ERROR(r.CheckCount(nchecks, 15u, "checks"));
   snap.netlist.checks.reserve(nchecks);
   for (uint32_t i = 0; i < nchecks; ++i) {
     ir_rtl::Check c;
     SV_ASSIGN_OR_RETURN(uint8_t k, r.U8());
-    c.kind = static_cast<ir_rtl::CheckKind>(k);
+    SV_ASSIGN_OR_RETURN(c.kind, DecodeCheckKind(k));
     SV_ASSIGN_OR_RETURN(c.name, r.Str());
     SV_ASSIGN_OR_RETURN(bool has_clk, r.Bool());
     if (has_clk) {
       SV_ASSIGN_OR_RETURN(uint32_t csig, r.U32());
       SV_ASSIGN_OR_RETURN(uint8_t cedge, r.U8());
-      c.clock = ir_rtl::ClockSpec{.signal = ir_rtl::ValueId(csig),
-                                  .edge = static_cast<ir_rtl::Edge>(cedge)};
+      SV_ASSIGN_OR_RETURN(ir_rtl::Edge edge, DecodeEdge(cedge));
+      c.clock = ir_rtl::ClockSpec{.signal = ir_rtl::ValueId(csig), .edge = edge};
     }
     SV_ASSIGN_OR_RETURN(c.enable.raw, r.U32());
     SV_ASSIGN_OR_RETURN(c.cond.raw, r.U32());
@@ -472,6 +549,8 @@ Result<KdbSnapshot> DeserializeKdb(const std::vector<uint8_t>& bytes) {
     SV_ASSIGN_OR_RETURN(pi.upf_version, r.Str());
     SV_ASSIGN_OR_RETURN(pi.top_scope, r.Str());
     SV_ASSIGN_OR_RETURN(uint32_t nd, r.U32());
+    SV_RETURN_IF_ERROR(r.CheckCount(nd, 16u, "power domains"));
+    pi.domains.reserve(nd);
     for (uint32_t i = 0; i < nd; ++i) {
       ir_power::PowerDomain d;
       SV_ASSIGN_OR_RETURN(d.name, r.Str());
@@ -481,6 +560,8 @@ Result<KdbSnapshot> DeserializeKdb(const std::vector<uint8_t>& bytes) {
       pi.domains.push_back(std::move(d));
     }
     SV_ASSIGN_OR_RETURN(uint32_t nsw, r.U32());
+    SV_RETURN_IF_ERROR(r.CheckCount(nsw, 20u, "power switches"));
+    pi.switches.reserve(nsw);
     for (uint32_t i = 0; i < nsw; ++i) {
       ir_power::PowerSwitch sw;
       SV_ASSIGN_OR_RETURN(sw.name, r.Str());
@@ -491,13 +572,15 @@ Result<KdbSnapshot> DeserializeKdb(const std::vector<uint8_t>& bytes) {
       pi.switches.push_back(std::move(sw));
     }
     SV_ASSIGN_OR_RETURN(uint32_t ni, r.U32());
+    SV_RETURN_IF_ERROR(r.CheckCount(ni, 13u, "isolation rules"));
+    pi.isolations.reserve(ni);
     for (uint32_t i = 0; i < ni; ++i) {
       ir_power::IsolationRule iso;
       SV_ASSIGN_OR_RETURN(iso.name, r.Str());
       SV_ASSIGN_OR_RETURN(iso.domain, r.Str());
       SV_ASSIGN_OR_RETURN(iso.isolation_signal, r.Str());
       SV_ASSIGN_OR_RETURN(uint8_t cl, r.U8());
-      iso.clamp_value = static_cast<ir_power::ClampValue>(cl);
+      SV_ASSIGN_OR_RETURN(iso.clamp_value, DecodeClampValue(cl));
       pi.isolations.push_back(std::move(iso));
     }
     snap.power_intent = std::move(pi);

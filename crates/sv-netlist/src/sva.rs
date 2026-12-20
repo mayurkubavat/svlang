@@ -520,8 +520,6 @@ impl<'a> Matcher<'a> {
                 return Err("unbounded local-variable reassignment or assumption".into());
             }
             SeqExpr::Clocked { .. } => return Err("a sequence with its own clock".into()),
-            #[allow(unreachable_patterns)]
-            _ => return Err("a sequence operator".into()),
         }
         Ok(out)
     }
@@ -600,8 +598,6 @@ pub(crate) fn prop_name(p: &PropExpr) -> &'static str {
         PropExpr::IfElse { .. } => "property `if`",
         PropExpr::AcceptOn { .. } => "`accept_on` / `reject_on`",
         PropExpr::Clocked { .. } => "a property with its own clock inside",
-        #[allow(unreachable_patterns)]
-        _ => "a property operator",
     }
 }
 

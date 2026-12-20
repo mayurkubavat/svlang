@@ -17,7 +17,7 @@
 
 use crate::fx::{FxMap as HashMap, FxSet as HashSet};
 
-use sv_syntax::{Child, NodeId, SyntaxKind, Tree};
+use sv_syntax::{NodeId, SyntaxKind, Tree};
 use SyntaxKind::*;
 
 use crate::names::Diag;
@@ -39,27 +39,12 @@ fn text(t: &Tree, n: NodeId) -> String {
     s
 }
 
-fn name_of(t: &Tree, n: NodeId) -> String {
-    t.child(n, Name).map(|c| t.bare_text(c)).unwrap_or_default()
-}
-
-fn own_toks(t: &Tree, n: NodeId) -> Vec<&str> {
-    t.node(n)
-        .children
-        .iter()
-        .filter_map(|c| match c {
-            Child::Token(i) => Some(&*t.tokens[*i as usize].text),
-            Child::Node(_) => None,
-        })
-        .collect()
-}
-
 /// A class's header lists: `extends ...` and `implements ...` items.
 fn header_lists(t: &Tree, class: NodeId, kw: &str) -> Vec<NodeId> {
     let header = t.child(class, Header);
     t.children(class)
         .chain(header.into_iter().flat_map(|h| t.children(h)))
-        .filter(|&c| t.kind(c) == Extends && own_toks(t, c).first() == Some(&kw))
+        .filter(|&c| t.kind(c) == Extends && t.own_token_texts(c).collect::<Vec<_>>().first() == Some(&kw))
         .flat_map(|e| t.children(e).filter(|&d| t.kind(d) == DataType).collect::<Vec<_>>())
         .collect()
 }
@@ -70,7 +55,7 @@ fn params(t: &Tree, class: NodeId) -> Vec<(String, bool, Option<String>)> {
     let Some(pl) = t.child(class, Header).and_then(|h| t.child(h, ParamList)) else { return out };
     let mut ty = false;
     for p in t.children(pl).filter(|&p| t.kind(p) == ParamDecl) {
-        let own = own_toks(t, p);
+        let own = t.own_token_texts(p).collect::<Vec<_>>();
         if own.contains(&"type") {
             ty = true;
         } else if own.iter().any(|x| matches!(*x, "parameter" | "localparam")) || t.child(p, DataType).is_some() {
@@ -82,7 +67,7 @@ fn params(t: &Tree, class: NodeId) -> Vec<(String, bool, Option<String>)> {
         }
         for d in t.children(p).filter(|&d| t.kind(d) == Declarator) {
             let v = t.children(d).find(|&c| !matches!(t.kind(c), Name | Dim)).map(|v| text(t, v));
-            out.push((name_of(t, d), ty, v));
+            out.push((t.decl_name(d).unwrap_or_default(), ty, v));
         }
     }
     out
@@ -90,12 +75,12 @@ fn params(t: &Tree, class: NodeId) -> Vec<(String, bool, Option<String>)> {
 
 /// The class a header item names, and its argument texts by position or name.
 fn item(t: &Tree, d: NodeId) -> (String, Vec<(Option<String>, String)>) {
-    let toks: Vec<&str> = own_toks(t, d);
+    let toks: Vec<&str> = t.own_token_texts(d).collect::<Vec<_>>();
     let name = toks.iter().rev().find(|x| **x != "::").map(|x| x.to_string()).unwrap_or_default();
     let mut args = Vec::new();
     if let Some(al) = t.child(d, ParamList).and_then(|p| t.child(p, ArgList)) {
         for a in t.children(al).filter(|&a| t.kind(a) == Arg) {
-            let own = own_toks(t, a);
+            let own = t.own_token_texts(a).collect::<Vec<_>>();
             let v = t.children(a).next().map(|v| text(t, v)).unwrap_or_default();
             let key = (own.first() == Some(&".")).then(|| own.get(1).map(|s| s.to_string())).flatten();
             args.push((key, v));
@@ -160,7 +145,7 @@ impl Classes<'_> {
             return None;
         }
         let t = &self.trees[c.tree];
-        let cname = name_of(t, c.node);
+        let cname = t.decl_name(c.node).unwrap_or_default();
         let spec: String = {
             let mut v: Vec<_> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
             v.sort();
@@ -169,7 +154,7 @@ impl Classes<'_> {
         for m in t.children(c.node) {
             match t.kind(m) {
                 MethodPrototype => {
-                    let name = name_of(t, m);
+                    let name = t.decl_name(m).unwrap_or_default();
                     let ret = t.child(m, ReturnType).map(|r| text(t, r)).unwrap_or_default();
                     let mut sig = vec![subst(&ret, map)];
                     if let Some(pl) = t.child(m, PortList) {
@@ -184,7 +169,10 @@ impl Classes<'_> {
                     into.methods.entry(name).or_default().insert(sig.join("|"));
                 }
                 TypedefDecl => {
-                    into.types.entry(name_of(t, m)).or_default().insert(format!("{cname}#({spec})"));
+                    into.types
+                        .entry(t.decl_name(m).unwrap_or_default())
+                        .or_default()
+                        .insert(format!("{cname}#({spec})"));
                 }
                 _ => {}
             }
@@ -211,18 +199,18 @@ pub fn check(trees: &[Tree]) -> Vec<Diag> {
     for (ix, t) in trees.iter().enumerate() {
         for n in t.preorder() {
             if t.kind(n) == ClassDecl {
-                by_name.entry(name_of(t, n)).or_default().push(At { tree: ix, node: n });
+                by_name.entry(t.decl_name(n).unwrap_or_default()).or_default().push(At { tree: ix, node: n });
             }
         }
     }
     let cx = Classes { trees, by_name };
     let mut out = Vec::new();
     for (ix, t) in trees.iter().enumerate() {
-        let parent = parents(t);
+        let parent = t.parents();
         for n in t.preorder() {
             match t.kind(n) {
                 ClassDecl => class_rules(&cx, ix, t, n, &mut out),
-                ScopedExpr => unadorned(&cx, ix, t, n, &parent, &mut out),
+                ScopedExpr => unadorned(&cx, ix, t, n, parent, &mut out),
                 _ => {}
             }
         }
@@ -230,20 +218,10 @@ pub fn check(trees: &[Tree]) -> Vec<Diag> {
     out
 }
 
-fn parents(t: &Tree) -> Vec<u32> {
-    let mut parent = vec![u32::MAX; t.nodes.len()];
-    for n in t.preorder() {
-        for c in t.children(n) {
-            parent[c.0 as usize] = n.0;
-        }
-    }
-    parent
-}
-
 fn class_rules(cx: &Classes, ix: usize, t: &Tree, n: NodeId, out: &mut Vec<Diag>) {
-    let own = own_toks(t, n);
+    let own = t.own_token_texts(n).collect::<Vec<_>>();
     let interface = own.contains(&"interface");
-    let cname = name_of(t, n);
+    let cname = t.decl_name(n).unwrap_or_default();
     let my_params = params(t, n);
     let extends_list = header_lists(t, n, "extends");
     let implements = header_lists(t, n, "implements");
@@ -271,7 +249,7 @@ fn class_rules(cx: &Classes, ix: usize, t: &Tree, n: NodeId, out: &mut Vec<Diag>
                     node: m,
                     message: format!("interface class '{cname}' cannot contain covergroups"),
                 }),
-                MethodPrototype if !own_toks(t, m).contains(&"pure") => out.push(Diag {
+                MethodPrototype if !t.own_token_texts(m).collect::<Vec<_>>().contains(&"pure") => out.push(Diag {
                     tree: ix,
                     node: m,
                     message: format!("interface class '{cname}' methods must be pure virtual"),
@@ -285,7 +263,7 @@ fn class_rules(cx: &Classes, ix: usize, t: &Tree, n: NodeId, out: &mut Vec<Diag>
         for &d in &extends_list {
             let (name, _) = item(t, d);
             if let Some(c) = cx.unique(&name) {
-                if !own_toks(&cx.trees[c.tree], c.node).contains(&"interface") {
+                if !&cx.trees[c.tree].own_token_texts(c.node).collect::<Vec<_>>().contains(&"interface") {
                     out.push(Diag {
                         tree: ix,
                         node: d,
@@ -298,7 +276,7 @@ fn class_rules(cx: &Classes, ix: usize, t: &Tree, n: NodeId, out: &mut Vec<Diag>
         for &d in &extends_list {
             let (name, _) = item(t, d);
             if let Some(c) = cx.unique(&name) {
-                if own_toks(&cx.trees[c.tree], c.node).contains(&"interface") {
+                if cx.trees[c.tree].own_token_texts(c.node).any(|s| s == "interface") {
                     out.push(Diag {
                         tree: ix,
                         node: d,
@@ -321,7 +299,7 @@ fn class_rules(cx: &Classes, ix: usize, t: &Tree, n: NodeId, out: &mut Vec<Diag>
         }
         // Defined after this class, with only a forward typedef before it.
         if let Some(c) = cx.unique(&name) {
-            if !interface && !own_toks(&cx.trees[c.tree], c.node).contains(&"interface") {
+            if !interface && !&cx.trees[c.tree].own_token_texts(c.node).collect::<Vec<_>>().contains(&"interface") {
                 out.push(Diag {
                     tree: ix,
                     node: d,
@@ -354,7 +332,7 @@ fn class_rules(cx: &Classes, ix: usize, t: &Tree, n: NodeId, out: &mut Vec<Diag>
     let mut mine: HashSet<String> = my_params.iter().map(|p| p.0.clone()).collect();
     for m in t.children(n) {
         if matches!(t.kind(m), TypedefDecl | FunctionDecl | TaskDecl | MethodPrototype) {
-            mine.insert(name_of(t, m));
+            mine.insert(t.decl_name(m).unwrap_or_default());
         }
     }
     let mut names: Vec<&String> = all.methods.keys().collect();

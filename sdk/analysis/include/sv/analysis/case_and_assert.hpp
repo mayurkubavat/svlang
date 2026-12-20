@@ -1,21 +1,20 @@
-// =============================================================================
-// sv/analysis/case_and_assert.hpp — 4-State Case Decision, SVA Clock & Compare
-// =============================================================================
-//
-// Layer 1.5 (`sv::analysis`): depends strictly on `sv::base`, `sv::syntax`, and
-// `sv::sema`. Implements three post-elaboration static analysis passes:
-//   1. 4-State Bit-Cube / Case Decision Analyzer (IEEE 1800-2023 §12.5.3):
-//      detects overlapping case arms (`ANL-CAS-001`), incomplete case coverage
-//      via bounded Shannon-expansion Decision DAG (`ANL-CAS-002`), and
-//      unreachable/redundant duplicate arms (`ANL-CAS-003`).
-//   2. SVA Leading-Clock Inference Analyzer (IEEE 1800-2023 §16.14.6):
-//      resolves leading clocks across explicit property/sequence events,
-//      enclosing `always_ff`/`always` edge controls, and `default clocking`
-//      declarations (`ANL-CLK-001`).
-//   3. Tautological & Impossible Comparison Analyzer (IEEE 1800-2023 §11.4.4):
-//      flags unsigned `< 0` / `>= 0` (`ANL-CMP-001`) and out-of-range
-//      comparisons against constants strictly exceeding `2^W - 1` (`ANL-CMP-002`).
-// =============================================================================
+/// @file
+/// @brief 4-State Case Decision, SVA Clock & Compare
+///
+///
+/// Layer 1.5 (`sv::analysis`): depends strictly on `sv::base`, `sv::syntax`, and
+/// `sv::sema`. Implements three post-elaboration static analysis passes:
+///   1. 4-State Bit-Cube / Case Decision Analyzer (IEEE 1800-2023 §12.5.3):
+///      detects overlapping case arms (`ANL-CAS-001`), incomplete case coverage
+///      via bounded Shannon-expansion Decision DAG (`ANL-CAS-002`), and
+///      unreachable/redundant duplicate arms (`ANL-CAS-003`).
+///   2. SVA Leading-Clock Inference Analyzer (IEEE 1800-2023 §16.14.6):
+///      resolves leading clocks across explicit property/sequence events,
+///      enclosing `always_ff`/`always` edge controls, and `default clocking`
+///      declarations (`ANL-CLK-001`).
+///   3. Tautological & Impossible Comparison Analyzer (IEEE 1800-2023 §11.4.4):
+///      flags unsigned `< 0` / `>= 0` (`ANL-CMP-001`) and out-of-range
+///      comparisons against constants strictly exceeding `2^W - 1` (`ANL-CMP-002`).
 
 #pragma once
 
@@ -38,9 +37,13 @@ namespace sv::analysis {
 ///   - `xz_mask` bit `i == 1` with `care_mask` bit `i == 1`: bit `i` explicitly
 ///     matches `X` (`val=0, xz=1`) or `Z` (`val=1, xz=1`).
 struct CaseBitCube {
+  /// Val mask.
   uint64_t val_mask = 0u;
+  /// Care mask.
   uint64_t care_mask = 0u;
+  /// Xz mask.
   uint64_t xz_mask = 0u;
+  /// Bit width.
   uint32_t width = 0u;
 
   /// True iff two bit-cubes have a non-empty intersection in the selector domain.
@@ -59,9 +62,13 @@ struct CaseBitCube {
 
 /// Per-instance telemetry summary emitted by `AnalyzeInstanceCaseAndAssert`.
 struct InstanceCaseAssertSummary {
+  /// Instance path.
   std::string instance_path;
+  /// Case statements.
   size_t case_statements = 0u;
+  /// Assertions.
   size_t assertions = 0u;
+  /// Inferred clocks.
   size_t inferred_clocks = 0u;
 };
 

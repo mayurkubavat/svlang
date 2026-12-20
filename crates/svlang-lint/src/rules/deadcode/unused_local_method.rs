@@ -51,7 +51,7 @@ pub(crate) fn unused_local_method(c: &Cst, out: &mut Sink) {
     }
 }
 
-/// The calls slang's visit of a body sees (see [`body_refs`]).
+/// Collects all `CallExpr` nodes inside `body` (see `body_refs_if_good`).
 fn body_calls(c: &Cst, body: NodeId) -> Vec<NodeId> {
     crate::support::slang_ast::subtree(c, body)
         .into_iter()

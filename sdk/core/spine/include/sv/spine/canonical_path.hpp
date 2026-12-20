@@ -1,18 +1,17 @@
-// =============================================================================
-// sv/spine/canonical_path.hpp — Canonical Cross-Domain Hierarchical Path
-// =============================================================================
-//
-// Universal slash-separated path identifier shared across SystemVerilog, UPF,
-// SystemC, SDC, and RDL entities in `sv::spine::DesignGraph`:
-//   - Hierarchy path:  `/top/u_cpu/u_alu`
-//   - Property path:   `/top/u_cpu/u_alu.valid`
-//   - Domain path:     `/top@PD_CORE`
-//   - Root path:       `/`
-//
-// Dotted SystemVerilog hierarchical paths (`top.u_cpu.valid`) are normalized
-// deterministically to canonical slash form (`/top/u_cpu/valid`), while
-// slash-form paths preserve a trailing `.property` suffix.
-// =============================================================================
+/// @file
+/// @brief Canonical Cross-Domain Hierarchical Path
+///
+///
+/// Universal slash-separated path identifier shared across SystemVerilog, UPF,
+/// SystemC, SDC, and RDL entities in `sv::spine::DesignGraph`:
+///   - Hierarchy path:  `/top/u_cpu/u_alu`
+///   - Property path:   `/top/u_cpu/u_alu.valid`
+///   - Domain path:     `/top@PD_CORE`
+///   - Root path:       `/`
+///
+/// Dotted SystemVerilog hierarchical paths (`top.u_cpu.valid`) are normalized
+/// deterministically to canonical slash form (`/top/u_cpu/valid`), while
+/// slash-form paths preserve a trailing `.property` suffix.
 
 #pragma once
 
@@ -73,7 +72,9 @@ class CanonicalPath {
   /// `**` (zero or more segments), and `?` (single non-`/` character).
   [[nodiscard]] bool MatchesGlob(std::string_view pattern) const;
 
+  /// Equality comparison operator.
   bool operator==(const CanonicalPath&) const noexcept = default;
+  /// Less-than ordering operator.
   auto operator<=>(const CanonicalPath&) const noexcept = default;
 
  private:
@@ -84,8 +85,10 @@ class CanonicalPath {
 
 }  // namespace sv::spine
 
+/// `std::hash` specialization for `std::hash< sv::spine::CanonicalPath >`.
 template <>
 struct std::hash<sv::spine::CanonicalPath> {
+  /// Overloaded `` operator.
   size_t operator()(const sv::spine::CanonicalPath& p) const noexcept {
     return std::hash<std::string_view>{}(p.Str());
   }

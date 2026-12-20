@@ -1,6 +1,6 @@
-# `tools/` — Static Linter & Language Server Libraries
+# `tools/` — Developer Tooling, Protocol Servers & Static Analysis Libraries
 
-Layer 4 developer-tooling libraries built on top of `sv::syntax`, `sv::sema`, and `sv::ir_rtl`. Both libraries compile with `-std=c++23 -fno-exceptions -fno-rtti`, have zero third-party dependencies, and are thread-safe per session.
+Layer 4 developer-tooling libraries built on top of `sv::syntax`, `sv::sema`, `sv::ir_rtl`, `sv::spine`, and `sv::views`. All four libraries compile with `-std=c++23 -fno-exceptions -fno-rtti`, have zero third-party dependencies, and are thread-safe per session.
 
 ## Components
 

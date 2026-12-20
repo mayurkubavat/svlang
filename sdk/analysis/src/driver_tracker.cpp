@@ -1,3 +1,9 @@
+/// @file
+/// @brief Bit-level multi-driver, mixed procedural/continuous, and net-type conflict analyzer.
+///
+/// Invariant: tracks bit-range intervals per signal across continuous assigns, processes, and child
+/// ports.
+
 // =============================================================================
 // driver_tracker.cpp — Longest Static Prefix Bit-Range Driver Tracker
 // =============================================================================

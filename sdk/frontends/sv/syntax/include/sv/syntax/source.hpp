@@ -1,23 +1,22 @@
-// =============================================================================
-// sv/syntax/source.hpp — Source File Table & O(log N) Line/Column Index
-// =============================================================================
-//
-// HOW THIS MODULE WORKS
-// ---------------------
-// Every token, AST node, elaborated signal, and runtime `WaveDb` event carries
-// a compact `sv::SourceLoc` whose `file` field is a 1-based index into
-// `SourceManager` (`0` = unknown/synthetic).
-//
-// When a file is registered (`AddBuffer` or `LoadFile`), `SourceManager` scans
-// its newlines once to build a sorted `line_offsets` vector:
-//
-//   line_offsets[0] = 0          (byte offset of line 1, col 1)
-//   line_offsets[1] = 24         (byte offset of line 2, col 1)
-//   ...
-//
-// Converting any byte offset into `(line, column)` then takes O(log L) via
-// `std::upper_bound`, without storing line/col per byte during lexing.
-// =============================================================================
+/// @file
+/// @brief Source File Table & O(log N) Line/Column Index
+///
+///
+/// HOW THIS MODULE WORKS
+/// ---------------------
+/// Every token, AST node, elaborated signal, and runtime `WaveDb` event carries
+/// a compact `sv::SourceLoc` whose `file` field is a 1-based index into
+/// `SourceManager` (`0` = unknown/synthetic).
+///
+/// When a file is registered (`AddBuffer` or `LoadFile`), `SourceManager` scans
+/// its newlines once to build a sorted `line_offsets` vector:
+///
+///   line_offsets[0] = 0          (byte offset of line 1, col 1)
+///   line_offsets[1] = 24         (byte offset of line 2, col 1)
+///   ...
+///
+/// Converting any byte offset into `(line, column)` then takes O(log L) via
+/// `std::upper_bound`, without storing line/col per byte during lexing.
 
 #pragma once
 
@@ -40,15 +39,20 @@ namespace sv::syntax {
 /// Immutable source file buffer owned by `SourceManager`.
 struct SourceFile {
   uint32_t id = 0;  ///< 1-based file ID (`0` is reserved for unknown).
+  /// File or hierarchical canonical path.
   std::string path;
+  /// Content.
   std::string content;
   std::vector<uint32_t> line_offsets;  ///< Sorted byte offsets where each 1-based line begins.
 };
 
 /// Single preprocessor macro expansion frame stored in `SourceManager` for backtraces.
 struct MacroExpansionRecord {
+  /// Macro name.
   std::string macro_name;
+  /// Call loc.
   SourceLoc call_loc = SourceLoc::Unknown();
+  /// Def loc.
   SourceLoc def_loc = SourceLoc::Unknown();
   uint32_t parent_id = 0;  ///< 1-based parent expansion ID (`0` = top-level call).
   uint32_t top_file = 0;   ///< Outermost file ID where expansion began.

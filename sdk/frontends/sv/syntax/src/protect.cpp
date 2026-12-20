@@ -1,3 +1,8 @@
+/// @file
+/// @brief IEEE 1735-2014 IP encryption envelope parser and in-memory key-store decryption helpers.
+///
+/// Invariant: zero external crypto library dependencies; validates envelope framing strictly.
+
 // =============================================================================
 // sv/syntax/protect.cpp — IEEE 1735-2014 In-Memory Decryption & Zero-Leak Redaction
 // =============================================================================

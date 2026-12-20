@@ -81,3 +81,76 @@ endmodule
     assert!(json.contains("\"top\": \"fifo_ctrl\""));
     assert!(json.contains("\"relational_preds\":"));
 }
+
+#[test]
+fn svmeta_checks_async_reset_monotonicity_and_full_taint_edges() {
+    let sv = r#"
+module m (
+    input  logic       clk,
+    input  logic       arst,
+    input  logic       trig,
+    input  logic [1:0] wa,
+    input  logic [1:0] ra,
+    output logic       y
+);
+    logic sticky_ok   = 1'b0;
+    logic sticky_arst = 1'b0;
+    logic uninit_rst;
+    logic uninit_en;
+    logic uninit_mem;
+    logic dst_arst    = 1'b0;
+    logic dst_lat;
+    logic dst_mem     = 1'b0;
+    logic [0:0] mem [0:3];
+
+    always_ff @(posedge clk) begin
+        sticky_ok <= sticky_ok | trig;
+        uninit_rst <= trig;
+        uninit_en  <= trig;
+        uninit_mem <= trig;
+        mem[wa]    <= uninit_mem;
+        dst_mem    <= mem[ra];
+    end
+
+    always_ff @(posedge clk or posedge arst) begin
+        if (arst) sticky_arst <= 1'b0;
+        else      sticky_arst <= sticky_arst | trig;
+    end
+
+    always_ff @(posedge clk or posedge uninit_rst) begin
+        if (uninit_rst) dst_arst <= 1'b1;
+        else            dst_arst <= dst_arst;
+    end
+
+    always_latch begin
+        if (uninit_en) dst_lat = 1'b1;
+    end
+
+    assign y = sticky_ok ^ sticky_arst ^ dst_arst ^ dst_lat ^ dst_mem;
+endmodule
+"#;
+
+    let tree = parse_source(sv, "m.sv", Options::default());
+    let nl = lower_trees(&[tree], &[], &[], &LowerConfig::default()).unwrap_netlist();
+    let meta = extract_svmeta(&nl);
+
+    assert!(
+        meta.phases.iter().any(|p| p.path.ends_with(".sticky_ok") && p.kind == PhaseKind::Monotone0To1),
+        "expected Monotone0To1 on sticky_ok, got {:?}",
+        meta.phases
+    );
+    assert!(
+        !meta.phases.iter().any(|p| p.path.ends_with(".sticky_arst")),
+        "async reset to 0 must disqualify sticky_arst from Monotone0To1: {:?}",
+        meta.phases
+    );
+
+    let sid_of = |suffix: &str| nl.states.iter().find(|s| s.name.ends_with(suffix)).expect(suffix).id.0;
+    let reachable = &meta.taint_roots.reachable_latch_ids;
+    assert!(reachable.contains(&sid_of(".dst_arst")), "taint should reach dst_arst via async_reset: {reachable:?}");
+    assert!(reachable.contains(&sid_of(".dst_lat")), "taint should reach dst_lat via latch_enable: {reachable:?}");
+    assert!(
+        reachable.contains(&sid_of(".dst_mem")),
+        "taint should reach dst_mem via Memory write->read: {reachable:?}"
+    );
+}

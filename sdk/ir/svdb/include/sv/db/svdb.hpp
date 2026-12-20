@@ -1,19 +1,18 @@
-// =============================================================================
-// sv/db/svdb.hpp — `.svdb` v2 Immutable Content-Addressed Binary Container
-// =============================================================================
-//
-// Zero-dependency C++23 (`-fno-exceptions -fno-rtti`) canonical binary database
-// container for `svlang-sdk` snapshots:
-//   1. Fixed 64-byte aligned header (`kSvdbMagic`, `kSvdbFormatVersion == 2u`,
-//      64-bit FNV-1a CAS `content_digest`, `header_checksum`).
-//   2. 8-byte aligned Section Directory covering:
-//      `kMetadata`, `kDesignGraph`, `kOverlays`, `kRtlNetlist`,
-//      `kPowerIntent`, `kCausalTrace`, and `kSidecars`.
-//   3. Strict bounds, alignment, overlap, enum-range, and checksum verification
-//      so truncated or corrupted buffers always return a clean `sv::Error`.
-//   4. Fast `InspectSvdb` summary inspection without decoding full netlists,
-//      design graphs, overlays, or causal traces.
-// =============================================================================
+/// @file
+/// @brief `.svdb` v2 Immutable Content-Addressed Binary Container
+///
+///
+/// Zero-dependency C++23 (`-fno-exceptions -fno-rtti`) canonical binary database
+/// container for `svlang-sdk` snapshots:
+///   1. Fixed 64-byte aligned header (`kSvdbMagic`, `kSvdbFormatVersion == 2u`,
+///      64-bit FNV-1a CAS `content_digest`, `header_checksum`).
+///   2. 8-byte aligned Section Directory covering:
+///      `kMetadata`, `kDesignGraph`, `kOverlays`, `kRtlNetlist`,
+///      `kPowerIntent`, `kCausalTrace`, and `kSidecars`.
+///   3. Strict bounds, alignment, overlap, enum-range, and checksum verification
+///      so truncated or corrupted buffers always return a clean `sv::Error`.
+///   4. Fast `InspectSvdb` summary inspection without decoding full netlists,
+///      design graphs, overlays, or causal traces.
 
 #pragma once
 
@@ -99,86 +98,135 @@ enum class LibraryDepKind : uint8_t {
 
 /// Persisted analyzed compilation unit in a named logical library (`work`, `rtl_lib`, `vip_lib`).
 struct AnalyzedLibraryUnit {
+  /// Library.
   std::string library = "work";
+  /// File or hierarchical canonical path.
   std::string path;
+  /// Content hash.
   uint64_t content_hash = 0;
+  /// Interface hash.
   uint64_t interface_hash = 0;
+  /// Flag indicating whether is cell.
   bool is_cell = false;
+  /// Include dirs.
   std::vector<std::string> include_dirs;
+  /// Defines.
   std::vector<std::string> defines;
+  /// Included files.
   std::vector<std::string> included_files;
+  /// Defined packages.
   std::vector<std::string> defined_packages;
+  /// Defined modules.
   std::vector<std::string> defined_modules;
+  /// Defined configs.
   std::vector<std::string> defined_configs;
+  /// Imported packages.
   std::vector<std::string> imported_packages;
+  /// Instantiated cells.
   std::vector<std::string> instantiated_cells;
+  /// Source snapshot.
   std::string source_snapshot;
 };
 
 /// Directed dependency edge between analyzed logical-library compilation units.
 struct LibraryDependencyEdge {
+  /// From library.
   std::string from_library;
+  /// From path.
   std::string from_path;
+  /// To library.
   std::string to_library;
+  /// To path.
   std::string to_path;
+  /// Discriminator kind tag.
   LibraryDepKind kind = LibraryDepKind::kPackageImport;
+  /// Symbol.
   std::string symbol;
 };
 
 /// Multi-library analyzed unit index and cross-library dependency graph stored in `.svdb`.
 struct LogicalLibraryCatalog {
+  /// Search order.
   std::vector<std::string> search_order;
+  /// Units.
   std::vector<AnalyzedLibraryUnit> units;
+  /// Dependencies.
   std::vector<LibraryDependencyEdge> dependencies;
 };
 
 /// Out-of-band sidecar artifact reference stored in the `kSidecars` section.
 struct SidecarLink {
   std::string kind;  ///< "waveform" | "witness" | "ucis" | "proof"
+  /// Uri.
   std::string uri;
+  /// Overlay schema identifier.
   std::string schema;
+  /// Content hash.
   uint64_t content_hash = 0;
 };
 
 /// Single timestamped/cycled causal event linking an entity to its value and driver.
 struct CausalEvent {
+  /// Entity.
   EntityId entity = EntityId::Invalid();
+  /// Time or cycle.
   uint64_t time_or_cycle = 0;
+  /// Associated value payload.
   std::string value;
+  /// Driver entity.
   EntityId driver_entity = EntityId::Invalid();
+  /// Optional human-readable provenance note.
   std::string note;
 };
 
 /// Simulation or formal counterexample/witness causal trace attached to a snapshot.
 struct CausalTrace {
+  /// Identifier name.
   std::string name;
   std::string origin;  ///< "sim" | "formal"
+  /// Events.
   std::vector<CausalEvent> events;
 };
 
 /// Complete canonical multi-domain snapshot persisted in a `.svdb` v2 container.
 struct SvdbSnapshot {
+  /// Binary container format version.
   uint32_t format_version = kSvdbFormatVersion;
+  /// Tool/version string that generated this artifact.
   std::string producer = "svlang-sdk 0.8.0";
   uint64_t source_tree_hash = 0;  ///< Content-addressed input source tree key.
   spine::DesignGraph graph;       ///< Entities, edges, and layered overlays with provenance.
+  /// Netlist.
   std::optional<ir_rtl::Netlist> netlist;
+  /// Power intent.
   std::optional<ir_power::PowerIntent> power_intent;
+  /// Traces.
   std::vector<CausalTrace> traces;
+  /// Sidecars.
   std::vector<SidecarLink> sidecars;
+  /// Logical libraries.
   std::optional<LogicalLibraryCatalog> logical_libraries;
 };
 
 /// Lightweight O(sections) container inspection summary without full IR decoding.
 struct SvdbHeaderSummary {
+  /// Binary container format version.
   uint32_t format_version = 0;
+  /// 64-bit content integrity digest.
   uint64_t content_digest = 0;
+  /// Total size in bytes.
   uint64_t total_bytes = 0;
+  /// Content-addressed hash of the input source tree.
   uint64_t source_tree_hash = 0;
+  /// Tool/version string that generated this artifact.
   std::string producer;
+  /// Sections.
   std::vector<std::string> sections;
+  /// Entity count.
   size_t entity_count = 0;
+  /// Sidecar count.
   size_t sidecar_count = 0;
+  /// Trace count.
   size_t trace_count = 0;
 };
 

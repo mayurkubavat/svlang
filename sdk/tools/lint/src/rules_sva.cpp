@@ -1,3 +1,8 @@
+/// @file
+/// @brief SystemVerilog Assertions (SVA) and formal-property static lint rules (`SVA-*`).
+///
+/// Invariant: operates over both parsed `ConcurrentAssertDecl` AST nodes and comment-masked source.
+
 // =============================================================================
 // rules_sva.cpp — Canonical `SVA-*` Static Lint Rules (20/20 testdata/rules)
 // =============================================================================

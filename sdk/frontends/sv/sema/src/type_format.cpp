@@ -1,3 +1,9 @@
+/// @file
+/// @brief Canonical human-readable formatting for SystemVerilog data types, resolved types, and
+/// call signatures.
+///
+/// Invariant: produces deterministic type strings for diagnostics and `$typename`.
+
 #include "sv/sema/type_format.hpp"
 
 #include <sstream>

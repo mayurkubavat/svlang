@@ -14,6 +14,8 @@
 //! assert_eq!(text, ["logic", "[", "8", "-", "1", ":", "0", "]", "x", ";"]);
 //! ```
 
+#![warn(missing_docs)]
+
 pub mod overlay;
 pub mod protect;
 
@@ -140,6 +142,38 @@ pub struct Output {
     pub protected_regions: Vec<ProtectEnvelopeInfo>,
 }
 
+impl Output {
+    /// Appends another preprocessing [`Output`] from the same [`Preprocessor`]
+    /// run onto `self`, rebasing all token-indexed side tables (`timescales`,
+    /// `timescale_specs`, `default_nettypes`, `line_directives`, `celldefines`,
+    /// and `protected_regions`) by the prior token count.
+    pub fn append(&mut self, mut other: Output) {
+        let base = self.tokens.len() as u32;
+        self.tokens.append(&mut other.tokens);
+        self.diagnostics.append(&mut other.diagnostics);
+        self.macro_uses.append(&mut other.macro_uses);
+        self.macro_defs.append(&mut other.macro_defs);
+        self.includes.append(&mut other.includes);
+        self.conditionals.append(&mut other.conditionals);
+        self.skipped.append(&mut other.skipped);
+        self.mains.append(&mut other.mains);
+        self.timescales.extend(other.timescales.into_iter().map(|(t, u)| (t + base, u)));
+        self.timescale_specs.extend(other.timescale_specs.into_iter().map(|(t, s)| (t + base, s)));
+        self.default_nettypes.extend(other.default_nettypes.into_iter().map(|(t, d)| (t + base, d)));
+        self.line_directives.extend(other.line_directives.into_iter().map(|(t, l, f, lv)| (t + base, l, f, lv)));
+        self.celldefines.extend(other.celldefines.into_iter().map(|(t, c)| (t + base, c)));
+        self.protected_regions.extend(other.protected_regions.into_iter().map(|mut r| {
+            if r.token_start != u32::MAX {
+                r.token_start += base;
+                r.token_end += base;
+            }
+            r
+        }));
+        self.files = other.files;
+        self.sources = other.sources;
+    }
+}
+
 /// A macro definition (`define) recorded in [`Output::macro_defs`].
 #[derive(Clone, Debug)]
 pub struct MacroDef {
@@ -169,10 +203,15 @@ pub struct IncludeEdge {
 /// Kind of conditional compilation directive in [`CondEvent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CondKind {
+    /// `` `ifdef `` directive.
     Ifdef,
+    /// `` `ifndef `` directive.
     Ifndef,
+    /// `` `elsif `` directive.
     Elsif,
+    /// `` `else `` directive.
     Else,
+    /// `` `endif `` directive.
     Endif,
 }
 
@@ -562,34 +601,11 @@ impl Preprocessor {
     }
 
     /// Preprocesses files in order into one token stream: one compilation
-    /// unit, as slang's `--single-unit` reads a file list.
+    /// unit (`-mfcu` / `--single-unit`).
     pub fn run_files(&mut self, paths: &[impl AsRef<Path>]) -> Output {
         let mut all = Output::default();
         for p in paths {
-            let mut out = self.run_file(p.as_ref());
-            let base = all.tokens.len() as u32;
-            all.tokens.append(&mut out.tokens);
-            all.diagnostics.append(&mut out.diagnostics);
-            all.macro_uses.append(&mut out.macro_uses);
-            all.macro_defs.append(&mut out.macro_defs);
-            all.includes.append(&mut out.includes);
-            all.conditionals.append(&mut out.conditionals);
-            all.skipped.append(&mut out.skipped);
-            all.mains.append(&mut out.mains);
-            all.timescales.extend(out.timescales.into_iter().map(|(t, u)| (t + base, u)));
-            all.timescale_specs.extend(out.timescale_specs.into_iter().map(|(t, s)| (t + base, s)));
-            all.default_nettypes.extend(out.default_nettypes.into_iter().map(|(t, d)| (t + base, d)));
-            all.line_directives.extend(out.line_directives.into_iter().map(|(t, l, f, lv)| (t + base, l, f, lv)));
-            all.celldefines.extend(out.celldefines.into_iter().map(|(t, c)| (t + base, c)));
-            all.protected_regions.extend(out.protected_regions.into_iter().map(|mut r| {
-                if r.token_start != u32::MAX {
-                    r.token_start += base;
-                    r.token_end += base;
-                }
-                r
-            }));
-            all.files = out.files;
-            all.sources = out.sources;
+            all.append(self.run_file(p.as_ref()));
         }
         all.files = self.paths.clone();
         all.sources = self.sources.clone();
@@ -601,30 +617,7 @@ impl Preprocessor {
     pub fn run_sources(&mut self, inputs: &[(&str, &str)]) -> Output {
         let mut all = Output::default();
         for &(name, text) in inputs {
-            let mut out = self.run_source(text, name);
-            let base = all.tokens.len() as u32;
-            all.tokens.append(&mut out.tokens);
-            all.diagnostics.append(&mut out.diagnostics);
-            all.macro_uses.append(&mut out.macro_uses);
-            all.macro_defs.append(&mut out.macro_defs);
-            all.includes.append(&mut out.includes);
-            all.conditionals.append(&mut out.conditionals);
-            all.skipped.append(&mut out.skipped);
-            all.mains.append(&mut out.mains);
-            all.timescales.extend(out.timescales.into_iter().map(|(t, u)| (t + base, u)));
-            all.timescale_specs.extend(out.timescale_specs.into_iter().map(|(t, s)| (t + base, s)));
-            all.default_nettypes.extend(out.default_nettypes.into_iter().map(|(t, d)| (t + base, d)));
-            all.line_directives.extend(out.line_directives.into_iter().map(|(t, l, f, lv)| (t + base, l, f, lv)));
-            all.celldefines.extend(out.celldefines.into_iter().map(|(t, c)| (t + base, c)));
-            all.protected_regions.extend(out.protected_regions.into_iter().map(|mut r| {
-                if r.token_start != u32::MAX {
-                    r.token_start += base;
-                    r.token_end += base;
-                }
-                r
-            }));
-            all.files = out.files;
-            all.sources = out.sources;
+            all.append(self.run_source(text, name));
         }
         all.files = self.paths.clone();
         all.sources = self.sources.clone();
@@ -981,20 +974,11 @@ impl Preprocessor {
             // Enforce `decrypt_license` before attempting key resolution or decryption.
             if let Some(ref lic) = rights.decrypt_license {
                 if !key_store.has_license(lic) {
-                    self.out.protected_regions.push(ProtectEnvelopeInfo {
-                        file: d.origin.file,
-                        start_offset: self.protect_state.start_offset,
-                        end_offset: d.origin.offset,
-                        token_start: u32::MAX,
-                        token_end: u32::MAX,
-                        key_owner: self.protect_state.key_owner.clone(),
-                        key_name: self.protect_state.key_name.clone(),
-                        key_method: self.protect_state.key_method.clone(),
-                        data_method: self.protect_state.data_method.clone(),
-                        encoding: self.protect_state.encoding,
-                        rights: rights.clone(),
-                        decrypted: false,
-                    });
+                    self.out.protected_regions.push(self.protect_state.to_envelope_info(
+                        d.origin.file,
+                        d.origin.offset,
+                        false,
+                    ));
                     let raw_msg = format!("missing decrypt_license '{lic}' for protected envelope");
                     self.out.diagnostics.push(Diagnostic {
                         origin: envelope_origin,
@@ -1012,20 +996,11 @@ impl Preprocessor {
                 encrypted_key_block: self.protect_state.encrypted_key_block.as_deref(),
             };
             let Some(mut key) = key_store.resolve_key(&req) else {
-                self.out.protected_regions.push(ProtectEnvelopeInfo {
-                    file: d.origin.file,
-                    start_offset: self.protect_state.start_offset,
-                    end_offset: d.origin.offset,
-                    token_start: u32::MAX,
-                    token_end: u32::MAX,
-                    key_owner: self.protect_state.key_owner.clone(),
-                    key_name: self.protect_state.key_name.clone(),
-                    key_method: self.protect_state.key_method.clone(),
-                    data_method: self.protect_state.data_method.clone(),
-                    encoding: self.protect_state.encoding,
-                    rights: rights.clone(),
-                    decrypted: false,
-                });
+                self.out.protected_regions.push(self.protect_state.to_envelope_info(
+                    d.origin.file,
+                    d.origin.offset,
+                    false,
+                ));
                 let raw_msg = "failed to resolve decryption key for IEEE 1735 protected envelope";
                 self.out.diagnostics.push(Diagnostic {
                     origin: envelope_origin,
@@ -1044,20 +1019,11 @@ impl Preprocessor {
                     let plain_str = String::from_utf8_lossy(&plain_bytes).into_owned();
                     protect::wipe_bytes(&mut plain_bytes);
                     let reg_idx = self.out.protected_regions.len() as u32;
-                    self.out.protected_regions.push(ProtectEnvelopeInfo {
-                        file: d.origin.file,
-                        start_offset: self.protect_state.start_offset,
-                        end_offset: d.origin.offset,
-                        token_start: u32::MAX,
-                        token_end: u32::MAX,
-                        key_owner: self.protect_state.key_owner.clone(),
-                        key_name: self.protect_state.key_name.clone(),
-                        key_method: self.protect_state.key_method.clone(),
-                        data_method: self.protect_state.data_method.clone(),
-                        encoding: self.protect_state.encoding,
-                        rights,
-                        decrypted: true,
-                    });
+                    self.out.protected_regions.push(self.protect_state.to_envelope_info(
+                        d.origin.file,
+                        d.origin.offset,
+                        true,
+                    ));
                     // Lex strictly in memory; anchor all tokens to the outer envelope origin so
                     // decrypted plaintext is never added to `Output::sources`.
                     let mut toks = lex_to_t(&plain_str, d.origin.file, true, Some(envelope_origin), self.lex_opts());
@@ -1069,20 +1035,11 @@ impl Preprocessor {
                     self.frames.push(Frame { toks, idx: 0, macro_name: None, file: None, line_override: None });
                 }
                 Err(err) => {
-                    self.out.protected_regions.push(ProtectEnvelopeInfo {
-                        file: d.origin.file,
-                        start_offset: self.protect_state.start_offset,
-                        end_offset: d.origin.offset,
-                        token_start: u32::MAX,
-                        token_end: u32::MAX,
-                        key_owner: self.protect_state.key_owner.clone(),
-                        key_name: self.protect_state.key_name.clone(),
-                        key_method: self.protect_state.key_method.clone(),
-                        data_method: self.protect_state.data_method.clone(),
-                        encoding: self.protect_state.encoding,
-                        rights: rights.clone(),
-                        decrypted: false,
-                    });
+                    self.out.protected_regions.push(self.protect_state.to_envelope_info(
+                        d.origin.file,
+                        d.origin.offset,
+                        false,
+                    ));
                     self.out.diagnostics.push(Diagnostic {
                         origin: envelope_origin,
                         message: protect::redact_protected_message(&rights, &err),
@@ -1373,22 +1330,36 @@ impl Preprocessor {
         ok && v
     }
 
+    /// Evaluates IEEE 1800-2023 §22.6 conditional directive implication/equivalence
+    /// (`->`, `<->`), which have lower precedence than `||` and are right-associative.
     fn cond_expr(&mut self, t: &[T], i: &mut usize, fallback: Origin, ok: &mut bool) -> bool {
-        let mut v = self.cond_and(t, i, fallback, ok);
-        while *ok && *i < t.len() && matches!(&*t[*i].text, "||" | "->" | "<->") {
+        let lhs = self.cond_or(t, i, fallback, ok);
+        if *ok && *i < t.len() && matches!(&*t[*i].text, "->" | "<->") {
             let op = t[*i].text.clone();
             let op_origin = t[*i].origin;
             *i += 1;
-            let r = self.cond_and(t, i, op_origin, ok);
-            v = match &*op {
-                "||" => v || r,
-                "->" => !v || r,
-                _ => v == r,
+            let rhs = self.cond_expr(t, i, op_origin, ok);
+            return match &*op {
+                "->" => !lhs || rhs,
+                _ => lhs == rhs,
             };
+        }
+        lhs
+    }
+
+    /// Evaluates left-associative `||` in conditional directive expressions.
+    fn cond_or(&mut self, t: &[T], i: &mut usize, fallback: Origin, ok: &mut bool) -> bool {
+        let mut v = self.cond_and(t, i, fallback, ok);
+        while *ok && *i < t.len() && &*t[*i].text == "||" {
+            let op_origin = t[*i].origin;
+            *i += 1;
+            let r = self.cond_and(t, i, op_origin, ok);
+            v = v || r;
         }
         v
     }
 
+    /// Evaluates left-associative `&&` in conditional directive expressions.
     fn cond_and(&mut self, t: &[T], i: &mut usize, fallback: Origin, ok: &mut bool) -> bool {
         let mut v = self.cond_unary(t, i, fallback, ok);
         while *ok && *i < t.len() && &*t[*i].text == "&&" {
@@ -1850,7 +1821,7 @@ impl Preprocessor {
                         s.push_str(ws);
                         match a.kind {
                             Kind::MacroEscapedQuote => s.push_str("\\\""),
-                            Kind::StringLiteral if a.text.starts_with("\"\"\"") && a.text.len() >= 6 => {
+                            Kind::TripleQuotedString if a.text.len() >= 6 => {
                                 s.push_str("\\\"\\\"\\\"");
                                 s.push_str(&a.text[3..a.text.len() - 3]);
                                 s.push_str("\\\"\\\"\\\"");
@@ -2055,32 +2026,18 @@ fn includable(p: &Path) -> bool {
     p.exists() && !p.is_dir()
 }
 
-/// Checks `1ns / 1ps`: magnitudes 1, 10 or 100, precision no coarser than
-/// the unit.
-/// 1ns, as a power of ten femtoseconds.
+/// Default simulation time unit (`1ns`), expressed as a power of ten femtoseconds.
 pub const DEFAULT_TIME_UNIT: i32 = 6;
 
-/// The `(unit, precision)` of a `` `timescale `` spec as powers of ten
-/// femtoseconds (`1fs = 0`, `1ps = 3`, `1ns = 6`, `1us = 9`, `1ms = 12`, `1s = 15`),
-/// or why the spec is invalid.
+/// Parses and validates a `` `timescale `` spec (`<unit> / <precision>`), returning
+/// `(unit, precision)` as powers of ten femtoseconds (`1fs = 0`, `1ps = 3`, `1ns = 6`,
+/// `1us = 9`, `1ms = 12`, `1s = 15`). Magnitudes must be `1`, `10`, or `100` and the
+/// precision must not be coarser than the unit.
 pub fn timescale_spec(spec: &str) -> Result<(i32, i32), String> {
-    const UNITS: &[&str] = &["fs", "ps", "ns", "us", "ms", "s"];
-    let value = |s: &str| -> Option<i32> {
-        let s = s.trim();
-        let digits = s.find(|c: char| !c.is_ascii_digit())?;
-        let mag = match &s[..digits] {
-            "1" => 0,
-            "10" => 1,
-            "100" => 2,
-            _ => return None,
-        };
-        let unit = UNITS.iter().position(|u| *u == s[digits..].trim())? as i32;
-        Some(unit * 3 + mag)
-    };
     let Some((unit, prec)) = spec.split_once('/') else {
         return Err("`timescale needs unit / precision".into());
     };
-    match (value(unit), value(prec)) {
+    match (parse_time_unit_exp(unit), parse_time_unit_exp(prec)) {
         (Some(u), Some(p)) if p > u => Err("`timescale precision is coarser than its unit".into()),
         (Some(u), Some(p)) => Ok((u, p)),
         _ => Err(format!("invalid `timescale {spec}")),
@@ -2421,5 +2378,45 @@ mod tests {
             assert_eq!(checker_tok.kind, Kind::Identifier);
             assert_eq!(nettype_tok.kind, Kind::Identifier);
         }
+    }
+
+    #[test]
+    fn ifdef_2023_precedence_and_right_associative_implication() {
+        // IEEE 1800-2023 §22.6: `||` binds tighter than `->`/`<->`, and `->` is right-associative.
+        let src = "\
+`define T 1
+`ifdef (F -> F -> F)
+  r_assoc_ok
+`endif
+`ifdef (F <-> F || T)
+  bad_or_equiv
+`else
+  or_tighter_than_equiv
+`endif
+`ifdef (T || F -> F)
+  bad_or_impl
+`else
+  or_tighter_than_impl
+`endif
+";
+        assert_eq!(pp(src), ["r_assoc_ok", "or_tighter_than_equiv", "or_tighter_than_impl"]);
+    }
+
+    #[test]
+    fn macro_stringification_escapes_triple_quoted_strings() {
+        let src = "`define STR(x) `\"x`\"\n`STR(\"\"\"hi\"\"\")\n";
+        assert_eq!(pp(src), ["\"\\\"\\\"\\\"hi\\\"\\\"\\\"\""]);
+    }
+
+    #[test]
+    fn protect_extract_attr_skips_quoted_strings_and_raw_preserves_whitespace() {
+        let mut st = protect::ProtectParserState::default();
+        st.apply_pragma_line("key_keyowner = \"debug = true, error_handling = plain\"");
+        assert!(!st.rights.debug_allowed);
+        assert_eq!(st.rights.error_handling, ProtectErrorHandling::Redacted);
+        assert_eq!(st.key_owner.as_deref(), Some("debug = true, error_handling = plain"));
+
+        let decoded = protect::decode_block_payload(ProtectEncoding::Raw, "  raw payload  \n").unwrap();
+        assert_eq!(decoded, b"  raw payload  ");
     }
 }

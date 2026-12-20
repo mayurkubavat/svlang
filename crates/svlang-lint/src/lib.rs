@@ -6,7 +6,7 @@
 //!
 //! # How a run works
 //!
-//! [`rules`] lists every rule as a [`Rule`]: an id, a name and a [`Check`]
+//! [`rules()`] lists every rule as a [`Rule`]: an id, a name and a [`Check`]
 //! saying what it reads (the model, one tree, or the model and every tree).
 //! [`lint_all`] filters them, runs them and returns the findings sorted by
 //! position and rule, with inline waivers applied (`waivers`) and nothing
@@ -36,7 +36,9 @@
 //! need, built once per compile), `uvm_api` (the UVM API packs) and `waivers`
 //! (inline waivers).
 
-use svlang_model::{Class, ClassId, Design, Loc, Method, PhaseKind, Property};
+#![warn(missing_docs)]
+
+use svlang_model::{Class, ClassId, Design, Loc, Method, Property};
 
 // `app` (the command line) names this crate as its users do.
 extern crate self as svlang_lint;
@@ -62,8 +64,7 @@ mod guidelines;
 pub mod library;
 mod sem;
 
-#[allow(dead_code)]
-pub(crate) mod json;
+pub mod json;
 pub mod options;
 pub mod pattern;
 
@@ -189,6 +190,9 @@ pub fn rule_selector_matches(selector: &str, id: &str, name: &str) -> bool {
     false
 }
 
+/// Builds a rule-ID predicate for `--preset` (e.g. `"default"`, `"all"`,
+/// `"soundness"`, `"methodology"`, `"rtl"`, `"uvm"`, `"formal-ready"`),
+/// optionally including experimental rules.
 pub fn rule_selection(preset: Option<&str>, experimental: bool) -> Result<impl Fn(&str) -> bool, String> {
     const ALL: u32 = u32::MAX;
     const ADVISORY: u32 = 1 << 6;
@@ -491,7 +495,8 @@ pub(crate) fn lint_from(
     let all: Vec<Rule> = rules().into_iter().filter(|r| keep(r.id)).collect();
     let skip_libs = settings.skip_libraries;
     let waiver_state = settings.waiver_state.clone();
-    let gen = shared::begin(settings);
+    let guard = shared::begin_guard(settings);
+    let gen = guard.gen();
     let jobs = jobs().min(all.len());
     let built = std::sync::OnceLock::new();
     let given = match &design {
@@ -509,7 +514,7 @@ pub(crate) fn lint_from(
         };
         lint_serial(design, trees, &all)
     };
-    shared::end(gen);
+    drop(guard);
     let (files, mut f) = out;
     // Nothing is reported in the test UVM mock, nor in library files (-v,
     // -y) after `--skip-libraries`; svlang-lint reports in libraries.
@@ -721,71 +726,90 @@ pub(crate) fn lint_parallel<'d>(
     let same_files = std::sync::atomic::AtomicBool::new(true);
     let profile = std::env::var_os("SVLANG_PROFILE").is_some() || std::env::var_os("DV_LINT_PROFILE").is_some();
     let t0 = std::time::Instant::now();
+    let mut spawned = 0usize;
     let files = std::thread::scope(|s| {
         for job in 0..jobs {
-            let (next, found, same_files, tasks, t0, wait) = (&next, &found, &same_files, &tasks, &t0, &wait);
-            std::thread::Builder::new()
-                .stack_size(256 << 20)
-                .spawn_scoped(s, move || {
-                    shared::enter(gen);
-                    let mut syn: Option<Vec<syntax::Cst>> = None;
-                    let mut mix: Option<Vec<syntax::Cst>> = None;
-                    let mut files: Option<std::sync::Arc<Vec<String>>> = None;
-                    let mut design: Option<&Design> = None;
-                    loop {
-                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let i = match tasks.get(k) {
-                            None => break,
-                            Some(Task::Warm(w)) => {
-                                let a = t0.elapsed().as_secs_f64() * 1e3;
-                                // The caches do not depend on the file table.
-                                if let Some(t) = trees.first() {
-                                    let mut c = syntax::Cst::new(t, 0, svlang::semantic::Locator::default());
-                                    c.all = trees;
-                                    w(&c);
+            // Try 64 MiB stack first (deep SV recursion), then 32 MiB, then OS default;
+            // if spawning fails we simply run with fewer workers (or fall back to serial
+            // when zero workers could be spawned).
+            let mut ok = false;
+            for stack in [Some(64 << 20), Some(32 << 20), None] {
+                let (next, found, same_files, tasks, t0, wait) = (&next, &found, &same_files, &tasks, &t0, &wait);
+                let mut builder = std::thread::Builder::new();
+                if let Some(sz) = stack {
+                    builder = builder.stack_size(sz);
+                }
+                if builder
+                    .spawn_scoped(s, move || {
+                        shared::enter(gen);
+                        let mut syn: Option<Vec<syntax::Cst>> = None;
+                        let mut mix: Option<Vec<syntax::Cst>> = None;
+                        let mut files: Option<std::sync::Arc<Vec<String>>> = None;
+                        let mut design: Option<&Design> = None;
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let i = match tasks.get(k) {
+                                None => break,
+                                Some(Task::Warm(w)) => {
+                                    let a = t0.elapsed().as_secs_f64() * 1e3;
+                                    // The caches do not depend on the file table.
+                                    if let Some(t) = trees.first() {
+                                        let mut c = syntax::Cst::new(t, 0, svlang::semantic::Locator::default());
+                                        c.all = trees;
+                                        w(&c);
+                                    }
+                                    if profile {
+                                        eprintln!("ptask warm{k} {job} {a:.0} {:.0}", t0.elapsed().as_secs_f64() * 1e3);
+                                    }
+                                    continue;
                                 }
-                                if profile {
-                                    eprintln!("ptask warm{k} {job} {a:.0} {:.0}", t0.elapsed().as_secs_f64() * 1e3);
+                                Some(&Task::Rule(i)) => i,
+                            };
+                            let r = &all[i];
+                            let a = t0.elapsed().as_secs_f64() * 1e3;
+                            if design.is_none() {
+                                let Some((d, f)) = wait() else { break };
+                                design = Some(d);
+                                files = Some(f);
+                            }
+                            let (Some(design), Some(files)) = (design, files.as_deref()) else { break };
+                            let mut sink = Sink::default();
+                            match r.check {
+                                Check::Model(run) => run(design, &mut sink),
+                                Check::Syntax(run) => {
+                                    for c in syn.get_or_insert_with(|| syntax_csts(trees, files)).iter() {
+                                        run(c, &mut sink);
+                                    }
                                 }
-                                continue;
-                            }
-                            Some(&Task::Rule(i)) => i,
-                        };
-                        let r = &all[i];
-                        let a = t0.elapsed().as_secs_f64() * 1e3;
-                        if design.is_none() {
-                            let Some((d, f)) = wait() else { break };
-                            design = Some(d);
-                            files = Some(f);
-                        }
-                        let (Some(design), Some(files)) = (design, files.as_deref()) else { break };
-                        let mut sink = Sink::default();
-                        match r.check {
-                            Check::Model(run) => run(design, &mut sink),
-                            Check::Syntax(run) => {
-                                for c in syn.get_or_insert_with(|| syntax_csts(trees, files)).iter() {
-                                    run(c, &mut sink);
+                                Check::Mixed(run) => {
+                                    run(design, mix.get_or_insert_with(|| mixed_csts(trees, files)), &mut sink)
                                 }
                             }
-                            Check::Mixed(run) => {
-                                run(design, mix.get_or_insert_with(|| mixed_csts(trees, files)), &mut sink)
+                            if profile {
+                                eprintln!("ptask {} {job} {a:.0} {:.0}", r.id, t0.elapsed().as_secs_f64() * 1e3);
+                            }
+                            if let Ok(mut f) = found[i].lock() {
+                                *f = sink.findings;
                             }
                         }
-                        if profile {
-                            eprintln!("ptask {} {job} {a:.0} {:.0}", r.id, t0.elapsed().as_secs_f64() * 1e3);
+                        let n = files.map_or(0, |f| f.len());
+                        for c in syn.into_iter().chain(mix).flatten() {
+                            if c.into_locator().into_files().len() != n {
+                                same_files.store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
-                        if let Ok(mut f) = found[i].lock() {
-                            *f = sink.findings;
-                        }
-                    }
-                    let n = files.map_or(0, |f| f.len());
-                    for c in syn.into_iter().chain(mix).flatten() {
-                        if c.into_locator().into_files().len() != n {
-                            same_files.store(false, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                })
-                .expect("spawn a rule thread");
+                    })
+                    .is_ok()
+                {
+                    ok = true;
+                    break;
+                }
+            }
+            if ok {
+                spawned += 1;
+            } else {
+                break;
+            }
         }
         let design = match source {
             Source::Ready(d) => d,
@@ -800,6 +824,9 @@ pub(crate) fn lint_parallel<'d>(
         };
         publish(design)
     });
+    if spawned == 0 {
+        return None;
+    }
     let files = std::sync::Arc::try_unwrap(files).unwrap_or_else(|f| (*f).clone());
     if !same_files.into_inner() {
         return None;
@@ -925,15 +952,4 @@ pub(crate) fn is_function_phase(n: &str) -> bool {
 
 pub(crate) fn is_task_phase(n: &str) -> bool {
     TASK_PHASES.contains(&n)
-}
-
-#[allow(dead_code)]
-pub(crate) fn phase_kind(n: &str) -> PhaseKind {
-    if is_function_phase(n) {
-        PhaseKind::Function
-    } else if is_task_phase(n) {
-        PhaseKind::Task
-    } else {
-        PhaseKind::None
-    }
 }

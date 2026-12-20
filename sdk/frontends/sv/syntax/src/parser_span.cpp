@@ -1,3 +1,8 @@
+/// @file
+/// @brief AST source-span propagation and token-range anchoring helpers for `Parser`.
+///
+/// Invariant: computes monotonic `[start_offset, end_offset)` byte spans.
+
 #include "parser_internal.hpp"
 
 namespace sv::syntax::detail {

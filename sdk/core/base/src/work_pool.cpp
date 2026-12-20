@@ -1,3 +1,9 @@
+/// @file
+/// @brief Bounded cooperative C++23 worker thread pool (`WorkPool`).
+///
+/// Invariant: honors `CancellationToken` before dispatching queued tasks and joins cleanly on
+/// destruction.
+
 #include "sv/base/work_pool.hpp"
 
 #include <algorithm>

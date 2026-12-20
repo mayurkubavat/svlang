@@ -1,23 +1,22 @@
 # Measured vendor tables
 
 Simulators accept SystemVerilog that IEEE 1800 forbids, and real code relies
-on it. slang (and so svlang-lint) is strict by default and offers one option per
-relaxation; `--compat vcs` turns on a fixed bundle of them. These tables say
-what each tool actually accepts, measured, not copied from documentation.
+on it. These tables record what each tool actually accepts, measured against
+reproducible probes rather than copied from documentation.
 
 Each probe in `testdata/vendor/` is legal SystemVerilog except for one
-construct, and names the slang option that accepts it. `tools/quality/vendor_table.py`
-compiles every probe with one tool and records the result in
-`data/vendor/<tool>.json` with the tool's version and the date:
+construct. `tools/quality/vendor_table.py` compiles every probe with one tool
+and records the result in `data/vendor/<tool>.json` with the tool's version and
+the date:
 
-```
-tools/quality/vendor_table.py measure verilator      # or iverilog, vcs, xcelium, questa, slang, svlang
-tools/quality/vendor_table.py table                  # this table, from data/vendor/
-svlang lint $(tools/quality/vendor_table.py slang-flags data/vendor/vcs.json) -f files.f
+```bash
+python3 tools/quality/vendor_table.py measure svlang   # or verilator, iverilog, vcs, xcelium, questa, slang
+python3 tools/quality/vendor_table.py table            # regenerate this table from data/vendor/
 ```
 
-`slang-flags` prints the compatibility flags for the relaxations a measured tool
-accepts, so `svlang` accepts the same code that tool does.
+`svlang check` implements strict IEEE 1800-2023 diagnostics with the built-in
+simulator-compatibility relaxations documented below (no external flag bridge is
+required).
 
 ## Results
 

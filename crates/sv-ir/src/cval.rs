@@ -1,5 +1,18 @@
-//! Constant values: the four-state integer [`CVal`] of any width with its
-//! IEEE 1800 operators, and the size limits elaboration and binding share.
+//! Arbitrary-width four-state constant values ([`CVal`]) and IEEE 1800-2023
+//! constant expression evaluation.
+//!
+//! # Encoding & Invariants
+//!
+//! Each [`CVal`] stores a width `w`, signedness `s`, value bitvector `v`, and
+//! unknown mask `u` (both backed by [`sv_bigint::Int`]):
+//! - Known bits (`u == 0`): `v` holds `0` or `1`, normalized to `w` bits
+//!   (unsigned in `0..2^w`, signed in `-2^(w-1)..2^(w-1)`).
+//! - Unknown bits (`u == 1`): `v == 0` encodes `x` and `v == 1` encodes `z`.
+//! - Binary operators follow IEEE 1800-2023 §11.8.2: when mixing signed and
+//!   unsigned operands (`s = a.s && b.s == false`), signedness is converted to
+//!   unsigned before widening so narrower signed operands zero-extend.
+//! - Size limits (`MAX_BIT_WIDTH`, `MAX_ARRAY_ELEMS`, `MAX_SVA_CYCLES`) guard
+//!   against pathological literals or dimensions causing OOM.
 
 use crate::bigint::Int;
 
@@ -106,7 +119,7 @@ impl CVal {
         if matches!(op, "==?" | "!=?") {
             let w = a.w.max(b.w);
             let s = a.s && b.s;
-            let (ca, cb) = (a.cast(w, s), b.cast(w, s));
+            let (ca, cb) = (a.promote_to(w, s), b.promote_to(w, s));
             // IEEE 11.4.6: unknown bits (x/z/?) in RHS act as don't-care wildcards;
             // unknown bits in LHS at non-wildcard positions make the comparison 1'bx unless
             // another non-wildcard bit mismatches!
@@ -279,6 +292,17 @@ impl CVal {
         CVal { w, s, v: self.v.clone(), u }.norm()
     }
 
+    /// Promotes an operand to combined binary expression width `w` and signedness `s`
+    /// per IEEE 1800-2023 §11.8.2: when `s` is `false` (unsigned context), a narrower
+    /// signed operand is reinterpreted as unsigned before widening so it zero-extends.
+    fn promote_to(&self, w: u32, s: bool) -> CVal {
+        if self.s && !s {
+            self.cast(self.w, false).cast(w, false)
+        } else {
+            self.cast(w, s)
+        }
+    }
+
     /// The value plus a small step, in the same type.
     pub fn bump(&self, d: i128) -> CVal {
         if !self.known() {
@@ -431,7 +455,9 @@ impl CVal {
 }
 
 /// A string literal as an integral value: 8 bits a character, the first
-/// one highest (IEEE 1800 5.9).
+/// one highest (IEEE 1800-2023 §5.9). Handles both `"..."` and `"""..."""`
+/// literals, guards malformed 1-byte `"` tokens, and decodes standard escapes
+/// (`\n`, `\t`, `\\`, `\"`, `\v`, `\f`, `\a`, `\xHH`, octal, and `\<newline>`).
 #[doc(hidden)]
 pub fn string_value(lit: &str) -> Option<CVal> {
     let body = lit
@@ -439,28 +465,75 @@ pub fn string_value(lit: &str) -> Option<CVal> {
         .and_then(|s| s.strip_suffix("\"\"\""))
         .or_else(|| lit.strip_prefix('"').and_then(|s| s.strip_suffix('"')))?;
     let mut bytes = Vec::new();
-    let mut it = body.bytes();
-    while let Some(c) = it.next() {
+    let raw = body.as_bytes();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let c = raw[i];
+        i += 1;
         if c != b'\\' {
             bytes.push(c);
             continue;
         }
-        bytes.push(match it.next()? {
-            b'n' => b'\n',
-            b't' => b'\t',
-            b'\\' => b'\\',
-            b'"' => b'"',
-            b'v' => 0x0b,
-            b'f' => 0x0c,
-            b'a' => 0x07,
+        let esc = *raw.get(i)?;
+        i += 1;
+        match esc {
+            b'n' => bytes.push(b'\n'),
+            b't' => bytes.push(b'\t'),
+            b'\\' => bytes.push(b'\\'),
+            b'"' => bytes.push(b'"'),
+            b'v' => bytes.push(0x0b),
+            b'f' => bytes.push(0x0c),
+            b'a' => bytes.push(0x07),
+            b'\n' => {}
+            b'\r' => {
+                if raw.get(i) == Some(&b'\n') {
+                    i += 1;
+                }
+            }
+            b'x' => {
+                let mut val = 0u8;
+                let mut count = 0;
+                while count < 2 {
+                    if let Some(&b) = raw.get(i) {
+                        if let Some(d) = (b as char).to_digit(16) {
+                            val = (val << 4) | (d as u8);
+                            i += 1;
+                            count += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if count == 0 {
+                    return None;
+                }
+                bytes.push(val);
+            }
+            b'0'..=b'7' => {
+                let mut val = (esc - b'0') as u32;
+                let mut count = 1;
+                while count < 3 {
+                    if let Some(&b) = raw.get(i) {
+                        if (b'0'..=b'7').contains(&b) {
+                            val = (val << 3) | ((b - b'0') as u32);
+                            i += 1;
+                            count += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                bytes.push((val & 0xff) as u8);
+            }
             _ => return None,
-        });
+        }
     }
+    let width = u32::try_from(bytes.len().max(1)).ok()?.checked_mul(8).filter(|&w| w <= MAX_BIT_WIDTH)?;
     let mut v = Int::from(0);
     for c in &bytes {
         v = v.shl(8).or(&Int::from(*c as i128));
     }
-    Some(CVal::new((bytes.len().max(1) * 8) as u32, false, v))
+    Some(CVal::new(width, false, v))
 }
 
 /// `4'hA`, `12`, `'1`, `2'sb11`, `4'b10x1` as a value.
@@ -492,7 +565,10 @@ pub fn literal(toks: &[&str]) -> Option<CVal> {
             }
             _ => return None,
         };
-        let w = if size.is_empty() { 32 } else { size.parse().ok()? };
+        let w: u32 = if size.is_empty() { 32 } else { size.parse().ok()? };
+        if w == 0 || w > MAX_BIT_WIDTH {
+            return None;
+        }
         let digits = digits.to_ascii_lowercase();
         if !digits.contains(['x', 'z', '?']) {
             let v = Int::parse_radix(&digits, radix)?;
@@ -570,7 +646,7 @@ pub fn binary(op: &str, a: CVal, b: CVal) -> Option<CVal> {
     }
     let w = a.w.max(b.w);
     let s = a.s && b.s;
-    let (x, y) = (a.cast(w, s).v, b.cast(w, s).v);
+    let (x, y) = (a.promote_to(w, s).v, b.promote_to(w, s).v);
     if matches!(op, "/" | "%") && y.is_zero() {
         return Some(CVal::all_x(w, s));
     }
@@ -670,7 +746,7 @@ pub fn unary(op: &str, a: CVal) -> Option<CVal> {
 fn binary_unknown(op: &str, a: CVal, b: CVal) -> Option<CVal> {
     let w = a.w.max(b.w);
     let s = a.s && b.s;
-    let (ca, cb) = (a.cast(w, s), b.cast(w, s));
+    let (ca, cb) = (a.promote_to(w, s), b.promote_to(w, s));
     let (au, bu) = (&ca.u, &cb.u);
     let (a1, b1) = (ca.ones(), cb.ones());
     // Known zero bits.
@@ -753,4 +829,50 @@ fn binary_unknown(op: &str, a: CVal, b: CVal) -> Option<CVal> {
         "+" | "-" | "*" | "/" | "%" => x1("w"),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_in_unsigned_widening_zero_extends() {
+        // IEEE 1800-2023 §11.8.2: 4'sb1111 + 8'd1 == 8'd16 (zero-extended, not sign-extended).
+        let a = CVal::parse_literal("4'sb1111").unwrap();
+        let b = CVal::parse_literal("8'd1").unwrap();
+        let sum = CVal::eval_binary("+", a.clone(), b).unwrap();
+        assert_eq!(sum, CVal::new(8, false, 16));
+
+        // 4'sb1111 == 8'd15 == 1'b1
+        let eq = CVal::eval_binary("==", a.clone(), CVal::parse_literal("8'd15").unwrap()).unwrap();
+        assert_eq!(eq, CVal::bool(true));
+
+        // Wildcard equality: 4'sb1xxx ==? 8'b0000_1??? -> 4'sb1xxx zero-extends to 8'b0000_1xxx -> 1'b1.
+        let sx = CVal::parse_literal("4'sb1xxx").unwrap();
+        let pat = CVal::parse_literal("8'b0000_1???").unwrap();
+        assert_eq!(CVal::eval_binary("==?", sx.clone(), pat).unwrap(), CVal::bool(true));
+
+        // Unknown-bit binary op: 4'sb1x00 | 8'h00 -> upper 4 bits are 0 (not x).
+        let sx2 = CVal::parse_literal("4'sb1x00").unwrap();
+        let or = CVal::eval_binary("|", sx2, CVal::new(8, false, 0)).unwrap();
+        assert_eq!(or.bit_state(7), BitState::Zero);
+        assert_eq!(or.bit_state(4), BitState::Zero);
+        assert_eq!(or.bit_state(3), BitState::One);
+        assert_eq!(or.bit_state(2), BitState::X);
+    }
+
+    #[test]
+    fn literal_rejects_excessive_and_zero_widths() {
+        assert!(CVal::parse_literal("0'b0").is_none());
+        assert!(CVal::parse_literal("999999999'b0").is_none());
+        assert!(CVal::parse_literal("8'hff").is_some());
+    }
+
+    #[test]
+    fn string_value_handles_malformed_triple_quoted_and_escapes() {
+        assert!(string_value("\"").is_none());
+        assert_eq!(string_value("\"\"\"AB\"\"\""), Some(CVal::new(16, false, 0x4142)));
+        assert_eq!(string_value("\"\\x41\\102\\n\""), Some(CVal::new(24, false, 0x41420A)));
+        assert_eq!(string_value("\"A\\\nB\""), Some(CVal::new(16, false, 0x4142)));
+    }
 }

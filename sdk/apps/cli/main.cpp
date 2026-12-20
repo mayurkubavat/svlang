@@ -1,3 +1,8 @@
+/// @file
+/// @brief Standalone pure-C++23 `svlang-cpp` parity CLI driver.
+///
+/// Invariant: maps `sv::ErrorCode` deterministically to semantic CLI exit codes `0..5`.
+
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>

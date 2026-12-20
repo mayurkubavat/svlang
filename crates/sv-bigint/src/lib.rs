@@ -1,7 +1,19 @@
-//! A signed integer of any size, for constant values wider than 128 bits
-//! (cva6's configuration struct is 17270 bits). Two's complement in 64-bit
-//! words, least significant first; the top bit of the last word repeats
-//! above it. Only what constant evaluation needs.
+//! Arbitrary-precision two's-complement signed integers for SystemVerilog
+//! constant evaluation.
+//!
+//! # Representation & Invariants
+//!
+//! An [`Int`] stores little-endian 64-bit words in two's-complement form; the
+//! most significant bit of the top word sign-extends infinitely above it.
+//! Up to 4 words (256 bits) are stored inline without heap allocation; wider
+//! values spill to a `Vec<u64>`.
+//!
+//! Every [`Int`] maintains the canonical invariant:
+//! - The word slice is never empty (zero is `[0]`).
+//! - There is no redundant sign-extension word at the top (`0` above a
+//!   non-negative word or `u64::MAX` above a negative word).
+
+#![warn(missing_docs)]
 
 use std::cmp::Ordering;
 

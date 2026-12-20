@@ -20,25 +20,30 @@ use svlang_model::sdc::{infer_sdc_mode_from_path, parse_sdc_for_path};
 
 use crate::index::SymKind;
 use crate::json::{obj, Json};
+use crate::proto::range_json as lsp_range;
 use crate::text::{is_ident_byte, path_to_uri, LineIndex};
 use crate::workspace::{SymRef, Workspace};
 
+/// Non-SystemVerilog hardware collateral format supported by `svlang-lsp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CollateralKind {
+    /// SystemRDL 2.0 (`.rdl`).
     SystemRdl,
+    /// IEEE 1685 IP-XACT XML (`.ipxact`, `ipxact:`/`spirit:` `.xml`).
     IpXact,
+    /// Synopsys Design Constraints 2.1 (`.sdc`).
     Sdc,
+    /// IEEE 1801 UPF or CPF power intent (`.upf`, `.cpf`).
     Upf,
 }
 
+/// Returns `true` when the leading text of an XML file looks like IEEE 1685 IP-XACT.
 pub fn looks_like_ipxact_text(head: &str) -> bool {
-    head.contains("<ipxact:")
-        || head.contains("<spirit:")
-        || head.contains("xmlns:ipxact")
-        || head.contains("xmlns:spirit")
-        || (head.contains("<component") && head.contains("<memoryMaps"))
+    svlang_lint::init::looks_like_ipxact_text(head)
 }
 
+/// Classifies `path` (and optional in-memory `text`) as one of the supported
+/// hardware collateral formats.
 pub fn classify_collateral(path: &Path, text: Option<&str>) -> Option<CollateralKind> {
     let ext = path.extension().and_then(|e| e.to_str())?;
     match ext {
@@ -51,30 +56,19 @@ pub fn classify_collateral(path: &Path, text: Option<&str>) -> Option<Collateral
                 let slice_end = t.char_indices().nth(4096).map(|(i, _)| i).unwrap_or(t.len());
                 looks_like_ipxact_text(&t[..slice_end]).then_some(CollateralKind::IpXact)
             } else {
-                use std::io::Read;
-                let mut f = std::fs::File::open(path).ok()?;
-                let mut buf = [0u8; 4096];
-                let n = f.read(&mut buf).ok()?;
-                let head = String::from_utf8_lossy(&buf[..n]);
-                looks_like_ipxact_text(&head).then_some(CollateralKind::IpXact)
+                svlang_lint::init::looks_like_ipxact_xml(path).then_some(CollateralKind::IpXact)
             }
         }
         _ => None,
     }
 }
 
-fn lsp_range(l0: u32, c0: u32, l1: u32, c1: u32) -> Json {
-    obj(vec![
-        ("start", obj(vec![("line", l0.into()), ("character", c0.into())])),
-        ("end", obj(vec![("line", l1.into()), ("character", c1.into())])),
-    ])
-}
-
 fn line_span_range(text: &str, one_based_line: u32) -> Json {
     let l0 = one_based_line.saturating_sub(1);
     let line_txt = text.lines().nth(l0 as usize).unwrap_or("");
-    let c0 = line_txt.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count() as u32;
-    let c1 = (line_txt.trim_end().len() as u32).max(c0 + 1);
+    let lead_bytes = line_txt.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+    let c0 = line_txt[..lead_bytes].encode_utf16().count() as u32;
+    let c1 = (line_txt.trim_end().encode_utf16().count() as u32).max(c0 + 1);
     lsp_range(l0, c0, l0, c1)
 }
 
@@ -99,8 +93,11 @@ fn rdl_diag_code(is_xml: bool, kind: RdlDiagKind) -> &'static str {
 fn rdl_diag_to_lsp(is_xml: bool, text: &str, d: &RdlDiag) -> Json {
     let range = if d.line > 0 && d.column > 0 {
         let l0 = d.line - 1;
-        let c0 = d.column - 1;
-        lsp_range(l0, c0, l0, c0 + 1)
+        let line_txt = text.lines().nth(l0 as usize).unwrap_or("");
+        let char_idx = d.column.saturating_sub(1) as usize;
+        let c0: u32 = line_txt.chars().take(char_idx).map(|ch| ch.len_utf16() as u32).sum();
+        let ch_w: u32 = line_txt.chars().nth(char_idx).map_or(1, |ch| ch.len_utf16() as u32);
+        lsp_range(l0, c0, l0, c0 + ch_w)
     } else {
         line_span_range(text, d.line.max(1))
     };
@@ -138,13 +135,44 @@ fn analyze_upf(text: &str) -> (Vec<UpfItem>, Vec<UpfDiag>) {
     let mut logical_lines: Vec<(u32, String)> = Vec::new();
     let mut cur = String::new();
     let mut cur_line = 1u32;
+    let mut in_quotes = false;
     for (idx, raw) in text.lines().enumerate() {
         let ln = idx as u32 + 1;
-        let before_comment = match raw.find('#') {
-            Some(c) if raw[..c].trim().is_empty() => "",
-            _ => raw,
-        };
-        for ch in before_comment.chars() {
+        let mut active = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        let mut at_cmd_start = !in_quotes;
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                active.push(ch);
+                if let Some(esc) = chars.next() {
+                    active.push(esc);
+                }
+                at_cmd_start = false;
+                continue;
+            }
+            if in_quotes {
+                active.push(ch);
+                if ch == '"' {
+                    in_quotes = false;
+                }
+                continue;
+            }
+            if ch == '#' && at_cmd_start {
+                break;
+            }
+            active.push(ch);
+            if ch == '"' {
+                in_quotes = true;
+                at_cmd_start = false;
+                continue;
+            }
+            if ch == ';' {
+                at_cmd_start = true;
+                continue;
+            }
+            if !ch.is_ascii_whitespace() {
+                at_cmd_start = false;
+            }
             match ch {
                 '{' => {
                     if brace_depth == 0 {
@@ -175,7 +203,7 @@ fn analyze_upf(text: &str) -> (Vec<UpfItem>, Vec<UpfDiag>) {
                 _ => {}
             }
         }
-        let trimmed = before_comment.trim_end();
+        let trimmed = active.trim_end();
         if cur.is_empty() {
             cur_line = ln;
         }
@@ -295,6 +323,7 @@ fn analyze_upf(text: &str) -> (Vec<UpfItem>, Vec<UpfDiag>) {
 
 // ---- Public LSP handlers for collaterals ------------------------------------
 
+/// Computes live LSP diagnostics for a collateral buffer (SystemRDL, IP-XACT, SDC, or UPF/CPF).
 pub fn collateral_diagnostics(kind: CollateralKind, path: &Path, text: &str) -> Vec<Json> {
     match kind {
         CollateralKind::SystemRdl => {
@@ -341,6 +370,7 @@ fn rdl_map_and_lines(kind: CollateralKind, text: &str) -> Option<(RdlAddrMap, Rd
     }
 }
 
+/// Builds an LSP `DocumentSymbol` hierarchy for a collateral buffer.
 pub fn collateral_document_symbols(kind: CollateralKind, path: &Path, text: &str) -> Json {
     match kind {
         CollateralKind::SystemRdl | CollateralKind::IpXact => {
@@ -777,6 +807,7 @@ pub fn resolve_hier_path_in_ws(ws: &Workspace, raw_path: &str) -> Vec<SymRef> {
     find_sv_matches(ws, segs.last().copied().unwrap_or(""))
 }
 
+/// Computes Markdown `Hover` content for a cursor position inside a collateral buffer.
 pub fn collateral_hover(ws: &Workspace, kind: CollateralKind, path: &Path, text: &str, line: u32, col: u32) -> Json {
     let word_info = token_around(text, line, col, matches!(kind, CollateralKind::Sdc | CollateralKind::Upf));
     match kind {
@@ -908,6 +939,7 @@ pub fn collateral_hover(ws: &Workspace, kind: CollateralKind, path: &Path, text:
     }
 }
 
+/// Resolves cross-domain Go-to-Definition targets from a collateral buffer into RTL/UVM or sibling collaterals.
 pub fn collateral_definition(
     ws: &Workspace,
     kind: CollateralKind,
@@ -984,6 +1016,7 @@ pub fn collateral_definition(
     }
 }
 
+/// Extracts clickable `` `include `` / `source` `DocumentLink`s inside a collateral buffer.
 pub fn collateral_document_links(kind: CollateralKind, path: &Path, text: &str) -> Json {
     if kind != CollateralKind::SystemRdl {
         return Json::Arr(Vec::new());
@@ -1125,4 +1158,33 @@ pub fn collect_rdl_ipxact_files(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_span_range_uses_utf16_columns() {
+        // '😀' is 4 UTF-8 bytes but 2 UTF-16 code units; 'é' is 2 UTF-8 bytes and 1 UTF-16 code unit.
+        let text = "  😀éx\n";
+        let r = line_span_range(text, 1);
+        assert_eq!(r.at(&["start", "character"]).as_u32(), Some(2));
+        // 2 spaces + 2 (😀) + 1 (é) + 1 (x) = 6 UTF-16 units (NOT 9 UTF-8 bytes)
+        assert_eq!(r.at(&["end", "character"]).as_u32(), Some(6));
+    }
+
+    #[test]
+    fn upf_scanner_ignores_quotes_escapes_and_comments() {
+        let upf = r#"
+# Unbalanced { [ in comment
+set_design_top top
+create_power_domain PD_CORE -elements {u_core}
+set_scope / ; # comment with } ]
+add_port_state VDD -state "ON { [ }"
+set_isolation iso_1 -domain PD_CORE -elements u_core/reg\[0\]
+"#;
+        let (_items, diags) = analyze_upf(upf);
+        assert!(diags.is_empty(), "expected zero UPF syntax diagnostics, got: {diags:?}");
+    }
 }

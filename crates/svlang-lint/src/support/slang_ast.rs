@@ -1,15 +1,14 @@
-//! What the C++ concurrency, SVA and coverage rules get from slang's AST that
-//! a syntax tree only implies.
+//! Elaboration-aware name resolution, declaration lookup, and instance/specialization
+//! reachability over `sv-syntax` CSTs for concurrency, SVA, and coverage rules.
 //!
-//! - [`times`]: how often slang's AST walk reaches a node: once per instance
-//!   of its module (generate loops unrolled) and once per specialization of
-//!   its parameterized class.
-//! - [`lookup`]: the declaration a simple name resolves to, enough to tell a
-//!   class property from a local and to read a declared type.
-//! - [`user_routines`] and [`user_classes`]: `swe::allUserRoutines` and
-//!   `swe::userClasses`.
-//! - [`first_seen`]: names in insertion order without duplicates, the order
-//!   some messages list them in.
+//! # Key primitives
+//! - [`times`]: multiplicity of a CST node across module instantiations (including
+//!   unrolled generate loops) and class specializations.
+//! - [`lookup`]: lexical scope lookup mapping simple names to their nearest
+//!   enclosing local, port, class property, or package declaration.
+//! - [`user_routines`] and [`user_classes`]: non-library routines and classes in
+//!   the active tree.
+//! - [`first_seen`]: deterministic insertion-order deduplication for diagnostic lists.
 
 use std::sync::{Arc, Mutex};
 use svlang::semantic::fx::{FxMap as HashMap, FxSet as HashSet};
@@ -35,23 +34,11 @@ pub(crate) fn first_seen<S: AsRef<str>>(items: &[S]) -> Vec<String> {
 
 // ---- tree walking ----
 
-pub(crate) fn kids(c: &Cst, n: NodeId) -> Vec<NodeId> {
-    c.tree.children(n).collect()
-}
-
-/// `n` and every node under it, in source order.
-pub(crate) fn subtree(c: &Cst, n: NodeId) -> Vec<NodeId> {
-    c.tree.subtree(n)
-}
+pub(crate) use crate::support::cst::{decl_name, kids, subtree};
 
 /// The nodes above `n`, nearest first.
 pub(crate) fn ancestors<'a>(c: &'a Cst, n: NodeId) -> impl Iterator<Item = NodeId> + 'a {
     std::iter::successors(c.parent(n), move |&p| c.parent(p))
-}
-
-/// A declaration's name as written (`c::f` for an out-of-block method).
-pub(crate) fn decl_name(c: &Cst, decl: NodeId) -> String {
-    c.tree.child(decl, Name).map(|x| c.tree.bare_text(x)).unwrap_or_default()
 }
 
 /// The last identifier of a declaration's name (`f` of `c::f`).

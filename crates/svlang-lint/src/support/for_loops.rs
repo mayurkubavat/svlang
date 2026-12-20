@@ -10,9 +10,7 @@ pub(crate) fn op_text<'t>(c: &Cst<'t>, n: NodeId) -> &'t str {
     c.toks(n).next().map_or("", |t| c.text_of(t))
 }
 
-pub(crate) fn kids(c: &Cst, n: NodeId) -> Vec<NodeId> {
-    c.tree.children(n).collect()
-}
+pub(crate) use crate::support::cst::kids;
 
 pub(crate) fn keyword_is(c: &Cst, n: NodeId, kw: &str) -> bool {
     c.keyword(n).is_some_and(|k| c.text_of(k) == kw)

@@ -79,7 +79,7 @@ subclass runs. Mark a rule meant purely as a base with `abstract = True`.
 config, keyed by rule ID or by the rule's class name:
 
 ```python
-# .svlang-lint/config.py
+# .svlang/config.py (or .svlang-lint/config.py)
 class Project(ProjectConfig):
     class DriverPrefix(RuleConfig):
         rule = "COMP-DRV-001"

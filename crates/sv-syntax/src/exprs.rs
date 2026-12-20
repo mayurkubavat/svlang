@@ -13,12 +13,6 @@ fn is_op(k: SyntaxKind) -> bool {
     matches!(k, BinaryExpr | PrefixExpr | PostfixExpr | CondExpr | InsideExpr)
 }
 
-fn skipped(k: SyntaxKind) -> bool {
-    // Nothing is skipped any more; kept so the gate can exclude a kind
-    // again while a construct is being brought up.
-    matches!(k, OtherBlock)
-}
-
 /// Every top-level operator expression of `tree`, in source order, in the
 /// canonical form described above.
 pub fn canonical_exprs(tree: &Tree) -> Vec<String> {
@@ -29,9 +23,6 @@ pub fn canonical_exprs(tree: &Tree) -> Vec<String> {
 
 fn walk(tree: &Tree, n: NodeId, under: bool, out: &mut Vec<String>) {
     let k = tree.kind(n);
-    if skipped(k) {
-        return;
-    }
     let mut under = under;
     if is_op(k) && !under {
         let mut s = String::new();
@@ -61,12 +52,6 @@ fn parts(tree: &Tree, n: NodeId) -> (Vec<NodeId>, Vec<u32>) {
 fn canon(tree: &Tree, n: NodeId, s: &mut String) {
     let text = |t: u32| -> &str { &tree.tokens[t as usize].text };
     let (nodes, toks) = parts(tree, n);
-    if skipped(tree.kind(n)) {
-        for t in tree.token_range(n) {
-            s.push_str(text(t));
-        }
-        return;
-    }
     match tree.kind(n) {
         BinaryExpr if nodes.len() == 2 && !toks.is_empty() => {
             s.push('(');

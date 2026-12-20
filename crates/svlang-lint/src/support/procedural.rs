@@ -1,6 +1,6 @@
-//! Statements, loops, timing controls, calls and the variables they write, as
-//! the concurrency rules read them. Names resolve through
-//! [`crate::support::slang_ast`].
+//! Path-sensitive procedural statement walker (`Walker` / `PathHooks`), loop
+//! and timing-control helpers, and written-variable extraction for concurrency
+//! and race-detection rules. Names resolve via [`crate::support::slang_ast`].
 
 use svlang_model::Loc;
 
@@ -29,30 +29,9 @@ pub(crate) fn add_n(
     }
 }
 
-pub(crate) fn is_stmt(k: SyntaxKind) -> bool {
-    matches!(
-        k,
-        SeqBlock
-            | ParBlock
-            | IfStmt
-            | CaseStmt
-            | LoopStmt
-            | DoWhileStmt
-            | TimedStmt
-            | WaitStmt
-            | AssertStmt
-            | RandSequenceStmt
-            | EmptyStmt
-            | ExprStmt
-            | ReturnStmt
-            | JumpStmt
-            | DisableStmt
-            | EventTrigger
-            | ProcAssign
-            | ConcurrentAssert
-            | DataDecl
-    )
-}
+pub(crate) use crate::support::cst::{
+    if_parts, is_report_guard_cond as is_report_guard, is_stmt_or_decl_kind as is_stmt,
+};
 
 /// The statements (and declarations) of a block or routine body.
 pub(crate) fn items(c: &Cst, n: NodeId) -> Vec<NodeId> {
@@ -91,17 +70,7 @@ pub(crate) fn join_kind<'a>(c: &'a Cst, b: NodeId) -> &'a str {
     c.toks(b).map(|t| c.text_of(t)).find(|t| matches!(*t, "join" | "join_any" | "join_none")).unwrap_or("")
 }
 
-/// An `if`: its condition, then and else statements.
-pub(crate) fn if_parts(c: &Cst, n: NodeId) -> (Option<NodeId>, Option<NodeId>, Option<NodeId>) {
-    let k: Vec<NodeId> = kids(c, n).into_iter().filter(|&x| !matches!(c.kind(x), StmtLabel | Attribute)).collect();
-    let cond = k.first().copied();
-    let then = k.get(1).copied().filter(|&x| c.kind(x) != ElseClause);
-    let els = k.iter().copied().find(|&x| c.kind(x) == ElseClause).and_then(|e| kids(c, e).first().copied());
-    (cond, then, els)
-}
-
-/// The first token of a statement or expression (its label included), where
-/// slang's source range starts.
+/// The first token of a statement or expression (its label included).
 pub(crate) fn start(c: &Cst, n: NodeId) -> Option<Loc> {
     c.first_tok(n).map(|t| c.loc(t))
 }
@@ -417,25 +386,6 @@ pub(crate) fn merge<S: Clone + PartialEq>(into: &mut Vec<S>, from: &[S]) {
             into.push(s.clone());
         }
     }
-}
-
-/// `uvm_report_enabled(...)` and friends are the only calls in the
-/// condition: the guard a `uvm_info/`uvm_fatal expands to.
-pub(crate) fn is_report_guard(c: &Cst, cond: NodeId) -> bool {
-    let calls = calls_in(c, cond);
-    let mut report = false;
-    for call in calls {
-        let n = call_parts(c, call).map(|p| p.1).unwrap_or_default();
-        if matches!(
-            n.as_str(),
-            "uvm_report_enabled" | "get_report_verbosity_level" | "get_report_action" | "uvm_get_report_object"
-        ) {
-            report = true;
-        } else if !crate::support::class_index::is_report_id_part(&n) {
-            return false;
-        }
-    }
-    report
 }
 
 pub(crate) fn stops(c: &Cst, s: NodeId) -> bool {

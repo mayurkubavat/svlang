@@ -1,21 +1,20 @@
-// =============================================================================
-// sv/ir_rdl/rdl.hpp — SystemRDL 2.0 & IP-XACT Register-Map Frontend & Overlays
-// =============================================================================
-//
-// Zero-dependency pure-C++23 SystemRDL 2.0 and IEEE 1685 IP-XACT XML
-// register-map parser, `DesignGraph` ingester, deterministic JSON dumper, and
-// `PluginRegistry` integration:
-//   - Parses SystemRDL 2.0 `addrmap`, inline and named `reg` types, `field`
-//     declarations, multi-bit `[msb:lsb]` and single-bit `[bit]` slices,
-//     hex/decimal/Verilog literals, explicit `@ offset` addressing, and
-//     automatic offset progression (`ParseSystemRdl`).
-//   - Parses IEEE 1685 IP-XACT XML (`ipxact:` / `spirit:` / unprefixed
-//     `component`/`memoryMap`/`addressBlock`/`registerFile`/`register`/`field`)
-//     into the same canonical `RdlAddrMap` IR (`ParseIpXactXml`).
-//   - Populates `/<addrmap>/<reg>/<field>` entities in `sv::spine::DesignGraph`
-//     with `"rdl.register"` (`offset`, `width_bits`) and `"rdl.field"` (`msb`,
-//     `lsb`, `sw_access`, `hw_access`, `reset`) Applied Domain Overlays.
-// =============================================================================
+/// @file
+/// @brief SystemRDL 2.0 & IP-XACT Register-Map Frontend & Overlays
+///
+///
+/// Zero-dependency pure-C++23 SystemRDL 2.0 and IEEE 1685 IP-XACT XML
+/// register-map parser, `DesignGraph` ingester, deterministic JSON dumper, and
+/// `PluginRegistry` integration:
+///   - Parses SystemRDL 2.0 `addrmap`, inline and named `reg` types, `field`
+///     declarations, multi-bit `[msb:lsb]` and single-bit `[bit]` slices,
+///     hex/decimal/Verilog literals, explicit `@ offset` addressing, and
+///     automatic offset progression (`ParseSystemRdl`).
+///   - Parses IEEE 1685 IP-XACT XML (`ipxact:` / `spirit:` / unprefixed
+///     `component`/`memoryMap`/`addressBlock`/`registerFile`/`register`/`field`)
+///     into the same canonical `RdlAddrMap` IR (`ParseIpXactXml`).
+///   - Populates `/<addrmap>/<reg>/<field>` entities in `sv::spine::DesignGraph`
+///     with `"rdl.register"` (`offset`, `width_bits`) and `"rdl.field"` (`msb`,
+///     `lsb`, `sw_access`, `hw_access`, `reset`) Applied Domain Overlays.
 
 #pragma once
 
@@ -34,28 +33,43 @@ namespace sv::ir_rdl {
 
 /// Parsed SystemRDL 2.0 register bitfield definition.
 struct RdlField {
+  /// Identifier name.
   std::string name;
+  /// Most-significant bit index.
   uint32_t msb = 0;
+  /// Least-significant bit index.
   uint32_t lsb = 0;
+  /// Sw access.
   std::string sw_access = "rw";
+  /// Hw access.
   std::string hw_access = "r";
+  /// Reset value.
   std::optional<uint64_t> reset_value;
+  /// Desc.
   std::string desc;
 };
 
 /// Parsed SystemRDL 2.0 register instance within an address map.
 struct RdlRegister {
+  /// Identifier name.
   std::string name;
+  /// Byte or bit offset.
   uint64_t offset = 0;
+  /// Width bits.
   uint32_t width_bits = 32;
+  /// Desc.
   std::string desc;
+  /// Fields.
   std::vector<RdlField> fields;
 };
 
 /// Parsed SystemRDL 2.0 top-level address map.
 struct RdlAddrMap {
+  /// Identifier name.
   std::string name;
+  /// Base addr.
   uint64_t base_addr = 0;
+  /// Registers.
   std::vector<RdlRegister> registers;
 };
 

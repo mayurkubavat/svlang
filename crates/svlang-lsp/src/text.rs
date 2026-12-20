@@ -10,6 +10,7 @@ pub struct LineIndex {
 }
 
 impl LineIndex {
+    /// Builds a line-start offset table for `text`.
     pub fn new(text: &str) -> Self {
         let mut starts = vec![0];
         for (i, b) in text.bytes().enumerate() {
@@ -36,7 +37,7 @@ impl LineIndex {
         (line as u32, col as u32)
     }
 
-    /// (line, UTF-16 column) -> byte offset, clamped to the line.
+    /// (line, UTF-16 column) -> byte offset, clamped to the line (before `\r` / `\n`).
     pub fn offset(&self, text: &str, line: u32, col: u32) -> u32 {
         let Some(&start) = self.starts.get(line as usize) else {
             return text.len() as u32;
@@ -44,7 +45,7 @@ impl LineIndex {
         let end = self.starts.get(line as usize + 1).map(|&e| e as usize).unwrap_or(text.len());
         let mut units = 0u32;
         for (i, c) in text[start as usize..end].char_indices() {
-            if units >= col || c == '\n' {
+            if units >= col || c == '\n' || c == '\r' {
                 return start + i as u32;
             }
             units += c.len_utf16() as u32;
@@ -53,6 +54,7 @@ impl LineIndex {
     }
 }
 
+/// Returns `true` for ASCII identifier bytes (`A-Z`, `a-z`, `0-9`, `_`, `$`).
 pub fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
@@ -75,6 +77,7 @@ pub fn word_at(text: &str, offset: u32) -> Option<(usize, usize)> {
     (e > s).then_some((s, e))
 }
 
+/// Encodes a filesystem path as a percent-encoded `file://` URI.
 pub fn path_to_uri(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
     let mut out = String::from("file://");
@@ -91,6 +94,7 @@ pub fn path_to_uri(p: &Path) -> String {
     out
 }
 
+/// Decodes a `file://` URI into a local [`PathBuf`].
 pub fn uri_to_path(uri: &str) -> PathBuf {
     let rest = uri.strip_prefix("file://").unwrap_or(uri);
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
@@ -110,8 +114,15 @@ pub fn uri_to_path(uri: &str) -> PathBuf {
         i += 1;
     }
     let mut s = String::from_utf8_lossy(&out).into_owned();
-    // file:///c:/x on Windows
-    if s.len() > 2 && s.as_bytes()[0] == b'/' && s.as_bytes()[2] == b':' {
+    // Strip leading `/` from Windows drive URIs (`file:///C:/x` -> `C:/x`) only
+    // when it is a real Windows drive prefix on Windows, so POSIX paths like
+    // `/a:b/foo.sv` are never corrupted.
+    let is_win_drive = s.len() > 2
+        && s.as_bytes()[0] == b'/'
+        && s.as_bytes()[1].is_ascii_alphabetic()
+        && s.as_bytes()[2] == b':'
+        && (s.len() == 3 || s.as_bytes()[3] == b'/');
+    if cfg!(windows) && is_win_drive {
         s.remove(0);
     }
     PathBuf::from(s)
@@ -146,5 +157,19 @@ mod tests {
         let t = "x = `uvm_info(a.bc";
         assert_eq!(word_at(t, 6).map(|(s, e)| &t[s..e]), Some("`uvm_info"));
         assert_eq!(word_at(t, 18).map(|(s, e)| &t[s..e]), Some("bc"));
+    }
+
+    #[test]
+    fn crlf_offset_stops_before_cr() {
+        let t = "abc\r\ndef\r\n";
+        let li = LineIndex::new(t);
+        assert_eq!(li.offset(t, 0, 99), 3);
+        assert_eq!(li.offset(t, 1, 99), 8);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn posix_uri_with_colon_is_preserved() {
+        assert_eq!(uri_to_path("file:///a:b/foo.sv"), PathBuf::from("/a:b/foo.sv"));
     }
 }

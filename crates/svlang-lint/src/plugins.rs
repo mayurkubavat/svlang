@@ -287,8 +287,18 @@ pub fn run(
     }
 }
 
-fn leak(s: &str) -> &'static str {
-    Box::leak(s.to_string().into_boxed_str())
+/// Deduplicated static string interner for dynamic rule IDs/names (e.g. Python
+/// plugin rules or replayed cache entries).
+pub(crate) fn intern_str(s: &str) -> &'static str {
+    static INTERNER: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
+        std::sync::OnceLock::new();
+    let mut set = INTERNER.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = set.get(s) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
+    set.insert(leaked);
+    leaked
 }
 
 fn file_index(files: &mut Vec<String>, name: &str) -> u32 {
@@ -319,7 +329,7 @@ fn finding(r: &Json, files: &mut Vec<String>) -> Option<Finding> {
     };
     let filename = r.get("filename").as_str().unwrap_or("");
     let mut fixes = Vec::new();
-    let text = std::fs::read_to_string(filename).unwrap_or_default();
+    let text = svlang::syntax::overlay::read(std::path::Path::new(filename)).unwrap_or_default();
     for x in r.get("fixes").as_arr() {
         let n = |k: &str| x.get(k).as_u32().unwrap_or(0);
         if text.is_empty() || n("line") == 0 {
@@ -340,8 +350,8 @@ fn finding(r: &Json, files: &mut Vec<String>) -> Option<Finding> {
     }
     let file = file_index(files, filename);
     Some(Finding {
-        rule: leak(id),
-        name: leak(name),
+        rule: intern_str(id),
+        name: intern_str(name),
         severity,
         message: r.get("message").as_str().unwrap_or("").to_string(),
         loc: Loc { file, line: num("line"), column: num("column"), expansion: None },
@@ -372,5 +382,29 @@ mod tests {
             ("PY-X-001", "PY-X-001", Severity::Error, 1, 3, 1)
         );
         assert_eq!(files, ["", "a.sv"]);
+    }
+
+    #[test]
+    fn intern_str_deduplicates_allocations() {
+        let a = intern_str("PY-DEDUP-001");
+        let b = intern_str("PY-DEDUP-001");
+        assert!(std::ptr::eq(a, b));
+    }
+
+    #[test]
+    fn finding_uses_overlay_for_fix_offsets() {
+        let path = std::env::temp_dir().join(format!("svlang_lint_plugin_ovl_{}.sv", std::process::id()));
+        let path_str = path.to_string_lossy().into_owned();
+        let mut files = vec![String::new()];
+        let r = parse(&format!(
+            r#"{{"rule_id": "PY-OVL-001", "rule_name": "ovl", "message": "m", "severity": "Warning", "filename": {}, "line": 2, "column": 1, "fixes": [{{"line": 2, "column": 3, "endLine": 2, "endColumn": 5, "replacement": "ok", "description": "fix", "safety": "safe"}}]}}"#,
+            crate::json::quote_str(&path_str)
+        ))
+        .unwrap();
+        svlang::syntax::overlay::set(&path, "line1\nabcdef\n");
+        let f = finding(&r, &mut files).unwrap();
+        svlang::syntax::overlay::clear(&path);
+        assert_eq!(f.fixes.len(), 1);
+        assert_eq!((f.fixes[0].start, f.fixes[0].end), (8, 10));
     }
 }

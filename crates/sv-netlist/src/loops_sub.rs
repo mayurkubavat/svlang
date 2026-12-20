@@ -1,6 +1,16 @@
 //! Static loop unrolling (`for`, `while`, `do...while`, `repeat`, `foreach`),
 //! timing-free `function` and `task` inlining, procedural local declarations,
 //! and `initial`-block constant extraction.
+//!
+//! # Invariants
+//!
+//! - Every loop unrolls bounded by [`crate::LowerConfig::max_loop_iters`];
+//!   non-constant or overflowing counts (including >64-bit `repeat` counts) fail
+//!   closed with [`crate::LowerOutcome::Unsupported`].
+//! - Subroutine inlining tracks active call frames in `DesignLowerer::call_stack`
+//!   so recursive calls fail closed cleanly instead of overflowing the host stack.
+//! - Explicit `static` local declarations inside `always_ff` persist across
+//!   clock ticks via `DesignLowerer::static_local_slots`.
 
 use sv_semantic::expr::{extract_subroutine_formals, subroutine_decl_name, SubroutineFormal};
 use sv_semantic::{CVal, ElabItem, ElabItemKind, ExprArena, InstanceId, Loc, LocalBinding, LocalId, PortDir, RtlType};
@@ -444,11 +454,14 @@ impl<'a> DesignLowerer<'a> {
             self.builder.unsup(loc, "repeat loop count is not an elaboration/unroll-time constant");
             return;
         };
-        if !cv.known() || (cv.s && cv.i() <= 0) || (!cv.s && cv.i() == 0) {
+        if !cv.known() || cv.v.is_zero() || (cv.s && cv.v.is_neg()) {
             // IEEE 1800 §12.7.2: if repeat count is <= 0 or X/Z, execute 0 times.
             return;
         }
-        let n = cv.i() as usize;
+        let Some(n) = cv.v.to_i128().and_then(|v| usize::try_from(v).ok()) else {
+            self.builder.unsup(loc, format!("repeat count exceeds max_loop_iters ({})", self.config.max_loop_iters));
+            return;
+        };
         if n > self.config.max_loop_iters {
             self.builder
                 .unsup(loc, format!("repeat count ({n}) exceeds max_loop_iters ({})", self.config.max_loop_iters));

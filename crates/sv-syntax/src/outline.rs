@@ -41,7 +41,7 @@ pub fn outline(tree: &Tree) -> Vec<OutlineEntry> {
             }
             _ => continue,
         };
-        let name = tree.child(n, SyntaxKind::Name).map(|c| tree.bare_text(c)).unwrap_or_default();
+        let name = tree.decl_name(n).unwrap_or_default();
         out.push(OutlineEntry { kind, name, node: n });
     }
     out

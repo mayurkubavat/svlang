@@ -83,7 +83,7 @@ struct At {
 
 struct Binder<'a> {
     trees: &'a [Tree],
-    parents: Vec<Vec<u32>>,
+    parents: Vec<&'a [u32]>,
     /// Classes, packages by name.
     classes: HashMap<String, Vec<At>>,
     packages: HashMap<String, At>,
@@ -139,7 +139,7 @@ fn last_ident(t: &Tree, n: NodeId) -> Option<String> {
 pub fn check(trees: &[Tree]) -> Vec<Diag> {
     let mut b = Binder {
         trees,
-        parents: trees.iter().map(parents).collect(),
+        parents: trees.iter().map(Tree::parents).collect(),
         classes: HashMap::default(),
         packages: HashMap::default(),
         everywhere: BUILTINS.iter().map(|s| s.to_string()).collect(),
@@ -198,16 +198,6 @@ pub fn check(trees: &[Tree]) -> Vec<Diag> {
     }
     b.check_imports(&mut out);
     out
-}
-
-fn parents(t: &Tree) -> Vec<u32> {
-    let mut parent = vec![u32::MAX; t.nodes.len()];
-    for n in t.preorder() {
-        for c in t.children(n) {
-            parent[c.0 as usize] = n.0;
-        }
-    }
-    parent
 }
 
 impl Binder<'_> {

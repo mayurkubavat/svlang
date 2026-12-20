@@ -1,3 +1,9 @@
+/// @file
+/// @brief Language Server Protocol (LSP) JSON-RPC 2.0 server (`diagnostics`, `hover`, `definition`,
+/// `codeAction`).
+///
+/// Invariant: parses every JSON-RPC payload with strict RFC 8259 `sv::base::ParseJson`.
+
 #include "sv/lsp/server.hpp"
 
 #include <array>
@@ -12,6 +18,7 @@
 #include <vector>
 
 #include "sv/base/format.hpp"
+#include "sv/base/json.hpp"
 #include "sv/syntax/parser.hpp"
 #include "sv/syntax/preprocessor.hpp"
 #include "sv/syntax/source.hpp"
@@ -20,104 +27,34 @@ namespace sv::lsp {
 
 namespace {
 
-std::string EscapeJson(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8);
-  out.push_back('"');
-  for (char c : s) {
-    if (c == '"' || c == '\\') {
-      out.push_back('\\');
-      out.push_back(c);
-    } else if (c == '\n') {
-      out.append("\\n");
-    } else if (c == '\r') {
-      out.append("\\r");
-    } else if (c == '\t') {
-      out.append("\\t");
-    } else {
-      out.push_back(c);
+using sv::base::EscapeJson;
+using sv::base::JsonValue;
+
+const JsonValue* FindObjectField(const JsonValue* obj, std::string_view key) noexcept {
+  if (obj == nullptr) {
+    return nullptr;
+  }
+  const JsonValue* child = obj->Find(key);
+  return (child != nullptr && child->IsObject()) ? child : nullptr;
+}
+
+std::string ReadLspUri(const JsonValue* params) {
+  if (const JsonValue* td = FindObjectField(params, "textDocument"); td != nullptr) {
+    if (auto u = td->GetString("uri"); u.has_value()) {
+      return std::string(*u);
     }
   }
-  out.push_back('"');
-  return out;
-}
-
-// Lightweight JSON value extractor for LSP JSON-RPC 2.0 payloads (zero third-party deps).
-std::optional<std::string> ExtractJsonString(std::string_view json, std::string_view key,
-                                             size_t start_pos = 0) {
-  const std::string pat = "\"" + std::string(key) + "\"";
-  const size_t kpos = json.find(pat, start_pos);
-  if (kpos == std::string_view::npos) {
-    return std::nullopt;
-  }
-  size_t i = json.find(':', kpos + pat.size());
-  if (i == std::string_view::npos) {
-    return std::nullopt;
-  }
-  ++i;
-  while (i < json.size() && std::isspace(static_cast<unsigned char>(json[i])) != 0) {
-    ++i;
-  }
-  if (i >= json.size() || json[i] != '"') {
-    return std::nullopt;
-  }
-  ++i;
-  std::string out;
-  while (i < json.size() && json[i] != '"') {
-    if (json[i] == '\\' && i + 1 < json.size()) {
-      ++i;
-      if (json[i] == 'n') {
-        out.push_back('\n');
-      } else if (json[i] == 'r') {
-        out.push_back('\r');
-      } else if (json[i] == 't') {
-        out.push_back('\t');
-      } else {
-        out.push_back(json[i]);
-      }
-      ++i;
-    } else {
-      out.push_back(json[i++]);
+  if (params != nullptr) {
+    if (auto u = params->GetString("uri"); u.has_value()) {
+      return std::string(*u);
     }
   }
-  return out;
+  return {};
 }
 
-std::optional<int64_t> ExtractJsonInt(std::string_view json, std::string_view key,
-                                      size_t start_pos = 0) {
-  const std::string pat = "\"" + std::string(key) + "\"";
-  const size_t kpos = json.find(pat, start_pos);
-  if (kpos == std::string_view::npos) {
-    return std::nullopt;
-  }
-  size_t i = json.find(':', kpos + pat.size());
-  if (i == std::string_view::npos) {
-    return std::nullopt;
-  }
-  ++i;
-  while (i < json.size() && std::isspace(static_cast<unsigned char>(json[i])) != 0) {
-    ++i;
-  }
-  if (i >= json.size() ||
-      (std::isdigit(static_cast<unsigned char>(json[i])) == 0 && json[i] != '-')) {
-    return std::nullopt;
-  }
-  const size_t start = i;
-  if (json[i] == '-') {
-    ++i;
-  }
-  while (i < json.size() && std::isdigit(static_cast<unsigned char>(json[i])) != 0) {
-    ++i;
-  }
-  return std::strtoll(std::string(json.substr(start, i - start)).c_str(), nullptr, 10);
-}
-
-std::string ExtractJsonRawId(std::string_view json) {
-  if (auto n = ExtractJsonInt(json, "id"); n.has_value()) {
-    return sv::Format("{}", *n);
-  }
-  if (auto s = ExtractJsonString(json, "id"); s.has_value()) {
-    return EscapeJson(*s);
+std::string ExtractJsonRawId(const JsonValue& root) {
+  if (const JsonValue* id = root.Find("id"); id != nullptr) {
+    return id->ToJson();
   }
   return "null";
 }
@@ -262,8 +199,14 @@ std::string LspServer::WordAtPosition(std::string_view text, uint32_t line0, uin
 
 std::vector<std::string> LspServer::HandleJsonRpc(std::string_view message_json) {
   std::vector<std::string> outbound;
-  const std::string method = ExtractJsonString(message_json, "method").value_or("");
-  const std::string id_raw = ExtractJsonRawId(message_json);
+  const auto parsed = sv::base::ParseJson(message_json);
+  if (!parsed.has_value() || !parsed->IsObject()) {
+    return outbound;
+  }
+  const JsonValue& root = *parsed;
+  const std::string method(root.GetString("method").value_or(""));
+  const std::string id_raw = ExtractJsonRawId(root);
+  const JsonValue* params = FindObjectField(&root, "params");
 
   if (method == "initialize") {
     outbound.push_back(
@@ -301,9 +244,12 @@ std::vector<std::string> LspServer::HandleJsonRpc(std::string_view message_json)
   }
 
   if (method == "textDocument/didOpen") {
-    const std::string uri = ExtractJsonString(message_json, "uri").value_or("");
-    const std::string text = ExtractJsonString(message_json, "text").value_or("");
-    const int32_t ver = static_cast<int32_t>(ExtractJsonInt(message_json, "version").value_or(0));
+    const JsonValue* td = FindObjectField(params, "textDocument");
+    const JsonValue* src = (td != nullptr) ? td : params;
+    const std::string uri = ReadLspUri(params);
+    const std::string text(src != nullptr ? src->GetString("text").value_or("") : "");
+    const int32_t ver =
+        static_cast<int32_t>(src != nullptr ? src->GetInt("version").value_or(0) : 0);
     if (!uri.empty()) {
       DocumentEntry& doc = docs_[uri];
       doc.uri = uri;
@@ -315,9 +261,22 @@ std::vector<std::string> LspServer::HandleJsonRpc(std::string_view message_json)
     return outbound;
   }
   if (method == "textDocument/didChange") {
-    const std::string uri = ExtractJsonString(message_json, "uri").value_or("");
-    const std::string text = ExtractJsonString(message_json, "text").value_or("");
-    const int32_t ver = static_cast<int32_t>(ExtractJsonInt(message_json, "version").value_or(0));
+    const JsonValue* td = FindObjectField(params, "textDocument");
+    const std::string uri = ReadLspUri(params);
+    std::string text;
+    if (params != nullptr) {
+      if (const JsonValue* changes = params->Find("contentChanges");
+          changes != nullptr && changes->IsArray() && !changes->arr_val.empty()) {
+        if (auto t = changes->arr_val.back().GetString("text"); t.has_value()) {
+          text = std::string(*t);
+        }
+      } else if (auto t = params->GetString("text"); t.has_value()) {
+        text = std::string(*t);
+      }
+    }
+    const int32_t ver = static_cast<int32_t>(
+        td != nullptr ? td->GetInt("version").value_or(0)
+                      : (params != nullptr ? params->GetInt("version").value_or(0) : 0));
     if (auto it = docs_.find(uri); it != docs_.end()) {
       it->second.text = text;
       it->second.version = ver;
@@ -327,13 +286,13 @@ std::vector<std::string> LspServer::HandleJsonRpc(std::string_view message_json)
     return outbound;
   }
   if (method == "textDocument/didClose") {
-    const std::string uri = ExtractJsonString(message_json, "uri").value_or("");
+    const std::string uri = ReadLspUri(params);
     docs_.erase(uri);
     return outbound;
   }
 
   if (method == "textDocument/documentSymbol") {
-    const std::string uri = ExtractJsonString(message_json, "uri").value_or("");
+    const std::string uri = ReadLspUri(params);
     std::string arr = "[";
     if (auto it = docs_.find(uri); it != docs_.end()) {
       for (size_t i = 0; i < it->second.symbols.size(); ++i) {
@@ -358,10 +317,13 @@ std::vector<std::string> LspServer::HandleJsonRpc(std::string_view message_json)
   }
 
   if (method == "textDocument/definition" || method == "textDocument/hover") {
-    const std::string uri = ExtractJsonString(message_json, "uri").value_or("");
-    const uint32_t line0 = static_cast<uint32_t>(ExtractJsonInt(message_json, "line").value_or(0));
+    const std::string uri = ReadLspUri(params);
+    const JsonValue* pos = FindObjectField(params, "position");
+    const JsonValue* pos_src = (pos != nullptr) ? pos : params;
+    const uint32_t line0 =
+        static_cast<uint32_t>(pos_src != nullptr ? pos_src->GetInt("line").value_or(0) : 0);
     const uint32_t char0 =
-        static_cast<uint32_t>(ExtractJsonInt(message_json, "character").value_or(0));
+        static_cast<uint32_t>(pos_src != nullptr ? pos_src->GetInt("character").value_or(0) : 0);
     std::string word;
     if (auto it = docs_.find(uri); it != docs_.end()) {
       word = WordAtPosition(it->second.text, line0, char0);
@@ -419,7 +381,7 @@ std::vector<std::string> LspServer::HandleJsonRpc(std::string_view message_json)
   }
 
   if (method == "textDocument/codeAction") {
-    const std::string uri = ExtractJsonString(message_json, "uri").value_or("");
+    const std::string uri = ReadLspUri(params);
     std::string actions = "[";
     bool first = true;
     if (auto it = docs_.find(uri); it != docs_.end()) {

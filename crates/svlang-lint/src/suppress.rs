@@ -41,12 +41,12 @@ struct Stats {
     regraded: usize,
 }
 
-/// Waiver and baseline hygiene (`--waiver-report`), as svlang-lint's
-/// WaiverHygiene.
+/// Waiver and baseline hygiene (`--waiver-report`).
 #[derive(Default, Debug)]
 pub struct Hygiene {
     /// Waivers written (config entries and waiver file entries).
     pub written: usize,
+    /// Number of waivers missing an `owner` field.
     pub without_owner: usize,
     /// Labels of waivers that matched nothing.
     pub unused: Vec<String>,
@@ -54,10 +54,13 @@ pub struct Hygiene {
     pub inline_comments: usize,
     /// Waiver comments that waived nothing: (file, line, text).
     pub unused_inline: Vec<crate::waivers::Unused>,
+    /// Total entries present in the baseline file.
     pub baseline_entries: usize,
+    /// Number of baseline entries that matched no finding in this run.
     pub stale_baseline: usize,
-    /// Waived findings per rule and per owner, most first.
+    /// Waived findings per rule, most first.
     pub by_rule: Vec<(String, usize)>,
+    /// Waived findings per owner, most first.
     pub by_owner: Vec<(String, usize)>,
 }
 

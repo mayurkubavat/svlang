@@ -1,3 +1,9 @@
+/// @file
+/// @brief IEEE 1497-2001 SDF delay/timing-check parser and elaborated-design annotator.
+///
+/// Invariant: validates hierarchical target paths, cell types, ports, and non-negative timing
+/// limits.
+
 // =============================================================================
 // sv/sema/sdf_annotator.cpp — IEEE 1497-2001 SDF Parser & Hierarchy Matcher
 // =============================================================================

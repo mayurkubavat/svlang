@@ -1,5 +1,8 @@
-//! Semantic constraint-block analyzer across class hierarchies (`SVL-RND-031`,
-//! `SVL-RND-032`, `SVL-RND-033`, `SVL-RND-034`).
+//! Semantic constraint-block analyzer across SystemVerilog class hierarchies
+//! backing `SVL-RND-031..034`.
+//!
+//! Normalizes constraint blocks, tracks inherited/overridden constraints and
+//! `rand`/`randc` variable references, and checks for empty/conflicting domains.
 
 use std::collections::{HashMap, HashSet};
 

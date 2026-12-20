@@ -1,14 +1,13 @@
-// =============================================================================
-// sv/base/side_table.hpp — O(1) Epoch-Reset External Side Table for StrongId<T>
-// =============================================================================
-//
-// Lets downstream passes and tools (`sv++`, `svcc`, CDC/UPF/waiver analyzers)
-// attach arbitrary per-node/per-symbol metadata externally in O(1) without
-// mutating core AST/IR headers or reserving intrusive `user1..user5` fields.
-//
-// `Clear()` bumps the generation epoch in O(1) (only zeroing stamps on uint32_t
-// wraparound), making repeated graph traversals and fixed-point passes cheap.
-// =============================================================================
+/// @file
+/// @brief O(1) Epoch-Reset External Side Table for StrongId<T>
+///
+///
+/// Lets downstream passes and tools (`sv++`, `svcc`, CDC/UPF/waiver analyzers)
+/// attach arbitrary per-node/per-symbol metadata externally in O(1) without
+/// mutating core AST/IR headers or reserving intrusive `user1..user5` fields.
+///
+/// `Clear()` bumps the generation epoch in O(1) (only zeroing stamps on uint32_t
+/// wraparound), making repeated graph traversals and fixed-point passes cheap.
 
 #pragma once
 
@@ -28,6 +27,7 @@ class SideTable {
  public:
   SideTable() = default;
 
+  /// Constructs a `SideTable` instance.
   explicit SideTable(size_t initial_capacity) { Reserve(initial_capacity); }
 
   /// Reserves storage for dense indices `[0, count)`.

@@ -1125,3 +1125,197 @@ fn btor2_x_source_manifest_lists_uninit_states_x_consts_and_undriven() {
     assert!(zm.x_sources.x_const_inputs.is_empty());
     assert_eq!(zm.x_sources.undriven_inputs.len(), 1);
 }
+
+#[test]
+fn memory_mismatched_read_write_address_widths_match_array_sort() {
+    let nl = netlist(
+        "module m(\n\
+           input  logic       clk,\n\
+           input  logic       we,\n\
+           input  logic [1:0] ra_narrow,\n\
+           input  logic [3:0] wa_wide,\n\
+           input  logic [2:0] rb_mid,\n\
+           input  logic [7:0] d,\n\
+           output logic [7:0] q1,\n\
+           output logic [7:0] q2\n\
+         );\n\
+           logic [7:0] mem [0:7];\n\
+           always_ff @(posedge clk) if (we) mem[wa_wide] <= d;\n\
+           assign q1 = mem[ra_narrow];\n\
+           assign q2 = mem[rb_mid];\n\
+         endmodule\n",
+    );
+    let m = write(&nl, &Options::default()).unwrap();
+    well_formed(&m.btor2);
+    // Verify every `read` and `write` index operand has the exact sort of the array's index sort.
+    let mut sort_of_node: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    let mut array_index_sort: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    for line in m.btor2.lines().filter(|l| !l.is_empty() && !l.starts_with(';')) {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let id: u64 = w[0].parse().unwrap();
+        match w[1] {
+            "sort" if w[2] == "array" => {
+                array_index_sort.insert(id, w[3].parse().unwrap());
+            }
+            "sort" => {}
+            "read" => {
+                let arr_id: u64 = w[3].parse().unwrap();
+                let idx_id: u64 = w[4].parse().unwrap();
+                let arr_sort = sort_of_node[&arr_id];
+                assert_eq!(
+                    sort_of_node[&idx_id], array_index_sort[&arr_sort],
+                    "read index sort mismatch on line: {line}\n{}",
+                    m.btor2
+                );
+                sort_of_node.insert(id, w[2].parse().unwrap());
+            }
+            "write" => {
+                let arr_id: u64 = w[3].parse().unwrap();
+                let idx_id: u64 = w[4].parse().unwrap();
+                let arr_sort = sort_of_node[&arr_id];
+                assert_eq!(
+                    sort_of_node[&idx_id], array_index_sort[&arr_sort],
+                    "write index sort mismatch on line: {line}\n{}",
+                    m.btor2
+                );
+                sort_of_node.insert(id, w[2].parse().unwrap());
+            }
+            "bad" | "constraint" | "output" | "fair" | "justice" | "init" | "next" => {}
+            _ => {
+                sort_of_node.insert(id, w[2].parse().unwrap());
+            }
+        }
+    }
+    assert_eq!(lines(&m.btor2, "read").len(), 2);
+    assert_eq!(lines(&m.btor2, "write").len(), 1);
+}
+
+#[test]
+fn case_eq_rejects_four_state_and_accepts_two_state() {
+    let four_eq = netlist(
+        "module ce(input logic [3:0] a, b, output logic y);\n\
+           assign y = (a === b);\n\
+         endmodule\n",
+    );
+    let err = write(&four_eq, &Options::default()).unwrap_err();
+    assert!(matches!(err, Fail::Rejected(ref msg) if msg.contains("===")), "{err}");
+
+    let four_neq = netlist(
+        "module cn(input logic [3:0] a, output logic y);\n\
+           assign y = (a !== 4'bxxxx);\n\
+         endmodule\n",
+    );
+    let err = write(&four_neq, &Options::default()).unwrap_err();
+    assert!(matches!(err, Fail::Rejected(ref msg) if msg.contains("===")), "{err}");
+
+    let two_eq = netlist(
+        "module ce2(input bit [3:0] a, b, output bit y);\n\
+           assign y = (a === b);\n\
+         endmodule\n",
+    );
+    let m = write(&two_eq, &Options::default()).unwrap();
+    well_formed(&m.btor2);
+}
+
+#[test]
+fn latch_with_async_reset_overrides_enable_and_hold() {
+    let nl = netlist(
+        "module lrst(\n\
+           input  logic       rst,\n\
+           input  logic       en,\n\
+           input  logic [3:0] d,\n\
+           output logic [3:0] q\n\
+         );\n\
+           always_latch begin\n\
+             if (rst) q = 4'hA;\n\
+             else if (en) q = d;\n\
+           end\n\
+         endmodule\n",
+    );
+    let mut opts = Options::default();
+    opts.trace_outputs = true;
+    opts.zero_init = true;
+    let m = write(&nl, &opts).unwrap();
+    well_formed(&m.btor2);
+
+    let mut sim = BtorSim::new(&m.btor2);
+    // Step 0: latch disabled, rst=0 -> holds zero_init (0).
+    sim.eval(&[("lrst.rst", 0), ("lrst.en", 0), ("lrst.d", 0x5)]);
+    assert_eq!(sim.out("lrst.q"), 0x0);
+    sim.step();
+    // Step 1: rst=1 with en=0 -> async reset overrides hold, outputs 0xA immediately.
+    sim.eval(&[("lrst.rst", 1), ("lrst.en", 0), ("lrst.d", 0x5)]);
+    assert_eq!(sim.out("lrst.q"), 0xA);
+    sim.step();
+    // Step 2: rst=0, en=0 -> held state retains 0xA from the async reset step.
+    sim.eval(&[("lrst.rst", 0), ("lrst.en", 0), ("lrst.d", 0x3)]);
+    assert_eq!(sim.out("lrst.q"), 0xA);
+    sim.step();
+    // Step 3: rst=0, en=1 -> transparent, outputs d = 0x3.
+    sim.eval(&[("lrst.rst", 0), ("lrst.en", 1), ("lrst.d", 0x3)]);
+    assert_eq!(sim.out("lrst.q"), 0x3);
+    sim.step();
+    // Step 4: rst=1, en=1 -> async reset dominates enable too, outputs 0xA.
+    sim.eval(&[("lrst.rst", 1), ("lrst.en", 1), ("lrst.d", 0x7)]);
+    assert_eq!(sim.out("lrst.q"), 0xA);
+}
+
+#[test]
+fn value_before_does_not_alias_zero_init_and_uninit_states() {
+    let nl = netlist(
+        "module vb(input logic clk, en, flag, output logic p, q);\n\
+           logic g;\n\
+           assign g = clk & en;\n\
+           always_ff @(posedge clk) p <= flag;\n\
+           always_ff @(posedge g) q <= $past(flag);\n\
+           always @(posedge g) cov_flag: cover (flag);\n\
+         endmodule\n",
+    );
+    let mut opts = Options::default();
+    opts.covers = true;
+    opts.clocks = vec![Clock { input: "clk".into(), half_period: 1, phase: 0 }];
+    let m = write(&nl, &opts).unwrap();
+    well_formed(&m.btor2);
+    // `past_computed` needs an uninitialized `value_before(flag, false)` while the
+    // computed-clock cover check needs a zero-initialized `value_before(flag, true)`.
+    let was_states: Vec<&str> = lines(&m.btor2, "state").into_iter().filter(|l| l.contains("svlang_was_")).collect();
+    assert_eq!(was_states.len(), 2, "expected distinct init and uninit _was_ states:\n{}", m.btor2);
+    let init_targets: HashSet<&str> =
+        lines(&m.btor2, "init").into_iter().filter_map(|l| l.split_whitespace().nth(3)).collect();
+    let inited_was = was_states.iter().filter(|l| init_targets.contains(l.split_whitespace().next().unwrap())).count();
+    assert_eq!(inited_was, 1, "exactly one of the two _was_ states should be zero-initialized:\n{}", m.btor2);
+}
+
+#[test]
+fn partial_undriven_slice_keeps_range_suffix_and_trace() {
+    let nl = netlist(
+        "module u(input logic [3:0] hi, output logic [7:0] out);\n\
+           logic [7:0] foo;\n\
+           assign foo[7:4] = hi;\n\
+           assign out = foo;\n\
+         endmodule\n",
+    );
+    let mut opts = Options::default();
+    opts.trace_outputs = true;
+    let m = write(&nl, &opts).unwrap();
+    well_formed(&m.btor2);
+    assert!(
+        m.x_sources.undriven_inputs.iter().any(|u| u.symbol == "u.foo[3:0]_undriven"),
+        "expected u.foo[3:0]_undriven, got {:?}",
+        m.x_sources.undriven_inputs
+    );
+    let (_, section) = m.btor2.split_once("; trace-outputs\n").expect("trace section");
+    assert!(section.lines().any(|l| l.ends_with(" u.foo")), "missing full trace u.foo:\n{section}");
+}
+
+#[test]
+fn wide_pow_exponent_above_128_bits_is_rejected() {
+    let nl = netlist(
+        "module p(input logic [7:0] a, output logic [7:0] y);\n\
+           localparam logic [135:0] HUGE = (136'd1 << 128) | 136'd2;\n\
+           assign y = a ** HUGE;\n\
+         endmodule\n",
+    );
+    let err = write(&nl, &Options::default()).unwrap_err();
+    assert!(matches!(err, Fail::Unsupported(ref msg) if msg.contains("exponent")), "{err}");
+}

@@ -74,6 +74,7 @@ step "netlist gate (svlang check --netlist)" sh -c \
     'cargo build --locked -q -p svlang-cli && SVLANG=target/debug/svlang python3 tools/gates/netlist_gate.py'
 step "rule docs are current" sh -c \
     'cargo build --locked -q -p svlang-cli && python3 tools/codegen/gen_rule_docs.py --binary target/debug/svlang --check'
+step "documentation gate (zensical, doxygen, ruff, rustdoc)" python3 tools/gates/check_docs.py --skip-rustdoc
 step "build svlang (release)" cargo build --locked --release -p svlang-cli --bin svlang
 
 b=target/release/svlang

@@ -1,19 +1,18 @@
-// =============================================================================
-// sv/spine/design_graph.hpp — Unified Multi-Domain EDA Design Graph
-// =============================================================================
-//
-// Bridges SystemVerilog elaboration (`sv::sema::ElaboratedDesign`), word-level
-// RTL netlist (`sv::ir_rtl::Netlist`), IEEE 1801 UPF power intent
-// (`sv::ir_power::PowerIntent`), and external plugin domains (SystemC, SDC,
-// RDL) into a single dense-ID entity/edge graph with OpenUSD-style overlays.
-//
-// Core properties:
-//   - Distinguishes nets (`kNet`) from variables (`kVar`), ports (`kPort`),
-//     memories (`kMemory`), processes (`kProcess`), UPF objects, and SystemC.
-//   - Bounded, cancellable BFS fanin/fanout cones (`FaninCone` / `FanoutCone`).
-//   - Power-domain crossing detection (`FindPowerCrossings`) honoring overlays.
-//   - Byte-budgeted RFC 8259 JSON export for MCP/LSP/agent consumers.
-// =============================================================================
+/// @file
+/// @brief Unified Multi-Domain EDA Design Graph
+///
+///
+/// Bridges SystemVerilog elaboration (`sv::sema::ElaboratedDesign`), word-level
+/// RTL netlist (`sv::ir_rtl::Netlist`), IEEE 1801 UPF power intent
+/// (`sv::ir_power::PowerIntent`), and external plugin domains (SystemC, SDC,
+/// RDL) into a single dense-ID entity/edge graph with OpenUSD-style overlays.
+///
+/// Core properties:
+///   - Distinguishes nets (`kNet`) from variables (`kVar`), ports (`kPort`),
+///     memories (`kMemory`), processes (`kProcess`), UPF objects, and SystemC.
+///   - Bounded, cancellable BFS fanin/fanout cones (`FaninCone` / `FanoutCone`).
+///   - Power-domain crossing detection (`FindPowerCrossings`) honoring overlays.
+///   - Byte-budgeted RFC 8259 JSON export for MCP/LSP/agent consumers.
 
 #pragma once
 
@@ -60,39 +59,60 @@ enum class EntityKind : uint8_t {
 
 /// Universal entity record stored densely in `DesignGraph` by `EntityId`.
 struct EntityRecord {
+  /// Unique identifier.
   EntityId id = EntityId::Invalid();
+  /// Parent entity or scope reference.
   EntityId parent = EntityId::Invalid();
+  /// Discriminator kind tag.
   EntityKind kind = EntityKind::kCustom;
+  /// Identifier name.
   std::string name;
+  /// File or hierarchical canonical path.
   CanonicalPath path;
+  /// Bit width.
   uint32_t width = 0;
+  /// True when interpreted as signed.
   bool is_signed = false;
+  /// Domain tag.
   std::string domain_tag;
+  /// Source location in the compilation unit.
   SourceLoc loc = SourceLoc::Unknown();
 };
 
 /// Directed typed relationship between two entities.
 struct EdgeRecord {
+  /// Source entity or endpoint.
   EntityId src = EntityId::Invalid();
+  /// Destination entity or endpoint.
   EntityId dst = EntityId::Invalid();
   std::string kind;  ///< e.g. "drives", "loads", "contains", "power_domain", "isolated_by"
 };
 
 /// Bounded fanin or fanout cone slice rooted at `root`.
 struct ConeSlice {
+  /// Root.
   EntityId root = EntityId::Invalid();
+  /// Graph or cone nodes.
   std::vector<EntityId> nodes;
+  /// Directed graph edges.
   std::vector<EdgeRecord> edges;
+  /// True if output was truncated to fit `budget_bytes`.
   bool truncated = false;
 };
 
 /// Cross-power-domain `"drives"` edge with isolation status.
 struct PowerCrossing {
+  /// Source entity or endpoint.
   EntityId src = EntityId::Invalid();
+  /// Destination entity or endpoint.
   EntityId dst = EntityId::Invalid();
+  /// Src domain.
   std::string src_domain;
+  /// Dst domain.
   std::string dst_domain;
+  /// Flag indicating whether has isolation.
   bool has_isolation = false;
+  /// Isolation rule.
   std::string isolation_rule;
 };
 

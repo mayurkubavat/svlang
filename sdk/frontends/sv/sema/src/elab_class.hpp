@@ -1,3 +1,8 @@
+/// @file
+/// @brief Internal declarations for class specialization discovery during elaboration.
+///
+/// Invariant: internal to `sv::sema`; never installed as a public header.
+
 #pragma once
 
 #include <string>

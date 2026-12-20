@@ -1,3 +1,9 @@
+/// @file
+/// @brief Optional preprocessor metadata recording (`macro_defs`, `macro_refs`, `inactive_ranges`,
+/// `celldefines`).
+///
+/// Invariant: zero overhead when `PreprocessOptions::record_metadata` is false.
+
 // =============================================================================
 // sv/syntax/src/preprocessor_meta.cpp — Preprocessor Provenance Metadata Helpers
 // =============================================================================

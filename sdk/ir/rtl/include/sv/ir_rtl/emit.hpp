@@ -1,6 +1,5 @@
-// =============================================================================
-// sv/ir_rtl/emit.hpp — Deterministic Netlist, BTOR2, AIGER & Yosys JSON Emitters
-// =============================================================================
+/// @file
+/// @brief Deterministic Netlist, BTOR2, AIGER & Yosys JSON Emitters
 
 #pragma once
 

@@ -6,7 +6,7 @@
 
 ## Key Features
 
-- **475 Rules & Sub-Rules in a 2-Tier `DOM-GRP-NNN` (`3-3-3`) Taxonomy** ([catalog](../rules/README.md)): 5 top-level domains (`CMP`, `RTL`, `SVL`, `SVA`, `UVM`), 34 3-letter groups, and 18 categories covering RTL/FSM/CDC, SVA & formal readiness (`SVA-FPV-*`), UVM methodology & RAL, concurrency & delta-cycle races, solver constraints, coverage, OOP, performance, security, and style.
+- **478 Rules & Sub-Rules in a 2-Tier `DOM-GRP-NNN` (`3-3-3`) Taxonomy** ([catalog](../rules/README.md)): 5 top-level domains (`CMP`, `RTL`, `SVL`, `SVA`, `UVM`), 34 3-letter groups, and 18 categories covering RTL/FSM/CDC, SVA & formal readiness (`SVA-FPV-*`), UVM methodology & RAL, concurrency & delta-cycle races, solver constraints, coverage, OOP, performance, security, and style.
 - **Prefix Wildcard Targeting**: Select, auto-fix, ignore, or waive whole domains and groups (`--rule 'RTL-*'`, `--rule 'SVL-CON-*,SVA-*'`, `--fix-rule 'SVL-STY-*'`, `// svlang-lint:off SVL-STY-*`).
 - **Deep Semantic Graph Analyzers**:
   - **Objection Control Flow Graph (CFG)**: Verifies every `raise_objection()` path strictly reaches a matching `drop_objection()` across routines and branches without early-return leaks or asymmetric divergence (`UVM-OBJ-001`, `UVM-OBJ-003`, `UVM-PHS-006`).
@@ -14,8 +14,8 @@
   - **TLM Port-to-Export Elaboration Checker**: Detects unmapped driver pull ports, unconnected analysis ports, and starved analysis FIFOs across `connect_phase()` (`UVM-TLM-001`, `UVM-TLM-003`, `UVM-TLM-005`).
 - **Sub-Second Parallel Execution**: Pure-Rust multi-core scheduler analyzing large RTL and UVM environments with deterministic output order and incremental `.svlang_lint_cache/` reuse.
 - **Automated Fix-It Engine (`--fix`)**: Applies simulation-preserving safe rewrites automatically; behavior-changing fixes require `--unsafe-fixes`, and display-only hints are shown without modifying files.
-- **Zero-Regression Baselines & Scoped Waivers**: Fingerprint-based `.svlang-lint/baseline.json`, expiring/re-grading waivers in `.svlang-lint/config.py` / `waivers.json`, and Verissimo-compatible inline/block waivers.
-- **CI/CD & IDE Integration**: Emits SARIF 2.1.0, JSON, self-contained HTML dashboards, and powers `svlang lsp` + the [`svlang.svlang`](../../editors/vscode/README.md) VS Code / Open VSX extension.
+- **Zero-Regression Baselines & Scoped Waivers**: Fingerprint-based `.svlang/baseline.json` / `.svlang-lint/baseline.json`, expiring/re-grading waivers in `.svlang/config.py` / `.svlang-lint/config.py` / `waivers.json`, and inline/block waiver comments.
+- **CI/CD & IDE Integration**: Emits SARIF 2.1.0, JSON, self-contained HTML dashboards, and powers `svlang lsp` + the [`svlang.svlang`](vscode.md) VS Code / Open VSX extension.
 
 ---
 
@@ -242,7 +242,7 @@ svlang lsp
 - **Mode 1 default workflow**: in the VS Code / Open VSX extension (`svlang.svlang`), `svlang.lint.trigger` defaults to `"off"` with `svlang.diagnostics.syntaxAndSemantics = true` — giving instant code browsing and live IEEE 1800-2023 syntax/semantic checks (`CMP-ERR-001`) out of the box, while full static lint rules run on demand (`Lint Now` in the Status Bar) or automatically when switched to `"onSave"` / `"onType"`.
 - **Quick fixes & waivers**: safe/unsafe rule fixes, `source.fixAll.svlang`, inline `// svlang-lint-disable-next-line <RULE>` insertion, and one-click `Ignore <RULE>` in Workspace or User settings.
 
-Project context comes automatically from `.svlang-lint/config.py` (or editor settings `svlang.compile.{filelists,includeDirs,defines}` when no repo config is present), evaluating unsaved editor buffers in memory via `svlang::syntax::overlay`:
+Project context comes automatically from `.svlang/project.json`, `.svlang/config.py`, or `.svlang-lint/config.py` (or editor settings `svlang.compile.{filelists,includeDirs,defines}` when no repo config is present), evaluating unsaved editor buffers in memory via `svlang::syntax::overlay`:
 
 ```python
 class Project(ProjectConfig):
@@ -251,7 +251,7 @@ class Project(ProjectConfig):
     defines = ["UVM_NO_DPI"]
 ```
 
-See [`editors/vscode/README.md`](../../editors/vscode/README.md) for the full extension guide.
+See [VS Code & Editor Guide](vscode.md) and [Project Manifest](project_manifest.md) for the full extension and multi-target workflow.
 
 ---
 
@@ -278,7 +278,7 @@ steps:
 
 **Release builds.** Tagged releases attach `svlang-<platform>.tar.gz` (Linux x64/arm64 on glibc 2.28 or later, macOS arm64/x64, Windows x64) with the unified `svlang` binary (`check`, `lint`, `lsp`, `filelist`, `map`, `hier`, `netlist`, `btor2`, `aiger`, `yosys`) and the Python SDK; unpack and put `bin/` on `PATH`. `tools/release/package.sh` and `smoke.sh` build and check the same archive locally.
 
-**VS Code / Open VSX.** Tagged releases build a self-contained `svlang-<target>.vsix` (`svlang.svlang`) for all 5 platforms (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`) with `svlang` bundled inside, attach them to the GitHub release, and publish to Open VSX and VS Code Marketplace; see [editors/vscode](../../editors/vscode/README.md).
+**VS Code / Open VSX.** Tagged releases build a self-contained `svlang-<target>.vsix` (`svlang.svlang`) for all 5 platforms (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`) with `svlang` bundled inside, attach them to the GitHub release, and publish to Open VSX and VS Code Marketplace; see [VS Code & Editor Guide](vscode.md) and [CI, GitHub Actions & Pre-Commit](ci-and-precommit.md).
 
 ## Project Configuration
 
@@ -428,10 +428,10 @@ python3 tests/test_guidelines.py
 3. Add paired test cases in `testdata/rules/<category>/<RULE_ID>/{bad.sv, good.sv, expect.json}`.
 4. Regenerate docs with `python3 tools/codegen/gen_rule_docs.py` and verify with `cargo test` and `./tools/gates/rust_gate.sh`.
 
-See [CONTRIBUTING.md](../../CONTRIBUTING.md) for full development guidelines and pull request conventions.
+See [CONTRIBUTING.md](https://github.com/mayurkubavat/svlang/blob/main/CONTRIBUTING.md) for full development guidelines and pull request conventions.
 
 ---
 
 ## License
 
-This project is licensed under the Apache License 2.0; see the [LICENSE](../../LICENSE) and [NOTICE](../../NOTICE) files.
+This project is licensed under the Apache License 2.0; see the [LICENSE](https://github.com/mayurkubavat/svlang/blob/main/LICENSE) and [NOTICE](https://github.com/mayurkubavat/svlang/blob/main/NOTICE) files.

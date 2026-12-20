@@ -6,7 +6,7 @@ Layer 3 ABI firewall separating the internal C++23 compiler spine (`sv::*`) from
 
 | Directory | CMake Targets | Responsibility |
 | --- | --- | --- |
-| [`c/`](c/README.md) | `sv::sdk_c` (`libsvlang_sdk_c` shared), `sv::c_api` (`sv_c_api` static) | Frozen v1.0 C11 ABI (`<svsdk/c_api.h>`), Apache Arrow C Data & Stream Interface (`<svsdk/arrow_abi.h>`), and C11 plugin vtable SPI (`<svsdk/plugin_abi.h>`). |
+| [`c/`](c/README.md) | `sv::sdk_c` (`libsvlang_sdk_c` shared), `sv::c_api` (`sv_c_api` static) | Frozen v1.2 C11 ABI (`<svsdk/c_api.h>`, 49 `svsdk_*` symbols), Apache Arrow C Data & Stream Interface (`<svsdk/arrow_abi.h>`), and C11 plugin vtable SPI (`<svsdk/plugin_abi.h>`). |
 
 ## Verification
 

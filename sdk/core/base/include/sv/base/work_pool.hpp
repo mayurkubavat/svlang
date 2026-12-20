@@ -1,22 +1,21 @@
-// =============================================================================
-// sv/base/work_pool.hpp — Bounded Work-Queue Thread Pool (Layer 0)
-// =============================================================================
-//
-// Design Pattern: Bounded Work-Queue Thread Pool with dynamic work-stealing
-// index partitioning and cooperative cancellation (`CancellationToken`).
-//
-// Key invariants:
-//   - Zero third-party dependencies; compiles with C++23 `-fno-exceptions
-//     -fno-rtti -Werror`.
-//   - Single-worker mode (`worker_count == 1`) spawns zero background threads
-//     and executes all work inline on the calling thread.
-//   - Re-entrant calls from inside an active worker context execute inline
-//     automatically (tracked via a thread-local guard) to guarantee deadlock
-//     freedom for nested parallel passes.
-//   - `ParallelMap` writes directly into pre-sized per-index slots without
-//     locks on the success path and deterministically reports the lowest-index
-//     `Error` on failure.
-// =============================================================================
+/// @file
+/// @brief Bounded Work-Queue Thread Pool (Layer 0)
+///
+///
+/// Design Pattern: Bounded Work-Queue Thread Pool with dynamic work-stealing
+/// index partitioning and cooperative cancellation (`CancellationToken`).
+///
+/// Key invariants:
+///   - Zero third-party dependencies; compiles with C++23 `-fno-exceptions
+///     -fno-rtti -Werror`.
+///   - Single-worker mode (`worker_count == 1`) spawns zero background threads
+///     and executes all work inline on the calling thread.
+///   - Re-entrant calls from inside an active worker context execute inline
+///     automatically (tracked via a thread-local guard) to guarantee deadlock
+///     freedom for nested parallel passes.
+///   - `ParallelMap` writes directly into pre-sized per-index slots without
+///     locks on the success path and deterministically reports the lowest-index
+///     `Error` on failure.
 
 #pragma once
 

@@ -1,3 +1,10 @@
+/// @file
+/// @brief Unified multi-domain `DesignGraph` builder, driver edge extractor, BFS cones, and
+/// power-crossing queries.
+///
+/// Invariant: dense 0-based `EntityId` storage; LHS indexed writes record only the target base as
+/// written.
+
 #include "sv/spine/design_graph.hpp"
 
 #include <algorithm>
@@ -14,52 +21,13 @@
 #include <vector>
 
 #include "sv/base/format.hpp"
+#include "sv/base/json.hpp"
 
 namespace sv::spine {
 
 namespace {
 
-std::string EscapeJson(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8);
-  out.push_back('"');
-  for (const char ch : s) {
-    const auto u = static_cast<unsigned char>(ch);
-    switch (ch) {
-      case '"':
-        out.append("\\\"");
-        break;
-      case '\\':
-        out.append("\\\\");
-        break;
-      case '\b':
-        out.append("\\b");
-        break;
-      case '\f':
-        out.append("\\f");
-        break;
-      case '\n':
-        out.append("\\n");
-        break;
-      case '\r':
-        out.append("\\r");
-        break;
-      case '\t':
-        out.append("\\t");
-        break;
-      default:
-        if (u < 0x20u) {
-          out.append("\\u00");
-          out.append(sv::FormatHex2(u));
-        } else {
-          out.push_back(ch);
-        }
-        break;
-    }
-  }
-  out.push_back('"');
-  return out;
-}
+using sv::base::EscapeJson;
 
 std::string_view ClampValueName(ir_power::ClampValue cv) noexcept {
   switch (cv) {
@@ -130,6 +98,38 @@ void CollectExprIdents(const syntax::Expr* expr, std::set<std::string>& out) {
       expr->node);
 }
 
+// Collects written LHS target base identifiers into `targets`, while recording
+// any dynamic index/slice selector expressions on the LHS as read dependencies
+// in `reads` (so `arr[idx] = val` records `arr` as written and `idx`, `val` as
+// driving `arr`, never marking `idx` as written).
+void CollectLhsTargetsAndIndexReads(const syntax::Expr* expr, std::set<std::string>& targets,
+                                    std::set<std::string>& reads) {
+  if (expr == nullptr) {
+    return;
+  }
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, syntax::IdentExpr>) {
+          targets.insert(node.name);
+        } else if constexpr (std::is_same_v<T, syntax::IndexExpr>) {
+          CollectLhsTargetsAndIndexReads(node.base.get(), targets, reads);
+          CollectExprIdents(node.index.get(), reads);
+        } else if constexpr (std::is_same_v<T, syntax::SliceExpr>) {
+          CollectLhsTargetsAndIndexReads(node.base.get(), targets, reads);
+          CollectExprIdents(node.lhs.get(), reads);
+          CollectExprIdents(node.rhs.get(), reads);
+        } else if constexpr (std::is_same_v<T, syntax::MemberExpr>) {
+          CollectLhsTargetsAndIndexReads(node.base.get(), targets, reads);
+        } else if constexpr (std::is_same_v<T, syntax::ConcatExpr>) {
+          for (const syntax::ExprPtr& el : node.elements) {
+            CollectLhsTargetsAndIndexReads(el.get(), targets, reads);
+          }
+        }
+      },
+      expr->node);
+}
+
 void CollectStmtDrivers(const syntax::Stmt* stmt,
                         std::vector<std::pair<std::string, std::string>>& out) {
   if (stmt == nullptr) {
@@ -145,7 +145,7 @@ void CollectStmtDrivers(const syntax::Stmt* stmt,
         } else if constexpr (std::is_same_v<T, syntax::AssignStmt>) {
           std::set<std::string> lhs_names;
           std::set<std::string> rhs_names;
-          CollectExprIdents(node.lhs.get(), lhs_names);
+          CollectLhsTargetsAndIndexReads(node.lhs.get(), lhs_names, rhs_names);
           CollectExprIdents(node.rhs.get(), rhs_names);
           for (const std::string& dst : lhs_names) {
             for (const std::string& src : rhs_names) {
@@ -162,6 +162,20 @@ void CollectStmtDrivers(const syntax::Stmt* stmt,
             CollectStmtDrivers(ci.body.get(), out);
           }
         } else if constexpr (std::is_same_v<T, syntax::ForStmt>) {
+          CollectStmtDrivers(node.body.get(), out);
+        } else if constexpr (std::is_same_v<T, syntax::ForeachStmt>) {
+          CollectStmtDrivers(node.body.get(), out);
+        } else if constexpr (std::is_same_v<T, syntax::WhileStmt>) {
+          CollectStmtDrivers(node.body.get(), out);
+        } else if constexpr (std::is_same_v<T, syntax::ForeverStmt>) {
+          CollectStmtDrivers(node.body.get(), out);
+        } else if constexpr (std::is_same_v<T, syntax::ForkStmt>) {
+          for (const syntax::StmtPtr& b : node.branches) {
+            CollectStmtDrivers(b.get(), out);
+          }
+        } else if constexpr (std::is_same_v<T, syntax::DelayStmt>) {
+          CollectStmtDrivers(node.body.get(), out);
+        } else if constexpr (std::is_same_v<T, syntax::WaitStmt>) {
           CollectStmtDrivers(node.body.get(), out);
         } else if constexpr (std::is_same_v<T, syntax::EventCtrlStmt>) {
           CollectStmtDrivers(node.body.get(), out);

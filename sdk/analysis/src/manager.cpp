@@ -1,3 +1,9 @@
+/// @file
+/// @brief Parallel top-level static analysis orchestrator (`AnalysisManager`).
+///
+/// Invariant: deterministically merges per-instance worker results independent of thread
+/// scheduling.
+
 // =============================================================================
 // sv/analysis/src/manager.cpp — Parallel Post-Elaboration Static Analysis Facade
 // =============================================================================

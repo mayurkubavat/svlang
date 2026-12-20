@@ -1,3 +1,8 @@
+/// @file
+/// @brief Functional coverage and OOP static lint rules (`SVL-COV-*`, `SVL-OOP-*`).
+///
+/// Invariant: uses shared scanners from `lint_scanners.cpp` and `ClampedRangeSpan`.
+
 // Copyright 2026 svlang contributors
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -22,131 +27,11 @@
 
 #include "lint_internal.hpp"
 #include "sv/base/format.hpp"
+#include "sv/base/range_span.hpp"
 
 namespace sv::lint::detail {
 
 namespace {
-
-std::string_view Trim6(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) {
-    ++i;
-  }
-  s = s.substr(i);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string_view TrimAll6(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
-    ++i;
-  }
-  s = s.substr(i);
-  while (!s.empty() &&
-         (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string ReadIdent6(std::string_view s, size_t pos) {
-  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) {
-    ++pos;
-  }
-  const size_t st = pos;
-  while (pos < s.size() && IsIdentChar(s[pos])) {
-    ++pos;
-  }
-  return std::string(s.substr(st, pos - st));
-}
-
-size_t FindMatchingBrace6(std::string_view s, size_t lb) noexcept {
-  if (lb >= s.size() || s[lb] != '{') {
-    return std::string_view::npos;
-  }
-  int depth = 0;
-  for (size_t i = lb; i < s.size(); ++i) {
-    if (s[i] == '{') {
-      ++depth;
-    } else if (s[i] == '}') {
-      --depth;
-      if (depth == 0) {
-        return i;
-      }
-    }
-  }
-  return std::string_view::npos;
-}
-
-size_t FindMatchingParen6(std::string_view s, size_t lp) noexcept {
-  if (lp >= s.size() || s[lp] != '(') {
-    return std::string_view::npos;
-  }
-  int depth = 0;
-  for (size_t i = lp; i < s.size(); ++i) {
-    if (s[i] == '(') {
-      ++depth;
-    } else if (s[i] == ')') {
-      --depth;
-      if (depth == 0) {
-        return i;
-      }
-    }
-  }
-  return std::string_view::npos;
-}
-
-std::string CollapseWs6(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  bool prev_sp = true;
-  for (const char c : s) {
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-      if (!prev_sp) {
-        out.push_back(' ');
-        prev_sp = true;
-      }
-    } else {
-      out.push_back(c);
-      prev_sp = false;
-    }
-  }
-  if (!out.empty() && out.back() == ' ') {
-    out.pop_back();
-  }
-  return out;
-}
-
-bool ParseInt6(std::string_view s, int64_t& out) noexcept {
-  s = Trim6(s);
-  if (s.empty()) {
-    return false;
-  }
-  bool neg = false;
-  size_t i = 0;
-  if (s[0] == '-') {
-    neg = true;
-    i = 1;
-  }
-  if (i >= s.size() || std::isdigit(static_cast<unsigned char>(s[i])) == 0) {
-    return false;
-  }
-  int64_t v = 0;
-  while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) != 0 || s[i] == '_')) {
-    if (s[i] != '_') {
-      v = (v * 10) + (s[i] - '0');
-    }
-    ++i;
-  }
-  if (i != s.size()) {
-    return false;
-  }
-  out = neg ? -v : v;
-  return true;
-}
 
 // Parse `{ v1, [a:b], ... }` into numeric `(lo, hi)` intervals.
 std::vector<std::pair<int64_t, int64_t>> ParseBinIntervals6(std::string_view inside_braces) {
@@ -154,20 +39,20 @@ std::vector<std::pair<int64_t, int64_t>> ParseBinIntervals6(std::string_view ins
   size_t p = 0;
   while (p < inside_braces.size()) {
     const size_t cm = inside_braces.find(',', p);
-    const std::string_view seg = Trim6(
+    const std::string_view seg = Trim(
         cm == std::string_view::npos ? inside_braces.substr(p) : inside_braces.substr(p, cm - p));
     if (seg.starts_with('[') && seg.ends_with(']')) {
       const std::string_view body = seg.substr(1, seg.size() - 2);
       if (const size_t col = body.find(':'); col != std::string_view::npos) {
         int64_t lo = 0;
         int64_t hi = 0;
-        if (ParseInt6(body.substr(0, col), lo) && ParseInt6(body.substr(col + 1), hi)) {
+        if (ParseInt(body.substr(0, col), lo) && ParseInt(body.substr(col + 1), hi)) {
           out.emplace_back(lo, hi);
         }
       }
     } else {
       int64_t v = 0;
-      if (ParseInt6(seg, v)) {
+      if (ParseInt(seg, v)) {
         out.emplace_back(v, v);
       }
     }
@@ -175,46 +60,6 @@ std::vector<std::pair<int64_t, int64_t>> ParseBinIntervals6(std::string_view ins
       break;
     }
     p = cm + 1;
-  }
-  return out;
-}
-
-struct ClassInfo6 {
-  std::string name;
-  std::string base;
-  bool is_virtual = false;
-  size_t start = 0;
-  size_t end = 0;
-};
-
-std::vector<ClassInfo6> ScanClasses6(std::string_view masked) {
-  std::vector<ClassInfo6> out;
-  size_t pos = 0;
-  while ((pos = FindWord(masked, "class", pos)) != std::string_view::npos) {
-    const size_t ls = masked.rfind('\n', pos);
-    const std::string_view pre = masked.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                                               pos - (ls == std::string_view::npos ? 0 : ls + 1));
-    if (FindWord(pre, "typedef") != std::string_view::npos) {
-      pos += 5;
-      continue;
-    }
-    const size_t semi = masked.find(';', pos);
-    const size_t endc = FindWord(masked, "endclass", pos + 5);
-    if (semi == std::string_view::npos || endc == std::string_view::npos) {
-      pos += 5;
-      continue;
-    }
-    ClassInfo6 c;
-    c.name = ReadIdent6(masked, pos + 5);
-    c.is_virtual = (FindWord(pre, "virtual") != std::string_view::npos);
-    c.start = pos;
-    c.end = endc;
-    const std::string_view hdr = masked.substr(pos, semi - pos);
-    if (const size_t ex = FindWord(hdr, "extends"); ex != std::string_view::npos) {
-      c.base = ReadIdent6(hdr, ex + 7);
-    }
-    out.push_back(std::move(c));
-    pos = endc + 8;
   }
   return out;
 }
@@ -266,7 +111,7 @@ std::vector<MethodInfo6> ScanMethods6(std::string_view body) {
     const std::string_view hdr = body.substr(st + (is_fn ? 8 : 4), semi - st - (is_fn ? 8 : 4));
     const size_t lp = hdr.find('(');
     const size_t rp =
-        (lp != std::string_view::npos) ? FindMatchingParen6(hdr, lp) : std::string_view::npos;
+        (lp != std::string_view::npos) ? FindMatchingParen(hdr, lp) : std::string_view::npos;
     if (lp != std::string_view::npos && rp != std::string_view::npos) {
       m.params_raw = std::string(hdr.substr(lp + 1, rp - lp - 1));
       size_t e = lp;
@@ -278,19 +123,19 @@ std::vector<MethodInfo6> ScanMethods6(std::string_view body) {
         --b;
       }
       m.name = std::string(hdr.substr(b, e - b));
-      m.ret_type = CollapseWs6(hdr.substr(0, b));
+      m.ret_type = CollapseWs(hdr.substr(0, b));
       // Parse parameter names and optional defaults.
-      const std::string_view pl = Trim6(m.params_raw);
+      const std::string_view pl = Trim(m.params_raw);
       if (!pl.empty()) {
         size_t p = 0;
         while (p < pl.size()) {
           const size_t cm = pl.find(',', p);
           std::string_view seg =
-              Trim6(cm == std::string_view::npos ? pl.substr(p) : pl.substr(p, cm - p));
+              Trim(cm == std::string_view::npos ? pl.substr(p) : pl.substr(p, cm - p));
           std::string def;
           if (const size_t eq = seg.find('='); eq != std::string_view::npos) {
-            def = CollapseWs6(seg.substr(eq + 1));
-            seg = Trim6(seg.substr(0, eq));
+            def = CollapseWs(seg.substr(eq + 1));
+            seg = Trim(seg.substr(0, eq));
           }
           size_t pe = seg.size();
           while (pe > 0 && IsIdentChar(seg[pe - 1])) {
@@ -305,13 +150,13 @@ std::vector<MethodInfo6> ScanMethods6(std::string_view body) {
         }
       }
     } else {
-      const std::string_view th = Trim6(hdr);
+      const std::string_view th = Trim(hdr);
       size_t e = th.size();
       while (e > 0 && IsIdentChar(th[e - 1])) {
         --e;
       }
       m.name = std::string(th.substr(e));
-      m.ret_type = CollapseWs6(th.substr(0, e));
+      m.ret_type = CollapseWs(th.substr(0, e));
     }
     if (m.is_pure || m.is_extern) {
       m.body_start = semi;
@@ -337,12 +182,12 @@ std::vector<MethodInfo6> ScanMethods6(std::string_view body) {
 // 1. Coverage (19 rules): SVL-COV-001..017, 020..021
 // =============================================================================
 void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
-  const auto classes = ScanClasses6(masked);
+  const auto classes = ScanClasses(masked);
 
   // Collect declared vector bit widths for signals (`bit [msb:lsb] name;`).
   std::unordered_map<std::string, uint32_t> signal_widths;
   for (const auto& [ln, _] : SplitLinesWithOffsets(masked)) {
-    const std::string_view t = Trim6(ln);
+    const std::string_view t = Trim(ln);
     const size_t lb = t.find('[');
     const size_t rb = (lb != std::string_view::npos) ? t.find(']', lb) : std::string_view::npos;
     if (lb != std::string_view::npos && rb != std::string_view::npos && t.ends_with(';')) {
@@ -350,9 +195,9 @@ void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
       if (const size_t col = range.find(':'); col != std::string_view::npos) {
         int64_t msb = 0;
         int64_t lsb = 0;
-        if (ParseInt6(range.substr(0, col), msb) && ParseInt6(range.substr(col + 1), lsb)) {
-          const auto width = static_cast<uint32_t>(std::abs(msb - lsb) + 1);
-          const std::string vname = ReadIdent6(t, rb + 1);
+        if (ParseInt(range.substr(0, col), msb) && ParseInt(range.substr(col + 1), lsb)) {
+          const uint32_t width = sv::base::ClampedRangeSpan(msb, lsb);
+          const std::string vname = ReadIdent(t, rb + 1);
           if (!vname.empty()) {
             signal_widths[vname] = width;
           }
@@ -369,13 +214,13 @@ void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
       pos += 10;
       continue;
     }
-    const std::string cg_name = ReadIdent6(masked, pos + 10);
+    const std::string cg_name = ReadIdent(masked, pos + 10);
     const std::string_view hdr = masked.substr(pos, semi - pos);
     const std::string_view cg_body = masked.substr(semi + 1, endg - semi - 1);
     const auto [cg_ln, cg_col] = ctx.LineCol(pos);
 
     // Find enclosing class (if any).
-    const ClassInfo6* owner = nullptr;
+    const ClassSpan* owner = nullptr;
     for (const auto& c : classes) {
       if (pos >= c.start && endg <= c.end) {
         owner = &c;
@@ -423,7 +268,7 @@ void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
     if (ctx.Enabled("SVL-COV-021")) {
       if (const size_t pi = cg_body.find("option.per_instance"); pi != std::string_view::npos) {
         const size_t eq = cg_body.find('=', pi);
-        if (eq != std::string_view::npos && Trim6(cg_body.substr(eq + 1)).starts_with('0')) {
+        if (eq != std::string_view::npos && Trim(cg_body.substr(eq + 1)).starts_with('0')) {
           const auto [ln, col] = ctx.LineCol(semi + 1 + pi);
           ctx.Emit("SVL-COV-021", LintSeverity::kWarning, ln, col, 19,
                    "option.per_instance = 0 merges all instances and hides per-instance holes");
@@ -436,7 +281,7 @@ void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
       size_t tp = 0;
       while ((tp = cg_body.find("type_option.weight", tp)) != std::string_view::npos) {
         const size_t eq = cg_body.find('=', tp);
-        if (eq != std::string_view::npos && Trim6(cg_body.substr(eq + 1)).starts_with('0')) {
+        if (eq != std::string_view::npos && Trim(cg_body.substr(eq + 1)).starts_with('0')) {
           const auto [ln, col] = ctx.LineCol(semi + 1 + tp);
           ctx.Emit("SVL-COV-002", LintSeverity::kWarning, ln, col, 18,
                    "type_option.weight = 0 disables coverage contribution");
@@ -451,7 +296,7 @@ void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
       while ((op = cg_body.find("option.weight", op)) != std::string_view::npos) {
         if (op == 0 || cg_body[op - 1] != '_') {
           const size_t eq = cg_body.find('=', op);
-          if (eq != std::string_view::npos && Trim6(cg_body.substr(eq + 1)).starts_with('0')) {
+          if (eq != std::string_view::npos && Trim(cg_body.substr(eq + 1)).starts_with('0')) {
             const auto [ln, col] = ctx.LineCol(semi + 1 + op);
             ctx.Emit("SVL-COV-014", LintSeverity::kWarning, ln, col, 13,
                      "option.weight = 0 excludes covergroup/coverpoint from score");
@@ -467,14 +312,14 @@ void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
       while ((ap = cg_body.find("at_least", ap)) != std::string_view::npos) {
         const size_t eq = cg_body.find('=', ap);
         if (eq != std::string_view::npos) {
-          const std::string_view rhs = Trim6(cg_body.substr(eq + 1));
+          const std::string_view rhs = Trim(cg_body.substr(eq + 1));
           if (rhs.starts_with('0') || rhs.starts_with('-')) {
             const auto [ln, col] = ctx.LineCol(semi + 1 + ap);
             const auto rhs_off = static_cast<size_t>(rhs.data() - cg_body.data());
             const size_t rhs_semi = cg_body.find(';', rhs_off);
             std::optional<LintFix> fix;
             if (rhs_semi != std::string_view::npos && rhs_semi > rhs_off) {
-              const std::string_view val = Trim6(cg_body.substr(rhs_off, rhs_semi - rhs_off));
+              const std::string_view val = Trim(cg_body.substr(rhs_off, rhs_semi - rhs_off));
               fix = MakeFix("Set at_least to 1", semi + 1 + rhs_off, val.size(), "1",
                             FixSafety::kDisplayOnly);
             }
@@ -491,7 +336,7 @@ void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
     // Inspect coverpoints inside covergroup.
     size_t cp = 0;
     while ((cp = FindWord(cg_body, "coverpoint", cp)) != std::string_view::npos) {
-      const std::string expr_id = ReadIdent6(cg_body, cp + 10);
+      const std::string expr_id = ReadIdent(cg_body, cp + 10);
       const size_t next_semi = cg_body.find(';', cp + 10);
       const size_t next_lb = cg_body.find('{', cp + 10);
       const bool has_block = (next_lb != std::string_view::npos &&
@@ -509,7 +354,7 @@ void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
         cp += 10;
         continue;
       }
-      const size_t rb = FindMatchingBrace6(cg_body, next_lb);
+      const size_t rb = FindMatchingBrace(cg_body, next_lb);
       if (rb == std::string_view::npos) {
         cp += 10;
         continue;
@@ -520,7 +365,7 @@ void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
       std::vector<std::pair<int64_t, int64_t>> ill_ivs;
       const auto cplines = SplitLinesWithOffsets(cp_body);
       for (const auto& [cl, coff] : cplines) {
-        const std::string_view t = Trim6(cl);
+        const std::string_view t = Trim(cl);
         // SVL-COV-005: unbounded transition repetition `[*...$]`
         if (ctx.Enabled("SVL-COV-005") && t.find("[*") != std::string_view::npos &&
             t.find("$]") != std::string_view::npos) {
@@ -616,12 +461,12 @@ void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
       if (hdr_end == std::string_view::npos) {
         break;
       }
-      const std::string_view targets_raw = Trim6(cg_body.substr(cr + 5, hdr_end - cr - 5));
+      const std::string_view targets_raw = Trim(cg_body.substr(cr + 5, hdr_end - cr - 5));
       std::vector<std::string> targets;
       size_t tp = 0;
       while (tp < targets_raw.size()) {
         const size_t cm = targets_raw.find(',', tp);
-        const std::string item = ReadIdent6(
+        const std::string item = ReadIdent(
             cm == std::string_view::npos ? targets_raw.substr(tp) : targets_raw.substr(tp, cm - tp),
             0);
         if (!item.empty()) {
@@ -654,7 +499,7 @@ void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
       std::string_view cr_body;
       size_t cr_end = hdr_end + 1;
       if (has_block) {
-        const size_t rb = FindMatchingBrace6(cg_body, next_lb);
+        const size_t rb = FindMatchingBrace(cg_body, next_lb);
         if (rb != std::string_view::npos) {
           cr_body = cg_body.substr(next_lb + 1, rb - next_lb - 1);
           cr_end = rb + 1;
@@ -690,10 +535,10 @@ void CheckCoverageRules(LintContext& ctx, std::string_view masked) {
 //                    UVM-CMP-028, UVM-RAL-010, UVM-SEQ-002..003, UVM-TLM-008
 // =============================================================================
 void CheckOopRules(LintContext& ctx, std::string_view masked, std::string_view masked_keep_str) {
-  const auto classes = ScanClasses6(masked);
+  const auto classes = ScanClasses(masked);
 
   // Build maps of class metadata, methods, fields, and constraints.
-  std::unordered_map<std::string, ClassInfo6> cls_by_name;
+  std::unordered_map<std::string, ClassSpan> cls_by_name;
   std::unordered_map<std::string, std::vector<MethodInfo6>> methods_by_cls;
   std::unordered_set<std::string> virtual_classes;
   std::unordered_set<std::string> all_class_names;
@@ -740,7 +585,7 @@ void CheckOopRules(LintContext& ctx, std::string_view masked, std::string_view m
   for (const auto& c : classes) {
     const std::string_view cbody = masked.substr(c.start, c.end - c.start);
     for (const auto& [cl, _] : SplitLinesWithOffsets(cbody)) {
-      const std::string_view t = Trim6(cl);
+      const std::string_view t = Trim(cl);
       if (t.starts_with("local ") && FindWord(t, "function") == std::string_view::npos &&
           FindWord(t, "task") == std::string_view::npos) {
         for (auto& fi : fields_by_cls[c.name]) {
@@ -756,7 +601,7 @@ void CheckOopRules(LintContext& ctx, std::string_view masked, std::string_view m
   std::unordered_set<std::string> iface_names;
   size_t ipos = 0;
   while ((ipos = FindWord(masked, "interface", ipos)) != std::string_view::npos) {
-    const std::string nm = ReadIdent6(masked, ipos + 9);
+    const std::string nm = ReadIdent(masked, ipos + 9);
     if (!nm.empty() && nm != "class") {
       iface_names.insert(nm);
     }
@@ -772,7 +617,7 @@ void CheckOopRules(LintContext& ctx, std::string_view masked, std::string_view m
         if (m.name == "new" || m.is_pure || m.is_extern) {
           continue;
         }
-        const std::string norm = CollapseWs6(cbody.substr(m.body_start, m.body_end - m.body_start));
+        const std::string norm = CollapseWs(cbody.substr(m.body_start, m.body_end - m.body_start));
         const auto semis = std::ranges::count(norm, ';');
         if (semis >= 2 && norm.size() >= 40u) {
           if (auto it = seen_bodies.find(norm); it != seen_bodies.end()) {
@@ -860,12 +705,12 @@ void CheckOopRules(LintContext& ctx, std::string_view masked, std::string_view m
     // SVL-OOP-007: non-virtual interface member declaration inside class.
     if (ctx.Enabled("SVL-OOP-007")) {
       for (const auto& [cl, coff] : SplitLinesWithOffsets(cbody)) {
-        const std::string_view t = Trim6(cl);
+        const std::string_view t = Trim(cl);
         if (t.starts_with("virtual ") || t.starts_with("class ") || t.starts_with("function ") ||
             t.starts_with("task ")) {
           continue;
         }
-        const std::string ty = ReadIdent6(t, 0);
+        const std::string ty = ReadIdent(t, 0);
         if (!ty.empty() && (ty.ends_with("_if") || iface_names.contains(ty)) && t.ends_with(';')) {
           const size_t ty_abs = c.start + coff + static_cast<size_t>(t.data() - cl.data());
           const auto [ln, col] = ctx.LineCol(ty_abs);
@@ -922,7 +767,7 @@ void CheckOopRules(LintContext& ctx, std::string_view masked, std::string_view m
         const size_t rb =
             (lb != std::string_view::npos) ? cbody.find(']', lb) : std::string_view::npos;
         if (lb != std::string_view::npos && rb != std::string_view::npos && lb < fp + 40) {
-          const std::string idx = std::string(Trim6(cbody.substr(lb + 1, rb - lb - 1)));
+          const std::string idx = std::string(Trim(cbody.substr(lb + 1, rb - lb - 1)));
           if (own_fields.contains(idx) || base_fields.contains(idx)) {
             const auto [ln, col] = ctx.LineCol(c.start + lb + 1);
             ctx.Emit("SVL-OOP-020", LintSeverity::kWarning, ln, col,
@@ -955,7 +800,7 @@ void CheckOopRules(LintContext& ctx, std::string_view masked, std::string_view m
                    sv::Format("derived class '{}' constructor omits super.new()", c.name));
         }
         if (ctx.Enabled("SVL-OOP-012") && sn != std::string_view::npos) {
-          const std::string_view before = TrimAll6(mbody.substr(0, sn));
+          const std::string_view before = TrimAll(mbody.substr(0, sn));
           if (before.find(';') != std::string_view::npos) {
             const auto [sln, scol] = ctx.LineCol(c.start + m.body_start + sn);
             ctx.Emit("SVL-OOP-012", LintSeverity::kError, sln, scol, 9,
@@ -1038,11 +883,11 @@ void CheckOopRules(LintContext& ctx, std::string_view masked, std::string_view m
           }
         }
         for (const auto& [ml, moff] : SplitLinesWithOffsets(mbody)) {
-          const std::string_view t = Trim6(ml);
+          const std::string_view t = Trim(ml);
           for (const std::string_view ty :
                {"int ", "bit ", "logic ", "byte ", "string ", "real "}) {
             if (t.starts_with(ty)) {
-              const std::string vn = ReadIdent6(t, ty.size());
+              const std::string vn = ReadIdent(t, ty.size());
               if (own_fields.contains(vn) || base_fields.contains(vn)) {
                 const auto [ln, col] = ctx.LineCol(c.start + m.body_start + moff);
                 ctx.Emit("SVL-OOP-004", LintSeverity::kWarning, ln, col,
@@ -1056,7 +901,7 @@ void CheckOopRules(LintContext& ctx, std::string_view masked, std::string_view m
 
       // SVL-OOP-008: empty virtual method body inside `virtual class` without `pure virtual`.
       if (ctx.Enabled("SVL-OOP-008") && c.is_virtual && m.is_virtual && !m.is_pure &&
-          !m.is_extern && TrimAll6(mbody).empty()) {
+          !m.is_extern && TrimAll(mbody).empty()) {
         ctx.Emit("SVL-OOP-008", LintSeverity::kWarning, m_ln, m_col,
                  static_cast<uint32_t>(m.name.size()),
                  sv::Format("empty virtual method '{}' in abstract class '{}' should be 'pure "
@@ -1165,7 +1010,7 @@ void CheckOopRules(LintContext& ctx, std::string_view masked, std::string_view m
         const std::string& arg = m.param_names[0];
         const std::string prefix = arg + ".";
         for (const auto& [ml, moff] : SplitLinesWithOffsets(mbody)) {
-          const std::string_view t = Trim6(ml);
+          const std::string_view t = Trim(ml);
           const size_t hit = t.find(prefix);
           const size_t eq = t.find('=');
           if (hit != std::string_view::npos && eq != std::string_view::npos && hit < eq &&
@@ -1210,7 +1055,7 @@ void CheckOopRules(LintContext& ctx, std::string_view masked, std::string_view m
     }
     const auto lines = SplitLinesWithOffsets(masked);
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = Trim6(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       if (FindWord(t, "for") != std::string_view::npos ||
           FindWord(t, "if") != std::string_view::npos ||
           FindWord(t, "parameter") != std::string_view::npos ||
@@ -1241,7 +1086,7 @@ void CheckOopRules(LintContext& ctx, std::string_view masked, std::string_view m
                                                    p - (ls == std::string_view::npos ? 0 : ls + 1));
         if (FindWord(pre, "class") == std::string_view::npos &&
             FindWord(pre, "extends") == std::string_view::npos) {
-          const std::string vname = ReadIdent6(masked, p + vc.size());
+          const std::string vname = ReadIdent(masked, p + vc.size());
           if (!vname.empty()) {
             const std::string pat = vname + " = new(";
             if (const size_t hit = masked.find(pat); hit != std::string_view::npos) {

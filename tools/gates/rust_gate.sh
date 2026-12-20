@@ -17,6 +17,7 @@ step() { echo "== $*"; "$@"; }
 step python3 tools/codegen/gen_guidelines.py --check
 step cargo fmt --all --check
 step cargo clippy --all-targets --locked -- -D warnings
+step env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 msrv=$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
 want=${SVLANG_LINT_MSRV:-auto}

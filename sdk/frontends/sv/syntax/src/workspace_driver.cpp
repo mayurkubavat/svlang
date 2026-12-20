@@ -1,3 +1,8 @@
+/// @file
+/// @brief Multi-file compilation-unit workspace driver coordinating preprocessing and parsing.
+///
+/// Invariant: supports incremental VFS overlays and deterministic file ordering.
+
 #include "sv/syntax/workspace_driver.hpp"
 
 #include <algorithm>

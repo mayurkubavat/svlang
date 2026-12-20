@@ -142,12 +142,31 @@ cmake --preset oracles && cmake --build build -j 4
 
 ---
 
+## Project Configuration Layout
+
+Projects can configure targets, filelists, defines, and lint policy using either:
+
+- **`.svlang/project.json`** — declarative multi-target manifest (`rtl`, `dv`, `fpv`) shared by `svlang lsp`, the VS Code extension, and CLI workflows; see [`docs/guide/project_manifest.md`](docs/guide/project_manifest.md).
+- **`.svlang/config.py`** or **`.svlang-lint/config.py`** — programmable Python project configuration supporting inheritance (`parent_project()`), per-rule options, and reusable `Waiver` classes; see [`docs/guide/project_config.md`](docs/guide/project_config.md).
+
+---
+
+## Documentation Standards & Gates
+
+- **Python (`python/svlang_lint/`, `sdk/bindings/python/svlang_sdk/`, `tools/`)**: Google-style docstrings (`Args:`, `Returns:`, `Raises:`) and type hints verified by `ruff check --select D,E,F`.
+- **TypeScript (`editors/vscode/src/`, `sdk/bindings/ts/src/`)**: Complete TSDoc (`/** ... @param ... @returns */`) on exported and internal modules, verified by `npm run typecheck` and `npm test`.
+- **Docs Portal (`docs/`, `zensical.toml`)**: Diátaxis structure (Tutorials, User Guides, UVM Methodology, Architecture, Reference, API Portals). Keep all internal links within `docs/` (use GitHub blob URLs for source files outside `docs/`) and verify with `zensical build --strict`.
+- **Generated Docs**: Never hand-edit `docs/rules/README.md` or `docs/rules/catalog.json`; regenerate with `python3 tools/codegen/gen_rule_docs.py` and `python3 tools/codegen/gen_guidelines.py`.
+
+---
+
 ## Pull Request Checklist
 
 1. `cargo test`, `./tools/gates/rust_gate.sh`, and `./tools/gates/hygiene.sh` pass.
 2. `python3 tools/codegen/gen_rule_docs.py --check` and `python3 tools/codegen/gen_guidelines.py --check` pass (never hand-edit `docs/rules/README.md` or `docs/rules/catalog.json`).
-3. Relevant Python gates pass (`tests/test_*.py`, `tools/gates/netlist_gate.py`, and `tools/quality/error_budget.py` when `$UVM_HOME` is available).
-4. Safe `--fix` rewrites preserve simulation semantics and pass `python3 tests/test_fix_invariants.py`.
+3. `ruff check --select D,E,F python/svlang_lint sdk/bindings/python/svlang_sdk tools/` and `zensical build --strict` pass when touching Python, tools, or documentation.
+4. Relevant Python gates pass (`tests/test_*.py`, `pytest python/tests`, `tools/gates/netlist_gate.py`, and `tools/quality/error_budget.py` when `$UVM_HOME` is available).
+5. Safe `--fix` rewrites preserve simulation semantics and pass `python3 tests/test_fix_invariants.py`.
 
 ## Licensing & Security
 

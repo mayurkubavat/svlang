@@ -1,15 +1,14 @@
-// =============================================================================
-// sv/mcp/task_store.hpp — Durable Thread-Safe MCP 2026-07-28 Task Store
-// =============================================================================
-//
-// Zero-dependency, `-fno-exceptions -fno-rtti`, TSan-clean durable task state
-// store implementing the MCP `2026-07-28` `io.modelcontextprotocol/tasks`
-// lifecycle (`working`, `input_required`, `completed`, `failed`, `cancelled`).
-//
-// Every task owns a cooperative `sv::CancellationSource`, so `CancelTask` (via
-// `tasks/cancel` or `notifications/cancelled`) immediately signals the task's
-// `sv::CancellationToken` with `CancelReason::kUserRequested`.
-// =============================================================================
+/// @file
+/// @brief Durable Thread-Safe MCP 2026-07-28 Task Store
+///
+///
+/// Zero-dependency, `-fno-exceptions -fno-rtti`, TSan-clean durable task state
+/// store implementing the MCP `2026-07-28` `io.modelcontextprotocol/tasks`
+/// lifecycle (`working`, `input_required`, `completed`, `failed`, `cancelled`).
+///
+/// Every task owns a cooperative `sv::CancellationSource`, so `CancelTask` (via
+/// `tasks/cancel` or `notifications/cancelled`) immediately signals the task's
+/// `sv::CancellationToken` with `CancelReason::kUserRequested`.
 
 #pragma once
 
@@ -44,16 +43,26 @@ enum class TaskStatus : uint8_t {
 
 /// Immutable value snapshot of one tracked MCP task record.
 struct TaskRecord {
+  /// Task id.
   std::string task_id;
+  /// Tool name.
   std::string tool_name;
+  /// Status.
   TaskStatus status = TaskStatus::kWorking;
   uint32_t progress_percent = 0;  ///< Clamped to `[0, 100]`.
+  /// Status message.
   std::string status_message;
+  /// Result json.
   std::string result_json;
+  /// Error message.
   std::string error_message;
+  /// Ttl ms.
   uint32_t ttl_ms = 300000;
+  /// Poll interval ms.
   uint32_t poll_interval_ms = 500;
+  /// Created seq.
   uint64_t created_seq = 0;
+  /// Updated seq.
   uint64_t updated_seq = 0;
 };
 

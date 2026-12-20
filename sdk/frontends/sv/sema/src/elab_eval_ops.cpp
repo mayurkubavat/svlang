@@ -1,3 +1,9 @@
+/// @file
+/// @brief IEEE 1800-2023 §11.6/§11.8 context-determined constant unary/binary/ternary operator
+/// evaluation.
+///
+/// Invariant: propagates 4-state `X`/`Z` semantics and signedness per Table 11-21.
+
 #include <algorithm>
 #include <cstdlib>
 #include <limits>
@@ -5,6 +11,7 @@
 #include <utility>
 
 #include "elab_eval.hpp"
+#include "sv/base/range_span.hpp"
 
 namespace sv::sema::detail {
 
@@ -289,7 +296,7 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
             const auto hi = EvalElabConstI64(*node.lhs, env, pkg_envs);
             const auto lo = EvalElabConstI64(*node.rhs, env, pkg_envs);
             if (hi.has_value() && lo.has_value()) {
-              return {.width = static_cast<uint32_t>(std::abs(*hi - *lo) + 1), .is_signed = false};
+              return {.width = sv::base::ClampedRangeSpan(*hi, *lo), .is_signed = false};
             }
           } else {
             const auto w = EvalElabConstI64(*node.rhs, env, pkg_envs);

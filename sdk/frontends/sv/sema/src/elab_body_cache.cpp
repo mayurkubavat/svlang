@@ -1,3 +1,10 @@
+/// @file
+/// @brief Flyweight `CanonicalInstanceBody` structural hash-consing cache for identical module
+/// specializations.
+///
+/// Invariant: only parameter/type-identical module specializations share an immutable
+/// `CanonicalInstanceBody`.
+
 // =============================================================================
 // elab_body_cache.cpp — Flyweight Canonical Module-Body Cache Implementation
 // =============================================================================

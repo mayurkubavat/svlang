@@ -7,6 +7,8 @@
 //! `sv-semantic` re-exports both modules as `sv_semantic::scopes` and
 //! `sv_semantic::names`.
 
+#![warn(missing_docs)]
+
 use sv_fxhash as fx;
 
 pub mod names;

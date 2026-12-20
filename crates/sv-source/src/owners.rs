@@ -53,40 +53,69 @@ fn canon(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Strips `//` and `/* ... */` comments from a single source line while tracking
+/// multi-line block comment state and leaving quoted strings intact.
+fn strip_line_comments(line: &str, in_block: &mut bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if *in_block {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                *in_block = false;
+                out.push(' ');
+            }
+            continue;
+        }
+        if in_string {
+            out.push(c);
+            if c == '\\' {
+                if let Some(esc) = chars.next() {
+                    out.push(esc);
+                }
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => break,
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                *in_block = true;
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// `` `include "name" `` targets of `text`, each with the package open at
-/// that point (`package p;` ... `endpackage`), comments skipped.
+/// that point (`package [automatic|static] p;` ... `endpackage`), comments skipped.
 pub fn includes(text: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     let mut package: Option<String> = None;
     let mut in_block = false;
     for line in text.lines() {
-        let mut l = line;
-        if in_block {
-            match l.find("*/") {
-                Some(i) => {
-                    l = &l[i + 2..];
-                    in_block = false;
-                }
-                None => continue,
-            }
-        }
-        let l = match l.find("//") {
-            Some(i) => &l[..i],
-            None => l,
-        };
-        let l = match l.find("/*") {
-            Some(i) => {
-                if !l[i..].contains("*/") {
-                    in_block = true;
-                }
-                &l[..i]
-            }
-            None => l,
-        };
+        let stripped = strip_line_comments(line, &mut in_block);
+        let l = stripped.as_str();
         let words: Vec<&str> = l.split(|c: char| c.is_whitespace() || c == ';').filter(|w| !w.is_empty()).collect();
         for (i, w) in words.iter().enumerate() {
             match *w {
-                "package" => package = words.get(i + 1).map(|s| s.to_string()),
+                "package" => {
+                    let next = words.get(i + 1).copied();
+                    let name = match next {
+                        Some("automatic" | "static") => words.get(i + 2).copied(),
+                        other => other,
+                    };
+                    package = name.map(str::to_string);
+                }
                 "endpackage" => package = None,
                 _ => {}
             }
@@ -253,5 +282,28 @@ mod tests {
         // A root owns nothing above it.
         assert!(idx.owners(&d.join("tb.sv")).is_empty());
         fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn includes_handles_inline_block_comments_and_package_lifetime() {
+        let src = "\
+package automatic my_pkg;
+  /* note // not a line comment */
+  /* prefix */ `include \"a.svh\"
+  `include \"b.svh\" /* trailing // comment */
+endpackage
+package static st_pkg;
+  `include \"c.svh\"
+endpackage
+";
+        let got = includes(src);
+        assert_eq!(
+            got,
+            vec![
+                ("a.svh".to_string(), Some("my_pkg".to_string())),
+                ("b.svh".to_string(), Some("my_pkg".to_string())),
+                ("c.svh".to_string(), Some("st_pkg".to_string())),
+            ]
+        );
     }
 }

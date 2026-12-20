@@ -1,3 +1,8 @@
+/// @file
+/// @brief Content-addressed LRU artifact cache for derived view projections and query slices.
+///
+/// Invariant: bounded memory budget with deterministic eviction.
+
 #include "sv/views/artifact_cache.hpp"
 
 #include <cstddef>

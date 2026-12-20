@@ -1,4 +1,5 @@
-//! The crate's error type, and the few helpers the readers use to build one.
+//! Crate-wide [`Error`] type and internal result/formatting helpers used by
+//! the AIGER reader and Btor2 bit-blaster.
 
 /// Why a model could not be read or lowered.
 #[derive(Debug, Clone, PartialEq, Eq)]

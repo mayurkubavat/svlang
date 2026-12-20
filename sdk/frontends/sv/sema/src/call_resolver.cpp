@@ -1,3 +1,9 @@
+/// @file
+/// @brief Subprogram and method call binding, overload resolution, and argument type matching.
+///
+/// Invariant: resolves virtual override chains and package/class scope qualifiers against
+/// `DesignIndex`.
+
 #include <utility>
 #include <variant>
 

@@ -1,3 +1,10 @@
+/// @file
+/// @brief Top-level `sv::lint` driver (`LintBuffer`, `LintFile`, AST rule walker, waiver engine,
+/// `--fix` applier).
+///
+/// Invariant: forwards `include_dirs`, `defines`, and VFS snapshots to preprocessing; guards
+/// nullable AST arguments.
+
 #include "sv/lint/linter.hpp"
 
 #include <algorithm>
@@ -16,6 +23,7 @@
 #include "lint_internal.hpp"
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/format.hpp"
+#include "sv/base/json.hpp"
 #include "sv/base/logic4.hpp"
 #include "sv/sema/elab.hpp"
 #include "sv/syntax/lexer.hpp"
@@ -28,25 +36,7 @@ namespace {
 
 using namespace sv::syntax;
 
-std::string EscapeJson(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8);
-  out.push_back('"');
-  for (char c : s) {
-    if (c == '"' || c == '\\') {
-      out.push_back('\\');
-      out.push_back(c);
-    } else if (c == '\n') {
-      out.append("\\n");
-    } else if (c == '\t') {
-      out.append("\\t");
-    } else {
-      out.push_back(c);
-    }
-  }
-  out.push_back('"');
-  return out;
-}
+using sv::base::EscapeJson;
 
 std::string_view Trim(std::string_view s) {
   while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {
@@ -224,6 +214,15 @@ void WalkStmtForRules(const Stmt* stmt, ProcessKind proc_kind, bool in_uvm_class
           WalkStmtForRules(node.body.get(), proc_kind, in_uvm_class, filename, opts, out);
         } else if constexpr (std::is_same_v<T, ForeverStmt>) {
           WalkStmtForRules(node.body.get(), proc_kind, in_uvm_class, filename, opts, out);
+        } else if constexpr (std::is_same_v<T, ForeachStmt>) {
+          WalkStmtForRules(node.body.get(), proc_kind, in_uvm_class, filename, opts, out);
+        } else if constexpr (std::is_same_v<T, DelayStmt>) {
+          WalkStmtForRules(node.body.get(), proc_kind, in_uvm_class, filename, opts, out);
+        } else if constexpr (std::is_same_v<T, CycleDelayStmt>) {
+          WalkStmtForRules(node.body.get(), proc_kind, in_uvm_class, filename, opts, out);
+        } else if constexpr (std::is_same_v<T, ImmediateAssertStmt>) {
+          WalkStmtForRules(node.pass_stmt.get(), proc_kind, in_uvm_class, filename, opts, out);
+          WalkStmtForRules(node.fail_stmt.get(), proc_kind, in_uvm_class, filename, opts, out);
         } else if constexpr (std::is_same_v<T, EventCtrlStmt>) {
           WalkStmtForRules(node.body.get(), proc_kind, in_uvm_class, filename, opts, out);
         } else if constexpr (std::is_same_v<T, TriggerStmt>) {
@@ -322,7 +321,7 @@ void WalkStmtForRules(const Stmt* stmt, ProcessKind proc_kind, bool in_uvm_class
             // `SVL-CON-002`: `sem.get(0)` zero-key deadlock.
             if (const auto* mem = std::get_if<MemberExpr>(&call->callee->node);
                 mem != nullptr && mem->member == "get" && call->args.size() == 1 &&
-                IsRuleEnabled(opts, "SVL-CON-002")) {
+                call->args[0] != nullptr && IsRuleEnabled(opts, "SVL-CON-002")) {
               if (const auto* lit = std::get_if<IntLiteralExpr>(&call->args[0]->node);
                   lit != nullptr) {
                 if (auto lv = Logic4::ParseSvLiteral(lit->raw);
@@ -539,6 +538,10 @@ LintResult LintBuffer(std::string_view filename, std::string_view content,
   {
     PreprocessOptions pp_opts;
     pp_opts.diagnostics = &diags;
+    pp_opts.vfs = options.vfs;
+    for (const auto& [k, v] : options.defines) {
+      pp_opts.initial_defines[k] = v;
+    }
     Preprocessor pp(sm, pp_opts);
     auto pp_toks = pp.PreprocessFiles({fid});
     if (pp_toks.has_value()) {

@@ -188,6 +188,12 @@ BOUND_SYMBOLS: tuple[str, ...] = (
 
 
 def _platform_lib_names() -> tuple[str, ...]:
+    """Return platform-specific shared library filenames for ``libsvlang_sdk_c``.
+
+    Returns:
+        Tuple of candidate shared library filenames for the current OS.
+
+    """
     if sys.platform == "darwin":
         return ("libsvlang_sdk_c.dylib",)
     if sys.platform in ("win32", "cygwin"):
@@ -196,6 +202,12 @@ def _platform_lib_names() -> tuple[str, ...]:
 
 
 def _candidate_library_paths() -> list[str]:
+    """Build the ordered list of candidate paths for ``libsvlang_sdk_c``.
+
+    Returns:
+        Ordered list of filesystem paths and library names to probe.
+
+    """
     candidates: list[str] = []
     lib_names = _platform_lib_names()
 
@@ -230,6 +242,12 @@ def _candidate_library_paths() -> list[str]:
 
 
 def _configure_signatures(lib: ctypes.CDLL) -> None:
+    """Bind ``argtypes`` and ``restype`` for all 49 frozen C ABI v1.2 symbols.
+
+    Args:
+        lib: Loaded ``ctypes.CDLL`` handle for ``libsvlang_sdk_c``.
+
+    """
     c_void_p = ctypes.c_void_p
     c_char_p = ctypes.c_char_p
     c_bool = ctypes.c_bool
@@ -476,7 +494,18 @@ _CACHED_LIB_PATH: Optional[str] = None
 
 
 def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
-    """Load ``libsvlang_sdk_c`` from an explicit path or standard discovery order."""
+    """Load ``libsvlang_sdk_c`` from an explicit path or standard discovery order.
+
+    Args:
+        path: Optional explicit filesystem path to the shared library.
+
+    Returns:
+        Configured ``ctypes.CDLL`` handle with all ABI signatures bound.
+
+    Raises:
+        OSError: If the shared library cannot be found or loaded.
+
+    """
     if path is not None:
         lib = ctypes.CDLL(path)
         _configure_signatures(lib)
@@ -506,7 +535,15 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
 
 
 def get_lib() -> ctypes.CDLL:
-    """Return the process-wide cached ``libsvlang_sdk_c`` handle."""
+    """Return the process-wide cached ``libsvlang_sdk_c`` handle.
+
+    Returns:
+        Cached ``ctypes.CDLL`` handle for ``libsvlang_sdk_c``.
+
+    Raises:
+        OSError: If the shared library cannot be found or loaded on first call.
+
+    """
     global _CACHED_LIB
     if _CACHED_LIB is None:
         _CACHED_LIB = load_lib()
@@ -514,6 +551,12 @@ def get_lib() -> ctypes.CDLL:
 
 
 def loaded_library_path() -> Optional[str]:
-    """Return the resolved path/name of the currently loaded shared library."""
+    """Return the resolved path or name of the currently loaded shared library.
+
+    Returns:
+        Filesystem path or library name used to load ``libsvlang_sdk_c``,
+        or ``None`` if loaded via an explicit path outside the cache.
+
+    """
     get_lib()
     return _CACHED_LIB_PATH

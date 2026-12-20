@@ -7,6 +7,8 @@
 //! [`hier`] takes the elaborated hierarchy as lines of text, so it needs
 //! no elaboration types either.
 
+#![warn(missing_docs)]
+
 use sv_fxhash as fx;
 use sv_scopes::{names, scopes};
 

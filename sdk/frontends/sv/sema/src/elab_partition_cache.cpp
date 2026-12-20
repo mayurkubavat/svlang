@@ -1,3 +1,9 @@
+/// @file
+/// @brief Incremental elaboration partition fingerprinting and cache reuse helpers.
+///
+/// Invariant: hashes module AST + parameter overrides + package dependencies for sound
+/// invalidation.
+
 // =============================================================================
 // elab_partition_cache.cpp — Partitioned Incremental Elaboration Cache
 // =============================================================================

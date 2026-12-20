@@ -1,3 +1,10 @@
+/// @file
+/// @brief Precedence-layered `OverlayRegistry` supporting provenance-tracked multi-domain
+/// annotations.
+///
+/// Invariant: deterministic winner selection by `(LayerPrecedence, insertion_order)` with full
+/// explanation stacks.
+
 #include "sv/spine/overlay.hpp"
 
 #include <algorithm>
@@ -13,51 +20,14 @@
 #include <vector>
 
 #include "sv/base/format.hpp"
+#include "sv/base/json.hpp"
 
 namespace sv::spine {
 
 namespace {
 
 std::string EscapeJsonString(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8);
-  out.push_back('"');
-  for (const char ch : s) {
-    const auto u = static_cast<unsigned char>(ch);
-    switch (ch) {
-      case '"':
-        out.append("\\\"");
-        break;
-      case '\\':
-        out.append("\\\\");
-        break;
-      case '\b':
-        out.append("\\b");
-        break;
-      case '\f':
-        out.append("\\f");
-        break;
-      case '\n':
-        out.append("\\n");
-        break;
-      case '\r':
-        out.append("\\r");
-        break;
-      case '\t':
-        out.append("\\t");
-        break;
-      default:
-        if (u < 0x20u) {
-          out.append("\\u00");
-          out.append(sv::FormatHex2(u));
-        } else {
-          out.push_back(ch);
-        }
-        break;
-    }
-  }
-  out.push_back('"');
-  return out;
+  return sv::base::EscapeJson(s);
 }
 
 bool IsStrongerOpinion(const OverlayOpinion& a, const OverlayOpinion& b) noexcept {

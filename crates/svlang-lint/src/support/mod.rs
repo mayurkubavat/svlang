@@ -1,4 +1,4 @@
-//! Helpers shared by several rules under [`crate::rules`]. Each module is
+//! Helpers shared by several rules under `crate::rules`. Each module is
 //! named for what it reads or computes; rules import what they need.
 
 pub(crate) mod ast;
@@ -18,6 +18,7 @@ pub(crate) mod constraint_ir;
 pub(crate) mod constraints;
 pub(crate) mod copies;
 pub(crate) mod cross_labels;
+pub(crate) mod cst;
 pub(crate) mod data_items;
 pub(crate) mod default_spec;
 pub(crate) mod defines_packages;

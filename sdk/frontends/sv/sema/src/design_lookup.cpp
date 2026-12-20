@@ -1,3 +1,9 @@
+/// @file
+/// @brief Lexical, package-import, and class-inheritance symbol lookup routines for `DesignIndex`.
+///
+/// Invariant: cycle-safe inheritance traversal prevents infinite loops on malformed class
+/// hierarchies.
+
 #include <deque>
 #include <unordered_set>
 

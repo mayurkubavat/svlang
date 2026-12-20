@@ -1,10 +1,9 @@
-//! [`Ast`]: declarations, call sites and class lookups over one syntax tree,
-//! for the performance, error-handling, dead-code and security rules.
+//! [`Ast`]: per-tree index of declarations, call sites, and class/member lookups
+//! shared by performance, error-handling, dead-code, and security rules.
 //!
-//! The C++ rules that walk slang's syntax are matched node for node; the
-//! ones that walk the AST are matched on the syntax that AST comes from
-//! (slang binds names, sv-syntax does not, so each says how it resolves
-//! one).
+//! Combines direct CST traversal (`crate::support::cst`) with lightweight
+//! name-to-declaration binding so rules can inspect call targets, argument
+//! literals, and library-class membership without rebuilding symbol tables.
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,14 +17,7 @@ use svlang_model::Design;
 
 use SyntaxKind::*;
 
-pub(crate) fn kids(c: &Cst, n: NodeId) -> Vec<NodeId> {
-    c.tree.children(n).collect()
-}
-
-/// Every node under `n` (itself included), in source order.
-pub(crate) fn subtree(c: &Cst, n: NodeId) -> Vec<NodeId> {
-    c.tree.subtree(n)
-}
+pub(crate) use crate::support::cst::{call_args, int_value, kids, string_value, subtree, unparen};
 
 pub(crate) fn last_tok(c: &Cst, n: NodeId) -> Option<u32> {
     c.tree.token_bounds(n).map(|(_, b)| b)
@@ -282,24 +274,6 @@ pub(crate) struct CallSite {
     pub(crate) args: Vec<Option<NodeId>>,
 }
 
-pub(crate) fn call_args(c: &Cst, call: NodeId) -> Vec<Option<NodeId>> {
-    let Some(list) = c.tree.child(call, ArgList) else { return Vec::new() };
-    let mut out = vec![None];
-    for k in c.kids(list) {
-        match *k {
-            svlang::syntax::Child::Token(t) if c.text_of(t) == "," => out.push(None),
-            svlang::syntax::Child::Node(a) => {
-                *out.last_mut().unwrap() = if c.kind(a) == Arg { c.tree.children(a).next() } else { Some(a) }
-            }
-            _ => {}
-        }
-    }
-    if out.len() == 1 && out[0].is_none() {
-        out.clear();
-    }
-    out
-}
-
 pub(crate) fn call_site(c: &Cst, n: NodeId) -> Option<CallSite> {
     match c.kind(n) {
         CallExpr => {
@@ -344,75 +318,6 @@ pub(crate) fn source_text(c: &Cst, n: NodeId) -> String {
         s.push_str(&tok.text);
     }
     s
-}
-
-/// A string literal's value (`"a\\tb"` -> `a<tab>b`).
-pub(crate) fn string_value(c: &Cst, n: NodeId) -> Option<String> {
-    if c.kind(n) != Literal {
-        return None;
-    }
-    let (a, b) = c.tree.token_bounds(n)?;
-    if a != b {
-        return None;
-    }
-    let raw = c.text_of(a);
-    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
-    let mut out = String::new();
-    let mut it = inner.chars();
-    while let Some(ch) = it.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match it.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some('v') => out.push('\x0b'),
-            Some('f') => out.push('\x0c'),
-            Some('a') => out.push('\x07'),
-            Some(o) => {
-                out.push('\\');
-                out.push(o);
-            }
-            None => out.push('\\'),
-        }
-    }
-    Some(out)
-}
-
-/// The node through parentheses (slang binds no parenthesized expression).
-pub(crate) fn unparen(c: &Cst, mut n: NodeId) -> NodeId {
-    while c.kind(n) == ParenExpr {
-        match kids(c, n).first() {
-            Some(&x) => n = x,
-            None => break,
-        }
-    }
-    n
-}
-
-/// An integer literal's value, when it is one (`300`, `'d300`, `12'h12c`).
-pub(crate) fn int_value(c: &Cst, n: NodeId) -> Option<u128> {
-    if c.kind(n) != Literal {
-        return None;
-    }
-    let toks = c.tree.token_range(n);
-    let text: String = toks.iter().map(|&t| c.text_of(t)).collect::<String>().replace('_', "");
-    let digits = match text.find('\'') {
-        None => return text.parse().ok(),
-        Some(i) => &text[i + 1..],
-    };
-    let digits = digits.trim_start_matches(['s', 'S']);
-    let (radix, rest) = match digits.chars().next()? {
-        'd' | 'D' => (10, &digits[1..]),
-        'h' | 'H' => (16, &digits[1..]),
-        'o' | 'O' => (8, &digits[1..]),
-        'b' | 'B' => (2, &digits[1..]),
-        _ => return None,
-    };
-    u128::from_str_radix(rest, radix).ok()
 }
 
 /// `swe::isLibrarySymbol` for a class: in package uvm_pkg, named uvm_*

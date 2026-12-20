@@ -1,3 +1,9 @@
+/// @file
+/// @brief Parser routines for IEEE 1800-2023 classes, constructors, constraints, and interface
+/// classes.
+///
+/// Invariant: part of `sv::syntax::detail::Parser`; enforces recursion depth limits.
+
 #include <algorithm>
 #include <cstdlib>
 

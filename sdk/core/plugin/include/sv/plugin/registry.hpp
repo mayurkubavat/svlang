@@ -1,21 +1,20 @@
-// =============================================================================
-// sv/plugin/registry.hpp — Microkernel 6-SPI Plugin Registry
-// =============================================================================
-//
-// Provides a zero-dependency, deterministic plugin microkernel supporting six
-// orthogonal Service Provider Interfaces (SPIs):
-//   1. `kFrontend`      — Ingest source buffers (SV, UPF, SystemC, SDC, RDL) into `DesignGraph`
-//   2. `kOverlaySchema` — Declare and author layered domain overlay schemas
-//   3. `kPass`          — Run deterministic analysis/annotation passes over `DesignGraph`
-//   4. `kBackend`       — Emit target artifacts (BTOR2, AIGER, JSON, netlists)
-//   5. `kSidecar`       — Expose external MCP/RPC/tool sidecars
-//   6. `kProjection`    — Project specialized views (hierarchy, waveforms, schematics)
-//
-// Host isolation invariant:
-//   Core `sv::plugin` performs ZERO OS shared-library loading directly. Dynamic
-//   plugin manifests are materialized exclusively through a host-injected
-//   `DynamicLoaderFn` callback.
-// =============================================================================
+/// @file
+/// @brief Microkernel 6-SPI Plugin Registry
+///
+///
+/// Provides a zero-dependency, deterministic plugin microkernel supporting six
+/// orthogonal Service Provider Interfaces (SPIs):
+///   1. `kFrontend`      — Ingest source buffers (SV, UPF, SystemC, SDC, RDL) into `DesignGraph`
+///   2. `kOverlaySchema` — Declare and author layered domain overlay schemas
+///   3. `kPass`          — Run deterministic analysis/annotation passes over `DesignGraph`
+///   4. `kBackend`       — Emit target artifacts (BTOR2, AIGER, JSON, netlists)
+///   5. `kSidecar`       — Expose external MCP/RPC/tool sidecars
+///   6. `kProjection`    — Project specialized views (hierarchy, waveforms, schematics)
+///
+/// Host isolation invariant:
+///   Core `sv::plugin` performs ZERO OS shared-library loading directly. Dynamic
+///   plugin manifests are materialized exclusively through a host-injected
+///   `DynamicLoaderFn` callback.
 
 #pragma once
 
@@ -47,18 +46,22 @@ enum class PluginCapability : uint32_t {  // NOLINT(performance-enum-size)
   kProjection = 1u << 5u,
 };
 
+/// Overloaded `|` operator.
 [[nodiscard]] constexpr uint32_t operator|(PluginCapability a, PluginCapability b) noexcept {
   return static_cast<uint32_t>(a) | static_cast<uint32_t>(b);
 }
 
+/// Overloaded `|` operator.
 [[nodiscard]] constexpr uint32_t operator|(uint32_t a, PluginCapability b) noexcept {
   return a | static_cast<uint32_t>(b);
 }
 
+/// Overloaded `|` operator.
 [[nodiscard]] constexpr uint32_t operator|(PluginCapability a, uint32_t b) noexcept {
   return static_cast<uint32_t>(a) | b;
 }
 
+/// Returns `true` when has capability.
 [[nodiscard]] constexpr bool HasCapability(uint32_t mask, PluginCapability cap) noexcept {
   const auto bit = static_cast<uint32_t>(cap);
   return bit != 0u && (mask & bit) == bit;
@@ -69,14 +72,23 @@ enum class PluginCapability : uint32_t {  // NOLINT(performance-enum-size)
 
 /// Declarative metadata loaded from a plugin manifest (or constructed in-process).
 struct PluginManifest {
+  /// Unique identifier.
   std::string id;
+  /// Identifier name.
   std::string name;
+  /// Format or semantic version.
   std::string version;
+  /// Abi version.
   uint32_t abi_version = kPluginAbiVersion;
+  /// Capabilities.
   uint32_t capabilities = 0u;
+  /// Extensions.
   std::vector<std::string> extensions;
+  /// Overlay schemas.
   std::vector<std::string> overlay_schemas;
+  /// Mcp tools.
   std::vector<std::string> mcp_tools;
+  /// Library path.
   std::string library_path;
 };
 
@@ -96,9 +108,13 @@ using PassFn = std::function<Status(spine::DesignGraph&, const CancellationToken
 
 /// Registered plugin descriptor combining manifest metadata and active SPI callbacks.
 struct PluginDescriptor {
+  /// Manifest.
   PluginManifest manifest;
+  /// Flag indicating whether is builtin.
   bool is_builtin = false;
+  /// On frontend.
   FrontendFn on_frontend;
+  /// On pass.
   PassFn on_pass;
 };
 
@@ -127,7 +143,7 @@ class PluginRegistry {
       PluginCapability capability) const;
 
   /// Returns the lexicographically first frontend plugin handling file extension `ext`
-  /// (case-insensitive, with or without leading `.`), or `nullptr` if none matches.
+  /// (case-insensitive, with or without leading dot), or `nullptr` if none matches.
   [[nodiscard]] const PluginDescriptor* FindFrontendForExtension(
       std::string_view ext) const noexcept;
 

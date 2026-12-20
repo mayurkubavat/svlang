@@ -1,21 +1,20 @@
-// =============================================================================
-// sv/ir_sc/systemc.hpp — IEEE 1666-2023 SystemC 3.0 & TLM-2.0 Frontend/Emitter
-// =============================================================================
-//
-// Zero-dependency pure-C++23 SystemC 3.0 / TLM-2.0 bridge integrated with the
-// `svlang-sdk` spine (`sv::ir_rtl`, `sv::syntax`, `sv::spine`, `sv::plugin`):
-//   1. Bidirectional RTL <-> SystemC `SC_MODULE` emission and parsing
-//      (`EmitSystemC`, `ParseSystemCModule`, `EmitSystemVerilog`).
-//   2. SystemVerilog UVM/CRAVE/FC4SC -> UVM-SystemC C++ testbench emission
-//      (`EmitUvmTestbench`).
-//   3. Structural SystemC 3.0 & TLM-2.0 hierarchy extraction
-//      (`ExtractSystemCHierarchy`) covering ports, initiator/target sockets,
-//      signals, processes, and child module instances.
-//   4. Unified `DesignGraph` ingestion (`IngestSystemCToGraph`) attaching
-//      OpenUSD-style `"sc.object"` domain overlay opinions under
-//      `LayerPrecedence::kFunctionalDefault`, plus one-call `PluginRegistry`
-//      registration (`RegisterSystemCPlugin`).
-// =============================================================================
+/// @file
+/// @brief IEEE 1666-2023 SystemC 3.0 & TLM-2.0 Frontend/Emitter
+///
+///
+/// Zero-dependency pure-C++23 SystemC 3.0 / TLM-2.0 bridge integrated with the
+/// `svlang-sdk` spine (`sv::ir_rtl`, `sv::syntax`, `sv::spine`, `sv::plugin`):
+///   1. Bidirectional RTL <-> SystemC `SC_MODULE` emission and parsing
+///      (`EmitSystemC`, `ParseSystemCModule`, `EmitSystemVerilog`).
+///   2. SystemVerilog UVM/CRAVE/FC4SC -> UVM-SystemC C++ testbench emission
+///      (`EmitUvmTestbench`).
+///   3. Structural SystemC 3.0 & TLM-2.0 hierarchy extraction
+///      (`ExtractSystemCHierarchy`) covering ports, initiator/target sockets,
+///      signals, processes, and child module instances.
+///   4. Unified `DesignGraph` ingestion (`IngestSystemCToGraph`) attaching
+///      OpenUSD-style `"sc.object"` domain overlay opinions under
+///      `LayerPrecedence::kFunctionalDefault`, plus one-call `PluginRegistry`
+///      registration (`RegisterSystemCPlugin`).
 
 #pragma once
 
@@ -35,12 +34,14 @@ namespace sv::ir_sc {
 
 /// Configuration options for `EmitSystemC`.
 struct EmitSystemCOptions {
+  /// Include systemc header.
   bool include_systemc_header = true;
   bool emit_metadata = true;  ///< Embed deterministic port/state metadata comments.
 };
 
 /// Configuration options for `EmitUvmTestbench`.
 struct EmitUvmOptions {
+  /// Include uvm headers.
   bool include_uvm_headers = true;
   bool emit_crave = true;  ///< Map `rand`/`randc` + `constraint` to Accellera CRAVE.
   bool emit_fc4sc = true;  ///< Map `covergroup`/`coverpoint`/`cross` to FC4SC.
@@ -48,6 +49,7 @@ struct EmitUvmOptions {
 
 /// Extracted TLM-2.0 initiator or target socket declaration on an `SC_MODULE`.
 struct ScSocket {
+  /// Identifier name.
   std::string name;
   std::string kind;       ///< `"initiator"` or `"target"`.
   std::string bus_width;  ///< Bus width template argument (defaults to `"32"`).
@@ -55,24 +57,34 @@ struct ScSocket {
 
 /// Extracted SystemC RTL port (`sc_in`, `sc_out`, `sc_inout`).
 struct ScPort {
+  /// Identifier name.
   std::string name;
   std::string direction;  ///< `"in"`, `"out"`, or `"inout"`.
+  /// Bit width.
   uint32_t width = 1;
 };
 
 /// Extracted child SystemC module member instantiation.
 struct ScSubInstance {
+  /// Named typedef, enum, class, or interface identifier.
   std::string type_name;
+  /// Local instance identifier name.
   std::string inst_name;
 };
 
 /// Structural summary of one SystemC `SC_MODULE` / `sc_module` class.
 struct ScModuleSummary {
+  /// Identifier name.
   std::string name;
+  /// Port declarations.
   std::vector<ScPort> ports;
+  /// Sockets.
   std::vector<ScSocket> sockets;
+  /// Sub instances.
   std::vector<ScSubInstance> sub_instances;
+  /// Signal declarations or references.
   std::vector<std::string> signals;
+  /// Processes.
   std::vector<std::string> processes;
 };
 

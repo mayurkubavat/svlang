@@ -1,17 +1,16 @@
-// =============================================================================
-// sv/syntax/rewriter.hpp — Lossless Trivia-Preserving Printer & SyntaxRewriter
-// =============================================================================
-//
-// Design Patterns:
-//   - Lossless Trivia-Preserving Token Stream (`LosslessSource`, `LexLossless`,
-//     `PrintTokensLossless`, `PrintLossless`): preserves all whitespace,
-//     newlines, line/block comments, attributes, compiler directives, and
-//     trailing EOF trivia for byte-for-byte source round-tripping.
-//   - Transform / Builder (`SyntaxRewriter`): records exact byte-range
-//     `TextReplacement` edits derived from the `CompilationUnit` AST and
-//     lossless token stream, validates disjoint bounds, macro-call preservation,
-//     and parse cleanliness, and exposes `Edits()` for transactional commits.
-// =============================================================================
+/// @file
+/// @brief Lossless Trivia-Preserving Printer & SyntaxRewriter
+///
+///
+/// Design Patterns:
+///   - Lossless Trivia-Preserving Token Stream (`LosslessSource`, `LexLossless`,
+///     `PrintTokensLossless`, `PrintLossless`): preserves all whitespace,
+///     newlines, line/block comments, attributes, compiler directives, and
+///     trailing EOF trivia for byte-for-byte source round-tripping.
+///   - Transform / Builder (`SyntaxRewriter`): records exact byte-range
+///     `TextReplacement` edits derived from the `CompilationUnit` AST and
+///     lossless token stream, validates disjoint bounds, macro-call preservation,
+///     and parse cleanliness, and exposes `Edits()` for transactional commits.
 
 #pragma once
 
@@ -33,7 +32,9 @@ namespace sv::syntax {
 /// Guarantees byte-for-byte reconstruction via `PrintLossless`:
 /// `PrintLossless(*LexLossless(text)) == text`.
 struct LosslessSource {
+  /// Tokens.
   std::vector<Token> tokens;
+  /// Trailing trivia.
   std::string trailing_trivia;
 };
 
@@ -53,9 +54,13 @@ struct LosslessSource {
 
 /// Single surgical byte-range text replacement produced by `SyntaxRewriter`.
 struct TextReplacement {
+  /// 0-based starting byte offset.
   uint32_t byte_offset = 0;
+  /// Byte length of the span or edit.
   uint32_t byte_length = 0;
+  /// Replacement UTF-8 text.
   std::string replacement;
+  /// Reason.
   std::string reason;
 };
 

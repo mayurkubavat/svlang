@@ -1,6 +1,8 @@
 add_library(sv_mcp STATIC
   src/task_store.cpp
   src/server.cpp
+  src/mcp_tools_workspace.cpp
+  src/mcp_tools_design.cpp
 )
 add_library(sv::mcp ALIAS sv_mcp)
 set_target_properties(sv_mcp PROPERTIES EXPORT_NAME mcp)

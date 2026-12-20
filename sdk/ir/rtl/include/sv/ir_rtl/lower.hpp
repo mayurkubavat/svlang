@@ -1,6 +1,5 @@
-// =============================================================================
-// sv/ir_rtl/lower.hpp — ElaboratedDesign -> Word-Level `sv::ir_rtl::Netlist`
-// =============================================================================
+/// @file
+/// @brief ElaboratedDesign -> Word-Level `sv::ir_rtl::Netlist`
 
 #pragma once
 

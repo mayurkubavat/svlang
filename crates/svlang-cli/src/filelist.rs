@@ -7,24 +7,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use svlang::source::{Dialect, FileList, Item, ProcessEnv, Severity};
-
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
+use svlang_lint::json::quote_str;
 
 fn origin_json<T>(i: &Item<T>) -> String {
     format!(
-        "\"from\":\"{}\",\"line\":{}",
-        esc(&i.origin.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
+        "\"from\":{},\"line\":{}",
+        quote_str(&i.origin.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
         i.origin.line
     )
 }
@@ -32,7 +20,7 @@ fn origin_json<T>(i: &Item<T>) -> String {
 fn paths_json(items: &[Item<PathBuf>]) -> String {
     let v: Vec<String> = items
         .iter()
-        .map(|i| format!("{{\"path\":\"{}\",{}}}", esc(&i.value.display().to_string()), origin_json(i)))
+        .map(|i| format!("{{\"path\":{},{}}}", quote_str(&i.value.display().to_string()), origin_json(i)))
         .collect();
     format!("[{}]", v.join(","))
 }
@@ -42,13 +30,13 @@ fn to_json(fl: &FileList) -> String {
         .effective_defines()
         .into_iter()
         .map(|(n, v)| match v {
-            Some(v) => format!("\"{}\":\"{}\"", esc(&n), esc(&v)),
-            None => format!("\"{}\":null", esc(&n)),
+            Some(v) => format!("{}:{}", quote_str(&n), quote_str(&v)),
+            None => format!("{}:null", quote_str(&n)),
         })
         .collect();
     let strs = |items: &[Item<String>]| -> String {
         let v: Vec<String> =
-            items.iter().map(|i| format!("{{\"value\":\"{}\",{}}}", esc(&i.value), origin_json(i))).collect();
+            items.iter().map(|i| format!("{{\"value\":{},{}}}", quote_str(&i.value), origin_json(i))).collect();
         format!("[{}]", v.join(","))
     };
     let diags: Vec<String> = fl
@@ -56,16 +44,16 @@ fn to_json(fl: &FileList) -> String {
         .iter()
         .map(|d| {
             format!(
-                "{{\"severity\":\"{}\",\"message\":\"{}\",\"from\":\"{}\",\"line\":{}}}",
+                "{{\"severity\":\"{}\",\"message\":{},\"from\":{},\"line\":{}}}",
                 if d.severity == Severity::Error { "error" } else { "warning" },
-                esc(&d.message),
-                esc(&d.origin.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
+                quote_str(&d.message),
+                quote_str(&d.origin.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
                 d.origin.line
             )
         })
         .collect();
-    let lists: Vec<String> = fl.lists.iter().map(|p| format!("\"{}\"", esc(&p.display().to_string()))).collect();
-    let exts: Vec<String> = fl.library_exts.iter().map(|e| format!("\"{}\"", esc(e))).collect();
+    let lists: Vec<String> = fl.lists.iter().map(|p| quote_str(&p.display().to_string())).collect();
+    let exts: Vec<String> = fl.library_exts.iter().map(|e| quote_str(e)).collect();
     format!(
         "{{\"schema\":\"svlang-filelist/1\",\"lists\":[{}],\"sources\":{},\"include_dirs\":{},\"defines\":{{{}}},\
 \"library_dirs\":{},\"library_files\":{},\"library_exts\":[{}],\"top\":{},\"timescale\":{},\
@@ -78,14 +66,16 @@ fn to_json(fl: &FileList) -> String {
         paths_json(&fl.library_files),
         exts.join(","),
         strs(&fl.top),
-        fl.timescale.as_ref().map(|t| format!("\"{}\"", esc(&t.value))).unwrap_or_else(|| "null".into()),
+        fl.timescale.as_ref().map(|t| quote_str(&t.value)).unwrap_or_else(|| "null".into()),
         fl.uvm.requested,
-        fl.uvm.home_or_version.as_ref().map(|v| format!("\"{}\"", esc(v))).unwrap_or_else(|| "null".into()),
+        fl.uvm.home_or_version.as_ref().map(|v| quote_str(v)).unwrap_or_else(|| "null".into()),
         strs(&fl.ignored),
         diags.join(",")
     )
 }
 
+/// Executes the `svlang filelist` subcommand to parse, validate, and normalize
+/// simulator file lists.
 pub fn run(raw_args: &[String]) -> ExitCode {
     let mut dialect = Dialect::Any;
     let (mut json, mut args_out, mut load) = (false, false, false);

@@ -1,26 +1,25 @@
-// =============================================================================
-// sv/sema/elab.hpp — Compile-Time Constant Evaluator & Hierarchy Elaborator
-// =============================================================================
-//
-// HOW THIS MODULE WORKS
-// ---------------------
-// `Elaborate(CompilationUnit, ElaborateOptions)` transforms a parsed AST into
-// a concrete, flattened-ready hierarchy (`ElaboratedDesign`):
-//
-//   CompilationUnit (modules, interfaces, packages, classes, $unit)
-//        │
-//        ├─ 1. Index packages, typedefs, enums, packed struct bit layouts
-//        ├─ 2. Resolve top module(s) (explicit `--top` or uninstantiated root)
-//        ├─ 3. Bind `-G` & `#(...)` parameter overrides (Logic4 + string params)
-//        ├─ 4. Evaluate `localparam` & enum constants via `EvalConstExpr`
-//        ├─ 5. Unroll `generate if` / `generate for` blocks recursively
-//        └─ 6. Recursively instantiate child modules & interfaces, resolving
-//              port directions, bit widths, unpacked dimensions, and `DidYouMean`
-//              diagnostics on unknown modules/parameters/ports.
-//
-// Downstream `libs/svpp_frontend` lowers `ElaboratedDesign` into immutable
-// `svpp_ir::SimDesign` without ever re-parsing or re-evaluating parameters.
-// =============================================================================
+/// @file
+/// @brief Compile-Time Constant Evaluator & Hierarchy Elaborator
+///
+///
+/// HOW THIS MODULE WORKS
+/// ---------------------
+/// `Elaborate(CompilationUnit, ElaborateOptions)` transforms a parsed AST into
+/// a concrete, flattened-ready hierarchy (`ElaboratedDesign`):
+///
+///   CompilationUnit (modules, interfaces, packages, classes, $unit)
+///        │
+///        ├─ 1. Index packages, typedefs, enums, packed struct bit layouts
+///        ├─ 2. Resolve top module(s) (explicit `--top` or uninstantiated root)
+///        ├─ 3. Bind `-G` & `#(...)` parameter overrides (Logic4 + string params)
+///        ├─ 4. Evaluate `localparam` & enum constants via `EvalConstExpr`
+///        ├─ 5. Unroll `generate if` / `generate for` blocks recursively
+///        └─ 6. Recursively instantiate child modules & interfaces, resolving
+///              port directions, bit widths, unpacked dimensions, and `DidYouMean`
+///              diagnostics on unknown modules/parameters/ports.
+///
+/// Downstream `libs/svpp_frontend` lowers `ElaboratedDesign` into immutable
+/// `svpp_ir::SimDesign` without ever re-parsing or re-evaluating parameters.
 
 #pragma once
 
@@ -45,6 +44,7 @@
 namespace sv::sema {
 
 using syntax::AliasDecl;
+/// Enumeration `BaseTypeKind`.
 using syntax::BaseTypeKind;
 using syntax::BindDecl;
 using syntax::ClassDecl;
@@ -64,6 +64,7 @@ using syntax::ModportDecl;
 using syntax::ModuleDecl;
 using syntax::ModuleInstDecl;
 using syntax::PackageDecl;
+/// Enumeration `PortDir`.
 using syntax::PortDir;
 using syntax::ProcessDecl;
 using syntax::RangeDim;
@@ -78,33 +79,51 @@ using syntax::TimingCheckKind;
 /// Lexical scope bindings captured for items elaborated inside a `generate` block
 /// (enclosing generate block prefix + active `genvar` / generate-local parameter values).
 struct GenerateContext {
+  /// Prefix.
   std::string prefix;
+  /// Parameter list or map.
   std::unordered_map<std::string, ConstValue> params;
+  /// Array params.
   std::unordered_map<std::string, std::vector<ConstValue>> array_params;
+  /// Aggregate params.
   std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> aggregate_params;
 };
 
 /// Resolved unpacked dimension (`[left:right]`, dynamic `[]`, queue `[$]`, or associative).
 struct ResolvedUnpackedDim {
+  /// Discriminator kind tag.
   RangeDim::Kind kind = RangeDim::Kind::kRange;
+  /// Left bound of the dimension range.
   int32_t left = 0;
+  /// Right bound of the dimension range.
   int32_t right = 0;
   uint32_t count = 0;  ///< `|left - right| + 1` for fixed-size unpacked arrays.
+  /// Assoc key type.
   std::string assoc_key_type;
 };
 
 /// Resolved bit layout of a single packed or unpacked struct/union field (LSB-zero bit offset).
 struct ResolvedStructField {
+  /// Identifier name.
   std::string name;
   uint32_t lsb_offset = 0;  ///< Bit offset from LSB of enclosing packed struct/union.
+  /// Bit width.
   uint32_t width = 1;
+  /// True when interpreted as signed.
   bool is_signed = false;
+  /// True when packed.
   bool is_packed = true;
+  /// True for 4-state (`0`/`1`/`x`/`z`) semantics; false for 2-state.
   bool four_state = true;
+  /// Flag indicating whether is real.
   bool is_real = false;
+  /// Flag indicating whether is shortreal.
   bool is_shortreal = false;
+  /// Flag indicating whether is string.
   bool is_string = false;
+  /// Flag indicating whether is void.
   bool is_void = false;
+  /// Flag indicating whether is union.
   bool is_union = false;
   uint32_t tag_index = 0;          ///< Member tag index for `union tagged`.
   uint32_t packed_elem_width = 0;  ///< Non-zero for multi-dim packed arrays (`[3:0][7:0]`).
@@ -115,42 +134,64 @@ struct ResolvedStructField {
 
 /// Resolved SystemVerilog signal/variable data type with concrete bit widths & bounds.
 struct ResolvedType {
+  /// Discriminator kind tag.
   BaseTypeKind kind = BaseTypeKind::kLogic;
+  /// Net type kind (`wire`, `tri`, etc.).
   syntax::NetKind net_kind = syntax::NetKind::kNone;
+  /// Drive strength.
   syntax::DriveStrengthSpec drive_strength{};
+  /// Charge strength.
   syntax::ChargeStrength charge_strength = syntax::ChargeStrength::kNone;
+  /// Bit width.
   uint32_t width = 1;
+  /// Most-significant bit index.
   int32_t msb = 0;
+  /// Least-significant bit index.
   int32_t lsb = 0;
+  /// True when interpreted as signed.
   bool is_signed = false;
+  /// True when packed.
   bool is_packed = true;
+  /// True for 4-state (`0`/`1`/`x`/`z`) semantics; false for 2-state.
   bool four_state = true;
   bool is_shortreal = false;        ///< True for 32-bit IEEE-754 `shortreal`.
   bool is_user_nettype = false;     ///< True for IEEE 1800-2023 §6.6.7 user-defined `nettype`.
   std::string user_nettype_name;    ///< Declared `nettype` name (e.g., `"real_nt"`).
   std::string nettype_resolve_fn;   ///< Optional `with [pkg::]resolve_fn` resolution function.
   std::string nettype_resolve_pkg;  ///< Optional package qualifier for `nettype_resolve_fn`.
+  /// Flag indicating whether is union.
   bool is_union = false;
+  /// Flag indicating whether is tagged union.
   bool is_tagged_union = false;
+  /// Tag width.
   uint32_t tag_width = 0;
+  /// Tag lsb.
   uint32_t tag_lsb = 0;
   uint32_t packed_elem_width = 0;  ///< Non-zero for multi-dim packed vectors (`logic [3:0][7:0]`).
   std::vector<std::pair<int32_t, int32_t>>
       packed_dims;  ///< Resolved `(msb, lsb)` per packed dimension, outer to inner.
   std::string
       type_name;  ///< Preserved for `class`, `interface`, `semaphore`, `mailbox`, `process`.
+  /// Modport name.
   std::string modport_name;
+  /// Resolved struct or union member fields.
   std::vector<ResolvedStructField> struct_fields;
+  /// Enum members.
   std::vector<std::pair<std::string, Logic4>> enum_members;
 };
 
 /// Resolved compile-time argument for a parameterized class specialization (`Box #(int, 8)`).
 struct ClassSpecArg {
   std::string param_name;  ///< Empty if positional.
+  /// Flag indicating whether is type.
   bool is_type = false;
+  /// Flag indicating whether is string.
   bool is_string = false;
+  /// Type val.
   ResolvedType type_val;
+  /// Value val.
   Logic4 value_val = Logic4::Zero(32, true);
+  /// String val.
   std::string string_val;
 };
 
@@ -160,29 +201,42 @@ struct ClassSpecArg {
 
 /// Parameterized class specialization discovered during elaboration.
 struct ClassSpecialization {
+  /// Mangled name.
   std::string mangled_name;
+  /// Base class name.
   std::string base_class_name;
+  /// Argument list.
   std::vector<ClassSpecArg> args;
 };
 
 /// Concrete variable or net declared inside an elaborated scope.
 struct ElaboratedSignal {
+  /// Identifier name.
   std::string name;
+  /// Port direction (`input`, `output`, `inout`, `ref`).
   PortDir port_dir = PortDir::kNone;
+  /// Associated data type.
   ResolvedType type;
+  /// Unpacked array range dimensions.
   std::vector<ResolvedUnpackedDim> unpacked_dims;
   const Expr* init_expr = nullptr;  ///< Non-owning pointer into `CompilationUnit` AST.
+  /// True when declared `static`.
   bool is_static = false;
   bool is_untyped = false;                         ///< True for untyped `checker` formal ports.
   std::shared_ptr<const GenerateContext> gen_ctx;  ///< Non-null inside `generate` blocks.
+  /// Source location in the compilation unit.
   SourceLoc loc = SourceLoc::Unknown();
 };
 
 /// Metadata for an elaborated module or interface instance array (`my_if #(.W(8)) ifs[4](clk);`).
 struct InstanceArrayInfo {
+  /// Base class identifier name.
   std::string base_name;
+  /// Left bound of the dimension range.
   int32_t left = 0;
+  /// Right bound of the dimension range.
   int32_t right = 0;
+  /// True for an `interface`; false for a `module`.
   bool is_interface = false;
   std::vector<std::string> elem_inst_names;  ///< Elaborated child `inst_name`s in `[left..right]`.
 };
@@ -192,44 +246,69 @@ struct InstanceArrayInfo {
 struct CanonicalDefparam {
   std::string target_path;  ///< Raw hierarchical path from AST (e.g. `"u_sub.W"`, `"top.u_sub.W"`).
   std::string gen_prefix;   ///< Enclosing generate block prefix (empty at module scope).
+  /// Associated value payload.
   ConstValue value;
+  /// Source location in the compilation unit.
   SourceLoc loc = SourceLoc::Unknown();
 };
 
 /// Unrolled child instantiation specification cached inside a `CanonicalInstanceBody`.
 struct CanonicalChildSpec {
+  /// Child mod.
   const ModuleDecl* child_mod = nullptr;
   std::string inst_name;  ///< Module-relative name (e.g. `"u_sub"`, `"g[0].u_sub"`, `"a[2]"`).
+  /// Inst ast.
   const ModuleInstDecl* inst_ast = nullptr;
+  /// Gen ctx.
   std::shared_ptr<const GenerateContext> gen_ctx;
+  /// Array elem index.
   std::optional<int32_t> array_elem_index;
+  /// Array total elems.
   uint32_t array_total_elems = 0;
+  /// Overrides.
   std::unordered_map<std::string, ConstValue> overrides;
+  /// Array overrides.
   std::unordered_map<std::string, std::vector<ConstValue>> array_overrides;
+  /// Aggregate overrides.
   std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> aggregate_overrides;
+  /// Type overrides.
   std::unordered_map<std::string, ResolvedType> type_overrides;
 };
 
 /// Evaluated `bind` directive captured inside an active module/generate scope (IEEE 1800-2023
 /// §23.11).
 struct ActiveBind {
+  /// Non-owning pointer to the originating AST declaration.
   const BindDecl* decl = nullptr;
+  /// Gen prefix.
   std::string gen_prefix;
+  /// Resolved target.
   std::string resolved_target;
+  /// Resolved instances.
   std::vector<std::string> resolved_instances;
+  /// Bind params.
   std::unordered_map<std::string, ConstValue> bind_params;
 };
 
 /// Resolved port connection metadata on an elaborated child instance (IEEE 1800-2023 §23.3).
 struct ElaboratedPortBinding {
+  /// Port name.
   std::string port_name;
+  /// Port direction (`input`, `output`, `inout`, `ref`).
   PortDir port_dir = PortDir::kNone;
+  /// Parent signal name.
   std::string parent_signal_name;
+  /// Flag indicating whether is collapsed inout.
   bool is_collapsed_inout = false;
+  /// Flag indicating whether is ref alias.
   bool is_ref_alias = false;
+  /// Flag indicating whether is implicit.
   bool is_implicit = false;
+  /// Flag indicating whether is array scalar fanout.
   bool is_array_scalar_fanout = false;
+  /// Array slice lsb.
   std::optional<uint32_t> array_slice_lsb;
+  /// Array slice width.
   uint32_t array_slice_width = 0;
 };
 
@@ -243,101 +322,177 @@ enum class TransRepeatKind : uint8_t {
 
 /// Semantically bound value or range item inside a coverpoint transition step.
 struct BoundBinRange {
+  /// Low.
   int64_t low = 0;
+  /// High.
   int64_t high = 0;
+  /// Flag indicating whether is range.
   bool is_range = false;
+  /// Flag indicating whether is open low.
   bool is_open_low = false;
+  /// Flag indicating whether is open high.
   bool is_open_high = false;
+  /// True when declared `const`.
   bool is_const = false;
+  /// Low expr.
   const Expr* low_expr = nullptr;
+  /// High expr.
   const Expr* high_expr = nullptr;
 };
 
 /// Semantically bound single step of a coverpoint transition sequence (IEEE 1800-2023 §19.5.2).
 struct BoundTransStep {
+  /// Values.
   std::vector<BoundBinRange> values;
+  /// Repeat kind.
   TransRepeatKind repeat_kind = TransRepeatKind::kNone;
+  /// Min repeat.
   uint32_t min_repeat = 1;
+  /// Max repeat.
   uint32_t max_repeat = 1;
+  /// Flag indicating whether is const repeat.
   bool is_const_repeat = true;
 };
 
 /// Semantically bound and validated IEEE 1800-2023 §19.5.2 coverpoint transition bin.
 struct BoundTransitionBin {
+  /// Covergroup name.
   std::string covergroup_name;
+  /// Coverpoint name.
   std::string coverpoint_name;
+  /// Bin name.
   std::string bin_name;
+  /// Bin kind.
   uint8_t bin_kind = 6;
+  /// Flag indicating whether is wildcard.
   bool is_wildcard = false;
+  /// Fixed array size.
   std::optional<uint32_t> fixed_array_size;
+  /// Sequences.
   std::vector<std::vector<BoundTransStep>> sequences;
+  /// Source location in the compilation unit.
   SourceLoc loc = SourceLoc::Unknown();
 };
 
 /// Semantically validated IEEE 1800-2023 §31 system timing check metadata preserved during
 /// elaboration, covering §31.4 notifier registers and §31.9 negative timing-check delayed signals.
 struct ElaboratedTimingCheck {
+  /// Discriminator kind tag.
   TimingCheckKind kind = TimingCheckKind::kSetup;
+  /// Reference signal.
   std::string reference_signal;
+  /// Data signal.
   std::string data_signal;
+  /// Limit1.
   std::optional<double> limit1;
+  /// Limit2.
   std::optional<double> limit2;
+  /// Flag indicating whether has negative limit.
   bool has_negative_limit = false;
+  /// Notifier.
   std::string notifier;
+  /// Notifier valid.
   bool notifier_valid = false;
+  /// Timestamp condition.
   std::string timestamp_condition;
+  /// Timecheck condition.
   std::string timecheck_condition;
+  /// Delayed reference.
   std::string delayed_reference;
+  /// Delayed data.
   std::string delayed_data;
+  /// Flag indicating whether has delayed signals.
   bool has_delayed_signals = false;
+  /// Source location in the compilation unit.
   SourceLoc loc = SourceLoc::Unknown();
 };
 
 /// Immutable Flyweight holding module-local elaborated metadata shared across
 /// identically parameterized instantiations of the same `ModuleDecl`.
 struct CanonicalInstanceBody {
+  /// Instantiated module, interface, or checker name.
   std::string module_name;
+  /// Library name.
   std::string library_name = "work";
+  /// Flag indicating whether is cell.
   bool is_cell = false;
+  /// True for an `interface`; false for a `module`.
   bool is_interface = false;
+  /// True for a `program` design element.
   bool is_program = false;
+  /// True for a `checker` design element.
   bool is_checker = false;
+  /// Timescale.
   std::optional<Timescale> timescale;
+  /// Non-owning pointer to the originating AST declaration.
   const ModuleDecl* decl = nullptr;
+  /// Source location in the compilation unit.
   SourceLoc loc = SourceLoc::Unknown();
 
+  /// Parameter list or map.
   std::unordered_map<std::string, ConstValue> params;
+  /// Array params.
   std::unordered_map<std::string, std::vector<ConstValue>> array_params;
+  /// Aggregate params.
   std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> aggregate_params;
+  /// Param types.
   std::unordered_map<std::string, ResolvedType> param_types;
+  /// Typedefs.
   std::unordered_map<std::string, ResolvedType> typedefs;
+  /// Enum constants.
   std::unordered_map<std::string, Logic4> enum_constants;
 
+  /// Port declarations.
   std::vector<ElaboratedSignal> ports;
+  /// Signal declarations or references.
   std::vector<ElaboratedSignal> signals;
+  /// Assigns.
   std::vector<const ContinuousAssignDecl*> assigns;
+  /// Assign gen ctxs.
   std::vector<std::shared_ptr<const GenerateContext>> assign_gen_ctxs;
+  /// Aliases.
   std::vector<const AliasDecl*> aliases;
+  /// Default disable iff.
   const DefaultDisableIffDecl* default_disable_iff = nullptr;
+  /// Processes.
   std::vector<const ProcessDecl*> processes;
+  /// Process gen ctxs.
   std::vector<std::shared_ptr<const GenerateContext>> process_gen_ctxs;
+  /// Gates.
   std::vector<const GateInstDecl*> gates;
+  /// Gate gen ctxs.
   std::vector<std::shared_ptr<const GenerateContext>> gate_gen_ctxs;
+  /// Subprograms.
   std::vector<const SubprogramDecl*> subprograms;
+  /// Dpi decls.
   std::vector<const DpiImportDecl*> dpi_decls;
+  /// Modports.
   std::vector<const ModportDecl*> modports;
+  /// Clockings.
   std::vector<const ClockingDecl*> clockings;
+  /// Binds.
   std::vector<const BindDecl*> binds;
+  /// Active binds.
   std::vector<ActiveBind> active_binds;
+  /// Instance arrays.
   std::vector<InstanceArrayInfo> instance_arrays;
+  /// Classes.
   std::vector<const ClassDecl*> classes;
+  /// Out of block constraints.
   std::vector<const ConstraintDecl*> out_of_block_constraints;
+  /// Covergroups.
   std::vector<const CovergroupDecl*> covergroups;
+  /// Bound transition bins.
   std::vector<BoundTransitionBin> bound_transition_bins;
+  /// Sva decls.
   std::vector<const SvaNamedDecl*> sva_decls;
+  /// Concurrent asserts.
   std::vector<const ConcurrentAssertDecl*> concurrent_asserts;
+  /// Concurrent assert gen ctxs.
   std::vector<std::shared_ptr<GenerateContext>> concurrent_assert_gen_ctxs;
+  /// Specify blocks.
   std::vector<const SpecifyBlockDecl*> specify_blocks;
+  /// Timing checks.
   std::vector<ElaboratedTimingCheck> timing_checks;
 
   /// Unrolled child instantiation specifications (generate blocks & instance arrays expanded).
@@ -347,18 +502,27 @@ struct CanonicalInstanceBody {
   std::vector<CanonicalDefparam> defparams;
 };
 
+/// Type alias `CanonicalBody`.
 using CanonicalBody = CanonicalInstanceBody;
 
 /// Deterministic Flyweight lookup key for a canonical elaborated module/interface body.
 struct BodyCacheKey {
+  /// Non-owning pointer to the originating AST declaration.
   const ModuleDecl* decl = nullptr;
+  /// Timescale.
   Timescale timescale{};
+  /// Parameter list or map.
   std::vector<std::pair<std::string, ConstValue>> params;
+  /// Type params.
   std::vector<std::pair<std::string, ResolvedType>> type_params;
+  /// Array params.
   std::vector<std::pair<std::string, std::vector<ConstValue>>> array_params;
+  /// Aggregate params.
   std::vector<std::pair<std::string, std::shared_ptr<const AggregateConstValue>>> aggregate_params;
+  /// Hash.
   size_t hash = 0;
 
+  /// Make.
   [[nodiscard]] static BodyCacheKey Make(
       const ModuleDecl* decl, Timescale timescale,
       const std::unordered_map<std::string, ConstValue>& overrides,
@@ -367,6 +531,7 @@ struct BodyCacheKey {
       const std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>*
           aggregate_overrides = nullptr);
 
+  /// Equality comparison operator.
   [[nodiscard]] bool operator==(const BodyCacheKey& rhs) const noexcept;
 };
 
@@ -382,8 +547,11 @@ class InstanceBodyCache {
   /// Inserts an immutable elaborated body for `key`.
   void Insert(BodyCacheKey key, std::shared_ptr<const CanonicalInstanceBody> body);
 
+  /// Size.
   [[nodiscard]] size_t Size() const noexcept { return entries_.size(); }
+  /// Hits.
   [[nodiscard]] size_t Hits() const noexcept { return hits_; }
+  /// Misses.
   [[nodiscard]] size_t Misses() const noexcept { return misses_; }
 
  private:
@@ -402,12 +570,19 @@ struct ElaboratedInstance;
 /// and optional AST lifetime owner so unchanged RTL sub-hierarchies can be reused soundly
 /// across testbench edits without dangling AST pointers.
 struct CachedPartitionEntry {
+  /// Full hierarchical instance path.
   std::string full_path;
+  /// Instantiated module, interface, or checker name.
   std::string module_name;
+  /// Library name.
   std::string library_name = "work";
+  /// Partition fingerprint.
   uint64_t partition_fingerprint = 0;
+  /// Subtree.
   std::shared_ptr<const ElaboratedInstance> subtree;
+  /// Ast owner.
   std::shared_ptr<const void> ast_owner;
+  /// Generation.
   uint64_t generation = 0;
 };
 
@@ -437,10 +612,15 @@ class PartitionedElabCache {
   /// Clears all cached partitions and resets telemetry counters.
   void Clear() noexcept;
 
+  /// Size.
   [[nodiscard]] size_t Size() const noexcept { return entries_.size(); }
+  /// Hits.
   [[nodiscard]] size_t Hits() const noexcept { return hits_; }
+  /// Misses.
   [[nodiscard]] size_t Misses() const noexcept { return misses_; }
+  /// Invalidations.
   [[nodiscard]] size_t Invalidations() const noexcept { return invalidations_; }
+  /// Reset stats.
   void ResetStats() noexcept {
     hits_ = 0;
     misses_ = 0;
@@ -457,49 +637,89 @@ class PartitionedElabCache {
 
 /// Concrete elaborated module or interface instance node.
 struct ElaboratedInstance {
+  /// Local instance identifier name.
   std::string inst_name;
   std::string full_path;  ///< Dot-separated hierarchical path (e.g. `"top.u_mid.u_leaf"`).
+  /// Instantiated module, interface, or checker name.
   std::string module_name;
+  /// Library name.
   std::string library_name = "work";
+  /// Flag indicating whether is cell.
   bool is_cell = false;
+  /// True for an `interface`; false for a `module`.
   bool is_interface = false;
+  /// True for a `program` design element.
   bool is_program = false;
+  /// True for a `checker` design element.
   bool is_checker = false;
+  /// Timescale.
   std::optional<Timescale> timescale;
   const ModuleDecl* decl = nullptr;  ///< Non-owning pointer into `CompilationUnit`.
 
+  /// Parameter list or map.
   std::unordered_map<std::string, ConstValue> params;
+  /// Array params.
   std::unordered_map<std::string, std::vector<ConstValue>> array_params;
+  /// Aggregate params.
   std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> aggregate_params;
+  /// Param types.
   std::unordered_map<std::string, ResolvedType> param_types;
+  /// Typedefs.
   std::unordered_map<std::string, ResolvedType> typedefs;
+  /// Enum constants.
   std::unordered_map<std::string, Logic4> enum_constants;
 
+  /// Port declarations.
   std::vector<ElaboratedSignal> ports;
+  /// Signal declarations or references.
   std::vector<ElaboratedSignal> signals;
+  /// Assigns.
   std::vector<const ContinuousAssignDecl*> assigns;
+  /// Assign gen ctxs.
   std::vector<std::shared_ptr<const GenerateContext>> assign_gen_ctxs;
+  /// Aliases.
   std::vector<const AliasDecl*> aliases;
+  /// Default disable iff.
   const DefaultDisableIffDecl* default_disable_iff = nullptr;
+  /// Processes.
   std::vector<const ProcessDecl*> processes;
+  /// Process gen ctxs.
   std::vector<std::shared_ptr<const GenerateContext>> process_gen_ctxs;
+  /// Gates.
   std::vector<const GateInstDecl*> gates;
+  /// Gate gen ctxs.
   std::vector<std::shared_ptr<const GenerateContext>> gate_gen_ctxs;
+  /// Subprograms.
   std::vector<const SubprogramDecl*> subprograms;
+  /// Dpi decls.
   std::vector<const DpiImportDecl*> dpi_decls;
+  /// Modports.
   std::vector<const ModportDecl*> modports;
+  /// Clockings.
   std::vector<const ClockingDecl*> clockings;
+  /// Binds.
   std::vector<const BindDecl*> binds;
+  /// Active binds.
   std::vector<ActiveBind> active_binds;
+  /// Port bindings.
   std::vector<ElaboratedPortBinding> port_bindings;
+  /// Instance arrays.
   std::vector<InstanceArrayInfo> instance_arrays;
+  /// Classes.
   std::vector<const ClassDecl*> classes;
+  /// Out of block constraints.
   std::vector<const ConstraintDecl*> out_of_block_constraints;
+  /// Covergroups.
   std::vector<const CovergroupDecl*> covergroups;
+  /// Bound transition bins.
   std::vector<BoundTransitionBin> bound_transition_bins;
+  /// Sva decls.
   std::vector<const SvaNamedDecl*> sva_decls;
+  /// Concurrent asserts.
   std::vector<const ConcurrentAssertDecl*> concurrent_asserts;
+  /// Concurrent assert gen ctxs.
   std::vector<std::shared_ptr<GenerateContext>> concurrent_assert_gen_ctxs;
+  /// Timing checks.
   std::vector<ElaboratedTimingCheck> timing_checks;
 
   /// Child instances (including `generate` unrolled, instance-array, and `bind` instances).
@@ -508,9 +728,11 @@ struct ElaboratedInstance {
   const ModuleInstDecl* inst_ast = nullptr;
   /// Element index when this instance was expanded from a module/interface instance array.
   std::optional<int32_t> array_elem_index;
+  /// Array total elems.
   uint32_t array_total_elems = 0;
   /// Generate block context in the parent scope where this instance was elaborated.
   std::shared_ptr<const GenerateContext> gen_ctx;
+  /// Source location in the compilation unit.
   SourceLoc loc = SourceLoc::Unknown();
   /// Shared immutable Flyweight body for identically parameterized instances.
   std::shared_ptr<const CanonicalInstanceBody> canonical_body;
@@ -518,10 +740,14 @@ struct ElaboratedInstance {
 
 /// Top-level elaboration options (mirrors CLI `--top`, `--config`, and `-G NAME=VAL`).
 struct ElaborateOptions {
+  /// Top module.
   std::optional<std::string> top_module;
   std::optional<std::string> config_name;  ///< Optional Clause 33 `config` declaration name.
+  /// Param overrides.
   std::unordered_map<std::string, std::string> param_overrides;
+  /// Max hierarchy depth.
   uint32_t max_hierarchy_depth = 64;
+  /// Max generate iters.
   uint32_t max_generate_iters = 4096;
   bool allow_no_modules = false;  ///< Permit module-less $unit (package/class/directive check).
   const SourceManager* sources = nullptr;  ///< Optional source table for span/macro enrichment.
@@ -533,38 +759,60 @@ struct ElaborateOptions {
 
 /// Result of elaborating a `CompilationUnit` from its top module(s).
 struct ElaboratedDesign {
+  /// Timescale.
   Timescale timescale{};
   /// Global minimum time precision exponent across all elaborated instances and `$unit`
   /// specifications (e.g., `-15` for `1fs`, `-13` for `100fs`, `-12` for `1ps`, `-9` for `1ns`).
   std::optional<int32_t> global_time_precision;
+  /// Roots.
   std::vector<ElaboratedInstance> roots;
+  /// Packages.
   std::unordered_map<std::string, const PackageDecl*> packages;
+  /// Package params.
   std::unordered_map<std::string, std::unordered_map<std::string, ConstValue>> package_params;
   std::unordered_map<std::string,
                      std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>>
+      /// Package aggregate params.
       package_aggregate_params;
+  /// Package enums.
   std::unordered_map<std::string, std::unordered_map<std::string, Logic4>> package_enums;
+  /// Package typedefs.
   std::unordered_map<std::string, std::unordered_map<std::string, ResolvedType>> package_typedefs;
+  /// Module decls.
   std::unordered_map<std::string, const ModuleDecl*> module_decls;
+  /// Unit classes.
   std::unordered_map<std::string, const ClassDecl*> unit_classes;
+  /// Unit constraints.
   std::vector<const ConstraintDecl*> unit_constraints;
+  /// Unit covergroups.
   std::unordered_map<std::string, const CovergroupDecl*> unit_covergroups;
+  /// Unit bound transition bins.
   std::vector<BoundTransitionBin> unit_bound_transition_bins;
+  /// Unit subprograms.
   std::unordered_map<std::string, const SubprogramDecl*> unit_subprograms;
+  /// Unit dpi decls.
   std::unordered_map<std::string, const DpiImportDecl*> unit_dpi_decls;
+  /// Unit enums.
   std::unordered_map<std::string, Logic4> unit_enums;
+  /// Unit binds.
   std::vector<const BindDecl*> unit_binds;
+  /// Unit imports.
   std::vector<ImportDecl> unit_imports;
+  /// Class specializations.
   std::unordered_map<std::string, ClassSpecialization> class_specializations;
 
   /// Flyweight canonical module-body cache telemetry.
   size_t canonical_body_hits = 0;
+  /// Canonical body misses.
   size_t canonical_body_misses = 0;
 
   /// Partitioned incremental elaboration cache telemetry & retained AST lifetime handles.
   size_t partition_cache_hits = 0;
+  /// Partition cache misses.
   size_t partition_cache_misses = 0;
+  /// Partition cache invalidations.
   size_t partition_cache_invalidations = 0;
+  /// Retained ast owners.
   std::vector<std::shared_ptr<const void>> retained_ast_owners;
 
   /// Returns the total elaborated instance count across all roots.

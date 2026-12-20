@@ -9,7 +9,10 @@ add_library(
   src/elab_const_func.cpp
   src/elab_class.cpp
   src/elab_clocking_bind.cpp
-  src/elab_conformance.cpp
+  src/elab_conformance_oop.cpp
+  src/elab_conformance_dpi_scope.cpp
+  src/elab_conformance_misc.cpp
+  src/elab_conformance_warnings.cpp
   src/elab_constraints.cpp
   src/elab_program_checker.cpp
   src/sdf_annotator.cpp

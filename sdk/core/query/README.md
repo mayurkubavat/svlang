@@ -7,12 +7,13 @@ Thread-safe, Salsa-style incremental computation engine layered directly over `s
 - **Target:** `sv::query` (`sv_query`, static library)
 - **Public dependencies:** `sv::base`
 - **Acyclic invariant:** must not depend on `sv::syntax`, `sv::sema`, `sv::ir_*`, `sv::spine`, `sv::lint`, `sv::refactor`, `sv::plugin`, or `sv::lsp`
-- **Public header:** `include/sv/query/host.hpp`
+- **Public headers (`include/sv/query/`):** `filelist.hpp`, `host.hpp`, `workspace.hpp`
 
 ## Key Types & Functions (`namespace sv::query`)
 
-- **`AnalysisHost`:** `ApplyChange(std::span<const FileDelta>)`, `SetFile(path, content, durability)`, `RemoveFile(path)`, `Snapshot()`, `CurrentRevision()`, `DurabilityChangedAt(durability)`, `Stats()`, `CacheSize()`, `ClearCache()`
-- **`AnalysisSnapshot`:** cheaply copyable immutable revision handle with `GetRevision()`, `Vfs()`, `VfsPtr()`, `Arena()`, `CancelToken()`, `CheckCancelled()`, `LastChangedAt(query_kind, key)`, and `Memoize<T>(query_kind, key, dep_durability, input_hash, compute, semantic_hash_fn)`
+- **`AnalysisHost` (`host.hpp`):** `ApplyChange(std::span<const FileDelta>)`, `ApplyChangeIfRevision(expected_rev, deltas)`, `SetFile(path, content, durability)`, `RemoveFile(path)`, `Snapshot()`, `CurrentRevision()`, `DurabilityChangedAt(durability)`, `Stats()`, `CacheSize()`, `ClearCache()`
+- **`AnalysisSnapshot` (`host.hpp`):** cheaply copyable immutable revision handle with `GetRevision()`, `Vfs()`, `VfsPtr()`, `Arena()`, `CancelToken()`, `CheckCancelled()`, `LastChangedAt(query_kind, key)`, and `Memoize<T>(query_kind, key, dep_durability, input_hash, compute, semantic_hash_fn)`
+- **Filelists & Workspace (`filelist.hpp`, `workspace.hpp`):** `FilelistSpec`, `ParseFilelist()`, `WorkspaceConfig`, `WorkspaceSession`
 - **Supporting types:** `FileDelta`, `QueryStats` (`total_queries`, `cache_hits`, `early_cutoffs`, `recomputations`, `cancelled_queries`, `revisions_committed`), `MemoEntry`, `HashCombine(seed, value)`
 
 ## Usage

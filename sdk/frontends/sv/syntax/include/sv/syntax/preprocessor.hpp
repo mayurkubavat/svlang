@@ -1,29 +1,19 @@
-// =============================================================================
-// sv/syntax/preprocessor.hpp — IEEE 1800-2023 §22 SystemVerilog Preprocessor
-// =============================================================================
-//
-// HOW THIS MODULE WORKS
-// ---------------------
-// The preprocessor sits between `SourceManager` and `Parser`:
-//
-//   SourceFile text
-//        │
-//        ▼  Line-level directive handling (`define, `include, `ifdef, `timescale)
-//   Expanded token stream (std::vector<Token>)
-//        │  Every expanded token carries BOTH its definition site (`file`, `line`)
-//        │  AND its invocation site (`expansion_file`, `expansion_line`) inside
-//        │  `SourceLoc` so diagnostics & `WaveDb` trace back through macros.
-//        ▼
-//   Parser
-//
-// Supported IEEE 1800-2023 §22 directives:
-//   - `` `include "file" `` / `` `include <file> `` (with cycle & depth guard)
-//   - `` `define NAME body `` and `` `define NAME(a, b=1) body `` (with `\`, `` `" ``, `` `` ``)
-//   - `` `undef NAME ``, `` `undefineall ``
-//   - `` `ifdef `` / `` `ifndef `` / `` `elsif `` / `` `else `` / `` `endif ``
-//   - `` `timescale <unit> / <precision> `` (captured into `PreprocessOutput::timescale`)
-//   - `` `default_nettype ``, `` `resetall ``, `` `celldefine ``, `` `endcelldefine ``, `` `line ``
-// =============================================================================
+/// @file
+/// @brief IEEE 1800-2023 §22 SystemVerilog Preprocessor.
+///
+/// The preprocessor sits between `SourceManager` and `Parser`, expanding
+/// line-level directives (`define`, `include`, `ifdef`, `timescale`) into a
+/// flat `std::vector<Token>` where every expanded token carries both its
+/// definition site (`file`, `line`) and its invocation site
+/// (`expansion_file`, `expansion_line`) inside `SourceLoc`.
+///
+/// Supported IEEE 1800-2023 §22 directives:
+///   - `include "file"` / `include <file>` (with cycle and depth guard)
+///   - `define NAME body` and function-like `define NAME(a, b=1) body`
+///   - `undef NAME`, `undefineall`
+///   - `ifdef` / `ifndef` / `elsif` / `else` / `endif`
+///   - `timescale <unit> / <precision>` (captured into `PreprocessOutput::timescale`)
+///   - `default_nettype`, `resetall`, `celldefine`, `endcelldefine`, `line`
 
 #pragma once
 
@@ -56,42 +46,62 @@ struct Timescale {
   int32_t unit_exp = -9;       ///< Default `1ns`.
   int32_t precision_exp = -9;  ///< Default `1ns`.
 
+  /// Equality comparison operator.
   constexpr bool operator==(const Timescale&) const noexcept = default;
 };
 
 /// Single preprocessor macro definition.
 struct MacroDef {
+  /// Identifier name.
   std::string name;
+  /// Function like.
   bool function_like = false;
+  /// Parameter list or map.
   std::vector<std::string> params;
+  /// Defaults.
   std::vector<std::optional<std::string>> defaults;
+  /// Contained statement or item body.
   std::string body;
+  /// Def loc.
   SourceLoc def_loc = SourceLoc::Unknown();
 };
 
 /// Recorded preprocessor macro invocation site (populated when `record_metadata` is true).
 struct MacroRef {
+  /// Identifier name.
   std::string name;
+  /// Call loc.
   SourceLoc call_loc = SourceLoc::Unknown();
+  /// Call end loc.
   SourceLoc call_end_loc = SourceLoc::Unknown();
+  /// Def loc.
   SourceLoc def_loc = SourceLoc::Unknown();
+  /// Argument list.
   std::vector<std::string> args;
 };
 
 /// Source range skipped by an inactive `` `ifdef `` / `` `ifndef `` / `` `elsif `` / `` `else ``
 /// conditional branch (populated when `record_metadata` is true).
 struct InactiveRange {
+  /// 1-based `SourceManager` file identifier.
   uint32_t file_id = 0;
+  /// Start line.
   uint32_t start_line = 0;
+  /// End line.
   uint32_t end_line = 0;
+  /// Start offset.
   uint32_t start_offset = 0;
+  /// End offset.
   uint32_t end_offset = 0;
 };
 
 /// Configuration passed into `Preprocessor` (CLI `-D` / `+define+` macros).
 struct PreprocessOptions {
+  /// Initial defines.
   std::unordered_map<std::string, std::string> initial_defines;
+  /// Max include depth.
   uint32_t max_include_depth = 64;
+  /// Max macro depth.
   uint32_t max_macro_depth = 64;
   uint64_t max_macro_expansions = 2'000'000;                              ///< `0` = unlimited.
   size_t max_expanded_bytes = size_t{256} * size_t{1024} * size_t{1024};  ///< `0` = unlimited.
@@ -106,19 +116,29 @@ struct PreprocessOptions {
 
 /// Recorded IEEE 1800-2023 §22.12 `` `line `` directive.
 struct LineDirectiveRecord {
+  /// Token index.
   size_t token_index = 0;
+  /// 1-based source line number.
   uint32_t line = 1;
+  /// Source file path or identifier.
   std::string file;
+  /// Level.
   uint8_t level = 0;
 };
 
 /// Output of preprocessing one or more source files.
 struct PreprocessOutput {
+  /// Tokens.
   std::vector<Token> tokens;
+  /// Timescale.
   Timescale timescale{};
+  /// Default nettype.
   std::string default_nettype = "wire";
+  /// Macro defs.
   std::vector<MacroDef> macro_defs;
+  /// Macro refs.
   std::vector<MacroRef> macro_refs;
+  /// Inactive ranges.
   std::vector<InactiveRange> inactive_ranges;
   /// IEEE 1800-2023 §22.10 `` `celldefine `` / `` `endcelldefine `` / `` `resetall ``
   /// transitions indexed by output token position (`{tok_idx, in_celldefine}`).
@@ -135,6 +155,7 @@ struct PreprocessOutput {
 /// IEEE 1800-2023 §22 preprocessor transforming source buffers into a flat token stream.
 class Preprocessor {
  public:
+  /// Constructs a `Preprocessor` instance.
   Preprocessor(SourceManager& sources, PreprocessOptions options = {});
 
   /// Preprocesses `file_ids` in compilation-unit order, sharing macro state across files.

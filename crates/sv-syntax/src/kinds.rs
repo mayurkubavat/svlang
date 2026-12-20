@@ -1,4 +1,11 @@
-//! Node kinds of the syntax tree. Tokens keep the lexer's `sv_lexer::Kind`.
+//! Concrete syntax tree node kinds (`SyntaxKind`).
+//!
+//! # Layout & Invariants
+//!
+//! [`SyntaxKind`] is a `#[repr(u16)]` enum covering every interior CST node
+//! built by the parser. Leaf tokens keep their [`sv_lexer::Kind`] directly on
+//! [`crate::Token`]. [`SyntaxKind::Tombstone`] is used internally for open
+//! parser markers and never appears in a finalized [`crate::Tree`].
 
 /// The kind of a syntax tree node. Variants are named after the IEEE 1800
 /// construct they hold; a node's children are its tokens and sub-nodes in

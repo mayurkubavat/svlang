@@ -1,3 +1,8 @@
+/// @file
+/// @brief IEEE 1364/1800 language edition and feature-gate policy tables.
+///
+/// Invariant: maps every `LrmFeature` to its introducing IEEE edition and stable display name.
+
 #include "sv/syntax/edition.hpp"
 
 #include <algorithm>

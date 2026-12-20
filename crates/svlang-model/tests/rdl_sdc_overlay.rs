@@ -278,12 +278,14 @@ addrmap spi_csr {
     } busy[0];
   } SPI_STAT @ 0x04;
 
-  reg {
-    field {
-      sw = w;
-      hw = r;
-    } byte[7:0];
-  } TX_DATA @ 0x24;
+  regfile {
+    reg {
+      field {
+        sw = w;
+        hw = r;
+      } byte[7:0];
+    } TX_DATA @ 0x04;
+  } fifo_rf @ 0x20;
 };
 "#;
 
@@ -881,4 +883,128 @@ fn ipxact_xml_utf8_comments_pi_cdata_no_panic() {
     assert_eq!(map.registers[0].fields.len(), 1);
     assert_eq!(map.registers[0].fields[0].name, "EN");
     assert_eq!(map.registers[0].fields[0].desc, "Enable © 1µs");
+}
+
+#[test]
+fn sdc_multi_command_braced_list_and_tcl_escapes() {
+    let sdc_src = r#"
+create_clock -name clk_a -period 5.0 [get_ports clk_a]
+create_clock -name clk_b -period 8.0 [get_ports clk_b]
+set_clock_groups -asynchronous -group {[get_clocks clk_a] [get_clocks clk_b]} -group [get_clocks clk_c]
+set_false_path -from [get_pins u/reg\[0\]/Q] -to [get_pins u/dst\[3\]/D]
+set_false_path -comment {escaped \{brace\} text} -from [get_ports p_a] -to [get_ports p_b]
+set_input_delay -clock clk_a 1.5 [get_ports din\[0\]]
+"#;
+    let sdc = parse_sdc(sdc_src, "func").expect("valid SDC with multi-command braced list and escapes");
+    assert_eq!(sdc.exceptions.len(), 3);
+    assert_eq!(sdc.exceptions[0].kind, "clock_groups");
+    assert_eq!(sdc.exceptions[0].from, vec!["clk_a", "clk_b"]);
+    assert_eq!(sdc.exceptions[0].to, vec!["clk_c"]);
+
+    assert_eq!(sdc.exceptions[1].from, vec!["u/reg[0]/Q"]);
+    assert_eq!(sdc.exceptions[1].to, vec!["u/dst[3]/D"]);
+
+    assert_eq!(sdc.exceptions[2].from, vec!["p_a"]);
+    assert_eq!(sdc.exceptions[2].to, vec!["p_b"]);
+
+    assert_eq!(sdc.io_delays.len(), 1);
+    assert_eq!(sdc.io_delays[0].targets, vec!["din[0]"]);
+}
+
+#[test]
+fn rdl_array_dimensions_strides_and_explicit_offset_max() {
+    let rdl_src = r#"
+addrmap arr_map {
+  default regwidth = 32;
+  reg elem_t {
+    field { sw = rw; } data[31:0];
+  };
+  elem_t arr[4] += 0x8;
+  elem_t after_arr;
+  elem_t high_reg @ 0x80;
+  elem_t low_reg @ 0x40;
+  elem_t after_explicit;
+};
+"#;
+    let map = parse_system_rdl(rdl_src).expect("valid RDL with arrays, strides, and out-of-order explicit offsets");
+    assert_eq!(map.registers.len(), 5);
+    assert_eq!(map.registers[0].name, "arr");
+    assert_eq!(map.registers[0].offset, 0x00);
+    // 4 elements * stride 0x8 = 0x20
+    assert_eq!(map.registers[1].name, "after_arr");
+    assert_eq!(map.registers[1].offset, 0x20);
+    // high_reg @ 0x80 advances next_offset to 0x84; low_reg @ 0x40 must NOT rewind next_offset below 0x84
+    assert_eq!(map.registers[2].offset, 0x80);
+    assert_eq!(map.registers[3].offset, 0x40);
+    assert_eq!(map.registers[4].name, "after_explicit");
+    assert_eq!(map.registers[4].offset, 0x84);
+}
+
+#[test]
+fn ipxact_multiple_memory_maps_regfile_prefix_dim_and_address_unit_bits() {
+    let xml = r#"<?xml version="1.0"?>
+<ipxact:component xmlns:ipxact="http://www.accellera.org/XMLSchema/IPXACT/1685-2014">
+  <ipxact:name>multi_mm</ipxact:name>
+  <ipxact:memoryMaps>
+    <ipxact:memoryMap>
+      <ipxact:name>mm_main</ipxact:name>
+      <ipxact:addressUnitBits>32</ipxact:addressUnitBits>
+      <ipxact:addressBlock>
+        <ipxact:name>blk0</ipxact:name>
+        <ipxact:baseAddress>0x0</ipxact:baseAddress>
+        <ipxact:width>32</ipxact:width>
+        <ipxact:register>
+          <ipxact:name>ARR</ipxact:name>
+          <ipxact:dim>4</ipxact:dim>
+          <ipxact:addressOffset>0</ipxact:addressOffset>
+          <ipxact:size>32</ipxact:size>
+          <ipxact:field><ipxact:name>v</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset><ipxact:bitWidth>32</ipxact:bitWidth></ipxact:field>
+        </ipxact:register>
+        <ipxact:register>
+          <ipxact:name>AFTER_ARR</ipxact:name>
+          <ipxact:size>32</ipxact:size>
+          <ipxact:field><ipxact:name>v</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset><ipxact:bitWidth>32</ipxact:bitWidth></ipxact:field>
+        </ipxact:register>
+        <ipxact:registerFile>
+          <ipxact:name>rf_a</ipxact:name>
+          <ipxact:addressOffset>0x10</ipxact:addressOffset>
+          <ipxact:register>
+            <ipxact:name>STAT</ipxact:name>
+            <ipxact:addressOffset>0x0</ipxact:addressOffset>
+            <ipxact:size>32</ipxact:size>
+            <ipxact:field><ipxact:name>ok</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset><ipxact:bitWidth>1</ipxact:bitWidth></ipxact:field>
+          </ipxact:register>
+        </ipxact:registerFile>
+      </ipxact:addressBlock>
+    </ipxact:memoryMap>
+    <ipxact:memoryMap>
+      <ipxact:name>mm_aux</ipxact:name>
+      <ipxact:addressBlock>
+        <ipxact:name>blk1</ipxact:name>
+        <ipxact:baseAddress>0x200</ipxact:baseAddress>
+        <ipxact:width>32</ipxact:width>
+        <ipxact:register>
+          <ipxact:name>AUX_CTRL</ipxact:name>
+          <ipxact:addressOffset>0x0</ipxact:addressOffset>
+          <ipxact:size>32</ipxact:size>
+          <ipxact:field><ipxact:name>en</ipxact:name><ipxact:bitOffset>0</ipxact:bitOffset><ipxact:bitWidth>1</ipxact:bitWidth></ipxact:field>
+        </ipxact:register>
+      </ipxact:addressBlock>
+    </ipxact:memoryMap>
+  </ipxact:memoryMaps>
+</ipxact:component>
+"#;
+    let map = parse_ipxact_xml(xml).expect("valid multi-memoryMap IP-XACT XML");
+    assert_eq!(map.registers.len(), 4);
+    assert_eq!(map.registers[0].name, "ARR");
+    assert_eq!(map.registers[0].offset, 0x00);
+    // dim=4 * 4B = 0x10
+    assert_eq!(map.registers[1].name, "AFTER_ARR");
+    assert_eq!(map.registers[1].offset, 0x10);
+    // addressUnitBits=32 -> 4 bytes per address unit -> rf_a @ 0x10 * 4 = 0x40
+    assert_eq!(map.registers[2].name, "rf_a_STAT");
+    assert_eq!(map.registers[2].offset, 0x40);
+    // Second memoryMap is preserved!
+    assert_eq!(map.registers[3].name, "AUX_CTRL");
+    assert_eq!(map.registers[3].offset, 0x200);
 }

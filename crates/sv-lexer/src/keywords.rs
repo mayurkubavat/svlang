@@ -1,4 +1,14 @@
-//! IEEE 1800-2023 Annex B reserved keywords.
+//! IEEE 1364 and IEEE 1800-2023 Annex B reserved keyword tables.
+//!
+//! # Architecture & Invariants
+//!
+//! - [`KEYWORDS`] contains all 248 IEEE 1800-2023 reserved words in strictly
+//!   ascending ASCII lexicographical order so [`is_keyword`] runs in
+//!   `O(log n)` via binary search (enforced by unit test).
+//! - Version-specific subsets (`1364-1995` through `1800-2023`) are queried
+//!   through [`is_keyword_in`] to support `` `begin_keywords `` / `` `end_keywords ``
+//!   filtering (IEEE 1800-2023 Clause 22.14). Older editions can be excluded at
+//!   compile time via Cargo `edition-*` feature flags.
 
 /// Every reserved keyword of IEEE 1800-2023 Annex B, sorted (for binary search).
 pub const KEYWORDS: &[&str] = &[

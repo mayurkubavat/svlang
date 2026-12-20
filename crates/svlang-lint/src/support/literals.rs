@@ -47,9 +47,7 @@ pub(crate) fn compact(c: &Cst, n: NodeId) -> String {
     c.text(n).chars().filter(|ch| !ch.is_whitespace()).collect()
 }
 
-pub(crate) fn decl_name(c: &Cst, n: NodeId) -> String {
-    c.tree.child(n, Name).map(|x| c.tree.bare_text(x)).unwrap_or_default()
-}
+pub(crate) use crate::support::cst::{decl_name, unparen};
 
 /// The parameter a declaration names, and whether every instantiation of
 /// its module overrides it (slang then never binds the default).
@@ -326,16 +324,6 @@ pub(crate) fn loop_iterations(c: &Cst, lg: NodeId) -> Option<usize> {
         i += delta;
     }
     None
-}
-
-pub(crate) fn unparen(c: &Cst, mut n: NodeId) -> NodeId {
-    while c.kind(n) == ParenExpr {
-        match c.tree.children(n).next() {
-            Some(k) => n = k,
-            None => break,
-        }
-    }
-    n
 }
 
 /// A call of a sequence, property or let declared in the tree.

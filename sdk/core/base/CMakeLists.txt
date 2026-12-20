@@ -5,6 +5,7 @@ add_library(
   src/diagnostic.cpp
   src/diagnostic_render.cpp
   src/error.cpp
+  src/json.cpp
   src/logic4.cpp
   src/valsem_oracle.cpp
   src/vfs.cpp
@@ -27,7 +28,9 @@ target_sources(
            include/sv/base/error.hpp
            include/sv/base/format.hpp
            include/sv/base/ids.hpp
+           include/sv/base/json.hpp
            include/sv/base/logic4.hpp
+           include/sv/base/range_span.hpp
            include/sv/base/side_table.hpp
            include/sv/base/valsem_oracle.hpp
            include/sv/base/vfs.hpp

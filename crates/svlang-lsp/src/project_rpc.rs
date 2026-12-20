@@ -1,5 +1,5 @@
-//! Custom DVT / Verissimo-style project, waiver, baseline, triage, and UVM
-//! hierarchy JSON-RPC endpoints for `svlang-lsp`:
+//! Custom project, waiver, baseline, triage, and UVM hierarchy JSON-RPC
+//! endpoints for `svlang-lsp`:
 //! - `svlang/projectInfo`
 //! - `svlang/initProject`
 //! - `svlang/waiveFinding`
@@ -13,14 +13,63 @@ use std::path::{Path, PathBuf};
 
 use crate::index::SymKind;
 use crate::json::{obj, Json};
+use crate::proto::range_json as range_coords;
 use crate::text::{path_to_uri, uri_to_path, word_at, LineIndex};
 use crate::workspace::{SymRef, Workspace};
 
-fn range_coords(l0: u32, c0: u32, l1: u32, c1: u32) -> Json {
-    obj(vec![
-        ("start", obj(vec![("line", l0.into()), ("character", c0.into())])),
-        ("end", obj(vec![("line", l1.into()), ("character", c1.into())])),
-    ])
+/// Quote-aware shell argument tokenizer preserving spaced paths (`"a b/top.sv"`)
+/// and quoted macro values (`+define+MSG="a b"`).
+fn tokenize_shell_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut whole_quoted = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == '\\' && q == '"' {
+                    if let Some(esc) = chars.next() {
+                        if !whole_quoted {
+                            cur.push('\\');
+                        }
+                        cur.push(esc);
+                    }
+                } else if ch == q {
+                    if !whole_quoted {
+                        cur.push(ch);
+                    }
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => {
+                if ch.is_whitespace() {
+                    if !cur.is_empty() || whole_quoted {
+                        out.push(std::mem::take(&mut cur));
+                        whole_quoted = false;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    whole_quoted = cur.is_empty();
+                    if !whole_quoted {
+                        cur.push(ch);
+                    }
+                    quote = Some(ch);
+                } else if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() || whole_quoted {
+        out.push(cur);
+    }
+    out
 }
 
 fn find_repo_config_in(root: &Path) -> Option<PathBuf> {
@@ -459,7 +508,7 @@ pub fn init_project(
 
     // Optional: import raw simulator command (`vcs` / `xrun`) directly into `.svlang/generated/imported.f`.
     if let Some(raw_cmd) = raw_args {
-        let mut tokens: Vec<String> = raw_cmd.split_whitespace().map(String::from).collect();
+        let mut tokens: Vec<String> = tokenize_shell_args(raw_cmd);
         if matches!(
             tokens.first().map(String::as_str),
             Some("vcs" | "xrun" | "irun" | "vlog" | "verilator" | "slang" | "svlang")
@@ -1262,5 +1311,11 @@ mod tests {
         assert_eq!(response.get("conflicts").as_arr().len(), 2);
         assert!(!dot.join("project.json").exists());
         assert_eq!(fs::read_dir(&generated).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn tokenize_shell_args_preserves_quoted_defines_and_spaced_paths() {
+        let toks = tokenize_shell_args(r#"vcs +define+MSG="a b" "my dir/top.sv" -f 'sub dir/list.f'"#);
+        assert_eq!(toks, vec!["vcs", r#"+define+MSG="a b""#, "my dir/top.sv", "-f", "sub dir/list.f"]);
     }
 }

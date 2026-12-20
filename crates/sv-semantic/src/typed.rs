@@ -51,17 +51,6 @@ enum ConstVarKind {
     Instance(usize),
 }
 
-fn own_toks(t: &Tree, n: NodeId) -> Vec<&str> {
-    t.node(n)
-        .children
-        .iter()
-        .filter_map(|c| match c {
-            Child::Token(i) => Some(&*t.tokens[*i as usize].text),
-            Child::Node(_) => None,
-        })
-        .collect()
-}
-
 /// Arguments between the parentheses of an argument list.
 fn count(t: &Tree, n: NodeId) -> u32 {
     let mut commas = 0;
@@ -239,7 +228,7 @@ struct Ctx<'a> {
     /// Names each scope declares.
     members: HashMap<usize, Vec<&'a str>>,
     /// Each tree's parent of each node (`u32::MAX`: none).
-    parents: Vec<Vec<u32>>,
+    parents: Vec<&'a [u32]>,
     /// Class scopes by name, parameterized ones too (when the name is unique).
     any_class: HashMap<String, Option<usize>>,
     /// Member visibility (`local` / `protected`) by symbol index.
@@ -314,29 +303,18 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
             _ => {}
         }
     }
-    let parents: Vec<Vec<u32>> = trees
-        .iter()
-        .map(|t| {
-            let mut parent = vec![u32::MAX; t.nodes.len()];
-            for n in t.preorder() {
-                for c in t.children(n) {
-                    parent[c.0 as usize] = n.0;
-                }
-            }
-            parent
-        })
-        .collect();
+    let parents: Vec<&[u32]> = trees.iter().map(Tree::parents).collect();
     let mut vis = HashMap::default();
     for (i, s) in scopes.symbols.iter().enumerate() {
         let Some(owner_sym) = scopes.scopes[s.scope].symbol else { continue };
         if scopes.symbols[owner_sym].kind != SymKind::Class {
             continue;
         }
-        let (t, parent) = (&trees[s.tree], &parents[s.tree]);
+        let (t, parent) = (&trees[s.tree], parents[s.tree]);
         let mut cur = Some(s.node);
         while let Some(a) = cur {
             if matches!(t.kind(a), DataDecl | FunctionDecl | TaskDecl | MethodPrototype) {
-                let own = own_toks(t, a);
+                let own = t.own_token_texts(a).collect::<Vec<_>>();
                 if own.contains(&"local") {
                     vis.insert(i, crate::Visibility::Local);
                 } else if own.contains(&"protected") {
@@ -368,7 +346,7 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
     };
     let mut out = Vec::new();
     for (ix, t) in trees.iter().enumerate() {
-        let parent = &cx.parents[ix];
+        let parent = cx.parents[ix];
         for n in t.preorder() {
             cx.node(ix, t, n, parent, &mut out);
         }
@@ -597,7 +575,7 @@ impl<'a> Ctx<'a> {
                         return;
                     }
                 }
-                let own = own_toks(t, n);
+                let own = t.own_token_texts(n).collect::<Vec<_>>();
                 let Some(base) = t.children(n).next() else { return };
                 if own.len() != 2 || own[0] != "::" || t.kind(base) != NameExpr {
                     return;
@@ -626,7 +604,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             MemberExpr => {
-                let own = own_toks(t, n);
+                let own = t.own_token_texts(n).collect::<Vec<_>>();
                 let Some(base) = t.children(n).next() else { return };
                 if own.len() != 2 || own[0] != "." {
                     return;
@@ -719,7 +697,7 @@ impl<'a> Ctx<'a> {
             NewExpr => {
                 // `A a = new()` or `a = new(...)`: reject instantiating an abstract (`virtual`) class
                 // and check constructor visibility. Exclude array `new[n]` and shallow copy `new obj`.
-                let own = own_toks(t, n);
+                let own = t.own_token_texts(n).collect::<Vec<_>>();
                 let is_array = own.contains(&"[");
                 let is_shallow_copy = t.child(n, ArgList).is_none() && t.children(n).next().is_some();
                 if is_array || is_shallow_copy {
@@ -755,12 +733,14 @@ impl<'a> Ctx<'a> {
             }
             ExprOrDist => {
                 // Top-level `string` expression in a constraint item (not an `if` condition).
-                if up(parent, n).is_some_and(|ci| t.kind(ci) == ConstraintItem && !own_toks(t, ci).contains(&"if")) {
+                if up(parent, n).is_some_and(|ci| {
+                    t.kind(ci) == ConstraintItem && !t.own_token_texts(ci).collect::<Vec<_>>().contains(&"if")
+                }) {
                     if let Some(e) = t.children(n).next() {
                         let str_bad = match t.kind(e) {
                             NameExpr => self.expr_type(ix, t, e, parent).as_deref() == Some("string"),
                             BinaryExpr => {
-                                let op = own_toks(t, e).first().copied().unwrap_or("");
+                                let op = t.own_token_texts(e).collect::<Vec<_>>().first().copied().unwrap_or("");
                                 matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=")
                                     && t.children(e)
                                         .any(|ch| self.expr_type(ix, t, ch, parent).as_deref() == Some("string"))
@@ -777,7 +757,7 @@ impl<'a> Ctx<'a> {
                 // `c.randomize() with { ... }`: check `local` / `protected` visibility on `c`'s members.
                 let Some(ce) = up(parent, n).filter(|&p| t.kind(p) == CallExpr) else { return };
                 let Some(callee) = t.children(ce).next().filter(|&k| t.kind(k) == MemberExpr) else { return };
-                if own_toks(t, callee) != [".", "randomize"] {
+                if t.own_token_texts(callee).collect::<Vec<_>>() != [".", "randomize"] {
                     return;
                 }
                 let Some(base) = t.children(callee).next() else { return };
@@ -792,7 +772,7 @@ impl<'a> Ctx<'a> {
                 let Some(Some(target_cls)) = self.classes.get(cname) else { return };
                 let mut stack = vec![n];
                 while let Some(cur) = stack.pop() {
-                    if t.kind(cur) == ScopedExpr && own_toks(t, cur).first() == Some(&"::") {
+                    if t.kind(cur) == ScopedExpr && t.own_token_texts(cur).collect::<Vec<_>>().first() == Some(&"::") {
                         continue;
                     }
                     if t.kind(cur) == NameExpr {
@@ -900,7 +880,7 @@ impl<'a> Ctx<'a> {
                 // declaration only. `<=` is a nonblocking assignment only when
                 // it is the statement expression itself (not a comparison).
                 // A class's constants are set in `new` (8.19).
-                let own = own_toks(t, n);
+                let own = t.own_token_texts(n).collect::<Vec<_>>();
                 let Some(op) = own.first() else { return };
                 if own.len() != 1 || !crate::checks::is_assign_op(op) {
                     return;
@@ -918,7 +898,7 @@ impl<'a> Ctx<'a> {
                 self.check_const_assign(ix, t, lhs, parent, &mut err);
             }
             PrefixExpr | PostfixExpr => {
-                let own = own_toks(t, n);
+                let own = t.own_token_texts(n).collect::<Vec<_>>();
                 if !own.first().is_some_and(|op| matches!(*op, "++" | "--")) {
                     return;
                 }
@@ -935,7 +915,7 @@ impl<'a> Ctx<'a> {
                 let kids: Vec<NodeId> = t.children(n).collect();
                 let (Some(&callee), Some(list)) = (kids.first(), t.child(n, ArgList)) else { return };
                 // `with` clauses and named arguments: not checked.
-                if t.children(list).any(|a| own_toks(t, a).contains(&".")) {
+                if t.children(list).any(|a| t.own_token_texts(a).collect::<Vec<_>>().contains(&".")) {
                     return;
                 }
                 if up(parent, n).is_some_and(|p| t.kind(p) == CallExpr) || t.child(n, WithClause).is_some() {
@@ -944,7 +924,7 @@ impl<'a> Ctx<'a> {
                 let given = count(t, list);
                 match t.kind(callee) {
                     MemberExpr => {
-                        let own = own_toks(t, callee);
+                        let own = t.own_token_texts(callee).collect::<Vec<_>>();
                         let Some(base) = t.children(callee).next() else { return };
                         if own.len() != 2 {
                             return;
@@ -1009,7 +989,7 @@ impl<'a> Ctx<'a> {
 
     /// The class scope a node is in (its innermost class declaration).
     fn class_of(&self, ix: usize, n: NodeId) -> Option<usize> {
-        let (t, parent) = (&self.trees[ix], &self.parents[ix]);
+        let (t, parent) = (&self.trees[ix], self.parents[ix]);
         let mut cur = up(parent, n);
         while let Some(a) = cur {
             if t.kind(a) == ClassDecl {
@@ -1046,7 +1026,7 @@ impl<'a> Ctx<'a> {
                 }),
             Some(bin)
                 if t.kind(bin) == BinaryExpr
-                    && own_toks(t, bin).first() == Some(&"=")
+                    && t.own_token_texts(bin).collect::<Vec<_>>().first() == Some(&"=")
                     && t.children(bin).nth(1) == Some(rhs_node) =>
             {
                 t.children(bin)
@@ -1078,7 +1058,7 @@ impl<'a> Ctx<'a> {
                 .is_some_and(|dt| is_proc_name(&t.bare_text(dt))),
             Some(bin)
                 if t.kind(bin) == BinaryExpr
-                    && own_toks(t, bin).first() == Some(&"=")
+                    && t.own_token_texts(bin).collect::<Vec<_>>().first() == Some(&"=")
                     && t.children(bin).nth(1) == Some(rhs_node) =>
             {
                 t.children(bin)
@@ -1103,7 +1083,7 @@ impl<'a> Ctx<'a> {
         if let Some(y) = self.scopes.scopes[cs].symbol {
             let cls_sym = &self.scopes.symbols[y];
             let ct = &self.trees[cls_sym.tree];
-            let c_own = own_toks(ct, cls_sym.node);
+            let c_own = ct.own_token_texts(cls_sym.node).collect::<Vec<_>>();
             if c_own.contains(&"virtual") || c_own.contains(&"interface") {
                 err(n, format!("cannot instantiate abstract class '{}'", cls_sym.name));
             }
@@ -1153,7 +1133,7 @@ impl<'a> Ctx<'a> {
                 (sym, true)
             }
             MemberExpr => {
-                let own = own_toks(t, lhs);
+                let own = t.own_token_texts(lhs).collect::<Vec<_>>();
                 if own.len() != 2 || own[0] != "." {
                     return;
                 }
@@ -1208,7 +1188,7 @@ impl<'a> Ctx<'a> {
         if y.kind != SymKind::Variable {
             return ConstVarKind::None;
         }
-        let (t, parent) = (&self.trees[y.tree], &self.parents[y.tree]);
+        let (t, parent) = (&self.trees[y.tree], self.parents[y.tree]);
         let mut decl_node = None;
         let mut cur = Some(y.node);
         while let Some(a) = cur {
@@ -1216,11 +1196,11 @@ impl<'a> Ctx<'a> {
                 decl_node = Some(a);
             }
             if t.kind(a) == DataDecl {
-                if !own_toks(t, a).contains(&"const") {
+                if !t.own_token_texts(a).collect::<Vec<_>>().contains(&"const") {
                     return ConstVarKind::None;
                 }
                 if let Some(p) = up(parent, a).filter(|&p| t.kind(p) == ClassDecl) {
-                    let has_init = decl_node.is_some_and(|d| own_toks(t, d).contains(&"="));
+                    let has_init = decl_node.is_some_and(|d| t.own_token_texts(d).collect::<Vec<_>>().contains(&"="));
                     if has_init {
                         return ConstVarKind::Global;
                     }
@@ -1241,11 +1221,11 @@ impl<'a> Ctx<'a> {
         if y.kind != SymKind::Variable {
             return None;
         }
-        let (t, parent) = (&self.trees[y.tree], &self.parents[y.tree]);
+        let (t, parent) = (&self.trees[y.tree], self.parents[y.tree]);
         let mut cur = Some(y.node);
         while let Some(a) = cur {
             if t.kind(a) == DataDecl {
-                let own = own_toks(t, a);
+                let own = t.own_token_texts(a).collect::<Vec<_>>();
                 return Some(if own.contains(&"randc") {
                     "randc"
                 } else if own.contains(&"rand") {
@@ -1385,7 +1365,8 @@ impl<'a> Ctx<'a> {
             }
             SelectExpr => {
                 let kids: Vec<NodeId> = t.children(e).collect();
-                if kids.len() != 2 || !own_toks(t, e).iter().all(|x| matches!(*x, "[" | "]")) {
+                if kids.len() != 2 || !t.own_token_texts(e).collect::<Vec<_>>().iter().all(|x| matches!(*x, "[" | "]"))
+                {
                     return None;
                 }
                 (self.expr_type(ix, t, kids[0], parent)? == "string").then(|| "byte".to_string())
@@ -1400,7 +1381,7 @@ impl<'a> Ctx<'a> {
         match t.kind(e) {
             NameExpr => self.expr_type(ix, t, e, parent),
             MemberExpr => {
-                let own = own_toks(t, e);
+                let own = t.own_token_texts(e).collect::<Vec<_>>();
                 if own.len() != 2 || own[0] != "." {
                     return None;
                 }
@@ -1440,7 +1421,7 @@ impl<'a> Ctx<'a> {
         if !matches!(t.kind(decl), FunctionDecl | TaskDecl | MethodPrototype) {
             return None;
         }
-        if own_toks(t, decl).iter().any(|x| matches!(*x, "import" | "export")) {
+        if t.own_token_texts(decl).collect::<Vec<_>>().iter().any(|x| matches!(*x, "import" | "export")) {
             return None;
         }
         let Some(pl) = t.child(decl, PortList) else {
@@ -1457,7 +1438,8 @@ impl<'a> Ctx<'a> {
         let total = ports.len() as u32;
         let mut required = 0;
         for (i, p) in ports.iter().enumerate() {
-            let has_default = t.child(*p, Declarator).is_some_and(|d| own_toks(t, d).contains(&"="));
+            let has_default =
+                t.child(*p, Declarator).is_some_and(|d| t.own_token_texts(d).collect::<Vec<_>>().contains(&"="));
             if !has_default {
                 required = i as u32 + 1;
             }

@@ -10,7 +10,7 @@ A compilation unit is one primary file, a file named on the command line or in a
 
 - the tool version, the cache format version, and the linter build (the executable's size and modification time, so a rebuilt or upgraded binary never reuses old findings or fix text)
 - the registered rule set (id, severity, and whether the rule is whole-program)
-- preset, `--rule`, `--guideline`, `--experimental`, and `--engine`
+- preset, `--rule`, `--guideline`, and `--experimental`
 - defines, include directories, and the bytes of the project config, waiver file, baseline, command files, and Python rule sources
 - the bytes of the primary file, every file it transitively includes, and every file of every package it imports, including packages those packages import
 

@@ -1,5 +1,7 @@
 set(_SV_C_API_SOURCES
-  src/c_api.cpp
+  src/c_api_host.cpp
+  src/c_api_graph.cpp
+  src/c_api_tools.cpp
   src/arrow_export.cpp
 )
 

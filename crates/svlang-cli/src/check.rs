@@ -34,6 +34,8 @@ pub fn is_oracle_mode(args: &[String]) -> bool {
     })
 }
 
+/// Executes `svlang check` in oracle / gate inspection mode (`--dump`, `--cst`,
+/// `--symbols`, `--hier`, `--netlist`, `--dialect`, `--quiet`).
 pub fn run_oracle(raw_args: &[String]) -> ExitCode {
     let mut dialect = Dialect::Any;
     let (mut dump, mut quiet, mut symbols, mut types, mut values) = (false, false, false, false, false);

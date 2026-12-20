@@ -1,3 +1,10 @@
+/// @file
+/// @brief Internal entry points for unit-level and instance-level IEEE 1800-2023 semantic
+/// conformance checks.
+///
+/// Invariant: internal to `sv::sema`; implemented across
+/// `elab_conformance_{oop,dpi_scope,misc,warnings}.cpp`.
+
 #pragma once
 
 #include <functional>

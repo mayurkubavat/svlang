@@ -34,6 +34,31 @@ thread_local! {
 /// theirs from here when they [`enter`].
 static SETTINGS: Mutex<Vec<(usize, Arc<crate::session::Settings>)>> = Mutex::new(Vec::new());
 
+/// RAII guard for a [`begin`]/[`end`] lint generation so panics caught by
+/// `catch_unwind` never leak `SLOTS`/`SETTINGS` or leave `GEN`/`session::CURRENT` stuck.
+pub(crate) struct RunGuard {
+    gen: usize,
+}
+
+impl RunGuard {
+    /// Generation identifier for worker threads to pass to [`enter`].
+    pub(crate) fn gen(&self) -> usize {
+        self.gen
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        end(self.gen);
+    }
+}
+
+/// Starts a generation for one lint run under `settings`, returning an RAII
+/// [`RunGuard`] that drops its caches on exit or unwind.
+pub(crate) fn begin_guard(settings: Arc<crate::session::Settings>) -> RunGuard {
+    RunGuard { gen: begin(settings) }
+}
+
 /// Starts a generation for one lint run under `settings` and makes it this
 /// thread's.
 pub(crate) fn begin(settings: Arc<crate::session::Settings>) -> usize {
@@ -115,16 +140,21 @@ pub(crate) fn raw_lex(src: &str) -> Arc<Vec<svlang::lexer::Token>> {
 
 /// sv-semantic's semantic checks of the compile.
 pub(crate) fn sema_checks(c: &crate::syntax::Cst) -> Arc<svlang::semantic::SemaChecks> {
+    if current() == 0 {
+        return Arc::new(svlang::semantic::SemaChecks::new(c.all));
+    }
     get("sema_checks", c.compile_key(), || svlang::semantic::SemaChecks::new(c.all))
 }
 
 /// The compile's elaboration (from the `-top` modules).
 pub(crate) fn elaboration(c: &crate::syntax::Cst) -> Arc<svlang::semantic::Elaborated> {
+    if current() == 0 {
+        return Arc::new(svlang::semantic::elaborate_full(c.all, &crate::tops()));
+    }
     get("elaboration", c.compile_key(), || svlang::semantic::elaborate_full(c.all, &crate::tops()))
 }
 
 /// Cached token-trivia and preprocessor layout index for `c.tree`.
-#[allow(dead_code)]
 pub(crate) fn tree_layout(c: &crate::syntax::Cst) -> Arc<crate::support::layout::TreeLayout> {
     let key = (c.tree as *const svlang::syntax::Tree as usize, c.tree.tokens.len());
     if current() == 0 {
@@ -135,7 +165,7 @@ pub(crate) fn tree_layout(c: &crate::syntax::Cst) -> Arc<crate::support::layout:
 
 /// Word-level RTL netlist lowering per elaborated top module, cached once per compile.
 pub(crate) fn netlist_facts(c: &crate::syntax::Cst) -> Arc<Vec<(svlang::InstanceId, svlang::netlist::LowerOutcome)>> {
-    get("netlist_facts", c.compile_key(), || {
+    let build = || {
         let elab = elaboration(c);
         elab.design
             .tops
@@ -150,5 +180,55 @@ pub(crate) fn netlist_facts(c: &crate::syntax::Cst) -> Arc<Vec<(svlang::Instance
                 (tid, svlang::netlist::lower_design(c.all, &elab.design, &cfg))
             })
             .collect()
-    })
+    };
+    if current() == 0 {
+        return Arc::new(build());
+    }
+    get("netlist_facts", c.compile_key(), build)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_guard_cleans_up_on_panic() {
+        let settings = Arc::new(crate::session::Settings::default());
+        let recorded_gen = AtomicUsize::new(0);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let guard = begin_guard(settings);
+            let g = guard.gen();
+            recorded_gen.store(g, Ordering::Relaxed);
+            assert_eq!(current(), g);
+            let _ = get("test_key", (1, 2), || 42usize);
+            panic!("simulated rule panic");
+        }));
+        assert!(res.is_err());
+        assert_eq!(current(), 0);
+        let g = recorded_gen.load(Ordering::Relaxed);
+        assert_ne!(g, 0);
+        assert!(
+            !SETTINGS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(id, _)| *id == g),
+            "settings entry for panicked generation {g} was leaked"
+        );
+        assert!(
+            !SLOTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.keys().any(|k| k.3 == g)),
+            "cache slot for panicked generation {g} was leaked"
+        );
+    }
+
+    #[test]
+    fn gen_zero_bypasses_shared_caches() {
+        assert_eq!(current(), 0);
+        let comp = svlang::Compilation::from_source("m.sv", "module m; endmodule\n");
+        let trees = comp.trees();
+        let mut cst = crate::syntax::Cst::new(&trees[0], 0, svlang::semantic::Locator::default());
+        cst.all = trees;
+        let _ = sema_checks(&cst);
+        let _ = elaboration(&cst);
+        let _ = netlist_facts(&cst);
+        let has_gen_zero =
+            SLOTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.keys().any(|k| k.3 == 0));
+        assert!(!has_gen_zero, "GEN == 0 must not populate shared SLOTS");
+    }
 }

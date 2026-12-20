@@ -6,18 +6,13 @@ use std::path::{Path, PathBuf};
 
 use crate::index::SymKind;
 use crate::json::{obj, Json};
+use crate::proto::{location_json, range_json as range_coords};
 use crate::text::{path_to_uri, uri_to_path, LineIndex};
 use crate::workspace::Workspace;
 
+/// Returns `true` when `path` has a `.f`, `.F`, or `.vc` filelist extension.
 pub fn is_filelist_path(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "f" | "F" | "vc"))
-}
-
-fn range_coords(l0: u32, c0: u32, l1: u32, c1: u32) -> Json {
-    obj(vec![
-        ("start", obj(vec![("line", l0.into()), ("character", c0.into())])),
-        ("end", obj(vec![("line", l1.into()), ("character", c1.into())])),
-    ])
 }
 
 fn expand_filelist_token(raw: &str) -> Result<String, String> {
@@ -84,21 +79,10 @@ fn parse_filelist_spans(fl_path: &Path, text: &str) -> Vec<FilelistSpan> {
     for (line_idx, raw_line) in text.split_inclusive('\n').enumerate() {
         let ln = line_idx as u32;
         let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
-        let mut clean_end = line_no_nl.len();
-        if !in_block_comment {
-            if let Some(c) = line_no_nl.find("//") {
-                clean_end = clean_end.min(c);
-            }
-            if let Some(h) = line_no_nl.find('#') {
-                if h == 0 || line_no_nl.as_bytes()[h - 1].is_ascii_whitespace() {
-                    clean_end = clean_end.min(h);
-                }
-            }
-        }
-        let active = &line_no_nl[..clean_end];
 
-        // Tokenize whitespace/quotes while preserving byte offsets on the line.
-        let bytes = active.as_bytes();
+        // Tokenize comments, whitespace, and quotes in a single pass so `//` inside
+        // paths (`$REPO//rtl/top.sv`) and `/* comment // */ foo.sv` stay intact.
+        let bytes = line_no_nl.as_bytes();
         let mut i = 0usize;
         let mut toks: Vec<(usize, usize, String)> = Vec::new();
         while i < bytes.len() {
@@ -120,6 +104,9 @@ fn parse_filelist_spans(fl_path: &Path, text: &str) -> Vec<FilelistSpan> {
                 i += 2;
                 continue;
             }
+            if (i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/') || bytes[i] == b'#' {
+                break;
+            }
             let start = i;
             if bytes[i] == b'"' {
                 i += 1;
@@ -135,12 +122,15 @@ fn parse_filelist_spans(fl_path: &Path, text: &str) -> Vec<FilelistSpan> {
                 if i < bytes.len() {
                     i += 1;
                 }
-                toks.push((inner_s, inner_e, active[inner_s..inner_e].to_string()));
+                toks.push((inner_s, inner_e, line_no_nl[inner_s..inner_e].to_string()));
             } else {
                 while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        break;
+                    }
                     i += 1;
                 }
-                toks.push((start, i, active[start..i].to_string()));
+                toks.push((start, i, line_no_nl[start..i].to_string()));
             }
         }
 
@@ -392,10 +382,7 @@ pub fn filelist_definition(fl_path: &Path, text: &str, line: u32, col: u32) -> J
             if let Ok(resolved) = sp.resolved {
                 if resolved.is_file() {
                     let canon = resolved.canonicalize().unwrap_or(resolved);
-                    return Json::Arr(vec![obj(vec![
-                        ("uri", path_to_uri(&canon).into()),
-                        ("range", range_coords(0, 0, 0, 0)),
-                    ])]);
+                    return Json::Arr(vec![location_json(&path_to_uri(&canon), 0, 0, 0, 0)]);
                 }
             }
         }
@@ -704,4 +691,17 @@ pub fn code_lenses(ws: &Workspace, libraries: &[PathBuf], uri: &str) -> Json {
         }
     }
     Json::Arr(lenses)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filelist_preserves_double_slash_paths_and_block_comments_with_slashes() {
+        let text = "/* comment // still comment */ rtl/foo.sv\n./rtl//top.sv // trailing comment\n// full line comment\n# hash comment\n";
+        let spans = parse_filelist_spans(Path::new("/tmp/design.f"), text);
+        let raws: Vec<&str> = spans.iter().map(|s| s.raw.as_str()).collect();
+        assert_eq!(raws, vec!["rtl/foo.sv", "./rtl//top.sv"]);
+    }
 }

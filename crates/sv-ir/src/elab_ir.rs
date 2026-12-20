@@ -278,8 +278,7 @@ impl RtlType {
             RtlType::UnpackedArray { elem, dims } => {
                 let mut bits = elem.total_bits()?;
                 for &(l, r) in dims {
-                    let span = (l - r).unsigned_abs().checked_add(1)?;
-                    let cnt = u32::try_from(span).ok()?;
+                    let cnt = crate::cval::range_len_u32(l, r, crate::cval::MAX_BIT_WIDTH)?;
                     bits = bits.checked_mul(cnt).filter(|&b| b <= crate::cval::MAX_BIT_WIDTH)?;
                 }
                 Some(bits)
@@ -1896,4 +1895,18 @@ fn ensure_gen_scope<'a>(
         });
     }
     map.get_mut(gen_prefix).expect("inserted above")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn total_bits_handles_extreme_i128_range_without_overflow() {
+        let ty = RtlType::UnpackedArray {
+            elem: Box::new(RtlType::Integral { width: 8, signed: false, four_state: true }),
+            dims: vec![(i128::MAX, i128::MIN)],
+        };
+        assert_eq!(ty.total_bits(), None);
+    }
 }

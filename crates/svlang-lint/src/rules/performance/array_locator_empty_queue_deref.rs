@@ -1,5 +1,5 @@
 //! SVL-PRF-015 (ArrayLocatorEmptyQueueDeref): Disallows immediate element
-//! dereferencing on array locator methods (e.g., q.find()[0]).
+//! dereferencing on array locator methods (e.g., `q.find()[0]`).
 
 use crate::support::ast::{is_name, kids};
 use crate::syntax::Cst;

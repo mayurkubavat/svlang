@@ -1,6 +1,6 @@
 //! SVA-PRP-006 (ComplexInlineProperty): Flags assert/assume/cover property
 //! statements whose inline property uses more than max_temporal_ops (default 3)
-//! temporal operators (##, |->, |=>, [*], throughout, within, until, ...).
+//! temporal operators (`##`, `|->`, `|=>`, `[*]`, `throughout`, `within`, `until`, ...).
 
 use crate::support::trivia::is_library_tok;
 use crate::syntax::Cst;

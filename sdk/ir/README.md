@@ -1,6 +1,6 @@
 # `ir/` — Word-Level RTL Netlist IR & Compiled Knowledge Database
 
-Layer 1/2 intermediate representations and binary persistence for synthesis, formal verification, and simulation handoff. Both libraries compile with `-std=c++23 -fno-exceptions -fno-rtti` and zero third-party dependencies.
+Layer 1/2 intermediate representations and binary persistence for synthesis, formal verification, and simulation handoff. All four libraries compile with `-std=c++23 -fno-exceptions -fno-rtti` and zero third-party dependencies.
 
 ## Components
 

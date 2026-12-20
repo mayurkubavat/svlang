@@ -36,8 +36,10 @@
 //! );
 //! ```
 
+#![warn(missing_docs)]
+
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use sv_aiger as aiger;
 pub use sv_btor2 as btor2;
@@ -196,12 +198,12 @@ impl Driver {
         self
     }
 
-    /// Shorthand for [`Self::single_unit(true)`] (`-mfcu`, IEEE 1800-2023 §3.12.1).
+    /// Shorthand for [`Self::single_unit`] with `true` (`-mfcu`, IEEE 1800-2023 §3.12.1).
     pub fn mfcu(self) -> Self {
         self.single_unit(true)
     }
 
-    /// Shorthand for [`Self::separate_units(true)`] (`-sfcu`, IEEE 1800-2023 §3.12.1).
+    /// Shorthand for [`Self::separate_units`] with `true` (`-sfcu`, IEEE 1800-2023 §3.12.1).
     pub fn sfcu(self) -> Self {
         self.separate_units(true)
     }
@@ -332,7 +334,10 @@ impl Driver {
         for s in &list.sources {
             self.inputs.push(InputUnit::File(s.value.clone()));
         }
-        self.file_list = Some(list);
+        match &mut self.file_list {
+            Some(existing) => existing.extend(list),
+            None => self.file_list = Some(list),
+        }
         Ok(self.file_list.as_ref().expect("just assigned"))
     }
 
@@ -378,13 +383,7 @@ impl Driver {
                 })
                 .collect();
             for f in &paths {
-                if syntax::overlay::get(f).is_some() {
-                    continue;
-                }
-                let regular = std::fs::metadata(f).is_ok_and(|m| m.is_file());
-                if !regular || std::fs::File::open(f).is_err() {
-                    return Err(Error(format!("could not read the sources: {}", f.display())));
-                }
+                ensure_readable_file(f)?;
             }
             if self.single_unit {
                 vec![syntax::parse_unit(&paths, opts.clone())]
@@ -397,41 +396,14 @@ impl Driver {
             let mut pp = preprocessor::Preprocessor::new(opts.clone());
             let mut all = preprocessor::Output::default();
             for u in &self.inputs {
-                let mut out = match u {
+                let out = match u {
                     InputUnit::File(f) => {
-                        if syntax::overlay::get(f).is_none() {
-                            let regular = std::fs::metadata(f).is_ok_and(|m| m.is_file());
-                            if !regular || std::fs::File::open(f).is_err() {
-                                return Err(Error(format!("could not read the sources: {}", f.display())));
-                            }
-                        }
+                        ensure_readable_file(f)?;
                         pp.run_file(f)
                     }
                     InputUnit::Memory { name, text } => pp.run_source(text, name),
                 };
-                let base = all.tokens.len() as u32;
-                all.tokens.append(&mut out.tokens);
-                all.diagnostics.append(&mut out.diagnostics);
-                all.macro_uses.append(&mut out.macro_uses);
-                all.macro_defs.append(&mut out.macro_defs);
-                all.includes.append(&mut out.includes);
-                all.conditionals.append(&mut out.conditionals);
-                all.skipped.append(&mut out.skipped);
-                all.mains.append(&mut out.mains);
-                all.timescales.extend(out.timescales.into_iter().map(|(t, u)| (t + base, u)));
-                all.timescale_specs.extend(out.timescale_specs.into_iter().map(|(t, s)| (t + base, s)));
-                all.default_nettypes.extend(out.default_nettypes.into_iter().map(|(t, d)| (t + base, d)));
-                all.line_directives.extend(out.line_directives.into_iter().map(|(t, l, f, lv)| (t + base, l, f, lv)));
-                all.celldefines.extend(out.celldefines.into_iter().map(|(t, c)| (t + base, c)));
-                all.protected_regions.extend(out.protected_regions.into_iter().map(|mut r| {
-                    if r.token_start != u32::MAX {
-                        r.token_start += base;
-                        r.token_end += base;
-                    }
-                    r
-                }));
-                all.files = out.files;
-                all.sources = out.sources;
+                all.append(out);
             }
             vec![syntax::parse_output(all)]
         } else {
@@ -440,12 +412,7 @@ impl Driver {
             for u in &self.inputs {
                 match u {
                     InputUnit::File(f) => {
-                        if syntax::overlay::get(f).is_none() {
-                            let regular = std::fs::metadata(f).is_ok_and(|m| m.is_file());
-                            if !regular || std::fs::File::open(f).is_err() {
-                                return Err(Error(format!("could not read the sources: {}", f.display())));
-                            }
-                        }
+                        ensure_readable_file(f)?;
                         if self.separate_units {
                             let mut tr = syntax::parse_file(f, opts.clone());
                             tr.isolated_unit = true;
@@ -904,6 +871,18 @@ impl Compilation {
     }
 }
 
+/// Verifies that `f` either has an active in-memory overlay or is a readable regular file on disk.
+fn ensure_readable_file(f: &Path) -> Result<(), Error> {
+    if syntax::overlay::get(f).is_some() {
+        return Ok(());
+    }
+    let regular = std::fs::metadata(f).is_ok_and(|m| m.is_file());
+    if !regular || std::fs::File::open(f).is_err() {
+        return Err(Error(format!("could not read the sources: {}", f.display())));
+    }
+    Ok(())
+}
+
 fn starts_with_concurrent_directive(s: &str) -> bool {
     let body = match s.split_once(':') {
         Some((lbl, rest))
@@ -960,5 +939,37 @@ fn collect_syntax_diagnostics(ix: usize, t: &Tree, loc: &mut Locator, out: &mut 
             severity: Severity::Error,
             message,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn driver_add_args_preserves_earlier_file_list_entries() {
+        let dir = std::env::temp_dir().join(format!("svlang-add-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("lib1")).unwrap();
+        std::fs::create_dir_all(dir.join("lib2")).unwrap();
+        let a = dir.join("a.sv");
+        let b = dir.join("b.sv");
+        std::fs::write(&a, "module a; endmodule\n").unwrap();
+        std::fs::write(&b, "module b; endmodule\n").unwrap();
+
+        let mut drv = Driver::new();
+        drv.add_args(["-y", &dir.join("lib1").display().to_string(), "+define+FIRST=1", &a.display().to_string()])
+            .unwrap();
+        drv.add_args(["-y", &dir.join("lib2").display().to_string(), "+define+SECOND=2", &b.display().to_string()])
+            .unwrap();
+
+        let fl = drv.file_list().expect("merged file list");
+        assert_eq!(fl.sources.len(), 2);
+        assert_eq!(fl.library_dirs.len(), 2);
+        let defs = fl.effective_defines();
+        assert_eq!(defs.get("FIRST"), Some(&Some("1".to_string())));
+        assert_eq!(defs.get("SECOND"), Some(&Some("2".to_string())));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

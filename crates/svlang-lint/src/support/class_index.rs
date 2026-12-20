@@ -1,6 +1,9 @@
-//! A class index over one syntax tree, standing in for slang's class symbols
-//! (`swe::userClasses`, `classMethods`, `classRole`, `getOverride`), and the
-//! report-call helpers the class rules share.
+//! Per-tree class symbol index (`ClassIndex`) and UVM reporting helpers shared
+//! across OOP, methodology, and UVM lint rules.
+//!
+//! Indexes class inheritance chains, methods, properties, and override relations
+//! directly from a single [`crate::syntax::Cst`], alongside UVM report-scaffolding
+//! and report-guard recognition.
 
 use std::collections::HashMap;
 
@@ -580,44 +583,7 @@ pub(crate) fn strongest_report(c: &Cst, n: NodeId) -> Level {
     calls(c, n).into_iter().map(|x| report_level(c, x)).max().unwrap_or(Level::None)
 }
 
-pub(crate) fn is_report_query(n: &str) -> bool {
-    matches!(n, "uvm_report_enabled" | "get_report_verbosity_level" | "get_report_action" | "uvm_get_report_object")
-}
-
-/// `swe::isReportGuard`: an if whose condition only asks whether to report.
-pub(crate) fn is_report_guard(c: &Cst, n: NodeId) -> bool {
-    if c.kind(n) != IfStmt {
-        return false;
-    }
-    let (Some(cond), _, _) = if_parts(c, n) else {
-        return false;
-    };
-    if c.kind(cond) == MatchExpr {
-        return false;
-    }
-    let mut report = false;
-    let mut other = false;
-    for x in subtree(c, cond) {
-        let is_call = c.kind(x) == CallExpr
-            || (c.kind(x) == NameExpr
-                && c.toks(x).next().is_some_and(|t| c.text_of(t).starts_with('$'))
-                && !c.parent(x).is_some_and(|p| c.kind(p) == CallExpr));
-        if !is_call {
-            continue;
-        }
-        let name = if c.kind(x) == CallExpr {
-            call_name(c, x).unwrap_or("")
-        } else {
-            c.toks(x).next().map(|t| c.text_of(t)).unwrap_or("")
-        };
-        if is_report_query(name) {
-            report = true;
-        } else if !is_report_id_part(name) {
-            other = true;
-        }
-    }
-    report && !other
-}
+pub(crate) use crate::support::cst::is_report_guard;
 
 /// Calls that build a report's message id inside its guard (`ID_ =
 /// $sformatf("%m")` or `gfn = get_full_name()`, as OpenTitan's dv_fatal):

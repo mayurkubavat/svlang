@@ -20,6 +20,7 @@ use std::process::ExitCode;
 
 use svlang::netlist::{PropertyOptions, PropertyOutcome, ValueKind};
 use svlang::{Compilation, Diagnostic, DiagnosticStage, Driver, LowerConfig, LowerOutcome, Netlist, Severity};
+use svlang_lint::json::quote_str as json_string;
 
 const USAGE: &str = "\
 svlang: SystemVerilog (IEEE 1800-2023) compiler, linter, and language server
@@ -159,26 +160,6 @@ fn compile(o: &Opts) -> Result<Compilation, Usage> {
     let mut d = Driver::new();
     d.add_args(&o.compile_args).map_err(|e| Usage(e.to_string()))?;
     d.compile().map_err(|e| Usage(e.to_string()))
-}
-
-fn json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 fn diagnostics_json(diags: &[Diagnostic]) -> String {

@@ -24,6 +24,7 @@ const TT_FUNCTION: u32 = 8; // standalone/package/module function or task, syste
 const TT_METHOD: u32 = 9; // class method, constraint, covergroup, property, sequence
 const TT_MACRO: u32 = 10; // `define / `macro use
 
+/// Semantic token type legend advertised in `ServerCapabilities`.
 pub const TOKEN_TYPES: &[&str] = &[
     "namespace",
     "class",
@@ -44,6 +45,7 @@ const MOD_READONLY: u32 = 1 << 1;
 const MOD_STATIC: u32 = 1 << 2;
 const MOD_MODIFICATION: u32 = 1 << 3;
 
+/// Semantic token modifier legend advertised in `ServerCapabilities`.
 pub const TOKEN_MODIFIERS: &[&str] = &["declaration", "readonly", "static", "modification"];
 
 /// LSP `SemanticTokensOptions` capability advertisement.

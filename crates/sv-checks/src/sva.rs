@@ -31,7 +31,7 @@
 
 use crate::fx::{FxMap as HashMap, FxSet as HashSet};
 
-use sv_syntax::{Child, NodeId, SyntaxKind, Tree};
+use sv_syntax::{NodeId, SyntaxKind, Tree};
 use SyntaxKind::*;
 
 use crate::names::Diag;
@@ -67,23 +67,8 @@ struct AssertDecl {
     disable_iff: bool,
 }
 
-fn own_toks(t: &Tree, n: NodeId) -> Vec<&str> {
-    t.node(n)
-        .children
-        .iter()
-        .filter_map(|c| match c {
-            Child::Token(i) => Some(&*t.tokens[*i as usize].text),
-            Child::Node(_) => None,
-        })
-        .collect()
-}
-
 fn first_tok(t: &Tree, n: NodeId) -> &str {
     t.token_bounds(n).map_or("", |(f, _)| &*t.tokens[f as usize].text)
-}
-
-fn name_of(t: &Tree, n: NodeId) -> String {
-    t.child(n, Name).map(|c| t.bare_text(c)).unwrap_or_default()
 }
 
 /// The identifier a node is, when it is one token.
@@ -91,16 +76,6 @@ fn single_ident(t: &Tree, n: NodeId) -> Option<String> {
     let (a, b) = t.token_bounds(n)?;
     (a == b && matches!(t.tokens[a as usize].kind, sv_syntax::TokenKind::Identifier))
         .then(|| t.tokens[a as usize].text.to_string())
-}
-
-fn parents(t: &Tree) -> Vec<u32> {
-    let mut parent = vec![u32::MAX; t.nodes.len()];
-    for n in t.preorder() {
-        for c in t.children(n) {
-            parent[c.0 as usize] = n.0;
-        }
-    }
-    parent
 }
 
 fn descendants(t: &Tree, n: NodeId) -> Vec<NodeId> {
@@ -166,12 +141,18 @@ pub fn check(trees: &[Tree]) -> Vec<Diag> {
                     t.children(pl)
                         .filter(|&p| t.kind(p) == Port)
                         .filter_map(|p| t.child(p, Declarator))
-                        .map(|d| Formal { name: name_of(t, d), default: own_toks(t, d).contains(&"=") })
+                        .map(|d| Formal {
+                            name: t.decl_name(d).unwrap_or_default(),
+                            default: t.own_token_texts(d).collect::<Vec<_>>().contains(&"="),
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
             let disable_iff = t.child(n, PropertyExpr).is_some_and(|pe| t.child(pe, DisableIff).is_some());
-            decls.insert(name_of(t, n), AssertDecl { kind: k, tree: ix, node: n, formals, disable_iff });
+            decls.insert(
+                t.decl_name(n).unwrap_or_default(),
+                AssertDecl { kind: k, tree: ix, node: n, formals, disable_iff },
+            );
         }
     }
     decls.retain(|name, _| count.get(name) == Some(&1));
@@ -190,7 +171,7 @@ impl Ctx<'_> {
 
     fn tree(&mut self, ix: usize) {
         let t = &self.trees[ix];
-        let parent = parents(t);
+        let parent = t.parents();
         let up = |n: NodeId| (parent[n.0 as usize] != u32::MAX).then(|| NodeId(parent[n.0 as usize]));
         for n in t.preorder() {
             match t.kind(n) {
@@ -222,16 +203,21 @@ impl Ctx<'_> {
                 SequenceDecl | PropertyDecl => self.assertion_ports(ix, n),
                 CallExpr | NameExpr if self.in_property(t, n, &up) => self.instance(ix, n, &up),
                 Repetition => self.repetition(ix, n, &up),
-                SequenceExpr if matches!(own_toks(t, n).first().copied(), Some("s_always" | "eventually")) => {
+                SequenceExpr
+                    if matches!(
+                        t.own_token_texts(n).collect::<Vec<_>>().first().copied(),
+                        Some("s_always" | "eventually")
+                    ) =>
+                {
                     // IEEE 1800-2023 §16.12.11 (`s_always`) and §16.12.13 (weak `eventually`)
                     // both require a finite `constant_range` `[m:n]`: bare form and `$` are illegal.
-                    let kw = own_toks(t, n)[0].to_string();
+                    let kw = t.own_token_texts(n).collect::<Vec<_>>()[0].to_string();
                     match t.child(n, Repetition) {
                         None => {
                             self.err(ix, n, format!("'{kw}' requires a bounded constant range '[m:n]'"));
                         }
                         Some(rep) => {
-                            let rtoks = own_toks(t, rep);
+                            let rtoks = t.own_token_texts(rep).collect::<Vec<_>>();
                             if rtoks.contains(&"$") {
                                 self.err(ix, rep, format!("'{kw}' cannot have an unbounded range '$'"));
                             } else if !rtoks.contains(&":") {
@@ -240,7 +226,7 @@ impl Ctx<'_> {
                         }
                     }
                 }
-                SequenceExpr if first_tok(t, n) == "(" && own_toks(t, n).contains(&",") => {
+                SequenceExpr if first_tok(t, n) == "(" && t.own_token_texts(n).collect::<Vec<_>>().contains(&",") => {
                     // An event list in an argument: `s((e1, e2 iff c))`.
                     let mut a = up(n);
                     while let Some(p) = a.filter(|&p| matches!(t.kind(p), SequenceExpr | PropertyExpr)) {
@@ -251,11 +237,13 @@ impl Ctx<'_> {
                     }
                     for item in t.children(n).skip(1) {
                         let ok = match t.kind(item) {
-                            BinaryExpr => own_toks(t, item).iter().any(|x| {
+                            BinaryExpr => t.own_token_texts(item).collect::<Vec<_>>().iter().any(|x| {
                                 x.ends_with('=')
                                     && !matches!(*x, "==" | "!=" | "<=" | ">=" | "===" | "!==" | "==?" | "!=?")
                             }),
-                            PostfixExpr | PrefixExpr => own_toks(t, item).iter().any(|x| matches!(*x, "++" | "--")),
+                            PostfixExpr | PrefixExpr => {
+                                t.own_token_texts(item).collect::<Vec<_>>().iter().any(|x| matches!(*x, "++" | "--"))
+                            }
                             CallExpr => true,
                             _ => false,
                         };
@@ -398,7 +386,8 @@ impl Ctx<'_> {
         while let Some(p) = up(cur) {
             match t.kind(p) {
                 SequenceExpr | PropertyExpr
-                    if t.children(p).count() == 1 && own_toks(t, p).iter().all(|x| matches!(*x, "(" | ")")) =>
+                    if t.children(p).count() == 1
+                        && t.own_token_texts(p).collect::<Vec<_>>().iter().all(|x| matches!(*x, "(" | ")")) =>
                 {
                     cur = p
                 }
@@ -417,11 +406,11 @@ impl Ctx<'_> {
         let Some(&operand) = i.checked_sub(1).and_then(|j| kids.get(j)) else { return };
         let inner: Vec<NodeId> = t.children(operand).collect();
         let [inst] = inner[..] else { return };
-        if !own_toks(t, operand).is_empty() {
+        if !t.own_token_texts(operand).collect::<Vec<_>>().is_empty() {
             return;
         }
         let Some((_, d)) = self.target(t, inst) else { return };
-        let op = own_toks(t, n).get(1).copied().unwrap_or("");
+        let op = t.own_token_texts(n).collect::<Vec<_>>().get(1).copied().unwrap_or("");
         if d.kind == PropertyDecl {
             self.err(ix, n, "property instances cannot specify a repetition".into());
         } else if matches!(op, "->" | "=") {
@@ -502,7 +491,7 @@ impl Ctx<'_> {
         let t = &self.trees[ix];
         if let Some(pl) = t.child(n, Header).and_then(|h| t.child(h, PortList)).or_else(|| t.child(n, PortList)) {
             for p in t.children(pl).filter(|&c| t.kind(c) == Port) {
-                let own = own_toks(t, p);
+                let own = t.own_token_texts(p).collect::<Vec<_>>();
                 if own.contains(&"inout") || own.contains(&"ref") {
                     let d = if own.contains(&"inout") { "inout" } else { "ref" };
                     self.err(ix, p, format!("checker port direction cannot be '{d}'"));
@@ -518,9 +507,9 @@ impl Ctx<'_> {
         // Free checker variables.
         let mut free = HashSet::default();
         for d in descendants(t, n).into_iter().filter(|&c| t.kind(c) == DataDecl) {
-            if own_toks(t, d).contains(&"rand") {
+            if t.own_token_texts(d).collect::<Vec<_>>().contains(&"rand") {
                 for decl in t.children(d).filter(|&c| t.kind(c) == Declarator) {
-                    free.insert(name_of(t, decl));
+                    free.insert(t.decl_name(decl).unwrap_or_default());
                 }
             }
         }
@@ -547,7 +536,7 @@ impl Ctx<'_> {
                                 "procedural timing control statements in checkers can only use event controls".into(),
                             );
                         }
-                        if t.kind(s) == BinaryExpr && own_toks(t, s) == ["="] {
+                        if t.kind(s) == BinaryExpr && t.own_token_texts(s).collect::<Vec<_>>() == ["="] {
                             if let Some(l) = t.children(s).next().and_then(|l| single_ident(t, l)) {
                                 if free.contains(&l) {
                                     self.err(ix, s, "continuous assignments and blocking procedural assignments to free checker variables are not allowed".into());
@@ -632,12 +621,12 @@ impl Ctx<'_> {
         let mut formals = HashSet::default();
         if let Some(pl) = t.child(n, PortList) {
             for p in t.children(pl).filter(|&c| t.kind(c) == Port) {
-                let own = own_toks(t, p);
+                let own = t.own_token_texts(p).collect::<Vec<_>>();
                 if own.iter().any(|x| matches!(*x, "output" | "inout")) {
                     self.err(ix, p, "covergroups cannot have 'output' or 'inout' arguments".into());
                 }
                 if let Some(d) = t.child(p, Declarator) {
-                    formals.insert(name_of(t, d));
+                    formals.insert(t.decl_name(d).unwrap_or_default());
                 }
             }
         }
@@ -647,7 +636,10 @@ impl Ctx<'_> {
                     for e in t.children(c).filter(|&e| t.kind(e) == BinaryExpr) {
                         let Some(m) = t.children(e).next().filter(|&m| t.kind(m) == MemberExpr) else { continue };
                         let Some(base) = t.children(m).next().and_then(|b| single_ident(t, b)) else { continue };
-                        let Some(member) = own_toks(t, m).last().map(|s| s.to_string()) else { continue };
+                        let Some(member) = t.own_token_texts(m).collect::<Vec<_>>().last().map(|s| s.to_string())
+                        else {
+                            continue;
+                        };
                         let list = match base.as_str() {
                             "option" => OPTIONS,
                             "type_option" => TYPE_OPTIONS,
@@ -658,14 +650,18 @@ impl Ctx<'_> {
                         }
                     }
                 }
-                BinaryExpr if own_toks(t, c).iter().any(|x| crate::checks::is_assign_op(x)) => {
+                BinaryExpr
+                    if t.own_token_texts(c).collect::<Vec<_>>().iter().any(|x| crate::checks::is_assign_op(x)) =>
+                {
                     if let Some(l) = t.children(c).next().and_then(|l| single_ident(t, l)) {
                         if formals.contains(&l) {
                             self.err(ix, c, format!("cannot assign to read-only variable '{l}'"));
                         }
                     }
                 }
-                PostfixExpr | PrefixExpr if own_toks(t, c).iter().any(|x| matches!(*x, "++" | "--")) => {
+                PostfixExpr | PrefixExpr
+                    if t.own_token_texts(c).collect::<Vec<_>>().iter().any(|x| matches!(*x, "++" | "--")) =>
+                {
                     if let Some(l) = t.children(c).next().and_then(|l| single_ident(t, l)) {
                         if formals.contains(&l) {
                             self.err(ix, c, format!("cannot assign to read-only variable '{l}'"));

@@ -1,9 +1,8 @@
-//! UVM class roles, sequence bodies and the calls in them.
+//! UVM class role classification, sequence/component hierarchy queries, and
+//! routine body call inspection shared across UVM rules.
 //!
-//! slang's AST visits each statement and expression once per elaborated
-//! context; here a class's body is read once (its default specialization).
-//! An expression slang cannot bind drops the statement list around it from
-//! the AST, which syntax alone cannot see, so these ports assume clean code.
+//! Pairs [`svlang_model::Design`] class lineage with CST body walks over each
+//! class's default declaration.
 
 use std::collections::HashMap;
 
@@ -246,13 +245,12 @@ pub(crate) fn class_named<'a>(d: &'a Design, name: &str) -> Option<&'a Class> {
     d.classes().iter().find(|c| c.name == name && !c.is_parameterized).or_else(|| d.find_class(name))
 }
 
+pub(crate) use crate::support::cst::{int_value_str as int_value, string_value, unparen};
+
 /// An if statement: condition, then-branch and else-branch.
 pub(crate) fn if_parts(c: &Cst, n: NodeId) -> Option<(NodeId, NodeId, Option<NodeId>)> {
-    let items: Vec<NodeId> = c.items(n);
-    let cond = *items.first()?;
-    let then = *items.get(1)?;
-    let els = c.tree.child(n, ElseClause).and_then(|e| c.items(e).into_iter().next());
-    Some((cond, then, els))
+    let (cond, then, els) = crate::support::cst::if_parts(c, n);
+    Some((cond?, then?, els))
 }
 
 /// Statements a procedural block or routine holds in order.
@@ -311,46 +309,6 @@ pub(crate) fn is_name_chain(c: &Cst, n: NodeId) -> bool {
 pub(crate) fn args(c: &Cst, call: NodeId) -> Vec<Option<NodeId>> {
     let Some(list) = arg_list(c, call) else { return Vec::new() };
     params(c, list).into_iter().map(|a| a.and_then(|a| ordered_expr(c, a))).collect()
-}
-
-/// Strips parentheses (slang's conversions do not show in syntax).
-pub(crate) fn unparen(c: &Cst, mut n: NodeId) -> NodeId {
-    while c.kind(n) == ParenExpr {
-        match c.items(n).into_iter().next() {
-            Some(x) => n = x,
-            None => break,
-        }
-    }
-    n
-}
-
-/// The value of a string literal expression.
-pub(crate) fn string_value(c: &Cst, n: NodeId) -> Option<String> {
-    let n = unparen(c, n);
-    if c.kind(n) != Literal {
-        return None;
-    }
-    let toks = c.tree.token_range(n);
-    if toks.len() != 1 {
-        return None;
-    }
-    let t = c.text_of(toks[0]);
-    let inner = t.strip_prefix('"')?.strip_suffix('"')?;
-    let mut out = String::new();
-    let mut it = inner.chars();
-    while let Some(ch) = it.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match it.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some(x) => out.push(x),
-            None => {}
-        }
-    }
-    Some(out)
 }
 
 /// Declared names of a routine: ports and locals, with their types as written.
@@ -558,24 +516,6 @@ pub(crate) fn assign_parts(c: &Cst, n: NodeId) -> Option<(NodeId, NodeId)> {
     }
     let mut it = c.tree.children(n);
     Some((it.next()?, it.next()?))
-}
-
-/// An integer literal's value, when it has no x or z bits.
-pub(crate) fn int_value(text: &str) -> Option<u128> {
-    let t: String = text.chars().filter(|c| *c != '_' && !c.is_whitespace()).collect();
-    if let Some(q) = t.find('\'') {
-        let rest = &t[q + 1..];
-        let rest = rest.trim_start_matches(['s', 'S']);
-        let (radix, digits) = match rest.chars().next()? {
-            'd' | 'D' => (10, &rest[1..]),
-            'h' | 'H' => (16, &rest[1..]),
-            'b' | 'B' => (2, &rest[1..]),
-            'o' | 'O' => (8, &rest[1..]),
-            _ => return None,
-        };
-        return u128::from_str_radix(digits, radix).ok();
-    }
-    t.parse().ok()
 }
 
 pub(crate) fn unused(

@@ -16,6 +16,8 @@
 //! caller's directory when a nested `-f`/`-F` file list ends. Absolute paths
 //! are kept as written.
 
+#![warn(missing_docs)]
+
 pub mod owners;
 
 use std::collections::BTreeMap;
@@ -89,9 +91,6 @@ pub struct UvmRequest {
     pub home_or_version: Option<String>,
 }
 
-/// Everything a set of compile options names, sorted by what it is. Built by
-/// [`FileList::read`] or [`FileList::read_args`]; nothing is lost, so the
-/// list can be written back out.
 /// IEEE 1800-2023 §3.12.1 compilation-unit grouping mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompilationUnitMode {
@@ -101,6 +100,18 @@ pub enum CompilationUnitMode {
     SingleFile,
 }
 
+/// Chronological macro define/undefine operation recorded while parsing a file list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefineOp {
+    /// Index into [`FileList::defines`].
+    Define(usize),
+    /// Index into [`FileList::undefines`].
+    Undefine(usize),
+}
+
+/// Everything a set of compile options names, sorted by what it is. Built by
+/// [`FileList::read`] or [`FileList::read_args`]; nothing is lost, so the
+/// list can be written back out.
 #[derive(Clone, Debug, Default)]
 pub struct FileList {
     /// SystemVerilog and Verilog sources, in order.
@@ -141,6 +152,9 @@ pub struct FileList {
     pub lists: Vec<PathBuf>,
     /// Every problem found, in order.
     pub diagnostics: Vec<Diagnostic>,
+    /// Chronological sequence of define and undefine operations so
+    /// [`Self::effective_defines`] respects `+undefine+FOO +define+FOO=2`.
+    define_ops: Vec<DefineOp>,
 }
 
 /// Options that take the next token as their value and mean nothing to a
@@ -163,7 +177,6 @@ const SKIP_WITH_VALUE: &[&str] = &[
     "-do",
     "-gui_config",
     "-assert",
-    "-covoverwrite",
     "-covfile",
     "-covtest",
     "-covworkdir",
@@ -387,6 +400,18 @@ impl Reader<'_> {
         }
     }
 
+    fn push_define(&mut self, value: (String, Option<String>), origin: Origin) {
+        let idx = self.out.defines.len();
+        self.out.defines.push(Item { value, origin });
+        self.out.define_ops.push(DefineOp::Define(idx));
+    }
+
+    fn push_undefine(&mut self, value: String, origin: Origin) {
+        let idx = self.out.undefines.len();
+        self.out.undefines.push(Item { value, origin });
+        self.out.define_ops.push(DefineOp::Undefine(idx));
+    }
+
     fn push_libext(&mut self, ext: &str) {
         if !ext.is_empty() && !self.out.library_exts.iter().any(|e| e == ext) {
             self.out.library_exts.push(ext.to_string());
@@ -489,21 +514,21 @@ impl Reader<'_> {
                 self.out.include_dirs.push(item(p));
             } else if let Some(defs) = plus_values(&tok, "+define+") {
                 for d in defs {
-                    self.out.defines.push(Item { value: split_define(d), origin: origin.clone() });
+                    self.push_define(split_define(d), origin.clone());
                 }
             } else if (xcelium && tok == "-define") || tok == "-D" {
                 if let Some(v) = value(&mut i, self) {
-                    self.out.defines.push(Item { value: split_define(&v), origin: origin.clone() });
+                    self.push_define(split_define(&v), origin.clone());
                 }
             } else if let Some(rest) = tok.strip_prefix("-D").filter(|r| !r.is_empty()) {
-                self.out.defines.push(Item { value: split_define(rest), origin: origin.clone() });
+                self.push_define(split_define(rest), origin.clone());
             } else if let Some(names) = plus_values(&tok, "+undefine+") {
                 for n in names {
-                    self.out.undefines.push(Item { value: n.to_string(), origin: origin.clone() });
+                    self.push_undefine(n.to_string(), origin.clone());
                 }
             } else if xcelium && tok == "-undefine" {
                 if let Some(v) = value(&mut i, self) {
-                    self.out.undefines.push(Item { value: v, origin: origin.clone() });
+                    self.push_undefine(v, origin.clone());
                 }
             } else if tok == "-y" {
                 if let Some(v) = value(&mut i, self) {
@@ -664,16 +689,80 @@ impl FileList {
         out
     }
 
-    /// The defines after `+undefine+` and redefinition: last value wins.
+    /// The defines after `+undefine+` and redefinition in chronological order:
+    /// the last define or undefine for a given macro name wins.
     pub fn effective_defines(&self) -> BTreeMap<String, Option<String>> {
         let mut m = BTreeMap::new();
-        for d in &self.defines {
+        let mut max_def = 0usize;
+        let mut max_undef = 0usize;
+        for &op in &self.define_ops {
+            match op {
+                DefineOp::Define(idx) => {
+                    if let Some(d) = self.defines.get(idx) {
+                        m.insert(d.value.0.clone(), d.value.1.clone());
+                    }
+                    max_def = max_def.max(idx + 1);
+                }
+                DefineOp::Undefine(idx) => {
+                    if let Some(u) = self.undefines.get(idx) {
+                        m.remove(&u.value);
+                    }
+                    max_undef = max_undef.max(idx + 1);
+                }
+            }
+        }
+        // Apply any defines/undefines pushed directly onto the public vectors
+        // outside `FileList::read_args`.
+        for d in self.defines.iter().skip(max_def) {
             m.insert(d.value.0.clone(), d.value.1.clone());
         }
-        for u in &self.undefines {
+        for u in self.undefines.iter().skip(max_undef) {
             m.remove(&u.value);
         }
         m
+    }
+
+    /// Merges `other` into `self`, preserving chronological ordering for all
+    /// lists, define/undefine operations, and last-wins scalar options.
+    pub fn extend(&mut self, other: FileList) {
+        let def_base = self.defines.len();
+        let undef_base = self.undefines.len();
+        self.sources.extend(other.sources);
+        self.foreign.extend(other.foreign);
+        self.include_dirs.extend(other.include_dirs);
+        self.defines.extend(other.defines);
+        self.undefines.extend(other.undefines);
+        for op in other.define_ops {
+            match op {
+                DefineOp::Define(i) => self.define_ops.push(DefineOp::Define(def_base + i)),
+                DefineOp::Undefine(i) => self.define_ops.push(DefineOp::Undefine(undef_base + i)),
+            }
+        }
+        self.library_dirs.extend(other.library_dirs);
+        self.library_files.extend(other.library_files);
+        for ext in other.library_exts {
+            if !self.library_exts.iter().any(|e| e == &ext) {
+                self.library_exts.push(ext);
+            }
+        }
+        self.libmaps.extend(other.libmaps);
+        self.top.extend(other.top);
+        self.param_overrides.extend(other.param_overrides);
+        if other.timescale.is_some() {
+            self.timescale = other.timescale;
+        }
+        if other.compilation_unit.is_some() {
+            self.compilation_unit = other.compilation_unit;
+        }
+        if other.uvm.requested {
+            self.uvm.requested = true;
+        }
+        if other.uvm.home_or_version.is_some() {
+            self.uvm.home_or_version = other.uvm.home_or_version;
+        }
+        self.ignored.extend(other.ignored);
+        self.lists.extend(other.lists);
+        self.diagnostics.extend(other.diagnostics);
     }
 
     /// Effective defines formatted as `NAME` or `NAME=VALUE` strings, ready
@@ -696,9 +785,10 @@ impl FileList {
     /// Serializes the resolved front-end compile arguments in normalized flag form.
     ///
     /// Emits `+incdir+<dir>`, `+define+<name>[=<val>]` from [`Self::effective_defines`],
-    /// `-y <dir>`, `-v <file>`, `+libext+<exts>`, `--top <name>`, `-G <name>=<val>`,
-    /// `--timescale <ts>`, and each path in [`Self::sources`]. Simulator-only flags in
-    /// [`Self::ignored`], foreign inputs in [`Self::foreign`], and [`Self::uvm`] are omitted.
+    /// `-y <dir>`, `-v <file>`, `+libext+<exts>`, `-libmap <file>`, `--top <name>`,
+    /// `-G <name>=<val>`, `--timescale <ts>`, `-mfcu`/`-sfcu`, and each path in
+    /// [`Self::sources`]. Simulator-only flags in [`Self::ignored`], foreign inputs
+    /// in [`Self::foreign`], and [`Self::uvm`] are omitted.
     pub fn to_compile_args(&self) -> Vec<String> {
         let mut a = Vec::new();
         for d in &self.include_dirs {
@@ -736,6 +826,12 @@ impl FileList {
         if let Some(ts) = &self.timescale {
             a.push("--timescale".into());
             a.push(ts.value.clone());
+        }
+        if let Some(cu) = self.compilation_unit {
+            a.push(match cu {
+                CompilationUnitMode::MultiFile => "-mfcu".into(),
+                CompilationUnitMode::SingleFile => "-sfcu".into(),
+            });
         }
         for s in &self.sources {
             a.push(s.value.display().to_string());
@@ -1058,5 +1154,41 @@ mod tests {
         assert!(!rel.has_errors(), "{:?}", rel.diagnostics);
         assert_eq!(rel.source_paths(), vec![root.join("sub/sub_dut.sv")]);
         assert_eq!(rel.timescale_value(), Some("1ns/10ps"));
+    }
+
+    #[test]
+    fn covoverwrite_does_not_swallow_following_source() {
+        let d = tmp("covoverwrite");
+        let root = &d.0;
+        touch(&root.join("dut.sv"));
+        let fl = FileList::read_args(["-covoverwrite", "dut.sv"], root, Dialect::Any, &ProcessEnv);
+        assert!(!fl.has_errors(), "{:?}", fl.diagnostics);
+        assert_eq!(fl.source_paths(), vec![root.join("dut.sv")]);
+        assert_eq!(fl.ignored.iter().map(|i| i.value.as_str()).collect::<Vec<_>>(), ["-covoverwrite"]);
+    }
+
+    #[test]
+    fn effective_defines_preserves_chronological_order() {
+        let d = tmp("define-order");
+        let fl = FileList::read_args(
+            ["+define+FOO=1", "+undefine+FOO", "+define+FOO=2", "+define+BAR=3", "+undefine+BAR"],
+            &d.0,
+            Dialect::Any,
+            &ProcessEnv,
+        );
+        let defs = fl.effective_defines();
+        assert_eq!(defs.get("FOO"), Some(&Some("2".to_string())));
+        assert!(!defs.contains_key("BAR"));
+    }
+
+    #[test]
+    fn to_compile_args_emits_compilation_unit_mode() {
+        let d = tmp("cu-roundtrip");
+        let root = &d.0;
+        touch(&root.join("a.sv"));
+        let mf = FileList::read_args(["-mfcu", "a.sv"], root, Dialect::Any, &ProcessEnv);
+        assert!(mf.to_compile_args().contains(&"-mfcu".to_string()));
+        let sf = FileList::read_args(["-sfcu", "a.sv"], root, Dialect::Any, &ProcessEnv);
+        assert!(sf.to_compile_args().contains(&"-sfcu".to_string()));
     }
 }

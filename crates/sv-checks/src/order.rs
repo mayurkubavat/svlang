@@ -90,7 +90,7 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
 struct Order<'a> {
     ix: usize,
     t: &'a Tree,
-    parent: Vec<u32>,
+    parent: &'a [u32],
     decls: HashMap<(NodeId, String), Vec<Decl>>,
     imports: bool,
     in_package: &'a crate::fx::FxSet<&'a str>,
@@ -100,17 +100,6 @@ fn pos(t: &Tree, n: NodeId) -> Option<u32> {
     t.token_bounds(n).map(|(a, _)| a)
 }
 
-fn own_toks(t: &Tree, n: NodeId) -> Vec<&str> {
-    t.node(n)
-        .children
-        .iter()
-        .filter_map(|c| match c {
-            Child::Token(i) => Some(&*t.tokens[*i as usize].text),
-            Child::Node(_) => None,
-        })
-        .collect()
-}
-
 fn is_ident(s: &str) -> bool {
     s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
@@ -118,13 +107,7 @@ fn is_ident(s: &str) -> bool {
 
 impl<'a> Order<'a> {
     fn new(ix: usize, t: &'a Tree, scopes: &Scopes, in_package: &'a crate::fx::FxSet<&'a str>) -> Self {
-        let mut parent = vec![u32::MAX; t.nodes.len()];
-        for n in t.preorder() {
-            for c in t.children(n) {
-                parent[c.0 as usize] = n.0;
-            }
-        }
-        let mut o = Order { ix, t, parent, decls: HashMap::default(), imports: false, in_package };
+        let mut o = Order { ix, t, parent: t.parents(), decls: HashMap::default(), imports: false, in_package };
         for s in scopes.symbols.iter().filter(|s| s.tree == ix) {
             let Some(p) = pos(t, s.node) else { continue };
             let checked = matches!(
@@ -154,8 +137,10 @@ impl<'a> Order<'a> {
                 },
                 // Anything else a name declares (forward typedefs, genvars).
                 Name => (t.bare_text(n), n),
-                LoopStmt if own_toks(t, n).first() == Some(&"foreach") => {
-                    for v in own_toks(t, n).into_iter().filter(|s| is_ident(s) && *s != "foreach") {
+                LoopStmt if t.own_token_texts(n).collect::<Vec<_>>().first() == Some(&"foreach") => {
+                    for v in
+                        t.own_token_texts(n).collect::<Vec<_>>().into_iter().filter(|s| is_ident(s) && *s != "foreach")
+                    {
                         o.decls.entry((n, v.to_string())).or_default().push(Decl {
                             pos: 0,
                             checked: false,
@@ -197,7 +182,7 @@ impl<'a> Order<'a> {
             if SKIP.contains(&k) {
                 return true;
             }
-            if k == ParamDecl && own_toks(t, a).first() == Some(&"defparam") {
+            if k == ParamDecl && t.own_token_texts(a).collect::<Vec<_>>().first() == Some(&"defparam") {
                 return true;
             }
             // A method defined outside its class.
@@ -245,7 +230,7 @@ impl<'a> Order<'a> {
                 }
                 // `.name` connection.
                 Arg => {
-                    let tk = own_toks(t, n);
+                    let tk = t.own_token_texts(n).collect::<Vec<_>>();
                     if tk.len() != 2
                         || tk[0] != "."
                         || !self.up(n).is_some_and(|p| self.up(p).is_some_and(|i| t.kind(i) == Instance))

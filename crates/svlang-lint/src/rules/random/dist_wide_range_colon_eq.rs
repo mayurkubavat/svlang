@@ -1,4 +1,4 @@
-//! SVL-RND-024 (DistWideRangeColonEq): Flags '[lo:hi] := w' in a dist when the
+//! SVL-RND-024 (DistWideRangeColonEq): Flags `[lo:hi] := w` in a dist when the
 //! range holds more than max_range_values (default 16) values and the dist also
 //! has items of another size. ':=' applies the weight to each value, which is
 //! rarely what the author meant; ':/' shares it.

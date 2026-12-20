@@ -1,3 +1,8 @@
+/// @file
+/// @brief Durable `2026-07-28` MCP `io.modelcontextprotocol/tasks` task registry and JSON renderer.
+///
+/// Invariant: thread-safe task state transitions with opaque high-entropy task IDs.
+
 #include "sv/mcp/task_store.hpp"
 
 #include <algorithm>
@@ -13,6 +18,7 @@
 #include <vector>
 
 #include "sv/base/format.hpp"
+#include "sv/base/json.hpp"
 
 namespace sv::mcp {
 
@@ -26,45 +32,7 @@ constexpr uint64_t SplitMix64(uint64_t x) noexcept {
 }
 
 std::string EscapeJsonString(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8);
-  out.push_back('"');
-  for (const char ch : s) {
-    const auto u = static_cast<unsigned char>(ch);
-    switch (ch) {
-      case '"':
-        out.append("\\\"");
-        break;
-      case '\\':
-        out.append("\\\\");
-        break;
-      case '\b':
-        out.append("\\b");
-        break;
-      case '\f':
-        out.append("\\f");
-        break;
-      case '\n':
-        out.append("\\n");
-        break;
-      case '\r':
-        out.append("\\r");
-        break;
-      case '\t':
-        out.append("\\t");
-        break;
-      default:
-        if (u < 0x20u) {
-          out.append("\\u00");
-          out.append(sv::FormatHex2(u));
-        } else {
-          out.push_back(ch);
-        }
-        break;
-    }
-  }
-  out.push_back('"');
-  return out;
+  return sv::base::EscapeJson(s);
 }
 
 bool LooksLikeJsonValue(std::string_view s) noexcept {

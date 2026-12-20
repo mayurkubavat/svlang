@@ -37,6 +37,24 @@ When a target or type cannot be resolved statically (e.g., a type parameter, a
 call chain, or an uncompiled declaration), these rules fall back gracefully to
 handle-naming heuristics.
 
+## 4-state/2-state RTL data & `casez` rules
+
+| Rule | Name | Severity | Profile | What it flags |
+|---|---|---|---|---|
+| `RTL-DAT-007` | FourStateToTwoStateAssign | WARNING | soundness | Synthesizable RTL assignments and module port connections that assign a 4-state signal or expression to a 2-state target (`bit`, `int`, `byte`, `shortint`, `longint`), silently converting unknown `X`/`Z` bits to `0`. |
+| `RTL-DAT-008` | CasezVariableItem | WARNING | soundness | `casez` statements with non-constant case-item expressions, where any `z` bit in a dynamic case item acts as a don't-care wildcard and silently matches unintended branches (IEEE 1800 §12.5.1). |
+| `RTL-DAT-009` | TwoStateRtlPort | WARNING | soundness | Synthesizable RTL module ports declared with 2-state integral types (`bit`, `int`, `byte`, `shortint`, `longint`), which silently coerce unknown `X`/`Z` values to `0` at module boundaries. |
+
+## Pre-FPV formal-readiness rules (`--preset formal-ready`)
+
+| Rule | Name | Severity | Profile | What it flags |
+|---|---|---|---|---|
+| `SVA-FPV-001` | AssumeOnOutputOrState | WARNING | advisory | Formal `assume` statements constraining module output ports or internal sequential state rather than primary inputs, which can silently mask reachable DUT bugs. |
+| `SVA-FPV-002` | ResetlessFlopFeedsControl | WARNING | advisory | Reset-less sequential flip-flops whose outputs feed 1-bit control/handshake ports, memory write-enables, or mux selectors in modules with reset logic. |
+| `SVA-FPV-003` | FormalAssertMissingDisableIff | INFO | advisory | Concurrent `assert` and `cover` properties without `disable iff` (and no `default disable iff`) inside elaborated modules that use reset. |
+| `SVA-FPV-004` | UnboxedWideArithOrMemory | INFO | advisory | Wide variable-by-variable multipliers/dividers (`>= min_arith_width`, default 16 bits) and large memories (`>= min_mem_words`, default 256 words) in formal-checked modules that should be black-boxed (`--black-box` / `--cut`). |
+| `SVA-FPV-005` | ConstantOrContradictoryAssume | ERROR | soundness | Constant-false, tautological constant-true, or pairwise-contradictory formal `assume` statements that render the formal environment vacuous or redundant. |
+
 ## Cross-routine objection pairing
 
 `UVM-OBJ-001`, `UVM-OBJ-003`, and `UVM-PHS-006` are answered from one shared

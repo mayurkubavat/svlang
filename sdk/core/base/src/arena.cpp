@@ -1,3 +1,9 @@
+/// @file
+/// @brief Bump-pointer chunked `Arena` allocator implementation (`-fno-exceptions`).
+///
+/// Invariant: chunks are never relocated, so previously handed-out pointers stay valid until arena
+/// destruction.
+
 #include "sv/base/arena.hpp"
 
 #include <algorithm>

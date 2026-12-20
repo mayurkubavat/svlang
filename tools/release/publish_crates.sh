@@ -103,7 +103,9 @@ for name in sorted(want):
     # Cargo.toml; their `version` must follow workspace.package.version.
     for d in p["dependencies"]:
         if d.get("path") and d["req"] != "^" + sys.argv[1]:
-            missing.append(f"{name} depends on {d["name"]} {d['req']}, not {sys.argv[1]}")
+            dep_name = d["name"]
+            dep_req = d["req"]
+            missing.append(f"{name} depends on {dep_name} {dep_req}, not {sys.argv[1]}")
 if missing:
     sys.exit("FAIL: " + "; ".join(missing))
 print(f"cargo metadata: all {len(want)} publishable crates have description, license, repository, readme, publish enabled, and internal dependencies at {sys.argv[1]}")

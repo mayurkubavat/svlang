@@ -1,16 +1,15 @@
-// =============================================================================
-// sv/views/artifact_cache.hpp — DICE-Style Content-Addressed Artifact Cache
-// =============================================================================
-//
-// Thread-safe in-memory content-addressed store (CAS) with strict byte-budget
-// LRU eviction for incremental analysis, elaboration, and view artifacts:
-//
-//   * `ArtifactKey`: deterministic 64-bit FNV-1a composite key over
-//     `(source_tree_hash, dep_files_hash, tool_id, options_hash)`.
-//   * `ArtifactCache`: `std::mutex`-protected LRU cache supporting `Put`, `Get`,
-//     `Contains`, `Clear`, and `Stats` (`hits`, `misses`, `evictions`,
-//     `bytes_stored`, `entry_count`).
-// =============================================================================
+/// @file
+/// @brief DICE-Style Content-Addressed Artifact Cache
+///
+///
+/// Thread-safe in-memory content-addressed store (CAS) with strict byte-budget
+/// LRU eviction for incremental analysis, elaboration, and view artifacts:
+///
+///   * `ArtifactKey`: deterministic 64-bit FNV-1a composite key over
+///     `(source_tree_hash, dep_files_hash, tool_id, options_hash)`.
+///   * `ArtifactCache`: `std::mutex`-protected LRU cache supporting `Put`, `Get`,
+///     `Contains`, `Clear`, and `Stats` (`hits`, `misses`, `evictions`,
+///     `bytes_stored`, `entry_count`).
 
 #pragma once
 
@@ -27,19 +26,25 @@ namespace sv::views {
 
 /// Composite content-addressed key identifying a cached build/analysis artifact.
 struct ArtifactKey {
+  /// Content-addressed hash of the input source tree.
   uint64_t source_tree_hash = 0;
+  /// Dep files hash.
   uint64_t dep_files_hash = 0;
+  /// Tool id.
   std::string tool_id;
+  /// Options hash.
   uint64_t options_hash = 0;
 
   /// Computes a deterministic 64-bit FNV-1a digest over all key fields.
   [[nodiscard]] uint64_t ComputeDigest() const noexcept;
 
+  /// Equality comparison operator.
   bool operator==(const ArtifactKey&) const noexcept = default;
 };
 
 /// Hash functor for `ArtifactKey` backed by `ArtifactKey::ComputeDigest()`.
 struct ArtifactKeyHash {
+  /// Overloaded `` operator.
   size_t operator()(const ArtifactKey& key) const noexcept {
     return static_cast<size_t>(key.ComputeDigest());
   }
@@ -47,16 +52,22 @@ struct ArtifactKeyHash {
 
 /// Snapshot of cache hit/miss/eviction and byte-accounting metrics.
 struct CacheStats {
+  /// Hits.
   uint64_t hits = 0;
+  /// Misses.
   uint64_t misses = 0;
+  /// Evictions.
   uint64_t evictions = 0;
+  /// Bytes stored.
   size_t bytes_stored = 0;
+  /// Entry count.
   size_t entry_count = 0;
 };
 
 /// Thread-safe DICE-style in-memory CAS with strict `max_bytes` LRU eviction.
 class ArtifactCache {
  public:
+  /// Constructs a `ArtifactCache` instance.
   explicit ArtifactCache(size_t max_bytes = size_t{64u} * 1024u * 1024u);
 
   /// Inserts or replaces `payload` under `key`, evicting LRU entries as needed.

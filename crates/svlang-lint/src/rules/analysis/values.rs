@@ -127,7 +127,7 @@ pub(crate) fn const_int(c: &Cst, n: NodeId) -> Option<i128> {
 }
 
 /// The values a declared integral type holds, from its `DataType` node:
-/// `bit [3:0]` is [0:15], `int` [-2^31:2^31-1]. None for any other type.
+/// `bit [3:0]` is `[0:15]`, `int` `[-2^31:2^31-1]`. None for any other type.
 pub(crate) fn type_range(c: &Cst, dt: NodeId) -> Option<(Set, u32)> {
     let toks: Vec<&str> = c.toks(dt).map(|t| c.text_of(t)).collect();
     let (mut w, mut signed) = match *toks.first()? {

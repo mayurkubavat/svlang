@@ -8,6 +8,17 @@ use sv_semantic::{CVal, Loc};
 
 use crate::ir::{FreeKind, MemId, NetOp, Netlist, State, StateId, UndrivenSlice, ValueId, ValueKind, ValueNode};
 
+/// Specification for allocating a new sequential [`State`] plus its [`ValueKind::StateOut`] node.
+pub(crate) struct StateSpec {
+    pub(crate) name: String,
+    pub(crate) width: u32,
+    pub(crate) signed: bool,
+    pub(crate) four_state: bool,
+    pub(crate) clock: Option<crate::ir::ClockSpec>,
+    pub(crate) init: Option<CVal>,
+    pub(crate) loc: Loc,
+}
+
 /// Strategy for abstracting an unpacked-array [`crate::Memory`] in formal verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MemoryAbstractMode {
@@ -263,33 +274,33 @@ impl Netlist {
                     .max(target_mem.writes.iter().map(|wp| self.value(wp.addr).width).max().unwrap_or(1));
                 let mut slot_ids = Vec::with_capacity(tracked_slots);
                 for slot in 0..tracked_slots {
-                    let v_out = self.alloc_state_out(
-                        format!("{}._abs_slot{slot}_valid", target_mem.name),
-                        1,
-                        false,
-                        false,
-                        Some(clk),
-                        Some(CVal::new(1, false, 0)),
-                        target_mem.loc,
-                    );
-                    let a_out = self.alloc_state_out(
-                        format!("{}._abs_slot{slot}_addr", target_mem.name),
-                        req_addr_w,
-                        false,
-                        false,
-                        Some(clk),
-                        Some(CVal::new(req_addr_w, false, 0)),
-                        target_mem.loc,
-                    );
-                    let d_out = self.alloc_state_out(
-                        format!("{}._abs_slot{slot}_data", target_mem.name),
-                        target_mem.width,
-                        target_mem.signed,
-                        target_mem.four_state,
-                        Some(clk),
-                        None,
-                        target_mem.loc,
-                    );
+                    let v_out = self.alloc_state_out(StateSpec {
+                        name: format!("{}._abs_slot{slot}_valid", target_mem.name),
+                        width: 1,
+                        signed: false,
+                        four_state: false,
+                        clock: Some(clk),
+                        init: Some(CVal::new(1, false, 0)),
+                        loc: target_mem.loc,
+                    });
+                    let a_out = self.alloc_state_out(StateSpec {
+                        name: format!("{}._abs_slot{slot}_addr", target_mem.name),
+                        width: req_addr_w,
+                        signed: false,
+                        four_state: false,
+                        clock: Some(clk),
+                        init: Some(CVal::new(req_addr_w, false, 0)),
+                        loc: target_mem.loc,
+                    });
+                    let d_out = self.alloc_state_out(StateSpec {
+                        name: format!("{}._abs_slot{slot}_data", target_mem.name),
+                        width: target_mem.width,
+                        signed: target_mem.signed,
+                        four_state: target_mem.four_state,
+                        clock: Some(clk),
+                        init: None,
+                        loc: target_mem.loc,
+                    });
                     slot_ids.push((v_out, a_out, d_out));
                     tracked.push((v_out.1, a_out.1, d_out.1, req_addr_w));
                 }
@@ -299,7 +310,7 @@ impl Netlist {
                 let mut cur_v: Vec<ValueId> = slot_ids.iter().map(|s| s.0 .1).collect();
                 let mut cur_a: Vec<ValueId> = slot_ids.iter().map(|s| s.1 .1).collect();
                 let mut cur_d: Vec<ValueId> = slot_ids.iter().map(|s| s.2 .1).collect();
-                let one_1b = self.alloc_const(CVal::new(1, false, 1), false, target_mem.loc);
+                let one_1b = self.push_const(CVal::new(1, false, 1), false, target_mem.loc);
 
                 for wp in &target_mem.writes {
                     if wp.clock != Some(clk) {
@@ -307,7 +318,7 @@ impl Netlist {
                     }
                     let wp_addr_w = self.value(wp.addr).width;
                     let wp_addr = if wp_addr_w < req_addr_w {
-                        self.alloc_op(
+                        self.push_op(
                             NetOp::ZeroExt { width: req_addr_w },
                             vec![wp.addr],
                             req_addr_w,
@@ -316,7 +327,7 @@ impl Netlist {
                             wp.loc,
                         )
                     } else if wp_addr_w > req_addr_w {
-                        self.alloc_op(
+                        self.push_op(
                             NetOp::Slice { hi: req_addr_w - 1, lo: 0 },
                             vec![wp.addr],
                             req_addr_w,
@@ -330,7 +341,7 @@ impl Netlist {
                     let en = if self.value(wp.enable).width == 1 {
                         wp.enable
                     } else {
-                        self.alloc_op(NetOp::RedOr, vec![wp.enable], 1, false, false, wp.loc)
+                        self.push_op(NetOp::RedOr, vec![wp.enable], 1, false, false, wp.loc)
                     };
 
                     let mut next_v = Vec::with_capacity(tracked_slots);
@@ -342,8 +353,8 @@ impl Netlist {
                         } else {
                             (cur_v[s - 1], cur_a[s - 1], cur_d[s - 1])
                         };
-                        next_v.push(self.alloc_op(NetOp::Mux, vec![en, src_v, cur_v[s]], 1, false, false, wp.loc));
-                        next_a.push(self.alloc_op(
+                        next_v.push(self.push_op(NetOp::Mux, vec![en, src_v, cur_v[s]], 1, false, false, wp.loc));
+                        next_a.push(self.push_op(
                             NetOp::Mux,
                             vec![en, src_a, cur_a[s]],
                             req_addr_w,
@@ -351,7 +362,7 @@ impl Netlist {
                             false,
                             wp.loc,
                         ));
-                        next_d.push(self.alloc_op(
+                        next_d.push(self.push_op(
                             NetOp::Mux,
                             vec![en, src_d, cur_d[s]],
                             target_mem.width,
@@ -440,18 +451,18 @@ impl Netlist {
                 for &(slot_v, slot_a, slot_d, slot_aw) in tracked.iter().rev() {
                     let cmp_w = addr_w.max(slot_aw);
                     let rd_a = if addr_w < cmp_w {
-                        self.alloc_op(NetOp::ZeroExt { width: cmp_w }, vec![addr_val], cmp_w, false, false, loc)
+                        self.push_op(NetOp::ZeroExt { width: cmp_w }, vec![addr_val], cmp_w, false, false, loc)
                     } else {
                         addr_val
                     };
                     let sl_a = if slot_aw < cmp_w {
-                        self.alloc_op(NetOp::ZeroExt { width: cmp_w }, vec![slot_a], cmp_w, false, false, loc)
+                        self.push_op(NetOp::ZeroExt { width: cmp_w }, vec![slot_a], cmp_w, false, false, loc)
                     } else {
                         slot_a
                     };
-                    let eq = self.alloc_op(NetOp::Eq, vec![rd_a, sl_a], 1, false, false, loc);
-                    let hit = self.alloc_op(NetOp::And, vec![slot_v, eq], 1, false, false, loc);
-                    acc = self.alloc_op(NetOp::Mux, vec![hit, slot_d, acc], w, signed, four, loc);
+                    let eq = self.push_op(NetOp::Eq, vec![rd_a, sl_a], 1, false, false, loc);
+                    let hit = self.push_op(NetOp::And, vec![slot_v, eq], 1, false, false, loc);
+                    acc = self.push_op(NetOp::Mux, vec![hit, slot_d, acc], w, signed, four, loc);
                 }
                 self.values[vi].kind = self.values[acc.0 as usize].kind.clone();
             }
@@ -494,171 +505,88 @@ impl Netlist {
         Ok(self.abstractions.entries.last().expect("entry pushed").clone())
     }
 
-    /// Rewrites all consumer references from `old` to `new_val` across the netlist.
+    /// Rewrites all consumer references from `old` to `new_val` across the netlist
+    /// (including `table_words`, `branch_muxes`, and `abstractions.entries`).
     pub(crate) fn replace_value_uses(&mut self, old: ValueId, new_val: ValueId) {
-        let sub = |v: &mut ValueId| {
+        self.visit_value_uses_mut(Some(new_val), |v| {
             if *v == old {
                 *v = new_val;
             }
-        };
-        for node in &mut self.values {
-            if node.id == new_val {
-                continue;
-            }
-            match &mut node.kind {
-                ValueKind::Op { args, .. } => {
-                    for a in args {
-                        sub(a);
-                    }
-                }
-                ValueKind::MemRead { addr, .. } => sub(addr),
-                ValueKind::Input(_)
-                | ValueKind::Const(_)
-                | ValueKind::StateOut(_)
-                | ValueKind::Undriven(_)
-                | ValueKind::Sampled(_) => {}
-            }
-        }
-        for o in &mut self.outputs {
-            sub(&mut o.value);
-        }
-        for s in &mut self.states {
-            if let Some(clk) = &mut s.clock {
-                sub(&mut clk.signal);
-            }
-            if let Some(ar) = &mut s.async_reset {
-                sub(&mut ar.signal);
-                sub(&mut ar.value);
-            }
-            if let Some(le) = &mut s.latch_enable {
-                sub(le);
-            }
-            sub(&mut s.next);
-        }
-        for m in &mut self.memories {
-            for wp in &mut m.writes {
-                if let Some(clk) = &mut wp.clock {
-                    sub(&mut clk.signal);
-                }
-                sub(&mut wp.addr);
-                sub(&mut wp.data);
-                sub(&mut wp.enable);
-            }
-        }
-        for sn in &mut self.sampled {
-            sub(&mut sn.expr);
-            if let Some(clk) = &mut sn.clock {
-                sub(&mut clk.signal);
-            }
-            if let Some(g) = &mut sn.gate {
-                sub(g);
-            }
-        }
-        for c in &mut self.checks {
-            sub(&mut c.enable);
-            sub(&mut c.expr);
-            if let Some(clk) = &mut c.clock {
-                sub(&mut clk.signal);
-            }
-        }
-        for l in &mut self.liveness {
-            sub(&mut l.signal);
-            sub(&mut l.clock.signal);
-        }
-        for pv in self.prop_expr_values.iter_mut().flatten() {
-            sub(pv);
-        }
-        for pv in self.property_enables.iter_mut().flatten() {
-            sub(pv);
-        }
-        for (_, sv) in &mut self.symbol_values {
-            sub(sv);
-        }
-        for tr in &mut self.traces {
-            sub(&mut tr.value);
-        }
-        for tb in &mut self.tristate_buses {
-            sub(&mut tb.any_enable);
-            if let Some(conf) = &mut tb.conflict {
-                sub(conf);
-            }
-        }
-    }
-
-    pub(crate) fn alloc_const(&mut self, cval: CVal, four_state: bool, loc: Loc) -> ValueId {
-        let id = ValueId(self.values.len() as u32);
-        let w = cval.w.max(1);
-        let s = cval.s;
-        self.values.push(ValueNode {
-            id,
-            width: w,
-            signed: s,
-            four_state,
-            kind: ValueKind::Const(cval),
-            name: None,
-            loc,
         });
-        id
     }
 
-    pub(crate) fn alloc_op(
-        &mut self,
-        op: NetOp,
-        args: Vec<ValueId>,
-        width: u32,
-        signed: bool,
-        four_state: bool,
-        loc: Loc,
-    ) -> ValueId {
-        let id = ValueId(self.values.len() as u32);
-        self.values.push(ValueNode {
-            id,
-            width,
-            signed,
-            four_state,
-            kind: ValueKind::Op { op, args },
-            name: None,
-            loc,
-        });
-        id
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn alloc_state_out(
-        &mut self,
-        name: String,
-        width: u32,
-        signed: bool,
-        four_state: bool,
-        clock: Option<crate::ir::ClockSpec>,
-        init: Option<CVal>,
-        loc: Loc,
-    ) -> (StateId, ValueId) {
+    /// Allocates a sequential [`State`] and its matching [`ValueKind::StateOut`] node.
+    pub(crate) fn alloc_state_out(&mut self, spec: StateSpec) -> (StateId, ValueId) {
         let sid = StateId(self.states.len() as u32);
         let out_val = ValueId(self.values.len() as u32);
         self.values.push(ValueNode {
             id: out_val,
-            width,
-            signed,
-            four_state,
+            width: spec.width,
+            signed: spec.signed,
+            four_state: spec.four_state,
             kind: ValueKind::StateOut(sid),
-            name: Some(name.clone()),
-            loc,
+            name: Some(spec.name.clone()),
+            loc: spec.loc,
         });
         self.states.push(State {
             id: sid,
-            name,
-            width,
-            signed,
-            four_state,
-            clock,
+            name: spec.name,
+            width: spec.width,
+            signed: spec.signed,
+            four_state: spec.four_state,
+            clock: spec.clock,
             async_reset: None,
             latch_enable: None,
-            init,
+            init: spec.init,
             next: out_val,
             out: out_val,
-            loc,
+            loc: spec.loc,
         });
         (sid, out_val)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ir::{BranchMux, BranchOrigin, DecisionModifier, TraceSignal, ValueId};
+    use crate::{lower_trees, AbstractionEntry, AbstractionKind, LowerConfig};
+    use sv_semantic::{CVal, Loc};
+
+    #[test]
+    fn replace_value_uses_updates_table_words_branch_muxes_and_abstractions() {
+        let src = "module m(input logic a, output logic y); assign y = a; endmodule\n";
+        let tree = sv_syntax::parse_source(src, "m.sv", Default::default());
+        let mut nl = lower_trees(&[tree], &[], &[], &LowerConfig::default()).unwrap_netlist();
+        let old_v = nl.inputs[0].value;
+        let new_v = nl.push_const(CVal::new(1, false, 1), false, Loc::default());
+
+        nl.table_words.push(TraceSignal {
+            name: "m.tab[0]".into(),
+            width: 1,
+            signed: false,
+            four_state: false,
+            value: old_v,
+            loc: Loc::default(),
+        });
+        nl.branch_muxes.push(BranchMux {
+            value: old_v,
+            origin: BranchOrigin::If,
+            modifier: DecisionModifier::None,
+            loc: Loc::default(),
+        });
+        nl.abstractions.entries.push(AbstractionEntry {
+            kind: AbstractionKind::CutPoint,
+            target: "m.cut".into(),
+            width: 1,
+            cut_values: vec![old_v],
+            sound_over_approx: true,
+        });
+
+        nl.replace_value_uses(old_v, new_v);
+        assert_eq!(nl.table_words[0].value, new_v);
+        assert_eq!(nl.branch_muxes[0].value, new_v);
+        assert_eq!(nl.abstractions.entries[0].cut_values[0], new_v);
+        assert_eq!(nl.inputs[0].value, old_v, "defining input slot must not be overwritten");
+        let _ = ValueId(0);
     }
 }

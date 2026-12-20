@@ -1,6 +1,6 @@
 //! Methods, data items and literals of classes, for the OOP rules.
 
-use svlang::syntax::{Child, NodeId};
+use svlang::syntax::NodeId;
 
 use crate::support::class_items::class_items;
 
@@ -70,17 +70,4 @@ pub(crate) fn strip_conv(c: &Cst, e: NodeId) -> (NodeId, String) {
 }
 
 /// slang drops parentheses from the bound expression.
-pub(crate) fn unparen(c: &Cst, mut e: NodeId) -> NodeId {
-    while c.kind(e) == ParenExpr {
-        match c.tree.children(e).next() {
-            Some(x) => e = x,
-            None => break,
-        }
-    }
-    e
-}
-
-#[allow(dead_code)]
-pub(crate) fn tokens_of(c: &Cst, n: NodeId) -> Vec<u32> {
-    c.kids(n).iter().filter_map(|k| if let Child::Token(t) = *k { Some(t) } else { None }).collect()
-}
+pub(crate) use crate::support::cst::unparen;

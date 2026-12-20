@@ -1,3 +1,9 @@
+/// @file
+/// @brief Microkernel `PluginRegistry`, manifest JSON loader, and built-in plugin registrations.
+///
+/// Invariant: plugin listings and pass execution order are strictly deterministic (sorted by plugin
+/// ID).
+
 #include "sv/plugin/registry.hpp"
 
 #include <cctype>

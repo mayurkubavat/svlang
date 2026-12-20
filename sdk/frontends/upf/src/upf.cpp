@@ -1,3 +1,8 @@
+/// @file
+/// @brief IEEE 1801 UPF and CPF power-intent parser, PST validator, and JSON serializer.
+///
+/// Invariant: preserves source lines and uses `sv::base::EscapeJson` for all JSON output.
+
 #include "sv/ir_power/upf.hpp"
 
 #include <algorithm>
@@ -15,30 +20,13 @@
 #include <vector>
 
 #include "sv/base/format.hpp"
+#include "sv/base/json.hpp"
 
 namespace sv::ir_power {
 
 namespace {
 
-std::string EscapeJson(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8);
-  out.push_back('"');
-  for (char c : s) {
-    if (c == '"' || c == '\\') {
-      out.push_back('\\');
-      out.push_back(c);
-    } else if (c == '\n') {
-      out.append("\\n");
-    } else if (c == '\t') {
-      out.append("\\t");
-    } else {
-      out.push_back(c);
-    }
-  }
-  out.push_back('"');
-  return out;
-}
+using sv::base::EscapeJson;
 
 std::string_view Trim(std::string_view s) {
   while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {

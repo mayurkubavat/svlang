@@ -1,3 +1,8 @@
+/// @file
+/// @brief Internal preprocessor state and chunked token buffer shared across `preprocessor*.cpp`.
+///
+/// Invariant: internal to `sv::syntax`; never installed as a public header.
+
 // =============================================================================
 // sv/syntax/src/preprocessor_internal.hpp — Internal Preprocessor & Lexer Helpers
 // =============================================================================

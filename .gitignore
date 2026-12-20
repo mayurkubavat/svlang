@@ -105,3 +105,7 @@ informal_work/
 results.xml
 sdk/examples/**/target/
 sdk/examples/**/Cargo.lock
+
+# Generated documentation site output
+/site/
+sdk/build/docs/

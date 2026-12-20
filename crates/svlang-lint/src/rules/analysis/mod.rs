@@ -6,8 +6,8 @@
 //! (`clocked_blocking_race`), the C side of DPI is never seen
 //! (`conflicting_dpi_prototypes`), and whether coverage is ever collected
 //! is a testbench-wide question (`uncovered_analysis_port`,
-//! `covergroup_never_sampled`). None has a svlang-lint twin: each is in
-//! [`crate::NATIVE_ONLY`].
+//! `covergroup_never_sampled`). These are native static analyzers built directly
+//! on `svlang`'s CST and semantic model.
 
 use crate::profile::*;
 use crate::{Check, Rule, Severity};

@@ -1,6 +1,6 @@
 # Using svlang in VS Code
 
-Start with the [single-file latch example](../../editors/vscode/README.md) or [trace an RTL signal across two files](../../examples/try-svlang/README.md). Both use the bundled language server. You can skip project setup, choose a target later and use the same commands in compatible editors such as Cursor.
+Start with the [VS Code Walkthrough](../tutorials/02-vscode-walkthrough.md), the [extension README](https://github.com/mayurkubavat/svlang/blob/main/editors/vscode/README.md), or the [two-file RTL example](https://github.com/mayurkubavat/svlang/blob/main/examples/try-svlang/README.md). Both use the bundled language server. You can skip project setup, choose a target later and use the same commands in compatible editors such as Cursor.
 
 Open the Command Palette with **Cmd+Shift+P** on macOS or **Ctrl+Shift+P** on Windows or Linux. Search for `svlang`. The project name and the svlang item in the status bar open the project and linter menus.
 

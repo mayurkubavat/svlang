@@ -1,12 +1,11 @@
-// =============================================================================
-// sv/base/cancel.hpp — Cooperative Lock-Free Cancellation for Query & Tool APIs
-// =============================================================================
-//
-// Because `svlang/c++` compiles with `-fno-exceptions -fno-rtti`, long-running
-// incremental queries, elaborations, passes, and MCP/LSP handlers propagate
-// cancellation deterministically through `sv::Status` (`ErrorCode::kCancelled`)
-// using lightweight atomic `CancellationToken` checks.
-// =============================================================================
+/// @file
+/// @brief Cooperative Lock-Free Cancellation for Query & Tool APIs
+///
+///
+/// Because `svlang/c++` compiles with `-fno-exceptions -fno-rtti`, long-running
+/// incremental queries, elaborations, passes, and MCP/LSP handlers propagate
+/// cancellation deterministically through `sv::Status` (`ErrorCode::kCancelled`)
+/// using lightweight atomic `CancellationToken` checks.
 
 #pragma once
 
@@ -81,10 +80,12 @@ class CancellationSource {
                                                  std::memory_order_acquire);
   }
 
+  /// Returns `true` when is cancelled.
   [[nodiscard]] bool IsCancelled() const noexcept {
     return state_ != nullptr && state_->reason.load(std::memory_order_acquire) != 0u;
   }
 
+  /// Token.
   [[nodiscard]] CancellationToken Token() const noexcept { return CancellationToken(state_); }
 
  private:

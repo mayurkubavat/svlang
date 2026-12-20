@@ -1,0 +1,104 @@
+[project]
+site_name = "svlang Documentation"
+site_description = "Pure-Rust IEEE 1800-2023 SystemVerilog and IEEE 1800.2 UVM compiler SDK, 478-rule static linter, language server, RTL/SVA formal lowering toolchain, and multi-domain C++23/C11 SDK"
+repo_url = "https://github.com/mayurkubavat/svlang"
+repo_name = "mayurkubavat/svlang"
+docs_dir = "docs"
+site_dir = "site"
+
+nav = [
+  { "Overview" = "README.md" },
+  { "Tutorials" = [
+    { "01 — CLI Quickstart" = "tutorials/01-cli-quickstart.md" },
+    { "02 — VS Code Walkthrough" = "tutorials/02-vscode-walkthrough.md" },
+    { "03 — Writing Python Rules" = "tutorials/03-python-rules.md" },
+    { "04 — RTL & SVA Formal Lowering" = "tutorials/04-formal-lowering.md" },
+  ] },
+  { "User Guides" = [
+    { "Linter User Guide" = "guide/svlang-lint.md" },
+    { "Project Manifest (.svlang/project.json)" = "guide/project_manifest.md" },
+    { "Python Project Configuration" = "guide/project_config.md" },
+    { "VS Code & Editor Guide" = "guide/vscode.md" },
+    { "CI, GitHub Actions & Pre-Commit" = "guide/ci-and-precommit.md" },
+    { "Python Rule SDK" = "guide/python_rule_sdk.md" },
+    { "Incremental Result Cache" = "guide/result_cache.md" },
+  ] },
+  { "UVM Methodology" = [
+    { "Methodology Overview" = "methodology/README.md" },
+    { "MG-1: Layering & Packages" = "methodology/MG-1-layering.md" },
+    { "MG-2: Coupling" = "methodology/MG-2-coupling.md" },
+    { "MG-3: Cohesion & Roles" = "methodology/MG-3-roles.md" },
+    { "MG-4: Reusable Components" = "methodology/MG-4-reuse.md" },
+    { "MG-5: Design Patterns" = "methodology/MG-5-patterns.md" },
+    { "MG-6: Construct Usage" = "methodology/MG-6-constructs.md" },
+    { "MG-7: Duplication" = "methodology/MG-7-duplication.md" },
+    { "MG-8: Contracts & Errors" = "methodology/MG-8-contracts.md" },
+    { "MG-9: Evolvability" = "methodology/MG-9-evolvability.md" },
+  ] },
+  { "Architecture" = [
+    { "Workspace Overview" = "architecture/overview.md" },
+    { "Rust Workspace Architecture" = "architecture/rust.md" },
+    { "Netlist & Formal Lowering" = "architecture/netlist-and-formal.md" },
+    { "Multi-Domain C++23 & C11 SDK" = "architecture/sdk-cpp.md" },
+    { "Rust Engineering History (Archive)" = "architecture/rust-history.md" },
+  ] },
+  { "Reference" = [
+    { "CLI Reference" = "reference/cli.md" },
+    { "Rule Catalog (478 Rules)" = "rules/README.md" },
+    { "Deep Semantic & Formal Rules" = "rules/native-rules.md" },
+    { "IEEE 1800 & 1800.2 Conformance" = "reference/conformance.md" },
+    { "sv-tests Conformance" = "reference/sv-tests.md" },
+    { "RTL Netlist Census" = "reference/census.md" },
+    { "OpenTitan DV Precision Study" = "reference/precision-opentitan.md" },
+    { "Measured Vendor Tables" = "reference/vendor-tables.md" },
+    { "Lowering Benchmarks" = "benchmarks/lowering.md" },
+  ] },
+  { "API Portals" = [
+    { "SDK & Bindings Overview" = "api/index.md" },
+    { "Rust SDK (svlang)" = "api/rust-sdk.md" },
+    { "Python Bindings (pysvlang)" = "api/pysvlang.md" },
+    { "Multi-Domain SDK (svlang-sdk)" = "api/svlang-sdk.md" },
+  ] },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "content.code.annotate",
+  "content.code.copy",
+  "content.tabs.link",
+  "navigation.footer",
+  "navigation.indexes",
+  "navigation.instant",
+  "navigation.sections",
+  "navigation.tabs",
+  "navigation.top",
+  "search.highlight",
+]
+
+[[project.theme.palette]]
+scheme = "slate"
+primary = "teal"
+accent = "cyan"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+scheme = "default"
+primary = "teal"
+accent = "cyan"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to dark mode"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+tables = {}
+toc.permalink = true
+pymdownx.details = {}
+pymdownx.highlight.anchor_linenums = true
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true

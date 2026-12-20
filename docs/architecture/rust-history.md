@@ -1,5 +1,8 @@
 # Rust front end
 
+!!! note "Archive"
+    This document is a historical engineering log recording early milestones (R0–R3, N0–N6) when workspace crates carried legacy names such as `dv-lint`, `dv-model`, `sv-preproc`, and `sv-sema`. For the current pure-Rust workspace layout, crate boundaries, and verification gates, see [Rust Workspace Architecture](rust.md).
+
 A native SystemVerilog/UVM front end in Rust and the DV tools built on it:
 lexer, preprocessor, lossless parser, semantic layer (class model,
 elaboration, compiler checks), and the linter (`dv-lint`, every svlang-lint

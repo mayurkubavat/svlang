@@ -1,11 +1,34 @@
-//! AIGER 1.9 reader (binary `aig` and ASCII `aag`) and ASCII writer.
-//! Bad-state, constraint and latch-reset sections are supported; outputs
-//! count as bad states when a file has no bad section (AIGER 1.0 style).
-//! Justice and fairness sections are rejected.
+//! AIGER 1.9 reader and writer supporting both binary (`.aig`) and ASCII
+//! (`.aag`) encodings.
+//!
+//! # Supported Sections
+//!
+//! - Primary inputs, sequential latches (with `0`, `1`, or uninitialized reset),
+//!   and AND gates (delta-encoded varints in binary mode, explicit triples in
+//!   ASCII mode).
+//! - Bad-state (`B`), invariant constraint (`C`), justice liveness (`J`), and
+//!   fairness (`F`) sections. When a file has no `B` section, outputs (`O`) are
+//!   treated as bad states (AIGER 1.0 compatibility).
+//! - Symbol tables (`i<k>`, `l<k>`, `b<k>`, `j<k>`) up to an optional comment
+//!   section (`c`).
+//!
+//! # Invariants
+//!
+//! - [`read`] validates header arithmetic (`M == I + L + A`, literal bounds),
+//!   varint width (`< 32` bits), latch line arity, and literal ranges without
+//!   panicking on malformed inputs.
+//! - [`write_ascii`] and [`write_binary`] share a canonical variable
+//!   renumbering (`1..=I` inputs, then `L` latches, then `A` AND gates).
 
 use crate::err::{anyhow, bail, Context, Result};
 use crate::{Aig, Init, Lit, Node};
 
+/// Parses a binary (`.aig`) or ASCII (`.aag`) AIGER 1.9 byte stream into an [`Aig`].
+///
+/// # Errors
+///
+/// Returns an [`Error`](crate::Error) if the header, latch/AND sections, varints,
+/// or literal indices are malformed or out of range.
 pub fn read(bytes: &[u8]) -> Result<Aig> {
     let mut r = Reader { b: bytes, pos: 0 };
     let header = r.line()?;
@@ -18,8 +41,15 @@ pub fn read(bytes: &[u8]) -> Result<Aig> {
     let num = |i: usize| -> Result<u32> { h.get(i).map_or(Ok(0), |s| s.parse().context("bad AIGER header")) };
     let (m, ni, nl, no, na, nb, nc, nj, nf) =
         (num(1)?, num(2)?, num(3)?, num(4)?, num(5)?, num(6)?, num(7)?, num(8)?, num(9)?);
-    if m != ni + nl + na {
+    let expected_m = ni
+        .checked_add(nl)
+        .and_then(|s| s.checked_add(na))
+        .ok_or_else(|| anyhow!("AIGER header: I + L + A overflows u32"))?;
+    if m != expected_m {
         bail!("AIGER header: M must equal I + L + A");
+    }
+    if m.checked_mul(2).and_then(|v| v.checked_add(1)).is_none() {
+        bail!("AIGER header: M={m} overflows AIGER literal range");
     }
     let mut g = Aig::new();
     // Inputs and latches keep their AIGER variable numbers.
@@ -30,7 +60,8 @@ pub fn read(bytes: &[u8]) -> Result<Aig> {
     } else {
         for k in 0..ni {
             let l: u32 = r.line()?.trim().parse()?;
-            if l != 2 * (k + 1) {
+            let expected = (k + 1).checked_mul(2).ok_or_else(|| anyhow!("AIGER input literal overflow"))?;
+            if l != expected {
                 bail!("ASCII AIGER inputs must be numbered 2, 4, ... in order");
             }
             g.input();
@@ -77,8 +108,14 @@ pub fn read(bytes: &[u8]) -> Result<Aig> {
             .collect::<std::result::Result<_, std::num::ParseIntError>>()?;
         let own = 2 * (first_latch + k as u32);
         let (next, reset) = if binary {
+            if w.is_empty() || w.len() > 2 {
+                bail!("binary AIGER latch line must have 1 or 2 literals");
+            }
             (w[0], w.get(1).copied())
         } else {
+            if w.len() < 2 || w.len() > 3 {
+                bail!("ASCII AIGER latch line must have 2 or 3 literals");
+            }
             if w[0] != own {
                 bail!("ASCII AIGER latches must be numbered in order");
             }
@@ -117,7 +154,7 @@ pub fn read(bytes: &[u8]) -> Result<Aig> {
             g.raw_and(w[1], w[2]);
         }
     }
-    // Symbols: i<k> name, l<k> name, b<k> name.
+    // Symbols: i<k> name, l<k> name, b<k> name, j<k> name.
     let mut bad_names: Vec<(usize, String)> = Vec::new();
     let mut justice_names: Vec<(usize, String)> = Vec::new();
     while let Ok(line) = r.line() {
@@ -125,23 +162,26 @@ pub fn read(bytes: &[u8]) -> Result<Aig> {
             break;
         }
         if let Some((tag, name)) = line.split_once(' ') {
-            let (kind, idx) = tag.split_at(1);
-            if let Ok(i) = idx.parse::<u32>() {
-                let v = match kind {
-                    "i" => Some(1 + i),
-                    "l" => Some(first_latch + i),
-                    "b" => {
-                        bad_names.push((i as usize, name.to_string()));
-                        None
+            let mut chars = tag.chars();
+            if let Some(kind) = chars.next() {
+                let idx = chars.as_str();
+                if let Ok(i) = idx.parse::<u32>() {
+                    let v = match kind {
+                        'i' => 1u32.checked_add(i),
+                        'l' => first_latch.checked_add(i),
+                        'b' => {
+                            bad_names.push((i as usize, name.to_string()));
+                            None
+                        }
+                        'j' => {
+                            justice_names.push((i as usize, name.to_string()));
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some(v) = v {
+                        g.names.insert(v, name.to_string());
                     }
-                    "j" => {
-                        justice_names.push((i as usize, name.to_string()));
-                        None
-                    }
-                    _ => None,
-                };
-                if let Some(v) = v {
-                    g.names.insert(v, name.to_string());
                 }
             }
         }
@@ -198,10 +238,13 @@ impl Reader<'_> {
     }
     fn varint(&mut self) -> Result<u32> {
         let mut x: u32 = 0;
-        let mut shift = 0;
+        let mut shift = 0u32;
         loop {
             let c = *self.b.get(self.pos).ok_or_else(|| anyhow!("truncated AND section"))?;
             self.pos += 1;
+            if shift >= 32 || (shift == 28 && (c & 0x70) != 0) {
+                bail!("varint overflow in AND section");
+            }
             x |= ((c & 0x7f) as u32) << shift;
             if c & 0x80 == 0 {
                 return Ok(x);
@@ -209,6 +252,28 @@ impl Reader<'_> {
             shift += 7;
         }
     }
+}
+
+/// Renumbers AIG variables into canonical AIGER order: inputs first, then latches, then AND gates.
+/// Returns `(var_map, max_var)`.
+fn renumber(g: &Aig) -> (Vec<u32>, u32) {
+    let mut map = vec![0u32; g.nodes.len()];
+    let mut next = 1;
+    for &i in &g.inputs {
+        map[(i >> 1) as usize] = next;
+        next += 1;
+    }
+    for l in &g.latches {
+        map[(l.lit >> 1) as usize] = next;
+        next += 1;
+    }
+    for (v, n) in g.nodes.iter().enumerate() {
+        if matches!(n, Node::And(..)) {
+            map[v] = next;
+            next += 1;
+        }
+    }
+    (map, next - 1)
 }
 
 /// The J and F counts of the header, left off when both are zero (as AIGER 1.9 allows, and
@@ -219,6 +284,19 @@ fn liveness_counts(g: &Aig) -> String {
     } else {
         format!(" {} {}", g.justice.len(), g.fairness.len())
     }
+}
+
+/// Formats the AIGER 1.9 header line (`aag` or `aig`).
+fn format_header(tag: &str, max_var: u32, g: &Aig) -> String {
+    format!(
+        "{tag} {max_var} {} {} 0 {} {} {}{}\n",
+        g.inputs.len(),
+        g.latches.len(),
+        g.num_ands(),
+        g.bads.len(),
+        g.constraints.len(),
+        liveness_counts(g)
+    )
 }
 
 /// The justice section (the size of each property, then every literal) and the fairness
@@ -253,38 +331,12 @@ fn symbols(g: &Aig) -> String {
     s
 }
 
-/// ASCII AIGER 1.9 text. Latches with an [`Init::Expr`] reset are written
-/// as uninitialized (AIGER cannot express them).
+/// Serializes `g` to ASCII AIGER 1.9 text (`.aag`). Latches with an [`Init::Expr`]
+/// reset are written as uninitialized (AIGER cannot express them).
 pub fn write_ascii(g: &Aig) -> String {
-    // Renumber: inputs, latches, ands.
-    let mut map = vec![0u32; g.nodes.len()];
-    let mut next = 1;
-    for &i in &g.inputs {
-        map[(i >> 1) as usize] = next;
-        next += 1;
-    }
-    for l in &g.latches {
-        map[(l.lit >> 1) as usize] = next;
-        next += 1;
-    }
-    for (v, n) in g.nodes.iter().enumerate() {
-        if matches!(n, Node::And(..)) {
-            map[v] = next;
-            next += 1;
-        }
-    }
+    let (map, max_var) = renumber(g);
     let m = |l: Lit| 2 * map[(l >> 1) as usize] + (l & 1);
-    let na = g.num_ands();
-    let mut s = format!(
-        "aag {} {} {} 0 {} {} {}{}\n",
-        next - 1,
-        g.inputs.len(),
-        g.latches.len(),
-        na,
-        g.bads.len(),
-        g.constraints.len(),
-        liveness_counts(g)
-    );
+    let mut s = format_header("aag", max_var, g);
     for &i in &g.inputs {
         s += &format!("{}\n", m(i));
     }
@@ -314,37 +366,12 @@ pub fn write_ascii(g: &Aig) -> String {
     s
 }
 
-/// Binary AIGER 1.9 (the format ABC and rIC3 read fastest). Latches with
-/// an [`Init::Expr`] reset are written as uninitialized.
+/// Serializes `g` to binary AIGER 1.9 bytes (`.aig`). Latches with an [`Init::Expr`]
+/// reset are written as uninitialized.
 pub fn write_binary(g: &Aig) -> Vec<u8> {
-    let mut map = vec![0u32; g.nodes.len()];
-    let mut next = 1;
-    for &i in &g.inputs {
-        map[(i >> 1) as usize] = next;
-        next += 1;
-    }
-    for l in &g.latches {
-        map[(l.lit >> 1) as usize] = next;
-        next += 1;
-    }
-    for (v, n) in g.nodes.iter().enumerate() {
-        if matches!(n, Node::And(..)) {
-            map[v] = next;
-            next += 1;
-        }
-    }
+    let (map, max_var) = renumber(g);
     let m = |l: Lit| 2 * map[(l >> 1) as usize] + (l & 1);
-    let mut out = format!(
-        "aig {} {} {} 0 {} {} {}{}\n",
-        next - 1,
-        g.inputs.len(),
-        g.latches.len(),
-        g.num_ands(),
-        g.bads.len(),
-        g.constraints.len(),
-        liveness_counts(g)
-    )
-    .into_bytes();
+    let mut out = format_header("aig", max_var, g).into_bytes();
     for l in &g.latches {
         let r = match l.init {
             Init::Zero => String::new(),
@@ -409,5 +436,27 @@ mod tests {
             assert_eq!(val(&g, g.latches[0].next), val(&r, r.latches[0].next));
             assert_eq!(val(&g, g.bads[0]), val(&r, r.bads[0]));
         }
+    }
+
+    #[test]
+    fn rejects_malformed_aiger_inputs_without_panicking() {
+        // Varint shift overflow (> 32 bits of continuation bytes).
+        let mut bad_varint = b"aig 3 2 0 0 1\n".to_vec();
+        bad_varint.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x01]);
+        assert!(read(&bad_varint).is_err());
+
+        // Header count overflow (ni + nl + na overflows u32).
+        assert!(read(b"aig 0 4294967295 1 0 0\n").is_err());
+        // Header M overflows 2*M + 1 literal range.
+        assert!(read(b"aig 2147483648 2147483648 0 0 0\n").is_err());
+
+        // Empty or too-short latch lines.
+        assert!(read(b"aig 1 0 1 0 0\n\n").is_err());
+        assert!(read(b"aag 1 0 1 0 0\n2\n").is_err());
+
+        // Multi-byte UTF-8 symbol tag and empty tag must not panic on split_at(1).
+        let utf8_sym = "aag 1 1 0 0 0\n2\n\u{00e9}0 name\n name\n";
+        let g = read(utf8_sym.as_bytes()).unwrap();
+        assert_eq!(g.inputs.len(), 1);
     }
 }

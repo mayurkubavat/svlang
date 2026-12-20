@@ -6,19 +6,10 @@ use std::path::PathBuf;
 
 use crate::index::SymKind;
 use crate::json::{obj, Json};
+use crate::proto::ws_range_json as range_json;
 use crate::server::symbol_kind;
 use crate::text::{is_ident_byte, path_to_uri, uri_to_path};
 use crate::workspace::{SymRef, Workspace};
-
-fn range_json(ws: &Workspace, f: usize, a: u32, b: u32) -> Json {
-    let file = ws.file(f);
-    let (l0, c0) = file.position(a);
-    let (l1, c1) = file.position(b.max(a));
-    obj(vec![
-        ("start", obj(vec![("line", l0.into()), ("character", c0.into())])),
-        ("end", obj(vec![("line", l1.into()), ("character", c1.into())])),
-    ])
-}
 
 fn bare_type(raw: &str) -> &str {
     let no_params = raw.split('#').next().unwrap_or(raw).trim();
@@ -116,6 +107,7 @@ fn at_cursor(ws: &Workspace, p: &Json) -> Option<(usize, u32)> {
 
 // ---- Type Hierarchy ----
 
+/// Handles `textDocument/prepareTypeHierarchy` for SystemVerilog/UVM classes.
 pub fn prepare_type_hierarchy(ws: &Workspace, p: &Json) -> Json {
     let Some((f, off)) = at_cursor(ws, p) else {
         return Json::Null;
@@ -155,6 +147,7 @@ pub fn prepare_type_hierarchy(ws: &Workspace, p: &Json) -> Json {
     Json::Arr(targets.into_iter().take(8).map(|r| hierarchy_item(ws, r)).collect())
 }
 
+/// Handles `typeHierarchy/supertypes`, returning direct `extends`/`implements` bases.
 pub fn supertypes(ws: &Workspace, p: &Json) -> Json {
     let item = p.get("item");
     let Some(r) = resolve_item(ws, item) else {
@@ -196,6 +189,7 @@ pub fn supertypes(ws: &Workspace, p: &Json) -> Json {
     Json::Arr(supers.into_iter().take(16).map(|sr| hierarchy_item(ws, sr)).collect())
 }
 
+/// Handles `typeHierarchy/subtypes`, returning direct subclasses across the workspace.
 pub fn subtypes(ws: &Workspace, p: &Json) -> Json {
     let item = p.get("item");
     let Some(r) = resolve_item(ws, item) else {
@@ -240,6 +234,7 @@ pub fn subtypes(ws: &Workspace, p: &Json) -> Json {
 
 // ---- Call Hierarchy ----
 
+/// Handles `textDocument/prepareCallHierarchy` for functions, tasks, and methods.
 pub fn prepare_call_hierarchy(ws: &Workspace, p: &Json) -> Json {
     let Some((f, off)) = at_cursor(ws, p) else {
         return Json::Null;
@@ -293,6 +288,7 @@ fn routine_spans(ws: &Workspace, r: SymRef) -> Vec<(usize, u32, u32)> {
     spans
 }
 
+/// Handles `callHierarchy/outgoingCalls` from a prepared routine item.
 pub fn outgoing_calls(ws: &Workspace, p: &Json) -> Json {
     let item = p.get("item");
     let Some(r) = resolve_item(ws, item) else {
@@ -380,6 +376,7 @@ pub fn outgoing_calls(ws: &Workspace, p: &Json) -> Json {
     )
 }
 
+/// Handles `callHierarchy/incomingCalls` targeting a prepared routine item.
 pub fn incoming_calls(ws: &Workspace, p: &Json) -> Json {
     let item = p.get("item");
     let Some(target) = resolve_item(ws, item) else {

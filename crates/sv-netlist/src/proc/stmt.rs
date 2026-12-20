@@ -1,0 +1,1266 @@
+//! Procedural statement execution: `if`, `case`/`casez`/`casex`/`inside`, branch
+//! context merging, immediate assertions, assignments, and `return`.
+//!
+//! # Invariants
+//!
+//! - Branch merging tracks per-bit definite-assignment flags (`def_written`) for
+//!   `always_comb` latch checking and runtime write-enable masks (`write_cond`) for
+//!   `always_latch` synthesis.
+//! - Procedural `if` and `case` muxes register [`crate::BranchMux`] metadata with
+//!   their [`DecisionModifier`] (`unique`/`unique0`/`priority`) for 4-state X-propagation.
+
+use sv_semantic::expr::is_streaming_concat_node;
+use sv_semantic::fx::FxMap;
+use sv_semantic::{CVal, ExprArena, ExprKind, Int, Loc, LocalId, RtlType, SymbolId};
+use sv_syntax::{Child, NodeId, SyntaxKind, Tree};
+
+use crate::expr_lower::{make_oob_obj_val, mux_obj_val, prepare_streaming_unpack_rhs, ObjVal};
+use crate::ir::{BranchOrigin, BranchXMode, Check, CheckKind, DecisionModifier, NetOp, ValueId};
+use crate::lower::{own_first_tok, subtree_preorder, DesignLowerer};
+
+use super::async_reset::top_if_else_stmt;
+use super::{
+    cval_x_only_mask, cval_z_mask, extract_decision_modifier, extract_decision_modifier_from_toks, extract_stmt_label,
+    is_assign_op, is_report_task_call, own_toks, ConstCasePat, ProcCtx, ProcKind, SlotWriteState,
+};
+
+impl<'a> DesignLowerer<'a> {
+    pub(crate) fn exec_stmt(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx) {
+        if ctx.is_statically_unreachable(&self.builder) {
+            return;
+        }
+        let t = &self.trees[tree_idx];
+        if ctx.in_initial {
+            match t.kind(stmt) {
+                SyntaxKind::EmptyStmt | SyntaxKind::ImportDecl | SyntaxKind::EndLabel | SyntaxKind::Instantiation => {}
+                SyntaxKind::AssertStmt => self.exec_initial_assert(tree_idx, stmt, ctx),
+                // Reached only in a block that writes nothing (`exec_initial_block`), where
+                // the time a check runs at does not change the netlist.
+                SyntaxKind::TimedStmt => {
+                    for ch in t.children(stmt) {
+                        if !matches!(
+                            t.kind(ch),
+                            SyntaxKind::Attribute | SyntaxKind::StmtLabel | SyntaxKind::TimingControl
+                        ) {
+                            self.exec_stmt(tree_idx, ch, ctx);
+                        }
+                    }
+                }
+                SyntaxKind::LoopStmt | SyntaxKind::DoWhileStmt => self.exec_loop_stmt(tree_idx, stmt, ctx),
+                SyntaxKind::DataDecl | SyntaxKind::ParamDecl => self.exec_local_decl(tree_idx, stmt, ctx),
+                SyntaxKind::TypedefDecl => self.exec_local_typedef(tree_idx, stmt, ctx),
+                SyntaxKind::SeqBlock => {
+                    for ch in t.children(stmt) {
+                        if !matches!(
+                            t.kind(ch),
+                            SyntaxKind::Attribute | SyntaxKind::StmtLabel | SyntaxKind::Name | SyntaxKind::EndLabel
+                        ) {
+                            self.exec_stmt(tree_idx, ch, ctx);
+                        }
+                    }
+                }
+                SyntaxKind::IfStmt => {
+                    self.exec_if_stmt(tree_idx, stmt, ctx);
+                }
+                SyntaxKind::CaseStmt => {
+                    self.exec_case_stmt(tree_idx, stmt, ctx);
+                }
+                SyntaxKind::ExprStmt => {
+                    if let Some(expr_node) =
+                        t.children(stmt).find(|&c| !matches!(t.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel))
+                    {
+                        self.exec_expr_stmt(tree_idx, expr_node, ctx);
+                    }
+                }
+                other => {
+                    let loc = self.stmt_loc(tree_idx, stmt, ctx);
+                    self.builder.unsup(loc, format!("unsupported statement '{other:?}' inside initial block"));
+                }
+            }
+            return;
+        }
+        match t.kind(stmt) {
+            SyntaxKind::EmptyStmt | SyntaxKind::ImportDecl | SyntaxKind::EndLabel | SyntaxKind::Instantiation => {}
+            SyntaxKind::ConcurrentAssert => {
+                let loc = self.stmt_loc(tree_idx, stmt, ctx);
+                let reach = ctx.effective_reach(&mut self.builder, loc);
+                if ctx.kind == ProcKind::Subroutine {
+                    self.builder.err(loc, "concurrent assertion inside a function is illegal");
+                } else if !self.call_stack.is_empty() || ctx.loop_depth > 0 {
+                    let mut gen_consts = ctx.gen_consts.clone();
+                    let mut local_decls = ctx.local_decls.clone();
+                    for (lname, lbind) in &mut local_decls {
+                        if lbind.cval.is_none() {
+                            if let Some(cv) = ctx
+                                .cur_locals
+                                .get(&lbind.id)
+                                .and_then(|ov| ov.as_packed())
+                                .and_then(|vid| self.builder.const_cval(vid).cloned())
+                            {
+                                lbind.cval = Some(cv);
+                            }
+                        }
+                        if let Some(cv) = &lbind.cval {
+                            gen_consts.retain(|(k, _)| k != lname);
+                            gen_consts.push((lname.clone(), cv.clone()));
+                        }
+                    }
+                    self.proc_unrolled_asserts.push(crate::lower::UnrolledProcAssert {
+                        tree_idx,
+                        node: stmt,
+                        inst_id: ctx.inst_id,
+                        scope_prefix: ctx.scope_prefix.clone(),
+                        gen_consts,
+                        local_decls,
+                        local_typedefs: ctx.local_typedefs.clone(),
+                        local_vals: ctx.cur_locals.clone(),
+                        proc_root: self.cur_proc_root.clone(),
+                        loc,
+                        reach,
+                    });
+                } else {
+                    // An attempt starts only when the flow reaches the assertion (§16.14.6).
+                    self.proc_assert_enables.push((ctx.inst_id, ctx.scope_prefix.clone(), loc, reach));
+                }
+            }
+            SyntaxKind::SeqBlock => {
+                let saved_decls = ctx.local_decls.clone();
+                let saved_tdefs = ctx.local_typedefs.clone();
+                for ch in t.children(stmt) {
+                    if !matches!(
+                        t.kind(ch),
+                        SyntaxKind::Attribute | SyntaxKind::StmtLabel | SyntaxKind::Name | SyntaxKind::EndLabel
+                    ) {
+                        self.exec_stmt(tree_idx, ch, ctx);
+                    }
+                }
+                ctx.restore_scope(&self.builder, saved_decls, saved_tdefs);
+            }
+            SyntaxKind::DataDecl | SyntaxKind::ParamDecl => {
+                self.exec_local_decl(tree_idx, stmt, ctx);
+            }
+            SyntaxKind::TypedefDecl => {
+                self.exec_local_typedef(tree_idx, stmt, ctx);
+            }
+            SyntaxKind::IfStmt => {
+                self.exec_if_stmt(tree_idx, stmt, ctx);
+            }
+            SyntaxKind::CaseStmt => {
+                self.exec_case_stmt(tree_idx, stmt, ctx);
+            }
+            SyntaxKind::LoopStmt | SyntaxKind::DoWhileStmt => {
+                self.exec_loop_stmt(tree_idx, stmt, ctx);
+            }
+            SyntaxKind::AssertStmt => {
+                self.exec_immediate_assert(tree_idx, stmt, ctx);
+            }
+            SyntaxKind::ReturnStmt => {
+                self.exec_return_stmt(tree_idx, stmt, ctx);
+            }
+            SyntaxKind::JumpStmt => {
+                let loc = self.stmt_loc(tree_idx, stmt, ctx);
+                let reach = ctx.local_reach(&mut self.builder, loc);
+                let kw = own_first_tok(t, stmt).unwrap_or("");
+                if kw == "break" {
+                    ctx.break_cond = self.builder.alloc_or1(ctx.break_cond, reach, loc);
+                } else if kw == "continue" {
+                    ctx.continue_cond = self.builder.alloc_or1(ctx.continue_cond, reach, loc);
+                }
+            }
+            SyntaxKind::ExprStmt => {
+                let stmt_label = extract_stmt_label(t, stmt);
+                if let Some(expr_node) =
+                    t.children(stmt).find(|&c| !matches!(t.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel))
+                {
+                    self.exec_expr_stmt_with_label(tree_idx, expr_node, stmt_label, ctx);
+                }
+            }
+            other => {
+                let loc = self.stmt_loc(tree_idx, stmt, ctx);
+                self.builder.unsup(loc, format!("unsupported procedural statement '{other:?}' in RTL"));
+            }
+        }
+    }
+
+    fn exec_if_stmt(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx) {
+        self.exec_if_stmt_with_mod(tree_idx, stmt, DecisionModifier::None, ctx);
+    }
+
+    fn exec_if_stmt_with_mod(
+        &mut self,
+        tree_idx: usize,
+        stmt: NodeId,
+        inherited_mod: DecisionModifier,
+        ctx: &mut ProcCtx,
+    ) {
+        let t = &self.trees[tree_idx];
+        let own_mod = extract_decision_modifier(t, stmt);
+        let modifier = if own_mod != DecisionModifier::None { own_mod } else { inherited_mod };
+        let kids: Vec<NodeId> =
+            t.children(stmt).filter(|&c| !matches!(t.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel)).collect();
+        let Some(&cond_node) = kids.first() else { return };
+        let Some(&then_stmt) = kids.get(1) else { return };
+        let else_stmt = top_if_else_stmt(t, stmt, &kids);
+        let else_is_chained_if = else_stmt.is_some_and(|es| t.kind(es) == SyntaxKind::IfStmt);
+
+        let loc = self.stmt_loc(tree_idx, cond_node, ctx);
+        let Some(cond_val) = self.eval_proc_cond(tree_idx, cond_node, ctx) else { return };
+
+        // Constant-condition fast path: take only the active branch.
+        if let Some(cc) = self.builder.const_cval(cond_val).cloned() {
+            if cc.known() {
+                if cc.is_true() {
+                    self.exec_stmt(tree_idx, then_stmt, ctx);
+                } else if let Some(es) = else_stmt {
+                    if else_is_chained_if {
+                        self.exec_if_stmt_with_mod(tree_idx, es, modifier, ctx);
+                    } else {
+                        self.exec_stmt(tree_idx, es, ctx);
+                    }
+                }
+                return;
+            }
+        }
+        if ctx.in_initial {
+            self.builder.unsup(loc, "non-constant 'if' condition inside initial block is not supported");
+            return;
+        }
+
+        let reach = ctx.effective_reach(&mut self.builder, loc);
+        let then_path = self.builder.alloc_and1(reach, cond_val, loc);
+        let not_cond = self.builder.alloc_not1(cond_val, loc);
+        let else_path = self.builder.alloc_and1(reach, not_cond, loc);
+
+        let mut then_ctx = ctx.clone();
+        then_ctx.path_cond = then_path;
+        self.exec_stmt(tree_idx, then_stmt, &mut then_ctx);
+
+        let mut else_ctx = ctx.clone();
+        else_ctx.path_cond = else_path;
+        if let Some(es) = else_stmt {
+            if else_is_chained_if {
+                self.exec_if_stmt_with_mod(tree_idx, es, modifier, &mut else_ctx);
+            } else {
+                self.exec_stmt(tree_idx, es, &mut else_ctx);
+            }
+        }
+
+        let saved_path_cond = ctx.path_cond;
+        let mut merged =
+            self.merge_branch_ctxs(cond_val, then_ctx, else_ctx, else_stmt.is_some(), BranchOrigin::If, modifier, loc);
+        merged.path_cond = saved_path_cond;
+        *ctx = merged;
+    }
+
+    fn exec_case_stmt(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx) {
+        let t = &self.trees[tree_idx];
+        let own = own_toks(t, stmt);
+        let modifier = extract_decision_modifier_from_toks(&own);
+        if own.contains(&"randcase") || own.contains(&"matches") {
+            let loc = self.stmt_loc(tree_idx, stmt, ctx);
+            self.builder.unsup(loc, "randcase / pattern-matching case statement is not supported in RTL");
+            return;
+        }
+        let is_inside = own.contains(&"inside");
+        let is_casez = own.contains(&"casez");
+        let is_casex = own.contains(&"casex");
+
+        let Some((Some(sel_node), branches, default_stmt)) = parse_case_branches(t, stmt) else {
+            return;
+        };
+        let loc = self.stmt_loc(tree_idx, sel_node, ctx);
+
+        // Bind selector (in IEEE 1800 section 12.5 table-wide context when not `case inside`).
+        let (sel_arena, sel_eid, case_w, case_signed, dom_w, dom_s) = if is_inside {
+            let mut sa = ExprArena::new();
+            let Some(se) = self.bind_in_proc(tree_idx, sel_node, ctx, &mut sa, false) else { return };
+            let Some((sw, ss, _)) = sa.get(se).ty.integral_shape() else {
+                self.builder.err(loc, "case selector expression must be integral or packed");
+                return;
+            };
+            (sa, se, sw, ss, sw, ss)
+        } else {
+            let mut peek_arena = ExprArena::new();
+            let mut peek_binder = self.make_proc_binder(ctx, &mut peek_arena);
+            let d0 = peek_binder.diags.len();
+            let sel_peek = peek_binder.peek_self_shape(tree_idx, sel_node);
+            if peek_binder.diags.len() > d0 || sel_peek.is_none() {
+                self.flush_expr_diags(peek_binder.diags);
+                let mut sa = ExprArena::new();
+                if self.bind_in_proc(tree_idx, sel_node, ctx, &mut sa, false).is_some() {
+                    self.builder.err(loc, "case selector expression must be integral or packed");
+                }
+                return;
+            }
+            let (sw, ss, _) = sel_peek.expect("checked Some");
+            let mut cw = sw;
+            let mut cs = ss;
+            for (pats, _) in &branches {
+                for &pat_node in pats {
+                    if let Some((pw, ps, _)) = peek_binder.peek_self_shape(tree_idx, pat_node) {
+                        cw = cw.max(pw);
+                        cs = cs && ps;
+                    }
+                }
+            }
+            let mut sa = ExprArena::new();
+            let mut sb = self.make_proc_binder(ctx, &mut sa);
+            let Some(se) = sb.bind_with_context(tree_idx, sel_node, cw, cs) else {
+                self.flush_expr_diags(sb.diags);
+                return;
+            };
+            self.flush_expr_diags(sb.diags);
+            let mut root_e = se;
+            while let ExprKind::Resize { arg, .. } | ExprKind::CastFourState { arg, .. } = sa.get(root_e).kind {
+                root_e = arg;
+            }
+            let (dw, ds) = if sa.get(root_e).ty.bit_width() == Some(sw) { (sw, ss) } else { (cw, cs) };
+            (sa, se, cw, cs, dw, ds)
+        };
+        let sel_ty = sel_arena.get(sel_eid).ty.clone();
+        let sel_cval = sel_arena.get(sel_eid).cval.clone();
+        if ctx.in_initial && sel_cval.as_ref().is_none_or(|c| !c.known()) {
+            self.builder.unsup(loc, "non-constant 'case' selector inside initial block is not supported");
+            return;
+        }
+        let Some(sel_val) = self.lower_in_proc(&sel_arena, sel_eid, ctx).and_then(|o| o.as_packed()) else { return };
+
+        let base_ctx = ctx.clone();
+        let orig_reach = ctx.effective_reach(&mut self.builder, loc);
+        let mut unmatched = self.builder.alloc_const(CVal::new(1, false, 1), false, loc);
+        let mut any_constant_exhaustive = false;
+        let mut const_pats: Vec<ConstCasePat> = Vec::new();
+
+        let mut arm_defs: Vec<FxMap<usize, Vec<bool>>> = Vec::new();
+        let mut evaluated_arms: Vec<(ValueId, ProcCtx)> = Vec::with_capacity(branches.len());
+
+        for (pats, arm_stmt) in &branches {
+            let mut arm_hit = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
+            for &pat_node in pats {
+                if let Some((hit, cp_opt)) = self.eval_case_item_match(
+                    tree_idx,
+                    pat_node,
+                    sel_val,
+                    &sel_ty,
+                    sel_cval.as_ref(),
+                    case_w,
+                    case_signed,
+                    is_inside,
+                    is_casez,
+                    is_casex,
+                    &base_ctx,
+                    loc,
+                ) {
+                    if let Some(cp) = cp_opt {
+                        const_pats.push(cp);
+                    }
+                    arm_hit = self.builder.alloc_or1(arm_hit, hit, loc);
+                }
+            }
+            let take_arm = self.builder.alloc_and1(unmatched, arm_hit, loc);
+            let arm_path = self.builder.alloc_and1(orig_reach, take_arm, loc);
+
+            let mut arm_ctx = base_ctx.clone();
+            arm_ctx.path_cond = arm_path;
+            if !arm_ctx.is_statically_unreachable(&self.builder) {
+                self.exec_stmt(tree_idx, *arm_stmt, &mut arm_ctx);
+                arm_defs.push(arm_ctx.slot_writes.iter().map(|(&k, v)| (k, v.def_written.clone())).collect());
+                evaluated_arms.push((arm_hit, arm_ctx));
+                let not_hit = self.builder.alloc_not1(arm_hit, loc);
+                unmatched = self.builder.alloc_and1(unmatched, not_hit, loc);
+            }
+        }
+
+        if default_stmt.is_none() && dom_w <= 10 && !const_pats.is_empty() {
+            let total_states = 1u32 << dom_w;
+            any_constant_exhaustive =
+                (0..total_states).all(|sv| const_pats.iter().any(|cp| cp.matches_two_state(sv, dom_w, dom_s)));
+        }
+
+        let def_ctx_opt = if let Some(def_s) = default_stmt {
+            let def_path = self.builder.alloc_and1(orig_reach, unmatched, loc);
+            let mut def_ctx = base_ctx.clone();
+            def_ctx.path_cond = def_path;
+            if !def_ctx.is_statically_unreachable(&self.builder) {
+                self.exec_stmt(tree_idx, def_s, &mut def_ctx);
+                arm_defs.push(def_ctx.slot_writes.iter().map(|(&k, v)| (k, v.def_written.clone())).collect());
+                Some(def_ctx)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut accum_ctx = if let Some(def_ctx) = def_ctx_opt {
+            let mut acc = def_ctx;
+            for (arm_hit, arm_ctx) in evaluated_arms.into_iter().rev() {
+                acc = self.merge_branch_ctxs(arm_hit, arm_ctx, acc, true, BranchOrigin::Case, modifier, loc);
+            }
+            acc
+        } else if (default_stmt.is_some() || any_constant_exhaustive) && !evaluated_arms.is_empty() {
+            let (_, mut acc) = evaluated_arms.pop().expect("non-empty");
+            for (arm_hit, arm_ctx) in evaluated_arms.into_iter().rev() {
+                acc = self.merge_branch_ctxs(arm_hit, arm_ctx, acc, true, BranchOrigin::Case, modifier, loc);
+            }
+            acc
+        } else {
+            let mut acc = base_ctx.clone();
+            for (arm_hit, arm_ctx) in evaluated_arms.into_iter().rev() {
+                acc = self.merge_branch_ctxs(arm_hit, arm_ctx, acc, false, BranchOrigin::Case, modifier, loc);
+            }
+            acc
+        };
+
+        // Definite-assignment tracking across `case`: bit `b` is definitely assigned iff it was
+        // already definitely assigned before `case`, OR (`covers_all` AND every arm assigned it).
+        let covers_all = (default_stmt.is_some() || any_constant_exhaustive) && !arm_defs.is_empty();
+        for (&sidx, sw) in &mut accum_ctx.slot_writes {
+            let pre_def = base_ctx
+                .slot_writes
+                .get(&sidx)
+                .map(|p| p.def_written.clone())
+                .unwrap_or_else(|| vec![false; sw.def_written.len()]);
+            for (b, out_d) in sw.def_written.iter_mut().enumerate() {
+                let all_arms = covers_all && arm_defs.iter().all(|m| m.get(&sidx).is_some_and(|v| v[b]));
+                *out_d = pre_def[b] || all_arms;
+            }
+        }
+
+        accum_ctx.path_cond = ctx.path_cond;
+        *ctx = accum_ctx;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_case_item_match(
+        &mut self,
+        tree_idx: usize,
+        pat_node: NodeId,
+        sel_val: ValueId,
+        sel_ty: &RtlType,
+        sel_cval: Option<&CVal>,
+        case_w: u32,
+        case_signed: bool,
+        is_inside: bool,
+        is_casez: bool,
+        is_casex: bool,
+        ctx: &ProcCtx,
+        loc: Loc,
+    ) -> Option<(ValueId, Option<ConstCasePat>)> {
+        let t = &self.trees[tree_idx];
+        let (sw, ss, sf) = sel_ty.integral_shape()?;
+
+        if is_inside && t.kind(pat_node) == SyntaxKind::OpenRange {
+            let kids: Vec<NodeId> = t.children(pat_node).filter(|&c| t.kind(c) != SyntaxKind::Attribute).collect();
+            if kids.len() == 2 {
+                let (cw, cs) = {
+                    let mut peek_arena = ExprArena::new();
+                    let mut pb = self.make_proc_binder(ctx, &mut peek_arena);
+                    let lsh = pb.peek_self_shape(tree_idx, kids[0]).unwrap_or((sw, ss, sf));
+                    let hsh = pb.peek_self_shape(tree_idx, kids[1]).unwrap_or((sw, ss, sf));
+                    (sw.max(lsh.0).max(hsh.0), ss && lsh.1 && hsh.1)
+                };
+                let mut arena = ExprArena::new();
+                let (lo_e, hi_e) = {
+                    let mut binder = self.make_proc_binder(ctx, &mut arena);
+                    let le = binder.bind_with_context(tree_idx, kids[0], cw, cs);
+                    let he = binder.bind_with_context(tree_idx, kids[1], cw, cs);
+                    self.flush_expr_diags(binder.diags);
+                    (le?, he?)
+                };
+                let ls = arena.get(lo_e).ty.is_signed();
+                let lf = arena.get(lo_e).ty.is_four_state();
+                let hs = arena.get(hi_e).ty.is_signed();
+                let hf = arena.get(hi_e).ty.is_four_state();
+                let lo_cval = arena.get(lo_e).cval.clone();
+                let hi_cval = arena.get(hi_e).cval.clone();
+                let lo_v = self.lower_in_proc(&arena, lo_e, ctx)?.as_packed()?;
+                let hi_v = self.lower_in_proc(&arena, hi_e, ctx)?.as_packed()?;
+                let eff_cs = ss && ls && hs;
+                let f4 = sf || lf || hf;
+                let s_ext = self.builder.resize_val(sel_val, cw, eff_cs, eff_cs, loc);
+                let lo_ext = self.builder.resize_val(lo_v, cw, eff_cs, eff_cs, loc);
+                let hi_ext = self.builder.resize_val(hi_v, cw, eff_cs, eff_cs, loc);
+                let cmp = if eff_cs { NetOp::SLe } else { NetOp::ULe };
+                let ge = self.builder.alloc_op(cmp.clone(), vec![lo_ext, s_ext], 1, false, f4, loc);
+                let le = self.builder.alloc_op(cmp, vec![s_ext, hi_ext], 1, false, f4, loc);
+                let cp = match (lo_cval, hi_cval) {
+                    (Some(lc), Some(hc)) if lc.known() && hc.known() => {
+                        Some(ConstCasePat::Range { lo: lc.cast(cw, eff_cs), hi: hc.cast(cw, eff_cs), cw, cs: eff_cs })
+                    }
+                    _ => None,
+                };
+                return Some((self.builder.alloc_and1(ge, le, loc), cp));
+            }
+        }
+
+        let (cw, cs) = if is_inside {
+            let mut peek_arena = ExprArena::new();
+            let mut pb = self.make_proc_binder(ctx, &mut peek_arena);
+            let psh = pb.peek_self_shape(tree_idx, pat_node).unwrap_or((sw, ss, sf));
+            (sw.max(psh.0), ss && psh.1)
+        } else {
+            (case_w, case_signed)
+        };
+
+        let mut arena = ExprArena::new();
+        let pat_e = {
+            let mut binder = self.make_proc_binder(ctx, &mut arena);
+            let r = binder.bind_with_context(tree_idx, pat_node, cw, cs);
+            self.flush_expr_diags(binder.diags);
+            r?
+        };
+        let pat_loc = arena.get(pat_e).loc;
+        let ps = arena.get(pat_e).ty.is_signed();
+        let pf = arena.get(pat_e).ty.is_four_state();
+        let eff_cs = ss && ps;
+        let pat_cval = arena.get(pat_e).cval.clone().map(|c| c.cast(cw, eff_cs));
+        let sel_cval_ext = sel_cval.map(|c| c.cast(cw, eff_cs));
+
+        if (is_casez || is_casex) && !is_inside && self.config.allow_four_state_ops && pat_cval.is_none() {
+            self.builder
+                .unsup(pat_loc, "non-constant casez/casex item is not supported when allow_four_state_ops is enabled");
+            return None;
+        }
+
+        // `case (...) inside`: asymmetric wildcard equality (`==?`), only RHS `x`/`z`/`?` are wildcards.
+        if is_inside {
+            if let Some(pat) = &pat_cval {
+                if !pat.known() {
+                    let s_ext = self.builder.resize_val(sel_val, cw, eff_cs, eff_cs, loc);
+                    let hit = self.builder.alloc_op(NetOp::WildEq { rhs: pat.clone() }, vec![s_ext], 1, false, sf, loc);
+                    let cp = ConstCasePat::Wild { val: pat.clone(), wild_mask: pat.u.clone(), cw, cs: eff_cs };
+                    return Some((hit, Some(cp)));
+                }
+            }
+            let pat_v = self.lower_in_proc(&arena, pat_e, ctx)?.as_packed()?;
+            let s_ext = self.builder.resize_val(sel_val, cw, eff_cs, eff_cs, loc);
+            let p_ext = self.builder.resize_val(pat_v, cw, eff_cs, eff_cs, loc);
+            let hit = self.builder.alloc_op(NetOp::Eq, vec![s_ext, p_ext], 1, false, sf || pf, loc);
+            let cp = pat_cval.filter(|c| c.known()).map(|val| ConstCasePat::Exact { val, cw, cs: eff_cs });
+            return Some((hit, cp));
+        }
+
+        // `casez`: ONLY `z`/`?` bits (`cval_z_mask`) are wildcards, symmetric across constant `sel` and `pat`.
+        if is_casez && !is_casex {
+            let pat_z = pat_cval.as_ref().map(cval_z_mask).unwrap_or_else(|| Int::from(0));
+            let sel_z = sel_cval_ext.as_ref().map(cval_z_mask).unwrap_or_else(|| Int::from(0));
+            let wild_z = pat_z.or(&sel_z).trunc(cw.max(1), false);
+            let keep_mask = wild_z.not().trunc(cw.max(1), false);
+            let pat_x_nonwild =
+                pat_cval.as_ref().map(|p| cval_x_only_mask(p).and(&keep_mask)).unwrap_or_else(|| Int::from(0));
+            let sel_x_nonwild =
+                sel_cval_ext.as_ref().map(|s| cval_x_only_mask(s).and(&keep_mask)).unwrap_or_else(|| Int::from(0));
+            let has_nonwild_x = !pat_x_nonwild.is_zero() || !sel_x_nonwild.is_zero();
+
+            if !self.config.allow_four_state_ops {
+                if has_nonwild_x {
+                    let zero = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
+                    return Some((zero, None));
+                }
+                if !wild_z.is_zero() {
+                    if let Some(pat) = &pat_cval {
+                        let s_ext = self.builder.resize_val(sel_val, cw, eff_cs, eff_cs, loc);
+                        let eff_pat = CVal::four(cw, eff_cs, pat.bits_v().or(&wild_z), wild_z.clone());
+                        let hit = self.builder.alloc_op(NetOp::WildEq { rhs: eff_pat }, vec![s_ext], 1, false, sf, loc);
+                        let cp = ConstCasePat::Wild { val: pat.clone(), wild_mask: wild_z, cw, cs: eff_cs };
+                        return Some((hit, Some(cp)));
+                    }
+                    let pat_v = self.lower_in_proc(&arena, pat_e, ctx)?.as_packed()?;
+                    let p_ext = self.builder.resize_val(pat_v, cw, eff_cs, eff_cs, loc);
+                    let sel = sel_cval_ext.as_ref().expect("wild_z non-zero requires constant sel or pat");
+                    let eff_sel = CVal::four(cw, eff_cs, sel.bits_v().or(&wild_z), wild_z);
+                    let hit = self.builder.alloc_op(NetOp::WildEq { rhs: eff_sel }, vec![p_ext], 1, false, pf, loc);
+                    return Some((hit, None));
+                }
+            } else {
+                let pat_v = self.lower_in_proc(&arena, pat_e, ctx)?.as_packed()?;
+                let s_ext = self.builder.resize_val(sel_val, cw, eff_cs, eff_cs, loc);
+                let p_ext = self.builder.resize_val(pat_v, cw, eff_cs, eff_cs, loc);
+                let hit = if !wild_z.is_zero() {
+                    let keep_c = self.builder.alloc_const(CVal::four(cw, eff_cs, keep_mask, Int::from(0)), false, loc);
+                    let lhs_m = self.builder.alloc_op(NetOp::And, vec![s_ext, keep_c], cw, eff_cs, sf, loc);
+                    let rhs_m = self.builder.alloc_op(NetOp::And, vec![p_ext, keep_c], cw, eff_cs, pf, loc);
+                    self.builder.alloc_op(NetOp::CaseEq, vec![lhs_m, rhs_m], 1, false, false, loc)
+                } else {
+                    self.builder.alloc_op(NetOp::CaseEq, vec![s_ext, p_ext], 1, false, false, loc)
+                };
+                let cp = if has_nonwild_x {
+                    None
+                } else {
+                    pat_cval.map(|val| {
+                        if wild_z.is_zero() {
+                            ConstCasePat::Exact { val, cw, cs: eff_cs }
+                        } else {
+                            ConstCasePat::Wild { val, wild_mask: wild_z, cw, cs: eff_cs }
+                        }
+                    })
+                };
+                return Some((hit, cp));
+            }
+        }
+
+        // `casex`: both `x` and `z`/`?` (`cval.u`) are wildcards, symmetric across constant `sel` and `pat`.
+        if is_casex {
+            let pat_w = pat_cval.as_ref().map(|p| p.u.clone()).unwrap_or_else(|| Int::from(0));
+            let sel_w = sel_cval_ext.as_ref().map(|s| s.u.clone()).unwrap_or_else(|| Int::from(0));
+            let wild = pat_w.or(&sel_w).trunc(cw.max(1), false);
+            if !self.config.allow_four_state_ops {
+                if !wild.is_zero() {
+                    if let Some(pat) = &pat_cval {
+                        let s_ext = self.builder.resize_val(sel_val, cw, eff_cs, eff_cs, loc);
+                        let eff_pat = CVal::four(cw, eff_cs, pat.bits_v().or(&wild), wild.clone());
+                        let hit = self.builder.alloc_op(NetOp::WildEq { rhs: eff_pat }, vec![s_ext], 1, false, sf, loc);
+                        let cp = ConstCasePat::Wild { val: pat.clone(), wild_mask: wild, cw, cs: eff_cs };
+                        return Some((hit, Some(cp)));
+                    }
+                    let pat_v = self.lower_in_proc(&arena, pat_e, ctx)?.as_packed()?;
+                    let p_ext = self.builder.resize_val(pat_v, cw, eff_cs, eff_cs, loc);
+                    let sel = sel_cval_ext.as_ref().expect("wild non-zero requires constant sel or pat");
+                    let eff_sel = CVal::four(cw, eff_cs, sel.bits_v().or(&wild), wild);
+                    let hit = self.builder.alloc_op(NetOp::WildEq { rhs: eff_sel }, vec![p_ext], 1, false, pf, loc);
+                    return Some((hit, None));
+                }
+            } else {
+                let pat_v = self.lower_in_proc(&arena, pat_e, ctx)?.as_packed()?;
+                let s_ext = self.builder.resize_val(sel_val, cw, eff_cs, eff_cs, loc);
+                let p_ext = self.builder.resize_val(pat_v, cw, eff_cs, eff_cs, loc);
+                let hit = if !wild.is_zero() {
+                    let keep_mask = wild.not().trunc(cw.max(1), false);
+                    let keep_c = self.builder.alloc_const(CVal::four(cw, eff_cs, keep_mask, Int::from(0)), false, loc);
+                    let lhs_m = self.builder.alloc_op(NetOp::And, vec![s_ext, keep_c], cw, eff_cs, sf, loc);
+                    let rhs_m = self.builder.alloc_op(NetOp::And, vec![p_ext, keep_c], cw, eff_cs, pf, loc);
+                    self.builder.alloc_op(NetOp::CaseEq, vec![lhs_m, rhs_m], 1, false, false, loc)
+                } else {
+                    self.builder.alloc_op(NetOp::CaseEq, vec![s_ext, p_ext], 1, false, false, loc)
+                };
+                let cp = pat_cval.map(|val| {
+                    if wild.is_zero() {
+                        ConstCasePat::Exact { val, cw, cs: eff_cs }
+                    } else {
+                        ConstCasePat::Wild { val, wild_mask: wild, cw, cs: eff_cs }
+                    }
+                });
+                return Some((hit, cp));
+            }
+        }
+
+        // Plain `case` (or `casez`/`casex` in 2-state mode with zero wildcards/unknowns).
+        let xprop_case = self.config.branch_x_mode != BranchXMode::IeeeOptimistic;
+        if !self.config.allow_four_state_ops && !xprop_case {
+            let pat_has_unk = pat_cval.as_ref().is_some_and(|p| !p.known());
+            let sel_has_unk = sel_cval_ext.as_ref().is_some_and(|s| !s.known());
+            if pat_has_unk || sel_has_unk {
+                let eq = match (&sel_cval_ext, &pat_cval) {
+                    (Some(sc), Some(pc)) => sc == pc,
+                    _ => false,
+                };
+                let hit = self.builder.alloc_const(CVal::new(1, false, i128::from(eq)), false, loc);
+                return Some((hit, None));
+            }
+        }
+
+        let pat_v = self.lower_in_proc(&arena, pat_e, ctx)?.as_packed()?;
+        let s_ext = self.builder.resize_val(sel_val, cw, eff_cs, eff_cs, loc);
+        let p_ext = self.builder.resize_val(pat_v, cw, eff_cs, eff_cs, loc);
+        let use_case_eq = self.config.allow_four_state_ops && !xprop_case;
+        let cmp_op = if use_case_eq { NetOp::CaseEq } else { NetOp::Eq };
+        let out_four = if use_case_eq { false } else { sf || pf };
+        let hit = self.builder.alloc_op(cmp_op, vec![s_ext, p_ext], 1, false, out_four, loc);
+        let cp = pat_cval.filter(|c| c.known()).map(|val| ConstCasePat::Exact { val, cw, cs: eff_cs });
+        Some((hit, cp))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn merge_branch_ctxs(
+        &mut self,
+        cond: ValueId,
+        then_ctx: ProcCtx,
+        else_ctx: ProcCtx,
+        has_explicit_else: bool,
+        origin: BranchOrigin,
+        modifier: DecisionModifier,
+        loc: Loc,
+    ) -> ProcCtx {
+        let mut merged = else_ctx.clone();
+        merged.returned_cond = self.builder.alloc_op(
+            NetOp::Mux,
+            vec![cond, then_ctx.returned_cond, else_ctx.returned_cond],
+            1,
+            false,
+            false,
+            loc,
+        );
+        merged.break_cond = self.builder.alloc_op(
+            NetOp::Mux,
+            vec![cond, then_ctx.break_cond, else_ctx.break_cond],
+            1,
+            false,
+            false,
+            loc,
+        );
+        merged.continue_cond = self.builder.alloc_op(
+            NetOp::Mux,
+            vec![cond, then_ctx.continue_cond, else_ctx.continue_cond],
+            1,
+            false,
+            false,
+            loc,
+        );
+
+        // Merge local variables.
+        let mut all_lids: Vec<LocalId> = then_ctx.cur_locals.keys().copied().collect();
+        for &lid in else_ctx.cur_locals.keys() {
+            if !all_lids.contains(&lid) {
+                all_lids.push(lid);
+            }
+        }
+        for lid in all_lids {
+            let tv = then_ctx.cur_locals.get(&lid).cloned();
+            let ev = else_ctx.cur_locals.get(&lid).cloned();
+            if let (Some(t_ov), Some(e_ov)) = (tv, ev) {
+                let ty = merged
+                    .local_decls
+                    .values()
+                    .find(|lb| lb.id == lid)
+                    .map(|lb| lb.ty.clone())
+                    .unwrap_or(RtlType::Void);
+                let mv = mux_obj_val(&mut self.builder, cond, t_ov, e_ov, &ty, Some((origin, modifier)), loc);
+                let new_cval = mv.as_packed().and_then(|v| self.builder.const_cval(v).cloned());
+                for lb in merged.local_decls.values_mut() {
+                    if lb.id == lid {
+                        lb.cval = new_cval.clone();
+                    }
+                }
+                merged.cur_locals.insert(lid, mv);
+            }
+        }
+
+        // Merge module symbol blocking-read maps (`cur_syms`).
+        let mut all_sids: Vec<SymbolId> = then_ctx.cur_syms.keys().copied().collect();
+        for &sid in else_ctx.cur_syms.keys() {
+            if !all_sids.contains(&sid) {
+                all_sids.push(sid);
+            }
+        }
+        for sid in all_sids {
+            let ty = self.design.symbol(sid).ty.clone();
+            let slot = match self.sym_slots.get(&sid).cloned() {
+                Some(s) => s,
+                None => continue,
+            };
+            let t_ov = then_ctx.cur_syms.get(&sid).cloned().unwrap_or_else(|| self.read_slot_obj(&slot, loc));
+            let e_ov = else_ctx.cur_syms.get(&sid).cloned().unwrap_or_else(|| self.read_slot_obj(&slot, loc));
+            let mv = mux_obj_val(&mut self.builder, cond, t_ov, e_ov, &ty, Some((origin, modifier)), loc);
+            merged.cur_syms.insert(sid, mv);
+        }
+
+        // Merge per-slot writes (`slot_writes`).
+        let mut all_slots: Vec<usize> = then_ctx.slot_writes.keys().copied().collect();
+        for &sidx in else_ctx.slot_writes.keys() {
+            if !all_slots.contains(&sidx) {
+                all_slots.push(sidx);
+            }
+        }
+        for sidx in all_slots {
+            let w = self.slots[sidx].width;
+            let s = self.slots[sidx].signed;
+            let four = self.slots[sidx].four_state;
+            let def_v = self.slot_placeholders[sidx];
+            let zero1 = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
+
+            let t_sw = then_ctx.slot_writes.get(&sidx);
+            let e_sw = else_ctx.slot_writes.get(&sidx);
+            let first_loc = t_sw.or(e_sw).map_or(loc, |x| x.first_loc);
+            let has_blocking = t_sw.is_some_and(|x| x.has_blocking) || e_sw.is_some_and(|x| x.has_blocking);
+            let has_nba = t_sw.is_some_and(|x| x.has_nba) || e_sw.is_some_and(|x| x.has_nba);
+
+            let t_cur = t_sw.map_or(def_v, |x| x.cur_val);
+            let e_cur = e_sw.map_or(def_v, |x| x.cur_val);
+            let m_cur = self.builder.alloc_op(NetOp::Mux, vec![cond, t_cur, e_cur], w, s, four, loc);
+            self.builder.record_branch_mux(m_cur, origin, modifier, loc);
+
+            let t_nxt = t_sw.map_or(def_v, |x| x.next_val);
+            let e_nxt = e_sw.map_or(def_v, |x| x.next_val);
+            let m_nxt = self.builder.alloc_op(NetOp::Mux, vec![cond, t_nxt, e_nxt], w, s, four, loc);
+            self.builder.record_branch_mux(m_nxt, origin, modifier, loc);
+
+            let mut ever = vec![false; w as usize];
+            let mut def = vec![false; w as usize];
+            let mut wcond = vec![zero1; w as usize];
+            // Bits written together share their write condition: one node for each
+            // distinct pair, none where both branches agree. A wide signal written a
+            // field at a time would otherwise get a node for every bit at every `if`.
+            let mut shared: FxMap<(ValueId, ValueId), ValueId> = FxMap::default();
+            for b in 0..(w as usize) {
+                let te = t_sw.is_some_and(|x| x.ever_written[b]);
+                let ee = e_sw.is_some_and(|x| x.ever_written[b]);
+                ever[b] = te || ee;
+
+                let td = t_sw.is_some_and(|x| x.def_written[b]);
+                let ed = e_sw.is_some_and(|x| x.def_written[b]);
+                let _ = has_explicit_else;
+                def[b] = td && ed;
+
+                let twc = t_sw.map_or(zero1, |x| x.write_cond[b]);
+                let ewc = e_sw.map_or(zero1, |x| x.write_cond[b]);
+                wcond[b] = if twc == ewc {
+                    twc
+                } else {
+                    *shared.entry((twc, ewc)).or_insert_with(|| {
+                        self.builder.alloc_op(NetOp::Mux, vec![cond, twc, ewc], 1, false, false, loc)
+                    })
+                };
+            }
+            merged.slot_writes.insert(
+                sidx,
+                SlotWriteState {
+                    cur_val: m_cur,
+                    next_val: m_nxt,
+                    ever_written: ever,
+                    def_written: def,
+                    write_cond: wcond,
+                    first_loc,
+                    has_blocking,
+                    has_nba,
+                },
+            );
+        }
+
+        merged
+    }
+
+    fn exec_immediate_assert(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx) {
+        let t = &self.trees[tree_idx];
+        let loc = self.stmt_loc(tree_idx, stmt, ctx);
+        let label = extract_stmt_label(t, stmt);
+        let own = own_toks(t, stmt);
+        let kind = if own.contains(&"assume") {
+            CheckKind::Assume
+        } else if own.contains(&"cover") {
+            CheckKind::Cover
+        } else {
+            CheckKind::Assert
+        };
+        let Some(cond_node) =
+            t.children(stmt).find(|&c| !matches!(t.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel))
+        else {
+            return;
+        };
+        let Some(expr_val) = self.eval_proc_cond(tree_idx, cond_node, ctx) else { return };
+        let enable = ctx.effective_reach(&mut self.builder, loc);
+        self.push_check(
+            ctx.inst_id,
+            &ctx.scope_prefix,
+            Check { kind, label, immediate: true, enable, expr: expr_val, clock: ctx.active_clock, loc },
+        );
+    }
+
+    /// An immediate assertion in an `initial` block is a check at time zero. One over
+    /// constants (the usual parameter check) is decided here: true adds nothing to the
+    /// netlist, false is an error unless its action only warns. One over signals is not
+    /// modeled.
+    fn exec_initial_assert(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx) {
+        let t = &self.trees[tree_idx];
+        let loc = self.stmt_loc(tree_idx, stmt, ctx);
+        let own = own_toks(t, stmt);
+        let Some(cond_node) =
+            t.children(stmt).find(|&c| !matches!(t.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel))
+        else {
+            return;
+        };
+        let diags_before = self.builder.diags.len();
+        let cond = self.eval_proc_cond(tree_idx, cond_node, ctx);
+        if self.config.skip_initial_checks && cond.is_none_or(|c| self.builder.const_cval(c).is_none()) {
+            // Left out on request, along with anything its condition could not lower.
+            self.builder.diags.truncate(diags_before);
+            return;
+        }
+        let Some(cond) = cond else { return };
+        match self.builder.const_cval(cond) {
+            Some(c) if c.known() && c.is_true() => {}
+            Some(c) if c.known() => {
+                if own.contains(&"cover") {
+                    return;
+                }
+                // `else $warning(...)` or `else $info(...)` reports and carries on.
+                let mut tasks = subtree_preorder(t, stmt)
+                    .into_iter()
+                    .filter(|&n| t.kind(n) == SyntaxKind::NameExpr)
+                    .map(|n| t.bare_text(n).trim().to_string())
+                    .filter(|name| name.starts_with('$'));
+                let only_warns = t.child(stmt, SyntaxKind::ElseClause).is_some()
+                    && tasks.all(|name| !matches!(name.as_str(), "$error" | "$fatal"));
+                if !only_warns {
+                    let what = if own.contains(&"assume") { "assumption" } else { "assertion" };
+                    self.builder.err(loc, format!("immediate {what} in initial block is false"));
+                }
+            }
+            _ => self
+                .builder
+                .unsup(loc, "immediate assertion on a non-constant value inside initial block is not supported"),
+        }
+    }
+
+    /// Whether the statement can only check and report: assertions, the display and
+    /// severity tasks, and the blocks, branches, loops and delays around them.
+    pub(crate) fn is_check_only(&self, tree_idx: usize, root: NodeId) -> bool {
+        let t = &self.trees[tree_idx];
+        subtree_preorder(t, root).into_iter().all(|n| match t.kind(n) {
+            SyntaxKind::ExprStmt => t
+                .children(n)
+                .find(|&c| !matches!(t.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel))
+                .is_none_or(|e| is_report_task_call(t, e)),
+            SyntaxKind::WaitStmt
+            | SyntaxKind::EventTrigger
+            | SyntaxKind::TimedExpr
+            | SyntaxKind::DataDecl
+            | SyntaxKind::CaseStmt => false,
+            _ => true,
+        })
+    }
+
+    fn exec_return_stmt(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx) {
+        let t = &self.trees[tree_idx];
+        let loc = self.stmt_loc(tree_idx, stmt, ctx);
+        let expr_opt = t.children(stmt).find(|&c| t.kind(c) != SyntaxKind::Attribute);
+        if let (Some(ret_expr), Some((ret_lid, ret_ty))) = (expr_opt, ctx.ret_local.clone()) {
+            let mut arena = ExprArena::new();
+            let mut binder = self.make_proc_binder(ctx, &mut arena);
+            let eid_opt = binder.bind_assigned(tree_idx, ret_expr, &ret_ty);
+            self.flush_expr_diags(binder.diags);
+            if let Some(eid) = eid_opt {
+                if let Some(val) = self.lower_in_proc(&arena, eid, ctx) {
+                    let reach = ctx.local_reach(&mut self.builder, loc);
+                    let prev = ctx
+                        .cur_locals
+                        .get(&ret_lid)
+                        .cloned()
+                        .unwrap_or_else(|| make_oob_obj_val(&mut self.builder, &ret_ty, loc));
+                    let updated = mux_obj_val(&mut self.builder, reach, val, prev, &ret_ty, None, loc);
+                    ctx.cur_locals.insert(ret_lid, updated);
+                }
+            }
+        }
+        let reach = ctx.local_reach(&mut self.builder, loc);
+        ctx.returned_cond = self.builder.alloc_or1(ctx.returned_cond, reach, loc);
+    }
+
+    pub(crate) fn exec_expr_stmt(&mut self, tree_idx: usize, expr_node: NodeId, ctx: &mut ProcCtx) {
+        self.exec_expr_stmt_with_label(tree_idx, expr_node, None, ctx);
+    }
+
+    pub(crate) fn exec_expr_stmt_with_label(
+        &mut self,
+        tree_idx: usize,
+        expr_node: NodeId,
+        stmt_label: Option<String>,
+        ctx: &mut ProcCtx,
+    ) {
+        let t = &self.trees[tree_idx];
+        let loc = self.stmt_loc(tree_idx, expr_node, ctx);
+        if ctx.in_initial {
+            if t.kind(expr_node) == SyntaxKind::BinaryExpr {
+                let kids: Vec<NodeId> = t.children(expr_node).filter(|&c| t.kind(c) != SyntaxKind::Attribute).collect();
+                let op = own_toks(t, expr_node).into_iter().next().unwrap_or("");
+                if kids.len() == 2 && matches!(op, "=" | "<=") {
+                    self.exec_assignment(tree_idx, kids[0], op, Some(kids[1]), ctx, loc);
+                    return;
+                }
+            }
+            if is_report_task_call(t, expr_node) {
+                return;
+            }
+            self.builder.unsup(loc, "unsupported expression statement or task call inside initial block");
+            return;
+        }
+        match t.kind(expr_node) {
+            SyntaxKind::BinaryExpr => {
+                let kids: Vec<NodeId> = t.children(expr_node).filter(|&c| t.kind(c) != SyntaxKind::Attribute).collect();
+                let op = own_toks(t, expr_node).into_iter().next().unwrap_or("");
+                if kids.len() == 2 && is_assign_op(op) {
+                    self.exec_assignment(tree_idx, kids[0], op, Some(kids[1]), ctx, loc);
+                    return;
+                }
+            }
+            SyntaxKind::PrefixExpr | SyntaxKind::PostfixExpr => {
+                let op = own_toks(t, expr_node).into_iter().next().unwrap_or("");
+                if matches!(op, "++" | "--") {
+                    if let Some(target) = t.children(expr_node).find(|&c| t.kind(c) != SyntaxKind::Attribute) {
+                        let assign_op = if op == "++" { "+=" } else { "-=" };
+                        self.exec_assignment(tree_idx, target, assign_op, None, ctx, loc);
+                        return;
+                    }
+                }
+            }
+            SyntaxKind::CallExpr => {
+                self.exec_call_stmt(tree_idx, expr_node, stmt_label, ctx, loc);
+                return;
+            }
+            SyntaxKind::NameExpr | SyntaxKind::ScopedExpr | SyntaxKind::MemberExpr => {
+                // Zero-arg task call (`my_task;`, `pkg::my_task;`, or `bus.clear;`).
+                self.exec_call_stmt(tree_idx, expr_node, stmt_label, ctx, loc);
+                return;
+            }
+            _ => {}
+        }
+        // Other standalone expression (e.g. `void'(fn_call(...))`): bind and evaluate for side-effects/inlining.
+        let mut arena = ExprArena::new();
+        if let Some(eid) = self.bind_in_proc(tree_idx, expr_node, ctx, &mut arena, false) {
+            let _ = self.lower_in_proc(&arena, eid, ctx);
+        }
+    }
+
+    pub(crate) fn exec_assignment(
+        &mut self,
+        tree_idx: usize,
+        lhs_node: NodeId,
+        op: &str,
+        rhs_node: Option<NodeId>,
+        ctx: &mut ProcCtx,
+        loc: Loc,
+    ) {
+        let is_nba = op == "<=";
+        if is_nba && !matches!(ctx.kind, ProcKind::Clocked | ProcKind::AlwaysLatch | ProcKind::Subroutine) {
+            self.builder.err(loc, "non-blocking assignment ('<=') is illegal inside combinational block");
+            return;
+        }
+        self.check_modport_lhs_legality(ctx.inst_id, tree_idx, lhs_node, &ctx.scope_prefix, loc);
+
+        if is_streaming_concat_node(&self.trees[tree_idx], lhs_node) {
+            if op != "=" && op != "<=" {
+                self.builder.err(loc, "compound assignment on streaming concatenation LHS is illegal");
+                return;
+            }
+            let Some(rn) = rhs_node else { return };
+            let mut arena = ExprArena::new();
+            let stream_lhs_opt = {
+                let mut binder = self.make_proc_binder(ctx, &mut arena);
+                let out = binder.bind_streaming_lhs(tree_idx, lhs_node);
+                self.flush_expr_diags(binder.diags);
+                out
+            };
+            let Some(stream_lhs) = stream_lhs_opt else { return };
+            let Some(rhs_eid) = self.bind_in_proc(tree_idx, rn, ctx, &mut arena, false) else { return };
+            if self.reject_tristate_z(&arena, rhs_eid) {
+                return;
+            }
+            let Some(rhs_val) = self.lower_in_proc(&arena, rhs_eid, ctx) else { return };
+            let Some(rv) = prepare_streaming_unpack_rhs(&mut self.builder, &rhs_val, &stream_lhs, loc) else {
+                return;
+            };
+            if ctx.in_initial && self.builder.const_cval(rv).is_none() {
+                self.builder.unsup(loc, "non-constant initial assignment is not supported");
+                return;
+            }
+            let (total_w, _, four) = self.builder.node_shape(rv);
+            let mut hi_cursor = total_w;
+            for part_eid in stream_lhs.parts {
+                let pw = arena.get(part_eid).ty.bit_width().unwrap_or(1);
+                if hi_cursor < pw {
+                    break;
+                }
+                let lo = hi_cursor - pw;
+                let slice =
+                    self.builder.alloc_op(NetOp::Slice { hi: hi_cursor - 1, lo }, vec![rv], pw, false, four, loc);
+                self.apply_bound_lhs_write(&arena, part_eid, ObjVal::Packed(slice), is_nba, ctx, loc);
+                hi_cursor = lo;
+            }
+            return;
+        }
+
+        let mut arena = ExprArena::new();
+        let Some(lhs_eid) = self.bind_in_proc(tree_idx, lhs_node, ctx, &mut arena, false) else { return };
+        let lhs_ty = arena.get(lhs_eid).ty.clone();
+
+        // Concatenation LHS `{a, b} = rhs;` / `{a, b} <= rhs;`.
+        if let ExprKind::Concat(parts) = arena.get(lhs_eid).kind.clone() {
+            if op != "=" && op != "<=" {
+                self.builder.err(loc, "compound assignment on concatenation LHS is illegal");
+                return;
+            }
+            let Some(rn) = rhs_node else { return };
+            let mut binder = self.make_proc_binder(ctx, &mut arena);
+            let rhs_eid_opt = binder.bind_assigned(tree_idx, rn, &lhs_ty);
+            self.flush_expr_diags(binder.diags);
+            let Some(rhs_eid) = rhs_eid_opt else { return };
+            let Some(rv) = self.lower_in_proc(&arena, rhs_eid, ctx).and_then(|o| o.as_packed()) else { return };
+            if ctx.in_initial && self.builder.const_cval(rv).is_none() {
+                self.builder.unsup(loc, "non-constant initial assignment is not supported");
+                return;
+            }
+            let (total_w, _, four) = self.builder.node_shape(rv);
+            let mut hi_cursor = total_w;
+            for part_eid in parts {
+                let pw = arena.get(part_eid).ty.bit_width().unwrap_or(1);
+                if hi_cursor < pw {
+                    break;
+                }
+                let lo = hi_cursor - pw;
+                let slice =
+                    self.builder.alloc_op(NetOp::Slice { hi: hi_cursor - 1, lo }, vec![rv], pw, false, four, loc);
+                self.apply_bound_lhs_write(&arena, part_eid, ObjVal::Packed(slice), is_nba, ctx, loc);
+                hi_cursor = lo;
+            }
+            return;
+        }
+
+        // Decompose LHS once so dynamic indices in `a[i] += b` or `a[i]++` are evaluated strictly once.
+        let Some((root, steps)) = self.decompose_lhs(&arena, lhs_eid, ctx, loc) else { return };
+
+        let final_rhs_val = if op == "=" || op == "<=" {
+            let Some(rn) = rhs_node else { return };
+            let mut binder = self.make_proc_binder(ctx, &mut arena);
+            let rhs_eid_opt = binder.bind_assigned(tree_idx, rn, &lhs_ty);
+            self.flush_expr_diags(binder.diags);
+            let Some(rhs_eid) = rhs_eid_opt else { return };
+            if self.reject_tristate_z(&arena, rhs_eid) {
+                return;
+            }
+            let Some(val) = self.lower_in_proc(&arena, rhs_eid, ctx) else { return };
+            if ctx.in_initial && !self.is_const_obj_val(&val) {
+                self.builder.unsup(loc, "non-constant initial assignment is not supported");
+                return;
+            }
+            val
+        } else {
+            // Compound assignment (`+=`, `-=`, ..., `++`, `--`): read current LHS value using pre-evaluated `steps`.
+            let Some(cur_lhs_packed) = self.read_decomposed_lhs_packed(&root, &steps, &lhs_ty, ctx, loc) else {
+                return;
+            };
+            let Some((lw, ls, l4)) = lhs_ty.integral_shape() else {
+                self.builder.err(loc, "compound assignment requires integral/packed operand");
+                return;
+            };
+            let is_shift = matches!(op, "<<=" | ">>=" | "<<<=" | ">>>=");
+            let (rhs_packed, rw, rs, r4) = match rhs_node {
+                Some(rn) => {
+                    let re = if is_shift {
+                        self.bind_in_proc(tree_idx, rn, ctx, &mut arena, false)
+                    } else {
+                        let (rhs_self_w, rhs_self_s) = {
+                            let mut peek_arena = ExprArena::new();
+                            let mut pb = self.make_proc_binder(ctx, &mut peek_arena);
+                            pb.peek_self_shape(tree_idx, rn).map_or((lw, ls), |(w, s, _)| (w, s))
+                        };
+                        let cw = lw.max(rhs_self_w);
+                        let cs = ls && rhs_self_s;
+                        let mut binder = self.make_proc_binder(ctx, &mut arena);
+                        let r = binder.bind_with_context(tree_idx, rn, cw, cs);
+                        self.flush_expr_diags(binder.diags);
+                        r
+                    };
+                    let Some(re) = re else { return };
+                    let Some((rw, rs, r4)) = arena.get(re).ty.integral_shape() else {
+                        self.builder.err(loc, "compound assignment right-hand side must be integral/packed");
+                        return;
+                    };
+                    let Some(rv) = self.lower_in_proc(&arena, re, ctx).and_then(|o| o.as_packed()) else { return };
+                    (rv, rw, rs, r4)
+                }
+                None => (self.builder.alloc_const(CVal::new(lw, ls, 1), false, loc), lw, ls, false),
+            };
+            let res = if is_shift {
+                let nop = match op {
+                    "<<=" | "<<<=" => NetOp::Shl,
+                    ">>>=" if ls => NetOp::AShr,
+                    _ => NetOp::LShr,
+                };
+                self.builder.alloc_op(nop, vec![cur_lhs_packed, rhs_packed], lw, ls, l4 || r4, loc)
+            } else {
+                let cw = lw.max(rw);
+                let cs = ls && rs;
+                let f4 = l4 || r4;
+                let l_ext = self.builder.resize_val(cur_lhs_packed, cw, cs, cs, loc);
+                let r_ext = self.builder.resize_val(rhs_packed, cw, cs, cs, loc);
+                let nop = match op {
+                    "+=" => NetOp::Add,
+                    "-=" => NetOp::Sub,
+                    "*=" => NetOp::Mul,
+                    "/=" => {
+                        if cs {
+                            NetOp::SDiv
+                        } else {
+                            NetOp::UDiv
+                        }
+                    }
+                    "%=" => {
+                        if cs {
+                            NetOp::SMod
+                        } else {
+                            NetOp::UMod
+                        }
+                    }
+                    "&=" => NetOp::And,
+                    "|=" => NetOp::Or,
+                    _ => NetOp::Xor,
+                };
+                let wide = self.builder.alloc_op(nop, vec![l_ext, r_ext], cw, cs, f4, loc);
+                self.builder.resize_val(wide, lw, cs, ls, loc)
+            };
+            ObjVal::Packed(res)
+        };
+
+        self.write_decomposed_lhs(root, &steps, final_rhs_val, is_nba, ctx, loc);
+    }
+
+    fn is_const_obj_val(&self, val: &ObjVal) -> bool {
+        match val {
+            ObjVal::Packed(v) => self.builder.const_cval(*v).is_some(),
+            ObjVal::Struct(fields) => fields.iter().all(|(_, fv)| self.is_const_obj_val(fv)),
+            ObjVal::Elems { elems, .. } => elems.iter().all(|ev| self.is_const_obj_val(ev)),
+            ObjVal::Memory(_) => false,
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_case_branches(t: &Tree, stmt: NodeId) -> Option<(Option<NodeId>, Vec<(Vec<NodeId>, NodeId)>, Option<NodeId>)> {
+    let mut sel_node: Option<NodeId> = None;
+    let mut branches: Vec<(Vec<NodeId>, NodeId)> = Vec::new();
+    let mut default_stmt: Option<NodeId> = None;
+    let mut cur_pats: Vec<NodeId> = Vec::new();
+    let mut in_default = false;
+    let mut after_colon = false;
+
+    for ch in &t.node(stmt).children {
+        match *ch {
+            Child::Token(ti) => {
+                let tok = &t.tokens[ti as usize];
+                if tok.kind.is_trivia() {
+                    continue;
+                }
+                match &*tok.text {
+                    "default" => {
+                        in_default = true;
+                        // Note: `default` may omit `:` in SV (`default y = 0;`)!
+                        after_colon = true;
+                    }
+                    ":" => after_colon = true,
+                    _ => {}
+                }
+            }
+            Child::Node(n) => {
+                if matches!(t.kind(n), SyntaxKind::Attribute | SyntaxKind::StmtLabel) {
+                    continue;
+                }
+                if sel_node.is_none() {
+                    sel_node = Some(n);
+                    continue;
+                }
+                if after_colon {
+                    if in_default {
+                        default_stmt = Some(n);
+                    } else {
+                        branches.push((std::mem::take(&mut cur_pats), n));
+                    }
+                    in_default = false;
+                    after_colon = false;
+                } else {
+                    cur_pats.push(n);
+                }
+            }
+        }
+    }
+    Some((sel_node, branches, default_stmt))
+}

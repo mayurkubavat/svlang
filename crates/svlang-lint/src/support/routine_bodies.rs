@@ -21,14 +21,7 @@ pub(crate) fn stmts(c: &Cst, n: NodeId) -> Vec<NodeId> {
     c.items(n)
 }
 
-/// `if (cond) then [else other]`: condition, then and else statements.
-pub(crate) fn if_parts(c: &Cst, n: NodeId) -> (Option<NodeId>, Option<NodeId>, Option<NodeId>) {
-    let kids = c.items(n);
-    let cond = kids.first().copied();
-    let then = kids.get(1).copied().filter(|&x| c.kind(x) != ElseClause);
-    let other = c.tree.child(n, ElseClause).and_then(|e| c.items(e).into_iter().next());
-    (cond, then, other)
-}
+pub(crate) use crate::support::cst::{if_parts, is_report_guard, is_stmt};
 
 /// A case statement: its expression, and each item's labels and statement
 /// (and whether it is the `default` item).
@@ -78,29 +71,6 @@ pub(crate) fn case_parts(c: &Cst, n: NodeId) -> CaseParts {
     CaseParts { expr, items }
 }
 
-pub(crate) fn is_stmt(c: &Cst, n: NodeId) -> bool {
-    matches!(
-        c.kind(n),
-        SeqBlock
-            | ParBlock
-            | IfStmt
-            | CaseStmt
-            | LoopStmt
-            | DoWhileStmt
-            | TimedStmt
-            | WaitStmt
-            | AssertStmt
-            | EmptyStmt
-            | ExprStmt
-            | ReturnStmt
-            | JumpStmt
-            | DisableStmt
-            | EventTrigger
-            | ProcAssign
-            | RandSequenceStmt
-    )
-}
-
 /// `swe::alwaysExits`.
 pub(crate) fn always_exits(c: &Cst, n: NodeId) -> bool {
     match c.kind(n) {
@@ -144,24 +114,6 @@ pub(crate) fn calls_in(c: &Cst, n: NodeId) -> Vec<NodeId> {
 /// `f(...) with ...`: the outer node of a call with a `with` clause.
 pub(crate) fn is_with_wrapper(c: &Cst, n: NodeId) -> bool {
     c.tree.children(n).next().is_some_and(|x| c.kind(x) == CallExpr)
-}
-
-/// `swe::isReportGuard`: an `if` whose condition only queries reporting.
-pub(crate) fn is_report_guard(c: &Cst, n: NodeId) -> bool {
-    let (Some(cond), _, _) = if_parts(c, n) else { return false };
-    let (mut report, mut other) = (false, false);
-    for call in calls_in(c, cond) {
-        let name = c.callee_name(call);
-        if matches!(
-            name,
-            "uvm_report_enabled" | "get_report_verbosity_level" | "get_report_action" | "uvm_get_report_object"
-        ) {
-            report = true;
-        } else if !crate::support::class_index::is_report_id_part(name) {
-            other = true;
-        }
-    }
-    report && !other
 }
 
 /// `meth::mentionsActive`.

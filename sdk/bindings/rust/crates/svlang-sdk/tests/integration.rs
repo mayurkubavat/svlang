@@ -559,8 +559,7 @@ fn v12_include_dir_define_and_filelist() {
     let dout_row = fl_table.rows().find(|r| r.path == "/a_top/dout").expect("find /a_top/dout");
     assert_eq!(dout_row.width, 16);
 
-    let missing_err =
-        fl_host.load_filelist(tmp_dir.join("no_such.f"), true).expect_err("missing filelist must fail");
+    let missing_err = fl_host.load_filelist(tmp_dir.join("no_such.f"), true).expect_err("missing filelist must fail");
     assert!(matches!(missing_err, SdkError::NotFound(_)));
 
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -608,9 +607,8 @@ endmodule
     assert!(full_json.contains("\"ANL-CAS-002\""), "missing ANL-CAS-002: {full_json}");
     assert!(full_json.contains("IEEE 1800-2023"), "missing IEEE 1800-2023 clause: {full_json}");
 
-    let drv_only = snap
-        .run_analysis_json(Some("anl_top"), analysis_flags::DRIVER_TRACKING, 1)
-        .expect("run driver-only analysis");
+    let drv_only =
+        snap.run_analysis_json(Some("anl_top"), analysis_flags::DRIVER_TRACKING, 1).expect("run driver-only analysis");
     assert!(drv_only.contains("\"ANL-DRV-001\""));
     assert!(!drv_only.contains("\"ANL-LAT-001\""));
     assert!(!drv_only.contains("\"ANL-CAS-001\""));
@@ -618,9 +616,8 @@ endmodule
     // Mutating host cancels snapshot and makes run_analysis_json return Cancelled.
     host.set_file("rtl/anl_top.sv", "module anl_top(input logic a); endmodule\n", Durability::Low)
         .expect("supersede snapshot");
-    let cancel_err = snap
-        .run_analysis_json(Some("anl_top"), analysis_flags::ALL, 0)
-        .expect_err("cancelled snapshot must fail");
+    let cancel_err =
+        snap.run_analysis_json(Some("anl_top"), analysis_flags::ALL, 0).expect_err("cancelled snapshot must fail");
     assert!(cancel_err.is_cancelled());
     assert_eq!(cancel_err.code(), sys::SVSDK_ERR_CANCELLED);
 }

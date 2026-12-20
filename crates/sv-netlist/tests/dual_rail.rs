@@ -548,3 +548,47 @@ endmodule
     assert_eq!((s.out_i("q$v"), s.out_i("q$u")), (0b0101, 0b0010));
     assert_eq!(s.out_i("q_is_x"), 1);
 }
+
+#[test]
+fn xmerge_preserves_equal_arm_mux_and_two_state_sinks_coerce_z_to_zero() {
+    let src = "\
+module m(
+    input  logic       clk,
+    input  logic       cond,
+    input  logic [3:0] a,
+    input  logic [3:0] z_in,
+    input  logic signed sbit,
+    output logic [3:0] y_eq_arm,
+    output bit   [3:0] out2,
+    output bit   [3:0] q2,
+    output logic signed s_and
+);
+    assign y_eq_arm = cond ? a : a;
+    assign out2     = z_in;
+    assign s_and    = 1'sb1 & sbit;
+    always_ff @(posedge clk) q2 <= z_in;
+endmodule
+";
+    let nl = lower_with(src, &LowerConfig { allow_four_state_ops: true, ..LowerConfig::default() });
+    let dr = lower_dual_rail(&nl, &DualRailConfig { branch_mode: BranchXMode::XMerge, preserve_two_state: true });
+    assert_pure_two_state(&dr);
+
+    let mut s = NetlistSim::new(&dr);
+    // `cond = 1'bx` (v=0, u=1), `a = 4'b1010` (known): under XMerge, `cond ? a : a` MUST be all-X!
+    // `z_in = 4'b10z0` (v=0b1010, u=0b0010): Z at bit 1 must coerce to 0 in both `out2` and `q2`!
+    s.set_u("cond$v", 0);
+    s.set_u("cond$u", 1);
+    s.set_u("a$v", 0b1010);
+    s.set_u("a$u", 0b0000);
+    s.set_u("z_in$v", 0b1010);
+    s.set_u("z_in$u", 0b0010);
+    s.set_u("sbit$v", 1);
+    s.set_u("sbit$u", 0);
+
+    assert_eq!((s.out_i("y_eq_arm$v"), s.out_i("y_eq_arm$u")), (0b0000, 0b1111));
+    assert_eq!(s.out_i("out2"), 0b1000, "2-state PortOutput must coerce Z=(1,1) to 0");
+    assert_eq!((s.out_i("s_and$v") & 1, s.out_i("s_and$u") & 1), (1, 0));
+
+    s.tick_posedge("clk$v");
+    assert_eq!(s.out_i("q2"), 0b1000, "2-state State must coerce Z=(1,1) to 0");
+}

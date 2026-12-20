@@ -10,6 +10,7 @@ use svlang::syntax::{Child, NodeId, SyntaxKind as K, TokenKind, Tree};
 
 use crate::text::LineIndex;
 
+/// Classification of an indexed SystemVerilog/UVM symbol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SymKind {
     Module,
@@ -50,6 +51,7 @@ impl SymKind {
         )
     }
 
+    /// Returns `true` when this symbol kind denotes a type declaration.
     pub fn is_type(self) -> bool {
         matches!(
             self,
@@ -63,6 +65,7 @@ impl SymKind {
         )
     }
 
+    /// Human-readable lowercase keyword label for hover and diagnostics.
     pub fn label(self) -> &'static str {
         match self {
             SymKind::Module => "module",
@@ -91,6 +94,7 @@ impl SymKind {
     }
 }
 
+/// One declaration indexed inside a [`FileIndex`].
 #[derive(Clone, Debug)]
 pub struct Symbol {
     pub name: String,
@@ -123,6 +127,7 @@ pub struct Symbol {
     pub doc: String,
 }
 
+/// Recorded macro call site and its preprocessed expansion text.
 #[derive(Clone, Debug)]
 pub struct MacroExpansion {
     pub name: String,
@@ -132,6 +137,7 @@ pub struct MacroExpansion {
     pub expanded: String,
 }
 
+/// Recorded SystemVerilog `bind` directive targeting a module or hierarchical instance.
 #[derive(Clone, Debug)]
 pub struct BindInfo {
     /// Target module or hierarchical instance path segments (`["axi_fifo"]` or `["tb_top", "u_dut", "u_fifo"]`).
@@ -143,6 +149,7 @@ pub struct BindInfo {
     pub end: u32,
 }
 
+/// Per-file CST symbol, import, include, macro-expansion, and `bind` index.
 #[derive(Debug, Default)]
 pub struct FileIndex {
     pub path: PathBuf,
@@ -241,14 +248,17 @@ impl FileIndex {
         }
     }
 
+    /// Converts a byte offset in this file to a 0-based LSP `(line, UTF-16 character)` position.
     pub fn position(&self, offset: u32) -> (u32, u32) {
         self.lines.position(&self.text, offset)
     }
 
+    /// Converts a 0-based LSP `(line, UTF-16 character)` position to a byte offset in this file.
     pub fn offset(&self, line: u32, col: u32) -> u32 {
         self.lines.offset(&self.text, line, col)
     }
 
+    /// Iterates direct child symbols of `parent` (`None` for top-level declarations).
     pub fn children(&self, parent: Option<u32>) -> impl Iterator<Item = (u32, &Symbol)> {
         self.symbols.iter().enumerate().filter(move |(_, s)| s.parent == parent).map(|(i, s)| (i as u32, s))
     }

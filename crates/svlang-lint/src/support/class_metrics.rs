@@ -1,5 +1,6 @@
-//! Expression types over the class index (what slang's `Expression::type`
-//! gives the C++ rules) and class metrics (`metrics::classMetrics`).
+//! Expression type lookup over [`crate::support::class_index`] and structural
+//! class-complexity metrics (cohesion, coupling, member counts) for metrics and
+//! smell rules.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

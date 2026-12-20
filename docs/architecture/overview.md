@@ -1,9 +1,11 @@
 # Architecture overview
 
-`svlang` is a 100% pure-Rust IEEE 1800-2023 SystemVerilog & UVM compiler,
-static linter (`svlang lint`), language server (`svlang lsp`), and RTL/formal
-lowering toolchain in one binary (`crates/`). [rust.md](rust.md) goes deeper
-into the Rust workspace.
+`svlang` combines a pure-Rust IEEE 1800-2023 SystemVerilog & UVM compiler,
+478-rule static linter (`svlang lint`), language server (`svlang lsp`), and
+RTL/formal lowering toolchain in one binary (`crates/`) with a zero-dependency
+multi-domain C++23 & frozen C11/Arrow SDK (`sdk/`). See [rust.md](rust.md) for
+the Rust workspace, [netlist-and-formal.md](netlist-and-formal.md) for RTL/SVA
+lowering, and [sdk-cpp.md](sdk-cpp.md) for the multi-domain SDK.
 
 ## Architecture
 
@@ -21,9 +23,19 @@ into the Rust workspace.
 - **`svlang`** (`crates/svlang-cli`) is the single unified binary:
   `svlang check`, `svlang lint`, `svlang lsp`, `svlang filelist`, `svlang map`,
   `svlang preprocess`, `svlang hier`, `svlang cst`, `svlang netlist`,
-  `svlang btor2`, `svlang aiger`, `svlang yosys`, and `svlang stages`.
+  `svlang btor2`, `svlang aiger`, `svlang yosys`, `svlang stages`, and
+  `svlang tia`.
+- **Project configuration** supports declarative multi-target manifests in
+  `.svlang/project.json` ([Project Manifest](../guide/project_manifest.md)) and
+  programmable Python configs in `.svlang/config.py` / `.svlang-lint/config.py`
+  ([Python Project Configuration](../guide/project_config.md)).
 - **`python/svlang_lint/`** is the Python configuration and custom-rule SDK
-  (invoked by `svlang lint` for `.svlang-lint/config.py` and `--python-rules`).
+  (invoked by `svlang lint` for `.svlang/config.py`, `.svlang-lint/config.py`,
+  and `--python-rules`).
+- **`sdk/`** is the zero-dependency C++23 multi-domain compiler spine
+  (SystemVerilog, UPF, SystemC/TLM, SDC, SystemRDL/IP-XACT) behind a frozen
+  49-symbol C11/Apache Arrow ABI (`v1.2`) with C++23, Python, Rust, and
+  TypeScript bindings ([sdk-cpp.md](sdk-cpp.md)).
 - **`tools/oracles/`** (~880 LOC of standalone C++ Slang dumpers) is an
   optional dev-only differential compiler reference (`cmake --preset oracles`)
   used by compiler conformance gates in `tools/gates/`. Nothing in CI,

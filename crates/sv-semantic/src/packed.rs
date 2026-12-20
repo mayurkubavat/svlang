@@ -173,7 +173,8 @@ impl Builder<'_> {
         }
         Some(match self.shape(ty, env, depth + 1)? {
             Shape::Array { left, right, elem_w, .. } => {
-                elem_w.checked_mul(u32::try_from((left - right).unsigned_abs() + 1).ok()?)?
+                let cnt = sv_ir::cval::range_len_u32(left, right, sv_ir::cval::MAX_BIT_WIDTH)?;
+                elem_w.checked_mul(cnt).filter(|&b| b <= sv_ir::cval::MAX_BIT_WIDTH)?
             }
             Shape::Struct { w, .. } => w,
             Shape::Scalar { w, .. } => w,

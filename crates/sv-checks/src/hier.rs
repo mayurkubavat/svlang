@@ -78,13 +78,7 @@ pub fn check(trees: &[Tree], hierarchy: &[String]) -> Vec<Diag> {
     };
     let mut out = Vec::new();
     for (ix, t) in trees.iter().enumerate() {
-        let mut parent = vec![u32::MAX; t.nodes.len()];
-        for n in t.preorder() {
-            for c in t.children(n) {
-                parent[c.0 as usize] = n.0;
-            }
-        }
-        let up = |n: NodeId| (parent[n.0 as usize] != u32::MAX).then(|| NodeId(parent[n.0 as usize]));
+        let up = |n: NodeId| t.parent(n);
         for n in t.preorder() {
             if t.kind(n) != MemberExpr {
                 continue;

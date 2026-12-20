@@ -104,6 +104,7 @@ impl Builder<'_> {
         }
     }
 
+    /// Resolves a `DataType` CST node (without outer unpacked declarator dims) into an [`RtlType`].
     pub(crate) fn rtl_data_type(
         &self,
         dt: NodeRef,

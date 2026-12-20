@@ -6,7 +6,7 @@ Zero-dependency Layer 0 primitives shared by every library in `svlang-sdk`. Prov
 
 - **Target:** `sv::base` (`sv_base`, static library)
 - **Public dependencies:** none (leaf of the acyclic DAG; must never `#include` any other `sv/*` component)
-- **Public headers (`include/sv/base/`):** `arena.hpp`, `cancel.hpp`, `context.hpp`, `diagnostic.hpp`, `epoch_arena.hpp`, `error.hpp`, `format.hpp`, `ids.hpp`, `logic4.hpp`, `side_table.hpp`, `vfs.hpp`
+- **Public headers (`include/sv/base/`):** `arena.hpp`, `cancel.hpp`, `context.hpp`, `diag_pragma.hpp`, `diagnostic.hpp`, `epoch_arena.hpp`, `error.hpp`, `format.hpp`, `ids.hpp`, `json.hpp`, `logic4.hpp`, `range_span.hpp`, `side_table.hpp`, `valsem_oracle.hpp`, `vfs.hpp`, `work_pool.hpp`
 
 ## Key Types & Functions (`namespace sv`)
 
@@ -15,7 +15,7 @@ Zero-dependency Layer 0 primitives shared by every library in `svlang-sdk`. Prov
 - **Memory & Metadata (`arena.hpp`, `epoch_arena.hpp`, `side_table.hpp`, `context.hpp`):** `Arena` (`Alloc<T>`, `AllocSpan<T>`, `AllocString`, `Reset`), `EpochArena` (`EpochId`, `GetArena`, `LiveEpochs`), `SideTable<Id, Value>` (`Set`, `Find`, `Contains`, `Clear`), `Context`
 - **VFS (`vfs.hpp`):** `Durability` (`kLow`, `kMedium`, `kHigh`), `Fnv1a64()`, `NormalizeVfsPath()`, `VfsFileEntry`, `VfsSnapshot`, `VfsOverlay` (`SetFile`, `RemoveFile`, `Freeze`)
 - **Cancellation (`cancel.hpp`):** `CancelReason` (`kNone`, `kPendingWrite`, `kUserRequested`, `kBudgetExceeded`), `CancellationSource`, `CancellationToken` (`IsCancelled`, `Reason`, `Check`, `None`)
-- **4-State Logic & Diagnostics (`logic4.hpp`, `diagnostic.hpp`, `format.hpp`):** `Bit4`, `NetKind`, `Logic4`, `Diagnostic`, `DiagnosticBag`, `RenderHuman()`, `RenderJson()`, `RenderSarif()`, `Format()`
+- **4-State Logic, JSON, Range Math, Concurrency & Diagnostics (`logic4.hpp`, `json.hpp`, `range_span.hpp`, `work_pool.hpp`, `diagnostic.hpp`, `diag_pragma.hpp`, `format.hpp`):** `Bit4`, `NetKind`, `Logic4`, `sv::base::JsonValue`/`ParseJson()`/`EscapeJson()`/`AppendEscapedJson()`, `sv::base::CheckedRangeSpan()`/`ClampedRangeSpan()`, `WorkPool`, `Diagnostic`, `DiagnosticBag`, `RenderHuman()`, `RenderJson()`, `RenderSarif()`, `Format()`
 
 ## Usage
 

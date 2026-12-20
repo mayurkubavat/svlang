@@ -1,35 +1,48 @@
-//! Bit-vector operators as AIG circuits. Words are `Vec<Lit>`, least
-//! significant bit first. Division follows Btor2 (SMT-LIB): x / 0 is all
-//! ones and x % 0 is x.
+//! Word-level bit-vector circuits lowered onto [`Aig`] gates.
+//!
+//! # Representation & Invariants
+//!
+//! - A [`Word`] is `Vec<Lit>` ordered least-significant bit first (`word[0]` is
+//!   bit `0`, `*word.last()` is the sign bit for signed operations).
+//! - Binary operators assume non-empty equal-width words (enforced by
+//!   [`crate::blast`] before calling into this module).
+//! - Unsigned/signed division follows Btor2 (SMT-LIB) total semantics: dividing
+//!   by zero yields all-ones for the unsigned quotient and the dividend for the
+//!   remainder.
 
 use crate::{neg, Aig, Lit, FALSE, TRUE};
 
-pub type Word = Vec<Lit>;
+/// A bit-vector word represented LSB-first as AIGER literals.
+pub(crate) type Word = Vec<Lit>;
 
 impl Aig {
-    pub fn konst(&self, bits: impl IntoIterator<Item = bool>) -> Word {
+    pub(crate) fn konst(&self, bits: impl IntoIterator<Item = bool>) -> Word {
         bits.into_iter().map(|b| if b { TRUE } else { FALSE }).collect()
     }
 
-    pub fn not_w(&self, a: &Word) -> Word {
+    pub(crate) fn not_w(&self, a: &Word) -> Word {
         a.iter().map(|&l| neg(l)).collect()
     }
 
-    pub fn zip(&mut self, a: &Word, b: &Word, f: fn(&mut Aig, Lit, Lit) -> Lit) -> Word {
+    pub(crate) fn zip(&mut self, a: &Word, b: &Word, f: fn(&mut Aig, Lit, Lit) -> Lit) -> Word {
+        debug_assert_eq!(a.len(), b.len());
         a.iter().zip(b).map(|(&x, &y)| f(self, x, y)).collect()
     }
 
-    pub fn ite_w(&mut self, c: Lit, a: &Word, b: &Word) -> Word {
+    pub(crate) fn ite_w(&mut self, c: Lit, a: &Word, b: &Word) -> Word {
+        debug_assert_eq!(a.len(), b.len());
         a.iter().zip(b).map(|(&x, &y)| self.ite(c, x, y)).collect()
     }
 
-    pub fn eq_w(&mut self, a: &Word, b: &Word) -> Lit {
+    pub(crate) fn eq_w(&mut self, a: &Word, b: &Word) -> Lit {
+        debug_assert_eq!(a.len(), b.len());
         let bits: Vec<Lit> = a.iter().zip(b).map(|(&x, &y)| neg(self.xor(x, y))).collect();
         self.and_all(&bits)
     }
 
-    /// Sum and carry out.
-    pub fn add_c(&mut self, a: &Word, b: &Word, mut carry: Lit) -> (Word, Lit) {
+    /// Ripple-carry addition returning `(sum, carry_out)`.
+    pub(crate) fn add_c(&mut self, a: &Word, b: &Word, mut carry: Lit) -> (Word, Lit) {
+        debug_assert_eq!(a.len(), b.len());
         let mut out = Vec::with_capacity(a.len());
         for (&x, &y) in a.iter().zip(b) {
             let p = self.xor(x, y);
@@ -41,26 +54,27 @@ impl Aig {
         (out, carry)
     }
 
-    pub fn add(&mut self, a: &Word, b: &Word) -> Word {
+    pub(crate) fn add(&mut self, a: &Word, b: &Word) -> Word {
         self.add_c(a, b, FALSE).0
     }
 
-    /// a - b, and whether a >= b (unsigned; the carry out of a + !b + 1).
-    pub fn sub_c(&mut self, a: &Word, b: &Word) -> (Word, Lit) {
+    /// Returns `(a - b, a >= b)` (unsigned; the carry out of `a + !b + 1`).
+    pub(crate) fn sub_c(&mut self, a: &Word, b: &Word) -> (Word, Lit) {
         let nb = self.not_w(b);
         self.add_c(a, &nb, TRUE)
     }
 
-    pub fn neg(&mut self, a: &Word) -> Word {
+    pub(crate) fn neg(&mut self, a: &Word) -> Word {
         let z = self.konst(a.iter().map(|_| false));
         self.sub_c(&z, a).0
     }
 
-    pub fn ult(&mut self, a: &Word, b: &Word) -> Lit {
+    pub(crate) fn ult(&mut self, a: &Word, b: &Word) -> Lit {
         neg(self.sub_c(a, b).1)
     }
 
-    pub fn slt(&mut self, a: &Word, b: &Word) -> Lit {
+    pub(crate) fn slt(&mut self, a: &Word, b: &Word) -> Lit {
+        debug_assert!(!a.is_empty() && a.len() == b.len());
         // Flip the sign bits and compare unsigned.
         let (mut a, mut b) = (a.clone(), b.clone());
         let n = a.len() - 1;
@@ -69,7 +83,8 @@ impl Aig {
         self.ult(&a, &b)
     }
 
-    pub fn mul(&mut self, a: &Word, b: &Word) -> Word {
+    pub(crate) fn mul(&mut self, a: &Word, b: &Word) -> Word {
+        debug_assert_eq!(a.len(), b.len());
         let w = a.len();
         let mut acc = self.konst((0..w).map(|_| false));
         for (i, &bi) in b.iter().enumerate() {
@@ -82,9 +97,10 @@ impl Aig {
         acc
     }
 
-    /// Restoring division: quotient and remainder. Division by zero gives
-    /// all-ones and the dividend, as Btor2 (SMT-LIB) defines.
-    pub fn udivrem(&mut self, a: &Word, b: &Word) -> (Word, Word) {
+    /// Restoring unsigned division returning `(quotient, remainder)`.
+    /// Division by zero gives all-ones and the dividend, per Btor2/SMT-LIB.
+    pub(crate) fn udivrem(&mut self, a: &Word, b: &Word) -> (Word, Word) {
+        debug_assert_eq!(a.len(), b.len());
         let w = a.len();
         let mut b1 = b.clone();
         b1.push(FALSE);
@@ -107,7 +123,8 @@ impl Aig {
         self.ite_w(s, &n, a)
     }
 
-    pub fn sdiv(&mut self, a: &Word, b: &Word) -> Word {
+    pub(crate) fn sdiv(&mut self, a: &Word, b: &Word) -> Word {
+        debug_assert!(!a.is_empty() && a.len() == b.len());
         let (sa, sb) = (*a.last().unwrap(), *b.last().unwrap());
         let (ua, ub) = (self.abs(a), self.abs(b));
         let q = self.udivrem(&ua, &ub).0;
@@ -116,7 +133,8 @@ impl Aig {
         self.ite_w(s, &nq, &q)
     }
 
-    pub fn srem(&mut self, a: &Word, b: &Word) -> Word {
+    pub(crate) fn srem(&mut self, a: &Word, b: &Word) -> Word {
+        debug_assert!(!a.is_empty() && a.len() == b.len());
         let sa = *a.last().unwrap();
         let (ua, ub) = (self.abs(a), self.abs(b));
         let r = self.udivrem(&ua, &ub).1;
@@ -124,7 +142,8 @@ impl Aig {
         self.ite_w(sa, &nr, &r)
     }
 
-    pub fn smod(&mut self, a: &Word, b: &Word) -> Word {
+    pub(crate) fn smod(&mut self, a: &Word, b: &Word) -> Word {
+        debug_assert!(!a.is_empty() && a.len() == b.len());
         let (sa, sb) = (*a.last().unwrap(), *b.last().unwrap());
         let (ua, ub) = (self.abs(a), self.abs(b));
         let u = self.udivrem(&ua, &ub).1;
@@ -140,8 +159,8 @@ impl Aig {
         self.ite_w(is_zero, &zero, &r)
     }
 
-    /// Shift by a word amount; `fill` enters from the vacated side.
-    pub fn shift(&mut self, a: &Word, b: &Word, left: bool, fill: Lit) -> Word {
+    /// Barrel shift by a word amount; `fill` enters from the vacated side.
+    pub(crate) fn shift(&mut self, a: &Word, b: &Word, left: bool, fill: Lit) -> Word {
         let w = a.len();
         let mut cur = a.clone();
         let mut over = Vec::new();
@@ -173,7 +192,7 @@ impl Aig {
         self.ite_w(o, &all, &cur)
     }
 
-    pub fn rotate(&mut self, a: &Word, b: &Word, left: bool) -> Word {
+    pub(crate) fn rotate(&mut self, a: &Word, b: &Word, left: bool) -> Word {
         let w = a.len();
         let wk = self.konst((0..b.len()).map(|i| i < 64 && (w as u64 >> i) & 1 == 1));
         let amt = self.udivrem(b, &wk).1;

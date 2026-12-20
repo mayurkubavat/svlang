@@ -1,3 +1,9 @@
+/// @file
+/// @brief Aggregate constant value (`AggregateConstValue`) packing, unpacking, and formatting
+/// helpers.
+///
+/// Invariant: bit-exact IEEE 1800-2023 packed/unpacked layout conversions.
+
 // =============================================================================
 // elab_const_value.cpp — Aggregate Compile-Time Constant Value Implementation
 // =============================================================================

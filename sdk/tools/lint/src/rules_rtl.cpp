@@ -1,3 +1,8 @@
+/// @file
+/// @brief Synthesizable RTL static lint rules (`RTL-*`).
+///
+/// Invariant: uses `ClampedRangeSpan` for width comparisons.
+
 // =============================================================================
 // rules_rtl.cpp — Canonical `RTL-*` Static Lint Rules (16/16 testdata/rules)
 // =============================================================================
@@ -38,6 +43,7 @@
 #include "lint_internal.hpp"
 #include "sv/base/format.hpp"
 #include "sv/base/logic4.hpp"
+#include "sv/base/range_span.hpp"
 
 namespace sv::lint::detail {
 
@@ -123,7 +129,7 @@ DeclRange ExtractDeclRange(const DataType& dt) {
       if (m.has_value() && l.has_value()) {
         dr.msb = *m;
         dr.lsb = *l;
-        dr.width = static_cast<uint32_t>(std::abs(*m - *l) + 1);
+        dr.width = sv::base::ClampedRangeSpan(*m, *l);
         dr.has_range = true;
         return dr;
       }
@@ -761,7 +767,7 @@ void CheckModuleStructuralRtlRules(
               auto hi = TryConstI64(sl->lhs.get());
               auto lo = TryConstI64(sl->rhs.get());
               if (hi.has_value() && lo.has_value()) {
-                actual_w = static_cast<uint32_t>(std::abs(*hi - *lo) + 1);
+                actual_w = sv::base::ClampedRangeSpan(*hi, *lo);
               }
             }
             if (actual_w.has_value() && *actual_w != formal_w) {

@@ -1,3 +1,8 @@
+/// @file
+/// @brief Structured `DiagnosticBag`, severity catalog, and diagnostic filter rules.
+///
+/// Invariant: diagnostic codes map deterministically to IEEE clauses and default severities.
+
 #include "sv/base/diagnostic.hpp"
 
 #include <array>

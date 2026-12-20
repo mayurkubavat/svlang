@@ -1,3 +1,10 @@
+/// @file
+/// @brief Elaboration-time constant expression evaluator, `$bits`/`$clog2` system functions, and
+/// type inference.
+///
+/// Invariant: uses `CheckedRangeSpan` for all range dimensions and `InferExprResolvedTypeElab` for
+/// `$bits(expr)`.
+
 #include "elab_eval.hpp"
 
 #include <algorithm>
@@ -8,6 +15,7 @@
 #include <vector>
 
 #include "sv/base/format.hpp"
+#include "sv/base/range_span.hpp"
 #include "sv/sema/type_format.hpp"
 
 namespace sv::sema::detail {
@@ -709,8 +717,20 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           uint32_t total_w = 0;
           for (const ExprPtr& el : node.elements) {
             if (const auto* rep = std::get_if<ReplicateExpr>(&el->node); rep != nullptr) {
+              if (rep->count == nullptr) {
+                return std::unexpected(Error::Make(
+                    ErrorCode::kElaboration, "missing replication count expression", el->loc));
+              }
               SV_ASSIGN_OR_RETURN(const int64_t cnt, EvalElabConstI64(*rep->count, env, pkg_envs));
-              if (cnt <= 0) {
+              if (cnt < 0) {
+                return std::unexpected(Error::Make(
+                    ErrorCode::kElaboration,
+                    sv::Format("negative replication multiplier {} is illegal (IEEE 1800-2023 "
+                               "§11.4.12.1)",
+                               cnt),
+                    el->loc));
+              }
+              if (cnt == 0) {
                 continue;
               }
             }
@@ -729,20 +749,51 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           }
           return ConstValue{std::move(out)};
         } else if constexpr (std::is_same_v<T, ReplicateExpr>) {
+          if (node.count == nullptr) {
+            return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                               "missing replication count expression", e.loc));
+          }
           SV_ASSIGN_OR_RETURN(const int64_t cnt, EvalElabConstI64(*node.count, env, pkg_envs));
+          if (cnt < 0) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration,
+                sv::Format("negative replication multiplier {} is illegal (IEEE 1800-2023 "
+                           "§11.4.12.1)",
+                           cnt),
+                e.loc));
+          }
+          constexpr uint64_t kMaxReplicateBits = 1u << 20u;
           std::vector<Logic4> parts;
-          uint32_t unit_w = 0;
+          uint64_t unit_w = 0;
           for (const ExprPtr& el : node.elements) {
+            if (el == nullptr) {
+              continue;
+            }
             SV_ASSIGN_OR_RETURN(Logic4 pv,
                                 ExpectLogicConst(EvalElabConst(*el, env, pkg_envs), el->loc));
             unit_w += pv.Width();
+            if (unit_w > kMaxReplicateBits) {
+              return std::unexpected(Error::Make(ErrorCode::kInvalidWidth,
+                                                 "constant replication inner width exceeds maximum",
+                                                 e.loc));
+            }
             parts.push_back(std::move(pv));
           }
-          const uint32_t n = static_cast<uint32_t>(std::max<int64_t>(0, cnt));
-          const uint32_t total_w = std::max<uint32_t>(1u, unit_w * n);
+          const auto n = static_cast<uint64_t>(cnt);
+          if (unit_w > 0u && n > kMaxReplicateBits / unit_w) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kInvalidWidth,
+                sv::Format("constant replication width ({} * {}) exceeds maximum", n, unit_w),
+                e.loc));
+          }
+          const auto prod_w = static_cast<uint32_t>(unit_w * n);
+          const uint32_t total_w = std::max<uint32_t>(1u, prod_w);
           Logic4 out(total_w, false);
-          uint32_t cursor = unit_w * n;
-          for (uint32_t rep = 0; rep < n; ++rep) {
+          if (prod_w == 0u || parts.empty()) {
+            return ConstValue{std::move(out)};
+          }
+          uint32_t cursor = prod_w;
+          for (uint32_t rep = 0; rep < static_cast<uint32_t>(n); ++rep) {
             for (const Logic4& pv : parts) {
               cursor -= pv.Width();
               for (uint32_t b = 0; b < pv.Width(); ++b) {
@@ -768,7 +819,12 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           if (node.kind == SliceKind::kConstRange) {
             SV_ASSIGN_OR_RETURN(const int64_t hi, EvalElabConstI64(*node.lhs, env, pkg_envs));
             SV_ASSIGN_OR_RETURN(const int64_t lo, EvalElabConstI64(*node.rhs, env, pkg_envs));
-            width = static_cast<uint32_t>(std::abs(hi - lo) + 1);
+            const auto span_opt = sv::base::CheckedRangeSpan(hi, lo);
+            if (!span_opt.has_value()) {
+              return std::unexpected(
+                  Error::Make(ErrorCode::kInvalidWidth, "slice range exceeds maximum width"));
+            }
+            width = *span_opt;
             lsb = std::min(hi, lo);
           } else {
             SV_ASSIGN_OR_RETURN(const int64_t start, EvalElabConstI64(*node.lhs, env, pkg_envs));
@@ -1086,7 +1142,9 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                   }
                 }
               }
-              return ConstValue{Logic4::FromU64(32, 32, true)};
+              const ResolvedType expr_rt = InferExprResolvedTypeElab(*node.args[0], env, pkg_envs);
+              return ConstValue{
+                  Logic4::FromU64(32, expr_rt.width > 0u ? expr_rt.width : 32u, true)};
             }
             return EvalElabConstFuncCall(node, *id, env, pkg_envs, e.loc);
           }
@@ -1252,7 +1310,12 @@ Result<ResolvedType> ResolveStructOrUnionElab(
           SV_ASSIGN_OR_RETURN(const int64_t lo, eval_i64(*d.lsb));
           rd.left = static_cast<int32_t>(hi);
           rd.right = static_cast<int32_t>(lo);
-          rd.count = static_cast<uint32_t>(std::abs(hi - lo) + 1);
+          const auto span_opt = sv::base::CheckedRangeSpan(hi, lo);
+          if (!span_opt.has_value()) {
+            return std::unexpected(Error::Make(ErrorCode::kInvalidWidth,
+                                               "struct field array range exceeds maximum size"));
+          }
+          rd.count = *span_opt;
         } else if (d.kind == RangeDim::Kind::kSize && d.msb != nullptr && eval_i64) {
           SV_ASSIGN_OR_RETURN(const int64_t sz, eval_i64(*d.msb));
           rd.left = 0;
@@ -1398,7 +1461,12 @@ Result<std::vector<ResolvedUnpackedDim>> ResolveUnpackedDimsElab(
       SV_ASSIGN_OR_RETURN(const int64_t lo, EvalElabConstI64(*d.lsb, env, pkg_envs));
       rd.left = static_cast<int32_t>(hi);
       rd.right = static_cast<int32_t>(lo);
-      rd.count = static_cast<uint32_t>(std::abs(hi - lo) + 1);
+      const auto span_opt = sv::base::CheckedRangeSpan(hi, lo);
+      if (!span_opt.has_value()) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kInvalidWidth, "unpacked dimension range exceeds maximum size"));
+      }
+      rd.count = *span_opt;
     } else if (d.kind == RangeDim::Kind::kSize && d.msb != nullptr) {
       SV_ASSIGN_OR_RETURN(const int64_t sz, EvalElabConstI64(*d.msb, env, pkg_envs));
       rd.left = 0;
@@ -1539,7 +1607,12 @@ Result<ResolvedType> ResolveDataTypeElab(
       if (d.kind == RangeDim::Kind::kRange && d.msb != nullptr && d.lsb != nullptr) {
         SV_ASSIGN_OR_RETURN(const int64_t hi, EvalElabConstI64(*d.msb, env, pkg_envs));
         SV_ASSIGN_OR_RETURN(const int64_t lo, EvalElabConstI64(*d.lsb, env, pkg_envs));
-        const auto span = static_cast<uint32_t>(std::abs(hi - lo) + 1);
+        const auto span_opt = sv::base::CheckedRangeSpan(hi, lo);
+        if (!span_opt.has_value()) {
+          return std::unexpected(Error::Make(ErrorCode::kInvalidWidth,
+                                             "packed dimension range exceeds maximum width"));
+        }
+        const uint32_t span = *span_opt;
         packed_mult *= span;
         rt.packed_dims.emplace_back(static_cast<int32_t>(hi), static_cast<int32_t>(lo));
         if (i == 0) {
@@ -2093,7 +2166,12 @@ Result<uint32_t> EvalTypeBitWidthElab(
       if (d.kind == RangeDim::Kind::kRange && d.msb != nullptr && d.lsb != nullptr) {
         SV_ASSIGN_OR_RETURN(const int64_t hi, EvalElabConstI64(*d.msb, env, pkg_envs));
         SV_ASSIGN_OR_RETURN(const int64_t lo, EvalElabConstI64(*d.lsb, env, pkg_envs));
-        total *= static_cast<uint32_t>(std::abs(hi - lo) + 1);
+        const auto span_opt = sv::base::CheckedRangeSpan(hi, lo);
+        if (!span_opt.has_value()) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kInvalidWidth, "$bits dimension range exceeds maximum width"));
+        }
+        total *= *span_opt;
       } else if (d.kind == RangeDim::Kind::kSize && d.msb != nullptr) {
         SV_ASSIGN_OR_RETURN(const int64_t sz, EvalElabConstI64(*d.msb, env, pkg_envs));
         total *= static_cast<uint32_t>(std::max<int64_t>(1, sz));
@@ -2230,7 +2308,7 @@ ResolvedType InferExprResolvedTypeElab(
             const auto hi = EvalElabConstI64(*node.lhs, env, pkg_envs);
             const auto lo = EvalElabConstI64(*node.rhs, env, pkg_envs);
             if (hi.has_value() && lo.has_value()) {
-              w = static_cast<uint32_t>(std::abs(*hi - *lo) + 1);
+              w = sv::base::ClampedRangeSpan(*hi, *lo);
             }
           } else if (node.rhs != nullptr) {
             const auto rw = EvalElabConstI64(*node.rhs, env, pkg_envs);

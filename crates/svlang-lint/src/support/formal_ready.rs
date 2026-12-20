@@ -1,4 +1,9 @@
-//! Cached semantic & netlist facts for the Formal-Readiness rule pack (`SVA-FPV-001..005`).
+//! Cached semantic and word-level RTL netlist facts for the Formal-Readiness
+//! rule pack (`SVA-FPV-001..005`).
+//!
+//! Consumes [`crate::shared::netlist_facts`] and [`crate::shared::elaboration`]
+//! once per compilation to classify clock/reset reachability, unbound inputs,
+//! and SVA property compilability without re-lowering per rule.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

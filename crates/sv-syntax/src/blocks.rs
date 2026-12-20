@@ -1,5 +1,12 @@
-//! Slice 3a: headers (parameter and port lists, extends), timing and event
-//! controls, constraint blocks and covergroups.
+//! Header, timing-control, constraint, and covergroup parsers.
+//!
+//! # Responsibilities
+//!
+//! - Design-unit and class headers (`module_header`, `class_header`,
+//!   `param_port_list`, `port_list`).
+//! - Procedural timing and event controls (`#delay`, `@(posedge clk)`, `wait`).
+//! - Constraint blocks, `solve ... before`, `dist`, `foreach`, and `soft`/`unique`.
+//! - Covergroup declarations, coverpoints, bins, and cross coverage items.
 
 use crate::expr::{arg_list, expr, expr_bp, expr_with, range_list, value_range, Flags};
 use crate::grammar::{

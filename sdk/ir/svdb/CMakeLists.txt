@@ -1,5 +1,6 @@
 add_library(sv_db STATIC
-  src/svdb.cpp
+  src/svdb_codec.cpp
+  src/svdb_catalog.cpp
 )
 add_library(sv::db ALIAS sv_db)
 set_target_properties(sv_db PROPERTIES EXPORT_NAME db)

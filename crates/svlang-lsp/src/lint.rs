@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::json::{obj, Json};
+use crate::proto::range_arr_json as range_json;
 use crate::text::{path_to_uri, word_at, LineIndex};
 
 /// Where the server writes messages: shared with the lint thread.
@@ -58,6 +59,7 @@ pub enum LintTrigger {
 }
 
 impl LintTrigger {
+    /// Parses an editor configuration string (`"onType"`, `"onSave"`, `"off"`).
     pub fn from_str(s: &str) -> Self {
         match s.trim() {
             "onSave" | "on_save" | "save" => LintTrigger::OnSave,
@@ -66,6 +68,7 @@ impl LintTrigger {
         }
     }
 
+    /// Canonical LSP configuration label (`"onType"`, `"onSave"`, `"off"`).
     pub fn as_str(self) -> &'static str {
         match self {
             LintTrigger::OnType => "onType",
@@ -75,6 +78,7 @@ impl LintTrigger {
     }
 }
 
+/// Snapshot of the background linter's current state and diagnostic counts.
 #[derive(Clone, Default)]
 pub struct LintStatus {
     pub state: String,
@@ -87,6 +91,7 @@ pub struct LintStatus {
 }
 
 impl LintStatus {
+    /// Serializes this status (with optional `(files, symbols)` workspace counts) as JSON for `svlang/status`.
     pub fn to_json(&self, counts: Option<(usize, usize)>) -> Json {
         let mut fields = vec![
             ("state", (if self.state.is_empty() { "ready" } else { &self.state }).into()),
@@ -107,10 +112,12 @@ impl LintStatus {
     }
 }
 
+/// Thread-safe handle allowing background threads to read the latest [`LintStatus`].
 #[derive(Clone)]
 pub struct StatusHandle(Arc<Mutex<State>>);
 
 impl StatusHandle {
+    /// Returns a cloned snapshot of the current [`LintStatus`].
     pub fn snapshot(&self) -> LintStatus {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).status.clone()
     }
@@ -139,11 +146,6 @@ pub struct Linter {
     wake: Sender<WakeMsg>,
     state: Arc<Mutex<State>>,
     out: Out,
-}
-
-fn range_json(r: [u32; 4]) -> Json {
-    let at = |l: u32, c: u32| obj(vec![("line", l.into()), ("character", c.into())]);
-    obj(vec![("start", at(r[0], r[1])), ("end", at(r[2], r[3]))])
 }
 
 /// The file of a finding as the editor knows it.
@@ -195,7 +197,8 @@ impl Texts {
             let (_, c1) = index.position(text, start + rest.trim_end().len() as u32);
             return [l, c0, l, c1.max(c0 + 1)];
         }
-        let at = (start + col - 1).min(text.len() as u32);
+        let line_end = start + text[start as usize..].find(['\r', '\n']).unwrap_or(text.len() - start as usize) as u32;
+        let at = start.saturating_add(col - 1).min(line_end);
         let end = match word_at(text, at) {
             Some((a, b)) if a as u32 == at => b as u32,
             _ => at + 1,
@@ -289,12 +292,15 @@ fn check(project: &mut Project, state: &Mutex<State>, out: &Out, manual: bool) {
         }
     };
     if open.is_empty() {
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        let trig = st.trigger.unwrap_or(LintTrigger::OnType);
-        st.status.state = idle_state(trig, project.editor.syntax_diagnostics);
-        st.status.errors = 0;
-        st.status.warnings = 0;
-        emit_status(out, &st.status);
+        let status = {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let trig = st.trigger.unwrap_or(LintTrigger::OnType);
+            st.status.state = idle_state(trig, project.editor.syntax_diagnostics);
+            st.status.errors = 0;
+            st.status.warnings = 0;
+            st.status.clone()
+        };
+        emit_status(out, &status);
         return;
     }
 
@@ -315,20 +321,22 @@ fn check(project: &mut Project, state: &Mutex<State>, out: &Out, manual: bool) {
             if syntax_diags {
                 compiler_only = true;
             } else {
-                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                st.published.clear();
-                let uris: Vec<String> = st.open.values().cloned().collect();
-                st.status = LintStatus {
-                    state: "standalone".into(),
-                    has_config: false,
-                    config_path: None,
-                    preset: preset_str,
-                    trigger: trig_str,
-                    errors: 0,
-                    warnings: 0,
+                let (uris, status) = {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.published.clear();
+                    let uris: Vec<String> = st.open.values().cloned().collect();
+                    st.status = LintStatus {
+                        state: "standalone".into(),
+                        has_config: false,
+                        config_path: None,
+                        preset: preset_str,
+                        trigger: trig_str,
+                        errors: 0,
+                        warnings: 0,
+                    };
+                    (uris, st.status.clone())
                 };
-                emit_status(out, &st.status);
-                drop(st);
+                emit_status(out, &status);
                 for u in uris {
                     publish(out, &u, &[]);
                 }
@@ -338,11 +346,14 @@ fn check(project: &mut Project, state: &Mutex<State>, out: &Out, manual: bool) {
     }
 
     if !compiler_only {
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        st.status.state = "linting".into();
-        st.status.trigger = trig_str.clone();
-        st.status.preset = preset_str.clone();
-        emit_status(out, &st.status);
+        let status = {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.status.state = "linting".into();
+            st.status.trigger = trig_str.clone();
+            st.status.preset = preset_str.clone();
+            st.status.clone()
+        };
+        emit_status(out, &status);
     }
 
     let paths: Vec<PathBuf> = open.keys().cloned().collect();
@@ -369,11 +380,14 @@ fn check(project: &mut Project, state: &Mutex<State>, out: &Out, manual: bool) {
                 out,
                 &obj(vec![("jsonrpc", "2.0".into()), ("method", "window/logMessage".into()), ("params", params)]),
             );
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            st.status.state = "error".into();
-            st.status.has_config = has_cfg;
-            st.status.config_path = cfg_path;
-            emit_status(out, &st.status);
+            let status = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.status.state = "error".into();
+                st.status.has_config = has_cfg;
+                st.status.config_path = cfg_path;
+                st.status.clone()
+            };
+            emit_status(out, &status);
             return;
         }
     };
@@ -448,41 +462,48 @@ fn check(project: &mut Project, state: &Mutex<State>, out: &Out, manual: bool) {
         }
         found.entry(path.clone()).or_default().push(Diagnostic { range, json: obj(fields), fixes });
     }
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-    for (path, uri) in &open {
-        // Closed while the check ran: its diagnostics were cleared already.
-        if !state.open.contains_key(path) {
-            continue;
+    let (to_publish, fin_status) = {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut to_publish: Vec<(String, Vec<Diagnostic>)> = Vec::new();
+        for (path, uri) in &open {
+            // Closed while the check ran: its diagnostics were cleared already.
+            if !state.open.contains_key(path) {
+                continue;
+            }
+            let mut list = found.remove(path).unwrap_or_default();
+            list.sort_by_key(|d| (d.range[0], d.range[1]));
+            to_publish.push((uri.clone(), list.clone()));
+            state.published.insert(path.clone(), list);
         }
-        let mut list = found.remove(path).unwrap_or_default();
-        list.sort_by_key(|d| (d.range[0], d.range[1]));
-        publish(out, uri, &list);
-        state.published.insert(path.clone(), list);
-    }
-    let cur_trig = state.trigger.unwrap_or(LintTrigger::OnType);
-    let fin_state = if manual {
-        "ready"
-    } else if compiler_only {
-        if cur_trig == LintTrigger::Off {
-            "syntax"
+        let cur_trig = state.trigger.unwrap_or(LintTrigger::OnType);
+        let fin_state = if manual {
+            "ready"
+        } else if compiler_only {
+            if cur_trig == LintTrigger::Off {
+                "syntax"
+            } else {
+                "standalone"
+            }
+        } else if cur_trig != LintTrigger::Off {
+            "ready"
         } else {
-            "standalone"
-        }
-    } else if cur_trig != LintTrigger::Off {
-        "ready"
-    } else {
-        "off"
+            "off"
+        };
+        state.status = LintStatus {
+            state: fin_state.into(),
+            has_config: has_cfg,
+            config_path: cfg_path,
+            preset: preset_str,
+            trigger: trig_str,
+            errors: total_errors,
+            warnings: total_warnings,
+        };
+        (to_publish, state.status.clone())
     };
-    state.status = LintStatus {
-        state: fin_state.into(),
-        has_config: has_cfg,
-        config_path: cfg_path,
-        preset: preset_str,
-        trigger: trig_str,
-        errors: total_errors,
-        warnings: total_warnings,
-    };
-    emit_status(out, &state.status);
+    for (uri, list) in &to_publish {
+        publish(out, uri, list);
+    }
+    emit_status(out, &fin_status);
 }
 
 fn publish(out: &Out, uri: &str, list: &[Diagnostic]) {
@@ -503,7 +524,7 @@ impl Linter {
         out: Out,
     ) -> Linter {
         let (wake, asked) = channel::<WakeMsg>();
-        let has_cfg_initial = svlang_lint::project::find(None, None).is_some()
+        let has_cfg_initial = svlang_lint::project::find(None, root.to_str()).is_some()
             || editor.config_path.as_ref().is_some_and(|p| p.is_file());
         let initial_state = State {
             open: HashMap::new(),
@@ -532,72 +553,92 @@ impl Linter {
         };
         let state: Arc<Mutex<State>> = Arc::new(Mutex::new(initial_state));
         let (thread_state, thread_out) = (state.clone(), out.clone());
-        let spawned = std::thread::Builder::new().name("lint".into()).stack_size(256 << 20).spawn(move || {
-            let mut project = Project { root, editor, loaded: None };
-            while let Ok(mut first) = asked.recv() {
-                if matches!(first, WakeMsg::Debounced) {
-                    loop {
-                        match asked.recv_timeout(QUIET) {
-                            Ok(WakeMsg::ManualImmediate) => {
-                                first = WakeMsg::ManualImmediate;
-                                break;
-                            }
-                            Ok(WakeMsg::AutoImmediate) => {
-                                first = WakeMsg::AutoImmediate;
-                                break;
-                            }
-                            Ok(WakeMsg::Reconfigure) => {
-                                first = WakeMsg::Reconfigure;
-                                break;
-                            }
-                            Ok(WakeMsg::Debounced) => continue,
-                            Err(RecvTimeoutError::Timeout) => break,
-                            Err(RecvTimeoutError::Disconnected) => return,
-                        }
-                    }
-                }
-                if matches!(first, WakeMsg::Reconfigure) {
-                    let (new_trig, new_editor, uris_to_clear) = {
-                        let mut st = thread_state.lock().unwrap_or_else(|e| e.into_inner());
-                        let trig = st.trigger.unwrap_or(LintTrigger::OnType);
-                        let ed = st.editor.clone();
-                        let fully_off = trig == LintTrigger::Off && !ed.syntax_diagnostics;
-                        let uris: Vec<String> = if fully_off {
-                            st.published.clear();
-                            st.open.values().cloned().collect()
-                        } else {
-                            Vec::new()
-                        };
-                        st.status.trigger = trig.as_str().into();
-                        st.status.preset = ed.preset.clone().unwrap_or_else(|| "default".into());
-                        if fully_off {
-                            st.status.state = "off".into();
-                            st.status.errors = 0;
-                            st.status.warnings = 0;
-                        } else if trig == LintTrigger::Off {
-                            st.status.state = "syntax".into();
-                        }
-                        (trig, ed, uris)
-                    };
-                    let syntax_active = new_editor.syntax_diagnostics;
-                    if project.editor != new_editor {
-                        project.editor = new_editor;
-                        project.loaded = None;
-                    }
-                    if new_trig == LintTrigger::Off && !syntax_active {
-                        for u in uris_to_clear {
-                            publish(&thread_out, &u, &[]);
-                        }
-                        let st = thread_state.lock().unwrap_or_else(|e| e.into_inner());
-                        emit_status(&thread_out, &st.status);
-                        continue;
-                    }
-                }
-                let manual = matches!(first, WakeMsg::ManualImmediate);
-                check(&mut project, &thread_state, &thread_out, manual);
+        let run_state = Arc::new(Mutex::new(Some((root, editor, asked, thread_state, thread_out))));
+        let mut last_err = None;
+        for stack_bytes in [Some(64 << 20), Some(32 << 20), None] {
+            let mut builder = std::thread::Builder::new().name("lint".into());
+            if let Some(sz) = stack_bytes {
+                builder = builder.stack_size(sz);
             }
-        });
-        if let Err(e) = spawned {
+            let slot = run_state.clone();
+            match builder.spawn(move || {
+                let Some((root, editor, asked, thread_state, thread_out)) =
+                    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                else {
+                    return;
+                };
+                let mut project = Project { root, editor, loaded: None };
+                while let Ok(mut first) = asked.recv() {
+                    if matches!(first, WakeMsg::Debounced) {
+                        loop {
+                            match asked.recv_timeout(QUIET) {
+                                Ok(WakeMsg::ManualImmediate) => {
+                                    first = WakeMsg::ManualImmediate;
+                                    break;
+                                }
+                                Ok(WakeMsg::AutoImmediate) => {
+                                    first = WakeMsg::AutoImmediate;
+                                    break;
+                                }
+                                Ok(WakeMsg::Reconfigure) => {
+                                    first = WakeMsg::Reconfigure;
+                                    break;
+                                }
+                                Ok(WakeMsg::Debounced) => continue,
+                                Err(RecvTimeoutError::Timeout) => break,
+                                Err(RecvTimeoutError::Disconnected) => return,
+                            }
+                        }
+                    }
+                    if matches!(first, WakeMsg::Reconfigure) {
+                        let (new_trig, new_editor, uris_to_clear) = {
+                            let mut st = thread_state.lock().unwrap_or_else(|e| e.into_inner());
+                            let trig = st.trigger.unwrap_or(LintTrigger::OnType);
+                            let ed = st.editor.clone();
+                            let fully_off = trig == LintTrigger::Off && !ed.syntax_diagnostics;
+                            let uris: Vec<String> = if fully_off {
+                                st.published.clear();
+                                st.open.values().cloned().collect()
+                            } else {
+                                Vec::new()
+                            };
+                            st.status.trigger = trig.as_str().into();
+                            st.status.preset = ed.preset.clone().unwrap_or_else(|| "default".into());
+                            if fully_off {
+                                st.status.state = "off".into();
+                                st.status.errors = 0;
+                                st.status.warnings = 0;
+                            } else if trig == LintTrigger::Off {
+                                st.status.state = "syntax".into();
+                            }
+                            (trig, ed, uris)
+                        };
+                        let syntax_active = new_editor.syntax_diagnostics;
+                        if project.editor != new_editor {
+                            project.editor = new_editor;
+                            project.loaded = None;
+                        }
+                        if new_trig == LintTrigger::Off && !syntax_active {
+                            for u in uris_to_clear {
+                                publish(&thread_out, &u, &[]);
+                            }
+                            let status = thread_state.lock().unwrap_or_else(|e| e.into_inner()).status.clone();
+                            emit_status(&thread_out, &status);
+                            continue;
+                        }
+                    }
+                    let manual = matches!(first, WakeMsg::ManualImmediate);
+                    check(&mut project, &thread_state, &thread_out, manual);
+                }
+            }) {
+                Ok(_) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(e) = last_err {
             eprintln!("[svlang-lsp] no lint thread: {e}");
         }
         Linter { wake, state, out }
@@ -634,14 +675,17 @@ impl Linter {
         let _ = self.wake.send(WakeMsg::Reconfigure);
     }
 
+    /// Returns a clone of the active [`svlang_lint::EditorOptions`].
     pub fn editor_options(&self) -> svlang_lint::EditorOptions {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).editor.clone()
     }
 
+    /// Returns a cloned snapshot of the current [`LintStatus`].
     pub fn status(&self) -> LintStatus {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).status.clone()
     }
 
+    /// Returns a cloneable [`StatusHandle`] sharing this linter's state.
     pub fn status_handle(&self) -> StatusHandle {
         StatusHandle(self.state.clone())
     }
@@ -756,5 +800,23 @@ impl Linter {
         }
 
         Json::Arr(actions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texts_range_clamps_column_to_line_end_not_eof() {
+        let mut texts = Texts::default();
+        let path = std::env::temp_dir().join(format!("svlang_lsp_lint_clamp_{}.sv", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        svlang::syntax::overlay::set(&path, "short\nsecond_line_much_longer\n");
+        let r = texts.range(&key, 1, 50);
+        svlang::syntax::overlay::clear(&path);
+        assert_eq!(r[0], 0, "must stay on line 0, not bleed onto line 1: {r:?}");
+        assert_eq!(r[2], 0, "end line must stay on line 0: {r:?}");
+        assert_eq!(r[1], 5, "column clamped to end of line 0");
     }
 }

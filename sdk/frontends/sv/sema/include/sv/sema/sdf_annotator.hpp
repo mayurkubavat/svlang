@@ -1,17 +1,16 @@
-// =============================================================================
-// sv/sema/sdf_annotator.hpp — IEEE 1497-2001 SDF Hierarchy Scope Resolution &
-//                             Diagnostic Matcher against ElaboratedDesign
-// =============================================================================
-//
-// Parses IEEE 1497-2001 Standard Delay Format (SDF) `(CELL ...)` entries and
-// resolves their hierarchical `(INSTANCE ...)` paths (including `/` or `.`
-// hierarchy dividers and escaped identifiers such as `\u_bus[0]` or `u_bus\[0\]`)
-// against a concrete `ElaboratedDesign`, producing actionable diagnostics for:
-//   - unannotated / unresolved SDF cells,
-//   - celltype mismatches,
-//   - missing ports referenced by IOPATH / TIMINGCHECK entries,
-//   - negative-limit timing-check conflicts (IEEE 1800-2023 §31.9).
-// =============================================================================
+/// @file
+/// @brief IEEE 1497-2001 SDF Hierarchy Scope Resolution &
+///
+///                             Diagnostic Matcher against ElaboratedDesign
+///
+/// Parses IEEE 1497-2001 Standard Delay Format (SDF) `(CELL ...)` entries and
+/// resolves their hierarchical `(INSTANCE ...)` paths (including `/` or `.`
+/// hierarchy dividers and escaped identifiers such as `\u_bus[0]` or `u_bus\[0\]`)
+/// against a concrete `ElaboratedDesign`, producing actionable diagnostics for:
+///   - unannotated / unresolved SDF cells,
+///   - celltype mismatches,
+///   - missing ports referenced by IOPATH / TIMINGCHECK entries,
+///   - negative-limit timing-check conflicts (IEEE 1800-2023 §31.9).
 
 #pragma once
 
@@ -32,25 +31,36 @@ namespace sv::sema {
 struct SdfTimingCheckEntry {
   std::string
       check_type;  ///< Uppercase SDF keyword (`"SETUP"`, `"HOLD"`, `"SETUPHOLD"`, `"RECREM"`, ...).
+  /// Data port.
   std::string data_port;
+  /// Ref port.
   std::string ref_port;
+  /// Limit1.
   std::optional<double> limit1;
+  /// Limit2.
   std::optional<double> limit2;
+  /// 1-based source line number.
   uint32_t line = 0;
 };
 
 /// Single SDF `(CELL ...)` annotation block.
 struct SdfCellEntry {
+  /// Celltype.
   std::string celltype;
   std::string instance_path;  ///< Empty for top-level `(INSTANCE)` or `"*"` for wildcard.
+  /// Port declarations.
   std::vector<std::string> ports;
+  /// Timing checks.
   std::vector<SdfTimingCheckEntry> timing_checks;
+  /// 1-based source line number.
   uint32_t line = 0;
 };
 
 /// Parsed subset of an IEEE 1497-2001 SDF `(DELAYFILE ...)`.
 struct SdfFile {
+  /// Divider.
   char divider = '/';
+  /// Cells.
   std::vector<SdfCellEntry> cells;
 };
 
@@ -64,25 +74,33 @@ enum class SdfDiagKind : uint8_t {
 
 /// Single actionable SDF annotation diagnostic.
 struct SdfAnnotationDiag {
+  /// Discriminator kind tag.
   SdfDiagKind kind = SdfDiagKind::kUnannotatedCell;
+  /// Sdf instance.
   std::string sdf_instance;
+  /// Celltype.
   std::string celltype;
+  /// Detail.
   std::string detail;
+  /// Sdf line.
   uint32_t sdf_line = 0;
 };
 
 /// Result of matching an `SdfFile` against an `ElaboratedDesign`.
 struct SdfMatchResult {
+  /// Matched cells.
   std::vector<std::pair<const SdfCellEntry*, const ElaboratedInstance*>> matched_cells;
+  /// Collected compiler diagnostics.
   std::vector<SdfAnnotationDiag> diagnostics;
 
+  /// Returns `true` when has diagnostics.
   [[nodiscard]] bool HasDiagnostics() const noexcept { return !diagnostics.empty(); }
 };
 
 /// Parses IEEE 1497-2001 SDF text into an `SdfFile`.
 [[nodiscard]] Result<SdfFile> ParseSdfText(std::string_view sdf_text);
 
-/// Normalizes an SDF hierarchical instance path using `divider` (`/` or `.`) and unescaping
+/// Normalizes an SDF hierarchical instance path using `divider` (`/` or dot) and unescaping
 /// SDF escaped characters (`\[`, `\]`, `\u_bus[0]`) into canonical dot-separated segments.
 [[nodiscard]] std::vector<std::string> NormalizeSdfInstancePath(std::string_view raw_path,
                                                                 char divider = '/');

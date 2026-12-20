@@ -1,19 +1,18 @@
-// =============================================================================
-// sv/spine/overlay.hpp — OpenUSD-Style Layered Applied Domain Overlays
-// =============================================================================
-//
-// Lets multiple domain frontends and analysis passes (UPF power intent, SDC
-// timing constraints, SystemC/TLM metadata, what-if overrides) attach typed
-// opinions to universal `EntityId`s without mutating core RTL/AST nodes.
-//
-// Composition semantics:
-//   - Single-apply schemas: `"upf.power_domain"`, `"upf.isolation"`, `"sc.object"`
-//   - Multi-apply named schemas: `"sdc.clock:func_mode"`, `"sdc.clock:test_mode"`
-//   - Deterministic resolution: higher `LayerPrecedence` wins; within equal
-//     precedence, higher `LayerId` (later sublayer) wins.
-//   - Full provenance: `ExplainValueSource` reports the winning opinion and
-//     all shadowed lower-precedence opinions in descending strength order.
-// =============================================================================
+/// @file
+/// @brief OpenUSD-Style Layered Applied Domain Overlays
+///
+///
+/// Lets multiple domain frontends and analysis passes (UPF power intent, SDC
+/// timing constraints, SystemC/TLM metadata, what-if overrides) attach typed
+/// opinions to universal `EntityId`s without mutating core RTL/AST nodes.
+///
+/// Composition semantics:
+///   - Single-apply schemas: `"upf.power_domain"`, `"upf.isolation"`, `"sc.object"`
+///   - Multi-apply named schemas: `"sdc.clock:func_mode"`, `"sdc.clock:test_mode"`
+///   - Deterministic resolution: higher `LayerPrecedence` wins; within equal
+///     precedence, higher `LayerId` (later sublayer) wins.
+///   - Full provenance: `ExplainValueSource` reports the winning opinion and
+///     all shadowed lower-precedence opinions in descending strength order.
 
 #pragma once
 
@@ -61,9 +60,13 @@ enum class LayerPrecedence : uint8_t {
 
 /// Registered overlay layer in the composition stack.
 struct OverlayLayer {
+  /// Unique identifier.
   LayerId id = LayerId::Invalid();
+  /// Identifier name.
   std::string name;
+  /// Overlay layer precedence tier.
   LayerPrecedence precedence = LayerPrecedence::kFunctionalDefault;
+  /// Source uri.
   std::string source_uri;
 };
 
@@ -76,20 +79,31 @@ using OverlayValue =
 
 /// Single opinion contributed by one layer on an `(entity, schema, property)` slot.
 struct OverlayOpinion {
+  /// Layer id.
   LayerId layer_id = LayerId::Invalid();
+  /// Overlay layer name.
   std::string layer_name;
+  /// Overlay layer precedence tier.
   LayerPrecedence precedence = LayerPrecedence::kFunctionalDefault;
+  /// Associated value payload.
   OverlayValue value = false;
+  /// Source loc.
   SourceLoc source_loc = SourceLoc::Unknown();
+  /// Optional human-readable provenance note.
   std::string note;
 };
 
 /// Provenance report showing the winning opinion and every shadowed opinion.
 struct ValueExplanation {
+  /// Entity.
   EntityId entity = EntityId::Invalid();
+  /// Overlay schema identifier.
   std::string schema;
+  /// Property.
   std::string property;
+  /// Winner.
   std::optional<OverlayOpinion> winner;
+  /// Shadowed.
   std::vector<OverlayOpinion> shadowed;
 };
 

@@ -763,22 +763,7 @@ impl Builder<'_> {
 
     /// The node `n` is a child of.
     pub(crate) fn parent_node(&self, n: NodeRef) -> Option<sv_syntax::NodeId> {
-        let all = self.parent_of.get_or_init(|| {
-            self.trees
-                .iter()
-                .map(|t| {
-                    let mut parent = vec![u32::MAX; t.nodes.len()];
-                    for p in t.preorder() {
-                        for c in t.children(p) {
-                            parent[c.0 as usize] = p.0;
-                        }
-                    }
-                    parent
-                })
-                .collect()
-        });
-        let p = *all.get(n.tree)?.get(n.node.0 as usize)?;
-        (p != u32::MAX).then_some(sv_syntax::NodeId(p))
+        self.trees.get(n.tree)?.parent(n.node)
     }
 }
 
@@ -787,31 +772,69 @@ impl Builder<'_> {
 fn wild_literal(text: &str, x_too: bool) -> Option<(CVal, CVal)> {
     let text = text.replace('_', "");
     let (size, rest) = text.split_at(text.find('\'')?);
-    let rest = rest[1..].trim_start_matches(['s', 'S']);
+    let w: u32 = if size.is_empty() { 32 } else { size.parse().ok()? };
+    if w == 0 || w > sv_ir::cval::MAX_BIT_WIDTH {
+        return None;
+    }
+    let after_tick = &rest[1..];
+    let rest = after_tick.strip_prefix(['s', 'S']).unwrap_or(after_tick);
     let mut chars = rest.chars();
-    let bits = match chars.next()?.to_ascii_lowercase() {
-        'b' => 1,
-        'o' => 3,
-        'h' => 4,
+    let (radix, bits) = match chars.next()?.to_ascii_lowercase() {
+        'b' => (2u32, 1u32),
+        'o' => (8u32, 3u32),
+        'h' => (16u32, 4u32),
         _ => return None,
     };
     let digits: Vec<char> = chars.collect();
     let wild = |c: char| matches!(c, 'z' | 'Z' | '?') || (x_too && matches!(c, 'x' | 'X'));
-    if !digits.iter().any(|c| wild(*c)) {
+    if digits.is_empty() || !digits.iter().any(|c| wild(*c)) {
         return None;
     }
     let (mut v, mut care) = (Int::from(0), Int::from(0));
     let full = Int::from((1i128 << bits) - 1);
-    for c in digits {
+    for &c in &digits {
         v = v.shl(bits);
         care = care.shl(bits);
         if wild(c) {
             continue;
         }
-        let d = if matches!(c, 'x' | 'X') { 0 } else { c.to_digit(16)? };
+        let d = if matches!(c, 'x' | 'X') { 0 } else { c.to_digit(radix)? };
         v = v.or(&Int::from(d as i128));
         care = care.or(&full);
     }
-    let w = if size.is_empty() { 32 } else { size.parse().ok()? };
+    // IEEE 1800-2023 §5.7.1: when fewer digits are written than `w`, a non-wildcard
+    // MSB zero-extends (e.g. `4'b1?` -> `4'b001?`), so those upper bits must match `0`
+    // (`care = 1`, `v = 0`). Wildcard MSB (`z`/`?`, or `x` in `casex`) extends as don't-care.
+    let n = (digits.len() as u32).saturating_mul(bits);
+    if n < w && !wild(digits[0]) {
+        let upper_mask = Int::from(-1).shl(n).trunc(w, false);
+        care = care.or(&upper_mask);
+    }
     Some((CVal::new(w, false, v), CVal::new(w, false, care)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wild_literal_zero_extends_care_mask_and_validates_radix_and_width() {
+        // 4'b1? == 4'b001? -> upper 2 bits MUST be 0 (care = 0b1110, val = 0b0010).
+        let (v, care) = wild_literal("4'b1?", false).expect("4'b1?");
+        assert_eq!(v, CVal::new(4, false, 0b0010));
+        assert_eq!(care, CVal::new(4, false, 0b1110));
+
+        // 4'b?1 == 4'b???1 -> leading wildcard extends as don't-care (care = 0b0001).
+        let (v2, care2) = wild_literal("4'b?1", false).expect("4'b?1");
+        assert_eq!(v2, CVal::new(4, false, 0b0001));
+        assert_eq!(care2, CVal::new(4, false, 0b0001));
+
+        // Invalid digit for binary radix (`2`) and invalid octal digit (`9`) must be rejected.
+        assert!(wild_literal("4'b2?", false).is_none());
+        assert!(wild_literal("6'o9?", false).is_none());
+
+        // Excessive or zero widths must be rejected without OOM.
+        assert!(wild_literal("0'b1?", false).is_none());
+        assert!(wild_literal("999999999'b1?", false).is_none());
+    }
 }

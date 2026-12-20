@@ -1,12 +1,11 @@
-// =============================================================================
-// sv/base/vfs.hpp — Pure In-Memory Virtual Filesystem Snapshots & Durability
-// =============================================================================
-//
-// Core compiler & query layers (`sv_query`, `sv_syntax`, `sv_sema`, `sv_spine`)
-// perform zero direct filesystem I/O. An outer host (`AnalysisHost`) ingests
-// source text and virtual buffers into a `VfsOverlay` tagged with Salsa-style
-// `Durability` tiers and hands immutable `VfsSnapshot`s to concurrent readers.
-// =============================================================================
+/// @file
+/// @brief Pure In-Memory Virtual Filesystem Snapshots & Durability
+///
+///
+/// Core compiler & query layers (`sv_query`, `sv_syntax`, `sv_sema`, `sv_spine`)
+/// perform zero direct filesystem I/O. An outer host (`AnalysisHost`) ingests
+/// source text and virtual buffers into a `VfsOverlay` tagged with Salsa-style
+/// `Durability` tiers and hands immutable `VfsSnapshot`s to concurrent readers.
 
 #pragma once
 
@@ -37,10 +36,15 @@ enum class Durability : uint8_t {
 
 /// Immutable metadata and content record for one virtual file.
 struct VfsFileEntry {
+  /// File or hierarchical canonical path.
   std::string path;
+  /// Content.
   std::shared_ptr<const std::string> content;
+  /// Content hash.
   uint64_t content_hash = 0;
+  /// Durability.
   Durability durability = Durability::kLow;
+  /// Modified at.
   Revision modified_at = 0;
 };
 
@@ -48,15 +52,22 @@ struct VfsFileEntry {
 class VfsSnapshot {
  public:
   VfsSnapshot() = default;
+  /// Constructs a `VfsSnapshot` instance.
   VfsSnapshot(Revision revision, std::unordered_map<std::string, VfsFileEntry> files)
       : revision_(revision), files_(std::move(files)) {}
 
+  /// Get revision.
   [[nodiscard]] Revision GetRevision() const noexcept { return revision_; }
+  /// File count.
   [[nodiscard]] size_t FileCount() const noexcept { return files_.size(); }
+  /// Returns `true` when empty.
   [[nodiscard]] bool Empty() const noexcept { return files_.empty(); }
 
+  /// Exists.
   [[nodiscard]] bool Exists(std::string_view path) const;
+  /// Get entry.
   [[nodiscard]] std::optional<VfsFileEntry> GetEntry(std::string_view path) const;
+  /// Read file.
   [[nodiscard]] std::optional<std::string_view> ReadFile(std::string_view path) const;
 
   /// Returns all stored virtual file paths in deterministic lexicographical order.
@@ -85,8 +96,11 @@ class VfsOverlay {
   /// Removes all files.
   void Clear() noexcept { files_.clear(); }
 
+  /// Exists.
   [[nodiscard]] bool Exists(std::string_view path) const;
+  /// Get entry.
   [[nodiscard]] std::optional<VfsFileEntry> GetEntry(std::string_view path) const;
+  /// File count.
   [[nodiscard]] size_t FileCount() const noexcept { return files_.size(); }
 
   /// Produces an immutable snapshot sharing file text buffers (`shared_ptr<const string>`).

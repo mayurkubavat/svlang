@@ -1,12 +1,11 @@
-// =============================================================================
-// sv/views/merging_view.hpp — Hydra-2.0-Style Lazy Merging View Index
-// =============================================================================
-//
-// Lazily composes a static `const sv::spine::DesignGraph&` with optional
-// attached `const sv::db::CausalTrace*` sidecars and an optional
-// `const sv::views::UiState*` onto paginated, byte-budgeted viewport queries
-// without mutating or copying the underlying design graph or traces.
-// =============================================================================
+/// @file
+/// @brief Hydra-2.0-Style Lazy Merging View Index
+///
+///
+/// Lazily composes a static `const sv::spine::DesignGraph&` with optional
+/// attached `const sv::db::CausalTrace*` sidecars and an optional
+/// `const sv::views::UiState*` onto paginated, byte-budgeted viewport queries
+/// without mutating or copying the underlying design graph or traces.
 
 #pragma once
 
@@ -28,31 +27,49 @@ namespace sv::views {
 
 /// Bounded, paginated viewport query against `MergingViewIndex`.
 struct ViewportQuery {
+  /// Path glob.
   std::string path_glob = "**";
+  /// At time.
   std::optional<uint64_t> at_time;
+  /// Opaque pagination cursor.
   size_t cursor = 0;
+  /// Maximum number of returned items.
   size_t limit = 64;
+  /// Maximum output byte budget.
   size_t budget_bytes = 65536;
 };
 
 /// Lazily fused view of one design entity across static RTL, overlays, trace, and UI state.
 struct MergedEntityView {
+  /// Unique identifier.
   EntityId id = EntityId::Invalid();
+  /// File or hierarchical canonical path.
   std::string path;
+  /// Discriminator kind tag.
   std::string kind;
+  /// Bit width.
   uint32_t width = 0;
+  /// Power domain.
   std::optional<std::string> power_domain;
+  /// Live value.
   std::optional<std::string> live_value;
+  /// Live driver.
   std::optional<EntityId> live_driver;
+  /// Highlighted.
   bool highlighted = false;
+  /// Overlay schemas.
   std::vector<std::string> overlay_schemas;
 };
 
 /// Paginated, byte-budgeted page returned by `MergingViewIndex::QueryViewport`.
 struct MergedViewportPage {
+  /// Contained declaration or clause items.
   std::vector<MergedEntityView> items;
+  /// Total matched.
   size_t total_matched = 0;
+  /// Next cursor.
   std::optional<size_t> next_cursor;
+  /// Truncated by budget.
   bool truncated_by_budget = false;
 
   /// Serializes this viewport page into deterministic RFC 8259 JSON.

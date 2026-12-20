@@ -1,3 +1,8 @@
+/// @file
+/// @brief Constrained-randomization static lint rules (`SVL-RND-*`).
+///
+/// Invariant: uses shared scanners from `lint_scanners.cpp` and `ClampedRangeSpan`.
+
 // Copyright 2026 svlang contributors
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -19,150 +24,11 @@
 
 #include "lint_internal.hpp"
 #include "sv/base/format.hpp"
+#include "sv/base/range_span.hpp"
 
 namespace sv::lint::detail {
 
 namespace {
-
-std::string_view TrimR(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) {
-    ++i;
-  }
-  s = s.substr(i);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string_view TrimAllR(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
-    ++i;
-  }
-  s = s.substr(i);
-  while (!s.empty() &&
-         (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
-
-std::string ReadIdentR(std::string_view s, size_t pos) {
-  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) {
-    ++pos;
-  }
-  const size_t st = pos;
-  while (pos < s.size() && IsIdentChar(s[pos])) {
-    ++pos;
-  }
-  return std::string(s.substr(st, pos - st));
-}
-
-size_t FindMatchingBraceR(std::string_view s, size_t lb) noexcept {
-  if (lb >= s.size() || s[lb] != '{') {
-    return std::string_view::npos;
-  }
-  int depth = 0;
-  for (size_t i = lb; i < s.size(); ++i) {
-    if (s[i] == '{') {
-      ++depth;
-    } else if (s[i] == '}') {
-      --depth;
-      if (depth == 0) {
-        return i;
-      }
-    }
-  }
-  return std::string_view::npos;
-}
-
-size_t FindMatchingParenR(std::string_view s, size_t lp) noexcept {
-  if (lp >= s.size() || s[lp] != '(') {
-    return std::string_view::npos;
-  }
-  int depth = 0;
-  for (size_t i = lp; i < s.size(); ++i) {
-    if (s[i] == '(') {
-      ++depth;
-    } else if (s[i] == ')') {
-      --depth;
-      if (depth == 0) {
-        return i;
-      }
-    }
-  }
-  return std::string_view::npos;
-}
-
-std::string CollapseWsR(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  bool prev_sp = true;
-  for (const char c : s) {
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-      if (!prev_sp) {
-        out.push_back(' ');
-        prev_sp = true;
-      }
-    } else {
-      out.push_back(c);
-      prev_sp = false;
-    }
-  }
-  if (!out.empty() && out.back() == ' ') {
-    out.pop_back();
-  }
-  return out;
-}
-
-bool ParseIntR(std::string_view s, int64_t& out) noexcept {
-  s = TrimR(s);
-  if (s.empty()) {
-    return false;
-  }
-  // Handle simple SV sized decimal/hex literals like `16'd64` or `8'h1f` or plain decimal.
-  if (const size_t q = s.find('\''); q != std::string_view::npos && q + 2 <= s.size()) {
-    const char base = static_cast<char>(std::tolower(static_cast<unsigned char>(s[q + 1])));
-    const std::string_view digits = s.substr(q + 2);
-    if (digits.empty()) {
-      return false;
-    }
-    int64_t v = 0;
-    const int64_t rad = (base == 'h') ? 16 : ((base == 'b') ? 2 : 10);
-    for (const char c : digits) {
-      if (c == '_') {
-        continue;
-      }
-      int d = -1;
-      if (c >= '0' && c <= '9') {
-        d = c - '0';
-      } else if (rad == 16 && c >= 'a' && c <= 'f') {
-        d = 10 + (c - 'a');
-      } else if (rad == 16 && c >= 'A' && c <= 'F') {
-        d = 10 + (c - 'A');
-      } else {
-        return false;
-      }
-      v = (v * rad) + d;
-    }
-    out = v;
-    return true;
-  }
-  int64_t v = 0;
-  for (const char c : s) {
-    if (c == '_') {
-      continue;
-    }
-    if (std::isdigit(static_cast<unsigned char>(c)) == 0) {
-      return false;
-    }
-    v = (v * 10) + (c - '0');
-  }
-  out = v;
-  return true;
-}
 
 struct RndClassInfo {
   std::string name;
@@ -210,12 +76,12 @@ std::vector<RndClassInfo> ScanRndClasses(std::string_view masked) {
       continue;
     }
     RndClassInfo c;
-    c.name = ReadIdentR(masked, pos + 5);
+    c.name = ReadIdent(masked, pos + 5);
     c.start = pos;
     c.end = endc;
     const std::string_view hdr = masked.substr(pos, semi - pos);
     if (const size_t ex = FindWord(hdr, "extends"); ex != std::string_view::npos) {
-      c.base = ReadIdentR(hdr, ex + 7);
+      c.base = ReadIdent(hdr, ex + 7);
     }
     out.push_back(std::move(c));
     pos = endc + 8;
@@ -236,12 +102,12 @@ std::vector<ConstraintBlockInfo> ScanConstraints(std::string_view cbody) {
       pos += 10;
       continue;
     }
-    const size_t rb = FindMatchingBraceR(cbody, lb);
+    const size_t rb = FindMatchingBrace(cbody, lb);
     if (rb == std::string_view::npos) {
       break;
     }
     ConstraintBlockInfo cb;
-    cb.name = ReadIdentR(cbody, pos + 10);
+    cb.name = ReadIdent(cbody, pos + 10);
     cb.is_static = (FindWord(pre, "static") != std::string_view::npos);
     cb.start = pos;
     cb.body_start = lb + 1;
@@ -258,7 +124,7 @@ std::vector<RndFieldInfo> ScanRndFields(std::string_view cbody, size_t base_off,
   const auto lines = SplitLinesWithOffsets(cbody);
   int depth = 0;
   for (const auto& [ln, off] : lines) {
-    const std::string_view t = TrimR(ln);
+    const std::string_view t = Trim(ln);
     if (FindWord(t, "function") != std::string_view::npos ||
         FindWord(t, "task") != std::string_view::npos ||
         FindWord(t, "constraint") != std::string_view::npos ||
@@ -285,24 +151,24 @@ std::vector<RndFieldInfo> ScanRndFields(std::string_view cbody, size_t base_off,
     // Find identifier before `;` or `[` (unpacked) or `=`.
     std::string_view decl = t.substr(0, t.size() - 1);
     if (const size_t eq = decl.find('='); eq != std::string_view::npos) {
-      decl = TrimR(decl.substr(0, eq));
+      decl = Trim(decl.substr(0, eq));
     }
     // Check trailing unpacked dimension `[...]`.
     if (decl.ends_with(']')) {
       const size_t ulb = decl.rfind('[');
       if (ulb != std::string_view::npos) {
-        const std::string_view udim = TrimR(decl.substr(ulb + 1, decl.size() - ulb - 2));
+        const std::string_view udim = Trim(decl.substr(ulb + 1, decl.size() - ulb - 2));
         if (udim.empty()) {
           f.is_dyn_array = true;
         } else if (udim == "$") {
           f.is_queue = true;
         } else {
           int64_t n = 0;
-          if (ParseIntR(udim, n)) {
+          if (ParseInt(udim, n)) {
             f.fixed_unpacked_len = n;
           }
         }
-        decl = TrimR(decl.substr(0, ulb));
+        decl = Trim(decl.substr(0, ulb));
       }
     }
     // Extract variable name from tail of `decl`.
@@ -314,7 +180,7 @@ std::vector<RndFieldInfo> ScanRndFields(std::string_view cbody, size_t base_off,
     if (f.name.empty()) {
       continue;
     }
-    const std::string_view ty_part = TrimR(decl.substr(0, e));
+    const std::string_view ty_part = Trim(decl.substr(0, e));
     // Extract packed width if `[msb:lsb]` appears in type part.
     if (const size_t plb = ty_part.find('['); plb != std::string_view::npos) {
       if (const size_t prb = ty_part.find(']', plb); prb != std::string_view::npos) {
@@ -322,8 +188,8 @@ std::vector<RndFieldInfo> ScanRndFields(std::string_view cbody, size_t base_off,
         if (const size_t col = rng.find(':'); col != std::string_view::npos) {
           int64_t msb = 0;
           int64_t lsb = 0;
-          if (ParseIntR(rng.substr(0, col), msb) && ParseIntR(rng.substr(col + 1), lsb)) {
-            f.bit_width = static_cast<uint32_t>(std::abs(msb - lsb) + 1);
+          if (ParseInt(rng.substr(0, col), msb) && ParseInt(rng.substr(col + 1), lsb)) {
+            f.bit_width = sv::base::ClampedRangeSpan(msb, lsb);
           }
         }
       }
@@ -337,7 +203,7 @@ std::vector<RndFieldInfo> ScanRndFields(std::string_view cbody, size_t base_off,
     }
     // Extract base type name (last word of `ty_part` before `[`).
     const std::string_view before_br = (ty_part.find('[') != std::string_view::npos)
-                                           ? TrimR(ty_part.substr(0, ty_part.find('[')))
+                                           ? Trim(ty_part.substr(0, ty_part.find('[')))
                                            : ty_part;
     size_t te = before_br.size();
     while (te > 0 && IsIdentChar(before_br[te - 1])) {
@@ -407,10 +273,10 @@ void RunRandomizationRules(LintContext& ctx) {
       while ((sp = FindWord(b, "soft", sp)) != std::string_view::npos) {
         const size_t ls = b.rfind('\n', sp);
         const std::string_view pre =
-            TrimR(b.substr(ls == std::string_view::npos ? 0 : ls + 1,
-                           sp - (ls == std::string_view::npos ? 0 : ls + 1)));
+            Trim(b.substr(ls == std::string_view::npos ? 0 : ls + 1,
+                          sp - (ls == std::string_view::npos ? 0 : ls + 1)));
         if (!pre.ends_with("disable")) {
-          const std::string v = ReadIdentR(b, sp + 4);
+          const std::string v = ReadIdent(b, sp + 4);
           if (!v.empty()) {
             soft_vars_by_cls[c.name].insert(v);
           }
@@ -425,7 +291,7 @@ void RunRandomizationRules(LintContext& ctx) {
       while (s0 < b.size()) {
         const size_t semi = b.find(';', s0);
         const std::string_view seg =
-            TrimAllR(semi == std::string_view::npos ? b.substr(s0) : b.substr(s0, semi - s0));
+            TrimAll(semi == std::string_view::npos ? b.substr(s0) : b.substr(s0, semi - s0));
         if (!seg.empty() && FindWord(seg, "solve") == std::string_view::npos) {
           stmts.emplace_back(seg);
         }
@@ -482,10 +348,10 @@ void RunRandomizationRules(LintContext& ctx) {
       size_t sp = 0;
       while ((sp = cbody.find(".srandom(", sp)) != std::string_view::npos) {
         const size_t lp = sp + 8;
-        const size_t rp = FindMatchingParenR(cbody, lp);
+        const size_t rp = FindMatchingParen(cbody, lp);
         if (rp != std::string_view::npos) {
           int64_t lit = 0;
-          if (ParseIntR(cbody.substr(lp + 1, rp - lp - 1), lit)) {
+          if (ParseInt(cbody.substr(lp + 1, rp - lp - 1), lit)) {
             const auto [ln, col] = ctx.LineCol(c.start + sp);
             ctx.Emit("SVL-RND-037", LintSeverity::kWarning, ln, col, 8,
                      "hardcoded literal seed in srandom() defeats regression seed diversity");
@@ -540,9 +406,9 @@ void RunRandomizationRules(LintContext& ctx) {
           const std::string_view pbody = cbody.substr(semi + 1, en - semi - 1);
           size_t rp = 0;
           while ((rp = pbody.find(".rand_mode(", rp)) != std::string_view::npos) {
-            const size_t close = FindMatchingParenR(pbody, rp + 10);
+            const size_t close = FindMatchingParen(pbody, rp + 10);
             if (close != std::string_view::npos &&
-                !TrimR(pbody.substr(rp + 11, close - rp - 11)).empty()) {
+                !Trim(pbody.substr(rp + 11, close - rp - 11)).empty()) {
               const auto [ln, col] = ctx.LineCol(c.start + semi + 1 + rp);
               ctx.Emit("SVL-RND-035", LintSeverity::kWarning, ln, col, 11,
                        "mutating rand_mode() inside post_randomize(); configure in pre_randomize");
@@ -745,7 +611,7 @@ void RunRandomizationRules(LintContext& ctx) {
           const size_t lb =
               (lp != std::string_view::npos) ? b.find('[', lp) : std::string_view::npos;
           if (lp != std::string_view::npos && lb != std::string_view::npos && lb < fp + 40) {
-            const std::string arr = std::string(TrimR(b.substr(lp + 1, lb - lp - 1)));
+            const std::string arr = std::string(Trim(b.substr(lp + 1, lb - lp - 1)));
             for (const auto& f : fields) {
               if (f.name == arr && f.is_rand && f.is_dyn_array &&
                   all_c_text.find(arr + ".size()") == std::string_view::npos) {
@@ -769,7 +635,7 @@ void RunRandomizationRules(LintContext& ctx) {
           const size_t rb =
               (lb != std::string_view::npos) ? b.find('}', lb) : std::string_view::npos;
           if (lb != std::string_view::npos && rb != std::string_view::npos) {
-            const std::string arr = std::string(TrimR(b.substr(lb + 1, rb - lb - 1)));
+            const std::string arr = std::string(Trim(b.substr(lb + 1, rb - lb - 1)));
             for (const auto& f : fields) {
               if (f.name == arr && f.fixed_unpacked_len > 0 && f.bit_width > 0 &&
                   f.bit_width < 30u) {
@@ -796,12 +662,12 @@ void RunRandomizationRules(LintContext& ctx) {
         if (semi == std::string_view::npos) {
           break;
         }
-        const std::string_view st = TrimAllR(b.substr(s0, semi - s0));
+        const std::string_view st = TrimAll(b.substr(s0, semi - s0));
         const auto [sln, scol] = ctx.LineCol(c.start + cb.body_start + s0);
         if (!st.empty()) {
           // SVL-RND-010: duplicate constraint expression in same block.
           if (ctx.Enabled("SVL-RND-010")) {
-            const std::string norm = CollapseWsR(st);
+            const std::string norm = CollapseWs(st);
             if (!seen_stmts.insert(norm).second) {
               ctx.Emit("SVL-RND-010", LintSeverity::kWarning, sln, scol, 6,
                        sv::Format("duplicate constraint expression '{}'", norm),
@@ -813,7 +679,7 @@ void RunRandomizationRules(LintContext& ctx) {
           // SVL-RND-033: `disable soft <var>` without matching soft constraint in hierarchy.
           if (st.starts_with("disable ") && FindWord(st, "soft") != std::string_view::npos) {
             const size_t sp = FindWord(st, "soft");
-            const std::string v = ReadIdentR(st, sp + 4);
+            const std::string v = ReadIdent(st, sp + 4);
             if (ctx.Enabled("SVL-RND-033") && !v.empty() && !inherited_soft.contains(v) &&
                 !soft_vars_by_cls[c.name].contains(v)) {
               ctx.Emit("SVL-RND-033", LintSeverity::kWarning, sln, scol, 12,
@@ -822,7 +688,7 @@ void RunRandomizationRules(LintContext& ctx) {
                                   v));
             }
           } else if (st.starts_with("soft ")) {
-            const std::string v = ReadIdentR(st, 5);
+            const std::string v = ReadIdent(st, 5);
             if (!v.empty()) {
               ++soft_count_here[v];
               if (ctx.Enabled("SVL-RND-026") &&
@@ -836,8 +702,8 @@ void RunRandomizationRules(LintContext& ctx) {
             // `solve a before b`
             const size_t bf = FindWord(st, "before");
             if (bf != std::string_view::npos) {
-              const std::string lhs = ReadIdentR(st, 6);
-              const std::string rhs = ReadIdentR(st, bf + 6);
+              const std::string lhs = ReadIdent(st, 6);
+              const std::string rhs = ReadIdent(st, bf + 6);
               if (!lhs.empty() && !rhs.empty()) {
                 solve_adj[lhs].insert(rhs);
                 // SVL-RND-025: check whether `lhs` and `rhs` are connected in co-occurrence graph
@@ -882,7 +748,7 @@ void RunRandomizationRules(LintContext& ctx) {
           } else {
             // Hard constraint statement: track hard constrained var for SVL-RND-036 and
             // SVL-RND-030.
-            const std::string head_v = ReadIdentR(st, 0);
+            const std::string head_v = ReadIdent(st, 0);
             if (!head_v.empty()) {
               for (const auto& f : fields) {
                 if (f.name == head_v && f.is_rand) {
@@ -890,21 +756,21 @@ void RunRandomizationRules(LintContext& ctx) {
                   // SVL-RND-030: hardcoded literal bound in an extended base class (non-soft,
                   // non-randc).
                   if (ctx.Enabled("SVL-RND-030") && is_extended_base && !f.is_randc) {
-                    const std::string_view rest = TrimR(st.substr(head_v.size()));
+                    const std::string_view rest = Trim(st.substr(head_v.size()));
                     bool has_lit_bound = false;
                     if (rest.starts_with("<=") || rest.starts_with('<') || rest.starts_with(">=") ||
                         rest.starts_with('>')) {
                       const size_t op_len =
                           (rest.starts_with("<=") || rest.starts_with(">=")) ? 2u : 1u;
                       int64_t val = 0;
-                      if (ParseIntR(rest.substr(op_len), val)) {
+                      if (ParseInt(rest.substr(op_len), val)) {
                         has_lit_bound = true;
                       }
                     } else if (rest.starts_with("inside")) {
                       if (const size_t lb = rest.find('['); lb != std::string_view::npos) {
                         if (const size_t col = rest.find(':', lb); col != std::string_view::npos) {
                           int64_t v = 0;
-                          if (ParseIntR(rest.substr(lb + 1, col - lb - 1), v)) {
+                          if (ParseInt(rest.substr(lb + 1, col - lb - 1), v)) {
                             has_lit_bound = true;
                           }
                         }
@@ -925,7 +791,7 @@ void RunRandomizationRules(LintContext& ctx) {
             // SVL-RND-018: multi-bit bare variable on LHS of `->` implication.
             if (ctx.Enabled("SVL-RND-018")) {
               if (const size_t arr = st.find("->"); arr != std::string_view::npos) {
-                const std::string lhs = std::string(TrimR(st.substr(0, arr)));
+                const std::string lhs = std::string(Trim(st.substr(0, arr)));
                 for (const auto& f : fields) {
                   if (f.name == lhs && f.bit_width > 1u) {
                     ctx.Emit("SVL-RND-018", LintSeverity::kWarning, sln, scol,
@@ -950,7 +816,7 @@ void RunRandomizationRules(LintContext& ctx) {
                 if (const size_t col = rng.find(':'); col != std::string_view::npos) {
                   int64_t lo = 0;
                   int64_t hi = 0;
-                  if (ParseIntR(rng.substr(0, col), lo) && ParseIntR(rng.substr(col + 1), hi) &&
+                  if (ParseInt(rng.substr(0, col), lo) && ParseInt(rng.substr(col + 1), hi) &&
                       lo > hi) {
                     ctx.Emit(
                         "SVL-RND-020", LintSeverity::kError, sln, scol, 6,
@@ -978,26 +844,26 @@ void RunRandomizationRules(LintContext& ctx) {
                 while (dp < body_d.size()) {
                   const size_t cm = body_d.find(',', dp);
                   const std::string_view seg =
-                      TrimR(cm == std::string_view::npos ? body_d.substr(dp)
-                                                         : body_d.substr(dp, cm - dp));
+                      Trim(cm == std::string_view::npos ? body_d.substr(dp)
+                                                        : body_d.substr(dp, cm - dp));
                   const size_t ce = seg.find(":=");
                   const size_t cs = seg.find(":/");
                   const size_t op = std::min(ce, cs);
                   if (op != std::string_view::npos) {
                     any_weight = true;
                     int64_t w = 0;
-                    if (!ParseIntR(seg.substr(op + 2), w) || w != 0) {
+                    if (!ParseInt(seg.substr(op + 2), w) || w != 0) {
                       any_nonzero = true;
                     }
-                    const std::string_view item = TrimR(seg.substr(0, op));
+                    const std::string_view item = Trim(seg.substr(0, op));
                     if (item.starts_with('[') && item.ends_with(']')) {
                       if (op == ce) {  // `:=` on a range
                         const std::string_view rng = item.substr(1, item.size() - 2);
                         if (const size_t col = rng.find(':'); col != std::string_view::npos) {
                           int64_t lo = 0;
                           int64_t hi = 0;
-                          if (ParseIntR(rng.substr(0, col), lo) &&
-                              ParseIntR(rng.substr(col + 1), hi)) {
+                          if (ParseInt(rng.substr(0, col), lo) &&
+                              ParseInt(rng.substr(col + 1), hi)) {
                             if ((hi - lo + 1) > 16) {
                               has_wide_coloneq = true;
                             }
@@ -1040,8 +906,8 @@ void RunRandomizationRules(LintContext& ctx) {
                     ((p + 1 < st.size() && st[p + 1] == '=') || (p > 0 && st[p - 1] == '-'))) {
                   return false;
                 }
-                const std::string a = std::string(TrimR(st.substr(0, p)));
-                const std::string b_var = std::string(TrimR(st.substr(p + op.size())));
+                const std::string a = std::string(Trim(st.substr(0, p)));
+                const std::string b_var = std::string(Trim(st.substr(p + op.size())));
                 if (!a.empty() && !b_var.empty() && std::ranges::all_of(a, IsIdentChar) &&
                     std::ranges::all_of(b_var, IsIdentChar) &&
                     std::isdigit(static_cast<unsigned char>(a[0])) == 0 &&
@@ -1159,15 +1025,15 @@ void RunRandomizationRules(LintContext& ctx) {
   {
     size_t pos = 0;
     while ((pos = masked.find("randomize(", pos)) != std::string_view::npos) {
-      const size_t rp = FindMatchingParenR(masked, pos + 9);
+      const size_t rp = FindMatchingParen(masked, pos + 9);
       if (rp != std::string_view::npos) {
-        const std::string_view after = TrimAllR(masked.substr(rp + 1));
+        const std::string_view after = TrimAll(masked.substr(rp + 1));
         if (after.starts_with("with")) {
           const size_t lb = masked.find('{', rp + 1);
-          const size_t rb = (lb != std::string_view::npos) ? FindMatchingBraceR(masked, lb)
+          const size_t rb = (lb != std::string_view::npos) ? FindMatchingBrace(masked, lb)
                                                            : std::string_view::npos;
           if (lb != std::string_view::npos && rb != std::string_view::npos && lb < rp + 20) {
-            const std::string_view wbody = TrimAllR(masked.substr(lb + 1, rb - lb - 1));
+            const std::string_view wbody = TrimAll(masked.substr(lb + 1, rb - lb - 1));
             const auto [ln, col] = ctx.LineCol(pos);
             // SVL-RND-013: empty `randomize() with {}`.
             if (ctx.Enabled("SVL-RND-013") && wbody.empty()) {
@@ -1188,7 +1054,7 @@ void RunRandomizationRules(LintContext& ctx) {
                   --lb2;
                 }
                 const std::string lhs(wbody.substr(lb2, le - lb2));
-                const std::string rhs = ReadIdentR(wbody, eq + 2);
+                const std::string rhs = ReadIdent(wbody, eq + 2);
                 if (!lhs.empty() && lhs == rhs) {
                   ctx.Emit("SVL-RND-004", LintSeverity::kError, ln, col, 9,
                            sv::Format("inline constraint '{0} == {0}' shadows outer variable; use "
@@ -1200,7 +1066,7 @@ void RunRandomizationRules(LintContext& ctx) {
             // SVL-RND-026: inline `with { soft <var> ... }` shadowing soft constraint.
             if (ctx.Enabled("SVL-RND-026") && FindWord(wbody, "soft") != std::string_view::npos) {
               const size_t sp = FindWord(wbody, "soft");
-              const std::string v = ReadIdentR(wbody, sp + 4);
+              const std::string v = ReadIdent(wbody, sp + 4);
               for (const auto& [_, svs] : soft_vars_by_cls) {
                 if (svs.contains(v)) {
                   ctx.Emit(
@@ -1254,8 +1120,8 @@ void RunRandomizationRules(LintContext& ctx) {
       size_t pos = 0;
       while ((pos = FindWord(masked, kw, pos)) != std::string_view::npos) {
         const size_t lp = masked.find('(', pos + kw.size());
-        const size_t rp = (lp != std::string_view::npos) ? FindMatchingParenR(masked, lp)
-                                                         : std::string_view::npos;
+        const size_t rp =
+            (lp != std::string_view::npos) ? FindMatchingParen(masked, lp) : std::string_view::npos;
         if (lp != std::string_view::npos && rp != std::string_view::npos && lp < pos + 12) {
           const std::string_view cond = masked.substr(lp + 1, rp - lp - 1);
           if (cond.find("randomize(") != std::string_view::npos) {

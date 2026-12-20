@@ -1,3 +1,9 @@
+/// @file
+/// @brief Word-level RTL optimization passes (constant folding, CSE, DCE, `blast_memories`) and
+/// `PassManager`.
+///
+/// Invariant: every pass preserves `Netlist::VerifyTopology()` invariants.
+
 #include <algorithm>
 #include <utility>
 #include <vector>

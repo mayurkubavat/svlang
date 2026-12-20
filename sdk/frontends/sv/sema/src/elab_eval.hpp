@@ -1,3 +1,9 @@
+/// @file
+/// @brief Internal elaboration scope environment (`ElabScopeEnv`) and constant-evaluation entry
+/// points.
+///
+/// Invariant: internal to `sv::sema`; shared across all `elab_*.cpp` translation units.
+
 #pragma once
 
 #include <cstdint>
@@ -108,11 +114,6 @@ struct ConstTypeInfo {
 [[nodiscard]] Result<ConstValue> EvalElabAssignPattern(
     const AssignPatternExpr& pat, const ResolvedType* target_type, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc);
-
-/// Evaluates an unpacked array `parameter`/`localparam` initializer into element constants.
-[[nodiscard]] Result<std::vector<ConstValue>> EvalElabArrayParam(
-    const ParamDecl& p, const ResolvedType& elem_rt, const ElabScopeEnv& env,
-    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
 
 /// Evaluates complex constant expressions (concat, replicate, index, slice, assign pattern).
 [[nodiscard]] Result<ConstValue> EvalElabComplexExpr(

@@ -1,4 +1,4 @@
-# `svlang-sdk` — Safe Rust Bindings (C11 ABI v1.1)
+# `svlang-sdk` — Safe Rust Bindings (C11 ABI v1.2)
 
 Standalone Cargo workspace providing zero-dependency safe Rust bindings over the frozen `libsvlang_sdk_c` C11 ABI (`svsdk/c_api.h`, `svsdk/arrow_abi.h`, `svsdk/plugin_abi.h`).
 
@@ -6,7 +6,7 @@ Standalone Cargo workspace providing zero-dependency safe Rust bindings over the
 
 | Crate | Path | Responsibility |
 | --- | --- | --- |
-| `svlang-sdk-sys` | `crates/svlang-sdk-sys` | Raw `#[repr(C)]` FFI declarations for C11 ABI v1.1, Apache Arrow C Data/Stream Interface, and C Plugin SPI v1. Locates and links `libsvlang_sdk_c` via `build.rs`. |
+| `svlang-sdk-sys` | `crates/svlang-sdk-sys` | Raw `#[repr(C)]` FFI declarations for C11 ABI v1.2, Apache Arrow C Data/Stream Interface, and C Plugin SPI v1. Locates and links `libsvlang_sdk_c` via `build.rs`. |
 | `svlang-sdk` | `crates/svlang-sdk` | Safe, RAII-managed ergonomic API (`Host`, `Snapshot`, `Graph`, `AtomicChange`, `Registry`, `PluginDescriptor`, `GraphView`, `ArrowEntityTable`, `inspect_svdb_json`). |
 
 Zero external crates are required (`std` + `core::ffi` only); the workspace builds and tests 100% offline.
@@ -26,7 +26,7 @@ On macOS and Linux, `svlang-sdk-sys/build.rs` emits `cargo:rustc-link-search=nat
 ```rust
 use svlang_sdk::{abi_version, Durability, Host};
 
-assert_eq!(abi_version(), (1, 1));
+assert_eq!(abi_version(), (1, 2));
 
 let mut host = Host::new()?;
 host.set_file(

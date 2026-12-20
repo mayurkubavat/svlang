@@ -11,47 +11,69 @@ use svlang_model::{Design, Loc};
 /// A file, line and column.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Where {
+    /// Source file path.
     pub file: String,
+    /// 1-based line number.
     pub line: u32,
+    /// 1-based column number.
     pub column: u32,
 }
 
 /// A TLM port property of a component class.
 #[derive(Clone, Debug)]
 pub struct Port {
+    /// Enclosing component class name.
     pub component: String,
+    /// Port property name.
     pub name: String,
+    /// Declared SystemVerilog type text.
     pub ty: String,
+    /// `true` for `uvm_seq_item_pull_port` ports.
     pub is_pull: bool,
+    /// `true` for `uvm_analysis_port` ports.
     pub is_analysis: bool,
+    /// Source location of the port declaration.
     pub at: Where,
 }
 
 /// A `connect()` call.
 #[derive(Clone, Debug)]
 pub struct Connection {
+    /// Class in which the `connect()` call occurs.
     pub in_class: String,
+    /// Source port expression.
     pub source: String,
+    /// Target export/imp expression.
     pub target: String,
+    /// Source location of the connection call.
     pub at: Where,
 }
 
 /// A `uvm_config_db` set or get.
 #[derive(Clone, Debug)]
 pub struct ConfigAccess {
+    /// `true` for `uvm_config_db::set`, `false` for `get`.
     pub set: bool,
+    /// Parameterized value type of the `uvm_config_db` call.
     pub ty: String,
+    /// Enclosing class name.
     pub in_class: String,
+    /// Instance path pattern argument.
     pub inst: String,
+    /// Field name argument.
     pub field: String,
+    /// Source location of the call.
     pub at: Where,
 }
 
 /// What the graph builders collected.
 #[derive(Default, Debug)]
 pub struct Graph {
+    /// Collected TLM port declarations across user component classes.
     pub ports: Vec<Port>,
+    /// Collected `connect()` calls between ports and exports/imps.
     pub connections: Vec<Connection>,
+    /// Collected `uvm_config_db` `set`/`get` accesses.
     pub config: Vec<ConfigAccess>,
     /// Each class declaration's first and last line, by class name (the
     /// first declaration of a name).

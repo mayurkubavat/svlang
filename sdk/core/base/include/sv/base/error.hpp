@@ -1,15 +1,14 @@
-// =============================================================================
-// sv/base/error.hpp — Zero-Exception Error Handling (`std::expected`) & Spans
-// =============================================================================
-//
-// All `svlang/c++` core libraries compile with `-fno-exceptions -fno-rtti`:
-//   1. Recoverable errors are returned by value via `sv::Result<T>`
-//      (`std::expected<T, sv::Error>`).
-//   2. Unrecoverable internal invariant bugs fail loudly via `SV_CHECK`.
-//   3. Every `Error` maps deterministically to a semantic CLI exit code (`0..5`)
-//      and structured machine code (`E_COMPILE`, `E_SIGNAL_NOT_FOUND`, etc.)
-//      with fuzzy Levenshtein `DidYouMean` suggestions.
-// =============================================================================
+/// @file
+/// @brief Zero-Exception Error Handling (`std::expected`) & Spans
+///
+///
+/// All `svlang/c++` core libraries compile with `-fno-exceptions -fno-rtti`:
+///   1. Recoverable errors are returned by value via `sv::Result<T>`
+///      (`std::expected<T, sv::Error>`).
+///   2. Unrecoverable internal invariant bugs fail loudly via `SV_CHECK`.
+///   3. Every `Error` maps deterministically to a semantic CLI exit code (`0..5`)
+///      and structured machine code (`E_COMPILE`, `E_SIGNAL_NOT_FOUND`, etc.)
+///      with fuzzy Levenshtein `DidYouMean` suggestions.
 
 #pragma once
 
@@ -71,39 +70,53 @@ enum class ErrorCode : uint8_t {
 ///
 /// `file == 0` represents an unknown location. Valid files are 1-based indices.
 struct SourceLoc {
+  /// Source file path or identifier.
   uint32_t file = 0;
+  /// 1-based source line number.
   uint32_t line = 0;
+  /// 1-based source column number.
   uint32_t column = 0;
   uint32_t expansion_file = 0;  ///< Optional macro expansion origin file (`0` = none).
   uint32_t expansion_line = 0;  ///< Optional macro expansion origin line (`0` = none).
 
+  /// Unknown.
   [[nodiscard]] static constexpr SourceLoc Unknown() noexcept { return SourceLoc{}; }
+  /// Returns `true` when is known.
   [[nodiscard]] constexpr bool IsKnown() const noexcept { return file != 0 && line != 0; }
+  /// Returns `true` when has expansion.
   [[nodiscard]] constexpr bool HasExpansion() const noexcept {
     return expansion_file != 0 && expansion_line != 0;
   }
 
+  /// Equality comparison operator.
   constexpr bool operator==(const SourceLoc&) const noexcept = default;
 };
 
 /// Structured recoverable error returned inside `sv::Result<T>`.
 struct Error {
+  /// Structured machine-readable status or diagnostic code.
   ErrorCode code = ErrorCode::kInternal;
+  /// Human-readable diagnostic or status message.
   std::string message;
+  /// Source location in the compilation unit.
   SourceLoc loc = SourceLoc::Unknown();
   std::vector<std::string> suggestions;  ///< Optional `did_you_mean` candidates.
 
+  /// Make.
   [[nodiscard]] static Error Make(ErrorCode code, std::string message,
                                   SourceLoc loc = SourceLoc::Unknown()) {
     return Error{.code = code, .message = std::move(message), .loc = loc, .suggestions = {}};
   }
 
+  /// With suggestions.
   [[nodiscard]] Error WithSuggestions(std::vector<std::string> hints) && {
     suggestions = std::move(hints);
     return std::move(*this);
   }
 
+  /// Cli exit code.
   [[nodiscard]] ExitCode CliExitCode() const noexcept { return ErrorCodeToExitCode(code); }
+  /// Format.
   [[nodiscard]] std::string Format() const;
 };
 
@@ -132,7 +145,9 @@ namespace detail {
 }  // namespace sv
 
 // Internal macro helpers for unique variable names.
+/// Preprocessor macro `SV_CONCAT_IMPL_`.
 #define SV_CONCAT_IMPL_(a, b) a##b
+/// Preprocessor macro `SV_CONCAT_`.
 #define SV_CONCAT_(a, b) SV_CONCAT_IMPL_(a, b)
 
 /// Evaluates `expr` (returning `sv::Result<T>`), early-returns the `Error` on

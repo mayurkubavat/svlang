@@ -1,6 +1,33 @@
-//! A svlang [`Netlist`] as an and-inverter graph, written in
-//! [AIGER](https://fmv.jku.at/aiger/) 1.9 for bit-level model checkers and
-//! logic tools such as rIC3, ABC, nuXmv and the HWMCC solvers.
+//! A svlang [`Netlist`] lowered to an and-inverter graph (AIG) in
+//! [AIGER](https://fmv.jku.at/aiger/) 1.9 format for bit-level model checking
+//! and logic synthesis.
+//!
+//! # Architecture & Dataflow
+//!
+//! ```text
+//! sv_netlist::Netlist
+//!        │  sv_btor2::write (word-level transition system)
+//!        ▼
+//! Btor2 text ──► parse::parse ──► model::Model
+//!                                      │  blast::from_btor2 + words::*
+//!                                      ▼
+//!                                  Aig (strashed AND/inverter DAG + latches)
+//!                                      │  aiger::{write_binary, write_ascii}
+//!                                      ▼
+//!                                 .aig / .aag
+//! ```
+//!
+//! # Invariants
+//!
+//! - Literals use AIGER encoding: `2 * var + negated`. Variable `0` is constant
+//!   false, so literal [`FALSE`] (`0`) is false and [`TRUE`] (`1`) is true.
+//! - Every [`Node::And`] references strictly smaller variable indices, so node
+//!   indices are naturally topologically ordered.
+//! - [`Aig::and`] performs structural hashing and two-level simplification;
+//!   readers that preserve external numbering insert raw AND nodes internally.
+//! - Memories must be expanded into registers first
+//!   ([`LowerConfig::blast_memories_up_to`](sv_netlist::LowerConfig::blast_memories_up_to));
+//!   any construct that cannot be represented exactly returns [`Error`].
 //!
 //! ```
 //! use sv_netlist::{lower_trees, LowerConfig};
@@ -21,21 +48,8 @@
 //! assert!(ascii.starts_with("aag "));
 //! # let _ = binary;
 //! ```
-//!
-//! The design is first written as the Btor2 transition system of `sv-btor2`,
-//! with that crate's modelling choices and [`Options`] (clocks and edges,
-//! asynchronous resets acting synchronously, free values for undriven and X
-//! bits, assertions as bad states and assumptions as constraints, concurrent
-//! properties through the checks `Netlist::compile_properties` made, liveness
-//! obligations as justice properties and fairness constraints), and then
-//! bit-blasted: every register bit is a latch, every input bit an input.
-//! Memories must be expanded into registers first
-//! ([`LowerConfig::blast_memories_up_to`](sv_netlist::LowerConfig)); anything
-//! that cannot be written exactly is an [`Error`].
-//!
-//! Literals are AIGER-style: `2 * var + negated`; variable 0 is constant
-//! false, so literal 0 is false and 1 is true. Every AND node's inputs are
-//! smaller variables, so node order is a topological order.
+
+#![warn(missing_docs)]
 
 pub mod aiger;
 mod blast;
@@ -96,35 +110,50 @@ pub fn from_btor2(text: &str) -> Result<Aig, Error> {
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 
+/// An AIGER literal encoded as `2 * var + negated`.
 pub type Lit = u32;
+/// The constant-false literal (`var = 0`, unnegated).
 pub const FALSE: Lit = 0;
+/// The constant-true literal (`var = 0`, negated).
 pub const TRUE: Lit = 1;
 
+/// Returns the variable index (`l >> 1`) of an AIGER literal.
 #[inline]
 pub fn var(l: Lit) -> u32 {
     l >> 1
 }
+
+/// Returns the logical complement (`l ^ 1`) of an AIGER literal.
 #[inline]
 pub fn neg(l: Lit) -> Lit {
     l ^ 1
 }
+
+/// Returns `true` if the literal is complemented (odd).
 #[inline]
 pub fn is_neg(l: Lit) -> bool {
     l & 1 == 1
 }
 
+/// A node in an [`Aig`], indexed by its variable number (`lit >> 1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Node {
+    /// Constant false (always variable `0`).
     Const,
+    /// A primary input bit.
     Input,
+    /// A state-holding latch bit.
     Latch,
+    /// A two-input AND gate over two smaller-variable literals.
     And(Lit, Lit),
 }
 
 /// A latch's value in the first frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Init {
+    /// Initialized to `0` (`false`).
     Zero,
+    /// Initialized to `1` (`true`).
     One,
     /// Any value (AIGER 1.9 uninitialized latch).
     Free,
@@ -133,11 +162,14 @@ pub enum Init {
     Expr(Lit),
 }
 
+/// Sequential state element in an [`Aig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Latch {
     /// The latch's own (positive) literal.
     pub lit: Lit,
+    /// Literal driving the latch's value in the next frame.
     pub next: Lit,
+    /// Initial value of the latch in frame 0.
     pub init: Init,
 }
 
@@ -150,14 +182,21 @@ enum Step {
 /// Deterministic hashing (fixed keys), so runs are reproducible.
 type Fixed = BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
 
+/// A structurally hashed and-inverter graph with sequential latches and
+/// safety/liveness properties.
 #[derive(Debug, Clone, Default)]
 pub struct Aig {
+    /// All nodes indexed by variable number; `nodes[0]` is always [`Node::Const`].
     pub nodes: Vec<Node>,
+    /// Positive literals of all primary inputs in declaration order.
     pub inputs: Vec<Lit>,
+    /// All sequential latches with their next-state and initial values.
     pub latches: Vec<Latch>,
+    /// Bad-state (safety violation) literals.
     pub bads: Vec<Lit>,
     /// The label of each entry of `bads` (empty when it has none), written as `b<k>` symbols.
     pub bad_names: Vec<String>,
+    /// Invariant constraint literals that must hold at every frame.
     pub constraints: Vec<Lit>,
     /// Liveness obligations (AIGER justice properties): each is a set of literals, and a
     /// trace on which every literal of one set is true infinitely often is a counterexample.
@@ -176,18 +215,22 @@ pub struct Aig {
 }
 
 impl Aig {
+    /// Creates an empty AIG containing only constant-false variable `0`.
     pub fn new() -> Self {
         Aig { nodes: vec![Node::Const], ..Default::default() }
     }
 
+    /// Returns the total number of variables (including constant `0`).
     pub fn num_vars(&self) -> u32 {
         self.nodes.len() as u32
     }
 
+    /// Returns the count of [`Node::And`] gates in the graph.
     pub fn num_ands(&self) -> usize {
         self.nodes.iter().filter(|n| matches!(n, Node::And(..))).count()
     }
 
+    /// Allocates a new primary input and returns its positive literal.
     pub fn input(&mut self) -> Lit {
         let l = 2 * self.num_vars();
         self.nodes.push(Node::Input);
@@ -195,7 +238,7 @@ impl Aig {
         l
     }
 
-    /// A new latch; set its next state with [`Aig::set_next`].
+    /// Allocates a new latch with initial value `init`; set its next state with [`Aig::set_next`].
     pub fn latch(&mut self, init: Init) -> Lit {
         let l = 2 * self.num_vars();
         self.nodes.push(Node::Latch);
@@ -203,12 +246,17 @@ impl Aig {
         l
     }
 
+    /// Sets the next-state literal for an existing latch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `latch` is not a latch literal allocated by [`Aig::latch`].
     pub fn set_next(&mut self, latch: Lit, next: Lit) {
         let l = self.latches.iter_mut().find(|x| x.lit == latch).expect("not a latch");
         l.next = next;
     }
 
-    /// AND with constant folding and structural hashing.
+    /// Builds `a & b` with constant folding, two-level simplification, and structural hashing.
     pub fn and(&mut self, mut a: Lit, mut b: Lit) -> Lit {
         loop {
             if a == FALSE || b == FALSE || a == neg(b) {
@@ -220,8 +268,8 @@ impl Aig {
             if b == TRUE {
                 return a;
             }
-            // Two-level rules (as rIC3's aig-rs comb_simplify), with `o`
-            // one fanin and `i = (x & y)` or `!(x & y)` the other:
+            // Two-level simplification rules, with `o` one fanin and
+            // `i = (x & y)` or `!(x & y)` the other:
             //   o & (o & y) = (o & y)      o & !(o & y) = o & !y
             //   o & (!o & y) = 0           o & !(!o & y) = o
             match self.two_level(a, b).or_else(|| self.two_level(b, a)) {
@@ -264,10 +312,12 @@ impl Aig {
         l
     }
 
+    /// Builds `a | b` via De Morgan's law.
     pub fn or(&mut self, a: Lit, b: Lit) -> Lit {
         neg(self.and(neg(a), neg(b)))
     }
 
+    /// Builds `a ^ b` with constant and identity folding.
     pub fn xor(&mut self, a: Lit, b: Lit) -> Lit {
         if a == FALSE {
             return b;
@@ -292,6 +342,7 @@ impl Aig {
         self.or(x, y)
     }
 
+    /// Builds if-then-else `c ? a : b` with constant and equal-branch folding.
     pub fn ite(&mut self, c: Lit, a: Lit, b: Lit) -> Lit {
         if c == TRUE || a == b {
             return a;
@@ -304,28 +355,32 @@ impl Aig {
         self.or(x, y)
     }
 
+    /// Returns the conjunction of all literals in `ls` (`TRUE` when empty).
     pub fn and_all(&mut self, ls: &[Lit]) -> Lit {
         ls.iter().fold(TRUE, |acc, &l| self.and(acc, l))
     }
 
+    /// Returns the disjunction of all literals in `ls` (`FALSE` when empty).
     pub fn or_all(&mut self, ls: &[Lit]) -> Lit {
         ls.iter().fold(FALSE, |acc, &l| self.or(acc, l))
     }
 
+    /// Returns `true` if `l`'s variable is a [`Node::Latch`].
     pub fn is_latch(&self, l: Lit) -> bool {
         matches!(self.nodes.get(var(l) as usize), Some(Node::Latch))
     }
 
-    /// Binary AIGER 1.9 (`.aig`), the form ABC and rIC3 read fastest.
+    /// Serializes this AIG in binary AIGER 1.9 format (`.aig`).
     pub fn to_binary(&self) -> Vec<u8> {
         aiger::write_binary(self)
     }
 
-    /// ASCII AIGER 1.9 (`.aag`).
+    /// Serializes this AIG in ASCII AIGER 1.9 format (`.aag`).
     pub fn to_ascii(&self) -> String {
         aiger::write_ascii(self)
     }
 
+    /// Returns a compact single-line summary of node and property counts.
     pub fn summary(&self) -> String {
         format!(
             "inputs {} latches {} ands {} bads {} constraints {} justice {} fairness {}",
@@ -339,7 +394,7 @@ impl Aig {
         )
     }
 
-    /// Evaluate every node for one frame, given input and latch values.
+    /// Evaluates every node for one frame, given input and latch values via `leaf`.
     pub fn eval(&self, mut leaf: impl FnMut(Lit) -> bool) -> Vec<bool> {
         let mut v = vec![false; self.nodes.len()];
         for (i, n) in self.nodes.iter().enumerate() {
@@ -353,6 +408,7 @@ impl Aig {
     }
 }
 
+/// Reads the boolean value of literal `l` from a node-value table returned by [`Aig::eval`].
 #[inline]
 pub fn lit_val(vals: &[bool], l: Lit) -> bool {
     vals[var(l) as usize] ^ is_neg(l)

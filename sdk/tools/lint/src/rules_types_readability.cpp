@@ -1,3 +1,8 @@
+/// @file
+/// @brief Type-safety and readability static lint rules (`SVL-TYP-*`, `SVL-RDB-*`).
+///
+/// Invariant: uses shared trimming helpers from `lint_scanners.cpp`.
+
 // =============================================================================
 // rules_types_readability.cpp — Types, Metrics & Readability Canonical Rules (41 rules):
 //   rtl_tb_bridge (3), smells (4), errors (6), types (7), metrics (9), readability (12)
@@ -23,22 +28,6 @@
 namespace sv::lint::detail {
 
 namespace {
-
-std::string_view TrimL(std::string_view s) noexcept {
-  size_t i = 0;
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) {
-    ++i;
-  }
-  return s.substr(i);
-}
-
-std::string_view TrimS(std::string_view s) noexcept {
-  s = TrimL(s);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
 
 std::string LowerAscii(std::string_view s) {
   std::string out(s);
@@ -200,7 +189,7 @@ void CheckRtlTbBridge(LintContext& ctx, std::string_view masked) {
           if (hit == std::string_view::npos) {
             continue;
           }
-          const std::string_view after = TrimL(ln.substr(hit + pat.size()));
+          const std::string_view after = TrimLeft(ln.substr(hit + pat.size()));
           // Check blocking assignment `=` (not `==`, not `<=`).
           if (ctx.Enabled("SVL-CON-024") && !after.empty() && after[0] == '=' &&
               (after.size() < 2 || after[1] != '=')) {
@@ -391,7 +380,7 @@ void CheckErrorsCategory(LintContext& ctx, std::string_view masked,
   if (ctx.Enabled("SVL-COR-019")) {
     const auto lines = SplitLinesWithOffsets(masked_keep_str);
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view ln = TrimS(lines[i].first);
+      const std::string_view ln = Trim(lines[i].first);
       if (FindWord(ln, "if") != std::string_view::npos &&
           (ln.find("!tr.randomize") != std::string_view::npos ||
            ln.find("!$cast") != std::string_view::npos ||
@@ -427,7 +416,7 @@ void CheckErrorsCategory(LintContext& ctx, std::string_view masked,
   if (ctx.Enabled("SVL-COR-020")) {
     const auto lines = SplitLinesWithOffsets(masked_keep_str);
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view ln = TrimS(lines[i].first);
+      const std::string_view ln = Trim(lines[i].first);
       if (FindWord(ln, "if") != std::string_view::npos &&
           (ln.find("uvm_config_db") != std::string_view::npos ||
            ln.find("== null") != std::string_view::npos)) {
@@ -492,7 +481,7 @@ void CheckErrorsCategory(LintContext& ctx, std::string_view masked,
       }
       // Check current line or immediately preceding non-empty line for `#<digit>`.
       for (size_t k = (i > 0 ? i - 1 : i); k <= i; ++k) {
-        const std::string_view ln = TrimS(lines[k].first);
+        const std::string_view ln = Trim(lines[k].first);
         if (ln.size() >= 2 && ln[0] == '#' &&
             std::isdigit(static_cast<unsigned char>(ln[1])) != 0) {
           ctx.Emit("UVM-OBJ-006", LintSeverity::kWarning, static_cast<uint32_t>(k + 1), 1, 2,
@@ -543,7 +532,7 @@ void CheckTypesCategory(LintContext& ctx, std::string_view masked) {
     std::unordered_set<std::string> unsigned_vars;
     const auto lines = SplitLinesWithOffsets(masked);
     for (const auto& [ln, _] : lines) {
-      const std::string_view t = TrimS(ln);
+      const std::string_view t = Trim(ln);
       if (FindWord(t, "signed") != std::string_view::npos &&
           FindWord(t, "unsigned") == std::string_view::npos) {
         const size_t p = FindWord(t, "signed");
@@ -612,8 +601,8 @@ void CheckTypesCategory(LintContext& ctx, std::string_view masked) {
         const std::string_view args = masked.substr(pos + 6, rp - pos - 6);
         const size_t cm = args.find(',');
         if (cm != std::string_view::npos) {
-          const std::string a = std::string(TrimS(args.substr(0, cm)));
-          const std::string b = std::string(TrimS(args.substr(cm + 1)));
+          const std::string a = std::string(Trim(args.substr(0, cm)));
+          const std::string b = std::string(Trim(args.substr(cm + 1)));
           if (var_types.contains(a) && var_types.contains(b) && var_types[a] == var_types[b]) {
             const auto [ln, col] = ctx.LineCol(pos);
             ctx.Emit(
@@ -635,7 +624,7 @@ void CheckTypesCategory(LintContext& ctx, std::string_view masked) {
       const size_t lb = ln.find('[');
       const size_t rb = (lb != std::string_view::npos) ? ln.find(']', lb) : std::string_view::npos;
       if (lb != std::string_view::npos && rb != std::string_view::npos && rb > lb + 1) {
-        const std::string_view dim_s = TrimS(ln.substr(lb + 1, rb - lb - 1));
+        const std::string_view dim_s = Trim(ln.substr(lb + 1, rb - lb - 1));
         if (!dim_s.empty() && std::isdigit(static_cast<unsigned char>(dim_s[0])) != 0 &&
             dim_s.find(':') == std::string_view::npos) {
           size_t e = lb;
@@ -661,7 +650,7 @@ void CheckTypesCategory(LintContext& ctx, std::string_view masked) {
       if (pat == std::string_view::npos || rb == std::string_view::npos) {
         continue;
       }
-      const std::string_view elems = TrimS(ln.substr(pat + 2, rb - pat - 2));
+      const std::string_view elems = Trim(ln.substr(pat + 2, rb - pat - 2));
       if (elems.find("default") != std::string_view::npos ||
           elems.find(':') != std::string_view::npos) {
         continue;
@@ -687,7 +676,7 @@ void CheckTypesCategory(LintContext& ctx, std::string_view masked) {
   if (ctx.Enabled("SVL-TYP-004")) {
     const auto lines = SplitLinesWithOffsets(masked);
     for (size_t i = 0; i < lines.size(); ++i) {
-      const std::string_view t = TrimS(lines[i].first);
+      const std::string_view t = Trim(lines[i].first);
       const size_t tp = FindWord(t, "task");
       if (tp == std::string_view::npos) {
         continue;
@@ -742,7 +731,7 @@ void CheckTypesCategory(LintContext& ctx, std::string_view masked) {
         const size_t rp = masked.find(')', pos + pat.size());
         if (rp != std::string_view::npos) {
           const std::string_view inner =
-              TrimS(masked.substr(pos + pat.size(), rp - pos - pat.size()));
+              Trim(masked.substr(pos + pat.size(), rp - pos - pat.size()));
           if (auto parsed = Logic4::ParseSvLiteral(inner); parsed.has_value()) {
             const uint64_t v = parsed->ToU64().value_or(0);
             if (!vals.contains(v)) {
@@ -811,9 +800,9 @@ void CheckTypesCategory(LintContext& ctx, std::string_view masked) {
           while (p < body.size()) {
             const size_t cm = body.find(',', p);
             const std::string_view part =
-                TrimS(cm == std::string_view::npos ? body.substr(p) : body.substr(p, cm - p));
+                Trim(cm == std::string_view::npos ? body.substr(p) : body.substr(p, cm - p));
             if (const size_t col = part.find(':'); col != std::string_view::npos) {
-              const std::string k = std::string(TrimS(part.substr(0, col)));
+              const std::string k = std::string(Trim(part.substr(0, col)));
               if (!k.empty() && k != "default") {
                 keys.push_back(k);
               }
@@ -895,7 +884,7 @@ void CheckMetricsCategory(LintContext& ctx, std::string_view masked) {
         const size_t semi = body.find(';');
         if (lp != std::string_view::npos && rp != std::string_view::npos &&
             semi != std::string_view::npos && rp < semi) {
-          const std::string_view plist = TrimS(body.substr(lp + 1, rp - lp - 1));
+          const std::string_view plist = Trim(body.substr(lp + 1, rp - lp - 1));
           if (!plist.empty()) {
             uint32_t nargs = 1;
             for (char c : plist) {
@@ -933,7 +922,7 @@ void CheckMetricsCategory(LintContext& ctx, std::string_view masked) {
         uint32_t cognitive = 0;
         const auto mlines = SplitLinesWithOffsets(body);
         for (const auto& [ml, _] : mlines) {
-          const std::string_view t = TrimS(ml);
+          const std::string_view t = Trim(ml);
           if (FindWord(t, "end") != std::string_view::npos ||
               FindWord(t, "join") != std::string_view::npos ||
               FindWord(t, "join_any") != std::string_view::npos ||
@@ -1062,11 +1051,11 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
   // SVL-COR-023: unparenthesized macro argument in operator/ternary expression.
   if (ctx.Enabled("SVL-COR-023")) {
     for (size_t i = 0; i < raw_lines.size(); ++i) {
-      const std::string_view t = TrimS(raw_lines[i].first);
+      const std::string_view t = Trim(raw_lines[i].first);
       if (!t.starts_with("`define ")) {
         continue;
       }
-      const std::string_view rest = TrimL(t.substr(8));
+      const std::string_view rest = TrimLeft(t.substr(8));
       size_t end_n = 0;
       while (end_n < rest.size() && IsIdentChar(rest[end_n])) {
         ++end_n;
@@ -1084,7 +1073,7 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
       if (const size_t cmt = body.find("//"); cmt != std::string_view::npos) {
         body = body.substr(0, cmt);
       }
-      body = TrimS(body);
+      body = Trim(body);
       const bool has_op =
           body.find('*') != std::string_view::npos || body.find('+') != std::string_view::npos ||
           body.find('-') != std::string_view::npos || body.find('/') != std::string_view::npos ||
@@ -1096,7 +1085,7 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
       while (p < pstr.size()) {
         const size_t cm = pstr.find(',', p);
         const std::string_view ptok =
-            TrimS(cm == std::string_view::npos ? pstr.substr(p) : pstr.substr(p, cm - p));
+            Trim(cm == std::string_view::npos ? pstr.substr(p) : pstr.substr(p, cm - p));
         if (!ptok.empty()) {
           size_t hit = 0;
           bool unparen = false;
@@ -1158,10 +1147,10 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
             // Find the argument name (ident before `,` or `[` or end).
             const size_t cm = plist.find(',', refp);
             std::string_view seg =
-                TrimS(cm == std::string_view::npos ? plist.substr(refp + 3)
-                                                   : plist.substr(refp + 3, cm - refp - 3));
+                Trim(cm == std::string_view::npos ? plist.substr(refp + 3)
+                                                  : plist.substr(refp + 3, cm - refp - 3));
             if (const size_t lb = seg.find('['); lb != std::string_view::npos) {
-              seg = TrimS(seg.substr(0, lb));
+              seg = Trim(seg.substr(0, lb));
             }
             size_t e = seg.size();
             while (e > 0 && IsIdentChar(seg[e - 1])) {
@@ -1214,7 +1203,7 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
   // SVL-MNT-042: call with >= 3 positional 0/1 boolean flag literals.
   if (ctx.Enabled("SVL-MNT-042")) {
     for (size_t i = 0; i < masked_lines.size(); ++i) {
-      const std::string_view ln = TrimS(masked_lines[i].first);
+      const std::string_view ln = Trim(masked_lines[i].first);
       if (FindWord(ln, "function") != std::string_view::npos ||
           FindWord(ln, "task") != std::string_view::npos ||
           ln.find("'{") != std::string_view::npos) {
@@ -1229,7 +1218,7 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
         while (p < args.size()) {
           const size_t cm = args.find(',', p);
           const std::string_view a =
-              TrimS(cm == std::string_view::npos ? args.substr(p) : args.substr(p, cm - p));
+              Trim(cm == std::string_view::npos ? args.substr(p) : args.substr(p, cm - p));
           if (a == "0" || a == "1" || a == "1'b0" || a == "1'b1") {
             ++bool_lits;
           }
@@ -1250,7 +1239,7 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
   // SVL-MNT-043: bare magic number (> 1) inside `if`/`for`/`while`.
   if (ctx.Enabled("SVL-MNT-043")) {
     for (size_t i = 0; i < masked_lines.size(); ++i) {
-      const std::string_view ln = TrimS(masked_lines[i].first);
+      const std::string_view ln = Trim(masked_lines[i].first);
       if (FindWord(ln, "if") == std::string_view::npos &&
           FindWord(ln, "for") == std::string_view::npos &&
           FindWord(ln, "while") == std::string_view::npos) {
@@ -1286,12 +1275,12 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
     uint32_t run = 0;
     size_t run_start = 0;
     for (size_t i = 0; i < raw_lines.size(); ++i) {
-      const std::string_view t = TrimS(raw_lines[i].first);
+      const std::string_view t = Trim(raw_lines[i].first);
       bool looks_like_code = false;
       if (t.starts_with("//")) {
-        std::string_view c = TrimS(t.substr(2));
+        std::string_view c = Trim(t.substr(2));
         if (const size_t ic = c.find("//"); ic != std::string_view::npos) {
-          c = TrimS(c.substr(0, ic));
+          c = Trim(c.substr(0, ic));
         }
         if (c.ends_with(';') && c.find("Copyright") == std::string_view::npos &&
             (c.find("++") != std::string_view::npos || c.find("--") != std::string_view::npos ||
@@ -1323,13 +1312,13 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
       }
       const uint32_t end_line = ctx.LineCol(cls.end).first;
       for (uint32_t ln = cls.start_line + 1; ln < end_line && ln <= raw_lines.size(); ++ln) {
-        const std::string_view t = TrimS(masked_lines[ln - 1].first);
+        const std::string_view t = Trim(masked_lines[ln - 1].first);
         if ((FindWord(t, "virtual") != std::string_view::npos) &&
             (FindWord(t, "function") != std::string_view::npos ||
              FindWord(t, "task") != std::string_view::npos)) {
           const bool prev_is_comment =
-              (ln >= 2 && (TrimS(raw_lines[ln - 2].first).starts_with("//") ||
-                           TrimS(raw_lines[ln - 2].first).ends_with("*/")));
+              (ln >= 2 && (Trim(raw_lines[ln - 2].first).starts_with("//") ||
+                           Trim(raw_lines[ln - 2].first).ends_with("*/")));
           if (!prev_is_comment) {
             ctx.Emit("SVL-MNT-045", LintSeverity::kInfo, ln, 1, 7,
                      "virtual hook in abstract base class lacks a descriptive doc comment");
@@ -1343,7 +1332,7 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
   if (ctx.Enabled("SVL-MNT-046")) {
     for (size_t i = 0; i < masked_lines.size(); ++i) {
       const std::string_view raw_ln = masked_lines[i].first;
-      const std::string_view ln = TrimS(raw_ln);
+      const std::string_view ln = Trim(raw_ln);
       size_t cmp_pos = raw_ln.find("== 1'b1");
       bool negate = false;
       if (cmp_pos == std::string_view::npos) {
@@ -1398,7 +1387,7 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
         const size_t r0 = masked_lines[i + 1].first.find("return 0;");
         if (if_pos != std::string_view::npos && lp != std::string_view::npos &&
             rp != std::string_view::npos && r0 != std::string_view::npos) {
-          const std::string_view cond = TrimS(raw_ln.substr(lp + 1, rp - lp - 1));
+          const std::string_view cond = Trim(raw_ln.substr(lp + 1, rp - lp - 1));
           const size_t abs_start = masked_lines[i].second + if_pos;
           const size_t abs_end = masked_lines[i + 1].second + r0 + 9;
           if (!cond.empty() && abs_end > abs_start) {
@@ -1501,8 +1490,8 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
   // SVL-MNT-050: redundant comment merely repeating the immediately following call words.
   if (ctx.Enabled("SVL-MNT-050")) {
     for (size_t i = 0; i + 1 < raw_lines.size(); ++i) {
-      const std::string_view ct = TrimS(raw_lines[i].first);
-      const std::string_view nt = TrimS(masked_lines[i + 1].first);
+      const std::string_view ct = Trim(raw_lines[i].first);
+      const std::string_view nt = Trim(masked_lines[i + 1].first);
       if (!ct.starts_with("//") || nt.empty() || ct.find("SVL-MNT") != std::string_view::npos) {
         continue;
       }
@@ -1511,13 +1500,13 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
       if (lp == std::string_view::npos) {
         continue;
       }
-      const std::string_view callee = TrimS(nt.substr(0, lp));
+      const std::string_view callee = Trim(nt.substr(0, lp));
       if (callee.find('_') == std::string_view::npos) {
         continue;
       }
       // Compare normalized words of comment (stripping stop words "the"/"a") vs callee segments.
       std::vector<std::string> cwords;
-      std::string_view body = TrimS(ct.substr(2));
+      std::string_view body = Trim(ct.substr(2));
       size_t p = 0;
       while (p < body.size()) {
         while (p < body.size() && std::isalpha(static_cast<unsigned char>(body[p])) == 0) {
@@ -1568,7 +1557,7 @@ void CheckReadabilityCategory(LintContext& ctx, std::string_view masked) {
       }
       bool has_doc = false;
       if (cls.start_line >= 2 && cls.start_line - 2 < raw_lines.size()) {
-        const std::string_view prev = TrimS(raw_lines[cls.start_line - 2].first);
+        const std::string_view prev = Trim(raw_lines[cls.start_line - 2].first);
         if ((prev.starts_with("//") || prev.ends_with("*/")) &&
             prev.find("Copyright") == std::string_view::npos &&
             prev.find("SVL-MNT-051") == std::string_view::npos) {

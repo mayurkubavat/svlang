@@ -1,3 +1,9 @@
+/// @file
+/// @brief Parser routines for constrained-random (`constraint`, `randomize with`) and functional
+/// coverage (`covergroup`).
+///
+/// Invariant: part of `sv::syntax::detail::Parser`.
+
 #include <algorithm>
 #include <cstdlib>
 

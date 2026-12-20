@@ -1,3 +1,9 @@
+/// @file
+/// @brief Trivia-preserving source rewriter applying non-overlapping byte edits and unified diff
+/// generation.
+///
+/// Invariant: rejects overlapping or out-of-bounds edits without mutating the input buffer.
+
 #include "sv/syntax/rewriter.hpp"
 
 #include <algorithm>
