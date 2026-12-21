@@ -429,9 +429,9 @@ endmodule
   EXPECT_TRUE(arr_id.has_value() && idx_id.has_value() && val_id.has_value() &&
               din_id.has_value() && dout_id.has_value());
   if (arr_id && idx_id && val_id && din_id && dout_id) {
-    auto has_drive = [&](sv::EntityId src, sv::EntityId dst) {
+    auto has_drive = [&](sv::EntityId from_id, sv::EntityId to_id) {
       for (const auto& e : g.Edges()) {
-        if (e.kind == "drives" && e.src == src && e.dst == dst) {
+        if (e.kind == "drives" && e.src == from_id && e.dst == to_id) {
           return true;
         }
       }
