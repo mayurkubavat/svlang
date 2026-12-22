@@ -718,9 +718,16 @@ impl<'a> DesignLowerer<'a> {
                     }
                 }
             }
-            (ObjSlot::Elems { elems: ce, .. }, ObjSlot::Elems { elems: pe, .. }) => {
-                for (csub, psub) in ce.iter().zip(pe) {
-                    self.equate_inout_slots(csub, psub, parent_is_net, loc);
+            (ObjSlot::Elems { left: cl, right: cr, elems: ce }, ObjSlot::Elems { left: pl, right: pr, elems: pe }) => {
+                // IEEE 1800-2023 §23.3.3.6: connect unpacked array ports in left-to-right element order.
+                if (*cl > *cr) != (*pl > *pr) {
+                    for (csub, psub) in ce.iter().zip(pe.iter().rev()) {
+                        self.equate_inout_slots(csub, psub, parent_is_net, loc);
+                    }
+                } else {
+                    for (csub, psub) in ce.iter().zip(pe.iter()) {
+                        self.equate_inout_slots(csub, psub, parent_is_net, loc);
+                    }
                 }
             }
             _ => {

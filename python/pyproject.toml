@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "svlang-lint"
-version = "0.10.4"
+version = "0.10.5"
 description = "Write custom SystemVerilog and UVM lint rules in Python and run them with the svlang CLI."
 readme = "README.md"
 authors = [{ name = "Mayur Kubavat", email = "mkubavat01@gmail.com" }]

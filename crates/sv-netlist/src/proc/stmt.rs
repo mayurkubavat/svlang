@@ -10,11 +10,11 @@
 //!   their [`DecisionModifier`] (`unique`/`unique0`/`priority`) for 4-state X-propagation.
 
 use sv_semantic::expr::is_streaming_concat_node;
-use sv_semantic::fx::FxMap;
+use sv_semantic::fx::{FxMap, FxSet};
 use sv_semantic::{CVal, ExprArena, ExprKind, Int, Loc, LocalId, RtlType, SymbolId};
 use sv_syntax::{Child, NodeId, SyntaxKind, Tree};
 
-use crate::expr_lower::{make_oob_obj_val, mux_obj_val, prepare_streaming_unpack_rhs, ObjVal};
+use crate::expr_lower::{make_oob_obj_val, mux_obj_val, prepare_streaming_unpack_rhs, ObjSlot, ObjVal};
 use crate::ir::{BranchOrigin, BranchXMode, Check, CheckKind, DecisionModifier, NetOp, ValueId};
 use crate::lower::{own_first_tok, subtree_preorder, DesignLowerer};
 
@@ -398,10 +398,110 @@ impl<'a> DesignLowerer<'a> {
                 acc = self.merge_branch_ctxs(arm_hit, arm_ctx, acc, true, BranchOrigin::Case, modifier, loc);
             }
             acc
-        } else if (default_stmt.is_some() || any_constant_exhaustive) && !evaluated_arms.is_empty() {
+        } else if (default_stmt.is_some() || (any_constant_exhaustive && !sel_ty.is_four_state()))
+            && !evaluated_arms.is_empty()
+        {
             let (_, mut acc) = evaluated_arms.pop().expect("non-empty");
             for (arm_hit, arm_ctx) in evaluated_arms.into_iter().rev() {
                 acc = self.merge_branch_ctxs(arm_hit, arm_ctx, acc, true, BranchOrigin::Case, modifier, loc);
+            }
+            acc
+        } else if any_constant_exhaustive
+            && sel_ty.is_four_state()
+            && !evaluated_arms.is_empty()
+            && !matches!(ctx.kind, ProcKind::Clocked | ProcKind::AlwaysLatch)
+        {
+            // Keep pre-case assignments in `base_ctx` so 4-state X/Z selectors follow
+            // IEEE 1800-2023 §12.5, while avoiding combinational self-loops on slots that
+            // had no pre-case write in `always_comb`.
+            let mut acc = base_ctx.clone();
+            let last_arm_ctx = &evaluated_arms.last().expect("non-empty").1;
+            let mut filled_slots: FxSet<usize> = FxSet::default();
+            for (&sidx, last_sw) in &last_arm_ctx.slot_writes {
+                let all_arms_cover_written = last_sw
+                    .ever_written
+                    .iter()
+                    .enumerate()
+                    .all(|(b, &ev)| !ev || arm_defs.iter().all(|m| m.get(&sidx).is_some_and(|v| v[b])));
+                if !all_arms_cover_written {
+                    continue;
+                }
+                match acc.slot_writes.get_mut(&sidx) {
+                    None => {
+                        acc.slot_writes.insert(sidx, last_sw.clone());
+                        filled_slots.insert(sidx);
+                    }
+                    Some(bsw) => {
+                        let any_unwritten_pre =
+                            last_sw.ever_written.iter().enumerate().any(|(b, &ev)| ev && !bsw.def_written[b]);
+                        if any_unwritten_pre {
+                            let w = self.slots[sidx].width;
+                            let s = self.slots[sidx].signed;
+                            let f4 = self.slots[sidx].four_state;
+                            // Splice contiguous bit runs via `Slice` + `Concat` so `Slice(Concat(...))`
+                            // eliminates any reference to the pre-case unwritten `slot_placeholder`.
+                            let mut runs: Vec<(u32, u32, bool)> = Vec::new();
+                            let mut b = 0usize;
+                            while b < w as usize {
+                                let take_pre = bsw.def_written[b] || !last_sw.ever_written[b];
+                                let lo = b as u32;
+                                while b + 1 < w as usize
+                                    && (bsw.def_written[b + 1] || !last_sw.ever_written[b + 1]) == take_pre
+                                {
+                                    b += 1;
+                                }
+                                runs.push((lo, b as u32, take_pre));
+                                b += 1;
+                            }
+                            let splice_runs = |builder: &mut crate::builder::NetBuilder,
+                                               pre_v: ValueId,
+                                               fill_v: ValueId|
+                             -> ValueId {
+                                if runs.len() == 1 {
+                                    return if runs[0].2 { pre_v } else { fill_v };
+                                }
+                                // `NetOp::Concat` expects MSB-first operands.
+                                let mut parts = Vec::with_capacity(runs.len());
+                                for &(lo, hi, take_pre) in runs.iter().rev() {
+                                    let src = if take_pre { pre_v } else { fill_v };
+                                    parts.push(builder.alloc_op(
+                                        NetOp::Slice { hi, lo },
+                                        vec![src],
+                                        hi - lo + 1,
+                                        false,
+                                        f4,
+                                        loc,
+                                    ));
+                                }
+                                builder.alloc_op(NetOp::Concat, parts, w, s, f4, loc)
+                            };
+                            bsw.cur_val = splice_runs(&mut self.builder, bsw.cur_val, last_sw.cur_val);
+                            bsw.next_val = splice_runs(&mut self.builder, bsw.next_val, last_sw.next_val);
+                            filled_slots.insert(sidx);
+                        }
+                    }
+                }
+            }
+            if !filled_slots.is_empty() {
+                fn slot_touches_any(slot: &ObjSlot, filled: &FxSet<usize>) -> bool {
+                    match slot {
+                        ObjSlot::Packed(sidx) => filled.contains(sidx),
+                        ObjSlot::Struct(fields) => fields.iter().any(|(_, fs)| slot_touches_any(fs, filled)),
+                        ObjSlot::Elems { elems, .. } => elems.iter().any(|es| slot_touches_any(es, filled)),
+                        ObjSlot::Const(_, _) | ObjSlot::Memory(_) => false,
+                    }
+                }
+                for &sid in last_arm_ctx.cur_syms.keys() {
+                    if let Some(slot) = self.sym_slots.get(&sid).cloned() {
+                        if slot_touches_any(&slot, &filled_slots) {
+                            let refreshed = self.read_symbol_current_in_proc(&slot, &acc, loc);
+                            acc.cur_syms.insert(sid, refreshed);
+                        }
+                    }
+                }
+            }
+            for (arm_hit, arm_ctx) in evaluated_arms.into_iter().rev() {
+                acc = self.merge_branch_ctxs(arm_hit, arm_ctx, acc, false, BranchOrigin::Case, modifier, loc);
             }
             acc
         } else {
@@ -577,14 +677,7 @@ impl<'a> DesignLowerer<'a> {
                 let pat_v = self.lower_in_proc(&arena, pat_e, ctx)?.as_packed()?;
                 let s_ext = self.builder.resize_val(sel_val, cw, eff_cs, eff_cs, loc);
                 let p_ext = self.builder.resize_val(pat_v, cw, eff_cs, eff_cs, loc);
-                let hit = if !wild_z.is_zero() {
-                    let keep_c = self.builder.alloc_const(CVal::four(cw, eff_cs, keep_mask, Int::from(0)), false, loc);
-                    let lhs_m = self.builder.alloc_op(NetOp::And, vec![s_ext, keep_c], cw, eff_cs, sf, loc);
-                    let rhs_m = self.builder.alloc_op(NetOp::And, vec![p_ext, keep_c], cw, eff_cs, pf, loc);
-                    self.builder.alloc_op(NetOp::CaseEq, vec![lhs_m, rhs_m], 1, false, false, loc)
-                } else {
-                    self.builder.alloc_op(NetOp::CaseEq, vec![s_ext, p_ext], 1, false, false, loc)
-                };
+                let hit = self.emit_symmetric_case_wild_eq(s_ext, p_ext, cw, sf, pf, &wild_z, &keep_mask, false, loc);
                 let cp = if has_nonwild_x {
                     None
                 } else {
@@ -625,15 +718,8 @@ impl<'a> DesignLowerer<'a> {
                 let pat_v = self.lower_in_proc(&arena, pat_e, ctx)?.as_packed()?;
                 let s_ext = self.builder.resize_val(sel_val, cw, eff_cs, eff_cs, loc);
                 let p_ext = self.builder.resize_val(pat_v, cw, eff_cs, eff_cs, loc);
-                let hit = if !wild.is_zero() {
-                    let keep_mask = wild.not().trunc(cw.max(1), false);
-                    let keep_c = self.builder.alloc_const(CVal::four(cw, eff_cs, keep_mask, Int::from(0)), false, loc);
-                    let lhs_m = self.builder.alloc_op(NetOp::And, vec![s_ext, keep_c], cw, eff_cs, sf, loc);
-                    let rhs_m = self.builder.alloc_op(NetOp::And, vec![p_ext, keep_c], cw, eff_cs, pf, loc);
-                    self.builder.alloc_op(NetOp::CaseEq, vec![lhs_m, rhs_m], 1, false, false, loc)
-                } else {
-                    self.builder.alloc_op(NetOp::CaseEq, vec![s_ext, p_ext], 1, false, false, loc)
-                };
+                let keep_mask = wild.not().trunc(cw.max(1), false);
+                let hit = self.emit_symmetric_case_wild_eq(s_ext, p_ext, cw, sf, pf, &wild, &keep_mask, true, loc);
                 let cp = pat_cval.map(|val| {
                     if wild.is_zero() {
                         ConstCasePat::Exact { val, cw, cs: eff_cs }
@@ -669,6 +755,83 @@ impl<'a> DesignLowerer<'a> {
         let hit = self.builder.alloc_op(cmp_op, vec![s_ext, p_ext], 1, false, out_four, loc);
         let cp = pat_cval.filter(|c| c.known()).map(|val| ConstCasePat::Exact { val, cw, cs: eff_cs });
         Some((hit, cp))
+    }
+
+    /// Emits exact IEEE 1800-2023 §12.5.1 symmetric 4-state `casez` / `casex` comparison:
+    /// bit positions where either operand has `Z` (`casez`) or `X`/`Z` (`casex`) act as
+    /// don't-cares at runtime, and all remaining bit positions compare via exact 4-state `===`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_symmetric_case_wild_eq(
+        &mut self,
+        s_ext: ValueId,
+        p_ext: ValueId,
+        cw: u32,
+        sf: bool,
+        pf: bool,
+        static_wild: &Int,
+        keep_mask: &Int,
+        is_casex: bool,
+        loc: Loc,
+    ) -> ValueId {
+        let s_is_const = self.builder.const_cval(s_ext).is_some();
+        let p_is_const = self.builder.const_cval(p_ext).is_some();
+        let s_dyn_4 = sf && !s_is_const;
+        let p_dyn_4 = pf && !p_is_const;
+
+        // Fast path when neither operand can carry runtime unknown bits.
+        if !s_dyn_4 && !p_dyn_4 {
+            return if !static_wild.is_zero() {
+                let keep_c =
+                    self.builder.alloc_const(CVal::four(cw, false, keep_mask.clone(), Int::from(0)), false, loc);
+                let lhs_m = self.builder.alloc_op(NetOp::And, vec![s_ext, keep_c], cw, false, sf, loc);
+                let rhs_m = self.builder.alloc_op(NetOp::And, vec![p_ext, keep_c], cw, false, pf, loc);
+                self.builder.alloc_op(NetOp::CaseEq, vec![lhs_m, rhs_m], 1, false, false, loc)
+            } else {
+                self.builder.alloc_op(NetOp::CaseEq, vec![s_ext, p_ext], 1, false, false, loc)
+            };
+        }
+
+        let one_int = Int::from(1);
+        let c_z1 = (!is_casex).then(|| self.builder.alloc_const(CVal::all_z(1, false), true, loc));
+        let mut acc: Option<ValueId> = None;
+        for bit in 0..cw {
+            if !static_wild.shr(bit).and(&one_int).is_zero() {
+                continue;
+            }
+            let s_i = if cw == 1 {
+                s_ext
+            } else {
+                self.builder.alloc_op(NetOp::Slice { hi: bit, lo: bit }, vec![s_ext], 1, false, sf, loc)
+            };
+            let p_i = if cw == 1 {
+                p_ext
+            } else {
+                self.builder.alloc_op(NetOp::Slice { hi: bit, lo: bit }, vec![p_ext], 1, false, pf, loc)
+            };
+            let exact_i = self.builder.alloc_op(NetOp::CaseEq, vec![s_i, p_i], 1, false, false, loc);
+            let mut bit_match = exact_i;
+            if s_dyn_4 {
+                let s_wild = if is_casex {
+                    self.builder.alloc_op(NetOp::IsUnknown, vec![s_i], 1, false, false, loc)
+                } else {
+                    self.builder.alloc_op(NetOp::CaseEq, vec![s_i, c_z1.expect("z const")], 1, false, false, loc)
+                };
+                bit_match = self.builder.alloc_op(NetOp::Or, vec![bit_match, s_wild], 1, false, false, loc);
+            }
+            if p_dyn_4 {
+                let p_wild = if is_casex {
+                    self.builder.alloc_op(NetOp::IsUnknown, vec![p_i], 1, false, false, loc)
+                } else {
+                    self.builder.alloc_op(NetOp::CaseEq, vec![p_i, c_z1.expect("z const")], 1, false, false, loc)
+                };
+                bit_match = self.builder.alloc_op(NetOp::Or, vec![bit_match, p_wild], 1, false, false, loc);
+            }
+            acc = Some(match acc {
+                None => bit_match,
+                Some(prev) => self.builder.alloc_op(NetOp::And, vec![prev, bit_match], 1, false, false, loc),
+            });
+        }
+        acc.unwrap_or_else(|| self.builder.alloc_const(CVal::new(1, false, 1), false, loc))
     }
 
     #[allow(clippy::too_many_arguments)]

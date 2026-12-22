@@ -1078,6 +1078,7 @@ fn fold_unary_op(op: &NetOp, a: CVal, width: u32, signed: bool) -> Option<CVal> 
                 a.two_state()
             }
         }
+        NetOp::IsUnknown => CVal::bool(!a.known()),
         _ => return None,
     };
     Some(r.cast(width, signed))

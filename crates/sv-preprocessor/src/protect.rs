@@ -190,6 +190,10 @@ pub struct ProtectEnvelopeInfo {
     pub token_start: u32,
     /// Exclusive end output token index emitted from this protected envelope.
     pub token_end: u32,
+    /// Exact disjoint half-open `[start, end)` output token intervals belonging to this
+    /// protected envelope (including tokens expanded outside the envelope from macros defined
+    /// inside it), preventing intervening public tokens from being swallowed.
+    pub token_spans: Vec<(u32, u32)>,
     /// Key owner (`key_keyowner`).
     pub key_owner: Option<String>,
     /// Key name (`key_keyname`).
@@ -207,10 +211,35 @@ pub struct ProtectEnvelopeInfo {
 }
 
 impl ProtectEnvelopeInfo {
+    /// Records output token index `token_idx` as belonging to this protected envelope,
+    /// coalescing contiguous indices into disjoint half-open `[start, end)` intervals.
+    pub fn record_token(&mut self, token_idx: u32) {
+        if self.token_start == u32::MAX {
+            self.token_start = token_idx;
+            self.token_end = token_idx + 1;
+        } else {
+            self.token_end = self.token_end.max(token_idx + 1);
+        }
+        if let Some(last) = self.token_spans.last_mut() {
+            if last.1 == token_idx {
+                last.1 = token_idx + 1;
+                return;
+            }
+            if token_idx >= last.0 && token_idx < last.1 {
+                return;
+            }
+        }
+        self.token_spans.push((token_idx, token_idx + 1));
+    }
+
     /// Returns `true` when `token_idx` belongs to this protected envelope.
     #[inline]
-    pub const fn contains_token(&self, token_idx: u32) -> bool {
-        self.token_start < self.token_end && token_idx >= self.token_start && token_idx < self.token_end
+    pub fn contains_token(&self, token_idx: u32) -> bool {
+        if !self.token_spans.is_empty() {
+            self.token_spans.iter().any(|&(s, e)| token_idx >= s && token_idx < e)
+        } else {
+            self.token_start < self.token_end && token_idx >= self.token_start && token_idx < self.token_end
+        }
     }
 }
 
@@ -444,6 +473,17 @@ pub fn decrypt_payload(data_method: &str, key: &[u8], ciphertext: &[u8]) -> Resu
     pkcs7_unpad(plain)
 }
 
+/// Rejects characters that could break out of IEEE 1735 double-quoted pragma attributes
+/// or inject additional `` `pragma `` / SystemVerilog lines.
+fn validate_pragma_attr_value(field: &str, value: &str) -> Result<(), String> {
+    if value.bytes().any(|b| matches!(b, b'"' | b'\r' | b'\n' | b'\0' | b'\\')) {
+        return Err(format!(
+            "IEEE 1735 metadata field '{field}' must not contain quotes, backslashes, newlines, or NUL bytes"
+        ));
+    }
+    Ok(())
+}
+
 /// Formats a complete IEEE 1735-2014 `` `pragma protect `` envelope encrypting `sv_plaintext`.
 #[allow(clippy::too_many_arguments)]
 pub fn encrypt_protect_envelope(
@@ -456,6 +496,16 @@ pub fn encrypt_protect_envelope(
     rights: &ProtectRights,
     sv_plaintext: &str,
 ) -> Result<String, String> {
+    validate_pragma_attr_value("key_owner", key_owner)?;
+    validate_pragma_attr_value("key_name", key_name)?;
+    validate_pragma_attr_value("data_method", data_method)?;
+    if let Some(ref lic) = rights.decrypt_license {
+        validate_pragma_attr_value("decrypt_license", lic)?;
+    }
+    for (obj, acc) in &rights.viewports {
+        validate_pragma_attr_value("viewport.object", obj)?;
+        validate_pragma_attr_value("viewport.access", acc)?;
+    }
     let ct = encrypt_payload(data_method, key, iv, sv_plaintext.as_bytes())?;
     let mut env = String::new();
     env.push_str("`pragma protect begin_protected\n");
@@ -482,23 +532,31 @@ pub fn encrypt_protect_envelope(
         env.push_str(&format!("`pragma protect viewport = (object = \"{obj}\", access = \"{acc}\")\n"));
     }
     env.push_str(&format!("`pragma protect data_method = \"{data_method}\"\n"));
-    env.push_str(&format!("`pragma protect encoding = (enctype = \"{}\")\n", encoding.as_str()));
-    env.push_str("`pragma protect data_block\n");
     match encoding {
         ProtectEncoding::Base64 => {
+            env.push_str(&format!("`pragma protect encoding = (enctype = \"{}\")\n", encoding.as_str()));
+            env.push_str("`pragma protect data_block\n");
             env.push_str(&base64_encode(&ct));
             env.push('\n');
         }
         ProtectEncoding::Raw => {
-            // Emit raw ciphertext directly when valid UTF-8, or lowercase hex
-            // pairs when the ciphertext contains non-UTF-8 bytes so it
-            // round-trips losslessly through UTF-8 source buffers.
+            // Emit raw ciphertext directly with explicit `bytes = N` when valid UTF-8 so embedded
+            // `\n`pragma protect` sequences round-trip losslessly, or lowercase hex pairs when
+            // the ciphertext contains non-UTF-8 bytes.
             match std::str::from_utf8(&ct) {
                 Ok(s) => {
+                    env.push_str(&format!(
+                        "`pragma protect encoding = (enctype = \"{}\", bytes = {})\n",
+                        encoding.as_str(),
+                        s.len()
+                    ));
+                    env.push_str("`pragma protect data_block\n");
                     env.push_str(s);
                     env.push('\n');
                 }
                 Err(_) => {
+                    env.push_str(&format!("`pragma protect encoding = (enctype = \"{}\")\n", encoding.as_str()));
+                    env.push_str("`pragma protect data_block\n");
                     for b in &ct {
                         env.push_str(&format!("{b:02x}"));
                     }
@@ -545,6 +603,7 @@ pub(crate) struct ProtectParserState {
     pub key_method: Option<String>,
     pub data_method: Option<String>,
     pub encoding: ProtectEncoding,
+    pub encoding_bytes: Option<usize>,
     pub rights: ProtectRights,
     pub encrypted_key_block: Option<Vec<u8>>,
 }
@@ -558,6 +617,7 @@ impl ProtectParserState {
             end_offset,
             token_start: u32::MAX,
             token_end: u32::MAX,
+            token_spans: Vec::new(),
             key_owner: self.key_owner.clone(),
             key_name: self.key_name.clone(),
             key_method: self.key_method.clone(),
@@ -600,6 +660,12 @@ impl ProtectParserState {
         if let Some(v) = extract_attr(trimmed, "enctype") {
             if let Some(enc) = ProtectEncoding::parse(&v) {
                 self.encoding = enc;
+                self.encoding_bytes = None;
+            }
+        }
+        if let Some(v) = extract_attr(trimmed, "bytes") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                self.encoding_bytes = Some(n);
             }
         }
         if let Some(v) = extract_attr(trimmed, "error_handling") {

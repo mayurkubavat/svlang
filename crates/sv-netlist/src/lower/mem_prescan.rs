@@ -793,6 +793,12 @@ fn prescan_proc_node(
                 "=" | "<=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "<<<=" | ">>>="
             );
             if is_assign && kids.len() == 2 {
+                // Blocking (`=`) and compound (`+=`, ...) writes in clocked blocks require
+                // read-after-write forwarding within the same cycle, so disqualify them from
+                // word-level `Memory` (which models NBA read-old-data semantics) to scalarize
+                // into `ObjSlot::Elems`.
+                let write_mode =
+                    if matches!(mode, ProcScanMode::Clocked(_)) && op != "<=" { ProcScanMode::Comb } else { mode };
                 record_proc_lhs_write(
                     trees,
                     design,
@@ -802,7 +808,7 @@ fn prescan_proc_node(
                     t,
                     kids[0],
                     false,
-                    mode,
+                    write_mode,
                     candidates,
                     disqualified,
                     clocked_writers,
@@ -813,6 +819,7 @@ fn prescan_proc_node(
             let op = own_first_tok(t, node).unwrap_or("");
             if matches!(op, "++" | "--") {
                 if let Some(arg) = t.children(node).find(|&c| t.kind(c) != SyntaxKind::Attribute) {
+                    let write_mode = if matches!(mode, ProcScanMode::Clocked(_)) { ProcScanMode::Comb } else { mode };
                     record_proc_lhs_write(
                         trees,
                         design,
@@ -822,7 +829,7 @@ fn prescan_proc_node(
                         t,
                         arg,
                         false,
-                        mode,
+                        write_mode,
                         candidates,
                         disqualified,
                         clocked_writers,
@@ -885,6 +892,11 @@ fn prescan_proc_node(
                             for (idx, &arg_n) in args.iter().enumerate() {
                                 if let Some(f) = formals.get(idx) {
                                     if f.dir != PortDir::Input {
+                                        let write_mode = if matches!(mode, ProcScanMode::Clocked(_)) {
+                                            ProcScanMode::Comb
+                                        } else {
+                                            mode
+                                        };
                                         record_proc_lhs_write(
                                             trees,
                                             design,
@@ -894,7 +906,7 @@ fn prescan_proc_node(
                                             t,
                                             arg_n,
                                             false,
-                                            mode,
+                                            write_mode,
                                             candidates,
                                             disqualified,
                                             clocked_writers,

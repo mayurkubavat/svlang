@@ -989,12 +989,20 @@ impl<'a> Lowerer<'a> {
                 self.gate_all_x(fail_x, raw, w, s, loc)
             }
 
-            // ---- Shifts (unknown shift amount -> all_x; known shift amount shifts both planes)
+            // ---- Shifts (unknown shift amount -> all_x; known shift amount shifts both planes
+            // and canonicalizes Z -> X per IEEE 1800-2023 §11.4.10)
             NetOp::Shl | NetOp::LShr | NetOp::AShr => {
                 let a = self.rail(args[0]);
                 let b = self.rail(args[1]);
-                let sh_v = self.op(op.clone(), vec![a.v, b.v], w, s, loc);
+                let sh_v_raw = self.op(op.clone(), vec![a.v, b.v], w, s, loc);
                 let sh_u = a.u.map(|au| self.op(op.clone(), vec![au, b.v], w, false, loc));
+                let sh_v = match sh_u {
+                    None => sh_v_raw,
+                    Some(su) => {
+                        let not_su = self.not(su, loc);
+                        self.and(sh_v_raw, not_su, loc)
+                    }
+                };
                 match self.any_unk(b, loc) {
                     None => Rail { v: sh_v, u: sh_u.and_then(|u| self.norm_u(u)) },
                     Some(b_unk) => {
@@ -1190,7 +1198,7 @@ impl<'a> Lowerer<'a> {
                 let b = self.rail(args[1]);
                 self.case_partial_eq(a, b, loc)
             }
-            ValueKind::Op { op: NetOp::LogOr | NetOp::Or, args } if args.len() == 2 => {
+            ValueKind::Op { op: NetOp::LogOr, args } if args.len() == 2 => {
                 let l = self.lower_case_branch_cond(args[0], loc);
                 let r = self.lower_case_branch_cond(args[1], loc);
                 self.bitwise_or4(l, r, 1, loc)

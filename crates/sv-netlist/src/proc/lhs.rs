@@ -12,9 +12,10 @@ use sv_semantic::{CVal, ExprArena, ExprId, ExprKind, Loc, PortDir, RtlType, Symb
 
 use crate::builder::BuildKind;
 use crate::expr_lower::{
-    addr_bits as proc_addr_bits, coerce_two_state_en, compute_packed_slice_offset as proc_packed_offset,
-    compute_unpacked_index_bounds as proc_unpacked_bounds, lower_dynamic_packed_slice, make_oob_obj_val, mux_obj_val,
-    replace_const_packed_slice, rmw_dynamic_packed_slice, ObjSlot, ObjVal,
+    addr_bits as proc_addr_bits, coerce_two_state_en, coerce_two_state_obj_val,
+    compute_packed_slice_offset as proc_packed_offset, compute_unpacked_index_bounds as proc_unpacked_bounds,
+    lower_dynamic_packed_slice, make_oob_obj_val, mux_obj_val, replace_const_packed_slice, rmw_dynamic_packed_slice,
+    ObjSlot, ObjVal,
 };
 use crate::ir::{MemWritePort, NetOp, ValueId};
 use crate::lower::DesignLowerer;
@@ -288,14 +289,19 @@ impl<'a> DesignLowerer<'a> {
                     let ext = self.builder.resize_val(shifted, *slice_w, false, false, loc);
                     let oob_cv = if four { CVal::all_x(*slice_w, false) } else { CVal::new(*slice_w, false, 0) };
                     let oob = self.builder.alloc_const(oob_cv, four, loc);
-                    cur = ObjVal::Packed(self.builder.alloc_op(
-                        NetOp::Mux,
-                        vec![*in_bounds, ext, oob],
-                        *slice_w,
-                        false,
-                        four,
-                        loc,
-                    ));
+                    let mut muxed =
+                        self.builder.alloc_op(NetOp::Mux, vec![*in_bounds, ext, oob], *slice_w, false, four, loc);
+                    if !four && (self.builder.node_shape(*in_bounds).2 || self.builder.node_shape(ext).2) {
+                        muxed = self.builder.alloc_op(
+                            NetOp::CastFourState { four_state: false },
+                            vec![muxed],
+                            *slice_w,
+                            false,
+                            false,
+                            loc,
+                        );
+                    }
+                    cur = ObjVal::Packed(muxed);
                 }
                 LhsStep::PackedIndexedSlice { idx_val, idx_signed, bounds, elem_w, count, ascending } => {
                     let pv = cur.as_packed()?;
@@ -325,7 +331,22 @@ impl<'a> DesignLowerer<'a> {
                         let rd = self.builder.alloc_raw(w, s, four, BuildKind::MemRead { mem: mid, addr }, None, loc);
                         let oob_cv = if four { CVal::all_x(w, s) } else { CVal::new(w, s, 0) };
                         let oob = self.builder.alloc_const(oob_cv, four, loc);
-                        cur = ObjVal::Packed(self.builder.alloc_op(NetOp::Mux, vec![in_b, rd, oob], w, s, four, loc));
+                        let mut muxed = self.builder.alloc_op(NetOp::Mux, vec![in_b, rd, oob], w, s, four, loc);
+                        if !four
+                            && (self.builder.node_shape(in_b).2
+                                || self.builder.node_shape(rd).2
+                                || self.builder.node_shape(addr).2)
+                        {
+                            muxed = self.builder.alloc_op(
+                                NetOp::CastFourState { four_state: false },
+                                vec![muxed],
+                                w,
+                                s,
+                                false,
+                                loc,
+                            );
+                        }
+                        cur = ObjVal::Packed(muxed);
                     }
                     ObjVal::Elems { left, right, elems } => {
                         let min_b = left.min(right);
@@ -333,12 +354,16 @@ impl<'a> DesignLowerer<'a> {
                         let addr_w = proc_addr_bits(elems.len() as u32);
                         let (in_b, addr) =
                             proc_unpacked_bounds(&mut self.builder, *idx_val, *idx_signed, min_b, max_b, addr_w, loc);
+                        let (_, _, addr_four) = self.builder.node_shape(addr);
                         let mut acc = make_oob_obj_val(&mut self.builder, elem_ty, loc);
                         for (k, el) in elems.into_iter().enumerate().rev() {
                             let kc = self.builder.alloc_const(CVal::new(addr_w, false, k as i128), false, loc);
-                            let eq = self.builder.alloc_op(NetOp::Eq, vec![addr, kc], 1, false, false, loc);
+                            let eq = self.builder.alloc_op(NetOp::Eq, vec![addr, kc], 1, false, addr_four, loc);
                             let hit = self.builder.alloc_and1(in_b, eq, loc);
                             acc = mux_obj_val(&mut self.builder, hit, el, acc, elem_ty, None, loc);
+                        }
+                        if self.builder.node_shape(in_b).2 || addr_four {
+                            acc = coerce_two_state_obj_val(&mut self.builder, acc, elem_ty, loc);
                         }
                         cur = acc;
                     }
@@ -460,16 +485,22 @@ impl<'a> DesignLowerer<'a> {
                 let addr_w = proc_addr_bits(elems.len() as u32);
                 let (in_b, addr) =
                     proc_unpacked_bounds(&mut self.builder, *idx_val, *idx_signed, min_b, max_b, addr_w, loc);
+                let (_, _, addr_four) = self.builder.node_shape(addr);
                 for (k, eslot) in elems.iter().enumerate() {
                     let kc = self.builder.alloc_const(CVal::new(addr_w, false, k as i128), false, loc);
-                    let eq = self.builder.alloc_op(NetOp::Eq, vec![addr, kc], 1, false, false, loc);
-                    let hit = self.builder.alloc_and1(in_b, eq, loc);
+                    let eq = self.builder.alloc_op(NetOp::Eq, vec![addr, kc], 1, false, addr_four, loc);
+                    let raw_hit = self.builder.alloc_and1(in_b, eq, loc);
+                    let hit = coerce_two_state_en(&mut self.builder, raw_hit, loc);
                     let elem_reach = self.builder.alloc_and1(reach, hit, loc);
                     self.write_symbol_slot(eslot, &steps[1..], rhs_val.clone(), is_nba, elem_reach, ctx, loc);
                 }
             }
-            (ObjSlot::Elems { elems, .. }, None) => {
-                if let ObjVal::Elems { elems: velems, .. } = rhs_val {
+            (ObjSlot::Elems { left: sl, right: sr, elems }, None) => {
+                if let ObjVal::Elems { left: vl, right: vr, elems: mut velems } = rhs_val {
+                    // IEEE 1800-2023 §7.6: whole-array assignment copies in left-to-right element order.
+                    if (*sl > *sr) != (vl > vr) {
+                        velems.reverse();
+                    }
                     for (eslot, ev) in elems.iter().zip(velems) {
                         self.write_symbol_slot(eslot, &[], ev, is_nba, reach, ctx, loc);
                     }
@@ -521,7 +552,9 @@ impl<'a> DesignLowerer<'a> {
                         .map(|wp| (wp.addr, wp.data, wp.enable))
                         .collect();
                     for (p_addr, p_data, p_en) in prior_writes {
-                        let same_addr = self.builder.alloc_op(NetOp::Eq, vec![p_addr, norm_addr], 1, false, false, loc);
+                        let same_addr_four = self.builder.node_shape(p_addr).2 || self.builder.node_shape(norm_addr).2;
+                        let same_addr =
+                            self.builder.alloc_op(NetOp::Eq, vec![p_addr, norm_addr], 1, false, same_addr_four, loc);
                         let same_addr_2s = coerce_two_state_en(&mut self.builder, same_addr, loc);
                         let hit = self.builder.alloc_and1(p_en, same_addr_2s, loc);
                         old_word =
@@ -579,7 +612,7 @@ impl<'a> DesignLowerer<'a> {
                 .iter()
                 .rev()
                 .find_map(|st| match st {
-                    LhsStep::PackedConstSlice { width, .. } => Some(*width),
+                    LhsStep::PackedConstSlice { slice_total_w, .. } => Some(*slice_total_w),
                     _ => None,
                 })
                 .unwrap_or(total_w);
@@ -703,13 +736,42 @@ impl<'a> DesignLowerer<'a> {
                     return;
                 }
             }
-            let write_en = self.builder.alloc_and1(reach, in_bounds, loc);
-            let total_bit_lo = if const_lo == 0 {
-                bit_lo
-            } else {
+            let (write_en, total_bit_lo) = if cur_rhs_lo > 0 || const_w < cur_slice_total_w {
                 let (bw, _, bf) = self.builder.node_shape(bit_lo);
-                let c_lo = self.builder.alloc_const(CVal::new(bw, false, const_lo as i128), false, loc);
-                self.builder.alloc_op(NetOp::Add, vec![bit_lo, c_lo], bw, false, bf, loc)
+                let cmp_w = bw.max(32);
+                let bl_ext = self.builder.resize_val(bit_lo, cmp_w, false, false, loc);
+                let rhs_lo_c = self.builder.alloc_const(CVal::new(cmp_w, false, cur_rhs_lo as i128), false, loc);
+                let rhs_hi_c =
+                    self.builder.alloc_const(CVal::new(cmp_w, false, (cur_rhs_lo + const_w) as i128), false, loc);
+                let sw_c = self.builder.alloc_const(CVal::new(cmp_w, false, slice_w as i128), false, loc);
+                let bit_end = self.builder.alloc_op(NetOp::Add, vec![bl_ext, sw_c], cmp_w, false, bf, loc);
+                let ge_lo = self.builder.alloc_op(NetOp::ULe, vec![rhs_lo_c, bl_ext], 1, false, bf, loc);
+                let le_hi = self.builder.alloc_op(NetOp::ULe, vec![bit_end, rhs_hi_c], 1, false, bf, loc);
+                let in_overlap = self.builder.alloc_and1(ge_lo, le_hi, loc);
+                let eff_in_bounds = self.builder.alloc_and1(in_bounds, in_overlap, loc);
+                let write_en = self.builder.alloc_and1(reach, eff_in_bounds, loc);
+                let shifted_lo = if cur_rhs_lo == 0 {
+                    bl_ext
+                } else {
+                    self.builder.alloc_op(NetOp::Sub, vec![bl_ext, rhs_lo_c], cmp_w, false, bf, loc)
+                };
+                let total_lo = if const_lo == 0 {
+                    shifted_lo
+                } else {
+                    let c_lo = self.builder.alloc_const(CVal::new(cmp_w, false, const_lo as i128), false, loc);
+                    self.builder.alloc_op(NetOp::Add, vec![shifted_lo, c_lo], cmp_w, false, bf, loc)
+                };
+                (write_en, total_lo)
+            } else {
+                let write_en = self.builder.alloc_and1(reach, in_bounds, loc);
+                let total_lo = if const_lo == 0 {
+                    bit_lo
+                } else {
+                    let (bw, _, bf) = self.builder.node_shape(bit_lo);
+                    let c_lo = self.builder.alloc_const(CVal::new(bw, false, const_lo as i128), false, loc);
+                    self.builder.alloc_op(NetOp::Add, vec![bit_lo, c_lo], bw, false, bf, loc)
+                };
+                (write_en, total_lo)
             };
 
             let write_slice_val = if di + 1 < steps.len() {

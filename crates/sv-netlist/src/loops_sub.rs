@@ -186,7 +186,9 @@ impl<'a> DesignLowerer<'a> {
                 self.flush_expr_diags(binder.diags);
                 if let Some(eid) = eid_opt {
                     let bound_cval = arena.get(eid).cval.clone();
+                    let src_ty = arena.get(eid).ty.clone();
                     if let Some(ov) = self.lower_in_proc(&arena, eid, ctx) {
+                        let ov = self.coerce_obj_val(ov, &src_ty, &ty, loc);
                         let cv =
                             bound_cval.or_else(|| ov.as_packed().and_then(|v| self.builder.const_cval(v).cloned()));
                         (ov, cv)
@@ -810,7 +812,11 @@ impl<'a> DesignLowerer<'a> {
                 r
             })?;
             let flid = self.alloc_local_id();
-            let aval = args.get(i).cloned().unwrap_or_else(|| make_oob_obj_val(&mut self.builder, &fty, loc));
+            let aval = args
+                .get(i)
+                .cloned()
+                .map(|v| self.coerce_obj_val(v, &fty, &fty, loc))
+                .unwrap_or_else(|| make_oob_obj_val(&mut self.builder, &fty, loc));
             let cval = aval.as_packed().and_then(|v| self.builder.const_cval(v).cloned());
             sub_ctx.cur_locals.insert(flid, aval);
             sub_ctx
@@ -983,7 +989,11 @@ impl<'a> DesignLowerer<'a> {
                         let eid_opt = binder.bind_assigned(tree_idx, arg_n, &fty);
                         self.flush_expr_diags(binder.diags);
                         eid_opt
-                            .and_then(|eid| self.lower_in_proc(&arena, eid, ctx))
+                            .and_then(|eid| {
+                                let arg_ty = arena.get(eid).ty.clone();
+                                self.lower_in_proc(&arena, eid, ctx)
+                                    .map(|ov| self.coerce_obj_val(ov, &arg_ty, &fty, loc))
+                            })
                             .unwrap_or_else(|| make_oob_obj_val(&mut self.builder, &fty, loc))
                     } else if let Some(def_n) = formal.default_expr {
                         let mut arena = ExprArena::new();

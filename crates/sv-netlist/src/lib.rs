@@ -137,20 +137,37 @@ pub fn lower_trees(
     let mut errs = Vec::new();
     for (ix, t) in trees.iter().enumerate() {
         for d in &t.pp_diagnostics {
-            let (f, line, column) = loc.position(ix, t, d.origin);
+            let (f, line, mut column) = loc.position(ix, t, d.origin);
             let file = loc.files().get(f as usize).cloned().unwrap_or_default();
+            let mut message = d.message.clone();
+            if let Some(reg) = t.protected_regions.iter().find(|r| {
+                r.file == d.origin.file
+                    && d.origin.offset >= r.start_offset
+                    && d.origin.offset <= r.end_offset.max(r.start_offset)
+                    && !r.rights.disclose_source()
+            }) {
+                column = 0;
+                message = sv_syntax::redact_protected_message(&reg.rights, &message);
+            }
             errs.push(NetlistDiag {
                 loc: sv_semantic::Loc { file: f, line, column, expansion: None },
                 file,
-                message: d.message.clone(),
+                message,
                 unsupported: false,
             });
         }
         for e in &t.errors {
             let tok = (e.token as usize).min(t.tokens.len().saturating_sub(1)) as u32;
-            let l = if t.tokens.is_empty() { sv_semantic::Loc::default() } else { loc.loc(ix, t, tok) };
+            let mut l = if t.tokens.is_empty() { sv_semantic::Loc::default() } else { loc.loc(ix, t, tok) };
             let file = loc.files().get(l.file as usize).cloned().unwrap_or_default();
-            errs.push(NetlistDiag { loc: l, file, message: e.message.clone(), unsupported: false });
+            let message = match t.protected_region_for_token(tok) {
+                Some(reg) if !reg.rights.disclose_source() => {
+                    l.column = 0;
+                    sv_syntax::redact_protected_message(&reg.rights, &e.message)
+                }
+                _ => e.message.clone(),
+            };
+            errs.push(NetlistDiag { loc: l, file, message, unsupported: false });
         }
     }
     let effective_tops: Vec<String> =
@@ -159,9 +176,17 @@ pub fn lower_trees(
         sv_semantic::semantic_diags_with_options(trees, &effective_tops, params, &config.black_box_modules);
     for d in sema {
         let t = &trees[d.tree];
-        let l = t.token_bounds(d.node).map(|(tok, _)| loc.loc(d.tree, t, tok)).unwrap_or_default();
+        let tok_opt = t.token_bounds(d.node).map(|(tok, _)| tok);
+        let mut l = tok_opt.map(|tok| loc.loc(d.tree, t, tok)).unwrap_or_default();
         let file = loc.files().get(l.file as usize).cloned().unwrap_or_default();
-        errs.push(NetlistDiag { loc: l, file, message: d.message, unsupported: false });
+        let message = match tok_opt.and_then(|tok| t.protected_region_for_token(tok)) {
+            Some(reg) if !reg.rights.disclose_source() => {
+                l.column = 0;
+                sv_syntax::redact_protected_message(&reg.rights, &d.message)
+            }
+            _ => d.message,
+        };
+        errs.push(NetlistDiag { loc: l, file, message, unsupported: false });
     }
     if !errs.is_empty() {
         return LowerOutcome::Error(errs);

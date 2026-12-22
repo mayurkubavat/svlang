@@ -2793,3 +2793,441 @@ endmodule
     s.set_u("a", 42);
     assert_eq!(s.out_i("y"), 42);
 }
+
+#[test]
+fn protected_region_redacts_netlist_and_lower_trees_diagnostics() {
+    use std::sync::Arc;
+    use sv_netlist::lower_trees;
+    use sv_syntax::{
+        encrypt_protect_envelope, parse_source, Options, ProtectEncoding, ProtectErrorHandling, ProtectRights,
+        StaticKeyStore, REDACTED_PROTECTED_DIAG,
+    };
+
+    let key = b"0123456789abcdef".to_vec();
+    let iv = *b"0123456789abcdef";
+    let ks = Arc::new(StaticKeyStore::new().with_key("acme", "k1", key.clone()));
+    let pp_opts = Options { protect_key_store: Some(ks), ..Default::default() };
+
+    // 1. Semantic error inside locked protected IP via `lower_trees`: must redact internal signal name!
+    let sema_err_rtl = "\
+module secret_sema (output logic q);
+    assign q = secret_internal_net_777;
+endmodule
+";
+    let sema_env = encrypt_protect_envelope(
+        "acme",
+        "k1",
+        "aes128-cbc",
+        ProtectEncoding::Base64,
+        &key,
+        &iv,
+        &ProtectRights::default(),
+        sema_err_rtl,
+    )
+    .unwrap();
+    let tree_sema = parse_source(&sema_env, "secret_sema.sv", pp_opts.clone());
+    match lower_trees(&[tree_sema], &[], &[], &LowerConfig::default()) {
+        LowerOutcome::Error(ds) => {
+            assert!(!ds.is_empty());
+            for d in &ds {
+                assert_eq!(d.message, REDACTED_PROTECTED_DIAG, "lower_trees leaked semantic error: {d:?}");
+                assert_eq!(d.loc.column, 0, "redacted diagnostic must zero column: {d:?}");
+                assert!(!d.message.contains("secret_internal_net_777"));
+            }
+        }
+        other => panic!("expected Error for semantic error in protected IP, got {other:?}"),
+    }
+
+    // 2. Netlist lowering error (inferred latch in `always_comb`) inside locked protected IP via
+    // `DesignLowerer`: must redact internal signal name `secret_latch_reg_999`!
+    let latch_err_rtl = "\
+module secret_latch (input logic en, d, output logic secret_latch_reg_999);
+    always_comb begin
+        if (en) secret_latch_reg_999 = d;
+    end
+endmodule
+";
+    let latch_env = encrypt_protect_envelope(
+        "acme",
+        "k1",
+        "aes128-cbc",
+        ProtectEncoding::Base64,
+        &key,
+        &iv,
+        &ProtectRights::default(),
+        latch_err_rtl,
+    )
+    .unwrap();
+    let tree_latch = parse_source(&latch_env, "secret_latch.sv", pp_opts.clone());
+    match lower_trees(&[tree_latch], &[], &[], &LowerConfig::default()) {
+        LowerOutcome::Error(ds) => {
+            assert!(!ds.is_empty());
+            for d in &ds {
+                assert_eq!(d.message, REDACTED_PROTECTED_DIAG, "DesignLowerer leaked latch error: {d:?}");
+                assert_eq!(d.loc.column, 0, "redacted netlist diagnostic must zero column: {d:?}");
+                assert!(!d.message.contains("secret_latch_reg_999"));
+            }
+        }
+        other => panic!("expected Error for inferred latch in protected IP, got {other:?}"),
+    }
+
+    // 3. Explicit debug + plain rights disclose the exact diagnostic.
+    let plain_rights = ProtectRights {
+        error_handling: ProtectErrorHandling::Plain,
+        debug_allowed: true,
+        viewports: Vec::new(),
+        decrypt_license: None,
+    };
+    let plain_env = encrypt_protect_envelope(
+        "acme",
+        "k1",
+        "aes128-cbc",
+        ProtectEncoding::Base64,
+        &key,
+        &iv,
+        &plain_rights,
+        latch_err_rtl,
+    )
+    .unwrap();
+    let tree_plain = parse_source(&plain_env, "secret_latch_plain.sv", pp_opts);
+    match lower_trees(&[tree_plain], &[], &[], &LowerConfig::default()) {
+        LowerOutcome::Error(ds) => {
+            assert!(
+                ds.iter().any(|d| d.message.contains("secret_latch_reg_999")),
+                "plain+debug rights should disclose diagnostic, got {ds:?}"
+            );
+        }
+        other => panic!("expected Error for plain-rights latch, got {other:?}"),
+    }
+}
+
+#[test]
+fn blocking_and_compound_memory_writes_in_always_ff_forward_raw() {
+    let src = r#"
+module mem_blk_raw (
+    input  logic       clk,
+    input  logic [1:0] a,
+    input  logic [7:0] d,
+    output logic [7:0] q_blk,
+    output logic [7:0] q_add
+);
+    logic [7:0] mem1 [0:3] = '{8'h10, 8'h20, 8'h30, 8'h40};
+    logic [7:0] mem2 [0:3] = '{8'h01, 8'h02, 8'h03, 8'h04};
+
+    always_ff @(posedge clk) begin
+        mem1[a] = d;
+        q_blk <= mem1[a];
+
+        mem2[a] += d;
+        q_add <= mem2[a];
+    end
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    // Blocking/compound writes must disqualify word-level Memory so RAW forwarding works.
+    assert!(nl.memories.is_empty(), "expected blocking-written memories to scalarize, got {:?}", nl.memories);
+
+    let mut s = NetlistSim::new(&nl);
+    s.set_u("a", 2);
+    s.set_u("d", 0xAB);
+    s.tick_posedge("clk");
+    assert_eq!(s.out_i("q_blk"), 0xAB, "q_blk must capture newly blocking-written d, not stale 0x30");
+    assert_eq!(s.out_i("q_add"), (0x03 + 0xAB) & 0xFF, "q_add must capture mem2[2] + d");
+
+    s.set_u("a", 2);
+    s.set_u("d", 0x05);
+    s.tick_posedge("clk");
+    assert_eq!(s.out_i("q_blk"), 0x05);
+    assert_eq!(s.out_i("q_add"), (0x03 + 0xAB + 0x05) & 0xFF);
+}
+
+#[test]
+fn partial_oob_const_part_select_plus_dynamic_select_lhs_write() {
+    let src = r#"
+module partial_oob_dyn (
+    input  logic [1:0] idx,
+    output logic [3:0] v_lo,
+    output logic [3:0] v_hi,
+    output logic [3:0][7:0] arr_lo,
+    output logic [3:0][7:0] arr_hi
+);
+    always_comb begin
+        v_lo = 4'd0;
+        // v_lo[2:-1] maps virtual bits 3..0 to v_lo[2], v_lo[1], v_lo[0], OOB(-1).
+        v_lo[2:-1][idx] = 1'b1;
+
+        v_hi = 4'd0;
+        // v_hi[4:1] maps virtual bits 3..0 to OOB(4), v_hi[3], v_hi[2], v_hi[1].
+        v_hi[4:1][idx] = 1'b1;
+
+        arr_lo = 32'd0;
+        arr_lo[2:-1][{idx, 3'b000} +: 8] = 8'hAA;
+
+        arr_hi = 32'd0;
+        arr_hi[4:1][{idx, 3'b000} +: 8] = 8'h55;
+    end
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let mut s = NetlistSim::new(&nl);
+
+    // idx = 0: low-end OOB (-1) is a no-op; high-end slice idx=0 writes element 1!
+    s.set_u("idx", 0);
+    assert_eq!(s.out_i("v_lo"), 0b0000, "idx=0 into v_lo[2:-1] is OOB and must be a no-op");
+    assert_eq!(s.out_i("v_hi"), 0b0010, "idx=0 into v_hi[4:1] must write v_hi[1]");
+    assert_eq!(s.out_i("arr_lo"), 0x0000_0000, "idx=0 into arr_lo[2:-1] is OOB and must be a no-op");
+    assert_eq!(s.out_i("arr_hi"), 0x0000_5500, "idx=0 into arr_hi[4:1] must write arr_hi[1]");
+
+    // idx = 1: low-end slice writes element 0; high-end slice writes element 2!
+    s.set_u("idx", 1);
+    assert_eq!(s.out_i("v_lo"), 0b0001);
+    assert_eq!(s.out_i("v_hi"), 0b0100);
+    assert_eq!(s.out_i("arr_lo"), 0x0000_00AA);
+    assert_eq!(s.out_i("arr_hi"), 0x0055_0000);
+
+    // idx = 2: low-end slice writes element 1; high-end slice writes element 3!
+    s.set_u("idx", 2);
+    assert_eq!(s.out_i("v_lo"), 0b0010);
+    assert_eq!(s.out_i("v_hi"), 0b1000);
+    assert_eq!(s.out_i("arr_lo"), 0x0000_AA00);
+    assert_eq!(s.out_i("arr_hi"), 0x5500_0000);
+
+    // idx = 3: low-end slice writes element 2; high-end OOB (4) is a no-op!
+    s.set_u("idx", 3);
+    assert_eq!(s.out_i("v_lo"), 0b0100);
+    assert_eq!(s.out_i("v_hi"), 0b0000, "idx=3 into v_hi[4:1] is OOB and must be a no-op");
+    assert_eq!(s.out_i("arr_lo"), 0x00AA_0000);
+    assert_eq!(s.out_i("arr_hi"), 0x0000_0000, "idx=3 into arr_hi[4:1] is OOB and must be a no-op");
+}
+
+#[test]
+fn mixed_direction_unpacked_array_assign_ports_and_2d_ieee_7_6_and_23_3_3_6() {
+    // IEEE 1800-2023 §7.6 / §23.3.3.6: unpacked array assignment, port connection,
+    // procedural local copies, ternaries, function formals, and 2D mixed-direction copies
+    // must match elements in left-to-right order (not raw ascending index order).
+    let src = r#"
+module child_1d (
+    input  logic [7:0] cin  [3:0],
+    output logic [7:0] cout [3:0],
+    output logic [7:0] cin_elem3,
+    output logic [7:0] cin_elem0,
+    inout  wire  [7:0] cio  [3:0],
+    output logic [7:0] cio_elem3,
+    output logic [7:0] cio_elem0
+);
+    // Child sees left-to-right elements at [3], [2], [1], [0].
+    assign cout      = cin;
+    assign cin_elem3 = cin[3];
+    assign cin_elem0 = cin[0];
+    assign cio_elem3 = cio[3];
+    assign cio_elem0 = cio[0];
+endmodule
+
+module child_2d (
+    input  logic [7:0] m_in  [1:0][0:3],
+    output logic [7:0] m_out [1:0][0:3],
+    output logic [7:0] m_1_0,
+    output logic [7:0] m_0_3
+);
+    assign m_out = m_in;
+    assign m_1_0 = m_in[1][0];
+    assign m_0_3 = m_in[0][3];
+endmodule
+
+module top (
+    input  logic       clk,
+    input  logic       sel,
+    input  logic [7:0] a0,
+    input  logic [7:0] a1,
+    input  logic [7:0] a2,
+    input  logic [7:0] a3,
+    // 1D continuous assign [0:3] -> [3:0] -> [0:3]
+    output logic [31:0] cont_desc_pack,
+    output logic [31:0] cont_rt_pack,
+    // 1D procedural always_comb (symbol, local, shifted-bounds local, ternary, function)
+    output logic [31:0] proc_desc_pack,
+    output logic [31:0] proc_rt_pack,
+    output logic [31:0] local_desc_pack,
+    output logic [7:0]  shifted_loc_hi,
+    output logic [7:0]  shifted_loc_lo,
+    output logic [31:0] tern_desc_pack,
+    output logic [7:0]  fn_elem3,
+    // 1D procedural always_ff NBA [0:3] -> [3:0]
+    output logic [31:0] ff_desc_pack,
+    // 1D child module ports (input, output, inout)
+    output logic [31:0] port_rt_pack,
+    output logic [7:0]  port_cin_elem3,
+    output logic [7:0]  port_cin_elem0,
+    output logic [7:0]  port_cio_elem3,
+    output logic [7:0]  port_cio_elem0,
+    // 2D mixed-direction [0:1][3:0] <-> [1:0][0:3] (continuous, procedural, child port)
+    output logic [63:0] cont_2d_pack,
+    output logic [63:0] proc_2d_pack,
+    output logic [63:0] port_2d_rt_pack,
+    output logic [7:0]  port_2d_m_1_0,
+    output logic [7:0]  port_2d_m_0_3
+);
+    logic [7:0] src_asc [0:3];
+    assign src_asc[0] = a0;
+    assign src_asc[1] = a1;
+    assign src_asc[2] = a2;
+    assign src_asc[3] = a3;
+
+    // 1. Continuous assign: [0:3] -> [3:0] -> [0:3]
+    logic [7:0] c_desc [3:0];
+    logic [7:0] c_rt   [0:3];
+    assign c_desc = src_asc;
+    assign c_rt   = c_desc;
+    // Pack in left-to-right SV index order: {c_desc[3], c_desc[2], c_desc[1], c_desc[0]} must be {a0, a1, a2, a3}!
+    assign cont_desc_pack = {c_desc[3], c_desc[2], c_desc[1], c_desc[0]};
+    assign cont_rt_pack   = {c_rt[0],   c_rt[1],   c_rt[2],   c_rt[3]};
+
+    // 2. Procedural always_comb (symbol, local, shifted-bounds local, ternary, function formal)
+    function automatic logic [7:0] pick_leftmost_desc(input logic [7:0] arr [3:0]);
+        return arr[3];
+    endfunction
+
+    logic [7:0] p_desc [3:0];
+    logic [7:0] p_rt   [0:3];
+    logic [7:0] alt_desc [3:0];
+    assign alt_desc[3] = a3;
+    assign alt_desc[2] = a2;
+    assign alt_desc[1] = a1;
+    assign alt_desc[0] = a0;
+
+    always_comb begin
+        automatic logic [7:0] loc_desc [3:0] = src_asc;
+        logic [7:0] loc_shift [5:2];
+        logic [7:0] tern_out [3:0];
+        p_desc = src_asc;
+        p_rt   = p_desc;
+        loc_shift = src_asc;
+        tern_out = sel ? src_asc : alt_desc;
+        local_desc_pack = {loc_desc[3], loc_desc[2], loc_desc[1], loc_desc[0]};
+        shifted_loc_hi  = loc_shift[5];
+        shifted_loc_lo  = loc_shift[2];
+        tern_desc_pack  = {tern_out[3], tern_out[2], tern_out[1], tern_out[0]};
+        fn_elem3        = pick_leftmost_desc(src_asc);
+    end
+    assign proc_desc_pack = {p_desc[3], p_desc[2], p_desc[1], p_desc[0]};
+    assign proc_rt_pack   = {p_rt[0],   p_rt[1],   p_rt[2],   p_rt[3]};
+
+    // 3. Procedural always_ff NBA [0:3] -> [3:0]
+    logic [7:0] ff_desc [3:0];
+    always_ff @(posedge clk) begin
+        ff_desc <= src_asc;
+    end
+    assign ff_desc_pack = {ff_desc[3], ff_desc[2], ff_desc[1], ff_desc[0]};
+
+    // 4. Child module ports: parent [0:3] <-> child [3:0] (input, output, inout)
+    logic [7:0] port_rt [0:3];
+    wire  [7:0] p_io    [0:3];
+    assign p_io = src_asc;
+    child_1d u1 (
+        .cin       (src_asc),
+        .cout      (port_rt),
+        .cin_elem3 (port_cin_elem3),
+        .cin_elem0 (port_cin_elem0),
+        .cio       (p_io),
+        .cio_elem3 (port_cio_elem3),
+        .cio_elem0 (port_cio_elem0)
+    );
+    assign port_rt_pack = {port_rt[0], port_rt[1], port_rt[2], port_rt[3]};
+
+    // 5. 2D mixed-direction unpacked array: src2d [0:1][3:0] <-> dst2d [1:0][0:3]
+    // Left-to-right of src2d:
+    //   row0 = src2d[0]: [3]=a0, [2]=a1, [1]=a2, [0]=a3
+    //   row1 = src2d[1]: [3]=a3^8'hFF, [2]=a2^8'hFF, [1]=a1^8'hFF, [0]=a0^8'hFF
+    // Expected in dst2d [1:0][0:3]:
+    //   dst2d[1][0..3] = {a0, a1, a2, a3}
+    //   dst2d[0][0..3] = {a3^FF, a2^FF, a1^FF, a0^FF}
+    logic [7:0] src2d [0:1][3:0];
+    assign src2d[0][3] = a0;
+    assign src2d[0][2] = a1;
+    assign src2d[0][1] = a2;
+    assign src2d[0][0] = a3;
+    assign src2d[1][3] = a3 ^ 8'hFF;
+    assign src2d[1][2] = a2 ^ 8'hFF;
+    assign src2d[1][1] = a1 ^ 8'hFF;
+    assign src2d[1][0] = a0 ^ 8'hFF;
+
+    logic [7:0] c2d [1:0][0:3];
+    assign c2d = src2d;
+    assign cont_2d_pack = {
+        c2d[1][0], c2d[1][1], c2d[1][2], c2d[1][3],
+        c2d[0][0], c2d[0][1], c2d[0][2], c2d[0][3]
+    };
+
+    logic [7:0] p2d [1:0][0:3];
+    always_comb begin
+        p2d = src2d;
+    end
+    assign proc_2d_pack = {
+        p2d[1][0], p2d[1][1], p2d[1][2], p2d[1][3],
+        p2d[0][0], p2d[0][1], p2d[0][2], p2d[0][3]
+    };
+
+    logic [7:0] port2d_rt [0:1][3:0];
+    child_2d u2 (
+        .m_in  (src2d),
+        .m_out (port2d_rt),
+        .m_1_0 (port_2d_m_1_0),
+        .m_0_3 (port_2d_m_0_3)
+    );
+    assign port_2d_rt_pack = {
+        port2d_rt[0][3], port2d_rt[0][2], port2d_rt[0][1], port2d_rt[0][0],
+        port2d_rt[1][3], port2d_rt[1][2], port2d_rt[1][1], port2d_rt[1][0]
+    };
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let mut s = NetlistSim::new(&nl);
+    s.set_u("a0", 0x11);
+    s.set_u("a1", 0x22);
+    s.set_u("a2", 0x33);
+    s.set_u("a3", 0x44);
+    s.set_u("sel", 1);
+
+    // 1D: left-to-right elements must be 0x11, 0x22, 0x33, 0x44 across every mechanism!
+    assert_eq!(s.out_i("cont_desc_pack"), 0x1122_3344, "continuous [0:3] -> [3:0] must copy left-to-right");
+    assert_eq!(s.out_i("cont_rt_pack"), 0x1122_3344, "continuous [3:0] -> [0:3] round-trip must preserve order");
+    assert_eq!(s.out_i("proc_desc_pack"), 0x1122_3344, "procedural [0:3] -> [3:0] must copy left-to-right");
+    assert_eq!(s.out_i("proc_rt_pack"), 0x1122_3344, "procedural [3:0] -> [0:3] round-trip must preserve order");
+    assert_eq!(s.out_i("local_desc_pack"), 0x1122_3344, "local decl init [0:3] -> [3:0] must copy left-to-right");
+    assert_eq!(s.out_i("shifted_loc_hi"), 0x11, "shifted local [5:2] element [5] must receive src[0]");
+    assert_eq!(s.out_i("shifted_loc_lo"), 0x44, "shifted local [5:2] element [2] must receive src[3]");
+    assert_eq!(s.out_i("tern_desc_pack"), 0x1122_3344, "ternary sel=1 must align [0:3] left-to-right");
+    assert_eq!(s.out_i("fn_elem3"), 0x11, "function formal [3:0] element [3] must receive caller [0:3] element [0]");
+
+    // Ternary sel=0 selects alt_desc = {0x44, 0x33, 0x22, 0x11}.
+    s.set_u("sel", 0);
+    assert_eq!(s.out_i("tern_desc_pack"), 0x4433_2211, "ternary sel=0 must keep [3:0] left-to-right");
+
+    // 1D always_ff NBA after clock edge
+    s.tick_posedge("clk");
+    assert_eq!(s.out_i("ff_desc_pack"), 0x1122_3344, "always_ff NBA [0:3] -> [3:0] must copy left-to-right");
+
+    // 1D child module ports (input, output, inout)
+    assert_eq!(s.out_i("port_cin_elem3"), 0x11, "child input [3:0] element [3] must match parent [0:3] element [0]");
+    assert_eq!(s.out_i("port_cin_elem0"), 0x44, "child input [3:0] element [0] must match parent [0:3] element [3]");
+    assert_eq!(s.out_i("port_rt_pack"), 0x1122_3344, "child output [3:0] -> parent [0:3] must preserve order");
+    assert_eq!(
+        s.out_i("port_cio_elem3"),
+        0x11,
+        "child inout [3:0] element [3] must equate to parent [0:3] element [0]"
+    );
+    assert_eq!(
+        s.out_i("port_cio_elem0"),
+        0x44,
+        "child inout [3:0] element [0] must equate to parent [0:3] element [3]"
+    );
+
+    // 2D mixed-direction: [0:1][3:0] <-> [1:0][0:3]
+    // row0 = 0x11_22_33_44, row1 = 0xBB_CC_DD_EE (since 0x44^FF=0xBB, 0x33^FF=0xCC, 0x22^FF=0xDD, 0x11^FF=0xEE)
+    let expect_2d: i128 = 0x1122_3344_BBCC_DDEE;
+    assert_eq!(s.out_i("cont_2d_pack"), expect_2d, "2D continuous [0:1][3:0] -> [1:0][0:3] must copy left-to-right");
+    assert_eq!(s.out_i("proc_2d_pack"), expect_2d, "2D procedural [0:1][3:0] -> [1:0][0:3] must copy left-to-right");
+    assert_eq!(s.out_i("port_2d_rt_pack"), expect_2d, "2D child port round-trip must preserve left-to-right order");
+    assert_eq!(s.out_i("port_2d_m_1_0"), 0x11, "2D child m_in[1][0] must match parent src2d[0][3]");
+    assert_eq!(s.out_i("port_2d_m_0_3"), 0xEE, "2D child m_in[0][3] must match parent src2d[1][0]");
+}

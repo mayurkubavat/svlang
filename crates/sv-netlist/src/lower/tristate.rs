@@ -446,19 +446,31 @@ impl<'a> DesignLowerer<'a> {
                 }
                 Some(TriObjVal::Struct(out))
             }
-            (TriObjVal::Elems { left, right, elems: te }, TriObjVal::Elems { elems: ee, .. }) => {
-                let elem_ty = match ty {
+            (
+                TriObjVal::Elems { left: tl, right: tr, elems: mut te },
+                TriObjVal::Elems { left: el, right: er, elems: mut ee },
+            ) => {
+                let (dst_l, dst_r, elem_ty) = match ty {
                     RtlType::UnpackedArray { elem, dims } if dims.len() > 1 => {
-                        RtlType::UnpackedArray { elem: elem.clone(), dims: dims[1..].to_vec() }
+                        (dims[0].0, dims[0].1, RtlType::UnpackedArray { elem: elem.clone(), dims: dims[1..].to_vec() })
                     }
-                    RtlType::UnpackedArray { elem, .. } => (**elem).clone(),
+                    RtlType::UnpackedArray { elem, dims } if !dims.is_empty() => {
+                        (dims[0].0, dims[0].1, (**elem).clone())
+                    }
                     _ => return None,
                 };
+                let dst_desc = dst_l > dst_r;
+                if (tl > tr) != dst_desc {
+                    te.reverse();
+                }
+                if (el > er) != dst_desc {
+                    ee.reverse();
+                }
                 let mut out = Vec::with_capacity(te.len());
                 for (tsub, esub) in te.into_iter().zip(ee) {
                     out.push(self.mux_tri_obj_val(cond_1b, tsub, esub, &elem_ty, loc)?);
                 }
-                Some(TriObjVal::Elems { left, right, elems: out })
+                Some(TriObjVal::Elems { left: dst_l, right: dst_r, elems: out })
             }
             _ => None,
         }
@@ -565,7 +577,13 @@ impl<'a> DesignLowerer<'a> {
                     }
                 }
             }
-            (ObjSlot::Elems { elems: selems, .. }, TriObjVal::Elems { elems: velems, .. }) => {
+            (
+                ObjSlot::Elems { left: sl, right: sr, elems: selems },
+                TriObjVal::Elems { left: vl, right: vr, elems: mut velems },
+            ) => {
+                if (*sl > *sr) != (vl > vr) {
+                    velems.reverse();
+                }
                 for (es, ev) in selems.iter().zip(velems) {
                     self.drive_obj_slot_tristate(es, ev, kind, loc);
                 }

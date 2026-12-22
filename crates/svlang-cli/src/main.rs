@@ -412,7 +412,7 @@ fn run(command: &str, o: &Opts) -> Result<ExitCode, Usage> {
         "preprocess" => {
             let comp = compile(o)?;
             let mut loc = svlang::Locator::default();
-            let (mut text, mut errors) = (String::new(), 0);
+            let mut errors = 0;
             for (ix, tree) in comp.trees().iter().enumerate() {
                 for d in &tree.pp_diagnostics {
                     let (f, line, column) = loc.position(ix, tree, d.origin);
@@ -420,24 +420,8 @@ fn run(command: &str, o: &Opts) -> Result<ExitCode, Usage> {
                     eprintln!("{file}:{line}:{column}: error: {}", d.message);
                     errors += 1;
                 }
-                for (i, token) in tree.tokens.iter().enumerate() {
-                    // Line breaks and spaces as written (the text before a token also holds
-                    // comments, directives and macro uses); inside an expansion, the macro's
-                    // own spacing.
-                    let gap = tree.trivia(i as u32);
-                    if i == 0 {
-                    } else if gap.contains('\n') {
-                        text.push('\n');
-                    } else if gap.contains(char::is_whitespace)
-                        || gap.contains("/*")
-                        || (token.from_macro && token.space_before)
-                    {
-                        text.push(' ');
-                    }
-                    text.push_str(&token.text);
-                }
-                text.push('\n');
             }
+            let text = render_preprocessed_tokens(comp.trees());
             emit(o, text.as_bytes())?;
             Ok(if errors == 0 { ExitCode::SUCCESS } else { failed })
         }
@@ -516,6 +500,49 @@ fn run(command: &str, o: &Opts) -> Result<ExitCode, Usage> {
     }
 }
 
+/// Renders preprocessed tokens across `trees`, omitting and redacting any token inside an
+/// IEEE 1735 protected region whose rights forbid source disclosure (`!disclose_source()`).
+fn render_preprocessed_tokens(trees: &[svlang::syntax::Tree]) -> String {
+    let mut text = String::new();
+    for tree in trees {
+        let mut in_redacted_region: Option<usize> = None;
+        for (i, token) in tree.tokens.iter().enumerate() {
+            if let Some((reg_idx, _)) = tree
+                .protected_regions
+                .iter()
+                .enumerate()
+                .find(|(_, r)| r.contains_token(i as u32) && !r.rights.disclose_source())
+            {
+                if in_redacted_region != Some(reg_idx) {
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str("/* IEEE 1735 protected IP region redacted */\n");
+                    in_redacted_region = Some(reg_idx);
+                }
+                continue;
+            }
+            in_redacted_region = None;
+            // Line breaks and spaces as written (the text before a token also holds
+            // comments, directives and macro uses); inside an expansion, the macro's
+            // own spacing.
+            let gap = tree.trivia(i as u32);
+            if i == 0 {
+            } else if gap.contains('\n') {
+                text.push('\n');
+            } else if gap.contains(char::is_whitespace)
+                || gap.contains("/*")
+                || (token.from_macro && token.space_before)
+            {
+                text.push(' ');
+            }
+            text.push_str(&token.text);
+        }
+        text.push('\n');
+    }
+    text
+}
+
 fn serve_lsp_inproc() -> ! {
     std::process::exit(svlang_lsp::run(&[]));
 }
@@ -575,5 +602,116 @@ fn main() -> ExitCode {
             eprintln!("run 'svlang help' for usage");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_preprocessed_tokens;
+    use std::sync::Arc;
+    use svlang::{
+        encrypt_protect_envelope, Driver, ProtectEncoding, ProtectErrorHandling, ProtectRights, StaticKeyStore,
+    };
+
+    #[test]
+    fn preprocess_redacts_protected_tokens_when_source_disclosure_forbidden() {
+        let key = b"0123456789abcdef".to_vec();
+        let iv = *b"abcdef0123456789";
+        let secret_rtl = "module secret_ip; logic super_secret_key_wire_99; endmodule\n";
+        let ks = Arc::new(StaticKeyStore::new().with_key("acme", "k1", key.clone()));
+
+        // Default rights (`debug = false`, `error_handling = "redacted"`): must NOT dump plaintext.
+        let locked_env = encrypt_protect_envelope(
+            "acme",
+            "k1",
+            "aes128-cbc",
+            ProtectEncoding::Base64,
+            &key,
+            &iv,
+            &ProtectRights::default(),
+            secret_rtl,
+        )
+        .expect("encrypt locked");
+        let full_locked = format!("module pub_top; endmodule\n{locked_env}\nmodule pub_tail; endmodule\n");
+        let comp_locked =
+            Driver::new().protect_key_store(ks.clone()).add_source("locked.sv", &full_locked).compile().unwrap();
+        let out_locked = render_preprocessed_tokens(comp_locked.trees());
+        assert!(out_locked.contains("pub_top"));
+        assert!(out_locked.contains("pub_tail"));
+        assert!(out_locked.contains("protected IP region redacted"));
+        assert!(
+            !out_locked.contains("super_secret_key_wire_99"),
+            "preprocess leaked protected token text:\n{out_locked}"
+        );
+        assert!(!out_locked.contains("secret_ip"));
+
+        // Plain + debug rights: disclosure is explicitly authorized.
+        let plain_rights = ProtectRights {
+            error_handling: ProtectErrorHandling::Plain,
+            debug_allowed: true,
+            viewports: Vec::new(),
+            decrypt_license: None,
+        };
+        let plain_env = encrypt_protect_envelope(
+            "acme",
+            "k1",
+            "aes128-cbc",
+            ProtectEncoding::Base64,
+            &key,
+            &iv,
+            &plain_rights,
+            secret_rtl,
+        )
+        .expect("encrypt plain");
+        let comp_plain =
+            Driver::new().protect_key_store(ks.clone()).add_source("plain.sv", &plain_env).compile().unwrap();
+        let out_plain = render_preprocessed_tokens(comp_plain.trees());
+        assert!(out_plain.contains("super_secret_key_wire_99"));
+        assert!(!out_plain.contains("protected IP region redacted"));
+
+        // Disjoint expansions of a locked macro must preserve intervening public tokens AND
+        // retain locked redaction across separate files (including when file 2 has a Plain envelope).
+        let locked_mac = encrypt_protect_envelope(
+            "acme",
+            "k1",
+            "aes128-cbc",
+            ProtectEncoding::Base64,
+            &key,
+            &iv,
+            &ProtectRights::default(),
+            "`define SEC_TOKEN hidden_secret_ident_42\n",
+        )
+        .expect("encrypt locked macro");
+        let f1_src = format!(
+            "{locked_mac}\nmodule m1; wire a = `SEC_TOKEN; wire pub_mid_wire; wire b = `SEC_TOKEN; endmodule\n"
+        );
+        let plain_f2 = encrypt_protect_envelope(
+            "acme",
+            "k1",
+            "aes128-cbc",
+            ProtectEncoding::Base64,
+            &key,
+            &iv,
+            &plain_rights,
+            "module m_plain; wire plain_visible = 1'b1; wire leak_attempt = `SEC_TOKEN; endmodule\n",
+        )
+        .expect("encrypt plain f2");
+        let f2_src = format!("{plain_f2}\nmodule m2; wire pub_f2; wire use_sec = `SEC_TOKEN; endmodule\n");
+
+        let comp_multi = Driver::new()
+            .single_unit(true)
+            .protect_key_store(ks)
+            .add_source("f1.sv", &f1_src)
+            .add_source("f2.sv", &f2_src)
+            .compile()
+            .unwrap();
+        let out_multi = render_preprocessed_tokens(comp_multi.trees());
+        assert!(out_multi.contains("pub_mid_wire"), "intervening public token must stay intact:\n{out_multi}");
+        assert!(out_multi.contains("pub_f2"), "file 2 public token must stay intact:\n{out_multi}");
+        assert!(out_multi.contains("plain_visible"), "Plain envelope token must stay intact:\n{out_multi}");
+        assert!(
+            !out_multi.contains("hidden_secret_ident_42"),
+            "locked macro expanded across files or inside Plain envelope must stay redacted:\n{out_multi}"
+        );
     }
 }

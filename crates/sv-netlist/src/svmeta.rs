@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
-use sv_semantic::BitState;
+use sv_semantic::{BitState, CVal};
 
 use crate::ir::{NetOp, Netlist, StateId, ValueId, ValueKind};
 
@@ -203,10 +203,14 @@ pub struct SvMeta {
 }
 
 impl SvMeta {
-    /// Serializes this metadata sidecar to deterministic `svmeta/v1` JSON.
+    /// Serializes this metadata sidecar to deterministic `svmeta/v1` JSON in netlist ID space
+    /// (`"id_space": "netlist"`), using explicit zero-based netlist fields (`netlist_state_id`,
+    /// `slot_state_ids`, `control_state_ids`, `datapath_state_ids`, `lhs_vid`/`rhs_vid`/`aux_vid`)
+    /// so zero-based netlist IDs are never emitted as illegal 1-based Btor2 node IDs.
     pub fn to_json(&self) -> String {
         let mut out = String::from("{\n");
         let _ = writeln!(out, "  \"schema\": {},", json_str(&self.schema));
+        let _ = writeln!(out, "  \"id_space\": \"netlist\",");
         let _ = writeln!(out, "  \"top\": {},", json_str(&self.top));
 
         // signals
@@ -218,7 +222,7 @@ impl SvMeta {
             out.push_str("\n    {");
             let _ = write!(out, "\"path\": {}, ", json_str(&s.path));
             if let Some(sid) = s.state_id {
-                let _ = write!(out, "\"btor_sid\": {sid}, ");
+                let _ = write!(out, "\"netlist_state_id\": {sid}, ");
             }
             let _ = write!(out, "\"width\": {}, \"role\": {}", s.width, json_str(s.role.as_str()));
             out.push('}');
@@ -243,7 +247,7 @@ impl SvMeta {
                 g.count
             );
             write_nested_usize(&mut out, &g.generators);
-            out.push_str(", \"slot_btor_sids\": ");
+            out.push_str(", \"slot_state_ids\": ");
             write_nested_u32(&mut out, &g.slot_state_ids);
             out.push('}');
         }
@@ -254,9 +258,9 @@ impl SvMeta {
 
         // partitions
         out.push_str("  \"partitions\": {\n");
-        out.push_str("    \"control_sids\": ");
+        out.push_str("    \"control_state_ids\": ");
         write_u32_slice(&mut out, &self.partitions.control_sids);
-        out.push_str(",\n    \"datapath_sids\": ");
+        out.push_str(",\n    \"datapath_state_ids\": ");
         write_u32_slice(&mut out, &self.partitions.datapath_sids);
         out.push_str(",\n    \"relational_preds\": [");
         for (i, p) in self.partitions.relational_preds.iter().enumerate() {
@@ -265,7 +269,7 @@ impl SvMeta {
             }
             let _ = write!(
                 out,
-                "{{\"kind\": {}, \"lhs_sid\": {}, \"rhs_sid\": {}, \"aux_sid\": {}}}",
+                "{{\"kind\": {}, \"lhs_vid\": {}, \"rhs_vid\": {}, \"aux_vid\": {}}}",
                 json_str(p.kind.as_str()),
                 p.lhs_vid,
                 p.rhs_vid,
@@ -286,7 +290,7 @@ impl SvMeta {
             };
             let _ = write!(
                 out,
-                "\n    {{\"path\": {}, \"btor_sid\": {}, \"kind\": {{\"type\": {}}}}}",
+                "\n    {{\"path\": {}, \"netlist_state_id\": {}, \"kind\": {{\"type\": {}}}}}",
                 json_str(&ph.path),
                 ph.state_id,
                 json_str(kind_tag)
@@ -299,12 +303,151 @@ impl SvMeta {
 
         // taint_roots
         out.push_str("  \"taint_roots\": {\n");
-        out.push_str("    \"x_sources\": ");
+        out.push_str("    \"x_source_state_ids\": ");
         write_u32_slice(&mut out, &self.taint_roots.x_sources);
-        out.push_str(",\n    \"reachable_latch_ids\": ");
+        out.push_str(",\n    \"reachable_state_ids\": ");
         write_u32_slice(&mut out, &self.taint_roots.reachable_latch_ids);
         out.push_str("\n  }\n}\n");
         out
+    }
+
+    /// Serializes this metadata sidecar to deterministic `svmeta/v1` JSON in 1-based Btor2 ID
+    /// space (`"id_space": "btor2"`), mapping every netlist `StateId` via `state_to_btor` and
+    /// every netlist `ValueId` via `val_to_btor`.
+    ///
+    /// Returns an `Err` if any referenced netlist ID is out of bounds or maps to illegal Btor2
+    /// node ID `0`.
+    pub fn to_json_with_btor_map(&self, state_to_btor: &[u32], val_to_btor: &[u32]) -> Result<String, String> {
+        let map_state = |sid: u32| -> Result<u32, String> {
+            match state_to_btor.get(sid as usize).copied() {
+                Some(b) if b >= 1 => Ok(b),
+                Some(_) => Err(format!("state_to_btor[{sid}] is 0 (Btor2 node IDs must be >= 1)")),
+                None => Err(format!("state_to_btor missing entry for netlist StateId({sid})")),
+            }
+        };
+        let map_val = |vid: u32| -> Result<u32, String> {
+            match val_to_btor.get(vid as usize).copied() {
+                Some(b) if b >= 1 => Ok(b),
+                Some(_) => Err(format!("val_to_btor[{vid}] is 0 (Btor2 node IDs must be >= 1)")),
+                None => Err(format!("val_to_btor missing entry for netlist ValueId({vid})")),
+            }
+        };
+
+        let mut out = String::from("{\n");
+        let _ = writeln!(out, "  \"schema\": {},", json_str(&self.schema));
+        let _ = writeln!(out, "  \"id_space\": \"btor2\",");
+        let _ = writeln!(out, "  \"top\": {},", json_str(&self.top));
+
+        // signals
+        out.push_str("  \"signals\": [");
+        for (i, s) in self.signals.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("\n    {");
+            let _ = write!(out, "\"path\": {}, ", json_str(&s.path));
+            if let Some(sid) = s.state_id {
+                let bsid = map_state(sid)?;
+                let _ = write!(out, "\"btor_sid\": {bsid}, ");
+            }
+            let _ = write!(out, "\"width\": {}, \"role\": {}", s.width, json_str(s.role.as_str()));
+            out.push('}');
+        }
+        if !self.signals.is_empty() {
+            out.push_str("\n  ");
+        }
+        out.push_str("],\n");
+
+        // symmetries
+        out.push_str("  \"symmetries\": [");
+        for (i, g) in self.symmetries.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let mapped_slots: Vec<Vec<u32>> = g
+                .slot_state_ids
+                .iter()
+                .map(|slot| slot.iter().map(|&sid| map_state(sid)).collect::<Result<Vec<_>, _>>())
+                .collect::<Result<Vec<_>, _>>()?;
+            out.push_str("\n    {");
+            let _ = write!(
+                out,
+                "\"kind\": {}, \"scope\": {}, \"count\": {}, \"generators\": ",
+                json_str(g.kind.as_str()),
+                json_str(&g.scope),
+                g.count
+            );
+            write_nested_usize(&mut out, &g.generators);
+            out.push_str(", \"slot_btor_sids\": ");
+            write_nested_u32(&mut out, &mapped_slots);
+            out.push('}');
+        }
+        if !self.symmetries.is_empty() {
+            out.push_str("\n  ");
+        }
+        out.push_str("],\n");
+
+        // partitions
+        let ctrl_btor: Vec<u32> =
+            self.partitions.control_sids.iter().map(|&sid| map_state(sid)).collect::<Result<_, _>>()?;
+        let dp_btor: Vec<u32> =
+            self.partitions.datapath_sids.iter().map(|&sid| map_state(sid)).collect::<Result<_, _>>()?;
+        out.push_str("  \"partitions\": {\n");
+        out.push_str("    \"control_sids\": ");
+        write_u32_slice(&mut out, &ctrl_btor);
+        out.push_str(",\n    \"datapath_sids\": ");
+        write_u32_slice(&mut out, &dp_btor);
+        out.push_str(",\n    \"relational_preds\": [");
+        for (i, p) in self.partitions.relational_preds.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let lhs = map_val(p.lhs_vid)?;
+            let rhs = map_val(p.rhs_vid)?;
+            let aux = map_val(p.aux_vid)?;
+            let _ = write!(
+                out,
+                "{{\"kind\": {}, \"lhs_sid\": {lhs}, \"rhs_sid\": {rhs}, \"aux_sid\": {aux}}}",
+                json_str(p.kind.as_str()),
+            );
+        }
+        out.push_str("]\n  },\n");
+
+        // phases
+        out.push_str("  \"phases\": [");
+        for (i, ph) in self.phases.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let bsid = map_state(ph.state_id)?;
+            let kind_tag = match ph.kind {
+                PhaseKind::Monotone0To1 => "monotone0_to1",
+                PhaseKind::Monotone1To0 => "monotone1_to0",
+            };
+            let _ = write!(
+                out,
+                "\n    {{\"path\": {}, \"btor_sid\": {bsid}, \"kind\": {{\"type\": {}}}}}",
+                json_str(&ph.path),
+                json_str(kind_tag)
+            );
+        }
+        if !self.phases.is_empty() {
+            out.push_str("\n  ");
+        }
+        out.push_str("],\n");
+
+        // taint_roots
+        let x_btor: Vec<u32> =
+            self.taint_roots.x_sources.iter().map(|&sid| map_state(sid)).collect::<Result<_, _>>()?;
+        let reach_btor: Vec<u32> =
+            self.taint_roots.reachable_latch_ids.iter().map(|&sid| map_state(sid)).collect::<Result<_, _>>()?;
+        out.push_str("  \"taint_roots\": {\n");
+        out.push_str("    \"x_sources\": ");
+        write_u32_slice(&mut out, &x_btor);
+        out.push_str(",\n    \"reachable_latch_ids\": ");
+        write_u32_slice(&mut out, &reach_btor);
+        out.push_str("\n  }\n}\n");
+        Ok(out)
     }
 }
 
@@ -340,6 +483,12 @@ pub fn extract_svmeta(nl: &Netlist) -> SvMeta {
             ValueKind::Sampled(si) => {
                 if let Some(smp) = nl.sampled.get(*si) {
                     fanout.entry(smp.expr.0).or_default().push(v.id.0);
+                    if let Some(g) = smp.gate {
+                        fanout.entry(g.0).or_default().push(v.id.0);
+                    }
+                    if let Some(clk) = smp.clock {
+                        fanout.entry(clk.signal.0).or_default().push(v.id.0);
+                    }
                 }
             }
             ValueKind::Input(_) | ValueKind::Const(_) | ValueKind::StateOut(_) | ValueKind::Undriven(_) => {}
@@ -390,7 +539,7 @@ pub fn extract_svmeta(nl: &Netlist) -> SvMeta {
     }
 
     // 4. Indexed generate/array symmetry slot groups.
-    let symmetries = extract_indexed_symmetries(&state_names);
+    let symmetries = extract_indexed_symmetries(nl, &state_names);
 
     // 5. Monotone 1-bit sticky phase registers.
     let phases = extract_monotone_phases(nl);
@@ -414,8 +563,10 @@ fn classify_role(name: &str, width: u32, is_mem: bool, feeds_arith: bool) -> Sig
     if is_mem {
         return SignalRole::Memory;
     }
-    let lower = name.to_ascii_lowercase();
-    if width == 1 && (lower.ends_with("clk") || lower.contains(".clk")) {
+    let leaf_raw = name.rsplit('.').next().unwrap_or(name);
+    let leaf = leaf_raw.split('[').next().unwrap_or(leaf_raw);
+    let lower = leaf.to_ascii_lowercase();
+    if width == 1 && (lower == "clk" || lower.ends_with("_clk") || lower.ends_with("clk")) {
         return SignalRole::Clock;
     }
     if width == 1 && (lower.contains("rst") || lower.contains("reset")) {
@@ -452,12 +603,21 @@ fn split_bracket_index(name: &str) -> Option<(String, usize, String)> {
     Some((name[..open].to_string(), idx, rest[close + 1..].to_string()))
 }
 
-fn extract_indexed_symmetries(state_names: &BTreeMap<u32, String>) -> Vec<SymmetryGroup> {
+fn extract_indexed_symmetries(nl: &Netlist, state_names: &BTreeMap<u32, String>) -> Vec<SymmetryGroup> {
     let mut grouped: BTreeMap<String, BTreeMap<usize, BTreeMap<String, u32>>> = BTreeMap::new();
     for (&sid, name) in state_names {
         if let Some((prefix, idx, suffix)) = split_bracket_index(name) {
             grouped.entry(prefix).or_default().entry(idx).or_default().insert(suffix, sid);
         }
+    }
+
+    fn slot_sig<'a>(nl: &'a Netlist, slot: &'a BTreeMap<String, u32>) -> Option<Vec<(&'a str, u32, Option<&'a CVal>)>> {
+        slot.iter()
+            .map(|(suffix, &sid)| {
+                let st = nl.states.get(sid as usize)?;
+                Some((suffix.as_str(), st.width, st.init.as_ref()))
+            })
+            .collect()
     }
 
     let mut out = Vec::new();
@@ -466,8 +626,10 @@ fn extract_indexed_symmetries(state_names: &BTreeMap<u32, String>) -> Vec<Symmet
         if count < 2 || !(0..count).all(|i| slots.contains_key(&i)) {
             continue;
         }
-        let template: Vec<&String> = slots[&0].keys().collect();
-        if !(1..count).all(|i| slots[&i].keys().collect::<Vec<_>>() == template) {
+        let Some(template_sig) = slot_sig(nl, &slots[&0]) else {
+            continue;
+        };
+        if !(1..count).all(|i| slot_sig(nl, &slots[&i]).as_deref() == Some(template_sig.as_slice())) {
             continue;
         }
         let slot_state_ids: Vec<Vec<u32>> = (0..count).map(|i| slots[&i].values().copied().collect()).collect();
@@ -553,6 +715,9 @@ fn forward_reachable_states(nl: &Netlist, x_sources: &[u32], fanout: &HashMap<u3
     let mut vid_to_states: HashMap<u32, Vec<StateId>> = HashMap::new();
     for st in &nl.states {
         vid_to_states.entry(st.next.0).or_default().push(st.id);
+        if let Some(clk) = st.clock {
+            vid_to_states.entry(clk.signal.0).or_default().push(st.id);
+        }
         if let Some(ar) = st.async_reset {
             vid_to_states.entry(ar.signal.0).or_default().push(st.id);
             vid_to_states.entry(ar.value.0).or_default().push(st.id);
@@ -575,6 +740,9 @@ fn forward_reachable_states(nl: &Netlist, x_sources: &[u32], fanout: &HashMap<u3
             for src in [wp.addr.0, wp.data.0, wp.enable.0] {
                 mem_write_to_reads.entry(src).or_default().extend(reads.iter().copied());
             }
+            if let Some(clk) = wp.clock {
+                mem_write_to_reads.entry(clk.signal.0).or_default().extend(reads.iter().copied());
+            }
         }
     }
 
@@ -582,11 +750,50 @@ fn forward_reachable_states(nl: &Netlist, x_sources: &[u32], fanout: &HashMap<u3
     let mut queue: VecDeque<u32> = VecDeque::new();
     let mut reached_states: BTreeSet<u32> = BTreeSet::new();
 
+    // Seed from uninitialized states.
     for &sid in x_sources {
         if let Some(st) = nl.states.get(sid as usize) {
             reached_states.insert(sid);
             if visited_vids.insert(st.out.0) {
                 queue.push_back(st.out.0);
+            }
+        }
+    }
+    // Seed from X/Z constants and plain undriven inputs recorded in `XSourceManifest`.
+    for xc in &nl.x_sources.x_const_inputs {
+        if visited_vids.insert(xc.value.0) {
+            queue.push_back(xc.value.0);
+        }
+    }
+    for und in &nl.x_sources.undriven_inputs {
+        if visited_vids.insert(und.value.0) {
+            queue.push_back(und.value.0);
+        }
+    }
+    // Seed from reads of uninitialized 4-state memories (missing or unknown initial words).
+    for mem in &nl.memories {
+        if !mem.four_state {
+            continue;
+        }
+        let mut known_words: HashSet<u32> = HashSet::new();
+        let mut all_known = true;
+        for &(idx, ref cv) in &mem.init {
+            if !cv.known() {
+                all_known = false;
+                break;
+            }
+            if idx < mem.depth {
+                known_words.insert(idx);
+            }
+        }
+        let fully_known_init = all_known && known_words.len() >= mem.depth as usize;
+        if !fully_known_init {
+            if let Some(reads) = mem_reads.get(&mem.id.0) {
+                for &rv in reads {
+                    if visited_vids.insert(rv) {
+                        queue.push_back(rv);
+                    }
+                }
             }
         }
     }
@@ -608,10 +815,11 @@ fn forward_reachable_states(nl: &Netlist, x_sources: &[u32], fanout: &HashMap<u3
         }
         if let Some(sids) = vid_to_states.get(&u) {
             for &sid in sids {
-                reached_states.insert(sid.0);
-                let out_vid = nl.states[sid.0 as usize].out.0;
-                if visited_vids.insert(out_vid) {
-                    queue.push_back(out_vid);
+                if let Some(st) = nl.states.get(sid.0 as usize) {
+                    reached_states.insert(sid.0);
+                    if visited_vids.insert(st.out.0) {
+                        queue.push_back(st.out.0);
+                    }
                 }
             }
         }

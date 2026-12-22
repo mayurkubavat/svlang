@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.5 (2026-12-21)
+
+- Bundles `svlang 0.10.5` with hardened IEEE 1735 zero-leak preprocessing and diagnostics, cumulative macro expansion DoS budgets, exact IEEE 1800-2023 §12.5.1 4-state `casez`/`casex` and §7.6/§23.3.3.6 mixed-direction unpacked array netlist lowering, and `svmeta/v1` ID-space/taint fixes.
+
 ## 0.10.4 (2026-12-18)
 
 - Bundles `svlang 0.10.4` with IEEE 1800-2023 `std::process`, SVA local variables and multi-clocking, gate/switch/specify elaboration, exact §11.4.5 4-state logical equality in `sv-ir`/`sv-netlist`, direct `svmeta/v1` RTL metadata extraction, and unmodified UVM 1800.2-2020.3.1 elaboration support.

@@ -75,11 +75,151 @@ endmodule
     assert!(!meta.taint_roots.x_sources.is_empty());
     assert!(meta.taint_roots.reachable_latch_ids.len() >= 2);
 
-    // Deterministic svmeta/v1 JSON export.
+    // Deterministic svmeta/v1 JSON export in netlist ID space (never emits illegal btor_sid: 0).
     let json = meta.to_json();
     assert!(json.contains("\"schema\": \"svmeta/v1\""));
+    assert!(json.contains("\"id_space\": \"netlist\""));
     assert!(json.contains("\"top\": \"fifo_ctrl\""));
     assert!(json.contains("\"relational_preds\":"));
+    assert!(json.contains("\"netlist_state_id\":"));
+    assert!(json.contains("\"lhs_vid\":"));
+    assert!(!json.contains("\"btor_sid\":"), "netlist-space JSON must not claim btor_sid:\n{json}");
+}
+
+#[test]
+fn svmeta_id_space_netlist_vs_btor_map_rejects_zero_btor_id() {
+    let sv = r#"
+module m (
+    input  logic       clk,
+    input  logic [7:0] d,
+    output logic       eq_o
+);
+    logic [7:0] a = 8'd0;
+    logic [7:0] b = 8'd0;
+    always_ff @(posedge clk) begin
+        a <= a + d;
+        b <= b + 8'd1;
+    end
+    assign eq_o = (a == b);
+endmodule
+"#;
+    let tree = parse_source(sv, "m.sv", Options::default());
+    let nl = lower_trees(&[tree], &[], &[], &LowerConfig::default()).unwrap_netlist();
+    let meta = extract_svmeta(&nl);
+
+    // Netlist-space JSON uses explicit netlist_state_id / lhs_vid and never btor_sid.
+    let net_json = meta.to_json();
+    assert!(net_json.contains("\"id_space\": \"netlist\""));
+    assert!(net_json.contains("\"netlist_state_id\": 0"));
+    assert!(!net_json.contains("\"btor_sid\":"));
+
+    // Valid 1-based Btor2 mapping produces btor2-space JSON with strictly >= 1 btor_sids.
+    let state_to_btor: Vec<u32> = (0..nl.states.len()).map(|i| (i as u32) + 10).collect();
+    let val_to_btor: Vec<u32> = (0..nl.values.len()).map(|i| (i as u32) + 100).collect();
+    let btor_json = meta.to_json_with_btor_map(&state_to_btor, &val_to_btor).expect("valid 1-based btor map");
+    assert!(btor_json.contains("\"id_space\": \"btor2\""));
+    assert!(btor_json.contains("\"btor_sid\": 10"));
+    assert!(!btor_json.contains("\"btor_sid\": 0"));
+    assert!(btor_json.contains("\"lhs_sid\":"));
+
+    // Illegal 0 Btor2 ID or missing entry must be rejected fail-closed.
+    let mut bad_state_map = state_to_btor.clone();
+    bad_state_map[0] = 0;
+    assert!(meta.to_json_with_btor_map(&bad_state_map, &val_to_btor).is_err());
+    assert!(meta.to_json_with_btor_map(&[], &val_to_btor).is_err());
+}
+
+#[test]
+fn svmeta_undriven_x_taint_heterogeneous_generate_and_leaf_role_classification() {
+    let sv = r#"
+module sub_valid (
+    input  logic clk,
+    input  logic d,
+    output logic valid
+);
+    always_ff @(posedge clk) valid <= d;
+endmodule
+
+module top (
+    input  logic       clk,
+    input  logic       d,
+    input  logic [1:0] raddr,
+    output logic       y
+);
+    // 1. Leaf role classification: `top.u_counter.valid` must be Control, NOT Counter!
+    logic sub_v;
+    sub_valid u_counter (.clk(clk), .d(d), .valid(sub_v));
+
+    // 2. Undriven X-source taint & X-const taint & uninit memory taint reaching initialized FFs.
+    logic undrv_wire;
+    logic dst_undrv = 1'b0;
+    logic dst_xconst = 1'b0;
+    logic [0:0] uninit_mem [0:3];
+    logic dst_uninit_mem = 1'b0;
+    always_ff @(posedge clk) begin
+        dst_undrv      <= undrv_wire;
+        dst_xconst     <= d ^ 1'bx;
+        dst_uninit_mem <= uninit_mem[raddr];
+    end
+
+    // 3. Heterogeneous generate blocks: differing widths and differing initial values must NOT
+    // emit false-positive symmetry groups!
+    genvar i;
+    generate
+        for (i = 0; i < 2; i = i + 1) begin : g_diff_width
+            logic [i:0] r = '0;
+            always_ff @(posedge clk) r <= {i+1{d}};
+        end
+        for (i = 0; i < 2; i = i + 1) begin : g_diff_init
+            logic [3:0] r = i[3:0];
+            always_ff @(posedge clk) r <= r + 4'd1;
+        end
+        for (i = 0; i < 2; i = i + 1) begin : g_homog
+            logic [3:0] r = 4'd0;
+            always_ff @(posedge clk) r <= r + 4'd1;
+        end
+    endgenerate
+
+    assign y = sub_v ^ dst_undrv ^ dst_xconst ^ dst_uninit_mem
+               ^ g_diff_width[0].r[0] ^ g_diff_width[1].r[0]
+               ^ g_diff_init[0].r[0] ^ g_diff_init[1].r[0]
+               ^ g_homog[0].r[0] ^ g_homog[1].r[0];
+endmodule
+"#;
+    let tree = parse_source(sv, "top.sv", Options::default());
+    let nl = lower_trees(&[tree], &["top".into()], &[], &LowerConfig::default()).unwrap_netlist();
+    let meta = extract_svmeta(&nl);
+
+    // Leaf role classification: `top.u_counter.valid` has leaf `valid` (1-bit) -> Control, NOT Counter!
+    let valid_sig = meta.signals.iter().find(|s| s.path == "top.u_counter.valid").expect("top.u_counter.valid");
+    assert_eq!(valid_sig.role, SignalRole::Control, "u_counter.valid must classify by leaf name, got {valid_sig:?}");
+
+    // Undriven wire, X-constant, and uninitialized memory read must taint destination states!
+    let sid_of = |suffix: &str| nl.states.iter().find(|s| s.name.ends_with(suffix)).expect(suffix).id.0;
+    let reachable = &meta.taint_roots.reachable_latch_ids;
+    assert!(reachable.contains(&sid_of(".dst_undrv")), "undriven wire must taint dst_undrv: {reachable:?}");
+    assert!(reachable.contains(&sid_of(".dst_xconst")), "X constant must taint dst_xconst: {reachable:?}");
+    assert!(
+        reachable.contains(&sid_of(".dst_uninit_mem")),
+        "uninitialized memory read must taint dst_uninit_mem: {reachable:?}"
+    );
+
+    // Heterogeneous generates must NOT be reported as symmetric, while homogeneous `g_homog` IS.
+    assert!(
+        !meta.symmetries.iter().any(|g| g.scope.contains("g_diff_width")),
+        "mismatched-width generate slots must not emit symmetry hint: {:?}",
+        meta.symmetries
+    );
+    assert!(
+        !meta.symmetries.iter().any(|g| g.scope.contains("g_diff_init")),
+        "mismatched-init generate slots must not emit symmetry hint: {:?}",
+        meta.symmetries
+    );
+    assert!(
+        meta.symmetries.iter().any(|g| g.scope.contains("g_homog") && g.count == 2),
+        "homogeneous generate slots must still emit symmetry hint: {:?}",
+        meta.symmetries
+    );
 }
 
 #[test]

@@ -4,6 +4,13 @@ What changed in each release of the svlang crates (`svlang`, `sv-*`,
 `svlang-model`, `svlang-lint`, `svlang-lsp`, `svlang-cli`), `pysvlang`, and the
 `svlang.svlang` VS Code / Open VSX extension. They share one version number.
 
+## 0.10.5 (2026-12-21)
+
+- **IEEE 1735 & preprocessor security hardening (`sv-preprocessor`, `sv-netlist`, `svlang-cli`)** — Closed nested `` `pragma protect `` decryption loops, propagated protected-region tags through `MacroPaste` and `MacroQuote` using disjoint `token_spans` and cross-file persistent rights registries, redacted locked IP in `sv_netlist::lower_trees` and `svlang preprocess`, rejected pragma injection characters in `encrypt_protect_envelope`, added raw-line boundary scanning for `ProtectEncoding::Raw`, and enforced cumulative `max_expanded_tokens` budgets across `expand_inner`, `substitute`, `object_text`, `MacroQuote`, and `MacroPaste`.
+- **4-state netlist & mixed-direction unpacked array semantics (`sv-netlist`)** — Implemented IEEE 1800-2023 §12.5.1 symmetric 4-state `casez`/`casex` wildcards, preserved pre-case/FF-hold paths on 4-state `case` selectors without spurious combinational loops, fixed blocking/compound memory writes in `always_ff` and 4-state `same_addr`, clamped 2-state packed slices/array reads under `dual_rail`, fixed partial-OOB constant+dynamic LHS writes, canonicalized shift `Z -> X`, and aligned mixed-direction unpacked array copies, `inout` ports, muxes, local initializers, and subroutine formals per IEEE 1800-2023 §7.6 / §23.3.3.6.
+- **`svmeta/v1` ID-space & taint precision (`sv-netlist`)** — Separated 0-based netlist JSON output (`"id_space": "netlist"`) from fail-closed `to_json_with_btor_map()` (`"id_space": "btor2"`), expanded X-source taint seeding across undriven/X-const inputs and uninitialized 4-state memories, tightened `generate` slot symmetry checks, and matched signal roles on leaf names.
+- **Packages** — The Rust crates, CLI, Python distributions (`pysvlang`, `svlang-lint`, `svlang-sdk`), C++23 SDK, and VS Code / Open VSX extension share version `0.10.5`.
+
 ## 0.10.4 (2026-12-18)
 
 - **IEEE 1800-2023 completeness (`svlang`, `sv-ir`, `sv-netlist`, `sdk/`)** — Closed built-in `std::process`, SVA local variables/match items/multi-clock `kClocked`, gate/switch/UDP/strength/alias, specify/PATHPULSE$/pulsestyle/all 12 timing checks, wide >64-bit `/`/`%`/`**`, descending unpacked array patterns, and dynamic array slice NBA; aligned 4-state `==`/`!=` in `CVal` and `lower_dual_rail` to exact IEEE 1800-2023 §11.4.5 known-mismatch semantics.

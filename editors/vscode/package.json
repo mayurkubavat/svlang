@@ -2,7 +2,7 @@
   "name": "svlang",
   "displayName": "svlang — SystemVerilog & UVM",
   "description": "Trace RTL drivers and loads, find UVM configuration mismatches and lint SystemVerilog assertions. Includes a language server and linter.",
-  "version": "0.10.4",
+  "version": "0.10.5",
   "publisher": "svlang",
   "license": "Apache-2.0",
   "engines": {

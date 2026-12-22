@@ -963,7 +963,12 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
                 let rd = builder.alloc_raw(w, s, four, BuildKind::MemRead { mem: mid, addr: norm_addr }, None, loc);
                 let oob_cv = if four { CVal::all_x(w, s) } else { CVal::new(w, s, 0) };
                 let oob = builder.alloc_const(oob_cv, four, loc);
-                let muxed = builder.alloc_op(NetOp::Mux, vec![in_bounds, rd, oob], w, s, four, loc);
+                let mut muxed = builder.alloc_op(NetOp::Mux, vec![in_bounds, rd, oob], w, s, four, loc);
+                if !four
+                    && (builder.node_shape(in_bounds).2 || builder.node_shape(rd).2 || builder.node_shape(norm_addr).2)
+                {
+                    muxed = builder.alloc_op(NetOp::CastFourState { four_state: false }, vec![muxed], w, s, false, loc);
+                }
                 Some(ObjVal::Packed(muxed))
             }
             ObjVal::Elems { left, right, elems } => {
@@ -986,6 +991,9 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
                     let eq = builder.alloc_op(NetOp::Eq, vec![norm_addr, kc], 1, false, addr_four, loc);
                     let hit = builder.alloc_and1(in_bounds, eq, loc);
                     acc = mux_obj_val(builder, hit, el, acc, elem_ty, None, loc);
+                }
+                if builder.node_shape(in_bounds).2 || addr_four {
+                    acc = coerce_two_state_obj_val(builder, acc, elem_ty, loc);
                 }
                 Some(acc)
             }
@@ -1188,11 +1196,32 @@ pub(crate) fn lower_dynamic_packed_slice(
     if count <= 1 {
         let oob_cv = if out_four { CVal::all_x(out_w, out_signed) } else { CVal::new(out_w, out_signed, 0) };
         let oob = builder.alloc_const(oob_cv, out_four, loc);
-        return builder.alloc_op(NetOp::Mux, vec![in_bounds, extracted, oob], out_w, out_signed, out_four, loc);
+        let mut muxed = builder.alloc_op(NetOp::Mux, vec![in_bounds, extracted, oob], out_w, out_signed, out_four, loc);
+        if !out_four && (builder.node_shape(in_bounds).2 || builder.node_shape(extracted).2) {
+            muxed = builder.alloc_op(
+                NetOp::CastFourState { four_state: false },
+                vec![muxed],
+                out_w,
+                out_signed,
+                false,
+                loc,
+            );
+        }
+        return muxed;
     }
 
     if let Some(cv) = builder.const_cval(in_bounds) {
         if cv.known() && cv.i() == 1 {
+            if !out_four && builder.node_shape(extracted).2 {
+                return builder.alloc_op(
+                    NetOp::CastFourState { four_state: false },
+                    vec![extracted],
+                    out_w,
+                    out_signed,
+                    false,
+                    loc,
+                );
+            }
             return extracted;
         }
     }
@@ -1236,7 +1265,59 @@ pub(crate) fn lower_dynamic_packed_slice(
         }
     }
     let partial_val = builder.alloc_op(NetOp::Concat, msb_first, out_w, out_signed, out_four, loc);
-    builder.alloc_op(NetOp::Mux, vec![in_bounds, extracted, partial_val], out_w, out_signed, out_four, loc)
+    let mut muxed =
+        builder.alloc_op(NetOp::Mux, vec![in_bounds, extracted, partial_val], out_w, out_signed, out_four, loc);
+    if !out_four
+        && (builder.node_shape(in_bounds).2 || builder.node_shape(extracted).2 || builder.node_shape(partial_val).2)
+    {
+        muxed =
+            builder.alloc_op(NetOp::CastFourState { four_state: false }, vec![muxed], out_w, out_signed, false, loc);
+    }
+    muxed
+}
+
+/// Inserts explicit [`NetOp::CastFourState`] (`four_state: false`) on every 2-state packed leaf of
+/// `val` so 4-state selector muxes (e.g. dynamic array reads indexed by a 4-state signal) cannot
+/// leak `X` into 2-state values under `lower_dual_rail`.
+pub(crate) fn coerce_two_state_obj_val(builder: &mut NetBuilder, val: ObjVal, ty: &RtlType, loc: Loc) -> ObjVal {
+    match val {
+        ObjVal::Packed(v) => {
+            if !ty.is_four_state() {
+                let (w, s, _) = builder.node_shape(v);
+                ObjVal::Packed(builder.alloc_op(NetOp::CastFourState { four_state: false }, vec![v], w, s, false, loc))
+            } else {
+                ObjVal::Packed(v)
+            }
+        }
+        ObjVal::Struct(fields) => {
+            let ftypes: Vec<RtlType> = match ty {
+                RtlType::UnpackedStruct { fields: tf, .. } => tf.iter().map(|(_, t)| t.clone()).collect(),
+                _ => vec![RtlType::Void; fields.len()],
+            };
+            ObjVal::Struct(
+                fields
+                    .into_iter()
+                    .zip(ftypes)
+                    .map(|((n, fv), fty)| (n, coerce_two_state_obj_val(builder, fv, &fty, loc)))
+                    .collect(),
+            )
+        }
+        ObjVal::Elems { left, right, elems } => {
+            let sub_ty = match ty {
+                RtlType::UnpackedArray { elem, dims } if dims.len() > 1 => {
+                    RtlType::UnpackedArray { elem: elem.clone(), dims: dims[1..].to_vec() }
+                }
+                RtlType::UnpackedArray { elem, .. } => (**elem).clone(),
+                _ => RtlType::Void,
+            };
+            ObjVal::Elems {
+                left,
+                right,
+                elems: elems.into_iter().map(|e| coerce_two_state_obj_val(builder, e, &sub_ty, loc)).collect(),
+            }
+        }
+        other => other,
+    }
 }
 
 /// Bit-accurate read-modify-write on `old_val` writing `write_val` (`slice_w` bits) at dynamic
@@ -1350,17 +1431,27 @@ pub(crate) fn mux_obj_val(
             }
             ObjVal::Struct(out)
         }
-        (ObjVal::Elems { left, right, elems: te }, ObjVal::Elems { elems: ee, .. }) => {
-            let sub_ty = match ty {
+        (
+            ObjVal::Elems { left: tl, right: tr, elems: mut te },
+            ObjVal::Elems { left: el, right: er, elems: mut ee },
+        ) => {
+            let ((dst_l, dst_r), sub_ty) = match ty {
                 RtlType::UnpackedArray { elem, dims } if dims.len() > 1 => {
-                    RtlType::UnpackedArray { elem: elem.clone(), dims: dims[1..].to_vec() }
+                    (dims[0], RtlType::UnpackedArray { elem: elem.clone(), dims: dims[1..].to_vec() })
                 }
-                RtlType::UnpackedArray { elem, .. } => (**elem).clone(),
-                _ => RtlType::Void,
+                RtlType::UnpackedArray { elem, dims } if !dims.is_empty() => (dims[0], (**elem).clone()),
+                _ => ((el, er), RtlType::Void),
             };
+            let dst_desc = dst_l > dst_r;
+            if (tl > tr) != dst_desc {
+                te.reverse();
+            }
+            if (el > er) != dst_desc {
+                ee.reverse();
+            }
             let elems =
                 te.into_iter().zip(ee).map(|(a, b)| mux_obj_val(builder, cond, a, b, &sub_ty, branch, loc)).collect();
-            ObjVal::Elems { left, right, elems }
+            ObjVal::Elems { left: dst_l, right: dst_r, elems }
         }
         (t, _) => t,
     }

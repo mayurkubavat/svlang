@@ -258,20 +258,20 @@ pub fn lower_design(trees: &[Tree], design: &ElaboratedDesign, config: &LowerCon
         }
     }
     if !lowerer.builder.diags.is_empty() {
-        return classify_diags(lowerer.builder.diags);
+        return classify_diags_redacted(trees, &design.files, lowerer.builder.diags);
     }
 
     // Pass 2: record declaration initializers and `initial` block constant values.
     lowerer.collect_initializers_recursive(top_id);
     if !lowerer.builder.diags.is_empty() {
-        return classify_diags(lowerer.builder.diags);
+        return classify_diags_redacted(trees, &design.files, lowerer.builder.diags);
     }
 
     // Pass 3: lower port connections, continuous assigns, gates, net aliases, and procedural blocks.
     lowerer.lower_instance_recursive(top_id);
     lowerer.stitch_sourceless_blackbox_stubs(top_id);
     if !lowerer.builder.diags.is_empty() {
-        return classify_diags(lowerer.builder.diags);
+        return classify_diags_redacted(trees, &design.files, lowerer.builder.diags);
     }
 
     // Pass 4: bind concurrent SVA properties across all elaborated instances and lower their leaf expressions.
@@ -282,7 +282,7 @@ pub fn lower_design(trees: &[Tree], design: &ElaboratedDesign, config: &LowerCon
     let mut unrolled_enables: Vec<Option<ValueId>> = vec![None; properties.len()];
     lowerer.collect_unrolled_sva(&mut sva_arena, &mut properties, &mut prop_locals, &mut unrolled_enables);
     if !lowerer.builder.diags.is_empty() {
-        return classify_diags(lowerer.builder.diags);
+        return classify_diags_redacted(trees, &design.files, lowerer.builder.diags);
     }
     let mut pending_prophecy_clocks: Vec<(usize, Vec<StateId>)> = Vec::new();
     for (idx, prop) in properties.iter_mut().enumerate() {
@@ -320,7 +320,7 @@ pub fn lower_design(trees: &[Tree], design: &ElaboratedDesign, config: &LowerCon
         }
     }
     if !lowerer.builder.diags.is_empty() {
-        return classify_diags(lowerer.builder.diags);
+        return classify_diags_redacted(trees, &design.files, lowerer.builder.diags);
     }
 
     // Pass 5: bit-level driver interval resolution (multi-driver slice merging, overlap errors, undriven bits).
@@ -344,7 +344,7 @@ pub fn lower_design(trees: &[Tree], design: &ElaboratedDesign, config: &LowerCon
     read_by_properties.extend(property_enables.iter().copied());
     resolve_all_signals(&lowerer.slots, &lowerer.net_equivs, &mut lowerer.builder, &read_by_properties);
     if !lowerer.builder.diags.is_empty() {
-        return classify_diags(lowerer.builder.diags);
+        return classify_diags_redacted(trees, &design.files, lowerer.builder.diags);
     }
 
     let mut symbol_values: Vec<(SymbolId, ValueId)> = lowerer
@@ -404,11 +404,63 @@ pub fn lower_design(trees: &[Tree], design: &ElaboratedDesign, config: &LowerCon
             }
             LowerOutcome::Lowered(netlist)
         }
-        Err(diags) => classify_diags(diags),
+        Err(diags) => classify_diags_redacted(trees, &design.files, diags),
     }
 }
 
-pub(crate) fn classify_diags(diags: Vec<NetlistDiag>) -> LowerOutcome {
+/// Redacts netlist lowering diagnostics originating inside any IEEE 1735 protected region whose
+/// envelope rights forbid source disclosure (`!rights.disclose_source()`).
+fn redact_protected_netlist_diags(trees: &[Tree], design_files: &[String], diags: &mut [NetlistDiag]) {
+    let mut protected_spans: Vec<(String, u32, u32, &sv_syntax::ProtectRights)> = Vec::new();
+    for t in trees {
+        for reg in &t.protected_regions {
+            if reg.rights.disclose_source() {
+                continue;
+            }
+            let Some(path) = t.files.get(reg.file as usize) else { continue };
+            let starts = t.line_starts(reg.file as usize);
+            let start_line = starts.partition_point(|&s| s <= reg.start_offset) as u32;
+            let end_off = reg.end_offset.max(reg.start_offset);
+            let end_line = (starts.partition_point(|&s| s <= end_off) as u32).max(start_line);
+            protected_spans.push((path.to_string_lossy().into_owned(), start_line, end_line, &reg.rights));
+        }
+    }
+    if protected_spans.is_empty() {
+        return;
+    }
+    for d in diags {
+        let mut matched_rights: Option<&sv_syntax::ProtectRights> = None;
+        if d.loc.line > 0 {
+            let fname = if !d.file.is_empty() {
+                d.file.as_str()
+            } else {
+                design_files.get(d.loc.file as usize).map_or("", String::as_str)
+            };
+            if let Some((_, _, _, rights)) =
+                protected_spans.iter().find(|(f, s, e, _)| f == fname && d.loc.line >= *s && d.loc.line <= *e)
+            {
+                matched_rights = Some(*rights);
+            }
+        }
+        if matched_rights.is_none() {
+            if let Some((exp_f, exp_line)) = d.loc.expansion {
+                let exp_fname = design_files.get(exp_f as usize).map_or("", String::as_str);
+                if let Some((_, _, _, rights)) =
+                    protected_spans.iter().find(|(f, s, e, _)| f == exp_fname && exp_line >= *s && exp_line <= *e)
+                {
+                    matched_rights = Some(*rights);
+                }
+            }
+        }
+        if let Some(rights) = matched_rights {
+            d.loc.column = 0;
+            d.message = sv_syntax::redact_protected_message(rights, &d.message);
+        }
+    }
+}
+
+fn classify_diags_redacted(trees: &[Tree], design_files: &[String], mut diags: Vec<NetlistDiag>) -> LowerOutcome {
+    redact_protected_netlist_diags(trees, design_files, &mut diags);
     if diags.iter().any(|d| !d.unsupported) {
         LowerOutcome::Error(diags)
     } else {
@@ -1303,7 +1355,16 @@ impl<'a> DesignLowerer<'a> {
                     }
                 }
             }
-            (ObjSlot::Elems { elems: selems, .. }, ObjVal::Elems { elems: velems, .. }) => {
+            (
+                ObjSlot::Elems { left: sl, right: sr, elems: selems },
+                ObjVal::Elems { left: vl, right: vr, elems: mut velems },
+            ) => {
+                // IEEE 1800-2023 §7.6 / §23.3.3.6: unpacked array assignment and port connections
+                // copy in left-to-right element order. Because `Elems` stores elements in ascending
+                // SV index order (`min(left, right)..=max(left, right)`), reverse when directions differ.
+                if (*sl > *sr) != (vl > vr) {
+                    velems.reverse();
+                }
                 for (es, ev) in selems.iter().zip(velems) {
                     self.drive_obj_slot(es, ev, kind, loc);
                 }
@@ -1347,6 +1408,53 @@ impl<'a> DesignLowerer<'a> {
                 } else {
                     ObjVal::Packed(resized)
                 }
+            }
+            (ObjVal::Elems { left: vl, right: vr, mut elems }, _, _) => {
+                if let RtlType::UnpackedArray { elem: dst_elem, dims: dst_dims } = dst_ty {
+                    if !dst_dims.is_empty() {
+                        let (dl, dr) = dst_dims[0];
+                        if (vl > vr) != (dl > dr) {
+                            elems.reverse();
+                        }
+                        let sub_dst_ty = if dst_dims.len() > 1 {
+                            RtlType::UnpackedArray { elem: dst_elem.clone(), dims: dst_dims[1..].to_vec() }
+                        } else {
+                            (**dst_elem).clone()
+                        };
+                        let sub_src_ty = match src_ty {
+                            RtlType::UnpackedArray { elem: se, dims: sd } if sd.len() > 1 => {
+                                RtlType::UnpackedArray { elem: se.clone(), dims: sd[1..].to_vec() }
+                            }
+                            RtlType::UnpackedArray { elem: se, .. } => (**se).clone(),
+                            _ => sub_dst_ty.clone(),
+                        };
+                        let coerced_elems =
+                            elems.into_iter().map(|e| self.coerce_obj_val(e, &sub_src_ty, &sub_dst_ty, loc)).collect();
+                        return ObjVal::Elems { left: dl, right: dr, elems: coerced_elems };
+                    }
+                }
+                ObjVal::Elems { left: vl, right: vr, elems }
+            }
+            (ObjVal::Struct(fields), _, _) => {
+                if let RtlType::UnpackedStruct { fields: dst_fields, .. } = dst_ty {
+                    let src_fields = match src_ty {
+                        RtlType::UnpackedStruct { fields: sf, .. } => sf.as_slice(),
+                        _ => &[],
+                    };
+                    let coerced_fields = fields
+                        .into_iter()
+                        .map(|(fname, fval)| {
+                            if let Some((_, dfty)) = dst_fields.iter().find(|(n, _)| n == &fname) {
+                                let sfty = src_fields.iter().find(|(n, _)| n == &fname).map(|(_, t)| t).unwrap_or(dfty);
+                                (fname, self.coerce_obj_val(fval, sfty, dfty, loc))
+                            } else {
+                                (fname, fval)
+                            }
+                        })
+                        .collect();
+                    return ObjVal::Struct(coerced_fields);
+                }
+                ObjVal::Struct(fields)
             }
             (other, _, _) => other,
         }
