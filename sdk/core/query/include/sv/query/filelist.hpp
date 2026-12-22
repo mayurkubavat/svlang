@@ -55,8 +55,50 @@ struct FilelistResult {
   std::optional<std::string> timescale;
   /// Compilation unit mode.
   CompilationUnitMode compilation_unit_mode = CompilationUnitMode::kDefault;
-  /// Flag indicating whether enable uvm.
+  /// Flag indicating whether UVM library support is enabled (`-uvm`, `--uvm`, `-ntb_opts uvm*`).
   bool enable_uvm = false;
+  /// DPI shared libraries (`-sv_lib <path>`).
+  std::vector<std::string> sv_libs;
+  /// Root directory for DPI shared library lookup (`-sv_root <dir>`).
+  std::optional<std::string> sv_root;
+  /// DPI shared library list files (`-sv_liblist <file>`).
+  std::vector<std::string> sv_liblists;
+  /// Logical library search order (`-L <lib>`, `-L<lib>`).
+  std::vector<std::string> lib_search_order;
+  /// Target work library name (`-work <lib>`).
+  std::optional<std::string> work_lib;
+  /// IEEE 1800-2023 §33 configuration name (`-config <name>`, `--config <name>`).
+  std::optional<std::string> config_name;
+  /// Explicit UVM library root directory (`-uvmhome <dir>`).
+  std::optional<std::string> uvm_home;
+  /// Flag indicating whether IEEE 1800.2-2020 UVM support is enabled (`-uvm-2020`, `-ntb_opts
+  /// uvm-2020`/`uvm-ieee`).
+  bool enable_uvm_2020 = false;
+  /// Flag indicating whether mixed-signal UVM support is enabled (`-uvm-ms`).
+  bool enable_uvm_ms = false;
+  /// Global timescale override (`-override_timescale <u/p>`, `-override_timescale=<u/p>`).
+  std::optional<std::string> override_timescale;
+  /// Selected language edition (`sverilog`, `sv`, `sv09`, `sv12`, `sv17`, `sv23`, `v2k`, `v95`,
+  /// `v2001`).
+  std::optional<std::string> lrm_edition;
+  /// X-propagation mode (`-xprop`, `--xprop` -> `"tmerge"`, or explicit `=<mode>`).
+  std::optional<std::string> xprop_mode;
+  /// Power intent UPF/LPF file path (`-upf`, `--upf`, `-lpf`).
+  std::optional<std::string> upf_file;
+  /// SDF timing back-annotation specs (`-sdf`, `-sdfmin`, `-sdfmax`, `-sdftyp`).
+  std::vector<std::string> sdf_specs;
+  /// Suppressed warning identifiers (`-Wno-<id>`, `-suppress <id>`, `-nowarn <id>`).
+  std::vector<std::string> suppress_warnings;
+  /// Flag indicating whether warnings are promoted to errors (`-Werror`).
+  bool warnings_as_errors = false;
+  /// Flag indicating whether legacy simulator compatibility semantics are enabled.
+  bool compat_ops = false;
+  /// Log output file path (`-l <file>`, `-log <file>`, `-logfile <file>`).
+  std::optional<std::string> log_file;
+  /// Simulation runtime plusargs (`+...` tokens not consumed as filelist directives).
+  std::vector<std::string> plusargs;
+  /// Recognized compatibility flags preserved without emitting unknown-option warnings.
+  std::vector<std::string> extra_flags;
   /// Visited filelists.
   std::vector<std::string> visited_filelists;
   /// Collected compiler diagnostics.

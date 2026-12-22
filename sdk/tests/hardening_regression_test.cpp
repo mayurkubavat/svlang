@@ -16,6 +16,7 @@
 #include "sv/kdb/kdb.hpp"
 #include "sv/lint/linter.hpp"
 #include "sv/lsp/server.hpp"
+#include "sv/query/filelist.hpp"
 #include "sv/query/host.hpp"
 #include "sv/sema/design_index.hpp"
 #include "sv/sema/elab.hpp"
@@ -527,6 +528,302 @@ void TestCApiFixes() {
   svsdk_host_destroy(host);
 }
 
+void TestHierarchicalParamOverridesAndTypeCasting() {
+  sv::syntax::SourceManager sm;
+  const char* src = R"sv(
+module leaf #(
+  parameter int D = 1,
+  parameter logic [3:0] CP = 4'd0,
+  parameter string CMODE = "SLOW"
+);
+  localparam int CP_BITS = $bits(CP);
+endmodule
+
+module sub #(
+  parameter int P = 3,
+  parameter logic [3:0] MASK = 4'd1,
+  parameter string MODE = "INIT"
+);
+  localparam int MASK_BITS = $bits(MASK);
+  leaf u_leaf();
+endmodule
+
+module body_param_mod;
+  parameter logic [3:0] BP = 4'd0;
+  localparam int BP_BITS = $bits(BP);
+endmodule
+
+module top #(
+  parameter logic [3:0] P = 4'd0,
+  parameter logic signed [3:0] SP = 4'sd0,
+  parameter bit [3:0] TWOSTATE = 4'b0000,
+  parameter string MODE = "SLOW",
+  parameter TAG = "OLD"
+);
+  localparam int P_BITS = $bits(P);
+  localparam int SP_BITS = $bits(SP);
+  sub #(.P(7)) u_sub();
+  sub #(.P(7)) u_sub2();
+  body_param_mod u_body();
+  defparam u_sub.P = 5;
+endmodule
+)sv";
+  auto cu = sv::syntax::ParseSourceString(sm, "hier_param.sv", src);
+  EXPECT_TRUE(cu.has_value());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  // Parse CLI flags end-to-end through `ParseFilelistArgs` and feed into `ElaborateOptions`.
+  const std::vector<std::string_view> cli = {
+      "-G",
+      "P=18",
+      "-G",
+      "SP=13",
+      "-G",
+      "TWOSTATE=4'b1x01",
+      "-G",
+      "MODE=\"FAST\"",
+      "-G",
+      "TAG=\"NEW\"",
+      "-pvalue+top.u_sub.P=9",
+      "-G",
+      "u_sub.P=77",  // Rooted `top.u_sub.P=9` must win deterministically over root-relative.
+      "-G",
+      "u_sub2.P=11",
+      "-pvalue+top.u_sub.MASK=18",
+      "-G",
+      "u_sub.MODE=\"TURBO\"",
+      "-pvalue+top.u_sub.u_leaf.D=19",
+      "-pvalue+u_sub.u_leaf.CP=18",
+      "-G",
+      "u_sub.u_leaf.CMODE=\"LEAF_FAST\"",
+      "-pvalue+top.u_body.BP=18",
+  };
+  auto fl = sv::query::ParseFilelistArgs(cli);
+  EXPECT_TRUE(fl.has_value());
+  if (!fl.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(fl->diagnostics.empty());
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top";
+  for (const auto& [k, v] : fl->param_overrides) {
+    opts.param_overrides.insert_or_assign(k, v);
+  }
+
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  auto find_inst = [&](std::string_view path) -> const sv::sema::ElaboratedInstance* {
+    std::vector<const sv::sema::ElaboratedInstance*> stack;
+    for (const auto& r : elab->roots) {
+      stack.push_back(&r);
+    }
+    while (!stack.empty()) {
+      const auto* cur = stack.back();
+      stack.pop_back();
+      if (cur->full_path == path) {
+        return cur;
+      }
+      for (const auto& c : cur->children) {
+        stack.push_back(&c);
+      }
+    }
+    return nullptr;
+  };
+
+  auto check_logic_u = [&](const sv::sema::ElaboratedInstance* inst, std::string_view name,
+                           uint32_t width, bool is_signed, uint64_t val) {
+    EXPECT_TRUE(inst != nullptr);
+    if (inst == nullptr) {
+      return;
+    }
+    const auto it = inst->params.find(std::string(name));
+    EXPECT_TRUE(it != inst->params.end());
+    if (it == inst->params.end()) {
+      return;
+    }
+    const auto* lv = std::get_if<sv::Logic4>(&it->second);
+    EXPECT_TRUE(lv != nullptr);
+    if (lv != nullptr) {
+      EXPECT_TRUE(lv->Width() == width);
+      EXPECT_TRUE(lv->IsSigned() == is_signed);
+      EXPECT_TRUE(lv->IsKnown());
+      EXPECT_TRUE(lv->ToU64() == std::optional<uint64_t>(val));
+    }
+  };
+
+  auto check_str = [&](const sv::sema::ElaboratedInstance* inst, std::string_view name,
+                       std::string_view expected) {
+    EXPECT_TRUE(inst != nullptr);
+    if (inst == nullptr) {
+      return;
+    }
+    const auto it = inst->params.find(std::string(name));
+    EXPECT_TRUE(it != inst->params.end());
+    if (it == inst->params.end()) {
+      return;
+    }
+    const auto* sv_str = std::get_if<std::string>(&it->second);
+    EXPECT_TRUE(sv_str != nullptr && *sv_str == expected);
+  };
+
+  const auto* top_i = find_inst("top");
+  const auto* sub_i = find_inst("top.u_sub");
+  const auto* sub2_i = find_inst("top.u_sub2");
+  const auto* leaf_i = find_inst("top.u_sub.u_leaf");
+  const auto* body_i = find_inst("top.u_body");
+
+  // Top typed casts & unquoted strings.
+  check_logic_u(top_i, "P", 4u, false, 2u);         // 18 truncated to 4-bit unsigned -> 4'd2
+  check_logic_u(top_i, "P_BITS", 32u, true, 4u);    // $bits(P) == 4
+  check_logic_u(top_i, "SP", 4u, true, 13u);        // 4-bit signed 4'sd-3 (raw bits 4'b1101)
+  check_logic_u(top_i, "SP_BITS", 32u, true, 4u);   // $bits(SP) == 4
+  check_logic_u(top_i, "TWOSTATE", 4u, false, 9u);  // 4'b1x01 -> 2-state 4'b1001 (9)
+  check_str(top_i, "MODE", "FAST");                 // surrounding quotes stripped
+  check_str(top_i, "TAG", "NEW");                   // untyped quoted override stripped
+
+  // Hierarchical overrides on child instances (CLI beats both `#(...)` and `defparam`).
+  check_logic_u(sub_i, "P", 32u, true, 9u);
+  check_logic_u(sub_i, "MASK", 4u, false, 2u);
+  check_logic_u(sub_i, "MASK_BITS", 32u, true, 4u);
+  check_str(sub_i, "MODE", "TURBO");
+
+  // Sibling child overridden via root-relative path without touching `u_sub`.
+  check_logic_u(sub2_i, "P", 32u, true, 11u);
+  check_logic_u(sub2_i, "MASK", 4u, false, 1u);
+
+  // Grandchild hierarchical override + typed cast + string unquoting.
+  check_logic_u(leaf_i, "D", 32u, true, 19u);
+  check_logic_u(leaf_i, "CP", 4u, false, 2u);
+  check_logic_u(leaf_i, "CP_BITS", 32u, true, 4u);
+  check_str(leaf_i, "CMODE", "LEAF_FAST");
+
+  // Non-ANSI body parameter hierarchical override + typed cast.
+  check_logic_u(body_i, "BP", 4u, false, 2u);
+  check_logic_u(body_i, "BP_BITS", 32u, true, 4u);
+}
+
+void TestRangelessSignedUnsignedParamOverridesAndRealSafety() {
+  sv::syntax::SourceManager sm;
+  const char* src = R"sv(
+typedef real real_t;
+
+module child #(
+  parameter signed S = 8'sd0,
+  parameter unsigned U = 8'd0
+);
+  localparam int S_BITS = $bits(S);
+  localparam int U_BITS = $bits(U);
+endmodule
+
+module top #(
+  parameter signed S = 8'sd0,
+  parameter unsigned U = 8'd0,
+  parameter real_t RT = 0.0,
+  parameter logic [7:0] HUGE_PACKED = 8'd0
+);
+  localparam int S_BITS = $bits(S);
+  localparam int U_BITS = $bits(U);
+  child #(.S(18), .U(18)) u_child();
+endmodule
+)sv";
+  auto cu = sv::syntax::ParseSourceString(sm, "rangeless_param.sv", src);
+  EXPECT_TRUE(cu.has_value());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top";
+  opts.param_overrides.insert_or_assign("S", "18");
+  opts.param_overrides.insert_or_assign("U", "18");
+  opts.param_overrides.insert_or_assign("RT", "\"2.5\"");
+  opts.param_overrides.insert_or_assign("HUGE_PACKED", "1e300");
+
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  auto find_inst = [&](std::string_view path) -> const sv::sema::ElaboratedInstance* {
+    std::vector<const sv::sema::ElaboratedInstance*> stack;
+    for (const auto& r : elab->roots) {
+      stack.push_back(&r);
+    }
+    while (!stack.empty()) {
+      const auto* cur = stack.back();
+      stack.pop_back();
+      if (cur->full_path == path) {
+        return cur;
+      }
+      for (const auto& c : cur->children) {
+        stack.push_back(&c);
+      }
+    }
+    return nullptr;
+  };
+
+  auto check_logic_u = [&](const sv::sema::ElaboratedInstance* inst, std::string_view name,
+                           uint32_t width, bool is_signed, uint64_t val) {
+    EXPECT_TRUE(inst != nullptr);
+    if (inst == nullptr) {
+      return;
+    }
+    const auto it = inst->params.find(std::string(name));
+    EXPECT_TRUE(it != inst->params.end());
+    if (it == inst->params.end()) {
+      return;
+    }
+    const auto* lv = std::get_if<sv::Logic4>(&it->second);
+    EXPECT_TRUE(lv != nullptr);
+    if (lv != nullptr) {
+      EXPECT_TRUE(lv->Width() == width);
+      EXPECT_TRUE(lv->IsSigned() == is_signed);
+      EXPECT_TRUE(lv->IsKnown());
+      EXPECT_TRUE(lv->ToU64() == std::optional<uint64_t>(val));
+    }
+  };
+
+  const auto* top_i = find_inst("top");
+  const auto* child_i = find_inst("top.u_child");
+
+  // IEEE 1800-2023 §6.20.2: rangeless `parameter signed`/`unsigned` keeps override width (32)
+  // and applies declared signedness for both `-G` and `#(...)` overrides.
+  check_logic_u(top_i, "S", 32u, true, 18u);
+  check_logic_u(top_i, "U", 32u, false, 18u);
+  check_logic_u(top_i, "S_BITS", 32u, true, 32u);
+  check_logic_u(top_i, "U_BITS", 32u, true, 32u);
+  check_logic_u(child_i, "S", 32u, true, 18u);
+  check_logic_u(child_i, "U", 32u, false, 18u);
+  check_logic_u(child_i, "S_BITS", 32u, true, 32u);
+  check_logic_u(child_i, "U_BITS", 32u, true, 32u);
+
+  // `typedef real` string fallback parses `"2.5"` into `double(2.5)`.
+  EXPECT_TRUE(top_i != nullptr);
+  if (top_i != nullptr) {
+    const auto it = top_i->params.find("RT");
+    EXPECT_TRUE(it != top_i->params.end());
+    if (it != top_i->params.end()) {
+      const auto* dv = std::get_if<double>(&it->second);
+      EXPECT_TRUE(dv != nullptr && *dv == 2.5);
+    }
+    // Huge real override on packed parameter safely saturates without UB.
+    const auto hit = top_i->params.find("HUGE_PACKED");
+    EXPECT_TRUE(hit != top_i->params.end());
+    if (hit != top_i->params.end()) {
+      const auto* lv = std::get_if<sv::Logic4>(&hit->second);
+      EXPECT_TRUE(lv != nullptr && lv->Width() == 8u && !lv->IsSigned());
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -539,6 +836,8 @@ int main() {
   TestSemaReplicateAndBitsAndExprType();
   TestDesignGraphDrivers();
   TestCApiFixes();
+  TestHierarchicalParamOverridesAndTypeCasting();
+  TestRangelessSignedUnsignedParamOverridesAndRealSafety();
   if (g_failures != 0) {
     std::fprintf(stderr, "hardening_regression_test: %d failure(s)\n", g_failures);
     return 1;

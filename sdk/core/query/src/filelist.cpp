@@ -10,7 +10,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
 
 #include "sv/base/format.hpp"
@@ -33,15 +35,54 @@ namespace {
   return s;
 }
 
+[[nodiscard]] std::string UnquoteIfWrapped(std::string_view raw) {
+  if (raw.size() >= 2 &&
+      ((raw.front() == '"' && raw.back() == '"') || (raw.front() == '\'' && raw.back() == '\''))) {
+    const char q = raw.front();
+    const std::string_view inner = raw.substr(1, raw.size() - 2);
+    if (q == '\'') {
+      return std::string(inner);
+    }
+    std::string out;
+    out.reserve(inner.size());
+    for (size_t i = 0; i < inner.size(); ++i) {
+      if (inner[i] == '\\' && i + 1 < inner.size() &&
+          (inner[i + 1] == '"' || inner[i + 1] == '\\')) {
+        out.push_back(inner[i + 1]);
+        ++i;
+      } else {
+        out.push_back(inner[i]);
+      }
+    }
+    return out;
+  }
+  return std::string(raw);
+}
+
 [[nodiscard]] std::string ResolvePath(std::string_view raw, std::string_view base_dir) {
-  if (raw.empty()) {
+  const std::string unquoted = UnquoteIfWrapped(raw);
+  if (unquoted.empty()) {
     return {};
   }
-  const std::filesystem::path p(raw);
+  const std::filesystem::path p(unquoted);
   if (p.is_absolute() || base_dir.empty() || base_dir == ".") {
-    return NormalizePath(raw);
+    return NormalizePath(unquoted);
   }
   return NormalizePath((std::filesystem::path(base_dir) / p).generic_string());
+}
+
+[[nodiscard]] std::string CanonicalCycleKey(const std::string& resolved,
+                                            const sv::VfsSnapshot* vfs) {
+  if (resolved.empty() || (vfs != nullptr && vfs->Exists(resolved))) {
+    return resolved;
+  }
+  std::error_code ec;
+  const std::filesystem::path canon =
+      std::filesystem::weakly_canonical(std::filesystem::path(resolved), ec);
+  if (!ec && !canon.empty()) {
+    return NormalizePath(canon.generic_string());
+  }
+  return resolved;
 }
 
 [[nodiscard]] std::string ParentDirOf(std::string_view path) {
@@ -98,17 +139,27 @@ struct FilelistToken {
       continue;
     }
 
-    // Line comments: `// ...` or `# ...` at token start.
-    if ((ch == '/' && i + 1 < n && content[i + 1] == '/') || (ch == '#' && !in_token)) {
-      flush();
+    // Backslash-escaped horizontal whitespace (`\ ` or `\t`).
+    if (ch == '\\' && i + 1 < n && (content[i + 1] == ' ' || content[i + 1] == '\t')) {
+      if (!in_token) {
+        in_token = true;
+        tok_line = line;
+      }
+      cur.push_back(content[i + 1]);
+      i += 2;
+      continue;
+    }
+
+    // Line comments: `// ...` or `# ...` ONLY when not inside a token.
+    if (!in_token && ((ch == '/' && i + 1 < n && content[i + 1] == '/') || ch == '#')) {
       while (i < n && content[i] != '\n') {
         ++i;
       }
       continue;
     }
 
-    // Block comment `/* ... */`.
-    if (ch == '/' && i + 1 < n && content[i + 1] == '*') {
+    // Block comment `/* ... */` ONLY when not inside a token.
+    if (!in_token && ch == '/' && i + 1 < n && content[i + 1] == '*') {
       const uint32_t start_line = line;
       i += 2;
       bool closed = false;
@@ -131,11 +182,19 @@ struct FilelistToken {
       continue;
     }
 
-    // Double-quoted path / argument.
-    if (ch == '"') {
+    // Double-quoted or token-start single-quoted path / argument.
+    // Strip outer quotes when starting a fresh token; preserve inner double quotes inside an
+    // active token (e.g. `+define+NAME="hello"` or `+incdir+"/opt/g++/inc"`). Mid-token `'`
+    // stays literal so SV sized literals (`4'b1x01`, `8'hFF`, `'0`) are never swallowed.
+    if (ch == '"' || (ch == '\'' && !in_token)) {
+      const char quote = ch;
+      const bool preserve_quotes = in_token;
       if (!in_token) {
         in_token = true;
         tok_line = line;
+      }
+      if (preserve_quotes) {
+        cur.push_back(quote);
       }
       const uint32_t start_line = line;
       ++i;
@@ -145,12 +204,19 @@ struct FilelistToken {
         if (qc == '\n') {
           ++line;
         }
-        if (qc == '\\' && i + 1 < n && (content[i + 1] == '"' || content[i + 1] == '\\')) {
+        if (quote == '"' && qc == '\\' && i + 1 < n &&
+            (content[i + 1] == '"' || content[i + 1] == '\\')) {
+          if (preserve_quotes) {
+            cur.push_back(qc);
+          }
           cur.push_back(content[i + 1]);
           i += 2;
           continue;
         }
-        if (qc == '"') {
+        if (qc == quote) {
+          if (preserve_quotes) {
+            cur.push_back(quote);
+          }
           ++i;
           closed = true;
           break;
@@ -216,11 +282,15 @@ struct FilelistToken {
       i += 2;
       continue;
     }
-    if (i + 1 < n && raw[i + 1] == '{') {
-      const size_t close = raw.find('}', i + 2);
+    if (i + 1 < n && (raw[i + 1] == '{' || raw[i + 1] == '(')) {
+      const char open = raw[i + 1];
+      const char close_ch = (open == '{') ? '}' : ')';
+      const size_t close = raw.find(close_ch, i + 2);
       if (close == std::string_view::npos) {
         diags.push_back(Diagnostic::MakeWarning(DiagnosticCode::kCliUsage,
-                                                "unterminated '${...}' variable in filelist",
+                                                open == '{'
+                                                    ? "unterminated '${...}' variable in filelist"
+                                                    : "unterminated '$(...)' variable in filelist",
                                                 MakeSpan(origin_file, line)));
         out.push_back('$');
         ++i;
@@ -231,7 +301,9 @@ struct FilelistToken {
         out.append(*val);
       } else {
         diags.push_back(Diagnostic::MakeWarning(
-            DiagnosticCode::kCliUsage, sv::Format("undefined environment variable '${{{}}}'", var),
+            DiagnosticCode::kCliUsage,
+            open == '{' ? sv::Format("undefined environment variable '${{{}}}'", var)
+                        : sv::Format("undefined environment variable '$({})'", var),
             MakeSpan(origin_file, line)));
       }
       i = close + 1;
@@ -278,20 +350,110 @@ struct FilelistToken {
   return ss.str();
 }
 
-void SplitPlusValues(std::string_view rest, auto&& on_item) {
-  size_t pos = 0;
-  while (pos <= rest.size()) {
-    const size_t plus = rest.find('+', pos);
-    const std::string_view seg =
-        (plus == std::string_view::npos) ? rest.substr(pos) : rest.substr(pos, plus - pos);
-    if (!seg.empty()) {
-      on_item(seg);
+enum class PlusSplitMode : uint8_t {
+  kGeneric = 0,
+  kIncdir = 1,
+  kDefine = 2,
+};
+
+[[nodiscard]] bool IsIdentStart(char ch) noexcept {
+  return std::isalpha(static_cast<unsigned char>(ch)) != 0 || ch == '_';
+}
+
+void SplitPlusValues(std::string_view rest, PlusSplitMode mode, auto&& on_item) {
+  std::string cur;
+  cur.reserve(rest.size());
+  char quote = 0;
+  int paren_depth = 0;
+  bool has_eq = false;
+
+  auto flush = [&]() {
+    if (!cur.empty()) {
+      on_item(std::string_view(cur));
+      cur.clear();
     }
-    if (plus == std::string_view::npos) {
-      break;
+    has_eq = false;
+  };
+
+  size_t i = 0;
+  const size_t n = rest.size();
+  while (i < n) {
+    const char ch = rest[i];
+
+    // Escaped literal `\+` never splits (outside quotes).
+    if (quote == 0 && ch == '\\' && i + 1 < n && rest[i + 1] == '+') {
+      cur.push_back('+');
+      i += 2;
+      continue;
     }
-    pos = plus + 1;
+
+    if (quote != 0) {
+      if (quote == '"' && ch == '\\' && i + 1 < n) {
+        cur.push_back(ch);
+        cur.push_back(rest[i + 1]);
+        i += 2;
+        continue;
+      }
+      if (ch == quote) {
+        quote = 0;
+      }
+      cur.push_back(ch);
+      ++i;
+      continue;
+    }
+
+    if (ch == '"' || (ch == '\'' && mode != PlusSplitMode::kDefine && cur.empty())) {
+      quote = ch;
+      cur.push_back(ch);
+      ++i;
+      continue;
+    }
+    if (ch == '(') {
+      ++paren_depth;
+      cur.push_back(ch);
+      ++i;
+      continue;
+    }
+    if (ch == ')') {
+      if (paren_depth > 0) {
+        --paren_depth;
+      }
+      cur.push_back(ch);
+      ++i;
+      continue;
+    }
+    if (ch == '=' && paren_depth == 0) {
+      has_eq = true;
+      cur.push_back(ch);
+      ++i;
+      continue;
+    }
+
+    if (ch == '+' && paren_depth == 0) {
+      if (mode == PlusSplitMode::kIncdir && !cur.empty() && i + 1 < n && rest[i + 1] == '+') {
+        // Preserve `++` inside directory paths (e.g. `/opt/g++/inc`).
+        cur.append("++");
+        i += 2;
+        continue;
+      }
+      if (mode == PlusSplitMode::kDefine && has_eq && i + 1 < n && rest[i + 1] != '+' &&
+          !IsIdentStart(rest[i + 1])) {
+        // Keep arithmetic `+` in macro RHS (e.g. `+define+EXPR=1+2`), while splitting
+        // `+define+A=1+B=2` where the next segment begins with a valid identifier and
+        // treating consecutive `++` (e.g. from `$EMPTY`) as separators.
+        cur.push_back(ch);
+        ++i;
+        continue;
+      }
+      flush();
+      ++i;
+      continue;
+    }
+
+    cur.push_back(ch);
+    ++i;
   }
+  flush();
 }
 
 void AddDefineEntry(std::string_view entry, FilelistResult& result) {
@@ -329,6 +491,71 @@ void AddUnique(std::vector<std::string>& vec, std::string value) {
   }
 }
 
+void AddNonEmpty(std::vector<std::string>& vec, std::string value) {
+  if (!value.empty()) {
+    vec.push_back(std::move(value));
+  }
+}
+
+void AddSdfSpec(std::vector<std::string>& dst, std::string_view prefix, std::string_view raw_spec) {
+  const std::string spec = UnquoteIfWrapped(raw_spec);
+  if (spec.empty()) {
+    return;
+  }
+  if (prefix.empty() || spec.starts_with(prefix)) {
+    dst.push_back(spec);
+  } else {
+    dst.push_back(sv::Format("{}{}", prefix, spec));
+  }
+}
+
+[[nodiscard]] bool IsSafeZeroArgSwitch(std::string_view tok) noexcept {
+  return tok == "-full64" || tok == "-64bit" || tok == "-kdb" || tok == "-lca" ||
+         tok == "-linedebug" || tok == "-debug_all" || tok.starts_with("-debug_access") ||
+         tok == "--timing" || tok == "-Wall" || tok == "-R" || tok == "-c" || tok == "-compile" ||
+         tok == "-licqueue" || tok == "-licwait" || tok == "-uvmnoautocompile" ||
+         tok == "-maxdelays" || tok == "-mindelays" || tok == "-typdelays" || tok == "-nospecify" ||
+         tok == "-notimingchecks" || tok == "-covoverwrite" || tok.starts_with("-Mdir=") ||
+         tok.starts_with("-access+");
+}
+
+[[nodiscard]] bool IsSafeOneArgSwitch(std::string_view tok) noexcept {
+  return tok == "-access" || tok == "-cm" || tok == "-cm_dir" || tok == "-cm_name" ||
+         tok == "-coverage" || tok == "-covtest" || tok == "-Mdir";
+}
+
+[[nodiscard]] bool IsLrmEditionSwitch(std::string_view tok) noexcept {
+  return tok == "-sverilog" || tok == "-sv" || tok == "-sv09" || tok == "-sv12" || tok == "-sv17" ||
+         tok == "-sv23" || tok == "+v2k" || tok == "-v95" || tok == "-v2001";
+}
+
+void ApplyNtbOpts(std::string_view val, FilelistResult& result) {
+  if (val.starts_with("uvm-2020") || val.starts_with("uvm-ieee")) {
+    result.enable_uvm = true;
+    result.enable_uvm_2020 = true;
+  } else if (val.starts_with("uvm")) {
+    result.enable_uvm = true;
+  } else if (!val.empty()) {
+    result.extra_flags.push_back(sv::Format("-ntb_opts {}", val));
+  }
+}
+
+void SetIfNonEmpty(std::optional<std::string>& dst, std::string value) {
+  if (!value.empty()) {
+    dst = std::move(value);
+  }
+}
+
+[[nodiscard]] std::optional<std::string_view> StripEqPrefix(
+    std::string_view tok, std::initializer_list<std::string_view> prefixes) noexcept {
+  for (const std::string_view pfx : prefixes) {
+    if (tok.starts_with(pfx)) {
+      return tok.substr(pfx.size());
+    }
+  }
+  return std::nullopt;
+}
+
 class FilelistParserState {
  public:
   FilelistParserState(FilelistParseOptions opts, FilelistResult& result)
@@ -341,8 +568,25 @@ class FilelistParserState {
 
     for (size_t i = 0; i < tokens.size(); ++i) {
       const uint32_t line = tokens[i].line;
-      const std::string tok =
-          ExpandEnvVars(tokens[i].text, opts_, result_.diagnostics, origin_file, line);
+      const std::string_view raw_tok = tokens[i].text;
+      if (raw_tok.starts_with("+incdir+")) {
+        SplitPlusValues(raw_tok.substr(8), PlusSplitMode::kIncdir, [&](std::string_view raw_seg) {
+          const std::string expanded =
+              ExpandEnvVars(raw_seg, opts_, result_.diagnostics, origin_file, line);
+          if (expanded.empty()) {
+            return;
+          }
+          if (expanded != raw_seg && expanded.find('+') != std::string::npos) {
+            SplitPlusValues(expanded, PlusSplitMode::kIncdir, [&](std::string_view d) {
+              AddNonEmpty(result_.include_dirs, ResolvePath(d, cur_base));
+            });
+          } else {
+            AddNonEmpty(result_.include_dirs, ResolvePath(expanded, cur_base));
+          }
+        });
+        continue;
+      }
+      const std::string tok = ExpandEnvVars(raw_tok, opts_, result_.diagnostics, origin_file, line);
 
       auto next_val = [&](std::string_view flag) -> std::optional<std::string> {
         if (i + 1 >= tokens.size()) {
@@ -356,30 +600,50 @@ class FilelistParserState {
                              tokens[i].line);
       };
 
+      // Matches either exact 2-token flag (`-k <val>`) or attached `=` form (`-k=<val>`).
+      auto match_kv = [&](std::initializer_list<std::string_view> flags,
+                          std::optional<std::string>& out) -> bool {
+        for (const std::string_view f : flags) {
+          if (tok == f) {
+            out = next_val(tok);
+            return true;
+          }
+          if (tok.size() > f.size() && tok.starts_with(f) && tok[f.size()] == '=') {
+            out = tok.substr(f.size() + 1u);
+            return true;
+          }
+        }
+        return false;
+      };
+
+      std::optional<std::string> arg_val;
       if (tok == "-C") {
         if (auto dir = next_val(tok); dir.has_value()) {
-          std::string resolved = ResolvePath(*dir, cur_base);
-          cur_base = resolved;
-          cur_cwd = std::move(resolved);
+          if (std::string resolved = ResolvePath(*dir, cur_base); !resolved.empty()) {
+            cur_base = resolved;
+            cur_cwd = std::move(resolved);
+          }
         }
       } else if (tok == "-f" || tok == "-F") {
         const bool rel = (tok == "-F");
         if (auto fpath = next_val(tok); fpath.has_value()) {
-          const std::string resolved = ResolvePath(*fpath, cur_base);
-          ParseNestedFile(resolved, rel, cur_cwd, depth + 1u, origin_file, line);
+          if (const std::string resolved = ResolvePath(*fpath, cur_base); !resolved.empty()) {
+            ParseNestedFile(resolved, rel, cur_cwd, depth + 1u, origin_file, line);
+          }
         }
       } else if (tok.starts_with("+incdir+")) {
-        SplitPlusValues(std::string_view(tok).substr(8), [&](std::string_view d) {
-          result_.include_dirs.push_back(ResolvePath(d, cur_base));
-        });
+        SplitPlusValues(std::string_view(tok).substr(8), PlusSplitMode::kIncdir,
+                        [&](std::string_view d) {
+                          AddNonEmpty(result_.include_dirs, ResolvePath(d, cur_base));
+                        });
       } else if (tok == "-I" || tok == "-incdir") {
         if (auto dir = next_val(tok); dir.has_value()) {
-          result_.include_dirs.push_back(ResolvePath(*dir, cur_base));
+          AddNonEmpty(result_.include_dirs, ResolvePath(*dir, cur_base));
         }
       } else if (tok.starts_with("-I") && tok.size() > 2) {
-        result_.include_dirs.push_back(ResolvePath(std::string_view(tok).substr(2), cur_base));
+        AddNonEmpty(result_.include_dirs, ResolvePath(std::string_view(tok).substr(2), cur_base));
       } else if (tok.starts_with("+define+")) {
-        SplitPlusValues(std::string_view(tok).substr(8),
+        SplitPlusValues(std::string_view(tok).substr(8), PlusSplitMode::kDefine,
                         [&](std::string_view def) { AddDefineEntry(def, result_); });
       } else if (tok == "-D") {
         if (auto def = next_val(tok); def.has_value()) {
@@ -389,54 +653,152 @@ class FilelistParserState {
         AddDefineEntry(std::string_view(tok).substr(2), result_);
       } else if (tok == "-v") {
         if (auto lf = next_val(tok); lf.has_value()) {
-          result_.lib_files.push_back(ResolvePath(*lf, cur_base));
+          AddNonEmpty(result_.lib_files, ResolvePath(*lf, cur_base));
         }
       } else if (tok == "-y") {
         if (auto ld = next_val(tok); ld.has_value()) {
-          result_.lib_dirs.push_back(ResolvePath(*ld, cur_base));
+          AddNonEmpty(result_.lib_dirs, ResolvePath(*ld, cur_base));
         }
       } else if (tok.starts_with("+libext+")) {
-        SplitPlusValues(std::string_view(tok).substr(8), [&](std::string_view ext) {
-          AddUnique(result_.lib_exts, std::string(ext));
-        });
+        SplitPlusValues(
+            std::string_view(tok).substr(8), PlusSplitMode::kGeneric,
+            [&](std::string_view ext) { AddUnique(result_.lib_exts, UnquoteIfWrapped(ext)); });
       } else if (tok == "-libmap" || tok == "--libmap") {
         if (auto lm = next_val(tok); lm.has_value()) {
-          result_.lib_maps.push_back(ResolvePath(*lm, cur_base));
+          AddNonEmpty(result_.lib_maps, ResolvePath(*lm, cur_base));
         }
       } else if (tok == "-mfcu" || tok == "--single-unit") {
         result_.compilation_unit_mode = CompilationUnitMode::kMultiFile;
       } else if (tok == "-sfcu" || tok == "--separate-units") {
         result_.compilation_unit_mode = CompilationUnitMode::kSingleFile;
-      } else if (tok == "-timescale" || tok == "--timescale") {
-        if (auto ts = next_val(tok); ts.has_value()) {
-          result_.timescale = std::move(*ts);
+      } else if (match_kv({"-timescale", "--timescale"}, arg_val)) {
+        if (arg_val.has_value()) {
+          SetIfNonEmpty(result_.timescale, UnquoteIfWrapped(*arg_val));
         }
-      } else if (tok.starts_with("-timescale=")) {
-        result_.timescale = tok.substr(11);
-      } else if (tok.starts_with("--timescale=")) {
-        result_.timescale = tok.substr(12);
+      } else if (match_kv({"-override_timescale", "--override_timescale"}, arg_val)) {
+        if (arg_val.has_value()) {
+          SetIfNonEmpty(result_.override_timescale, UnquoteIfWrapped(*arg_val));
+        }
       } else if (tok == "-uvm" || tok == "--uvm") {
         result_.enable_uvm = true;
-      } else if (tok == "-top" || tok == "--top") {
-        if (auto top = next_val(tok); top.has_value()) {
-          result_.top_modules.push_back(std::move(*top));
+      } else if (tok == "-uvm-2020" || tok == "--uvm-2020") {
+        result_.enable_uvm = true;
+        result_.enable_uvm_2020 = true;
+      } else if (tok == "-uvm-ms" || tok == "--uvm-ms") {
+        result_.enable_uvm = true;
+        result_.enable_uvm_ms = true;
+      } else if (match_kv({"-uvmhome"}, arg_val)) {
+        if (arg_val.has_value()) {
+          SetIfNonEmpty(result_.uvm_home, ResolvePath(*arg_val, cur_base));
         }
-      } else if (tok.starts_with("-top=")) {
-        result_.top_modules.push_back(tok.substr(5));
-      } else if (tok.starts_with("--top=")) {
-        result_.top_modules.push_back(tok.substr(6));
+      } else if (match_kv({"-ntb_opts"}, arg_val)) {
+        if (arg_val.has_value()) {
+          ApplyNtbOpts(UnquoteIfWrapped(*arg_val), result_);
+        }
+      } else if (match_kv({"-top", "--top", "-top-module", "--top-module"}, arg_val)) {
+        if (arg_val.has_value()) {
+          AddNonEmpty(result_.top_modules, UnquoteIfWrapped(*arg_val));
+        }
       } else if (tok == "-G") {
         if (auto ov = next_val(tok); ov.has_value()) {
           AddParamOverride(*ov, result_, origin_file, line);
         }
       } else if (tok.starts_with("-G") && tok.size() > 2) {
         AddParamOverride(std::string_view(tok).substr(2), result_, origin_file, line);
-      } else if (tok.starts_with('-') || tok.starts_with('+')) {
+      } else if (tok.starts_with("-pvalue+")) {
+        AddParamOverride(std::string_view(tok).substr(8), result_, origin_file, line);
+      } else if (tok == "-sv_lib") {
+        if (auto lib = next_val(tok); lib.has_value()) {
+          std::string unq = UnquoteIfWrapped(*lib);
+          if (!unq.empty()) {
+            const bool has_sep =
+                (unq.find('/') != std::string::npos) || (unq.find('\\') != std::string::npos);
+            result_.sv_libs.push_back(has_sep ? ResolvePath(unq, cur_base) : std::move(unq));
+          }
+        }
+      } else if (tok == "-sv_root") {
+        if (auto dir = next_val(tok); dir.has_value()) {
+          SetIfNonEmpty(result_.sv_root, ResolvePath(*dir, cur_base));
+        }
+      } else if (tok == "-sv_liblist") {
+        if (auto f = next_val(tok); f.has_value()) {
+          AddNonEmpty(result_.sv_liblists, ResolvePath(*f, cur_base));
+        }
+      } else if (tok == "-L") {
+        if (auto lib = next_val(tok); lib.has_value()) {
+          AddNonEmpty(result_.lib_search_order, UnquoteIfWrapped(*lib));
+        }
+      } else if (tok.starts_with("-L") && tok.size() > 2) {
+        AddNonEmpty(result_.lib_search_order, UnquoteIfWrapped(std::string_view(tok).substr(2)));
+      } else if (tok == "-work") {
+        if (auto lib = next_val(tok); lib.has_value()) {
+          SetIfNonEmpty(result_.work_lib, UnquoteIfWrapped(*lib));
+        }
+      } else if (match_kv({"-config", "--config"}, arg_val)) {
+        if (arg_val.has_value()) {
+          SetIfNonEmpty(result_.config_name, UnquoteIfWrapped(*arg_val));
+        }
+      } else if (IsLrmEditionSwitch(tok)) {
+        result_.lrm_edition = tok.substr(1);
+      } else if (tok == "-xprop" || tok == "--xprop") {
+        result_.xprop_mode = "tmerge";
+      } else if (auto xm = StripEqPrefix(tok, {"-xprop=", "--xprop="}); xm.has_value()) {
+        SetIfNonEmpty(result_.xprop_mode, UnquoteIfWrapped(*xm));
+      } else if (match_kv({"-upf", "--upf", "-lpf"}, arg_val)) {
+        if (arg_val.has_value()) {
+          SetIfNonEmpty(result_.upf_file, ResolvePath(*arg_val, cur_base));
+        }
+      } else if (match_kv({"-sdf"}, arg_val)) {
+        if (arg_val.has_value()) {
+          AddSdfSpec(result_.sdf_specs, "", *arg_val);
+        }
+      } else if (match_kv({"-sdfmin"}, arg_val)) {
+        if (arg_val.has_value()) {
+          AddSdfSpec(result_.sdf_specs, "min:", *arg_val);
+        }
+      } else if (match_kv({"-sdfmax"}, arg_val)) {
+        if (arg_val.has_value()) {
+          AddSdfSpec(result_.sdf_specs, "max:", *arg_val);
+        }
+      } else if (match_kv({"-sdftyp"}, arg_val)) {
+        if (arg_val.has_value()) {
+          AddSdfSpec(result_.sdf_specs, "typ:", *arg_val);
+        }
+      } else if (tok.starts_with("-Wno-") && tok.size() > 5) {
+        result_.suppress_warnings.push_back(tok.substr(5));
+      } else if (tok == "-suppress" || tok == "-nowarn") {
+        if (auto id = next_val(tok); id.has_value()) {
+          AddNonEmpty(result_.suppress_warnings, UnquoteIfWrapped(*id));
+        }
+      } else if (tok == "-Werror") {
+        result_.warnings_as_errors = true;
+      } else if (tok == "-vcs-compat" || tok == "--vcs-compat") {
+        result_.compat_ops = true;
+      } else if (tok == "-l") {
+        if (auto lf = next_val(tok); lf.has_value()) {
+          SetIfNonEmpty(result_.log_file, ResolvePath(*lf, cur_base));
+        }
+      } else if (match_kv({"-log", "-logfile"}, arg_val)) {
+        if (arg_val.has_value()) {
+          SetIfNonEmpty(result_.log_file, ResolvePath(*arg_val, cur_base));
+        }
+      } else if (IsSafeZeroArgSwitch(tok)) {
+        result_.extra_flags.push_back(tok);
+      } else if (IsSafeOneArgSwitch(tok)) {
+        if (auto arg = next_val(tok); arg.has_value()) {
+          result_.extra_flags.push_back(sv::Format("{} {}", tok, *arg));
+        }
+      } else if (tok.starts_with('+')) {
+        result_.plusargs.push_back(tok);
+      } else if (tok.starts_with('-')) {
         result_.diagnostics.push_back(Diagnostic::MakeWarning(
             DiagnosticCode::kCliUsage, sv::Format("unrecognized filelist option '{}'", tok),
             MakeSpan(origin_file, line)));
       } else if (!tok.empty()) {
-        result_.files.push_back(ResolvePath(tok, cur_base));
+        if (std::string resolved = ResolvePath(tok, cur_base);
+            !resolved.empty() && seen_files_.insert(resolved).second) {
+          result_.files.push_back(std::move(resolved));
+        }
       }
     }
   }
@@ -446,7 +808,7 @@ class FilelistParserState {
     const std::string resolved = ResolvePath(raw_path, base);
     SV_ASSIGN_OR_RETURN(std::string content, ReadFilelistContent(resolved, opts_.vfs));
     AddUnique(result_.visited_filelists, resolved);
-    active_stack_.push_back(resolved);
+    active_stack_.push_back(CanonicalCycleKey(resolved, opts_.vfs));
     const std::string child_base = relative_to_filelist ? ParentDirOf(resolved) : base;
     const std::vector<FilelistToken> tokens =
         TokenizeFilelist(content, resolved, result_.diagnostics);
@@ -459,7 +821,8 @@ class FilelistParserState {
   void ParseNestedFile(const std::string& resolved, bool relative_to_filelist,
                        const std::string& cwd, uint32_t depth, std::string_view origin_file,
                        uint32_t line) {
-    if (std::ranges::find(active_stack_, resolved) != active_stack_.end()) {
+    const std::string cycle_key = CanonicalCycleKey(resolved, opts_.vfs);
+    if (std::ranges::find(active_stack_, cycle_key) != active_stack_.end()) {
       result_.diagnostics.push_back(
           Diagnostic::MakeError(DiagnosticCode::kCliUsage,
                                 sv::Format("filelist include cycle detected for '{}'", resolved),
@@ -480,7 +843,7 @@ class FilelistParserState {
       return;
     }
     AddUnique(result_.visited_filelists, resolved);
-    active_stack_.push_back(resolved);
+    active_stack_.push_back(cycle_key);
     const std::string child_base = relative_to_filelist ? ParentDirOf(resolved) : cwd;
     const std::vector<FilelistToken> tokens =
         TokenizeFilelist(*content, resolved, result_.diagnostics);
@@ -491,6 +854,7 @@ class FilelistParserState {
   FilelistParseOptions opts_;
   FilelistResult& result_;
   std::vector<std::string> active_stack_;
+  std::unordered_set<std::string> seen_files_;
 };
 
 }  // namespace

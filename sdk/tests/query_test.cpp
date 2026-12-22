@@ -1,8 +1,11 @@
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -13,6 +16,7 @@
 #include "sv/base/epoch_arena.hpp"
 #include "sv/base/error.hpp"
 #include "sv/base/vfs.hpp"
+#include "sv/query/filelist.hpp"
 #include "sv/query/host.hpp"
 
 namespace {
@@ -512,6 +516,440 @@ void TestConcurrentReadersAndWriterStress() {
   EXPECT_TRUE(final_snap.GetRevision() == initial_rev + kNumEdits);
 }
 
+void TestFilelistTokenizerQuotingAndPlusSplitting() {
+  sv::VfsOverlay overlay;
+  overlay.SetFile("work/adv.f",
+                  "// leading comment\n"
+                  "# hash comment\n"
+                  "/* leading block\n"
+                  "   comment */\n"
+                  "+uvm_set_verbosity=uvm_test_top.env/*,ALL,UVM_HIGH,run\n"
+                  "/proj//rtl/top.sv // trailing comment after whitespace\n"
+                  "+define+URL=http://a\n"
+                  "+define+NAME=\"hello\"\n"
+                  "+define+GREET=\"hello world\"\n"
+                  "-D TAG=\"v1\"\n"
+                  "\"+define+QUOTED=\\\"abc\\\"\"\n"
+                  "+define+A=1+B=2\n"
+                  "+define+MSG=\"a+b\"\n"
+                  "+define+EXPR=(1+2)\n"
+                  "+define+ARITH=1+2\n"
+                  "+define+ESC=X\\+Y\n"
+                  "+define+BARE_FLAG\n"
+                  "+incdir+/opt/g++/inc\n"
+                  "\"+incdir+/opt/c++/v1\"\n"
+                  "+incdir+/opt/g++/inc2+/opt/rtl\n"
+                  "+incdir+\"/opt/my dir/a+b\"+/opt/other\n"
+                  "'single quoted.sv'\n"
+                  "\"double quoted.sv\"\n"
+                  "escaped\\ dir/unit.sv\n");
+  const auto snap = overlay.Freeze(1);
+
+  sv::query::FilelistParseOptions opts;
+  opts.base_dir = "work";
+  opts.vfs = snap.get();
+
+  auto res = sv::query::ParseFilelistFile("adv.f", false, opts);
+  EXPECT_TRUE(res.has_value());
+  if (!res.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(res->diagnostics.empty());
+
+  // Mid-token `/*` must stay intact in plusargs, never parsed as a block comment.
+  EXPECT_TRUE(res->plusargs.size() == 1u);
+  if (res->plusargs.size() == 1u) {
+    EXPECT_TRUE(res->plusargs[0] == "+uvm_set_verbosity=uvm_test_top.env/*,ALL,UVM_HIGH,run");
+  }
+
+  // Defines preserve inner quotes, mid-token `//`, and `+` inside quotes/parens/arithmetic/escapes.
+  EXPECT_TRUE(res->defines.contains("URL") && res->defines.at("URL") == "http://a");
+  EXPECT_TRUE(res->defines.contains("NAME") && res->defines.at("NAME") == "\"hello\"");
+  EXPECT_TRUE(res->defines.contains("GREET") && res->defines.at("GREET") == "\"hello world\"");
+  EXPECT_TRUE(res->defines.contains("TAG") && res->defines.at("TAG") == "\"v1\"");
+  EXPECT_TRUE(res->defines.contains("QUOTED") && res->defines.at("QUOTED") == "\"abc\"");
+  EXPECT_TRUE(res->defines.contains("A") && res->defines.at("A") == "1");
+  EXPECT_TRUE(res->defines.contains("B") && res->defines.at("B") == "2");
+  EXPECT_TRUE(res->defines.contains("MSG") && res->defines.at("MSG") == "\"a+b\"");
+  EXPECT_TRUE(res->defines.contains("EXPR") && res->defines.at("EXPR") == "(1+2)");
+  EXPECT_TRUE(res->defines.contains("ARITH") && res->defines.at("ARITH") == "1+2");
+  EXPECT_TRUE(res->defines.contains("ESC") && res->defines.at("ESC") == "X+Y");
+  EXPECT_TRUE(res->defines.contains("BARE_FLAG") && res->defines.at("BARE_FLAG").empty());
+
+  // `+incdir+` preserves `++` (e.g. `/opt/g++/inc`) and quoted `+` paths.
+  EXPECT_TRUE(res->include_dirs.size() == 6u);
+  if (res->include_dirs.size() == 6u) {
+    EXPECT_TRUE(res->include_dirs[0] == "/opt/g++/inc");
+    EXPECT_TRUE(res->include_dirs[1] == "/opt/c++/v1");
+    EXPECT_TRUE(res->include_dirs[2] == "/opt/g++/inc2");
+    EXPECT_TRUE(res->include_dirs[3] == "/opt/rtl");
+    EXPECT_TRUE(res->include_dirs[4] == "/opt/my dir/a+b");
+    EXPECT_TRUE(res->include_dirs[5] == "/opt/other");
+  }
+
+  // Files: `/proj//rtl/top.sv`, single-quoted, double-quoted, and `\ ` escaped space.
+  EXPECT_TRUE(res->files.size() == 4u);
+  if (res->files.size() == 4u) {
+    EXPECT_TRUE(res->files[0] == "/proj/rtl/top.sv");
+    EXPECT_TRUE(res->files[1] == "work/single quoted.sv");
+    EXPECT_TRUE(res->files[2] == "work/double quoted.sv");
+    EXPECT_TRUE(res->files[3] == "work/escaped dir/unit.sv");
+  }
+}
+
+void TestFilelistEnvVarsDiamondDedupAndSymlinkCycle() {
+  sv::VfsOverlay overlay;
+  overlay.SetFile("top.f",
+                  "-f a.f\n"
+                  "-f b.f\n"
+                  "-I $EMPTY\n"
+                  "-y $EMPTY\n"
+                  "-v $EMPTY\n"
+                  "-libmap $EMPTY\n"
+                  "+incdir+$EMPTY+$(RTL_ROOT)/inc\n"
+                  "+define+DOLLAR=$$VAL\n"
+                  "$(RTL_ROOT)/first.sv\n"
+                  "${UNDEF_VAR}/warn_me.sv\n"
+                  "$(UNDEF_MAKE)/warn_me2.sv\n");
+  overlay.SetFile("a.f", "-f common.f\na.sv\n");
+  overlay.SetFile("b.f", "-f common.f\nb.sv\n");
+  overlay.SetFile("common.f", "common.sv\nshared.sv\n");
+  const auto snap = overlay.Freeze(1);
+
+  sv::query::FilelistParseOptions opts;
+  opts.vfs = snap.get();
+  opts.env_lookup = [](std::string_view key) -> std::optional<std::string> {
+    if (key == "RTL_ROOT") {
+      return std::string("/rtl");
+    }
+    if (key == "EMPTY") {
+      return std::string();
+    }
+    return std::nullopt;
+  };
+
+  auto res = sv::query::ParseFilelistFile("top.f", false, opts);
+  EXPECT_TRUE(res.has_value());
+  if (res.has_value()) {
+    // Undefined env vars must produce warnings.
+    size_t undef_warns = 0;
+    for (const auto& d : res->diagnostics) {
+      if (d.severity == sv::DiagnosticSeverity::kWarning &&
+          d.message.find("undefined environment variable") != std::string::npos) {
+        ++undef_warns;
+      }
+    }
+    EXPECT_TRUE(undef_warns == 2u);
+
+    // Empty resolved paths skipped.
+    EXPECT_TRUE(res->include_dirs.size() == 1u && res->include_dirs[0] == "/rtl/inc");
+    EXPECT_TRUE(res->lib_dirs.empty());
+    EXPECT_TRUE(res->lib_files.empty());
+    EXPECT_TRUE(res->lib_maps.empty());
+    EXPECT_TRUE(res->defines.contains("DOLLAR") && res->defines.at("DOLLAR") == "$VAL");
+
+    // Diamond dedup preserves first-occurrence order (`common.sv`, `shared.sv`, `a.sv`, `b.sv`,
+    // `/rtl/first.sv`, `/warn_me.sv`, `/warn_me2.sv`).
+    EXPECT_TRUE(res->files.size() == 7u);
+    if (res->files.size() == 7u) {
+      EXPECT_TRUE(res->files[0] == "common.sv");
+      EXPECT_TRUE(res->files[1] == "shared.sv");
+      EXPECT_TRUE(res->files[2] == "a.sv");
+      EXPECT_TRUE(res->files[3] == "b.sv");
+      EXPECT_TRUE(res->files[4] == "/rtl/first.sv");
+      EXPECT_TRUE(res->files[5] == "/warn_me.sv");
+      EXPECT_TRUE(res->files[6] == "/warn_me2.sv");
+    }
+  }
+
+  // Real-filesystem symlink cycle detection must trigger cycle error immediately (not max_depth).
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path base_tmp = fs::temp_directory_path(ec);
+  if (!ec && !base_tmp.empty()) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path tmp = base_tmp / ("sv_query_symlink_test_" + std::to_string(stamp));
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    const fs::path real_f = tmp / "a.f";
+    const fs::path link_f = tmp / "link_to_a.f";
+    {
+      std::ofstream out(real_f);
+      out << "-f link_to_a.f\nrtl.sv\n";
+    }
+    fs::create_symlink(real_f, link_f, ec);
+    if (!ec) {
+      auto check_cycle = [&](const sv::VfsSnapshot* vfs_overlay) {
+        sv::query::FilelistParseOptions disk_opts;
+        disk_opts.base_dir = tmp.string();
+        disk_opts.max_depth = 32;
+        disk_opts.vfs = vfs_overlay;
+        auto cyc = sv::query::ParseFilelistFile("a.f", false, disk_opts);
+        EXPECT_TRUE(cyc.has_value());
+        if (cyc.has_value()) {
+          bool found_cycle = false;
+          bool found_depth = false;
+          for (const auto& d : cyc->diagnostics) {
+            if (d.message.find("cycle detected") != std::string::npos) {
+              found_cycle = true;
+            }
+            if (d.message.find("exceeds max_depth") != std::string::npos) {
+              found_depth = true;
+            }
+          }
+          EXPECT_TRUE(found_cycle);
+          EXPECT_TRUE(!found_depth);
+          EXPECT_TRUE(cyc->files.size() == 1u);
+        }
+      };
+      check_cycle(nullptr);
+      // Partial VFS overlay (not containing `a.f` / `link_to_a.f`) must still catch disk cycles.
+      check_cycle(snap.get());
+    }
+    fs::remove_all(tmp, ec);
+  }
+}
+
+void TestFilelistStructuredFieldsAndOptionArities() {
+  const std::vector<std::string_view> args = {
+      "-sv_lib",
+      "libdpi",
+      "-sv_lib",
+      "dpi/libext.so",
+      "-sv_root",
+      "dpi_root",
+      "-sv_liblist",
+      "dpi/libs.list",
+      "-L",
+      "work",
+      "-Lrtl_lib",
+      "-work",
+      "mywork",
+      "-config",
+      "cfg_a",
+      "--config=cfg_b",
+      "-uvmhome",
+      "uvm_src",
+      "-uvm-2020",
+      "-uvm-ms",
+      "-ntb_opts",
+      "uvm-2020",
+      "-override_timescale",
+      "1ns/1ps",
+      "-sv23",
+      "-xprop=xmerge",
+      "-upf",
+      "pwr/top.upf",
+      "-sdf",
+      "min:top:a.sdf",
+      "-sdfmin",
+      "top=b.sdf",
+      "-sdfmax",
+      "top=c.sdf",
+      "-sdftyp",
+      "top=d.sdf",
+      "-Wno-WIDTH",
+      "-suppress",
+      "W100",
+      "-nowarn",
+      "W200",
+      "-Werror",
+      "-vcs-compat",
+      "-l",
+      "sim.log",
+      "-incdir",
+      "inc_two",
+      "--top-module",
+      "top_a",
+      "--top-module=top_b",
+      "-top=top_c",
+      "--top=top_d",
+      "-pvalue+top.u_sub.P=9",
+      "-G",
+      "W=8",
+      "-GD=4",
+      "-full64",
+      "-64bit",
+      "-kdb",
+      "-lca",
+      "-linedebug",
+      "-debug_all",
+      "-debug_access+all",
+      "-access",
+      "+rwc",
+      "--timing",
+      "-Wall",
+      "-R",
+      "-c",
+      "-compile",
+      "-licqueue",
+      "-licwait",
+      "-uvmnoautocompile",
+      "-maxdelays",
+      "-mindelays",
+      "-typdelays",
+      "-nospecify",
+      "-notimingchecks",
+      "-cm",
+      "line+cond",
+      "-cm_dir",
+      "cov.vdb",
+      "-cm_name",
+      "run1",
+      "-coverage",
+      "all",
+      "-covoverwrite",
+      "-covtest",
+      "smoke",
+      "-Mdir",
+      "csrc",
+      "-Mdir=csrc2",
+      "+UVM_TESTNAME=smoke_test",
+      "+ntb_random_seed=42",
+      "rtl/top.sv",
+  };
+  sv::query::FilelistParseOptions opts;
+  opts.base_dir = "proj";
+  auto res = sv::query::ParseFilelistArgs(args, opts);
+  EXPECT_TRUE(res.has_value());
+  if (!res.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(res->diagnostics.empty());
+
+  // None of the 2-token switch arguments may leak into `files`.
+  EXPECT_TRUE(res->files.size() == 1u && res->files[0] == "proj/rtl/top.sv");
+  EXPECT_TRUE(res->sv_libs.size() == 2u && res->sv_libs[0] == "libdpi" &&
+              res->sv_libs[1] == "proj/dpi/libext.so");
+  EXPECT_TRUE(res->sv_root == std::optional<std::string>("proj/dpi_root"));
+  EXPECT_TRUE(res->sv_liblists.size() == 1u && res->sv_liblists[0] == "proj/dpi/libs.list");
+  EXPECT_TRUE(res->lib_search_order.size() == 2u && res->lib_search_order[0] == "work" &&
+              res->lib_search_order[1] == "rtl_lib");
+  EXPECT_TRUE(res->work_lib == std::optional<std::string>("mywork"));
+  EXPECT_TRUE(res->config_name == std::optional<std::string>("cfg_b"));
+  EXPECT_TRUE(res->uvm_home == std::optional<std::string>("proj/uvm_src"));
+  EXPECT_TRUE(res->enable_uvm && res->enable_uvm_2020 && res->enable_uvm_ms);
+  EXPECT_TRUE(res->override_timescale == std::optional<std::string>("1ns/1ps"));
+  EXPECT_TRUE(res->lrm_edition == std::optional<std::string>("sv23"));
+  EXPECT_TRUE(res->xprop_mode == std::optional<std::string>("xmerge"));
+  EXPECT_TRUE(res->upf_file == std::optional<std::string>("proj/pwr/top.upf"));
+  EXPECT_TRUE(res->sdf_specs.size() == 4u);
+  if (res->sdf_specs.size() == 4u) {
+    EXPECT_TRUE(res->sdf_specs[0] == "min:top:a.sdf");
+    EXPECT_TRUE(res->sdf_specs[1] == "min:top=b.sdf");
+    EXPECT_TRUE(res->sdf_specs[2] == "max:top=c.sdf");
+    EXPECT_TRUE(res->sdf_specs[3] == "typ:top=d.sdf");
+  }
+  EXPECT_TRUE(res->suppress_warnings.size() == 3u && res->suppress_warnings[0] == "WIDTH" &&
+              res->suppress_warnings[1] == "W100" && res->suppress_warnings[2] == "W200");
+  EXPECT_TRUE(res->warnings_as_errors);
+  EXPECT_TRUE(res->compat_ops);
+  EXPECT_TRUE(res->log_file == std::optional<std::string>("proj/sim.log"));
+  EXPECT_TRUE(res->include_dirs.size() == 1u && res->include_dirs[0] == "proj/inc_two");
+  EXPECT_TRUE(res->top_modules.size() == 4u && res->top_modules[0] == "top_a" &&
+              res->top_modules[1] == "top_b" && res->top_modules[2] == "top_c" &&
+              res->top_modules[3] == "top_d");
+  EXPECT_TRUE(res->param_overrides.size() == 3u);
+  if (res->param_overrides.size() == 3u) {
+    EXPECT_TRUE(res->param_overrides[0].first == "top.u_sub.P" &&
+                res->param_overrides[0].second == "9");
+    EXPECT_TRUE(res->param_overrides[1].first == "W" && res->param_overrides[1].second == "8");
+    EXPECT_TRUE(res->param_overrides[2].first == "D" && res->param_overrides[2].second == "4");
+  }
+  EXPECT_TRUE(res->plusargs.size() == 2u && res->plusargs[0] == "+UVM_TESTNAME=smoke_test" &&
+              res->plusargs[1] == "+ntb_random_seed=42");
+  EXPECT_TRUE(!res->extra_flags.empty());
+}
+
+void TestFilelistSvLiteralsAndEmptyPlusSeparators() {
+  sv::VfsOverlay overlay;
+  overlay.SetFile("literals.f",
+                  "-G TWOSTATE=4'b1x01\n"
+                  "-G ZERO='0\n"
+                  "-pvalue+top.P=4'd9\n"
+                  "+define+A=4'd1+B=8'hFF\n"
+                  "+define+RE=\"a\\+b\"\n"
+                  "rtl.sv\n");
+  overlay.SetFile("empty_mid.f",
+                  "+define+A=1+$EMPTY+B=2\n"
+                  "+incdir+$(RTL_ROOT)/a+$EMPTY+$(RTL_ROOT)/b\n"
+                  "+incdir+/opt/g++/inc+$INCDIRS\n");
+  overlay.SetFile("empty_tail.f",
+                  "+define+A=1+$EMPTY+\n"
+                  "+incdir+$(RTL_ROOT)/a+$EMPTY+\n");
+  const auto snap = overlay.Freeze(1);
+
+  sv::query::FilelistParseOptions opts;
+  opts.vfs = snap.get();
+  opts.env_lookup = [](std::string_view key) -> std::optional<std::string> {
+    if (key == "RTL_ROOT") {
+      return std::string("/rtl");
+    }
+    if (key == "EMPTY") {
+      return std::string();
+    }
+    if (key == "INCDIRS") {
+      return std::string("/x+/y");
+    }
+    return std::nullopt;
+  };
+
+  // 1. Mid-token `'` in SV sized/unsized literals must never open single-quoted strings.
+  {
+    auto res = sv::query::ParseFilelistFile("literals.f", false, opts);
+    EXPECT_TRUE(res.has_value());
+    if (res.has_value()) {
+      EXPECT_TRUE(res->diagnostics.empty());
+      EXPECT_TRUE(res->param_overrides.size() == 3u);
+      if (res->param_overrides.size() == 3u) {
+        EXPECT_TRUE(res->param_overrides[0].first == "TWOSTATE" &&
+                    res->param_overrides[0].second == "4'b1x01");
+        EXPECT_TRUE(res->param_overrides[1].first == "ZERO" &&
+                    res->param_overrides[1].second == "'0");
+        EXPECT_TRUE(res->param_overrides[2].first == "top.P" &&
+                    res->param_overrides[2].second == "4'd9");
+      }
+      EXPECT_TRUE(res->defines.contains("A") && res->defines.at("A") == "4'd1");
+      EXPECT_TRUE(res->defines.contains("B") && res->defines.at("B") == "8'hFF");
+      EXPECT_TRUE(res->defines.contains("RE") && res->defines.at("RE") == "\"a\\+b\"");
+      EXPECT_TRUE(res->files.size() == 1u && res->files[0] == "rtl.sv");
+    }
+  }
+
+  // 2. `$EMPTY` in the middle of `+define+` and `+incdir+` splits cleanly while preserving
+  // `/opt/g++/inc` and multi-entry `$INCDIRS`.
+  {
+    auto res = sv::query::ParseFilelistFile("empty_mid.f", false, opts);
+    EXPECT_TRUE(res.has_value());
+    if (res.has_value()) {
+      EXPECT_TRUE(res->diagnostics.empty());
+      EXPECT_TRUE(res->defines.size() == 2u);
+      EXPECT_TRUE(res->defines.contains("A") && res->defines.at("A") == "1");
+      EXPECT_TRUE(res->defines.contains("B") && res->defines.at("B") == "2");
+      EXPECT_TRUE(res->include_dirs.size() == 5u);
+      if (res->include_dirs.size() == 5u) {
+        EXPECT_TRUE(res->include_dirs[0] == "/rtl/a");
+        EXPECT_TRUE(res->include_dirs[1] == "/rtl/b");
+        EXPECT_TRUE(res->include_dirs[2] == "/opt/g++/inc");
+        EXPECT_TRUE(res->include_dirs[3] == "/x");
+        EXPECT_TRUE(res->include_dirs[4] == "/y");
+      }
+    }
+  }
+
+  // 3. `$EMPTY` at the tail of `+define+` and `+incdir+` leaves no bogus `+` / `++`.
+  {
+    auto res = sv::query::ParseFilelistFile("empty_tail.f", false, opts);
+    EXPECT_TRUE(res.has_value());
+    if (res.has_value()) {
+      EXPECT_TRUE(res->diagnostics.empty());
+      EXPECT_TRUE(res->defines.size() == 1u);
+      EXPECT_TRUE(res->defines.contains("A") && res->defines.at("A") == "1");
+      EXPECT_TRUE(res->include_dirs.size() == 1u && res->include_dirs[0] == "/rtl/a");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -522,6 +960,10 @@ int main() {
   TestEpochArenaReclamationAcross200Edits();
   TestTypeMismatchSafety();
   TestConcurrentReadersAndWriterStress();
+  TestFilelistTokenizerQuotingAndPlusSplitting();
+  TestFilelistEnvVarsDiamondDedupAndSymlinkCycle();
+  TestFilelistStructuredFieldsAndOptionArities();
+  TestFilelistSvLiteralsAndEmptyPlusSeparators();
 
   const int failures = g_failures.load(std::memory_order_relaxed);
   if (failures != 0) {

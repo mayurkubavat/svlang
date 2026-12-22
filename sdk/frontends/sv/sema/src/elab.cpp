@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <unordered_set>
 #include <utility>
 
@@ -32,6 +33,78 @@ using sv::syntax::NetKind;
 namespace {
 
 using ScopeEnv = detail::ElabScopeEnv;
+
+[[nodiscard]] std::string UnquoteCliParamString(std::string_view raw) {
+  if (raw.size() >= 2u && raw.front() == '"' && raw.back() == '"') {
+    const std::string_view inner = raw.substr(1u, raw.size() - 2u);
+    std::string out;
+    out.reserve(inner.size());
+    for (size_t i = 0; i < inner.size(); ++i) {
+      if (inner[i] == '\\' && i + 1u < inner.size() &&
+          (inner[i + 1u] == '"' || inner[i + 1u] == '\\')) {
+        out.push_back(inner[i + 1u]);
+        ++i;
+      } else {
+        out.push_back(inner[i]);
+      }
+    }
+    return out;
+  }
+  return std::string(raw);
+}
+
+[[nodiscard]] ConstValue ParseCliParamOverrideValue(std::string_view raw) {
+  if (raw.size() >= 2u && raw.front() == '"' && raw.back() == '"') {
+    return ConstValue{UnquoteCliParamString(raw)};
+  }
+  if (auto parsed = Logic4::ParseSvLiteral(raw); parsed.has_value()) {
+    return ConstValue{std::move(*parsed)};
+  }
+  if (raw.find('.') != std::string_view::npos || raw.find('e') != std::string_view::npos ||
+      raw.find('E') != std::string_view::npos) {
+    const std::string buf(raw);
+    char* end = nullptr;
+    const double dval = std::strtod(buf.c_str(), &end);
+    if (end != nullptr && end != buf.c_str() && *end == '\0') {
+      return ConstValue{dval};
+    }
+  }
+  return ConstValue{std::string(raw)};
+}
+
+[[nodiscard]] Logic4 PackStringLiteralToLogic4Elab(std::string_view s) {
+  if (s.empty()) {
+    return Logic4::Zero(8u, false);
+  }
+  const auto width = static_cast<uint32_t>(s.size() * 8u);
+  Logic4 out = Logic4::Zero(width, false);
+  for (size_t i = 0; i < s.size(); ++i) {
+    const auto ch = static_cast<uint32_t>(static_cast<uint8_t>(s[i]));
+    const auto byte_lsb = static_cast<uint32_t>((s.size() - 1u - i) * 8u);
+    for (uint32_t b = 0; b < 8u; ++b) {
+      out.SetBit(byte_lsb + b, ((ch >> b) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] std::optional<double> ConstValueToDoubleElab(const ConstValue& cv) noexcept {
+  if (const auto* dv = std::get_if<double>(&cv); dv != nullptr) {
+    return *dv;
+  }
+  if (const auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+    if (!lv->IsKnown()) {
+      return 0.0;
+    }
+    if (lv->IsSigned()) {
+      const auto wide = lv->Resize(64, true).ToU64();
+      return wide.has_value() ? static_cast<double>(static_cast<int64_t>(*wide)) : 0.0;
+    }
+    const auto u = lv->ToU64();
+    return u.has_value() ? static_cast<double>(*u) : 0.0;
+  }
+  return std::nullopt;
+}
 
 class Elaborator {
  public:
@@ -377,16 +450,51 @@ class Elaborator {
       root_names_.insert(top->name);
     }
 
-    // 3. Elaborate each top module with CLI `-G` overrides (and any rooted `defparam`s).
+    // 3. Elaborate each top module with CLI `-G` / `-pvalue+` overrides (and rooted `defparam`s).
     std::unordered_map<std::string, ConstValue> top_overrides;
+    std::vector<std::pair<std::string, ConstValue>> cli_rel_overrides;
+    std::vector<std::pair<std::string, ConstValue>> cli_rooted_overrides;
     for (const auto& [k, v] : opts_.param_overrides) {
-      if (auto parsed = Logic4::ParseSvLiteral(v); parsed.has_value()) {
-        top_overrides.emplace(k, std::move(*parsed));
-      } else {
-        top_overrides.emplace(k, v);
+      ConstValue parsed = ParseCliParamOverrideValue(v);
+      const size_t last_dot = k.rfind('.');
+      if (last_dot == std::string::npos) {
+        top_overrides.insert_or_assign(k, std::move(parsed));
+      } else if (last_dot > 0u && last_dot + 1u < k.size()) {
+        const std::string_view target_inst = std::string_view(k).substr(0, last_dot);
+        const size_t first_dot = target_inst.find('.');
+        std::string_view first_seg =
+            (first_dot == std::string_view::npos) ? target_inst : target_inst.substr(0, first_dot);
+        if (const size_t br = first_seg.find('['); br != std::string_view::npos) {
+          first_seg = first_seg.substr(0, br);
+        }
+        if (root_names_.contains(std::string(first_seg))) {
+          cli_rooted_overrides.emplace_back(k, std::move(parsed));
+        } else {
+          cli_rel_overrides.emplace_back(k, std::move(parsed));
+        }
       }
     }
     PreCollectRootDefparams(tops, top_overrides);
+
+    // Apply root-relative hierarchical overrides first, then explicit rooted overrides so rooted
+    // CLI paths deterministically take precedence over both root-relative overrides and `defparam`.
+    for (const auto& [full_key, val] : cli_rel_overrides) {
+      const size_t last_dot = full_key.rfind('.');
+      const std::string target_inst = full_key.substr(0, last_dot);
+      const std::string param_name = full_key.substr(last_dot + 1u);
+      for (const ModuleDecl* top : tops) {
+        const std::string qualified_inst = sv::Format("{}.{}", top->name, target_inst);
+        defparams_by_inst_[qualified_inst].insert_or_assign(param_name, val);
+        cli_hier_override_keys_.insert(sv::Format("{}.{}", qualified_inst, param_name));
+      }
+    }
+    for (const auto& [full_key, val] : cli_rooted_overrides) {
+      const size_t last_dot = full_key.rfind('.');
+      const std::string target_inst = full_key.substr(0, last_dot);
+      const std::string param_name = full_key.substr(last_dot + 1u);
+      defparams_by_inst_[target_inst].insert_or_assign(param_name, val);
+      cli_hier_override_keys_.insert(sv::Format("{}.{}", target_inst, param_name));
+    }
 
     for (const ModuleDecl* top : tops) {
       std::unordered_map<std::string, ConstValue> root_ov = top_overrides;
@@ -983,7 +1091,7 @@ class Elaborator {
       }
       if (!p.is_localparam) {
         if (const auto oit = overrides.find(p.name); oit != overrides.end()) {
-          env.params.insert_or_assign(p.name, oit->second);
+          env.params.insert_or_assign(p.name, CastParamOverrideToDeclaredType(p, oit->second, env));
           continue;
         }
       }
@@ -1055,7 +1163,8 @@ class Elaborator {
         }
         if (!bp->is_localparam) {
           if (const auto oit = overrides.find(bp->name); oit != overrides.end()) {
-            env.params.insert_or_assign(bp->name, oit->second);
+            env.params.insert_or_assign(bp->name,
+                                        CastParamOverrideToDeclaredType(*bp, oit->second, env));
             continue;
           }
         }
@@ -1347,7 +1456,8 @@ class Elaborator {
                 if (!node.is_type_param && body_overrides != nullptr) {
                   if (const auto oit = body_overrides->find(node.name);
                       oit != body_overrides->end()) {
-                    env.params.insert_or_assign(node.name, oit->second);
+                    env.params.insert_or_assign(
+                        node.name, CastParamOverrideToDeclaredType(node, oit->second, env));
                     return OkStatus();
                   }
                 }
@@ -3614,6 +3724,93 @@ class Elaborator {
     }
   }
 
+  ConstValue CastParamOverrideToDeclaredType(const ParamDecl& param, const ConstValue& raw_val,
+                                             ScopeEnv& env) {
+    ConstValue cv = raw_val;
+    if (std::holds_alternative<UnboundedConst>(cv)) {
+      return cv;
+    }
+
+    if (param.type.kind == BaseTypeKind::kString) {
+      return cv;
+    }
+
+    auto cast_to_real = [&]() -> ConstValue {
+      if (const auto dv = ConstValueToDoubleElab(cv); dv.has_value()) {
+        return ConstValue{*dv};
+      }
+      if (const auto* sv = std::get_if<std::string>(&cv); sv != nullptr) {
+        char* end = nullptr;
+        const double parsed = std::strtod(sv->c_str(), &end);
+        if (end != nullptr && end != sv->c_str() && *end == '\0') {
+          return ConstValue{parsed};
+        }
+      }
+      return cv;
+    };
+
+    if (param.type.kind == BaseTypeKind::kReal) {
+      return cast_to_real();
+    }
+
+    if (param.type.kind == BaseTypeKind::kLogic && param.type.packed_dims.empty()) {
+      if (param.type.is_signed || param.type.explicit_unsigned) {
+        if (auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+          return ConstValue{lv->Resize(lv->Width(), param.type.is_signed)};
+        }
+      }
+      return cv;
+    }
+
+    if (auto rt = ResolveType(param.type, env); rt.has_value()) {
+      if (rt->kind == BaseTypeKind::kString) {
+        return cv;
+      }
+      if (rt->kind == BaseTypeKind::kReal) {
+        return cast_to_real();
+      }
+      if (!rt->struct_fields.empty() || rt->packed_elem_width > 0u) {
+        env.param_types.insert_or_assign(param.name, *rt);
+      }
+      if (rt->is_packed && rt->width > 0u) {
+        if (const auto* dv = std::get_if<double>(&cv); dv != nullptr) {
+          int64_t rounded = 0;
+          if (std::isfinite(*dv)) {
+            constexpr double kMinI64 = static_cast<double>(std::numeric_limits<int64_t>::min());
+            constexpr double kMaxI64 = static_cast<double>(std::numeric_limits<int64_t>::max());
+            if (*dv >= kMinI64 && *dv < kMaxI64) {
+              rounded = static_cast<int64_t>(std::llround(*dv));
+            } else if (*dv < kMinI64) {
+              rounded = std::numeric_limits<int64_t>::min();
+            } else {
+              rounded = std::numeric_limits<int64_t>::max();
+            }
+          }
+          cv = Logic4::FromI64(rt->width, rounded, rt->is_signed);
+        }
+        if (const auto* sv = std::get_if<std::string>(&cv); sv != nullptr) {
+          cv = PackStringLiteralToLogic4Elab(*sv);
+        }
+        if (auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+          Logic4 sized = lv->Resize(rt->width, lv->IsSigned()).Resize(rt->width, rt->is_signed);
+          if (!rt->four_state) {
+            sized = sized.ToTwoState();
+          }
+          cv = std::move(sized);
+        }
+      }
+    }
+    return cv;
+  }
+
+  void InsertDefparamIfNotCliOverridden(const std::string& inst_path, const std::string& param_name,
+                                        const ConstValue& value) {
+    if (cli_hier_override_keys_.contains(sv::Format("{}.{}", inst_path, param_name))) {
+      return;
+    }
+    defparams_by_inst_[inst_path].insert_or_assign(param_name, value);
+  }
+
   void RegisterDefparam(const CanonicalDefparam& dp, const std::string& enclosing_full_path,
                         const std::vector<CanonicalChildSpec>& sibling_specs) {
     if (Recovering()) {
@@ -3645,7 +3842,7 @@ class Elaborator {
     }
 
     if (root_names_.contains(std::string(first_seg))) {
-      defparams_by_inst_[target_inst_raw].insert_or_assign(param_name, dp.value);
+      InsertDefparamIfNotCliOverridden(target_inst_raw, param_name, dp.value);
       return;
     }
 
@@ -3673,8 +3870,8 @@ class Elaborator {
           }
         }
         if (matches_gen_child) {
-          defparams_by_inst_[enclosing_full_path + "." + gen_rel_prefix].insert_or_assign(
-              param_name, dp.value);
+          InsertDefparamIfNotCliOverridden(enclosing_full_path + "." + gen_rel_prefix, param_name,
+                                           dp.value);
           return;
         }
         if (gp.empty()) {
@@ -3684,8 +3881,8 @@ class Elaborator {
         gp = (dot == std::string_view::npos) ? std::string_view{} : gp.substr(0, dot);
       }
     }
-    defparams_by_inst_[enclosing_full_path + "." + target_inst_raw].insert_or_assign(param_name,
-                                                                                     dp.value);
+    InsertDefparamIfNotCliOverridden(enclosing_full_path + "." + target_inst_raw, param_name,
+                                     dp.value);
   }
 
   // ===========================================================================
@@ -3862,6 +4059,7 @@ class Elaborator {
   std::unordered_set<const ConfigRuleDecl*> reported_config_rules_;
   std::unordered_set<std::string> root_names_;
   std::unordered_map<std::string, std::unordered_map<std::string, ConstValue>> defparams_by_inst_;
+  std::unordered_set<std::string> cli_hier_override_keys_;
   std::unordered_set<uint64_t> emitted_defparam_locs_;
   InstanceBodyCache body_cache_;
   size_t partition_hits_ = 0;
