@@ -102,12 +102,15 @@ ResolvedType StructFieldToResolvedType(const ResolvedStructField& sf) {
     rt.is_packed = sf.is_packed;
     rt.four_state = sf.four_state;
     rt.packed_elem_width = sf.packed_elem_width;
+    rt.packed_dims = sf.packed_dims;
     rt.struct_fields = sf.sub_fields;
     return rt;
   }
   rt.kind = sf.four_state ? syntax::BaseTypeKind::kLogic : syntax::BaseTypeKind::kBit;
   rt.width = sf.width;
   rt.msb = sf.width > 0u ? static_cast<int32_t>(sf.width - 1u) : 0;
+  rt.packed_elem_width = sf.packed_elem_width;
+  rt.packed_dims = sf.packed_dims;
   rt.is_signed = sf.is_signed;
   rt.is_packed = sf.is_packed;
   rt.four_state = sf.four_state;
@@ -483,6 +486,7 @@ TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataT
             .tag_index =
                 (dt.kind == syntax::BaseTypeKind::kUnionTagged) ? static_cast<uint32_t>(i) : 0u,
             .packed_elem_width = ft.packed_elem_width,
+            .packed_dims = ft.packed_dims,
             .sub_fields = ft.struct_fields});
       }
       if (dt.kind == syntax::BaseTypeKind::kUnionTagged) {
@@ -571,6 +575,8 @@ TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataT
     int32_t first_msb = 0;
     int32_t first_lsb = 0;
     uint32_t first_span = 1;
+    std::vector<std::pair<int32_t, int32_t>> new_packed_dims;
+    new_packed_dims.reserve(dt.packed_dims.size() + rt.packed_dims.size());
     for (size_t i = 0; i < dt.packed_dims.size(); ++i) {
       const syntax::RangeDim& d = dt.packed_dims[i];
       std::optional<int64_t> hi;
@@ -587,7 +593,7 @@ TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataT
       if (hi.has_value() && lo.has_value()) {
         const uint32_t span = sv::base::ClampedRangeSpan(*hi, *lo);
         packed_mult *= span;
-        rt.packed_dims.emplace_back(static_cast<int32_t>(*hi), static_cast<int32_t>(*lo));
+        new_packed_dims.emplace_back(static_cast<int32_t>(*hi), static_cast<int32_t>(*lo));
         if (i == 0u) {
           first_msb = static_cast<int32_t>(*hi);
           first_lsb = static_cast<int32_t>(*lo);
@@ -595,7 +601,11 @@ TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataT
         }
       }
     }
-    if (!rt.packed_dims.empty()) {
+    if (!new_packed_dims.empty()) {
+      for (const auto& existing : rt.packed_dims) {
+        new_packed_dims.push_back(existing);
+      }
+      rt.packed_dims = std::move(new_packed_dims);
       rt.width = packed_mult;
       if (dt.packed_dims.size() > 1u || base_w > 1u) {
         rt.packed_elem_width = packed_mult / std::max<uint32_t>(1u, first_span);

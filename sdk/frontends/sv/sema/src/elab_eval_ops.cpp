@@ -182,6 +182,10 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
           }
           return {.width = unit * static_cast<uint32_t>(*cnt), .is_signed = false};
         } else if constexpr (std::is_same_v<T, IndexExpr>) {
+          if (auto pslice = TryResolvePackedSlice(e, env, pkg_envs, /*require_value=*/false);
+              pslice.has_value()) {
+            return {.width = pslice->width, .is_signed = pslice->is_signed};
+          }
           const Expr* root_e = node.base.get();
           uint32_t depth = 1u;
           while (root_e != nullptr) {
@@ -237,6 +241,10 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
           }
           return {.width = 1u, .is_signed = false};
         } else if constexpr (std::is_same_v<T, MemberExpr>) {
+          if (auto pslice = TryResolvePackedSlice(e, env, pkg_envs, /*require_value=*/false);
+              pslice.has_value()) {
+            return {.width = pslice->width, .is_signed = pslice->is_signed};
+          }
           // Walk chained field selects on aggregate or packed struct parameters.
           std::vector<std::string_view> chain;
           const Expr* cur_e = &e;

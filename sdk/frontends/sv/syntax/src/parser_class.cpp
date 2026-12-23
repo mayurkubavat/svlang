@@ -883,8 +883,10 @@ ExprPtr Parser::CloneExprSimple(const Expr* e) {
           ap.size_expr = CloneExprSimple(node.size_expr.get());
           ap.items.reserve(node.items.size());
           for (const PatternItem& it : node.items) {
-            ap.items.push_back(
-                PatternItem{.key = it.key, .value = CloneExprSimple(it.value.get())});
+            ap.items.push_back(PatternItem{.key = it.key,
+                                           .key_expr = CloneExprSimple(it.key_expr.get()),
+                                           .is_replication = it.is_replication,
+                                           .value = CloneExprSimple(it.value.get())});
           }
           return std::make_unique<Expr>(Expr{.node = std::move(ap), .loc = e->loc});
         } else if constexpr (std::is_same_v<T, UnaryExpr>) {

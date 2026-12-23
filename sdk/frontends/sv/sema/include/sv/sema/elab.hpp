@@ -127,6 +127,8 @@ struct ResolvedStructField {
   bool is_union = false;
   uint32_t tag_index = 0;          ///< Member tag index for `union tagged`.
   uint32_t packed_elem_width = 0;  ///< Non-zero for multi-dim packed arrays (`[3:0][7:0]`).
+  /// Resolved `(msb, lsb)` per packed dimension, outer to inner.
+  std::vector<std::pair<int32_t, int32_t>> packed_dims;
   std::vector<ResolvedStructField> sub_fields;     ///< Non-empty for nested structs/unions.
   std::vector<ResolvedUnpackedDim> unpacked_dims;  ///< Non-empty for unpacked array fields.
   const Expr* default_init = nullptr;              ///< Optional unpacked struct field default.

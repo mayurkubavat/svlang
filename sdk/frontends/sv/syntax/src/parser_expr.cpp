@@ -619,22 +619,33 @@ Result<AssignPatternExpr> Parser::ParseAssignPatternBody() {
         SV_ASSIGN_OR_RETURN(ExprPtr expr_item, ParseExpr());
         pat.items.push_back(PatternItem{.key = std::nullopt, .value = std::move(expr_item)});
       } else if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kColon)) {
+        const SpanAnchor key_start = MarkSpan();
         std::string key = Advance().text;
         Advance();  // ':'
         SV_ASSIGN_OR_RETURN(ExprPtr val, ParseExpr());
-        pat.items.push_back(PatternItem{.key = std::move(key), .value = std::move(val)});
+        pat.items.push_back(PatternItem{
+            .key = key,
+            .key_expr = MakeExpr(IdentExpr{.name = key}, key_start),
+            .value = std::move(val),
+        });
       } else {
         SV_ASSIGN_OR_RETURN(ExprPtr first, ParseExpr());
         if (Match(TokenKind::kColon)) {
-          // Expression/index-keyed assignment pattern item (`1: 1`, `2+1: x`, §5.11).
+          // Expression/index-keyed assignment pattern item (`1: 1`, `pkg::E: x`, `2+1: x`, §5.11).
           SV_ASSIGN_OR_RETURN(ExprPtr val, ParseExpr());
           std::string kstr;
           if (const auto* il = std::get_if<IntLiteralExpr>(&first->node); il != nullptr) {
             kstr = il->raw;
+          } else if (const auto* id = std::get_if<IdentExpr>(&first->node); id != nullptr) {
+            kstr = id->package_scope.empty() ? id->name : (id->package_scope + "::" + id->name);
           }
-          pat.items.push_back(PatternItem{.key = std::move(kstr), .value = std::move(val)});
+          pat.items.push_back(PatternItem{
+              .key = std::move(kstr),
+              .key_expr = std::move(first),
+              .value = std::move(val),
+          });
         } else if (Match(TokenKind::kLBrace)) {
-          // Replicated assignment pattern `'{N{a, b}}` (§5.10 / §5.11).
+          // Replicated assignment pattern `'{N{a, b}}` (§5.10 / §5.11 / §10.9.1).
           ReplicateExpr rep;
           rep.count = std::move(first);
           if (!Check(TokenKind::kRBrace)) {
@@ -650,6 +661,7 @@ Result<AssignPatternExpr> Parser::ParseAssignPatternBody() {
                                            : MarkSpan();
           pat.items.push_back(PatternItem{
               .key = std::nullopt,
+              .is_replication = true,
               .value = MakeExpr(std::move(rep), rep_start),
           });
         } else {

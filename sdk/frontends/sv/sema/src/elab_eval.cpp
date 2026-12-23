@@ -53,31 +53,64 @@ std::vector<std::string> SuggestConstIdent(std::string_view needle, const ElabSc
   return DidYouMean(needle, cands);
 }
 
-Logic4 ExtractPackedBits(const Logic4& src, uint32_t lsb_offset, uint32_t width, bool is_signed) {
+Logic4 ExtractPackedBitsSigned(const Logic4& src, int64_t lsb_offset, uint32_t width,
+                               bool is_signed, bool oob) {
   const uint32_t w = std::max<uint32_t>(1u, width);
-  Logic4 out = Logic4::Zero(w, is_signed);
+  if (oob) {
+    return Logic4::AllX(w, is_signed);
+  }
+  Logic4 out(w, is_signed);
   for (uint32_t b = 0; b < w; ++b) {
-    const uint32_t idx = lsb_offset + b;
-    out.SetBit(b, idx < src.Width() ? src.Bit(idx) : Bit4::kZero);
+    const int64_t idx = lsb_offset + static_cast<int64_t>(b);
+    out.SetBit(b, (idx < 0 || std::cmp_greater_equal(idx, src.Width()))
+                      ? Bit4::kX
+                      : src.Bit(static_cast<uint32_t>(idx)));
   }
   return out;
 }
 
-std::optional<Logic4> TryEvalPackedStructMember(
-    const MemberExpr& me, const ElabScopeEnv& env,
+ResolvedType StructFieldAsResolvedType(const ResolvedStructField& sf) {
+  ResolvedType rt;
+  if (sf.is_real) {
+    rt.kind = BaseTypeKind::kReal;
+    rt.is_shortreal = sf.is_shortreal;
+  } else if (sf.is_string) {
+    rt.kind = BaseTypeKind::kString;
+  } else if (sf.is_void) {
+    rt.kind = BaseTypeKind::kVoid;
+  } else if (!sf.sub_fields.empty()) {
+    rt.kind = sf.is_union ? BaseTypeKind::kUnionPacked : BaseTypeKind::kStructPacked;
+  } else {
+    rt.kind = sf.four_state ? BaseTypeKind::kLogic : BaseTypeKind::kBit;
+  }
+  rt.width = sf.width;
+  rt.msb = !sf.packed_dims.empty() ? sf.packed_dims.front().first
+                                   : (sf.width > 0u ? static_cast<int32_t>(sf.width - 1u) : 0);
+  rt.lsb = !sf.packed_dims.empty() ? sf.packed_dims.front().second : 0;
+  rt.is_signed = sf.is_signed;
+  rt.is_packed = sf.is_packed;
+  rt.four_state = sf.four_state;
+  rt.is_union = sf.is_union;
+  rt.packed_elem_width = sf.packed_elem_width;
+  rt.packed_dims = sf.packed_dims;
+  rt.struct_fields = sf.sub_fields;
+  return rt;
+}
+
+std::optional<ResolvedType> TryLookupUnpackedElemPackedType(
+    const Expr& base_expr, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
-  std::vector<std::string_view> chain;
-  chain.push_back(me.member);
-  const Expr* cur = me.base.get();
+  const Expr* cur = &base_expr;
+  bool saw_index = false;
   while (cur != nullptr) {
-    if (const auto* inner = std::get_if<MemberExpr>(&cur->node); inner != nullptr) {
-      chain.push_back(inner->member);
-      cur = inner->base.get();
+    if (const auto* ix = std::get_if<IndexExpr>(&cur->node); ix != nullptr) {
+      saw_index = true;
+      cur = ix->base.get();
     } else {
       break;
     }
   }
-  if (cur == nullptr) {
+  if (!saw_index || cur == nullptr) {
     return std::nullopt;
   }
   const auto* id = std::get_if<IdentExpr>(&cur->node);
@@ -90,40 +123,42 @@ std::optional<Logic4> TryEvalPackedStructMember(
       lookup = &pit->second;
     }
   }
+  if (!lookup->aggregate_params.contains(id->name) && !lookup->array_params.contains(id->name)) {
+    return std::nullopt;
+  }
   const auto ptit = lookup->param_types.find(id->name);
   if (ptit == lookup->param_types.end() || !ptit->second.is_packed ||
       ptit->second.struct_fields.empty()) {
     return std::nullopt;
   }
-  const auto pit = lookup->params.find(id->name);
-  if (pit == lookup->params.end()) {
-    return std::nullopt;
-  }
-  const auto* lv = std::get_if<Logic4>(&pit->second);
-  if (lv == nullptr) {
-    return std::nullopt;
-  }
-  const std::vector<ResolvedStructField>* fields = &ptit->second.struct_fields;
-  const ResolvedStructField* matched = nullptr;
-  uint32_t total_lsb = 0u;
-  for (size_t i = chain.size(); i-- > 0;) {
-    matched = nullptr;
-    for (const ResolvedStructField& sf : *fields) {
-      if (sf.name == chain[i]) {
-        matched = &sf;
-        break;
-      }
+  return ptit->second;
+}
+
+uint32_t AggregateArrayRank(const AggregateConstValue& v) noexcept {
+  uint32_t rank = 0;
+  const AggregateConstValue* cur = &v;
+  while (const auto* arr = cur->AsArray()) {
+    ++rank;
+    if (arr->elements.empty()) {
+      break;
     }
-    if (matched == nullptr) {
-      return std::nullopt;
+    cur = &arr->elements.front();
+  }
+  return rank;
+}
+
+AggregateConstValue CoerceConcatScalar(AggregateConstValue val, const ResolvedType* rt) {
+  if (rt == nullptr || !val.IsScalar()) {
+    return val;
+  }
+  if (auto* lv = val.AsLogic(); lv != nullptr && rt->width > 0u) {
+    Logic4 sized = lv->Resize(rt->width, lv->IsSigned()).Resize(rt->width, rt->is_signed);
+    if (!rt->four_state) {
+      sized = sized.ToTwoState();
     }
-    total_lsb += matched->lsb_offset;
-    fields = &matched->sub_fields;
+    return AggregateConstValue::MakeLogic(std::move(sized));
   }
-  if (matched == nullptr) {
-    return std::nullopt;
-  }
-  return ExtractPackedBits(*lv, total_lsb, matched->width, matched->is_signed);
+  return val;
 }
 
 void AssignAssocKeyVar(const Expr& arg_expr, const std::string& key_str,
@@ -812,6 +847,12 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               Error::Make(ErrorCode::kElaboration,
                           "array/map index expression evaluated to a non-scalar aggregate", e.loc));
         } else if constexpr (std::is_same_v<T, SliceExpr>) {
+          if (auto pslice =
+                  TryResolvePackedSlice(e, env, pkg_envs, /*require_value=*/true, mut_env);
+              pslice.has_value() && pslice->value != nullptr) {
+            return ConstValue{ExtractPackedBitsSigned(
+                *pslice->value, pslice->bit_lsb, pslice->width, pslice->is_signed, pslice->oob)};
+          }
           SV_ASSIGN_OR_RETURN(Logic4 base,
                               ExpectLogicConst(EvalElabConst(*node.base, env, pkg_envs), e.loc));
           int64_t lsb = 0;
@@ -1363,6 +1404,7 @@ Result<ResolvedType> ResolveStructOrUnionElab(
           .is_union = ft.is_union,
           .tag_index = 0,
           .packed_elem_width = ft.packed_elem_width,
+          .packed_dims = ft.packed_dims,
           .sub_fields = ft.struct_fields,
           .unpacked_dims = std::move(field_udims[i]),
           .default_init = dt.struct_fields[i].default_init.get(),
@@ -1406,6 +1448,7 @@ Result<ResolvedType> ResolveStructOrUnionElab(
           .is_union = ft.is_union,
           .tag_index = static_cast<uint32_t>(i),
           .packed_elem_width = ft.packed_elem_width,
+          .packed_dims = ft.packed_dims,
           .sub_fields = ft.struct_fields,
           .unpacked_dims = std::move(field_udims[i]),
           .default_init = dt.struct_fields[i].default_init.get(),
@@ -1435,6 +1478,7 @@ Result<ResolvedType> ResolveStructOrUnionElab(
         .is_union = ft.is_union,
         .tag_index = 0,
         .packed_elem_width = ft.packed_elem_width,
+        .packed_dims = ft.packed_dims,
         .sub_fields = ft.struct_fields,
         .unpacked_dims = std::move(field_udims[i]),
         .default_init = dt.struct_fields[i].default_init.get(),
@@ -1602,6 +1646,8 @@ Result<ResolvedType> ResolveDataTypeElab(
     int32_t first_msb = 0;
     int32_t first_lsb = 0;
     uint32_t first_span = 1;
+    std::vector<std::pair<int32_t, int32_t>> new_packed_dims;
+    new_packed_dims.reserve(dt.packed_dims.size() + rt.packed_dims.size());
     for (size_t i = 0; i < dt.packed_dims.size(); ++i) {
       const RangeDim& d = dt.packed_dims[i];
       if (d.kind == RangeDim::Kind::kRange && d.msb != nullptr && d.lsb != nullptr) {
@@ -1614,7 +1660,7 @@ Result<ResolvedType> ResolveDataTypeElab(
         }
         const uint32_t span = *span_opt;
         packed_mult *= span;
-        rt.packed_dims.emplace_back(static_cast<int32_t>(hi), static_cast<int32_t>(lo));
+        new_packed_dims.emplace_back(static_cast<int32_t>(hi), static_cast<int32_t>(lo));
         if (i == 0) {
           first_msb = static_cast<int32_t>(hi);
           first_lsb = static_cast<int32_t>(lo);
@@ -1624,7 +1670,7 @@ Result<ResolvedType> ResolveDataTypeElab(
         SV_ASSIGN_OR_RETURN(const int64_t sz, EvalElabConstI64(*d.msb, env, pkg_envs));
         const auto span = static_cast<uint32_t>(std::max<int64_t>(1, sz));
         packed_mult *= span;
-        rt.packed_dims.emplace_back(static_cast<int32_t>(span - 1), 0);
+        new_packed_dims.emplace_back(static_cast<int32_t>(span - 1), 0);
         if (i == 0) {
           first_msb = static_cast<int32_t>(span - 1);
           first_lsb = 0;
@@ -1632,8 +1678,12 @@ Result<ResolvedType> ResolveDataTypeElab(
         }
       }
     }
+    for (const auto& existing : rt.packed_dims) {
+      new_packed_dims.push_back(existing);
+    }
+    rt.packed_dims = std::move(new_packed_dims);
     rt.width = std::max<uint32_t>(1u, packed_mult);
-    const bool multi_packed = (dt.packed_dims.size() >= 2) || (base_w > 1u);
+    const bool multi_packed = (rt.packed_dims.size() >= 2) || (base_w > 1u);
     rt.msb = multi_packed ? static_cast<int32_t>(rt.width - 1) : first_msb;
     rt.lsb = multi_packed ? 0 : first_lsb;
     if (multi_packed && first_span > 0) {
@@ -1646,29 +1696,7 @@ Result<ResolvedType> ResolveDataTypeElab(
 namespace {
 
 ResolvedType FieldToResolvedType(const ResolvedStructField& sf) {
-  ResolvedType rt;
-  if (sf.is_real) {
-    rt.kind = BaseTypeKind::kReal;
-    rt.is_shortreal = sf.is_shortreal;
-  } else if (sf.is_string) {
-    rt.kind = BaseTypeKind::kString;
-  } else if (sf.is_void) {
-    rt.kind = BaseTypeKind::kVoid;
-  } else if (!sf.sub_fields.empty()) {
-    rt.kind = sf.is_union ? BaseTypeKind::kUnionPacked : BaseTypeKind::kStructPacked;
-  } else {
-    rt.kind = sf.four_state ? BaseTypeKind::kLogic : BaseTypeKind::kBit;
-  }
-  rt.width = sf.width;
-  rt.msb = sf.width > 0u ? static_cast<int32_t>(sf.width - 1u) : 0;
-  rt.lsb = 0;
-  rt.is_signed = sf.is_signed;
-  rt.is_packed = sf.is_packed;
-  rt.four_state = sf.four_state;
-  rt.is_union = sf.is_union;
-  rt.packed_elem_width = sf.packed_elem_width;
-  rt.struct_fields = sf.sub_fields;
-  return rt;
+  return StructFieldAsResolvedType(sf);
 }
 
 AggregateConstValue MakeDefaultForDims(
@@ -1746,6 +1774,259 @@ AggregateConstValue MakeDefaultAggregateValue(
     const ResolvedType& rt, const std::vector<ResolvedUnpackedDim>& dims, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
   return MakeDefaultForDims(rt, dims, 0u, env, pkg_envs);
+}
+
+std::optional<PackedSliceRef> TryResolvePackedSlice(
+    const Expr& e, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, bool require_value,
+    ElabScopeEnv* mut_env) {
+  if (const auto* id = std::get_if<IdentExpr>(&e.node); id != nullptr) {
+    const ElabScopeEnv* lookup = &env;
+    if (!id->package_scope.empty()) {
+      const auto pit = pkg_envs.find(id->package_scope);
+      if (pit == pkg_envs.end()) {
+        return std::nullopt;
+      }
+      lookup = &pit->second;
+    }
+    if (lookup->aggregate_params.contains(id->name) || lookup->array_params.contains(id->name)) {
+      return std::nullopt;
+    }
+    const Logic4* lv = nullptr;
+    if (const auto pit = lookup->params.find(id->name); pit != lookup->params.end()) {
+      lv = std::get_if<Logic4>(&pit->second);
+    }
+    if (require_value && lv == nullptr) {
+      return std::nullopt;
+    }
+    PackedSliceRef out;
+    out.root_name = id->name;
+    out.root_pkg = id->package_scope;
+    out.value = lv;
+    out.bit_lsb = 0;
+    if (const auto ptit = lookup->param_types.find(id->name); ptit != lookup->param_types.end()) {
+      if (!ptit->second.is_packed) {
+        return std::nullopt;
+      }
+      out.sub_type = ptit->second;
+      out.width = std::max<uint32_t>(1u, out.sub_type.width);
+      out.is_signed = out.sub_type.is_signed;
+      if (out.sub_type.packed_dims.empty() && out.sub_type.struct_fields.empty() &&
+          out.width > 1u) {
+        out.sub_type.packed_dims.emplace_back(out.sub_type.msb, out.sub_type.lsb);
+      }
+      return out;
+    }
+    if (lv != nullptr) {
+      out.width = std::max<uint32_t>(1u, lv->Width());
+      out.is_signed = lv->IsSigned();
+      out.sub_type.kind = BaseTypeKind::kLogic;
+      out.sub_type.width = out.width;
+      out.sub_type.msb = static_cast<int32_t>(out.width - 1u);
+      out.sub_type.lsb = 0;
+      out.sub_type.is_signed = out.is_signed;
+      out.sub_type.is_packed = true;
+      if (out.width > 1u) {
+        out.sub_type.packed_dims.emplace_back(out.sub_type.msb, out.sub_type.lsb);
+      }
+      return out;
+    }
+    return std::nullopt;
+  }
+
+  if (const auto* mem = std::get_if<MemberExpr>(&e.node); mem != nullptr && mem->base != nullptr) {
+    auto base_opt = TryResolvePackedSlice(*mem->base, env, pkg_envs, require_value, mut_env);
+    if (!base_opt.has_value()) {
+      return std::nullopt;
+    }
+    PackedSliceRef cur = std::move(*base_opt);
+    if (!cur.sub_type.is_packed || cur.sub_type.struct_fields.empty() ||
+        !cur.sub_type.packed_dims.empty()) {
+      return std::nullopt;
+    }
+    const ResolvedStructField* matched = nullptr;
+    for (const ResolvedStructField& sf : cur.sub_type.struct_fields) {
+      if (sf.name == mem->member) {
+        matched = &sf;
+        break;
+      }
+    }
+    if (matched == nullptr) {
+      return std::nullopt;
+    }
+    cur.bit_lsb += static_cast<int64_t>(matched->lsb_offset);
+    cur.width = std::max<uint32_t>(1u, matched->width);
+    cur.is_signed = matched->is_signed;
+    cur.sub_type = StructFieldAsResolvedType(*matched);
+    if (cur.sub_type.packed_dims.empty() && cur.sub_type.struct_fields.empty() && cur.width > 1u) {
+      cur.sub_type.packed_dims.emplace_back(cur.sub_type.msb, cur.sub_type.lsb);
+    }
+    return cur;
+  }
+
+  if (const auto* ix = std::get_if<IndexExpr>(&e.node);
+      ix != nullptr && ix->base != nullptr && ix->index != nullptr) {
+    auto base_opt = TryResolvePackedSlice(*ix->base, env, pkg_envs, require_value, mut_env);
+    if (!base_opt.has_value()) {
+      return std::nullopt;
+    }
+    PackedSliceRef cur = std::move(*base_opt);
+    int64_t idx = 0;
+    bool idx_known = true;
+    if (require_value) {
+      auto iv = EvalElabConst(*ix->index, env, pkg_envs, std::nullopt, std::nullopt, mut_env);
+      if (!iv.has_value()) {
+        return std::nullopt;
+      }
+      const auto* ilv = std::get_if<Logic4>(&(*iv));
+      if (ilv == nullptr) {
+        return std::nullopt;
+      }
+      if (!ilv->IsKnown()) {
+        cur.oob = true;
+        idx_known = false;
+      } else {
+        const auto wide = ilv->Resize(64, ilv->IsSigned()).ToU64();
+        if (!wide.has_value()) {
+          cur.oob = true;
+          idx_known = false;
+        } else {
+          idx = static_cast<int64_t>(*wide);
+        }
+      }
+    }
+
+    if (!cur.sub_type.packed_dims.empty()) {
+      const auto [d_msb, d_lsb] = cur.sub_type.packed_dims.front();
+      const uint32_t span = std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(d_msb, d_lsb));
+      const uint32_t elem_w = std::max<uint32_t>(1u, cur.width / span);
+      if (require_value && idx_known) {
+        int64_t elem_pos = 0;
+        if (d_msb >= d_lsb) {
+          if (idx < d_lsb || idx > d_msb) {
+            cur.oob = true;
+          } else {
+            elem_pos = idx - static_cast<int64_t>(d_lsb);
+          }
+        } else {
+          if (idx < d_msb || idx > d_lsb) {
+            cur.oob = true;
+          } else {
+            elem_pos = static_cast<int64_t>(d_lsb) - idx;
+          }
+        }
+        cur.bit_lsb += elem_pos * static_cast<int64_t>(elem_w);
+      }
+      cur.sub_type.packed_dims.erase(cur.sub_type.packed_dims.begin());
+      cur.width = elem_w;
+      cur.is_signed = false;
+      cur.sub_type.width = elem_w;
+      cur.sub_type.is_signed = false;
+      if (!cur.sub_type.packed_dims.empty()) {
+        const auto [n_msb, n_lsb] = cur.sub_type.packed_dims.front();
+        const uint32_t n_span = std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(n_msb, n_lsb));
+        cur.sub_type.msb = n_msb;
+        cur.sub_type.lsb = n_lsb;
+        cur.sub_type.packed_elem_width =
+            (cur.sub_type.packed_dims.size() > 1u || !cur.sub_type.struct_fields.empty())
+                ? std::max<uint32_t>(1u, elem_w / n_span)
+                : 0u;
+      } else {
+        cur.sub_type.msb = static_cast<int32_t>(elem_w - 1u);
+        cur.sub_type.lsb = 0;
+        cur.sub_type.packed_elem_width = 0u;
+      }
+      return cur;
+    }
+
+    // Indexing individual bit of a packed struct or 1-bit scalar.
+    if (require_value && idx_known) {
+      if (idx < 0 || std::cmp_greater_equal(idx, cur.width)) {
+        cur.oob = true;
+      } else {
+        cur.bit_lsb += idx;
+      }
+    }
+    cur.width = 1u;
+    cur.is_signed = false;
+    cur.sub_type.width = 1u;
+    cur.sub_type.msb = 0;
+    cur.sub_type.lsb = 0;
+    cur.sub_type.is_signed = false;
+    cur.sub_type.packed_elem_width = 0u;
+    cur.sub_type.struct_fields.clear();
+    return cur;
+  }
+
+  if (const auto* sl = std::get_if<SliceExpr>(&e.node);
+      sl != nullptr && sl->base != nullptr && sl->lhs != nullptr && sl->rhs != nullptr) {
+    auto base_opt = TryResolvePackedSlice(*sl->base, env, pkg_envs, require_value, mut_env);
+    if (!base_opt.has_value()) {
+      return std::nullopt;
+    }
+    PackedSliceRef cur = std::move(*base_opt);
+    const auto lhs_r = EvalElabConstI64(*sl->lhs, env, pkg_envs);
+    const auto rhs_r = EvalElabConstI64(*sl->rhs, env, pkg_envs);
+    if (!lhs_r.has_value() || !rhs_r.has_value()) {
+      return std::nullopt;
+    }
+    int32_t d_msb = static_cast<int32_t>(cur.width - 1u);
+    int32_t d_lsb = 0;
+    uint32_t elem_w = 1u;
+    if (!cur.sub_type.packed_dims.empty()) {
+      d_msb = cur.sub_type.packed_dims.front().first;
+      d_lsb = cur.sub_type.packed_dims.front().second;
+      const uint32_t span = std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(d_msb, d_lsb));
+      elem_w = std::max<uint32_t>(1u, cur.width / span);
+    }
+    const bool ascending = (d_msb < d_lsb);
+    int64_t low_elem_pos = 0;
+    uint32_t elem_cnt = 1u;
+    if (sl->kind == SliceKind::kConstRange) {
+      const auto span_opt = sv::base::CheckedRangeSpan(*lhs_r, *rhs_r);
+      if (!span_opt.has_value()) {
+        return std::nullopt;
+      }
+      elem_cnt = *span_opt;
+      if (!ascending) {
+        low_elem_pos = std::min(*lhs_r, *rhs_r) - static_cast<int64_t>(d_lsb);
+      } else {
+        low_elem_pos = static_cast<int64_t>(d_lsb) - std::max(*lhs_r, *rhs_r);
+      }
+    } else if (sl->kind == SliceKind::kIndexedPlus) {
+      elem_cnt = static_cast<uint32_t>(std::max<int64_t>(1, *rhs_r));
+      if (!ascending) {
+        low_elem_pos = *lhs_r - static_cast<int64_t>(d_lsb);
+      } else {
+        low_elem_pos = static_cast<int64_t>(d_lsb) - (*lhs_r + static_cast<int64_t>(elem_cnt) - 1);
+      }
+    } else {
+      elem_cnt = static_cast<uint32_t>(std::max<int64_t>(1, *rhs_r));
+      if (!ascending) {
+        low_elem_pos = (*lhs_r - static_cast<int64_t>(elem_cnt) + 1) - static_cast<int64_t>(d_lsb);
+      } else {
+        low_elem_pos = static_cast<int64_t>(d_lsb) - *lhs_r;
+      }
+    }
+    const uint32_t slice_w = std::max<uint32_t>(1u, elem_cnt * elem_w);
+    cur.bit_lsb += low_elem_pos * static_cast<int64_t>(elem_w);
+    cur.width = slice_w;
+    cur.is_signed = false;
+    cur.sub_type.width = slice_w;
+    cur.sub_type.is_signed = false;
+    if (!cur.sub_type.packed_dims.empty()) {
+      cur.sub_type.packed_dims.front() = {static_cast<int32_t>(elem_cnt - 1u), 0};
+      cur.sub_type.packed_elem_width = (elem_w > 1u) ? elem_w : 0u;
+    } else {
+      cur.sub_type.struct_fields.clear();
+      cur.sub_type.packed_elem_width = 0u;
+    }
+    cur.sub_type.msb = static_cast<int32_t>(slice_w - 1u);
+    cur.sub_type.lsb = 0;
+    return cur;
+  }
+
+  return std::nullopt;
 }
 
 Result<AggregateConstValue*> ResolveAggregateLvalueElab(
@@ -1896,9 +2177,11 @@ Result<AggregateConstValue> EvalElabAggregateConst(
           return EvalElabAggregateAssignPattern(node, target_type, target_dims, env, pkg_envs,
                                                 e.loc, mut_env);
         } else if constexpr (std::is_same_v<T, MemberExpr>) {
-          if (auto packed_fld = TryEvalPackedStructMember(node, env, pkg_envs);
-              packed_fld.has_value()) {
-            return AggregateConstValue::MakeLogic(std::move(*packed_fld));
+          if (auto pslice =
+                  TryResolvePackedSlice(e, env, pkg_envs, /*require_value=*/true, mut_env);
+              pslice.has_value() && pslice->value != nullptr) {
+            return AggregateConstValue::MakeLogic(ExtractPackedBitsSigned(
+                *pslice->value, pslice->bit_lsb, pslice->width, pslice->is_signed, pslice->oob));
           }
           if (node.base == nullptr) {
             return std::unexpected(
@@ -1910,6 +2193,18 @@ Result<AggregateConstValue> EvalElabAggregateConst(
           if (const AggregateConstValue* fld = LookupAggregateField(base, node.member);
               fld != nullptr) {
             return *fld;
+          }
+          // Unpacked array of packed structs (`cmd_t arr[N]; arr[i].field`).
+          if (const auto* blv = base.AsLogic(); blv != nullptr) {
+            if (auto elem_rt = TryLookupUnpackedElemPackedType(*node.base, env, pkg_envs);
+                elem_rt.has_value()) {
+              for (const ResolvedStructField& sf : elem_rt->struct_fields) {
+                if (sf.name == node.member) {
+                  return AggregateConstValue::MakeLogic(ExtractPackedBitsSigned(
+                      *blv, static_cast<int64_t>(sf.lsb_offset), sf.width, sf.is_signed, false));
+                }
+              }
+            }
           }
           if ((node.member == "size" || node.member == "num") &&
               (base.IsArray() || base.IsAssoc())) {
@@ -1927,6 +2222,12 @@ Result<AggregateConstValue> EvalElabAggregateConst(
           if (node.base == nullptr || node.index == nullptr) {
             return std::unexpected(
                 Error::Make(ErrorCode::kElaboration, "malformed constant index expression", e.loc));
+          }
+          if (auto pslice =
+                  TryResolvePackedSlice(e, env, pkg_envs, /*require_value=*/true, mut_env);
+              pslice.has_value() && pslice->value != nullptr) {
+            return AggregateConstValue::MakeLogic(ExtractPackedBitsSigned(
+                *pslice->value, pslice->bit_lsb, pslice->width, pslice->is_signed, pslice->oob));
           }
           SV_ASSIGN_OR_RETURN(
               AggregateConstValue base,
@@ -1988,6 +2289,12 @@ Result<AggregateConstValue> EvalElabAggregateConst(
           if (node.base == nullptr || node.lhs == nullptr || node.rhs == nullptr) {
             return std::unexpected(
                 Error::Make(ErrorCode::kElaboration, "malformed constant slice expression", e.loc));
+          }
+          if (auto pslice =
+                  TryResolvePackedSlice(e, env, pkg_envs, /*require_value=*/true, mut_env);
+              pslice.has_value() && pslice->value != nullptr) {
+            return AggregateConstValue::MakeLogic(ExtractPackedBitsSigned(
+                *pslice->value, pslice->bit_lsb, pslice->width, pslice->is_signed, pslice->oob));
           }
           SV_ASSIGN_OR_RETURN(
               AggregateConstValue base,
@@ -2053,6 +2360,68 @@ Result<AggregateConstValue> EvalElabAggregateConst(
           if (c.IsTrue() || c.IsKnown()) {
             return EvalElabAggregateConst(c.IsTrue() ? *node.then_expr : *node.else_expr, env,
                                           pkg_envs, target_type, target_dims, mut_env);
+          }
+          SV_ASSIGN_OR_RETURN(ConstValue cv,
+                              EvalElabConst(e, env, pkg_envs, std::nullopt, std::nullopt, mut_env));
+          return FromConstValue(std::move(cv));
+        } else if constexpr (std::is_same_v<T, ConcatExpr>) {
+          // IEEE 1800-2023 §10.10: unpacked array concatenation (`{T8, T4}`, `{T8, elem}`) when
+          // targeting an unpacked array/queue/dynamic array or when any operand is an unpacked
+          // array; otherwise fall back to packed bit concatenation.
+          const bool unpacked_target = (target_dims != nullptr && !target_dims->empty());
+          std::vector<AggregateConstValue> evaluated;
+          evaluated.reserve(node.elements.size());
+          bool any_array = false;
+          uint32_t max_rank = 0;
+          for (const ExprPtr& el : node.elements) {
+            if (el == nullptr) {
+              continue;
+            }
+            SV_ASSIGN_OR_RETURN(
+                AggregateConstValue ev,
+                EvalElabAggregateConst(*el, env, pkg_envs, nullptr, nullptr, mut_env));
+            const uint32_t rk = AggregateArrayRank(ev);
+            if (rk > 0u) {
+              any_array = true;
+              max_rank = std::max(max_rank, rk);
+            }
+            evaluated.push_back(std::move(ev));
+          }
+          if (unpacked_target || any_array) {
+            ArrayValue out;
+            const uint32_t target_rank = unpacked_target
+                                             ? static_cast<uint32_t>(target_dims->size())
+                                             : std::max<uint32_t>(1u, max_rank);
+            const bool leaf_scalar = (!unpacked_target || target_dims->size() == 1u);
+            if (unpacked_target) {
+              const ResolvedUnpackedDim& d0 = (*target_dims)[0];
+              out.is_queue = (d0.kind == RangeDim::Kind::kQueue);
+              out.is_dynamic = (d0.kind == RangeDim::Kind::kDynamic);
+              out.left_bound = (out.is_queue || out.is_dynamic) ? 0 : d0.left;
+              out.right_bound =
+                  (out.is_queue || out.is_dynamic) ? -1 : (d0.count > 0u ? d0.right : -1);
+            } else {
+              out.left_bound = 0;
+            }
+            for (AggregateConstValue& ev : evaluated) {
+              const uint32_t rk = AggregateArrayRank(ev);
+              if (ev.IsArray() && rk == target_rank) {
+                for (AggregateConstValue& sub : ev.AsArray()->elements) {
+                  out.elements.push_back(leaf_scalar
+                                             ? CoerceConcatScalar(std::move(sub), target_type)
+                                             : std::move(sub));
+                }
+              } else {
+                out.elements.push_back(leaf_scalar ? CoerceConcatScalar(std::move(ev), target_type)
+                                                   : std::move(ev));
+              }
+            }
+            if (!unpacked_target || out.is_queue || out.is_dynamic || out.right_bound < 0) {
+              out.left_bound = 0;
+              out.right_bound =
+                  out.elements.empty() ? -1 : static_cast<int32_t>(out.elements.size()) - 1;
+            }
+            return AggregateConstValue::MakeArray(std::move(out));
           }
           SV_ASSIGN_OR_RETURN(ConstValue cv,
                               EvalElabConst(e, env, pkg_envs, std::nullopt, std::nullopt, mut_env));

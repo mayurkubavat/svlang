@@ -83,6 +83,11 @@ void HashStructField(uint64_t& seed, const ResolvedStructField& sf) noexcept {
   HashMixU64(seed, flags);
   HashMixU64(seed, static_cast<uint64_t>(sf.tag_index));
   HashMixU64(seed, static_cast<uint64_t>(sf.packed_elem_width));
+  HashMixU64(seed, static_cast<uint64_t>(sf.packed_dims.size()));
+  for (const auto& [hi, lo] : sf.packed_dims) {
+    HashMixU64(seed, (static_cast<uint64_t>(static_cast<uint32_t>(hi)) << 32u) |
+                         static_cast<uint64_t>(static_cast<uint32_t>(lo)));
+  }
   HashMixU64(seed, static_cast<uint64_t>(sf.sub_fields.size()));
   for (const ResolvedStructField& sub : sf.sub_fields) {
     HashStructField(seed, sub);
@@ -165,7 +170,8 @@ void HashResolvedType(uint64_t& seed, const ResolvedType& rt) noexcept {
       a.is_signed != b.is_signed || a.is_packed != b.is_packed || a.four_state != b.four_state ||
       a.is_real != b.is_real || a.is_shortreal != b.is_shortreal || a.is_string != b.is_string ||
       a.is_void != b.is_void || a.is_union != b.is_union || a.tag_index != b.tag_index ||
-      a.packed_elem_width != b.packed_elem_width || a.sub_fields.size() != b.sub_fields.size() ||
+      a.packed_elem_width != b.packed_elem_width || a.packed_dims != b.packed_dims ||
+      a.sub_fields.size() != b.sub_fields.size() ||
       a.unpacked_dims.size() != b.unpacked_dims.size()) {
     return false;
   }

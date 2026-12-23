@@ -363,7 +363,10 @@ using namespace sv::syntax;
           out.size_expr = CloneExpr(n.size_expr.get());
           out.items.reserve(n.items.size());
           for (const PatternItem& pi : n.items) {
-            out.items.push_back(PatternItem{.key = pi.key, .value = CloneExpr(pi.value.get())});
+            out.items.push_back(PatternItem{.key = pi.key,
+                                            .key_expr = CloneExpr(pi.key_expr.get()),
+                                            .is_replication = pi.is_replication,
+                                            .value = CloneExpr(pi.value.get())});
           }
           return out;
         } else if constexpr (std::is_same_v<T, UnaryExpr>) {

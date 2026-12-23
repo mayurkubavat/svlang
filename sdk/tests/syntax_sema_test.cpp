@@ -3334,6 +3334,180 @@ endmodule
   }
 }
 
+void TestConstEvalAggregateAndPackedHardening() {
+  const std::string src = R"sv(
+package const_hardening_pkg;
+  localparam int SZW = 9;
+  // 1. Packed replication `{SZW{1'b1}}` inside an unpacked array assignment pattern
+  //    must produce 10 elements of width SZW (not 90 flattened elements).
+  localparam logic [SZW-1:0] PACKED_REP_ARR [0:9] = '{
+    {SZW{1'b1}}, {SZW{1'b0}}, {SZW{1'b1}}, {SZW{1'b0}}, {SZW{1'b1}},
+    {SZW{1'b0}}, {SZW{1'b1}}, {SZW{1'b0}}, {SZW{1'b1}}, {SZW{1'b0}}
+  };
+  // Pattern replication wrapping a packed replication must still expand outer count = 10.
+  localparam logic [SZW-1:0] NESTED_REP_ARR [0:9] = '{10{{SZW{1'b1}}}};
+
+  // 2. Indexing a packed array of structs (and unpacked array of packed structs) inside a
+  //    constant function.
+  typedef struct packed {
+    logic       vld;
+    logic [3:0] id;
+  } entry_t;
+
+  function automatic int select_first_valid(input entry_t [3:0] tbl);
+    for (int i = 0; i < 4; i = i + 1) begin
+      if (tbl[i].vld) begin
+        return int'(tbl[i].id);
+      end
+    end
+    return -1;
+  endfunction
+
+  localparam entry_t [3:0] PACKED_TBL = '{
+    '{vld: 1'b1, id: 4'd13},
+    '{vld: 1'b1, id: 4'd7},
+    '{vld: 1'b0, id: 4'd5},
+    '{vld: 1'b0, id: 4'd2}
+  };
+  localparam int FIRST_VLD_ID = select_first_valid(PACKED_TBL);
+
+  localparam entry_t UNPACKED_TBL [0:1] = '{
+    '{vld: 1'b0, id: 4'd1},
+    '{vld: 1'b1, id: 4'd11}
+  };
+  localparam int UNPACKED_ELEM1_VLD = UNPACKED_TBL[1].vld;
+  localparam int UNPACKED_ELEM1_ID  = UNPACKED_TBL[1].id;
+
+  // 3. Indexed assignment to a multi-dim packed-array function return variable.
+  function automatic logic [3:0][7:0] build_rep_mask(input int seed);
+    for (int g = 0; g < 4; g = g + 1) begin
+      build_rep_mask[g] = 8'(seed + g * 16);
+    end
+    build_rep_mask[2][3:0] = 4'hA;
+  endfunction
+
+  localparam logic [3:0][7:0] REP_MASK = build_rep_mask(1);
+  localparam logic [7:0] REP_MASK_0 = REP_MASK[0];
+  localparam logic [7:0] REP_MASK_2 = REP_MASK[2];
+  localparam logic [7:0] REP_MASK_3 = REP_MASK[3];
+
+  // 4. Enum constant keys (unqualified & package-qualified) in keyed unpacked array patterns.
+  typedef enum int {
+    MODE_A = 0,
+    MODE_B = 1,
+    MODE_C = 2,
+    MODE_D = 3
+  } mode_e;
+
+  localparam int MODE_LUT [0:3] = '{
+    MODE_A: 10,
+    MODE_C: 30,
+    default: 99
+  };
+  localparam int MODE_FULL [0:3] = '{
+    MODE_D: 44,
+    MODE_B: 22,
+    MODE_A: 11,
+    MODE_C: 33
+  };
+
+  // 5. Unpacked array concatenation `{T8, T4}` of localparam arrays (IEEE §10.10).
+  localparam logic [7:0] T8 [0:7] = '{8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, 8'h07, 8'h08};
+  localparam logic [7:0] T4 [0:3] = '{8'h11, 8'h12, 8'h13, 8'h14};
+  localparam logic [7:0] T12 [0:11] = {T8, T4};
+  localparam logic [7:0] T9 [0:8] = {T8, 8'hEE};
+endpackage
+
+module const_hardening_top;
+  import const_hardening_pkg::*;
+
+  localparam int PKG_KEY_LUT [0:3] = '{
+    const_hardening_pkg::MODE_B: 55,
+    const_hardening_pkg::MODE_D: 77,
+    default: 5
+  };
+
+  localparam int CHECK_REP0      = PACKED_REP_ARR[0];
+  localparam int CHECK_REP1      = PACKED_REP_ARR[1];
+  localparam int CHECK_NESTED9   = NESTED_REP_ARR[9];
+  localparam int CHECK_VLD_ID    = FIRST_VLD_ID;
+  localparam int CHECK_UVLD      = UNPACKED_ELEM1_VLD;
+  localparam int CHECK_UID       = UNPACKED_ELEM1_ID;
+  localparam int CHECK_MASK0     = REP_MASK_0;
+  localparam int CHECK_MASK2     = REP_MASK_2;
+  localparam int CHECK_MASK3     = REP_MASK_3;
+  localparam int CHECK_LUT0      = MODE_LUT[MODE_A];
+  localparam int CHECK_LUT1      = MODE_LUT[MODE_B];
+  localparam int CHECK_LUT2      = MODE_LUT[MODE_C];
+  localparam int CHECK_FULL3     = MODE_FULL[MODE_D];
+  localparam int CHECK_PKGLUT1   = PKG_KEY_LUT[1];
+  localparam int CHECK_PKGLUT3   = PKG_KEY_LUT[3];
+  localparam int CHECK_PKGLUT0   = PKG_KEY_LUT[0];
+  localparam int CHECK_T12_0     = T12[0];
+  localparam int CHECK_T12_8     = T12[8];
+  localparam int CHECK_T12_11    = T12[11];
+  localparam int CHECK_T9_8      = T9[8];
+endmodule
+)sv";
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "const_hardening.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "const_hardening_top";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value() || elab->roots.empty()) {
+    for (const auto& d : diags.Diagnostics()) {
+      std::fprintf(stderr, "const_hardening diag: %s\n", d.message.c_str());
+    }
+    return;
+  }
+  const auto& params = elab->roots[0].params;
+  auto expect_param = [&](const char* name, uint64_t expected) {
+    const auto it = params.find(name);
+    EXPECT_TRUE(it != params.end());
+    if (it == params.end()) {
+      return;
+    }
+    const auto* lv = std::get_if<sv::Logic4>(&it->second);
+    EXPECT_TRUE(lv != nullptr);
+    if (lv == nullptr) {
+      return;
+    }
+    const auto u = lv->ToU64();
+    EXPECT_TRUE(u.has_value() && *u == expected);
+  };
+
+  expect_param("CHECK_REP0", 0x1FFu);
+  expect_param("CHECK_REP1", 0u);
+  expect_param("CHECK_NESTED9", 0x1FFu);
+  expect_param("CHECK_VLD_ID", 7u);
+  expect_param("CHECK_UVLD", 1u);
+  expect_param("CHECK_UID", 11u);
+  expect_param("CHECK_MASK0", 0x01u);
+  expect_param("CHECK_MASK2", 0x2Au);
+  expect_param("CHECK_MASK3", 0x31u);
+  expect_param("CHECK_LUT0", 10u);
+  expect_param("CHECK_LUT1", 99u);
+  expect_param("CHECK_LUT2", 30u);
+  expect_param("CHECK_FULL3", 44u);
+  expect_param("CHECK_PKGLUT1", 55u);
+  expect_param("CHECK_PKGLUT3", 77u);
+  expect_param("CHECK_PKGLUT0", 5u);
+  expect_param("CHECK_T12_0", 0x01u);
+  expect_param("CHECK_T12_8", 0x11u);
+  expect_param("CHECK_T12_11", 0x14u);
+  expect_param("CHECK_T9_8", 0xEEu);
+}
+
 }  // namespace
 
 int main() {
@@ -3366,6 +3540,7 @@ int main() {
   TestConfigDefparamAndSemanticWarnings();
   TestWaitOrderAndDelayedTriggerAst();
   TestExplicitMultiTopElaboration();
+  TestConstEvalAggregateAndPackedHardening();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

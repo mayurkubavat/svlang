@@ -59,13 +59,15 @@ ResolvedType StructFieldToType(const ResolvedStructField& sf) {
     rt.kind = sf.four_state ? BaseTypeKind::kLogic : BaseTypeKind::kBit;
   }
   rt.width = sf.width;
-  rt.msb = sf.width > 0u ? static_cast<int32_t>(sf.width - 1u) : 0;
-  rt.lsb = 0;
+  rt.msb = !sf.packed_dims.empty() ? sf.packed_dims.front().first
+                                   : (sf.width > 0u ? static_cast<int32_t>(sf.width - 1u) : 0);
+  rt.lsb = !sf.packed_dims.empty() ? sf.packed_dims.front().second : 0;
   rt.is_signed = sf.is_signed;
   rt.is_packed = sf.is_packed;
   rt.four_state = sf.four_state;
   rt.is_union = sf.is_union;
   rt.packed_elem_width = sf.packed_elem_width;
+  rt.packed_dims = sf.packed_dims;
   rt.struct_fields = sf.sub_fields;
   return rt;
 }
@@ -186,6 +188,55 @@ bool TryParseIntKey(std::string_view key, int64_t& out) noexcept {
   return false;
 }
 
+bool TryEvalPatternIndexKey(const PatternItem& item, const ElabScopeEnv& env,
+                            const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
+                            int64_t& out) {
+  if (item.key.has_value() && TryParseIntKey(*item.key, out)) {
+    return true;
+  }
+  if (item.key_expr != nullptr) {
+    if (auto iv = EvalElabConstI64(*item.key_expr, env, pkg_envs); iv.has_value()) {
+      out = *iv;
+      return true;
+    }
+  }
+  if (item.key.has_value() && !item.key->empty()) {
+    if (const auto eit = env.enums.find(*item.key);
+        eit != env.enums.end() && eit->second.IsKnown()) {
+      if (const auto u = eit->second.Resize(64u, eit->second.IsSigned()).ToU64(); u.has_value()) {
+        out = static_cast<int64_t>(*u);
+        return true;
+      }
+    }
+    if (const auto pit = env.params.find(*item.key); pit != env.params.end()) {
+      if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr && lv->IsKnown()) {
+        if (const auto u = lv->Resize(64u, lv->IsSigned()).ToU64(); u.has_value()) {
+          out = static_cast<int64_t>(*u);
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool IsPatternTypeKey(const PatternItem& item, const ResolvedType* target_type,
+                      const ElabScopeEnv& env) {
+  if (!item.key.has_value() || item.key->empty()) {
+    return false;
+  }
+  const std::string_view k = *item.key;
+  if (k == "int" || k == "integer" || k == "logic" || k == "bit" || k == "byte" ||
+      k == "shortint" || k == "longint" || k == "real" || k == "shortreal" || k == "string" ||
+      k == "reg") {
+    return true;
+  }
+  if (target_type != nullptr && !target_type->type_name.empty() && target_type->type_name == k) {
+    return true;
+  }
+  return env.typedefs.contains(*item.key);
+}
+
 Result<ConstValue> EvalPatternForStruct(
     const AssignPatternExpr& pat, const ResolvedType& rt, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc) {
@@ -212,7 +263,7 @@ Result<ConstValue> EvalPatternForStruct(
     if (item.key.has_value() && *item.key == "default") {
       continue;
     }
-    if (!item.key.has_value()) {
+    if (!item.key.has_value() && item.is_replication) {
       if (const auto* rep = std::get_if<ReplicateExpr>(&item.value->node);
           rep != nullptr && rep->count != nullptr) {
         SV_ASSIGN_OR_RETURN(const int64_t cnt, EvalElabConstI64(*rep->count, env, pkg_envs));
@@ -273,6 +324,7 @@ struct ConstExecState {
   uint32_t depth = 0;
   uint32_t steps = 0;
   FlowKind flow = FlowKind::kNormal;
+  std::optional<ResolvedType> ret_type;
   std::optional<AggregateConstValue> ret_val;
 };
 
@@ -355,7 +407,7 @@ Status InitConstLocalVar(const VarDecl& lv, ConstExecState& st) {
     return OkStatus();
   }
 
-  if (has_rt && (!rt.struct_fields.empty() || rt.packed_elem_width > 0u)) {
+  if (has_rt) {
     st.env.param_types.insert_or_assign(lv.name, rt);
   }
   if (lv.init != nullptr) {
@@ -368,6 +420,15 @@ Status InitConstLocalVar(const VarDecl& lv, ConstExecState& st) {
     }
     SV_ASSIGN_OR_RETURN(ConstValue iv, EvalElabConst(*lv.init, st.env, st.pkg_envs, std::nullopt,
                                                      std::nullopt, &st.env));
+    if (has_rt && rt.is_packed && rt.width > 0u) {
+      if (auto* lv_val = std::get_if<Logic4>(&iv); lv_val != nullptr) {
+        Logic4 sized = lv_val->Resize(rt.width, lv_val->IsSigned()).Resize(rt.width, rt.is_signed);
+        if (!rt.four_state) {
+          sized = sized.ToTwoState();
+        }
+        iv = std::move(sized);
+      }
+    }
     st.env.params.insert_or_assign(lv.name, std::move(iv));
   } else if (has_rt && rt.kind == BaseTypeKind::kString) {
     st.env.params.insert_or_assign(lv.name, ConstValue{std::string{}});
@@ -381,6 +442,20 @@ Status InitConstLocalVar(const VarDecl& lv, ConstExecState& st) {
   return OkStatus();
 }
 
+void PatchPackedBits(Logic4& dst, const Logic4& src, int64_t bit_lsb, uint32_t width,
+                     bool oob) noexcept {
+  if (oob) {
+    return;
+  }
+  const Logic4 resized = src.Resize(std::max<uint32_t>(1u, width), false);
+  for (uint32_t b = 0; b < width; ++b) {
+    const int64_t idx = bit_lsb + static_cast<int64_t>(b);
+    if (idx >= 0 && std::cmp_less(idx, dst.Width())) {
+      dst.SetBit(static_cast<uint32_t>(idx), resized.Bit(b));
+    }
+  }
+}
+
 Status AssignConstLvalue(const Expr& lhs, const Expr& rhs, std::optional<BinaryOp> compound_op,
                          ConstExecState& st, SourceLoc loc) {
   if (const auto* id = std::get_if<IdentExpr>(&lhs.node); id != nullptr) {
@@ -388,7 +463,15 @@ Status AssignConstLvalue(const Expr& lhs, const Expr& rhs, std::optional<BinaryO
       SV_ASSIGN_OR_RETURN(const int64_t cur, EvalConstCondI64(lhs, st));
       SV_ASSIGN_OR_RETURN(const int64_t rhs_i, EvalConstCondI64(rhs, st));
       SV_ASSIGN_OR_RETURN(const int64_t nv, ApplyCompoundI64(*compound_op, cur, rhs_i));
-      st.env.params.insert_or_assign(id->name, Logic4::FromI64(64, nv, true));
+      const ResolvedType* target_rt = nullptr;
+      if (const auto ptit = st.env.param_types.find(id->name); ptit != st.env.param_types.end()) {
+        target_rt = &ptit->second;
+      }
+      const uint32_t w = (target_rt != nullptr && target_rt->is_packed && target_rt->width > 0u)
+                             ? target_rt->width
+                             : 64u;
+      const bool sg = (target_rt != nullptr && target_rt->is_packed) ? target_rt->is_signed : true;
+      st.env.params.insert_or_assign(id->name, Logic4::FromI64(w, nv, sg));
       return OkStatus();
     }
     const bool existing_agg = st.env.aggregate_params.contains(id->name);
@@ -404,6 +487,7 @@ Status AssignConstLvalue(const Expr& lhs, const Expr& rhs, std::optional<BinaryO
         st.env.aggregate_params.insert_or_assign(id->name, std::move(rv));
         return OkStatus();
       }
+      rv = CoerceScalarAggregate(std::move(rv), target_rt);
       if (auto sc = ToConstValue(rv); sc.has_value()) {
         st.env.params.insert_or_assign(id->name, std::move(*sc));
         return OkStatus();
@@ -416,11 +500,46 @@ Status AssignConstLvalue(const Expr& lhs, const Expr& rhs, std::optional<BinaryO
       st.env.aggregate_params.insert_or_assign(id->name, std::move(rv));
       return OkStatus();
     }
+    rv = CoerceScalarAggregate(std::move(rv), target_rt);
     if (auto sc = ToConstValue(rv); sc.has_value()) {
       st.env.params.insert_or_assign(id->name, std::move(*sc));
       return OkStatus();
     }
     return OkStatus();
+  }
+
+  // Packed vector / multi-dim packed array / packed struct slice lvalue (`ret[i] = v`,
+  // `ret[i][j] = v`, `ret[7:0] = v`, `s.f = v`, `arr[i].f = v`).
+  if (std::holds_alternative<MemberExpr>(lhs.node) || std::holds_alternative<IndexExpr>(lhs.node) ||
+      std::holds_alternative<SliceExpr>(lhs.node)) {
+    if (auto pslice =
+            TryResolvePackedSlice(lhs, st.env, st.pkg_envs, /*require_value=*/true, &st.env);
+        pslice.has_value() && pslice->root_pkg.empty()) {
+      if (const auto pit = st.env.params.find(pslice->root_name); pit != st.env.params.end()) {
+        if (auto* dst_lv = std::get_if<Logic4>(&pit->second); dst_lv != nullptr) {
+          Logic4 rhs_lv;
+          if (compound_op.has_value()) {
+            SV_ASSIGN_OR_RETURN(const int64_t cur, EvalConstCondI64(lhs, st));
+            SV_ASSIGN_OR_RETURN(const int64_t rhs_i, EvalConstCondI64(rhs, st));
+            SV_ASSIGN_OR_RETURN(const int64_t nv, ApplyCompoundI64(*compound_op, cur, rhs_i));
+            rhs_lv = Logic4::FromI64(pslice->width, nv, pslice->is_signed);
+          } else {
+            SV_ASSIGN_OR_RETURN(AggregateConstValue rv,
+                                EvalElabAggregateConst(rhs, st.env, st.pkg_envs, &pslice->sub_type,
+                                                       nullptr, &st.env));
+            const auto* rlv = rv.AsLogic();
+            if (rlv == nullptr) {
+              return std::unexpected(Error::Make(
+                  ErrorCode::kElaboration,
+                  "expected integral right-hand side for packed slice assignment", loc));
+            }
+            rhs_lv = *rlv;
+          }
+          PatchPackedBits(*dst_lv, rhs_lv, pslice->bit_lsb, pslice->width, pslice->oob);
+          return OkStatus();
+        }
+      }
+    }
   }
 
   // Chained aggregate lvalues: `s.f = v`, `s.a.b = v`, `m[i][j] = v`, `arr[i].f += v`, `map[k] =
@@ -814,9 +933,13 @@ Status ExecConstStmt(const Stmt& stmt, ConstExecState& st) {
           return OkStatus();
         } else if constexpr (std::is_same_v<T, ReturnStmt>) {
           if (node.value != nullptr) {
-            SV_ASSIGN_OR_RETURN(AggregateConstValue rv,
-                                EvalElabAggregateConst(*node.value, st.env, st.pkg_envs, nullptr,
-                                                       nullptr, &st.env));
+            const ResolvedType* rtp = st.ret_type.has_value() ? &(*st.ret_type) : nullptr;
+            SV_ASSIGN_OR_RETURN(
+                AggregateConstValue rv,
+                EvalElabAggregateConst(*node.value, st.env, st.pkg_envs, rtp, nullptr, &st.env));
+            if (rv.IsScalar()) {
+              rv = CoerceScalarAggregate(std::move(rv), rtp);
+            }
             st.ret_val = std::move(rv);
           }
           st.flow = FlowKind::kReturn;
@@ -907,24 +1030,44 @@ Result<AggregateConstValue> EvalElabConstFuncCallAggregate(
                                  formal_udims.empty() ? nullptr : &formal_udims));
       if (!av.IsScalar()) {
         st.env.aggregate_params.insert_or_assign(formal.name, std::move(av));
-      } else if (auto sc = ToConstValue(av); sc.has_value()) {
-        st.env.params.insert_or_assign(formal.name, std::move(*sc));
+      } else {
+        if (has_formal_rt && formal_rt.is_packed) {
+          av = CoerceScalarAggregate(std::move(av), &formal_rt);
+        }
+        if (auto sc = ToConstValue(av); sc.has_value()) {
+          st.env.params.insert_or_assign(formal.name, std::move(*sc));
+        }
       }
     } else if (!formal_udims.empty() ||
                (has_formal_rt && !formal_rt.is_packed && !formal_rt.struct_fields.empty())) {
       st.env.aggregate_params.insert_or_assign(
           formal.name, MakeDefaultAggregateValue(formal_rt, formal_udims, st.env, pkg_envs));
+    } else if (has_formal_rt && formal_rt.kind == BaseTypeKind::kString) {
+      st.env.params.insert_or_assign(formal.name, ConstValue{std::string{}});
+    } else if (has_formal_rt && formal_rt.kind == BaseTypeKind::kReal) {
+      st.env.params.insert_or_assign(formal.name, ConstValue{0.0});
     } else {
-      st.env.params.insert_or_assign(formal.name, Logic4::Zero(32, true));
+      st.env.params.insert_or_assign(
+          formal.name, Logic4::Zero(has_formal_rt ? std::max<uint32_t>(1u, formal_rt.width) : 32u,
+                                    has_formal_rt ? formal_rt.is_signed : true));
     }
   }
 
-  // Initialize implicit return variable (`fn.name`).
-  if (auto ret_rt = ResolveDataTypeElab(fn.return_type, st.env, pkg_envs);
-      ret_rt.has_value() && !ret_rt->is_packed && !ret_rt->struct_fields.empty()) {
+  // Initialize implicit return variable (`fn.name`) with full resolved type metadata.
+  if (auto ret_rt = ResolveDataTypeElab(fn.return_type, st.env, pkg_envs); ret_rt.has_value()) {
+    st.ret_type = *ret_rt;
     st.env.param_types.insert_or_assign(fn.name, *ret_rt);
-    st.env.aggregate_params.insert_or_assign(
-        fn.name, MakeDefaultAggregateValue(*ret_rt, {}, st.env, pkg_envs));
+    if (!ret_rt->is_packed && !ret_rt->struct_fields.empty()) {
+      st.env.aggregate_params.insert_or_assign(
+          fn.name, MakeDefaultAggregateValue(*ret_rt, {}, st.env, pkg_envs));
+    } else if (ret_rt->kind == BaseTypeKind::kString) {
+      st.env.params.insert_or_assign(fn.name, ConstValue{std::string{}});
+    } else if (ret_rt->kind == BaseTypeKind::kReal) {
+      st.env.params.insert_or_assign(fn.name, ConstValue{0.0});
+    } else {
+      st.env.params.insert_or_assign(
+          fn.name, Logic4::Zero(std::max<uint32_t>(1u, ret_rt->width), ret_rt->is_signed));
+    }
   } else {
     st.env.params.insert_or_assign(fn.name, Logic4::Zero(32, true));
   }
@@ -1015,7 +1158,17 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
         if (sub_dims.empty()) {
           ev = CoerceScalarAggregate(std::move(ev), target_type);
         }
-        const std::string key = item.key.has_value() ? *item.key : std::to_string(pos_idx++);
+        std::string key;
+        if (item.key.has_value()) {
+          int64_t kidx = 0;
+          if (d0.assoc_key_type != "string" && TryEvalPatternIndexKey(item, env, pkg_envs, kidx)) {
+            key = std::to_string(kidx);
+          } else {
+            key = *item.key;
+          }
+        } else {
+          key = std::to_string(pos_idx++);
+        }
         assoc.entries.insert_or_assign(key, std::move(ev));
       }
       return AggregateConstValue::MakeAssoc(std::move(assoc));
@@ -1080,13 +1233,32 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
         arr.elements.push_back(fill);
       }
       std::vector<int64_t> seen_keys;
+      bool covered_by_type_key = false;
       for (const PatternItem& item : pat.items) {
         if (item.value == nullptr || !item.key.has_value() || *item.key == "default") {
           continue;
         }
         int64_t idx = 0;
-        if (!TryParseIntKey(*item.key, idx)) {
-          continue;
+        if (!TryEvalPatternIndexKey(item, env, pkg_envs, idx)) {
+          if (IsPatternTypeKey(item, target_type, env)) {
+            SV_ASSIGN_OR_RETURN(AggregateConstValue tv, EvalDefaultAggregateForTarget(
+                                                            *item.value, target_type, sub_dims_ptr,
+                                                            env, pkg_envs, loc, mut_env));
+            for (uint32_t i = 0; i < expected_count; ++i) {
+              const int64_t cur_idx =
+                  arr.left_bound + (arr.left_bound <= arr.right_bound ? static_cast<int64_t>(i)
+                                                                      : -static_cast<int64_t>(i));
+              if (std::ranges::find(seen_keys, cur_idx) == seen_keys.end()) {
+                arr.elements[i] = tv;
+              }
+            }
+            covered_by_type_key = true;
+            continue;
+          }
+          return std::unexpected(Error::Make(
+              ErrorCode::kElaboration,
+              sv::Format("unknown constant index key '{}' in array assignment pattern", *item.key),
+              loc));
         }
         const auto slot = arr.ResolveIndex(idx);
         if (!slot.has_value()) {
@@ -1110,7 +1282,7 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
         }
         arr.elements[*slot] = std::move(ev);
       }
-      if (def_expr == nullptr && seen_keys.size() < expected_count) {
+      if (def_expr == nullptr && !covered_by_type_key && seen_keys.size() < expected_count) {
         return std::unexpected(Error::Make(
             ErrorCode::kElaboration,
             sv::Format(
@@ -1125,7 +1297,7 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
       if (item.value == nullptr || (item.key.has_value() && *item.key == "default")) {
         continue;
       }
-      if (!item.key.has_value()) {
+      if (!item.key.has_value() && item.is_replication) {
         if (const auto* rep = std::get_if<ReplicateExpr>(&item.value->node);
             rep != nullptr && rep->count != nullptr) {
           SV_ASSIGN_OR_RETURN(const int64_t cnt, EvalElabConstI64(*rep->count, env, pkg_envs));
@@ -1261,7 +1433,7 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
       if (item.value == nullptr || (item.key.has_value() && *item.key == "default")) {
         continue;
       }
-      if (!item.key.has_value()) {
+      if (!item.key.has_value() && item.is_replication) {
         if (const auto* rep = std::get_if<ReplicateExpr>(&item.value->node);
             rep != nullptr && rep->count != nullptr) {
           SV_ASSIGN_OR_RETURN(const int64_t cnt, EvalElabConstI64(*rep->count, env, pkg_envs));
@@ -1378,25 +1550,28 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
     if (item.value == nullptr || (item.key.has_value() && *item.key == "default")) {
       continue;
     }
-    if (const auto* rep = std::get_if<ReplicateExpr>(&item.value->node);
-        rep != nullptr && rep->count != nullptr) {
-      SV_ASSIGN_OR_RETURN(const int64_t cnt, EvalElabConstI64(*rep->count, env, pkg_envs));
-      const int64_t n = std::max<int64_t>(0, cnt);
-      std::vector<AggregateConstValue> unit;
-      for (const ExprPtr& el : rep->elements) {
-        if (el == nullptr) {
-          continue;
+    if (item.is_replication) {
+      if (const auto* rep = std::get_if<ReplicateExpr>(&item.value->node);
+          rep != nullptr && rep->count != nullptr) {
+        SV_ASSIGN_OR_RETURN(const int64_t cnt, EvalElabConstI64(*rep->count, env, pkg_envs));
+        const int64_t n = std::max<int64_t>(0, cnt);
+        std::vector<AggregateConstValue> unit;
+        for (const ExprPtr& el : rep->elements) {
+          if (el == nullptr) {
+            continue;
+          }
+          SV_ASSIGN_OR_RETURN(
+              AggregateConstValue ev,
+              EvalElabAggregateConst(*el, env, pkg_envs, nullptr, nullptr, mut_env));
+          unit.push_back(std::move(ev));
         }
-        SV_ASSIGN_OR_RETURN(AggregateConstValue ev,
-                            EvalElabAggregateConst(*el, env, pkg_envs, nullptr, nullptr, mut_env));
-        unit.push_back(std::move(ev));
-      }
-      for (int64_t r = 0; r < n; ++r) {
-        for (const AggregateConstValue& u : unit) {
-          arr.elements.push_back(u);
+        for (int64_t r = 0; r < n; ++r) {
+          for (const AggregateConstValue& u : unit) {
+            arr.elements.push_back(u);
+          }
         }
+        continue;
       }
-      continue;
     }
     SV_ASSIGN_OR_RETURN(AggregateConstValue ev, EvalElabAggregateConst(*item.value, env, pkg_envs,
                                                                        nullptr, nullptr, mut_env));
@@ -1456,11 +1631,15 @@ Result<ConstValue> EvalElabAssignPattern(
       }
     }
     size_t pos_idx = 0;
+    const int32_t d_msb = !target_type->packed_dims.empty() ? target_type->packed_dims.front().first
+                                                            : static_cast<int32_t>(count - 1u);
+    const int32_t d_lsb =
+        !target_type->packed_dims.empty() ? target_type->packed_dims.front().second : 0;
     for (const PatternItem& item : pat.items) {
       if (item.value == nullptr || (item.key.has_value() && *item.key == "default")) {
         continue;
       }
-      if (!item.key.has_value()) {
+      if (!item.key.has_value() && item.is_replication) {
         if (const auto* rep = std::get_if<ReplicateExpr>(&item.value->node);
             rep != nullptr && rep->count != nullptr) {
           SV_ASSIGN_OR_RETURN(const int64_t cnt, EvalElabConstI64(*rep->count, env, pkg_envs));
@@ -1487,8 +1666,30 @@ Result<ConstValue> EvalElabAssignPattern(
           continue;
         }
       }
-      if (pos_idx >= count) {
-        break;
+      std::optional<uint32_t> elem_slot;
+      if (item.key.has_value()) {
+        int64_t kidx = 0;
+        if (TryEvalPatternIndexKey(item, env, pkg_envs, kidx)) {
+          if (d_msb >= d_lsb && kidx >= d_lsb && kidx <= d_msb) {
+            elem_slot = static_cast<uint32_t>(kidx - d_lsb);
+          } else if (d_msb < d_lsb && kidx >= d_msb && kidx <= d_lsb) {
+            elem_slot = static_cast<uint32_t>(d_lsb - kidx);
+          } else {
+            return std::unexpected(
+                Error::Make(ErrorCode::kElaboration,
+                            sv::Format("packed array pattern index {} out of bounds [{}:{}]", kidx,
+                                       d_msb, d_lsb),
+                            loc));
+          }
+        } else {
+          continue;
+        }
+      } else {
+        if (pos_idx >= count) {
+          break;
+        }
+        elem_slot = count - 1u - static_cast<uint32_t>(pos_idx);
+        ++pos_idx;
       }
       ConstValue ev;
       if (const auto* nested = std::get_if<AssignPatternExpr>(&item.value->node);
@@ -1497,11 +1698,9 @@ Result<ConstValue> EvalElabAssignPattern(
       } else {
         SV_ASSIGN_OR_RETURN(ev, EvalElabConst(*item.value, env, pkg_envs, ew));
       }
-      if (const auto* lv = std::get_if<Logic4>(&ev); lv != nullptr) {
-        const uint32_t elem_slot = count - 1u - static_cast<uint32_t>(pos_idx);
-        PackBitsAt(out, *lv, elem_slot * ew, ew);
+      if (const auto* lv = std::get_if<Logic4>(&ev); lv != nullptr && elem_slot.has_value()) {
+        PackBitsAt(out, *lv, *elem_slot * ew, ew);
       }
-      ++pos_idx;
     }
     return ConstValue{std::move(out)};
   }

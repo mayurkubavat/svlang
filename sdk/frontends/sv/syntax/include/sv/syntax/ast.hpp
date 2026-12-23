@@ -380,6 +380,10 @@ struct ReplicateExpr {
 /// Represents `PatternItem` (pattern item).
 struct PatternItem {
   std::optional<std::string> key;  ///< `std::nullopt` = positional, `"default"` = default key.
+  /// Optional constant/index key expression for keyed array patterns (`ENUM_A: v`, `pkg::E: v`).
+  ExprPtr key_expr;
+  /// True only for IEEE 1800-2023 §10.9.1 assignment-pattern replication `'{N{a, b}}`.
+  bool is_replication = false;
   /// Associated value payload.
   ExprPtr value;
 };

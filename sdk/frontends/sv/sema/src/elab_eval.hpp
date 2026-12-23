@@ -36,6 +36,24 @@ struct ConstTypeInfo {
   bool is_signed = true;
 };
 
+struct PackedSliceRef {
+  std::string root_name;
+  std::string root_pkg;
+  const Logic4* value = nullptr;
+  int64_t bit_lsb = 0;
+  uint32_t width = 1;
+  bool is_signed = false;
+  bool oob = false;
+  ResolvedType sub_type;
+};
+
+/// Resolves arbitrary interleaved `IdentExpr` / `IndexExpr` / `MemberExpr` / `SliceExpr` chains
+/// over packed vectors, multi-dim packed arrays, packed structs, and packed arrays of structs.
+[[nodiscard]] std::optional<PackedSliceRef> TryResolvePackedSlice(
+    const Expr& e, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, bool require_value = true,
+    ElabScopeEnv* mut_env = nullptr);
+
 [[nodiscard]] bool IsUnsizedFillRaw(std::string_view raw, Bit4& out_bit) noexcept;
 [[nodiscard]] Logic4 FillConstBits(uint32_t width, Bit4 bit, bool is_signed = false);
 [[nodiscard]] Logic4 Bit1Const(Bit4 b);
