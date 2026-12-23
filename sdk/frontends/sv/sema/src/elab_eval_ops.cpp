@@ -116,13 +116,16 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
               lookup = &pit->second;
             }
           }
-          if (const auto pit = lookup->params.find(node.name); pit != lookup->params.end()) {
-            if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
-              return {.width = lv->Width(), .is_signed = lv->IsSigned()};
+          for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
+            if (const auto pit2 = cur->params.find(node.name); pit2 != cur->params.end()) {
+              if (const auto* lv = std::get_if<Logic4>(&pit2->second); lv != nullptr) {
+                return {.width = lv->Width(), .is_signed = lv->IsSigned()};
+              }
+              break;
             }
-          }
-          if (const auto eit = lookup->enums.find(node.name); eit != lookup->enums.end()) {
-            return {.width = eit->second.Width(), .is_signed = eit->second.IsSigned()};
+            if (const auto eit = cur->enums.find(node.name); eit != cur->enums.end()) {
+              return {.width = eit->second.Width(), .is_signed = eit->second.IsSigned()};
+            }
           }
           return {.width = 32u, .is_signed = true};
         } else if constexpr (std::is_same_v<T, UnaryExpr>) {
@@ -204,9 +207,9 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
                   lookup = &pit->second;
                 }
               }
-              if (const auto agit = lookup->aggregate_params.find(bid->name);
-                  agit != lookup->aggregate_params.end()) {
-                const AggregateConstValue* cur = &agit->second;
+              if (const AggregateConstValue* agv = lookup->FindAggregateParam(bid->name);
+                  agv != nullptr) {
+                const AggregateConstValue* cur = agv;
                 for (uint32_t d = 0; d < depth && cur != nullptr; ++d) {
                   if (const auto* arr = cur->AsArray(); arr != nullptr && !arr->elements.empty()) {
                     cur = &arr->elements.front();
@@ -222,15 +225,15 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
                     return {.width = lv->Width(), .is_signed = lv->IsSigned()};
                   }
                 }
-                if (const auto ptit = lookup->param_types.find(bid->name);
-                    ptit != lookup->param_types.end() && ptit->second.width > 0u) {
-                  return {.width = ptit->second.width, .is_signed = ptit->second.is_signed};
+                if (const ResolvedType* ptv = lookup->FindParamType(bid->name);
+                    ptv != nullptr && ptv->width > 0u) {
+                  return {.width = ptv->width, .is_signed = ptv->is_signed};
                 }
               }
               if (depth == 1u) {
-                if (const auto ait = lookup->array_params.find(bid->name);
-                    ait != lookup->array_params.end() && !ait->second.empty()) {
-                  if (const auto* lv = std::get_if<Logic4>(&ait->second.front()); lv != nullptr) {
+                if (const std::vector<ConstValue>* av = lookup->FindArrayParam(bid->name);
+                    av != nullptr && !av->empty()) {
+                  if (const auto* lv = std::get_if<Logic4>(&av->front()); lv != nullptr) {
                     return {.width = lv->Width(), .is_signed = lv->IsSigned()};
                   }
                 }
@@ -263,9 +266,9 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
                   lookup = &pit->second;
                 }
               }
-              if (const auto agit = lookup->aggregate_params.find(bid->name);
-                  agit != lookup->aggregate_params.end()) {
-                const AggregateConstValue* cur_val = &agit->second;
+              if (const AggregateConstValue* agv = lookup->FindAggregateParam(bid->name);
+                  agv != nullptr) {
+                const AggregateConstValue* cur_val = agv;
                 for (size_t i = chain.size(); i-- > 0 && cur_val != nullptr;) {
                   cur_val = LookupAggregateField(*cur_val, chain[i]);
                 }
@@ -275,9 +278,9 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
                   }
                 }
               }
-              if (const auto ptit = lookup->param_types.find(bid->name);
-                  ptit != lookup->param_types.end() && !ptit->second.struct_fields.empty()) {
-                const std::vector<ResolvedStructField>* fields = &ptit->second.struct_fields;
+              if (const ResolvedType* ptv = lookup->FindParamType(bid->name);
+                  ptv != nullptr && !ptv->struct_fields.empty()) {
+                const std::vector<ResolvedStructField>* fields = &ptv->struct_fields;
                 const ResolvedStructField* matched = nullptr;
                 for (size_t i = chain.size(); i-- > 0;) {
                   matched = nullptr;
@@ -329,9 +332,8 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
                   lookup = &pit->second;
                 }
               }
-              if (const auto tit = lookup->typedefs.find(tdt.type_name);
-                  tit != lookup->typedefs.end()) {
-                sg = tit->second.is_signed;
+              if (const ResolvedType* tv = lookup->FindTypedef(tdt.type_name); tv != nullptr) {
+                sg = tv->is_signed;
               }
             }
             return {.width = w, .is_signed = sg};
@@ -364,13 +366,11 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
                 lookup = &pit->second;
               }
             }
-            if (const auto tit = lookup->typedefs.find(node.target_type);
-                tit != lookup->typedefs.end()) {
-              return {.width = tit->second.width, .is_signed = tit->second.is_signed};
+            if (const ResolvedType* tv = lookup->FindTypedef(node.target_type); tv != nullptr) {
+              return {.width = tv->width, .is_signed = tv->is_signed};
             }
-            if (const auto pit = lookup->params.find(node.target_type);
-                pit != lookup->params.end()) {
-              if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+            if (const ConstValue* pv = lookup->FindParam(node.target_type); pv != nullptr) {
+              if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
                 if (const auto u = lv->ToU64(); u.has_value() && *u > 0u) {
                   return {.width = static_cast<uint32_t>(*u), .is_signed = inner.is_signed};
                 }
@@ -399,9 +399,8 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
                 lookup = &pit->second;
               }
             }
-            if (const auto tit = lookup->typedefs.find(node.target_type);
-                tit != lookup->typedefs.end()) {
-              return {.width = tit->second.width, .is_signed = tit->second.is_signed};
+            if (const ResolvedType* tv = lookup->FindTypedef(node.target_type); tv != nullptr) {
+              return {.width = tv->width, .is_signed = tv->is_signed};
             }
           }
           return {.width = 32u, .is_signed = false};

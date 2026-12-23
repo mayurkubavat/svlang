@@ -495,7 +495,7 @@ Status RtlLowerer::LowerClockedProcess(const sema::ElaboratedInstance& inst,
 }
 
 Status RtlLowerer::LowerConcurrentChecksRec(const sema::ElaboratedInstance& inst) {
-  for (const ConcurrentAssertDecl* ca : inst.concurrent_asserts) {
+  for (const ConcurrentAssertDecl* ca : inst.ConcurrentAsserts()) {
     if (ca == nullptr || ca->prop.root_prop == nullptr) {
       continue;
     }

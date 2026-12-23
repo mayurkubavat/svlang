@@ -74,11 +74,11 @@ std::optional<int64_t> ParamI64(const sv::sema::ElaboratedDesign& design,
   if (inst == nullptr) {
     return std::nullopt;
   }
-  const auto it = inst->params.find(std::string(pname));
-  if (it == inst->params.end()) {
+  const auto* pv = inst->FindParam(std::string(pname));
+  if (pv == nullptr) {
     return std::nullopt;
   }
-  const auto* lv = std::get_if<sv::Logic4>(&it->second);
+  const auto* lv = std::get_if<sv::Logic4>(pv);
   if (lv == nullptr) {
     return std::nullopt;
   }
@@ -1001,7 +1001,7 @@ endmodule
     EXPECT_TRUE(elab.has_value());
     if (elab.has_value()) {
       const auto* top = FindInst(*elab, "top");
-      EXPECT_TRUE(top != nullptr && top->processes.size() == 1u);
+      EXPECT_TRUE(top != nullptr && top->Processes().size() == 1u);
     }
   }
 
@@ -1044,7 +1044,7 @@ endmodule
     EXPECT_TRUE(elab.has_value());
     if (elab.has_value()) {
       const auto* tb = FindInst(*elab, "top.u_tb");
-      EXPECT_TRUE(tb != nullptr && tb->is_program && tb->processes.size() == 2u);
+      EXPECT_TRUE(tb != nullptr && tb->is_program && tb->Processes().size() == 2u);
     }
   }
 
@@ -1103,14 +1103,14 @@ endmodule
   EXPECT_TRUE(elab.has_value());
   if (elab.has_value()) {
     const auto* top = FindInst(*elab, "top");
-    EXPECT_TRUE(top != nullptr && top->clockings.size() == 3u);
-    if (top != nullptr && top->clockings.size() == 3u) {
+    EXPECT_TRUE(top != nullptr && top->Clockings().size() == 3u);
+    if (top != nullptr && top->Clockings().size() == 3u) {
       // 1. Default `#1step` input skew on `cb_default`.
-      const auto* cb0 = top->clockings[0];
+      const auto* cb0 = top->Clockings()[0];
       EXPECT_TRUE(cb0->name == "cb_default" && cb0->default_input_skew == "1step");
 
       // 2. Explicit skews & `iff` gating preserved on `cb_gated`.
-      const auto* cb1 = top->clockings[1];
+      const auto* cb1 = top->Clockings()[1];
       EXPECT_TRUE(cb1->name == "cb_gated");
       EXPECT_TRUE(cb1->default_input_skew == "2ns");
       EXPECT_TRUE(cb1->default_output_skew == "1ns");
@@ -1129,7 +1129,7 @@ endmodule
       }
 
       // 3. `default clocking cb_gated;` reference.
-      const auto* cb2 = top->clockings[2];
+      const auto* cb2 = top->Clockings()[2];
       EXPECT_TRUE(cb2->is_default && cb2->is_default_ref && cb2->name == "cb_gated");
     }
   }

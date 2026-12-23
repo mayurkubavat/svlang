@@ -1089,6 +1089,24 @@ uint64_t ComputePartitionFingerprint(const PartitionFingerprintContext& ctx) {
       }
       uh.HashModuleItem(item);
     }
+    // Also hash any `-sfcu` isolated `$unit` scopes belonging to modules in this sub-hierarchy.
+    if (!ctx.unit.isolated_unit_items.empty()) {
+      std::vector<uint32_t> iso_cu_ids;
+      for (const ModuleDecl* mptr : visited_mods) {
+        if (mptr != nullptr && mptr->compilation_unit_id != 0u &&
+            mptr->compilation_unit_id <= ctx.unit.isolated_unit_items.size()) {
+          iso_cu_ids.push_back(mptr->compilation_unit_id);
+        }
+      }
+      std::ranges::sort(iso_cu_ids);
+      iso_cu_ids.erase(std::unique(iso_cu_ids.begin(), iso_cu_ids.end()), iso_cu_ids.end());
+      for (const uint32_t cid : iso_cu_ids) {
+        MixU64(uh.seed, cid);
+        for (const ModuleItem& item : ctx.unit.isolated_unit_items[cid - 1u]) {
+          uh.HashModuleItem(item);
+        }
+      }
+    }
     MixU64(seed, uh.seed);
   }
 

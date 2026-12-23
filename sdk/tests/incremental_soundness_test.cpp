@@ -1480,8 +1480,8 @@ using namespace sv::syntax;
   seed = sv::query::HashCombine(seed, kind_flags);
 
   // Ports: (name, dir, width, is_signed, full resolved type, unpacked dims).
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.ports.size()));
-  for (const auto& p : inst.ports) {
+  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.Ports().size()));
+  for (const auto& p : inst.Ports()) {
     seed = HashStr(seed, p.name);
     seed = sv::query::HashCombine(seed, static_cast<uint64_t>(p.port_dir));
     seed = sv::query::HashCombine(seed, static_cast<uint64_t>(p.type.width));
@@ -1491,8 +1491,8 @@ using namespace sv::syntax;
   }
 
   // Signals: (name, width, net_kind, full resolved type, unpacked dims).
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.signals.size()));
-  for (const auto& s : inst.signals) {
+  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.Signals().size()));
+  for (const auto& s : inst.Signals()) {
     seed = HashStr(seed, s.name);
     seed = sv::query::HashCombine(seed, static_cast<uint64_t>(s.type.width));
     seed = sv::query::HashCombine(seed, static_cast<uint64_t>(s.type.net_kind));
@@ -1500,64 +1500,99 @@ using namespace sv::syntax;
     seed = HashUnpackedDims(seed, s.unpacked_dims);
   }
 
-  // Parameters (sorted deterministically by parameter name).
+  const sv::sema::UnitScopeTables* unit_scope = inst.UnitScope();
+
+  // Parameters (sorted deterministically by parameter name, including inherited `$unit`).
   std::vector<std::string> param_keys;
-  param_keys.reserve(inst.params.size());
-  for (const auto& [k, _] : inst.params) {
+  param_keys.reserve(inst.Params().size() +
+                     (unit_scope != nullptr ? unit_scope->params.size() : 0u));
+  for (const auto& [k, _] : inst.Params()) {
     param_keys.push_back(k);
+  }
+  if (unit_scope != nullptr) {
+    for (const auto& [k, _] : unit_scope->params) {
+      if (!inst.Params().contains(k)) {
+        param_keys.push_back(k);
+      }
+    }
   }
   std::ranges::sort(param_keys);
   seed = sv::query::HashCombine(seed, static_cast<uint64_t>(param_keys.size()));
   for (const std::string& k : param_keys) {
     seed = HashStr(seed, k);
-    seed = HashConstValue(seed, inst.params.at(k));
+    seed = HashConstValue(seed, *inst.FindParam(k));
   }
 
-  // Aggregate parameters (sorted by name).
+  // Aggregate parameters (sorted by name, including inherited `$unit`).
   std::vector<std::string> agg_keys;
-  agg_keys.reserve(inst.aggregate_params.size());
-  for (const auto& [k, _] : inst.aggregate_params) {
+  agg_keys.reserve(inst.AggregateParams().size() +
+                   (unit_scope != nullptr ? unit_scope->aggregate_params.size() : 0u));
+  for (const auto& [k, _] : inst.AggregateParams()) {
     agg_keys.push_back(k);
+  }
+  if (unit_scope != nullptr) {
+    for (const auto& [k, _] : unit_scope->aggregate_params) {
+      if (!inst.AggregateParams().contains(k)) {
+        agg_keys.push_back(k);
+      }
+    }
   }
   std::ranges::sort(agg_keys);
   seed = sv::query::HashCombine(seed, static_cast<uint64_t>(agg_keys.size()));
   for (const std::string& k : agg_keys) {
     seed = HashStr(seed, k);
-    const auto& ptr = inst.aggregate_params.at(k);
-    seed = sv::query::HashCombine(seed, ptr != nullptr ? ptr->Hash() : 0ULL);
+    const auto* ptr = inst.FindAggregateParam(k);
+    seed =
+        sv::query::HashCombine(seed, (ptr != nullptr && *ptr != nullptr) ? (*ptr)->Hash() : 0ULL);
   }
 
-  // Local typedefs & enum constants (sorted by name).
+  // Local typedefs & enum constants (sorted by name, including inherited `$unit`).
   std::vector<std::string> td_keys;
-  td_keys.reserve(inst.typedefs.size());
-  for (const auto& [k, _] : inst.typedefs) {
+  td_keys.reserve(inst.Typedefs().size() +
+                  (unit_scope != nullptr ? unit_scope->typedefs.size() : 0u));
+  for (const auto& [k, _] : inst.Typedefs()) {
     td_keys.push_back(k);
+  }
+  if (unit_scope != nullptr) {
+    for (const auto& [k, _] : unit_scope->typedefs) {
+      if (!inst.Typedefs().contains(k)) {
+        td_keys.push_back(k);
+      }
+    }
   }
   std::ranges::sort(td_keys);
   seed = sv::query::HashCombine(seed, static_cast<uint64_t>(td_keys.size()));
   for (const std::string& k : td_keys) {
     seed = HashStr(seed, k);
-    seed = HashResolvedType(seed, inst.typedefs.at(k));
+    seed = HashResolvedType(seed, *inst.FindTypedef(k));
   }
 
   std::vector<std::string> enum_keys;
-  enum_keys.reserve(inst.enum_constants.size());
-  for (const auto& [k, _] : inst.enum_constants) {
+  enum_keys.reserve(inst.EnumConstants().size() +
+                    (unit_scope != nullptr ? unit_scope->enum_constants.size() : 0u));
+  for (const auto& [k, _] : inst.EnumConstants()) {
     enum_keys.push_back(k);
+  }
+  if (unit_scope != nullptr) {
+    for (const auto& [k, _] : unit_scope->enum_constants) {
+      if (!inst.EnumConstants().contains(k)) {
+        enum_keys.push_back(k);
+      }
+    }
   }
   std::ranges::sort(enum_keys);
   seed = sv::query::HashCombine(seed, static_cast<uint64_t>(enum_keys.size()));
   for (const std::string& k : enum_keys) {
     seed = HashStr(seed, k);
-    seed = HashLogic4(seed, inst.enum_constants.at(k));
+    seed = HashLogic4(seed, *inst.FindEnumConstant(k));
   }
 
   // Behavioral/structural item counts.
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.processes.size()));
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.assigns.size()));
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.gates.size()));
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.subprograms.size()));
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.concurrent_asserts.size()));
+  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.Processes().size()));
+  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.Assigns().size()));
+  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.Gates().size()));
+  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.Subprograms().size()));
+  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.ConcurrentAsserts().size()));
 
   // Children (in elaboration order, hashing full_path recursively).
   seed = sv::query::HashCombine(seed, static_cast<uint64_t>(inst.children.size()));
@@ -1673,12 +1708,12 @@ struct StepOutcome {
 };
 
 void PopulateSignalLookup(const sv::sema::ElaboratedInstance& inst, StepOutcome& out) {
-  for (const auto& p : inst.ports) {
+  for (const auto& p : inst.Ports()) {
     const std::string key = inst.full_path + "." + p.name;
     out.port_widths[key] = p.type.width;
     out.port_signed[key] = p.type.is_signed;
   }
-  for (const auto& s : inst.signals) {
+  for (const auto& s : inst.Signals()) {
     const std::string key = inst.full_path + "." + s.name;
     out.signal_widths[key] = s.type.width;
   }

@@ -70,16 +70,16 @@ Result<ValueId> RtlLowerer::LowerExpr(const sema::ElaboratedInstance& inst, cons
           if (signals_.contains(key)) {
             return ResolveSignalValue(key, e->loc);
           }
-          if (auto pit = inst.params.find(node.name); pit != inst.params.end()) {
-            if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+          if (const auto* pv = inst.FindParam(node.name); pv != nullptr) {
+            if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
               return nl_.AddConst(*lv, e->loc);
             }
           }
-          if (auto enit = inst.enum_constants.find(node.name); enit != inst.enum_constants.end()) {
-            return nl_.AddConst(enit->second, e->loc);
+          if (const auto* ev = inst.FindEnumConstant(node.name); ev != nullptr) {
+            return nl_.AddConst(*ev, e->loc);
           }
           // IEEE §11.12 zero-arg `let` declarations (represented as single-return subprograms).
-          for (const SubprogramDecl* sub : inst.subprograms) {
+          for (const SubprogramDecl* sub : inst.Subprograms()) {
             if (sub != nullptr && sub->name == node.name && sub->args.empty() &&
                 sub->body.size() == 1 && sub->body[0] != nullptr) {
               if (const auto* ret = std::get_if<ReturnStmt>(&sub->body[0]->node);
@@ -475,10 +475,7 @@ const sema::ResolvedType* RtlLowerer::LookupTypedef(const sema::ElaboratedInstan
     }
     return nullptr;
   }
-  if (const auto tit = inst.typedefs.find(std::string(name)); tit != inst.typedefs.end()) {
-    return &tit->second;
-  }
-  return nullptr;
+  return inst.FindTypedef(std::string(name));
 }
 
 std::optional<int64_t> RtlLowerer::LookupParamI64(const sema::ElaboratedInstance& inst,
@@ -497,8 +494,8 @@ std::optional<int64_t> RtlLowerer::LookupParamI64(const sema::ElaboratedInstance
     }
     return std::nullopt;
   }
-  if (const auto pit = inst.params.find(std::string(name)); pit != inst.params.end()) {
-    if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+  if (const auto* pv = inst.FindParam(std::string(name)); pv != nullptr) {
+    if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
       if (const auto u = lv->ToU64(); u.has_value()) {
         return static_cast<int64_t>(*u);
       }
@@ -948,13 +945,13 @@ std::optional<Logic4> RtlLowerer::TryEvalConstLogic4(const sema::ElaboratedInsta
     return Logic4::ParseSvLiteral(lit->raw);
   }
   if (const auto* id = std::get_if<IdentExpr>(&e->node); id != nullptr) {
-    if (auto it = inst.params.find(id->name); it != inst.params.end()) {
-      if (const auto* lv = std::get_if<Logic4>(&it->second); lv != nullptr) {
+    if (const auto* pv = inst.FindParam(id->name); pv != nullptr) {
+      if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
         return *lv;
       }
     }
-    if (auto it = inst.enum_constants.find(id->name); it != inst.enum_constants.end()) {
-      return it->second;
+    if (const auto* ev = inst.FindEnumConstant(id->name); ev != nullptr) {
+      return *ev;
     }
   }
   return std::nullopt;
@@ -999,8 +996,8 @@ std::optional<int64_t> RtlLowerer::TryEvalConstI64WithVars(
         }
       }
     }
-    if (auto pit = inst.params.find(id->name); pit != inst.params.end()) {
-      if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+    if (const auto* pv = inst.FindParam(id->name); pv != nullptr) {
+      if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
         if (auto u = lv->ToU64(); u.has_value()) {
           return static_cast<int64_t>(*u);
         }

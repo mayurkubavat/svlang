@@ -388,7 +388,7 @@ Status DesignGraph::MergeDesign(const sema::ElaboratedDesign* elab, const ir_rtl
       inst_entities[&inst] = inst_id;
       auto& sig_map = inst_signals[&inst];
 
-      for (const sema::ElaboratedSignal& p : inst.ports) {
+      for (const sema::ElaboratedSignal& p : inst.Ports()) {
         const CanonicalPath ppath = entities_[inst_id.Index()].path.JoinChild(p.name);
         EntityId pid = EntityId::Invalid();
         if (const auto existing = FindByPath(ppath.Str()); existing.has_value()) {
@@ -400,7 +400,7 @@ Status DesignGraph::MergeDesign(const sema::ElaboratedDesign* elab, const ir_rtl
         sig_map[p.name] = pid;
       }
 
-      for (const sema::ElaboratedSignal& s : inst.signals) {
+      for (const sema::ElaboratedSignal& s : inst.Signals()) {
         if (sig_map.contains(s.name)) {
           continue;
         }
@@ -420,8 +420,8 @@ Status DesignGraph::MergeDesign(const sema::ElaboratedDesign* elab, const ir_rtl
         sig_map[s.name] = sid;
       }
 
-      for (size_t pi = 0; pi < inst.processes.size(); ++pi) {
-        const syntax::ProcessDecl* proc = inst.processes[pi];
+      for (size_t pi = 0; pi < inst.Processes().size(); ++pi) {
+        const syntax::ProcessDecl* proc = inst.Processes()[pi];
         const std::string pname = sv::Format("proc_{}", pi);
         const SourceLoc ploc = (proc != nullptr) ? proc->loc : inst.loc;
         (void)AddEntity(inst_id, EntityKind::kProcess, pname, 0u, false, {}, ploc);
@@ -451,7 +451,7 @@ Status DesignGraph::MergeDesign(const sema::ElaboratedDesign* elab, const ir_rtl
               continue;
             }
             if (conn.is_wildcard) {
-              for (const sema::ElaboratedSignal& cp : child.ports) {
+              for (const sema::ElaboratedSignal& cp : child.Ports()) {
                 const auto cit = child_sigs.find(cp.name);
                 const auto pit = parent_sigs.find(cp.name);
                 if (cit == child_sigs.end() || pit == parent_sigs.end()) {
@@ -471,14 +471,14 @@ Status DesignGraph::MergeDesign(const sema::ElaboratedDesign* elab, const ir_rtl
 
             const sema::ElaboratedSignal* target_port = nullptr;
             if (!conn.port_name.empty()) {
-              for (const sema::ElaboratedSignal& cp : child.ports) {
+              for (const sema::ElaboratedSignal& cp : child.Ports()) {
                 if (cp.name == conn.port_name) {
                   target_port = &cp;
                   break;
                 }
               }
-            } else if (pos_idx < child.ports.size()) {
-              target_port = &child.ports[pos_idx++];
+            } else if (pos_idx < child.Ports().size()) {
+              target_port = &child.Ports()[pos_idx++];
             }
             if (target_port == nullptr) {
               continue;
@@ -515,7 +515,7 @@ Status DesignGraph::MergeDesign(const sema::ElaboratedDesign* elab, const ir_rtl
       }
 
       // Extract intra-module continuous assign & procedural drivers as fallback / complement.
-      for (const syntax::ContinuousAssignDecl* ca : inst.assigns) {
+      for (const syntax::ContinuousAssignDecl* ca : inst.Assigns()) {
         if (ca == nullptr) {
           continue;
         }
@@ -537,7 +537,7 @@ Status DesignGraph::MergeDesign(const sema::ElaboratedDesign* elab, const ir_rtl
         }
       }
 
-      for (const syntax::ProcessDecl* proc : inst.processes) {
+      for (const syntax::ProcessDecl* proc : inst.Processes()) {
         if (proc == nullptr || proc->body == nullptr) {
           continue;
         }

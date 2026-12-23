@@ -36,14 +36,15 @@ struct PendingBind {
   std::unordered_map<std::string, ConstValue> enclosing_params;
   std::unordered_map<std::string, ResolvedType> enclosing_typedefs;
   std::unordered_map<std::string, Logic4> enclosing_enums;
+  const UnitScopeTables* enclosing_unit_scope = nullptr;
   const ModuleDecl* enclosing_decl = nullptr;
   const BindDecl* decl = nullptr;
 };
 
 void CollectInstanceBinds(const ElaboratedInstance& inst, std::vector<PendingBind>& out) {
-  if (!inst.active_binds.empty()) {
-    for (const ActiveBind& ab : inst.active_binds) {
-      std::unordered_map<std::string, ConstValue> merged = inst.params;
+  if (!inst.ActiveBinds().empty()) {
+    for (const ActiveBind& ab : inst.ActiveBinds()) {
+      std::unordered_map<std::string, ConstValue> merged = inst.Params();
       for (const auto& [k, v] : ab.bind_params) {
         merged.insert_or_assign(k, v);
       }
@@ -52,20 +53,22 @@ void CollectInstanceBinds(const ElaboratedInstance& inst, std::vector<PendingBin
                                 .resolved_target = ab.resolved_target,
                                 .resolved_instances = ab.resolved_instances,
                                 .enclosing_params = std::move(merged),
-                                .enclosing_typedefs = inst.typedefs,
-                                .enclosing_enums = inst.enum_constants,
+                                .enclosing_typedefs = inst.Typedefs(),
+                                .enclosing_enums = inst.EnumConstants(),
+                                .enclosing_unit_scope = inst.UnitScope(),
                                 .enclosing_decl = inst.decl,
                                 .decl = ab.decl});
     }
   } else {
-    for (const BindDecl* bd : inst.binds) {
+    for (const BindDecl* bd : inst.Binds()) {
       out.push_back(PendingBind{.enclosing_path = inst.full_path,
                                 .gen_prefix = {},
                                 .resolved_target = bd->target_scope,
                                 .resolved_instances = bd->target_instances,
-                                .enclosing_params = inst.params,
-                                .enclosing_typedefs = inst.typedefs,
-                                .enclosing_enums = inst.enum_constants,
+                                .enclosing_params = inst.Params(),
+                                .enclosing_typedefs = inst.Typedefs(),
+                                .enclosing_enums = inst.EnumConstants(),
+                                .enclosing_unit_scope = inst.UnitScope(),
                                 .enclosing_decl = inst.decl,
                                 .decl = bd});
     }
@@ -195,20 +198,20 @@ Status ValidateInstanceModportsAndClocking(
     return OkStatus();
   };
 
-  for (const ElaboratedSignal& p : inst.ports) {
+  for (const ElaboratedSignal& p : inst.Ports()) {
     SV_RETURN_IF_ERROR(check_sig(p));
   }
-  for (const ElaboratedSignal& s : inst.signals) {
+  for (const ElaboratedSignal& s : inst.Signals()) {
     SV_RETURN_IF_ERROR(check_sig(s));
   }
 
-  for (const ClockingDecl* cb : inst.clockings) {
+  for (const ClockingDecl* cb : inst.Clockings()) {
     if (!cb->is_default_ref) {
       continue;
     }
     bool found = false;
     if (cb->default_ref_scope.empty()) {
-      for (const ClockingDecl* cand : inst.clockings) {
+      for (const ClockingDecl* cand : inst.Clockings()) {
         if (!cand->is_default_ref && cand->name == cb->name) {
           found = true;
           break;
@@ -217,7 +220,7 @@ Status ValidateInstanceModportsAndClocking(
     } else {
       for (const ElaboratedInstance& ch : inst.children) {
         if (ch.inst_name == cb->default_ref_scope) {
-          for (const ClockingDecl* cand : ch.clockings) {
+          for (const ClockingDecl* cand : ch.Clockings()) {
             if (!cand->is_default_ref && cand->name == cb->name) {
               found = true;
               break;
@@ -286,7 +289,8 @@ class VifSpecScanner {
     }
     ScanItems(unit_.unit_items, unit_scope_);
     for (const ModuleDecl& mod : unit_.modules) {
-      ElabScopeEnv mod_env = unit_scope_;
+      ElabScopeEnv mod_env;
+      mod_env.parent = &unit_scope_;
       for (const ParamDecl& p : mod.params) {
         if (!p.is_type_param && p.default_value != nullptr) {
           if (auto cv = EvalElabConst(*p.default_value, mod_env, pkg_envs_); cv.has_value()) {
@@ -318,7 +322,8 @@ class VifSpecScanner {
         continue;
       }
       const ClassDecl& cls = *cit->second;
-      ElabScopeEnv cls_env = unit_scope_;
+      ElabScopeEnv cls_env;
+      cls_env.parent = &unit_scope_;
       for (const ParamDecl& p : cls.params) {
         if (!p.is_type_param && p.default_value != nullptr) {
           if (auto cv = EvalElabConst(*p.default_value, cls_env, pkg_envs_); cv.has_value()) {
@@ -641,7 +646,8 @@ std::string FormatVirtualInterfaceTypeName(
   std::string out(base_name);
   out += "#(";
   if (iface_decl != nullptr && !iface_decl->params.empty()) {
-    ElabScopeEnv iface_env = env;
+    ElabScopeEnv iface_env;
+    iface_env.parent = &env;
     bool first = true;
     for (const ParamDecl& p : iface_decl->params) {
       if (p.is_type_param || p.is_localparam) {
@@ -784,7 +790,8 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
       if (target == nullptr) {
         continue;
       }
-      ElabScopeEnv param_env = unit_scope;
+      ElabScopeEnv param_env;
+      param_env.parent = &unit_scope;
       auto merge_imports = [&](const ModuleDecl* mdecl) {
         if (mdecl == nullptr) {
           return;
@@ -825,8 +832,24 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
           }
         }
       };
+      auto merge_unit_tables = [&](const UnitScopeTables* us) {
+        if (us == nullptr || us == design.unit_scope.get()) {
+          return;
+        }
+        for (const auto& [k, v] : us->params) {
+          param_env.params.insert_or_assign(k, v);
+        }
+        for (const auto& [k, v] : us->typedefs) {
+          param_env.typedefs.insert_or_assign(k, v);
+        }
+        for (const auto& [k, v] : us->enum_constants) {
+          param_env.enums.insert_or_assign(k, v);
+        }
+      };
       merge_imports(pb.enclosing_decl);
       merge_imports(target->decl);
+      merge_unit_tables(pb.enclosing_unit_scope);
+      merge_unit_tables(target->UnitScope());
       for (const auto& [k, v] : pb.enclosing_params) {
         param_env.params.insert_or_assign(k, v);
       }
@@ -836,13 +859,13 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
       for (const auto& [k, v] : pb.enclosing_enums) {
         param_env.enums.insert_or_assign(k, v);
       }
-      for (const auto& [k, v] : target->params) {
+      for (const auto& [k, v] : target->Params()) {
         param_env.params.insert_or_assign(k, v);
       }
-      for (const auto& [k, v] : target->typedefs) {
+      for (const auto& [k, v] : target->Typedefs()) {
         param_env.typedefs.insert_or_assign(k, v);
       }
-      for (const auto& [k, v] : target->enum_constants) {
+      for (const auto& [k, v] : target->EnumConstants()) {
         param_env.enums.insert_or_assign(k, v);
       }
 
@@ -904,9 +927,9 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
               lookup = &pit->second;
             }
           }
-          if (const auto tit = lookup->typedefs.find(ov_id->name); tit != lookup->typedefs.end()) {
+          if (const ResolvedType* tv = lookup->FindTypedef(ov_id->name); tv != nullptr) {
             if (!target_name.empty()) {
-              child_type_overrides.insert_or_assign(target_name, tit->second);
+              child_type_overrides.insert_or_assign(target_name, *tv);
             }
             continue;
           }

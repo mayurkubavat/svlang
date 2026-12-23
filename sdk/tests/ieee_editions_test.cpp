@@ -76,11 +76,11 @@ bool HasDiagCodeWithSeverity(const DiagnosticBag& bag, DiagnosticCode code,
 
 std::optional<int64_t> GetParamI64(const sv::sema::ElaboratedInstance& inst,
                                    const std::string& name) {
-  const auto it = inst.params.find(name);
-  if (it == inst.params.end()) {
+  const auto* pv = inst.FindParam(name);
+  if (pv == nullptr) {
     return std::nullopt;
   }
-  const auto* lv = std::get_if<Logic4>(&it->second);
+  const auto* lv = std::get_if<Logic4>(pv);
   if (lv == nullptr) {
     return std::nullopt;
   }
@@ -93,11 +93,11 @@ std::optional<int64_t> GetParamI64(const sv::sema::ElaboratedInstance& inst,
 
 std::optional<std::string> GetParamStr(const sv::sema::ElaboratedInstance& inst,
                                        const std::string& name) {
-  const auto it = inst.params.find(name);
-  if (it == inst.params.end()) {
+  const auto* pv = inst.FindParam(name);
+  if (pv == nullptr) {
     return std::nullopt;
   }
-  const auto* s = std::get_if<std::string>(&it->second);
+  const auto* s = std::get_if<std::string>(pv);
   if (s == nullptr) {
     return std::nullopt;
   }
@@ -289,8 +289,8 @@ endmodule
   if (design.has_value()) {
     EXPECT_EQ(design->roots.size(), 1u);
     EXPECT_EQ(design->roots[0].module_name, "top");
-    EXPECT_EQ(design->roots[0].aliases.size(), 2u);
-    EXPECT_EQ(design->roots[0].aliases[0]->nets.size(), 3u);
+    EXPECT_EQ(design->roots[0].Aliases().size(), 2u);
+    EXPECT_EQ(design->roots[0].Aliases()[0]->nets.size(), 3u);
     EXPECT_EQ(design->roots[0].children.size(), 1u);
   }
 
@@ -650,7 +650,7 @@ endmodule
     if (design.has_value()) {
       EXPECT_EQ(GetParamI64(design->roots[0], "W_CHECK"), std::optional<int64_t>(12));
       EXPECT_EQ(GetParamI64(design->roots[0], "TW_CHECK"), std::optional<int64_t>(10));
-      EXPECT_TRUE(design->roots[0].default_disable_iff != nullptr);
+      EXPECT_TRUE(design->roots[0].DefaultDisableIff() != nullptr);
     }
 
     // Verify DesignIndex re-export resolution for both explicit and wildcard `export *::*;`.
@@ -1101,7 +1101,7 @@ endmodule
         EXPECT_EQ(GetParamI64(top, "SAME_INT"), std::optional<int64_t>(1));
 
         bool found_sum = false;
-        for (const auto& sig : top.signals) {
+        for (const auto& sig : top.Signals()) {
           if (sig.name == "sum_w") {
             found_sum = true;
             EXPECT_EQ(sig.type.width, 16u);

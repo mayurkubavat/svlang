@@ -102,7 +102,7 @@ struct PreprocessOptions {
   /// Max include depth.
   uint32_t max_include_depth = 64;
   /// Max macro depth.
-  uint32_t max_macro_depth = 64;
+  uint32_t max_macro_depth = 512;
   uint64_t max_macro_expansions = 2'000'000;                              ///< `0` = unlimited.
   size_t max_expanded_bytes = size_t{256} * size_t{1024} * size_t{1024};  ///< `0` = unlimited.
   bool vcs_compat_ops = false;   ///< Accept legacy wildcard equality `=?=` / `!?=` operators.

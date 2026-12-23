@@ -580,7 +580,7 @@ SdfMatchResult MatchSdfToDesign(const SdfFile& sdf, const ElaboratedDesign& desi
 
       // Validate all ports referenced by SDF IOPATH / TIMINGCHECK exist on the instance.
       std::unordered_set<std::string> inst_ports;
-      for (const ElaboratedSignal& p : inst->ports) {
+      for (const ElaboratedSignal& p : inst->Ports()) {
         inst_ports.insert(StripLeadingEscape(p.name));
       }
       for (const std::string& pname : cell.ports) {
@@ -617,7 +617,7 @@ SdfMatchResult MatchSdfToDesign(const SdfFile& sdf, const ElaboratedDesign& desi
           continue;
         }
         const bool has_matching_delayed = std::any_of(
-            inst->timing_checks.begin(), inst->timing_checks.end(),
+            inst->TimingChecks().begin(), inst->TimingChecks().end(),
             [&](const ElaboratedTimingCheck& etc) {
               return TimingCheckKindMatchesSdf(etc.kind, tc.check_type) && etc.has_delayed_signals;
             });

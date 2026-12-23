@@ -121,7 +121,7 @@ endmodule
     return;
   }
   EXPECT_EQ(elab_res->roots.size(), size_t{1});
-  const auto& checks = elab_res->roots[0].timing_checks;
+  const auto& checks = elab_res->roots[0].TimingChecks();
   EXPECT_EQ(checks.size(), size_t{10});
   for (const auto& c : checks) {
     EXPECT_EQ(c.notifier, std::string("notif"));
@@ -207,7 +207,7 @@ endmodule
   if (!elab.has_value()) {
     return;
   }
-  const auto& tcs = elab->roots[0].timing_checks;
+  const auto& tcs = elab->roots[0].TimingChecks();
   EXPECT_EQ(tcs.size(), size_t{2});
   if (tcs.size() == 2) {
     EXPECT_EQ(tcs[0].kind, sv::syntax::TimingCheckKind::kSetuphold);

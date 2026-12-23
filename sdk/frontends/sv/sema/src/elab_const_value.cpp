@@ -709,22 +709,38 @@ Result<AggregateConstValue> EvalAggregateConstExpr(
 Result<AggregateConstValue> EvalAggregateConstExpr(const syntax::Expr& expr,
                                                    const ElaboratedInstance& inst,
                                                    const ElaboratedDesign* design) {
+  detail::ElabScopeEnv unit_env;
+  const UnitScopeTables* us = inst.UnitScope() != nullptr
+                                  ? inst.UnitScope()
+                                  : (design != nullptr ? design->unit_scope.get() : nullptr);
+  if (us != nullptr) {
+    unit_env.params = us->params;
+    unit_env.array_params = us->array_params;
+    for (const auto& [k, sp] : us->aggregate_params) {
+      if (sp != nullptr) {
+        unit_env.aggregate_params.emplace(k, *sp);
+      }
+    }
+    unit_env.param_types = us->param_types;
+    unit_env.typedefs = us->typedefs;
+    unit_env.enums = us->enum_constants;
+  }
+
   detail::ElabScopeEnv env;
-  env.params = inst.params;
-  env.array_params = inst.array_params;
-  for (const auto& [k, sp] : inst.aggregate_params) {
+  if (us != nullptr) {
+    env.parent = &unit_env;
+  }
+  const CanonicalInstanceBody& body = inst.Body();
+  env.params = body.params;
+  env.array_params = body.array_params;
+  for (const auto& [k, sp] : body.aggregate_params) {
     if (sp != nullptr) {
       env.aggregate_params.emplace(k, *sp);
     }
   }
-  env.param_types = inst.param_types;
-  env.typedefs = inst.typedefs;
-  env.enums = inst.enum_constants;
-  for (const SubprogramDecl* sub : inst.subprograms) {
-    if (sub != nullptr && !sub->is_task) {
-      env.functions.insert_or_assign(sub->name, sub);
-    }
-  }
+  env.param_types = body.param_types;
+  env.typedefs = body.typedefs;
+  env.enums = body.enum_constants;
 
   std::unordered_map<std::string, detail::ElabScopeEnv> pkg_envs;
   if (design != nullptr) {
@@ -782,6 +798,11 @@ Result<AggregateConstValue> EvalAggregateConstExpr(const syntax::Expr& expr,
           apply_import_fns(*imp);
         }
       }
+    }
+  }
+  for (const SubprogramDecl* sub : body.subprograms) {
+    if (sub != nullptr && !sub->is_task) {
+      env.functions.insert_or_assign(sub->name, sub);
     }
   }
   return detail::EvalElabAggregateConst(expr, env, pkg_envs);

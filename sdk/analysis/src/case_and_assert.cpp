@@ -323,25 +323,23 @@ struct LocalScopeGuard {
               }
             }
           }
-          if (auto it = ctx.inst.enum_constants.find(node.name);
-              it != ctx.inst.enum_constants.end()) {
-            return it->second;
+          if (const auto* ev = ctx.inst.FindEnumConstant(node.name); ev != nullptr) {
+            return *ev;
           }
           if (!node.package_scope.empty()) {
             const std::string qualified =
                 std::string(node.package_scope.c_str()) + "::" + node.name;
-            if (auto it = ctx.inst.enum_constants.find(qualified);
-                it != ctx.inst.enum_constants.end()) {
-              return it->second;
+            if (const auto* ev = ctx.inst.FindEnumConstant(qualified); ev != nullptr) {
+              return *ev;
             }
-            if (auto it = ctx.inst.params.find(qualified); it != ctx.inst.params.end()) {
-              if (const auto* lv = std::get_if<Logic4>(&it->second); lv != nullptr) {
+            if (const auto* pv = ctx.inst.FindParam(qualified); pv != nullptr) {
+              if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
                 return *lv;
               }
             }
           }
-          if (auto it = ctx.inst.params.find(node.name); it != ctx.inst.params.end()) {
-            if (const auto* lv = std::get_if<Logic4>(&it->second); lv != nullptr) {
+          if (const auto* pv = ctx.inst.FindParam(node.name); pv != nullptr) {
+            if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
               return *lv;
             }
           }
@@ -502,9 +500,9 @@ struct LocalScopeGuard {
             if (tt == "unsigned") {
               return op->Resize(op->Width(), false);
             }
-            if (auto it = ctx.inst.typedefs.find(std::string(tt)); it != ctx.inst.typedefs.end()) {
-              if (it->second.width > 0u) {
-                return op->Resize(it->second.width, it->second.is_signed);
+            if (const auto* td = ctx.inst.FindTypedef(std::string(tt)); td != nullptr) {
+              if (td->width > 0u) {
+                return op->Resize(td->width, td->is_signed);
               }
             }
           }
@@ -544,9 +542,9 @@ struct SelectorInfo {
     return &type.enum_members;
   }
   if (!type.type_name.empty()) {
-    if (auto it = inst.typedefs.find(type.type_name);
-        it != inst.typedefs.end() && !it->second.enum_members.empty()) {
-      return &it->second.enum_members;
+    if (const auto* td = inst.FindTypedef(type.type_name);
+        td != nullptr && !td->enum_members.empty()) {
+      return &td->enum_members;
     }
   }
   return nullptr;
@@ -691,12 +689,11 @@ struct SelectorInfo {
             } else if (tt == "unsigned") {
               info = sub;
               info.is_signed = false;
-            } else if (auto it = ctx.inst.typedefs.find(std::string(tt));
-                       it != ctx.inst.typedefs.end()) {
-              info.width = it->second.width;
-              info.is_signed = it->second.is_signed;
-              info.four_state = it->second.four_state;
-              info.enum_members = ResolveEnumMembers(it->second, ctx.inst);
+            } else if (const auto* td = ctx.inst.FindTypedef(std::string(tt)); td != nullptr) {
+              info.width = td->width;
+              info.is_signed = td->is_signed;
+              info.four_state = td->four_state;
+              info.enum_members = ResolveEnumMembers(*td, ctx.inst);
             }
           }
         } else if constexpr (std::is_same_v<T, IntLiteralExpr>) {
@@ -1506,7 +1503,7 @@ void CollectClockedProcSpans(const ProcessDecl& proc, std::vector<ClockedProcSpa
 }
 
 void AnalyzeConcurrentAssertions(InstanceContext& ctx) {
-  for (const ConcurrentAssertDecl* ca : ctx.inst.concurrent_asserts) {
+  for (const ConcurrentAssertDecl* ca : ctx.inst.ConcurrentAsserts()) {
     if (IsCancelled(ctx.opts)) {
       return;
     }
@@ -1997,28 +1994,28 @@ InstanceCaseAssertSummary AnalyzeInstanceCaseAndAssert(const sema::ElaboratedIns
       .summary = summary,
   };
 
-  ctx.signals.reserve(inst.ports.size() + inst.signals.size());
-  for (const sema::ElaboratedSignal& p : inst.ports) {
+  ctx.signals.reserve(inst.Ports().size() + inst.Signals().size());
+  for (const sema::ElaboratedSignal& p : inst.Ports()) {
     ctx.signals.emplace(p.name, &p);
   }
-  for (const sema::ElaboratedSignal& s : inst.signals) {
+  for (const sema::ElaboratedSignal& s : inst.Signals()) {
     ctx.signals.emplace(s.name, &s);
   }
 
   if (run_assert_cmp) {
-    ctx.sva_decls.reserve(inst.sva_decls.size());
-    for (const SvaNamedDecl* sd : inst.sva_decls) {
+    ctx.sva_decls.reserve(inst.SvaDecls().size());
+    for (const SvaNamedDecl* sd : inst.SvaDecls()) {
       if (sd != nullptr && !sd->name.empty()) {
         ctx.sva_decls.emplace(sd->name, sd);
       }
     }
-    for (const ClockingDecl* cb : inst.clockings) {
+    for (const ClockingDecl* cb : inst.Clockings()) {
       if (cb != nullptr && cb->is_default) {
         ctx.has_default_clocking = true;
         break;
       }
     }
-    for (const ProcessDecl* proc : inst.processes) {
+    for (const ProcessDecl* proc : inst.Processes()) {
       if (proc != nullptr) {
         CollectClockedProcSpans(*proc, ctx.clocked_proc_spans);
       }
@@ -2027,32 +2024,32 @@ InstanceCaseAssertSummary AnalyzeInstanceCaseAndAssert(const sema::ElaboratedIns
   }
 
   // Walk procedural blocks for Part 1 (case decisions) and Part 3 (comparisons).
-  for (size_t i = 0u; i < inst.processes.size(); ++i) {
+  for (size_t i = 0u; i < inst.Processes().size(); ++i) {
     if (IsCancelled(opts)) {
       return summary;
     }
-    const ProcessDecl* proc = inst.processes[i];
+    const ProcessDecl* proc = inst.Processes()[i];
     if (proc == nullptr) {
       continue;
     }
     ctx.active_gen_ctx =
-        (i < inst.process_gen_ctxs.size()) ? inst.process_gen_ctxs[i].get() : nullptr;
+        (i < inst.ProcessGenCtxs().size()) ? inst.ProcessGenCtxs()[i].get() : nullptr;
     WalkStmt(proc->body.get(), ctx);
   }
   ctx.active_gen_ctx = nullptr;
 
   // Walk continuous assignments for Part 3 (tautological/impossible comparisons).
   if (run_assert_cmp) {
-    for (size_t i = 0u; i < inst.assigns.size(); ++i) {
+    for (size_t i = 0u; i < inst.Assigns().size(); ++i) {
       if (IsCancelled(opts)) {
         return summary;
       }
-      const ContinuousAssignDecl* ca = inst.assigns[i];
+      const ContinuousAssignDecl* ca = inst.Assigns()[i];
       if (ca == nullptr) {
         continue;
       }
       ctx.active_gen_ctx =
-          (i < inst.assign_gen_ctxs.size()) ? inst.assign_gen_ctxs[i].get() : nullptr;
+          (i < inst.AssignGenCtxs().size()) ? inst.AssignGenCtxs()[i].get() : nullptr;
       WalkExprForCompare(ca->lhs.get(), ctx);
       WalkExprForCompare(ca->rhs.get(), ctx);
       WalkExprForCompare(ca->delay.get(), ctx);

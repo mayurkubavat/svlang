@@ -621,7 +621,7 @@ endmodule
       if (ch.inst_name == "u_dut") {
         for (const auto& bch : ch.children) {
           if (bch.inst_name == "u_prb") {
-            for (const auto& p : bch.ports) {
+            for (const auto& p : bch.Ports()) {
               if (p.name == "sig" && p.type.kind == sv::syntax::BaseTypeKind::kEnum &&
                   p.type.width == 2u) {
                 found_bound_probe = true;

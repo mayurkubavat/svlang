@@ -40,15 +40,16 @@ uint32_t Clog2U64(uint64_t v) noexcept {
 
 std::vector<std::string> SuggestConstIdent(std::string_view needle, const ElabScopeEnv& env) {
   std::vector<std::string_view> cands;
-  cands.reserve(env.params.size() + env.enums.size() + env.aggregate_params.size());
-  for (const auto& [k, _] : env.params) {
-    cands.push_back(k);
-  }
-  for (const auto& [k, _] : env.enums) {
-    cands.push_back(k);
-  }
-  for (const auto& [k, _] : env.aggregate_params) {
-    cands.push_back(k);
+  for (const ElabScopeEnv* cur = &env; cur != nullptr; cur = cur->parent) {
+    for (const auto& [k, _] : cur->params) {
+      cands.push_back(k);
+    }
+    for (const auto& [k, _] : cur->enums) {
+      cands.push_back(k);
+    }
+    for (const auto& [k, _] : cur->aggregate_params) {
+      cands.push_back(k);
+    }
   }
   return DidYouMean(needle, cands);
 }
@@ -123,15 +124,15 @@ std::optional<ResolvedType> TryLookupUnpackedElemPackedType(
       lookup = &pit->second;
     }
   }
-  if (!lookup->aggregate_params.contains(id->name) && !lookup->array_params.contains(id->name)) {
+  if (lookup->FindAggregateParam(id->name) == nullptr &&
+      lookup->FindArrayParam(id->name) == nullptr) {
     return std::nullopt;
   }
-  const auto ptit = lookup->param_types.find(id->name);
-  if (ptit == lookup->param_types.end() || !ptit->second.is_packed ||
-      ptit->second.struct_fields.empty()) {
+  const ResolvedType* ptv = lookup->FindParamType(id->name);
+  if (ptv == nullptr || !ptv->is_packed || ptv->struct_fields.empty()) {
     return std::nullopt;
   }
-  return ptit->second;
+  return *ptv;
 }
 
 uint32_t AggregateArrayRank(const AggregateConstValue& v) noexcept {
@@ -191,9 +192,58 @@ Result<AggregateConstValue> EvalAggregateMethodCall(
   }
   const std::string& m = callee_mem.member;
 
+  // Associative-array iterator methods (`.first/.last/.next/.prev`) read the receiver read-only
+  // and mutate only the key variable argument.
+  if ((m == "first" || m == "last" || m == "next" || m == "prev") && call.args.size() == 1 &&
+      call.args[0] != nullptr) {
+    if (mut_env == nullptr) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration,
+          sv::Format("iterator method '.{}()' requires a constant function variable", m), loc));
+    }
+    SV_ASSIGN_OR_RETURN(
+        AggregateConstValue recv_assoc,
+        EvalElabAggregateConst(*callee_mem.base, env, pkg_envs, nullptr, nullptr, mut_env));
+    const auto* assoc = recv_assoc.AsAssoc();
+    if (assoc == nullptr) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration, sv::Format(".{}() requires an associative array", m), loc));
+    }
+    if (assoc->entries.empty()) {
+      return AggregateConstValue::MakeLogic(Logic4::Zero(32u, true));
+    }
+    if (m == "first") {
+      AssignAssocKeyVar(*call.args[0], assoc->entries.begin()->first, assoc->key_type, *mut_env);
+      return AggregateConstValue::MakeLogic(Logic4::FromI64(32u, 1, true));
+    }
+    if (m == "last") {
+      AssignAssocKeyVar(*call.args[0], assoc->entries.rbegin()->first, assoc->key_type, *mut_env);
+      return AggregateConstValue::MakeLogic(Logic4::FromI64(32u, 1, true));
+    }
+    SV_ASSIGN_OR_RETURN(
+        AggregateConstValue cur_k,
+        EvalElabAggregateConst(*call.args[0], *mut_env, pkg_envs, nullptr, nullptr, mut_env));
+    const std::string cur_str = CanonicalAssocKey(cur_k);
+    if (m == "next") {
+      const auto it = assoc->entries.upper_bound(cur_str);
+      if (it == assoc->entries.end()) {
+        return AggregateConstValue::MakeLogic(Logic4::Zero(32u, true));
+      }
+      AssignAssocKeyVar(*call.args[0], it->first, assoc->key_type, *mut_env);
+      return AggregateConstValue::MakeLogic(Logic4::FromI64(32u, 1, true));
+    }
+    const auto it = assoc->entries.lower_bound(cur_str);
+    if (it == assoc->entries.begin()) {
+      return AggregateConstValue::MakeLogic(Logic4::Zero(32u, true));
+    }
+    const auto prev_it = std::prev(it);
+    AssignAssocKeyVar(*call.args[0], prev_it->first, assoc->key_type, *mut_env);
+    return AggregateConstValue::MakeLogic(Logic4::FromI64(32u, 1, true));
+  }
+
   // Mutating queue / dynamic-array / associative-array methods inside constant functions.
   if (m == "push_back" || m == "push_front" || m == "pop_front" || m == "pop_back" ||
-      m == "insert" || m == "delete" || m == "first" || m == "next" || m == "last" || m == "prev") {
+      m == "insert" || m == "delete") {
     if (mut_env == nullptr) {
       return std::unexpected(Error::Make(
           ErrorCode::kElaboration,
@@ -285,44 +335,6 @@ Result<AggregateConstValue> EvalAggregateMethodCall(
       }
       return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                          "delete() requires a queue or associative array", loc));
-    }
-    if ((m == "first" || m == "last" || m == "next" || m == "prev") && call.args.size() == 1 &&
-        call.args[0] != nullptr) {
-      const auto* assoc = target->AsAssoc();
-      if (assoc == nullptr) {
-        return std::unexpected(Error::Make(
-            ErrorCode::kElaboration, sv::Format(".{}() requires an associative array", m), loc));
-      }
-      if (assoc->entries.empty()) {
-        return AggregateConstValue::MakeLogic(Logic4::Zero(32u, true));
-      }
-      if (m == "first") {
-        AssignAssocKeyVar(*call.args[0], assoc->entries.begin()->first, assoc->key_type, *mut_env);
-        return AggregateConstValue::MakeLogic(Logic4::FromI64(32u, 1, true));
-      }
-      if (m == "last") {
-        AssignAssocKeyVar(*call.args[0], assoc->entries.rbegin()->first, assoc->key_type, *mut_env);
-        return AggregateConstValue::MakeLogic(Logic4::FromI64(32u, 1, true));
-      }
-      SV_ASSIGN_OR_RETURN(
-          AggregateConstValue cur_k,
-          EvalElabAggregateConst(*call.args[0], *mut_env, pkg_envs, nullptr, nullptr, mut_env));
-      const std::string cur_str = CanonicalAssocKey(cur_k);
-      if (m == "next") {
-        const auto it = assoc->entries.upper_bound(cur_str);
-        if (it == assoc->entries.end()) {
-          return AggregateConstValue::MakeLogic(Logic4::Zero(32u, true));
-        }
-        AssignAssocKeyVar(*call.args[0], it->first, assoc->key_type, *mut_env);
-        return AggregateConstValue::MakeLogic(Logic4::FromI64(32u, 1, true));
-      }
-      const auto it = assoc->entries.lower_bound(cur_str);
-      if (it == assoc->entries.begin()) {
-        return AggregateConstValue::MakeLogic(Logic4::Zero(32u, true));
-      }
-      const auto prev_it = std::prev(it);
-      AssignAssocKeyVar(*call.args[0], prev_it->first, assoc->key_type, *mut_env);
-      return AggregateConstValue::MakeLogic(Logic4::FromI64(32u, 1, true));
     }
   }
 
@@ -510,16 +522,18 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               lookup = &pit->second;
             }
           }
-          if (const auto pit = lookup->params.find(node.name); pit != lookup->params.end()) {
-            return pit->second;
-          }
-          if (const auto eit = lookup->enums.find(node.name); eit != lookup->enums.end()) {
-            return ConstValue{eit->second};
-          }
-          if (const auto agit = lookup->aggregate_params.find(node.name);
-              agit != lookup->aggregate_params.end()) {
-            if (auto scalar = ToConstValue(agit->second); scalar.has_value()) {
-              return std::move(*scalar);
+          for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
+            if (const auto pit = cur->params.find(node.name); pit != cur->params.end()) {
+              return pit->second;
+            }
+            if (const auto eit = cur->enums.find(node.name); eit != cur->enums.end()) {
+              return ConstValue{eit->second};
+            }
+            if (const auto agit = cur->aggregate_params.find(node.name);
+                agit != cur->aggregate_params.end()) {
+              if (auto scalar = ToConstValue(agit->second); scalar.has_value()) {
+                return std::move(*scalar);
+              }
             }
           }
           return std::unexpected(
@@ -1065,9 +1079,8 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                     lookup = &pit->second;
                   }
                 }
-                if (const auto tit = lookup->typedefs.find(tid->name);
-                    tit != lookup->typedefs.end()) {
-                  return ConstValue{FormatResolvedType(tit->second)};
+                if (const ResolvedType* tv = lookup->FindTypedef(tid->name); tv != nullptr) {
+                  return ConstValue{FormatResolvedType(*tv)};
                 }
               }
               const ResolvedType rt = InferExprResolvedTypeElab(*node.args[0], env, pkg_envs);
@@ -1144,9 +1157,9 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                     lookup = &pit->second;
                   }
                 }
-                if (const auto ait = lookup->array_params.find(aid->name);
-                    ait != lookup->array_params.end()) {
-                  const auto sz = static_cast<int64_t>(ait->second.size());
+                if (const std::vector<ConstValue>* av = lookup->FindArrayParam(aid->name);
+                    av != nullptr) {
+                  const auto sz = static_cast<int64_t>(av->size());
                   int64_t ans = 0;
                   if (id->name == "$size") {
                     ans = sz;
@@ -1173,19 +1186,37 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                     lookup = &pit->second;
                   }
                 }
-                if (const auto tit = lookup->typedefs.find(tid->name);
-                    tit != lookup->typedefs.end()) {
-                  return ConstValue{Logic4::FromU64(32, tit->second.width, true)};
-                }
-                if (const auto pit = lookup->params.find(tid->name); pit != lookup->params.end()) {
-                  if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
-                    return ConstValue{Logic4::FromU64(32, lv->Width(), true)};
+                for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
+                  if (cur->var_types.contains(tid->name) || cur->array_params.contains(tid->name) ||
+                      cur->aggregate_params.contains(tid->name)) {
+                    break;
+                  }
+                  if (const auto tit = cur->typedefs.find(tid->name); tit != cur->typedefs.end()) {
+                    return ConstValue{Logic4::FromU64(32, tit->second.width, true)};
+                  }
+                  if (const auto pit2 = cur->params.find(tid->name); pit2 != cur->params.end()) {
+                    if (const auto* lv = std::get_if<Logic4>(&pit2->second); lv != nullptr) {
+                      return ConstValue{Logic4::FromU64(32, lv->Width(), true)};
+                    }
+                    break;
+                  }
+                  if (const auto eit = cur->enums.find(tid->name); eit != cur->enums.end()) {
+                    return ConstValue{Logic4::FromU64(32, eit->second.Width(), true)};
                   }
                 }
               }
-              const ResolvedType expr_rt = InferExprResolvedTypeElab(*node.args[0], env, pkg_envs);
-              return ConstValue{
-                  Logic4::FromU64(32, expr_rt.width > 0u ? expr_rt.width : 32u, true)};
+              const InferredExprTypeElab full_rt =
+                  InferExprTypeWithUnpackedElab(*node.args[0], env, pkg_envs);
+              uint64_t total_bits = full_rt.type.width > 0u ? full_rt.type.width : 32u;
+              for (const ResolvedUnpackedDim& ud : full_rt.unpacked_dims) {
+                if ((ud.kind == RangeDim::Kind::kRange || ud.kind == RangeDim::Kind::kSize) &&
+                    ud.count > 0u) {
+                  if (total_bits <= std::numeric_limits<uint64_t>::max() / ud.count) {
+                    total_bits *= ud.count;
+                  }
+                }
+              }
+              return ConstValue{Logic4::FromU64(32, total_bits, true)};
             }
             return EvalElabConstFuncCall(node, *id, env, pkg_envs, e.loc);
           }
@@ -1224,10 +1255,9 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                   lookup = &pit->second;
                 }
               }
-              if (const auto tit = lookup->typedefs.find(tdt.type_name);
-                  tit != lookup->typedefs.end()) {
-                target_sg = tit->second.is_signed;
-                to_two_state = !tit->second.four_state;
+              if (const ResolvedType* tv = lookup->FindTypedef(tdt.type_name); tv != nullptr) {
+                target_sg = tv->is_signed;
+                to_two_state = !tv->four_state;
               } else {
                 target_sg = tdt.is_signed;
               }
@@ -1274,14 +1304,12 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                 lookup = &pit->second;
               }
             }
-            if (const auto tit = lookup->typedefs.find(node.target_type);
-                tit != lookup->typedefs.end()) {
-              target_w = tit->second.width;
-              target_sg = tit->second.is_signed;
-              to_two_state = !tit->second.four_state;
-            } else if (const auto pit = lookup->params.find(node.target_type);
-                       pit != lookup->params.end()) {
-              if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+            if (const ResolvedType* tv = lookup->FindTypedef(node.target_type); tv != nullptr) {
+              target_w = tv->width;
+              target_sg = tv->is_signed;
+              to_two_state = !tv->four_state;
+            } else if (const ConstValue* pv = lookup->FindParam(node.target_type); pv != nullptr) {
+              if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
                 if (const auto u = lv->ToU64(); u.has_value() && *u > 0u) {
                   target_w = static_cast<uint32_t>(*u);
                 }
@@ -1629,8 +1657,8 @@ Result<ResolvedType> ResolveDataTypeElab(
           lookup = &pit->second;
         }
       }
-      if (const auto tit = lookup->typedefs.find(dt.type_name); tit != lookup->typedefs.end()) {
-        rt = tit->second;
+      if (const ResolvedType* tv = lookup->FindTypedef(dt.type_name); tv != nullptr) {
+        rt = *tv;
       } else {
         rt.width = 32;
         rt.four_state = false;
@@ -1789,12 +1817,23 @@ std::optional<PackedSliceRef> TryResolvePackedSlice(
       }
       lookup = &pit->second;
     }
-    if (lookup->aggregate_params.contains(id->name) || lookup->array_params.contains(id->name)) {
-      return std::nullopt;
-    }
     const Logic4* lv = nullptr;
-    if (const auto pit = lookup->params.find(id->name); pit != lookup->params.end()) {
-      lv = std::get_if<Logic4>(&pit->second);
+    const ResolvedType* ptv = nullptr;
+    for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
+      if (cur->aggregate_params.contains(id->name) || cur->array_params.contains(id->name)) {
+        return std::nullopt;
+      }
+      const auto pit2 = cur->params.find(id->name);
+      const auto ptit = cur->param_types.find(id->name);
+      if (pit2 != cur->params.end() || ptit != cur->param_types.end()) {
+        if (pit2 != cur->params.end()) {
+          lv = std::get_if<Logic4>(&pit2->second);
+        }
+        if (ptit != cur->param_types.end()) {
+          ptv = &ptit->second;
+        }
+        break;
+      }
     }
     if (require_value && lv == nullptr) {
       return std::nullopt;
@@ -1804,11 +1843,11 @@ std::optional<PackedSliceRef> TryResolvePackedSlice(
     out.root_pkg = id->package_scope;
     out.value = lv;
     out.bit_lsb = 0;
-    if (const auto ptit = lookup->param_types.find(id->name); ptit != lookup->param_types.end()) {
-      if (!ptit->second.is_packed) {
+    if (ptv != nullptr) {
+      if (!ptv->is_packed) {
         return std::nullopt;
       }
-      out.sub_type = ptit->second;
+      out.sub_type = *ptv;
       out.width = std::max<uint32_t>(1u, out.sub_type.width);
       out.is_signed = out.sub_type.is_signed;
       if (out.sub_type.packed_dims.empty() && out.sub_type.struct_fields.empty() &&
@@ -2138,27 +2177,29 @@ Result<AggregateConstValue> EvalElabAggregateConst(
               lookup = &pit->second;
             }
           }
-          if (const auto agit = lookup->aggregate_params.find(node.name);
-              agit != lookup->aggregate_params.end()) {
-            return agit->second;
-          }
-          if (const auto ait = lookup->array_params.find(node.name);
-              ait != lookup->array_params.end()) {
-            ArrayValue arr;
-            arr.left_bound = 0;
-            arr.right_bound =
-                ait->second.empty() ? -1 : static_cast<int32_t>(ait->second.size()) - 1;
-            arr.elements.reserve(ait->second.size());
-            for (const ConstValue& cv : ait->second) {
-              arr.elements.push_back(FromConstValue(cv));
+          for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
+            if (const auto agit = cur->aggregate_params.find(node.name);
+                agit != cur->aggregate_params.end()) {
+              return agit->second;
             }
-            return AggregateConstValue::MakeArray(std::move(arr));
-          }
-          if (const auto pit = lookup->params.find(node.name); pit != lookup->params.end()) {
-            return FromConstValue(pit->second);
-          }
-          if (const auto eit = lookup->enums.find(node.name); eit != lookup->enums.end()) {
-            return AggregateConstValue::MakeLogic(eit->second);
+            if (const auto ait = cur->array_params.find(node.name);
+                ait != cur->array_params.end()) {
+              ArrayValue arr;
+              arr.left_bound = 0;
+              arr.right_bound =
+                  ait->second.empty() ? -1 : static_cast<int32_t>(ait->second.size()) - 1;
+              arr.elements.reserve(ait->second.size());
+              for (const ConstValue& cv : ait->second) {
+                arr.elements.push_back(FromConstValue(cv));
+              }
+              return AggregateConstValue::MakeArray(std::move(arr));
+            }
+            if (const auto pit = cur->params.find(node.name); pit != cur->params.end()) {
+              return FromConstValue(pit->second);
+            }
+            if (const auto eit = cur->enums.find(node.name); eit != cur->enums.end()) {
+              return AggregateConstValue::MakeLogic(eit->second);
+            }
           }
           return std::unexpected(
               Error::Make(ErrorCode::kElaboration,
@@ -2515,8 +2556,8 @@ Result<uint32_t> EvalTypeBitWidthElab(
           lookup = &pit->second;
         }
       }
-      if (const auto tit = lookup->typedefs.find(dt.type_name); tit != lookup->typedefs.end()) {
-        base_w = tit->second.width;
+      if (const ResolvedType* tv = lookup->FindTypedef(dt.type_name); tv != nullptr) {
+        base_w = tv->width;
       } else {
         base_w = 32;
       }
@@ -2622,78 +2663,47 @@ ResolvedType InferExprResolvedTypeElab(
               lookup = &pit->second;
             }
           }
-          if (const auto vit = lookup->var_types.find(node.name); vit != lookup->var_types.end()) {
-            return vit->second;
-          }
-          if (const auto ptit = lookup->param_types.find(node.name);
-              ptit != lookup->param_types.end()) {
-            return ptit->second;
-          }
-          if (const auto pit = lookup->params.find(node.name); pit != lookup->params.end()) {
-            if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
-              return make_vec(lv->Width(), lv->IsSigned(), true);
+          for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
+            if (const auto vit = cur->var_types.find(node.name); vit != cur->var_types.end()) {
+              return vit->second;
             }
-            if (std::holds_alternative<double>(pit->second)) {
-              ResolvedType rt;
-              rt.kind = BaseTypeKind::kReal;
-              rt.width = 64u;
-              rt.is_signed = true;
-              rt.is_packed = false;
-              rt.four_state = false;
-              return rt;
+            if (const auto ptit = cur->param_types.find(node.name);
+                ptit != cur->param_types.end()) {
+              return ptit->second;
             }
-            if (std::holds_alternative<std::string>(pit->second)) {
-              ResolvedType rt;
-              rt.kind = BaseTypeKind::kString;
-              rt.width = 64u;
-              rt.is_packed = false;
-              rt.four_state = false;
-              return rt;
-            }
-          }
-          if (const auto eit = lookup->enums.find(node.name); eit != lookup->enums.end()) {
-            return make_vec(eit->second.Width(), eit->second.IsSigned(), true);
-          }
-          if (const auto tit = lookup->typedefs.find(node.name); tit != lookup->typedefs.end()) {
-            return tit->second;
-          }
-          return make_vec(1u, false, true);
-        } else if constexpr (std::is_same_v<T, MemberExpr>) {
-          if (node.base != nullptr) {
-            const ResolvedType bt = InferExprResolvedTypeElab(*node.base, env, pkg_envs);
-            for (const ResolvedStructField& sf : bt.struct_fields) {
-              if (sf.name == node.member) {
-                return FieldToResolvedType(sf);
+            if (const auto pit2 = cur->params.find(node.name); pit2 != cur->params.end()) {
+              if (const auto* lv = std::get_if<Logic4>(&pit2->second); lv != nullptr) {
+                return make_vec(lv->Width(), lv->IsSigned(), true);
+              }
+              if (std::holds_alternative<double>(pit2->second)) {
+                ResolvedType rt;
+                rt.kind = BaseTypeKind::kReal;
+                rt.width = 64u;
+                rt.is_signed = true;
+                rt.is_packed = false;
+                rt.four_state = false;
+                return rt;
+              }
+              if (std::holds_alternative<std::string>(pit2->second)) {
+                ResolvedType rt;
+                rt.kind = BaseTypeKind::kString;
+                rt.width = 64u;
+                rt.is_packed = false;
+                rt.four_state = false;
+                return rt;
               }
             }
+            if (const auto eit = cur->enums.find(node.name); eit != cur->enums.end()) {
+              return make_vec(eit->second.Width(), eit->second.IsSigned(), true);
+            }
+            if (const auto tit = cur->typedefs.find(node.name); tit != cur->typedefs.end()) {
+              return tit->second;
+            }
           }
           return make_vec(1u, false, true);
-        } else if constexpr (std::is_same_v<T, SliceExpr>) {
-          const ResolvedType bt = node.base != nullptr
-                                      ? InferExprResolvedTypeElab(*node.base, env, pkg_envs)
-                                      : make_vec(1u, false, true);
-          uint32_t w = 1u;
-          if (node.kind == SliceKind::kConstRange && node.lhs != nullptr && node.rhs != nullptr) {
-            const auto hi = EvalElabConstI64(*node.lhs, env, pkg_envs);
-            const auto lo = EvalElabConstI64(*node.rhs, env, pkg_envs);
-            if (hi.has_value() && lo.has_value()) {
-              w = sv::base::ClampedRangeSpan(*hi, *lo);
-            }
-          } else if (node.rhs != nullptr) {
-            const auto rw = EvalElabConstI64(*node.rhs, env, pkg_envs);
-            if (rw.has_value() && *rw > 0) {
-              w = static_cast<uint32_t>(*rw);
-            }
-          }
-          return make_vec(w, false, bt.four_state);
-        } else if constexpr (std::is_same_v<T, IndexExpr>) {
-          const ResolvedType bt = node.base != nullptr
-                                      ? InferExprResolvedTypeElab(*node.base, env, pkg_envs)
-                                      : make_vec(1u, false, true);
-          if (bt.packed_dims.size() > 1u && bt.packed_elem_width > 0u) {
-            return make_vec(bt.packed_elem_width, false, bt.four_state);
-          }
-          return make_vec(1u, false, bt.four_state);
+        } else if constexpr (std::is_same_v<T, MemberExpr> || std::is_same_v<T, SliceExpr> ||
+                             std::is_same_v<T, IndexExpr>) {
+          return InferExprTypeWithUnpackedElab(expr, env, pkg_envs).type;
         } else if constexpr (std::is_same_v<T, UnaryExpr>) {
           ResolvedType op = node.operand != nullptr
                                 ? InferExprResolvedTypeElab(*node.operand, env, pkg_envs)
@@ -2853,6 +2863,154 @@ ResolvedType InferExprResolvedTypeElab(
       expr.node);
 }
 
+InferredExprTypeElab InferExprTypeWithUnpackedElab(
+    const Expr& expr, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
+  auto make_vec = [](uint32_t width, bool is_signed, bool four_state) {
+    ResolvedType rt;
+    rt.kind = four_state ? BaseTypeKind::kLogic : BaseTypeKind::kBit;
+    rt.width = std::max<uint32_t>(1u, width);
+    rt.msb = static_cast<int32_t>(rt.width - 1u);
+    rt.lsb = 0;
+    rt.is_signed = is_signed;
+    rt.is_packed = true;
+    rt.four_state = four_state;
+    return rt;
+  };
+  if (const auto* id = std::get_if<IdentExpr>(&expr.node); id != nullptr) {
+    const ElabScopeEnv* lookup = &env;
+    if (!id->package_scope.empty()) {
+      if (const auto pit = pkg_envs.find(id->package_scope); pit != pkg_envs.end()) {
+        lookup = &pit->second;
+      }
+    }
+    for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
+      if (const auto vit = cur->var_types.find(id->name); vit != cur->var_types.end()) {
+        const auto uit = cur->var_unpacked_dims.find(id->name);
+        return InferredExprTypeElab{
+            .type = vit->second,
+            .unpacked_dims = (uit != cur->var_unpacked_dims.end())
+                                 ? uit->second
+                                 : std::vector<ResolvedUnpackedDim>{},
+        };
+      }
+      if (cur->param_types.contains(id->name) || cur->params.contains(id->name) ||
+          cur->enums.contains(id->name) || cur->typedefs.contains(id->name)) {
+        break;
+      }
+    }
+    return InferredExprTypeElab{.type = InferExprResolvedTypeElab(expr, env, pkg_envs),
+                                .unpacked_dims = {}};
+  }
+  if (const auto* mem = std::get_if<MemberExpr>(&expr.node); mem != nullptr) {
+    if (mem->base != nullptr) {
+      const InferredExprTypeElab bt = InferExprTypeWithUnpackedElab(*mem->base, env, pkg_envs);
+      if (bt.unpacked_dims.empty() && bt.type.packed_dims.empty()) {
+        for (const ResolvedStructField& sf : bt.type.struct_fields) {
+          if (sf.name == mem->member) {
+            return InferredExprTypeElab{.type = FieldToResolvedType(sf),
+                                        .unpacked_dims = sf.unpacked_dims};
+          }
+        }
+      }
+    }
+    return InferredExprTypeElab{.type = make_vec(1u, false, true), .unpacked_dims = {}};
+  }
+  if (const auto* sl = std::get_if<SliceExpr>(&expr.node); sl != nullptr) {
+    InferredExprTypeElab bt =
+        sl->base != nullptr
+            ? InferExprTypeWithUnpackedElab(*sl->base, env, pkg_envs)
+            : InferredExprTypeElab{.type = make_vec(1u, false, true), .unpacked_dims = {}};
+    uint32_t span = 1u;
+    if (sl->kind == SliceKind::kConstRange && sl->lhs != nullptr && sl->rhs != nullptr) {
+      const auto hi = EvalElabConstI64(*sl->lhs, env, pkg_envs);
+      const auto lo = EvalElabConstI64(*sl->rhs, env, pkg_envs);
+      if (hi.has_value() && lo.has_value()) {
+        span = sv::base::ClampedRangeSpan(*hi, *lo);
+      }
+    } else if (sl->rhs != nullptr) {
+      const auto rw = EvalElabConstI64(*sl->rhs, env, pkg_envs);
+      if (rw.has_value() && *rw > 0) {
+        span = static_cast<uint32_t>(*rw);
+      }
+    }
+    if (!bt.unpacked_dims.empty()) {
+      bt.unpacked_dims.front() = ResolvedUnpackedDim{
+          .kind = RangeDim::Kind::kRange,
+          .left = static_cast<int32_t>(span > 0u ? span - 1u : 0u),
+          .right = 0,
+          .count = span,
+          .assoc_key_type = {},
+      };
+      return bt;
+    }
+    const bool has_sub_elem = !bt.type.packed_dims.empty() &&
+                              (bt.type.packed_dims.size() > 1u || bt.type.packed_elem_width > 0u ||
+                               !bt.type.struct_fields.empty());
+    if (has_sub_elem) {
+      const auto [d_msb, d_lsb] = bt.type.packed_dims.front();
+      const uint32_t d_span = std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(d_msb, d_lsb));
+      const uint32_t elem_w = bt.type.packed_elem_width > 0u
+                                  ? bt.type.packed_elem_width
+                                  : std::max<uint32_t>(1u, bt.type.width / d_span);
+      ResolvedType sub = std::move(bt.type);
+      sub.packed_dims.front() = {static_cast<int32_t>(span > 0u ? span - 1u : 0u), 0};
+      const uint64_t wide = static_cast<uint64_t>(span) * static_cast<uint64_t>(elem_w);
+      sub.width = static_cast<uint32_t>(
+          std::clamp<uint64_t>(wide, 1u, std::numeric_limits<uint32_t>::max()));
+      sub.msb = static_cast<int32_t>(sub.width - 1u);
+      sub.lsb = 0;
+      sub.is_signed = false;
+      sub.packed_elem_width = elem_w;
+      return InferredExprTypeElab{.type = std::move(sub), .unpacked_dims = {}};
+    }
+    return InferredExprTypeElab{.type = make_vec(span, false, bt.type.four_state),
+                                .unpacked_dims = {}};
+  }
+  if (const auto* idx = std::get_if<IndexExpr>(&expr.node); idx != nullptr) {
+    InferredExprTypeElab bt =
+        idx->base != nullptr
+            ? InferExprTypeWithUnpackedElab(*idx->base, env, pkg_envs)
+            : InferredExprTypeElab{.type = make_vec(1u, false, true), .unpacked_dims = {}};
+    if (!bt.unpacked_dims.empty()) {
+      bt.unpacked_dims.erase(bt.unpacked_dims.begin());
+      return bt;
+    }
+    const bool has_sub_elem = !bt.type.packed_dims.empty() &&
+                              (bt.type.packed_dims.size() > 1u || bt.type.packed_elem_width > 0u ||
+                               !bt.type.struct_fields.empty());
+    if (has_sub_elem) {
+      const auto [d_msb, d_lsb] = bt.type.packed_dims.front();
+      const uint32_t d_span = std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(d_msb, d_lsb));
+      const uint32_t elem_w = bt.type.packed_elem_width > 0u
+                                  ? bt.type.packed_elem_width
+                                  : std::max<uint32_t>(1u, bt.type.width / d_span);
+      ResolvedType sub = std::move(bt.type);
+      sub.packed_dims.erase(sub.packed_dims.begin());
+      sub.width = elem_w;
+      sub.is_signed = false;
+      if (!sub.packed_dims.empty()) {
+        const auto [n_msb, n_lsb] = sub.packed_dims.front();
+        const uint32_t n_span = std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(n_msb, n_lsb));
+        const bool still_multi =
+            sub.packed_dims.size() > 1u || !sub.struct_fields.empty() || elem_w > n_span;
+        sub.msb = still_multi ? static_cast<int32_t>(elem_w - 1u) : n_msb;
+        sub.lsb = still_multi ? 0 : n_lsb;
+        sub.packed_elem_width = still_multi ? std::max<uint32_t>(1u, elem_w / n_span) : 0u;
+      } else {
+        sub.msb = static_cast<int32_t>(elem_w - 1u);
+        sub.lsb = 0;
+        sub.packed_elem_width = 0u;
+      }
+      return InferredExprTypeElab{.type = std::move(sub), .unpacked_dims = {}};
+    }
+    return InferredExprTypeElab{.type = make_vec(1u, false, bt.type.four_state),
+                                .unpacked_dims = {}};
+  }
+  return InferredExprTypeElab{.type = InferExprResolvedTypeElab(expr, env, pkg_envs),
+                              .unpacked_dims = {}};
+}
+
 Result<ResolvedType> ResolveTypeOpElab(
     const TypeOpExpr& top, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
@@ -2867,8 +3025,8 @@ Result<ResolvedType> ResolveTypeOpElab(
           lookup = &pit->second;
         }
       }
-      if (const auto tit = lookup->typedefs.find(id->name); tit != lookup->typedefs.end()) {
-        return tit->second;
+      if (const ResolvedType* tv = lookup->FindTypedef(id->name); tv != nullptr) {
+        return *tv;
       }
     }
     return InferExprResolvedTypeElab(*top.expr, env, pkg_envs);

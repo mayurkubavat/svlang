@@ -246,8 +246,8 @@ void CheckChildPortWidthMismatches(
     return;
   }
   std::unordered_map<std::string_view, const ElaboratedSignal*> child_ports;
-  child_ports.reserve(child.ports.size());
-  for (const ElaboratedSignal& p : child.ports) {
+  child_ports.reserve(child.Ports().size());
+  for (const ElaboratedSignal& p : child.Ports()) {
     child_ports.emplace(p.name, &p);
   }
   const std::string_view gen_prefix =
@@ -263,8 +263,8 @@ void CheckChildPortWidthMismatches(
         port = pit->second;
       }
     } else {
-      if (pos_idx < child.ports.size()) {
-        port = &child.ports[pos_idx];
+      if (pos_idx < child.Ports().size()) {
+        port = &child.Ports()[pos_idx];
       }
       ++pos_idx;
     }
@@ -359,35 +359,35 @@ Status ValidateDefaultNettypeNoneInstance(const ElaboratedInstance& inst,
     return OkStatus();
   }
   std::unordered_set<std::string_view> declared;
-  declared.reserve(inst.ports.size() + inst.signals.size() + inst.params.size() +
-                   inst.enum_constants.size() + inst.children.size() + 16u);
-  for (const ElaboratedSignal& p : inst.ports) {
+  declared.reserve(inst.Ports().size() + inst.Signals().size() + inst.Params().size() +
+                   inst.EnumConstants().size() + inst.children.size() + 16u);
+  for (const ElaboratedSignal& p : inst.Ports()) {
     declared.insert(p.name);
   }
-  for (const ElaboratedSignal& s : inst.signals) {
+  for (const ElaboratedSignal& s : inst.Signals()) {
     declared.insert(s.name);
     if (const size_t dot = s.name.rfind('.'); dot != std::string::npos) {
       declared.insert(std::string_view(s.name).substr(dot + 1u));
     }
   }
-  for (const auto& [k, _] : inst.params) {
+  for (const auto& [k, _] : inst.Params()) {
     declared.insert(k);
   }
-  for (const auto& [k, _] : inst.array_params) {
+  for (const auto& [k, _] : inst.ArrayParams()) {
     declared.insert(k);
   }
-  for (const auto& [k, _] : inst.aggregate_params) {
+  for (const auto& [k, _] : inst.AggregateParams()) {
     declared.insert(k);
   }
-  for (const auto& [k, _] : inst.enum_constants) {
+  for (const auto& [k, _] : inst.EnumConstants()) {
     declared.insert(k);
   }
-  for (const SubprogramDecl* sub : inst.subprograms) {
+  for (const SubprogramDecl* sub : inst.Subprograms()) {
     if (sub != nullptr) {
       declared.insert(sub->name);
     }
   }
-  for (const ClockingDecl* cb : inst.clockings) {
+  for (const ClockingDecl* cb : inst.Clockings()) {
     if (cb != nullptr && !cb->name.empty()) {
       declared.insert(cb->name);
     }
@@ -415,8 +415,12 @@ Status ValidateDefaultNettypeNoneInstance(const ElaboratedInstance& inst,
     if (declared.contains(name)) {
       return true;
     }
+    const std::string key(name);
+    if (inst.FindParam(key) != nullptr || inst.FindArrayParam(key) != nullptr ||
+        inst.FindAggregateParam(key) != nullptr || inst.FindEnumConstant(key) != nullptr) {
+      return true;
+    }
     if (gctx != nullptr) {
-      const std::string key(name);
       if (gctx->params.contains(key) || gctx->array_params.contains(key) ||
           gctx->aggregate_params.contains(key)) {
         return true;
@@ -463,16 +467,16 @@ Status ValidateDefaultNettypeNoneInstance(const ElaboratedInstance& inst,
         e->node);
   };
 
-  for (size_t i = 0; i < inst.assigns.size(); ++i) {
-    const ContinuousAssignDecl* ca = inst.assigns[i];
+  for (size_t i = 0; i < inst.Assigns().size(); ++i) {
+    const ContinuousAssignDecl* ca = inst.Assigns()[i];
     if (ca == nullptr) {
       continue;
     }
     const GenerateContext* gctx =
-        (i < inst.assign_gen_ctxs.size()) ? inst.assign_gen_ctxs[i].get() : nullptr;
+        (i < inst.AssignGenCtxs().size()) ? inst.AssignGenCtxs()[i].get() : nullptr;
     SV_RETURN_IF_ERROR(check_net_expr(ca->lhs.get(), gctx, ca->loc, check_net_expr));
   }
-  for (const AliasDecl* al : inst.aliases) {
+  for (const AliasDecl* al : inst.Aliases()) {
     if (al == nullptr) {
       continue;
     }
@@ -480,13 +484,13 @@ Status ValidateDefaultNettypeNoneInstance(const ElaboratedInstance& inst,
       SV_RETURN_IF_ERROR(check_net_expr(net.get(), nullptr, al->loc, check_net_expr));
     }
   }
-  for (size_t i = 0; i < inst.gates.size(); ++i) {
-    const GateInstDecl* g = inst.gates[i];
+  for (size_t i = 0; i < inst.Gates().size(); ++i) {
+    const GateInstDecl* g = inst.Gates()[i];
     if (g == nullptr) {
       continue;
     }
     const GenerateContext* gctx =
-        (i < inst.gate_gen_ctxs.size()) ? inst.gate_gen_ctxs[i].get() : nullptr;
+        (i < inst.GateGenCtxs().size()) ? inst.GateGenCtxs()[i].get() : nullptr;
     for (const ExprPtr& term : g->terminals) {
       SV_RETURN_IF_ERROR(check_net_expr(term.get(), gctx, g->loc, check_net_expr));
     }
@@ -528,11 +532,11 @@ Status ValidateInstanceConformanceSemanticsRec(
 
   std::unordered_map<std::string, const ElaboratedSignal*> parent_sigs;
   if (emit_warning && !inst.children.empty()) {
-    parent_sigs.reserve(inst.ports.size() + inst.signals.size());
-    for (const ElaboratedSignal& p : inst.ports) {
+    parent_sigs.reserve(inst.Ports().size() + inst.Signals().size());
+    for (const ElaboratedSignal& p : inst.Ports()) {
       parent_sigs.insert_or_assign(p.name, &p);
     }
-    for (const ElaboratedSignal& s : inst.signals) {
+    for (const ElaboratedSignal& s : inst.Signals()) {
       parent_sigs.insert_or_assign(s.name, &s);
     }
   }
@@ -575,15 +579,15 @@ Status ValidateInstanceConformanceSemanticsRec(
       sig_nettypes.insert_or_assign(s.name, std::nullopt);
     }
   };
-  for (const ElaboratedSignal& p : inst.ports) {
+  for (const ElaboratedSignal& p : inst.Ports()) {
     record_sig(p);
   }
-  for (const ElaboratedSignal& s : inst.signals) {
+  for (const ElaboratedSignal& s : inst.Signals()) {
     record_sig(s);
   }
 
   // Clause 28: Gate and bidirectional switch user-defined nettype checks.
-  for (const GateInstDecl* g : inst.gates) {
+  for (const GateInstDecl* g : inst.Gates()) {
     if (g == nullptr) {
       continue;
     }
@@ -649,18 +653,18 @@ Status ValidateInstanceConformanceSemanticsRec(
   }
 
   // IEEE 1800-2023 §23.9: Warn when a procedural local variable shadows a module-level signal/port.
-  if (emit_warning && !inst.processes.empty()) {
+  if (emit_warning && !inst.Processes().empty()) {
     std::unordered_set<std::string> mod_sig_names;
-    mod_sig_names.reserve(inst.ports.size() + inst.signals.size());
-    for (const ElaboratedSignal& p : inst.ports) {
+    mod_sig_names.reserve(inst.Ports().size() + inst.Signals().size());
+    for (const ElaboratedSignal& p : inst.Ports()) {
       mod_sig_names.insert(p.name);
     }
-    for (const ElaboratedSignal& s : inst.signals) {
+    for (const ElaboratedSignal& s : inst.Signals()) {
       if (s.gen_ctx == nullptr) {
         mod_sig_names.insert(s.name);
       }
     }
-    for (const ProcessDecl* proc : inst.processes) {
+    for (const ProcessDecl* proc : inst.Processes()) {
       if (proc != nullptr) {
         CheckShadowedStmtDecls(proc->body.get(), mod_sig_names, inst.module_name, emit_warning);
       }
@@ -671,29 +675,29 @@ Status ValidateInstanceConformanceSemanticsRec(
   {
     std::unordered_set<std::string> known_names;
     std::unordered_set<std::string> var_names;
-    for (const ElaboratedSignal& p : inst.ports) {
+    for (const ElaboratedSignal& p : inst.Ports()) {
       known_names.insert(p.name);
       if (p.type.net_kind == NetKind::kNone && !p.type.is_user_nettype &&
           p.port_dir != PortDir::kInout) {
         var_names.insert(p.name);
       }
     }
-    for (const ElaboratedSignal& s : inst.signals) {
+    for (const ElaboratedSignal& s : inst.Signals()) {
       known_names.insert(s.name);
       if (s.type.net_kind == NetKind::kNone && !s.type.is_user_nettype) {
         var_names.insert(s.name);
       }
     }
-    for (const auto& [pname, _] : inst.params) {
+    for (const auto& [pname, _] : inst.Params()) {
       known_names.insert(pname);
     }
-    for (const auto& [pname, _] : inst.array_params) {
+    for (const auto& [pname, _] : inst.ArrayParams()) {
       known_names.insert(pname);
     }
-    for (const auto& [ename, _] : inst.enum_constants) {
+    for (const auto& [ename, _] : inst.EnumConstants()) {
       known_names.insert(ename);
     }
-    for (const ClockingDecl* cb : inst.clockings) {
+    for (const ClockingDecl* cb : inst.Clockings()) {
       if (cb != nullptr && !cb->name.empty()) {
         known_names.insert(cb->name);
       }
@@ -720,8 +724,8 @@ Status ValidateInstanceConformanceSemanticsRec(
 
     // 1. Check undeclared bare identifiers in sensitivity lists `@(posedge clkk)`.
     if (!has_wildcard_import) {
-      for (size_t pi = 0; pi < inst.processes.size(); ++pi) {
-        const ProcessDecl* proc = inst.processes[pi];
+      for (size_t pi = 0; pi < inst.Processes().size(); ++pi) {
+        const ProcessDecl* proc = inst.Processes()[pi];
         if (proc == nullptr || proc->body == nullptr) {
           continue;
         }
@@ -730,14 +734,16 @@ Status ValidateInstanceConformanceSemanticsRec(
           continue;
         }
         const GenerateContext* gctx =
-            (pi < inst.process_gen_ctxs.size()) ? inst.process_gen_ctxs[pi].get() : nullptr;
+            (pi < inst.ProcessGenCtxs().size()) ? inst.ProcessGenCtxs()[pi].get() : nullptr;
         for (const EventTerm& term : ec->control.terms) {
           const Expr* base = StripSelectBase(term.expr.get());
           const IdentExpr* id = BareIdentOf(base);
           if (id == nullptr || id->name.empty() || id->name[0] == '$') {
             continue;
           }
-          if (known_names.contains(id->name)) {
+          if (known_names.contains(id->name) || inst.FindParam(id->name) != nullptr ||
+              inst.FindArrayParam(id->name) != nullptr ||
+              inst.FindEnumConstant(id->name) != nullptr) {
             continue;
           }
           if (gctx != nullptr &&
@@ -757,7 +763,7 @@ Status ValidateInstanceConformanceSemanticsRec(
     std::unordered_map<std::string, uint32_t> whole_cont_drivers;
     std::unordered_set<std::string> whole_cont_driven;
     std::unordered_set<std::string> any_cont_driven;
-    for (const ContinuousAssignDecl* ca : inst.assigns) {
+    for (const ContinuousAssignDecl* ca : inst.Assigns()) {
       if (ca == nullptr || ca->lhs == nullptr) {
         continue;
       }
@@ -858,7 +864,7 @@ Status ValidateInstanceConformanceSemanticsRec(
             s->node);
       };
       const std::unordered_set<std::string> empty_shadow;
-      for (const ProcessDecl* proc : inst.processes) {
+      for (const ProcessDecl* proc : inst.Processes()) {
         if (proc != nullptr) {
           SV_RETURN_IF_ERROR(check_proc_writes(proc->body.get(), empty_shadow, check_proc_writes));
         }

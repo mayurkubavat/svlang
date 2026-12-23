@@ -21,14 +21,96 @@ using namespace sv::syntax;
 using sv::syntax::NetKind;
 
 struct ElabScopeEnv {
+  /// Optional immutable enclosing scope (e.g. `$unit` or outer module/generate scope)
+  /// inherited by pointer instead of deep-copying all symbol maps.
+  const ElabScopeEnv* parent = nullptr;
+
   std::unordered_map<std::string, ConstValue> params;
   std::unordered_map<std::string, std::vector<ConstValue>> array_params;
   std::unordered_map<std::string, AggregateConstValue> aggregate_params;
   std::unordered_map<std::string, ResolvedType> param_types;
   std::unordered_map<std::string, ResolvedType> typedefs;
   std::unordered_map<std::string, ResolvedType> var_types;
+  std::unordered_map<std::string, std::vector<ResolvedUnpackedDim>> var_unpacked_dims;
   std::unordered_map<std::string, Logic4> enums;
   std::unordered_map<std::string, const SubprogramDecl*> functions;
+
+  [[nodiscard]] const ConstValue* FindParam(const std::string& name) const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (const auto it = cur->params.find(name); it != cur->params.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+  [[nodiscard]] const std::vector<ConstValue>* FindArrayParam(
+      const std::string& name) const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (const auto it = cur->array_params.find(name); it != cur->array_params.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+  [[nodiscard]] const AggregateConstValue* FindAggregateParam(
+      const std::string& name) const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (const auto it = cur->aggregate_params.find(name); it != cur->aggregate_params.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+  [[nodiscard]] const ResolvedType* FindParamType(const std::string& name) const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (const auto it = cur->param_types.find(name); it != cur->param_types.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+  [[nodiscard]] const ResolvedType* FindTypedef(const std::string& name) const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (const auto it = cur->typedefs.find(name); it != cur->typedefs.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+  [[nodiscard]] const ResolvedType* FindVarType(const std::string& name) const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (const auto it = cur->var_types.find(name); it != cur->var_types.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+  [[nodiscard]] std::pair<const ResolvedType*, const std::vector<ResolvedUnpackedDim>*>
+  FindVarTypeAndUnpackedDims(const std::string& name) const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (const auto it = cur->var_types.find(name); it != cur->var_types.end()) {
+        const auto uit = cur->var_unpacked_dims.find(name);
+        return {&it->second, (uit != cur->var_unpacked_dims.end()) ? &uit->second : nullptr};
+      }
+    }
+    return {nullptr, nullptr};
+  }
+  [[nodiscard]] const Logic4* FindEnum(const std::string& name) const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (const auto it = cur->enums.find(name); it != cur->enums.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+  [[nodiscard]] const SubprogramDecl* FindFunction(const std::string& name) const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (const auto it = cur->functions.find(name); it != cur->functions.end()) {
+        return it->second;
+      }
+    }
+    return nullptr;
+  }
 };
 
 struct ConstTypeInfo {
@@ -155,6 +237,15 @@ struct PackedSliceRef {
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
 
 /// Infers the elaborated `ResolvedType` of an expression for `type(expr)` and `$typename` (§6.23).
+struct InferredExprTypeElab {
+  ResolvedType type;
+  std::vector<ResolvedUnpackedDim> unpacked_dims;
+};
+
+[[nodiscard]] InferredExprTypeElab InferExprTypeWithUnpackedElab(
+    const Expr& expr, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
+
 [[nodiscard]] ResolvedType InferExprResolvedTypeElab(
     const Expr& expr, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);

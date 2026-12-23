@@ -103,11 +103,11 @@ std::optional<int64_t> ParamI64(const sv::sema::ElaboratedInstance* inst, std::s
   if (inst == nullptr) {
     return std::nullopt;
   }
-  const auto it = inst->params.find(std::string(name));
-  if (it == inst->params.end()) {
+  const auto* pv = inst->FindParam(std::string(name));
+  if (pv == nullptr) {
     return std::nullopt;
   }
-  const auto* lv = std::get_if<sv::Logic4>(&it->second);
+  const auto* lv = std::get_if<sv::Logic4>(pv);
   if (lv == nullptr) {
     return std::nullopt;
   }

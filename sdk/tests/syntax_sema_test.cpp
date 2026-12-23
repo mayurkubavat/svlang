@@ -306,7 +306,7 @@ endmodule
                            std::string_view port_name) -> std::optional<sv::syntax::PortDir> {
     for (const auto& ch : elab->roots[0].children) {
       if (ch.inst_name == child_name) {
-        for (const auto& p : ch.ports) {
+        for (const auto& p : ch.Ports()) {
           if (p.name == port_name) {
             return p.port_dir;
           }
@@ -668,10 +668,10 @@ endmodule
   auto elab = sv::sema::Elaborate(*unit, opts);
   EXPECT_TRUE(elab.has_value());
   if (elab.has_value()) {
-    const auto it = elab->roots[0].params.find("S");
-    EXPECT_TRUE(it != elab->roots[0].params.end());
-    if (it != elab->roots[0].params.end()) {
-      const auto* lv = std::get_if<sv::Logic4>(&it->second);
+    const auto* pv = elab->roots[0].FindParam("S");
+    EXPECT_TRUE(pv != nullptr);
+    if (pv != nullptr) {
+      const auto* lv = std::get_if<sv::Logic4>(pv);
       EXPECT_TRUE(lv != nullptr && lv->ToU64() == 60u);
     }
   }
@@ -730,7 +730,7 @@ endmodule
   }
   const auto& root = elab->roots[0];
   auto check_sig = [&](std::string_view name, uint32_t expected_w, bool expect_net) {
-    for (const auto& p : root.ports) {
+    for (const auto& p : root.Ports()) {
       if (p.name == name) {
         EXPECT_TRUE(p.type.width == expected_w);
         if (expect_net) {
@@ -739,7 +739,7 @@ endmodule
         return;
       }
     }
-    for (const auto& s : root.signals) {
+    for (const auto& s : root.Signals()) {
       if (s.name == name) {
         EXPECT_TRUE(s.type.width == expected_w);
         if (expect_net) {
@@ -834,10 +834,10 @@ endmodule
   }
   const auto& root = elab->roots[0];
   auto check_param = [&](std::string_view name, uint64_t expected) {
-    const auto it = root.params.find(std::string(name));
-    EXPECT_TRUE(it != root.params.end());
-    if (it != root.params.end()) {
-      const auto* lv = std::get_if<sv::Logic4>(&it->second);
+    const auto* pv = root.FindParam(std::string(name));
+    EXPECT_TRUE(pv != nullptr);
+    if (pv != nullptr) {
+      const auto* lv = std::get_if<sv::Logic4>(pv);
       EXPECT_TRUE(lv != nullptr && lv->ToU64() == expected);
     }
   };
@@ -846,7 +846,7 @@ endmodule
   check_param("P3", 0u);
   check_param("P4", 0xFFu);
   check_param("P5", 0xAu);
-  EXPECT_TRUE(root.concurrent_asserts.size() == 11u);
+  EXPECT_TRUE(root.ConcurrentAsserts().size() == 11u);
 }
 
 void TestFourStateEnumMemberValue() {
@@ -1028,7 +1028,7 @@ endconfig
   const auto& root = elab->roots[0];
   // Verify `type(din) same_w;` resolved to 8-bit width matching `din`.
   bool found_same_w = false;
-  for (const auto& s : root.signals) {
+  for (const auto& s : root.Signals()) {
     if (s.name == "same_w") {
       found_same_w = true;
       EXPECT_TRUE(s.type.width == 8u);
@@ -1041,20 +1041,19 @@ endconfig
   for (const auto& ch : root.children) {
     if (ch.inst_name == "u_sub") {
       found_sub = true;
-      EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 16u);
-      const auto iu = ch.params.find("IS_U");
-      const auto nu = ch.params.find("NOT_U");
-      const auto sc = ch.params.find("SCALE");
-      const auto unb = ch.params.find("UNB");
-      EXPECT_TRUE(iu != ch.params.end() && std::get_if<sv::Logic4>(&iu->second) != nullptr &&
-                  std::get<sv::Logic4>(iu->second).ToU64() == 1u);
-      EXPECT_TRUE(nu != ch.params.end() && std::get_if<sv::Logic4>(&nu->second) != nullptr &&
-                  std::get<sv::Logic4>(nu->second).ToU64() == 0u);
+      EXPECT_TRUE(!ch.Ports().empty() && ch.Ports()[0].type.width == 16u);
+      const auto* iu = ch.FindParam("IS_U");
+      const auto* nu = ch.FindParam("NOT_U");
+      const auto* sc = ch.FindParam("SCALE");
+      const auto* unb = ch.FindParam("UNB");
+      EXPECT_TRUE(iu != nullptr && std::get_if<sv::Logic4>(iu) != nullptr &&
+                  std::get<sv::Logic4>(*iu).ToU64() == 1u);
+      EXPECT_TRUE(nu != nullptr && std::get_if<sv::Logic4>(nu) != nullptr &&
+                  std::get<sv::Logic4>(*nu).ToU64() == 0u);
       // `defparam u_sub.SCALE = 2.0;` overrides default `1.5` per IEEE 1800-2023 §23.10.1.
-      EXPECT_TRUE(sc != ch.params.end() && std::get_if<double>(&sc->second) != nullptr &&
-                  std::get<double>(sc->second) == 2.0);
-      EXPECT_TRUE(unb != ch.params.end() &&
-                  std::holds_alternative<sv::sema::UnboundedConst>(unb->second));
+      EXPECT_TRUE(sc != nullptr && std::get_if<double>(sc) != nullptr &&
+                  std::get<double>(*sc) == 2.0);
+      EXPECT_TRUE(unb != nullptr && std::holds_alternative<sv::sema::UnboundedConst>(*unb));
     }
   }
   EXPECT_TRUE(found_sub);
@@ -1094,16 +1093,16 @@ endmodule
     EXPECT_TRUE(elab.has_value());
     if (elab.has_value()) {
       for (const auto& ch : elab->roots[0].children) {
-        const auto wit = ch.params.find("W");
-        EXPECT_TRUE(wit != ch.params.end());
-        if (wit != ch.params.end()) {
-          const auto* lv = std::get_if<sv::Logic4>(&wit->second);
+        const auto* wv = ch.FindParam("W");
+        EXPECT_TRUE(wv != nullptr);
+        if (wv != nullptr) {
+          const auto* lv = std::get_if<sv::Logic4>(wv);
           if (ch.inst_name == "u_named") {
             EXPECT_TRUE(lv != nullptr && lv->ToU64() == 16u);
-            EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 16u);
+            EXPECT_TRUE(!ch.Ports().empty() && ch.Ports()[0].type.width == 16u);
           } else if (ch.inst_name == "u_pos") {
             EXPECT_TRUE(lv != nullptr && lv->ToU64() == 24u);
-            EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 24u);
+            EXPECT_TRUE(!ch.Ports().empty() && ch.Ports()[0].type.width == 24u);
           }
         }
       }
@@ -1120,13 +1119,13 @@ endmodule
     auto elab = sv::sema::Elaborate(*unit, opts);
     EXPECT_TRUE(elab.has_value());
     if (elab.has_value()) {
-      const auto wit = elab->roots[0].params.find("W");
-      EXPECT_TRUE(wit != elab->roots[0].params.end());
-      if (wit != elab->roots[0].params.end()) {
-        const auto* lv = std::get_if<sv::Logic4>(&wit->second);
+      const auto* wv = elab->roots[0].FindParam("W");
+      EXPECT_TRUE(wv != nullptr);
+      if (wv != nullptr) {
+        const auto* lv = std::get_if<sv::Logic4>(wv);
         EXPECT_TRUE(lv != nullptr && lv->ToU64() == 32u);
       }
-      EXPECT_TRUE(!elab->roots[0].ports.empty() && elab->roots[0].ports[0].type.width == 32u);
+      EXPECT_TRUE(!elab->roots[0].Ports().empty() && elab->roots[0].Ports()[0].type.width == 32u);
     }
   }
 }
@@ -1373,12 +1372,12 @@ endmodule
       if (elab.has_value()) {
         const auto& root = elab->roots.at(0);
         auto param_i64 = [&](std::string_view pname) -> int64_t {
-          const auto it = root.params.find(std::string(pname));
-          EXPECT_TRUE(it != root.params.end());
-          if (it == root.params.end()) {
+          const auto* pv = root.FindParam(std::string(pname));
+          EXPECT_TRUE(pv != nullptr);
+          if (pv == nullptr) {
             return -1;
           }
-          const auto* lv = std::get_if<sv::Logic4>(&it->second);
+          const auto* lv = std::get_if<sv::Logic4>(pv);
           EXPECT_TRUE(lv != nullptr);
           return (lv != nullptr) ? static_cast<int64_t>(lv->ToU64().value_or(0)) : -1;
         };
@@ -1388,7 +1387,7 @@ endmodule
         EXPECT_TRUE(param_i64("V_H3") == int64_t{10});
 
         const sv::sema::ElaboratedSignal* hi_pipe = nullptr;
-        for (const auto& s : root.signals) {
+        for (const auto& s : root.Signals()) {
           if (s.name == "hi_pipe") {
             hi_pipe = &s;
             break;
@@ -1470,7 +1469,7 @@ endmodule
   // Verify wreal & interconnect ports.
   bool saw_vin = false;
   bool saw_bus = false;
-  for (const auto& p : top.ports) {
+  for (const auto& p : top.Ports()) {
     if (p.name == "vin") {
       saw_vin = true;
       EXPECT_TRUE(p.type.kind == sv::syntax::BaseTypeKind::kReal);
@@ -1487,7 +1486,7 @@ endmodule
   // Verify EEnet UDN metadata, struct real fields, and shortreal.
   bool saw_vdd = false;
   bool saw_sr = false;
-  for (const auto& s : top.signals) {
+  for (const auto& s : top.Signals()) {
     if (s.name == "vdd") {
       saw_vdd = true;
       EXPECT_TRUE(s.type.is_user_nettype);
@@ -1508,11 +1507,11 @@ endmodule
 
   // Verify compile-time IEEE §20.5 / §20.8 math evaluation.
   const auto get_real = [&](const char* nm) -> double {
-    const auto it = top.params.find(nm);
-    EXPECT_TRUE(it != top.params.end());
-    if (it == top.params.end())
+    const auto* pv = top.FindParam(nm);
+    EXPECT_TRUE(pv != nullptr);
+    if (pv == nullptr)
       return -999.0;
-    const auto* dv = std::get_if<double>(&it->second);
+    const auto* dv = std::get_if<double>(pv);
     EXPECT_TRUE(dv != nullptr);
     return dv != nullptr ? *dv : -999.0;
   };
@@ -2227,19 +2226,19 @@ endmodule
         EXPECT_TRUE(u1.full_path == "top.u_1");
         EXPECT_TRUE(u0.canonical_body != nullptr);
         EXPECT_TRUE(u0.canonical_body == u1.canonical_body);
-        EXPECT_TRUE(u0.ports.size() == 2u && u1.ports.size() == 2u);
-        EXPECT_TRUE(u0.ports[0].type.width == 12u && u1.ports[0].type.width == 12u);
-        EXPECT_TRUE(u0.signals.size() == 1u && u1.signals.size() == 1u);
-        EXPECT_TRUE(u0.signals[0].name == "g_wide.wide_tap");
-        EXPECT_TRUE(u1.signals[0].name == "g_wide.wide_tap");
-        EXPECT_TRUE(u0.signals[0].type.width == 12u && u1.signals[0].type.width == 12u);
+        EXPECT_TRUE(u0.Ports().size() == 2u && u1.Ports().size() == 2u);
+        EXPECT_TRUE(u0.Ports()[0].type.width == 12u && u1.Ports()[0].type.width == 12u);
+        EXPECT_TRUE(u0.Signals().size() == 1u && u1.Signals().size() == 1u);
+        EXPECT_TRUE(u0.Signals()[0].name == "g_wide.wide_tap");
+        EXPECT_TRUE(u1.Signals()[0].name == "g_wide.wide_tap");
+        EXPECT_TRUE(u0.Signals()[0].type.width == 12u && u1.Signals()[0].type.width == 12u);
         EXPECT_TRUE(u0.children.size() == 1u && u1.children.size() == 1u);
         EXPECT_TRUE(u0.children[0].full_path == "top.u_0.u_sub");
         EXPECT_TRUE(u1.children[0].full_path == "top.u_1.u_sub");
         EXPECT_TRUE(u0.children[0].canonical_body != nullptr);
         EXPECT_TRUE(u0.children[0].canonical_body == u1.children[0].canonical_body);
-        EXPECT_TRUE(u0.children[0].ports[0].type.width == 12u);
-        EXPECT_TRUE(u1.children[0].ports[0].type.width == 12u);
+        EXPECT_TRUE(u0.children[0].Ports()[0].type.width == 12u);
+        EXPECT_TRUE(u1.children[0].Ports()[0].type.width == 12u);
       }
     }
   }
@@ -2305,12 +2304,12 @@ endmodule
         EXPECT_TRUE(kids.size() == 5u);
         EXPECT_TRUE(kids[0].canonical_body != kids[1].canonical_body);
         EXPECT_TRUE(kids[1].canonical_body != kids[2].canonical_body);
-        EXPECT_TRUE(kids[0].ports[0].type.width == 8u && kids[0].ports[1].type.width == 8u);
-        EXPECT_TRUE(kids[1].ports[0].type.width == 16u && kids[1].ports[1].type.width == 16u);
-        EXPECT_TRUE(kids[2].ports[0].type.width == 16u && kids[2].ports[1].type.width == 8u);
+        EXPECT_TRUE(kids[0].Ports()[0].type.width == 8u && kids[0].Ports()[1].type.width == 8u);
+        EXPECT_TRUE(kids[1].Ports()[0].type.width == 16u && kids[1].Ports()[1].type.width == 16u);
+        EXPECT_TRUE(kids[2].Ports()[0].type.width == 16u && kids[2].Ports()[1].type.width == 8u);
         EXPECT_TRUE(kids[3].canonical_body != kids[4].canonical_body);
-        EXPECT_TRUE(kids[3].signals.size() == 1u && kids[3].signals[0].name == "g_neg.neg_sig");
-        EXPECT_TRUE(kids[4].signals.size() == 1u && kids[4].signals[0].name == "g_pos.pos_sig");
+        EXPECT_TRUE(kids[3].Signals().size() == 1u && kids[3].Signals()[0].name == "g_neg.neg_sig");
+        EXPECT_TRUE(kids[4].Signals().size() == 1u && kids[4].Signals()[0].name == "g_pos.pos_sig");
       }
     }
   }
@@ -2378,8 +2377,8 @@ endmodule
           EXPECT_TRUE(tiles[i].canonical_body == tile_body);
           EXPECT_TRUE(tiles[i].children.size() == 1u);
           EXPECT_TRUE(tiles[i].children[0].canonical_body == leaf_body);
-          EXPECT_TRUE(tiles[i].children[0].ports[0].type.width == 8u);
-          EXPECT_TRUE(tiles[i].children[0].signals[0].type.width == 4u);
+          EXPECT_TRUE(tiles[i].children[0].Ports()[0].type.width == 8u);
+          EXPECT_TRUE(tiles[i].children[0].Signals()[0].type.width == 4u);
         }
       }
     }
@@ -2774,12 +2773,12 @@ endmodule
 
   const auto& top = elab->roots.at(0);
   auto get_i64 = [&](std::string_view pname) -> int64_t {
-    const auto it = top.params.find(std::string(pname));
-    EXPECT_TRUE(it != top.params.end());
-    if (it == top.params.end()) {
+    const auto* pv = top.FindParam(std::string(pname));
+    EXPECT_TRUE(pv != nullptr);
+    if (pv == nullptr) {
       return -999999;
     }
-    const auto* lv = std::get_if<Logic4>(&it->second);
+    const auto* lv = std::get_if<Logic4>(pv);
     EXPECT_TRUE(lv != nullptr);
     if (lv == nullptr) {
       return -999999;
@@ -2788,12 +2787,12 @@ endmodule
     return wide.has_value() ? static_cast<int64_t>(*wide) : -999999;
   };
   auto get_str = [&](std::string_view pname) -> std::string {
-    const auto it = top.params.find(std::string(pname));
-    EXPECT_TRUE(it != top.params.end());
-    if (it == top.params.end()) {
+    const auto* pv = top.FindParam(std::string(pname));
+    EXPECT_TRUE(pv != nullptr);
+    if (pv == nullptr) {
       return {};
     }
-    const auto* sv_p = std::get_if<std::string>(&it->second);
+    const auto* sv_p = std::get_if<std::string>(pv);
     EXPECT_TRUE(sv_p != nullptr);
     return sv_p != nullptr ? *sv_p : std::string{};
   };
@@ -2849,9 +2848,9 @@ endmodule
   EXPECT_TRUE(get_i64("U_RES") == 77);
 
   // Verify aggregate_params stored on top instance & package_aggregate_params on design.
-  EXPECT_TRUE(top.aggregate_params.contains("CFG"));
-  EXPECT_TRUE(top.aggregate_params.contains("MAT"));
-  EXPECT_TRUE(top.aggregate_params.contains("MADE"));
+  EXPECT_TRUE(top.FindAggregateParam("CFG") != nullptr);
+  EXPECT_TRUE(top.FindAggregateParam("MAT") != nullptr);
+  EXPECT_TRUE(top.FindAggregateParam("MADE") != nullptr);
   EXPECT_TRUE(elab->package_aggregate_params.contains("agg_pkg"));
   EXPECT_TRUE(elab->package_aggregate_params.at("agg_pkg").contains("PKG_CFG"));
 
@@ -2861,14 +2860,14 @@ endmodule
   for (const auto& ch : top.children) {
     if (ch.inst_name == "u_c0") {
       saw_c0 = true;
-      EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 16u);
-      const auto corner = ch.params.find("CORNER");
-      EXPECT_TRUE(corner != ch.params.end() && std::get<Logic4>(corner->second).ToU64() == 9u);
+      EXPECT_TRUE(!ch.Ports().empty() && ch.Ports()[0].type.width == 16u);
+      const auto* corner = ch.FindParam("CORNER");
+      EXPECT_TRUE(corner != nullptr && std::get<Logic4>(*corner).ToU64() == 9u);
     } else if (ch.inst_name == "u_c1") {
       saw_c1 = true;
-      EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 64u);
-      const auto corner = ch.params.find("CORNER");
-      EXPECT_TRUE(corner != ch.params.end() && std::get<Logic4>(corner->second).ToU64() == 8u);
+      EXPECT_TRUE(!ch.Ports().empty() && ch.Ports()[0].type.width == 64u);
+      const auto* corner = ch.FindParam("CORNER");
+      EXPECT_TRUE(corner != nullptr && std::get<Logic4>(*corner).ToU64() == 8u);
     }
   }
   EXPECT_TRUE(saw_c0 && saw_c1);
@@ -2908,7 +2907,11 @@ endmodule
   EXPECT_TRUE(cfg_w_expr != nullptr);
   if (cfg_w_expr != nullptr) {
     std::unordered_map<std::string, AggregateConstValue> bindings;
-    bindings.emplace("CFG", *top.aggregate_params.at("CFG"));
+    const auto* cfg_agg = top.FindAggregateParam("CFG");
+    EXPECT_TRUE(cfg_agg != nullptr && *cfg_agg != nullptr);
+    if (cfg_agg != nullptr && *cfg_agg != nullptr) {
+      bindings.emplace("CFG", **cfg_agg);
+    }
     auto standalone_res = sv::sema::EvalAggregateConstExpr(*cfg_w_expr, bindings);
     EXPECT_TRUE(standalone_res.has_value() && standalone_res->AsLogic() != nullptr &&
                 standalone_res->AsLogic()->ToU64() == 32u);
@@ -2979,10 +2982,12 @@ endconfig
         if (root.children.size() == 2u) {
           EXPECT_TRUE(root.children[0].inst_name == "u0");
           EXPECT_TRUE(root.children[0].module_name == "fast_alu");
-          EXPECT_TRUE(std::get<sv::Logic4>(root.children[0].params.at("LATENCY")).ToU64() == 1u);
+          const auto* lat0 = root.children[0].FindParam("LATENCY");
+          EXPECT_TRUE(lat0 != nullptr && std::get<sv::Logic4>(*lat0).ToU64() == 1u);
           EXPECT_TRUE(root.children[1].inst_name == "u1");
           EXPECT_TRUE(root.children[1].module_name == "slow_alu");
-          EXPECT_TRUE(std::get<sv::Logic4>(root.children[1].params.at("LATENCY")).ToU64() == 4u);
+          const auto* lat1 = root.children[1].FindParam("LATENCY");
+          EXPECT_TRUE(lat1 != nullptr && std::get<sv::Logic4>(*lat1).ToU64() == 4u);
         }
       }
 
@@ -3066,18 +3071,21 @@ endmodule
         for (const auto& ch : root.children) {
           if (ch.inst_name == "u_child") {
             saw_child = true;
-            EXPECT_TRUE(std::get<sv::Logic4>(ch.params.at("W")).ToU64() == 16u);
-            EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 16u);
+            const auto* wv = ch.FindParam("W");
+            EXPECT_TRUE(wv != nullptr && std::get<sv::Logic4>(*wv).ToU64() == 16u);
+            EXPECT_TRUE(!ch.Ports().empty() && ch.Ports()[0].type.width == 16u);
           } else if (ch.inst_name == "u_default") {
             saw_default = true;
-            EXPECT_TRUE(std::get<sv::Logic4>(ch.params.at("W")).ToU64() == 8u);
-            EXPECT_TRUE(!ch.ports.empty() && ch.ports[0].type.width == 8u);
+            const auto* wv = ch.FindParam("W");
+            EXPECT_TRUE(wv != nullptr && std::get<sv::Logic4>(*wv).ToU64() == 8u);
+            EXPECT_TRUE(!ch.Ports().empty() && ch.Ports()[0].type.width == 8u);
           } else if (ch.inst_name == "u_mid" && !ch.children.empty()) {
             const auto& lf = ch.children[0];
             if (lf.inst_name == "u_leaf") {
               saw_deep_leaf = true;
-              EXPECT_TRUE(std::get<sv::Logic4>(lf.params.at("W")).ToU64() == 32u);
-              EXPECT_TRUE(!lf.ports.empty() && lf.ports[0].type.width == 32u);
+              const auto* wv = lf.FindParam("W");
+              EXPECT_TRUE(wv != nullptr && std::get<sv::Logic4>(*wv).ToU64() == 32u);
+              EXPECT_TRUE(!lf.Ports().empty() && lf.Ports()[0].type.width == 32u);
             }
           }
         }
@@ -3329,8 +3337,10 @@ endmodule
     EXPECT_TRUE(elab->roots[0].module_name == "top_a");
     EXPECT_TRUE(elab->roots[1].module_name == "top_b");
     EXPECT_TRUE(elab->roots[2].module_name == "glbl");
-    EXPECT_TRUE(elab->roots[0].signals.size() == 1u && elab->roots[0].signals[0].type.width == 12u);
-    EXPECT_TRUE(elab->roots[1].signals.size() == 1u && elab->roots[1].signals[0].type.width == 20u);
+    EXPECT_TRUE(elab->roots[0].Signals().size() == 1u &&
+                elab->roots[0].Signals()[0].type.width == 12u);
+    EXPECT_TRUE(elab->roots[1].Signals().size() == 1u &&
+                elab->roots[1].Signals()[0].type.width == 20u);
   }
 }
 
@@ -3470,14 +3480,14 @@ endmodule
     }
     return;
   }
-  const auto& params = elab->roots[0].params;
+  const auto& root = elab->roots[0];
   auto expect_param = [&](const char* name, uint64_t expected) {
-    const auto it = params.find(name);
-    EXPECT_TRUE(it != params.end());
-    if (it == params.end()) {
+    const auto* pv = root.FindParam(name);
+    EXPECT_TRUE(pv != nullptr);
+    if (pv == nullptr) {
       return;
     }
-    const auto* lv = std::get_if<sv::Logic4>(&it->second);
+    const auto* lv = std::get_if<sv::Logic4>(pv);
     EXPECT_TRUE(lv != nullptr);
     if (lv == nullptr) {
       return;

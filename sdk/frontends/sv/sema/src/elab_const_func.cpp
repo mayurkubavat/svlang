@@ -201,15 +201,14 @@ bool TryEvalPatternIndexKey(const PatternItem& item, const ElabScopeEnv& env,
     }
   }
   if (item.key.has_value() && !item.key->empty()) {
-    if (const auto eit = env.enums.find(*item.key);
-        eit != env.enums.end() && eit->second.IsKnown()) {
-      if (const auto u = eit->second.Resize(64u, eit->second.IsSigned()).ToU64(); u.has_value()) {
+    if (const Logic4* ev = env.FindEnum(*item.key); ev != nullptr && ev->IsKnown()) {
+      if (const auto u = ev->Resize(64u, ev->IsSigned()).ToU64(); u.has_value()) {
         out = static_cast<int64_t>(*u);
         return true;
       }
     }
-    if (const auto pit = env.params.find(*item.key); pit != env.params.end()) {
-      if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr && lv->IsKnown()) {
+    if (const ConstValue* pv = env.FindParam(*item.key); pv != nullptr) {
+      if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr && lv->IsKnown()) {
         if (const auto u = lv->Resize(64u, lv->IsSigned()).ToU64(); u.has_value()) {
           out = static_cast<int64_t>(*u);
           return true;
@@ -234,7 +233,7 @@ bool IsPatternTypeKey(const PatternItem& item, const ResolvedType* target_type,
   if (target_type != nullptr && !target_type->type_name.empty() && target_type->type_name == k) {
     return true;
   }
-  return env.typedefs.contains(*item.key);
+  return env.FindTypedef(*item.key) != nullptr;
 }
 
 Result<ConstValue> EvalPatternForStruct(
@@ -852,22 +851,20 @@ Status ExecConstStmt(const Stmt& stmt, ConstExecState& st) {
                   lookup = &pit->second;
                 }
               }
-              if (const auto ait = lookup->array_params.find(id->name);
-                  ait != lookup->array_params.end() && !ait->second.empty()) {
-                dims.emplace_back(0, static_cast<int64_t>(ait->second.size()) - 1);
+              if (const std::vector<ConstValue>* av = lookup->FindArrayParam(id->name);
+                  av != nullptr && !av->empty()) {
+                dims.emplace_back(0, static_cast<int64_t>(av->size()) - 1);
               }
-              if (const auto ptit = lookup->param_types.find(id->name);
-                  ptit != lookup->param_types.end()) {
-                for (const auto& [hi, lo] : ptit->second.packed_dims) {
+              if (const ResolvedType* ptv = lookup->FindParamType(id->name); ptv != nullptr) {
+                for (const auto& [hi, lo] : ptv->packed_dims) {
                   dims.emplace_back(hi, lo);
                 }
-                if (ptit->second.packed_dims.empty() && dims.empty() && ptit->second.width > 1u) {
-                  dims.emplace_back(ptit->second.msb, ptit->second.lsb);
+                if (ptv->packed_dims.empty() && dims.empty() && ptv->width > 1u) {
+                  dims.emplace_back(ptv->msb, ptv->lsb);
                 }
               } else if (dims.empty()) {
-                if (const auto pit = lookup->params.find(id->name); pit != lookup->params.end()) {
-                  if (const auto* lv = std::get_if<Logic4>(&pit->second);
-                      lv != nullptr && lv->Width() > 0u) {
+                if (const ConstValue* pv = lookup->FindParam(id->name); pv != nullptr) {
+                  if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr && lv->Width() > 0u) {
                     dims.emplace_back(static_cast<int64_t>(lv->Width()) - 1, 0);
                   }
                 }
@@ -978,14 +975,15 @@ Result<AggregateConstValue> EvalElabConstFuncCallAggregate(
     }
     lookup = &pit->second;
   }
-  const auto fit = lookup->functions.find(callee_id.name);
-  if (fit == lookup->functions.end() || fit->second == nullptr || fit->second->is_task) {
+  const SubprogramDecl* fn_ptr = lookup->FindFunction(callee_id.name);
+  if (fn_ptr == nullptr || fn_ptr->is_task) {
     return std::unexpected(Error::Make(
         ErrorCode::kElaboration,
         sv::Format("unsupported function call '{}' in constant expression", callee_id.name), loc));
   }
-  const SubprogramDecl& fn = *fit->second;
-  ConstExecState st{.env = *lookup, .pkg_envs = pkg_envs, .depth = depth + 1};
+  const SubprogramDecl& fn = *fn_ptr;
+  ConstExecState st{
+      .env = ElabScopeEnv{.parent = lookup}, .pkg_envs = pkg_envs, .depth = depth + 1};
 
   // Bind formal parameters (positional, named, or default; scalar or aggregate).
   for (size_t i = 0; i < fn.args.size(); ++i) {
@@ -1124,8 +1122,8 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
           lookup = &pit->second;
         }
       }
-      if (const auto tit = lookup->typedefs.find(pat.target_type); tit != lookup->typedefs.end()) {
-        target_type = &tit->second;
+      if (const ResolvedType* tv = lookup->FindTypedef(pat.target_type); tv != nullptr) {
+        target_type = tv;
       }
     } else if (pat.target_data_type != nullptr) {
       if (auto r = ResolveDataTypeElab(*pat.target_data_type, env, pkg_envs); r.has_value()) {
@@ -1159,7 +1157,17 @@ Result<AggregateConstValue> EvalElabAggregateAssignPattern(
           ev = CoerceScalarAggregate(std::move(ev), target_type);
         }
         std::string key;
-        if (item.key.has_value()) {
+        if (item.key_expr != nullptr) {
+          if (auto kv =
+                  EvalElabAggregateConst(*item.key_expr, env, pkg_envs, nullptr, nullptr, mut_env);
+              kv.has_value()) {
+            key = CanonicalAssocKey(*kv);
+          } else if (item.key.has_value()) {
+            key = *item.key;
+          } else {
+            key = std::to_string(pos_idx++);
+          }
+        } else if (item.key.has_value()) {
           int64_t kidx = 0;
           if (d0.assoc_key_type != "string" && TryEvalPatternIndexKey(item, env, pkg_envs, kidx)) {
             key = std::to_string(kidx);
@@ -1599,8 +1607,8 @@ Result<ConstValue> EvalElabAssignPattern(
           lookup = &pit->second;
         }
       }
-      if (const auto tit = lookup->typedefs.find(pat.target_type); tit != lookup->typedefs.end()) {
-        target_type = &tit->second;
+      if (const ResolvedType* tv = lookup->FindTypedef(pat.target_type); tv != nullptr) {
+        target_type = tv;
       }
     } else if (pat.target_data_type != nullptr) {
       if (auto tw = EvalTypeBitWidthElab(*pat.target_data_type, env, pkg_envs); tw.has_value()) {
@@ -1957,16 +1965,16 @@ Status BindParamDeclElab(const ParamDecl& p, ElabScopeEnv& env, GenerateContext*
         lookup = &pit->second;
       }
     }
-    if (const auto agit = lookup->aggregate_params.find(id->name);
-        agit != lookup->aggregate_params.end() && !agit->second.IsScalar()) {
+    if (const AggregateConstValue* agv = lookup->FindAggregateParam(id->name);
+        agv != nullptr && !agv->IsScalar()) {
       if (gen_ctx != nullptr) {
         gen_ctx->aggregate_params.insert_or_assign(
-            p.name, std::make_shared<const AggregateConstValue>(agit->second));
+            p.name, std::make_shared<const AggregateConstValue>(*agv));
       }
-      if (const auto ptit = lookup->param_types.find(id->name); ptit != lookup->param_types.end()) {
-        env.param_types.insert_or_assign(p.name, ptit->second);
+      if (const ResolvedType* ptv = lookup->FindParamType(id->name); ptv != nullptr) {
+        env.param_types.insert_or_assign(p.name, *ptv);
       }
-      env.aggregate_params.insert_or_assign(p.name, agit->second);
+      env.aggregate_params.insert_or_assign(p.name, *agv);
       return OkStatus();
     }
   }

@@ -260,6 +260,27 @@ class Elaborator {
       isolated_unit_scopes_.push_back(std::move(iso_env));
     }
 
+    auto make_unit_tables = [](const ScopeEnv& src) -> std::shared_ptr<const UnitScopeTables> {
+      auto tbl = std::make_shared<UnitScopeTables>();
+      tbl->params = src.params;
+      tbl->array_params = src.array_params;
+      tbl->aggregate_params.reserve(src.aggregate_params.size());
+      for (const auto& [k, v] : src.aggregate_params) {
+        tbl->aggregate_params.emplace(k, std::make_shared<const AggregateConstValue>(v));
+      }
+      tbl->param_types = src.param_types;
+      tbl->typedefs = src.typedefs;
+      tbl->enum_constants = src.enums;
+      return tbl;
+    };
+    unit_scope_tables_ = make_unit_tables(unit_scope_);
+    isolated_unit_tables_.clear();
+    isolated_unit_tables_.reserve(isolated_unit_scopes_.size());
+    for (const ScopeEnv& iso : isolated_unit_scopes_) {
+      isolated_unit_tables_.push_back(make_unit_tables(iso));
+    }
+    design.unit_scope = unit_scope_tables_;
+
     for (const ModuleDecl& mod : unit_.modules) {
       const std::string lib = mod.library_name.empty() ? "work" : mod.library_name;
       const std::string lkey = lib + '\0' + mod.name;
@@ -1012,7 +1033,7 @@ class Elaborator {
       const uint64_t child_boundary_hash =
           use_partition_cache
               ? detail::ComputeInterfaceBoundaryHash(spec.inst_ast, body->child_specs, modules_,
-                                                     out.ports, out.signals)
+                                                     out.Ports(), out.Signals())
               : 0ULL;
       auto child =
           ElaborateModule(*effective_child_mod, spec.inst_name, cpath, *child_ov_ptr, spec.inst_ast,
@@ -1063,10 +1084,12 @@ class Elaborator {
       const std::unordered_map<std::string, ResolvedType>* type_overrides,
       const std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>*
           aggregate_overrides) {
-    ScopeEnv env =
-        (mod.compilation_unit_id != 0 && mod.compilation_unit_id <= isolated_unit_scopes_.size())
-            ? isolated_unit_scopes_[mod.compilation_unit_id - 1u]
-            : unit_scope_;
+    const bool has_iso_unit =
+        (mod.compilation_unit_id != 0 && mod.compilation_unit_id <= isolated_unit_scopes_.size());
+    const ScopeEnv& base_unit_scope =
+        has_iso_unit ? isolated_unit_scopes_[mod.compilation_unit_id - 1u] : unit_scope_;
+    ScopeEnv env;
+    env.parent = &base_unit_scope;
     CanonicalInstanceBody out;
     out.module_name = mod.name;
     out.library_name = mod.library_name.empty() ? "work" : mod.library_name;
@@ -1075,6 +1098,8 @@ class Elaborator {
     out.timescale = mod.timescale;
     out.decl = &mod;
     out.loc = mod.loc;
+    out.unit_scope =
+        has_iso_unit ? isolated_unit_tables_[mod.compilation_unit_id - 1u] : unit_scope_tables_;
 
     // 1. Apply any header imports & register module-level constant functions first.
     for (const ModuleItem& item : mod.items) {
@@ -1252,6 +1277,11 @@ class Elaborator {
         }
       }
       env.var_types.insert_or_assign(port.name, *rt);
+      if (!udims.empty()) {
+        env.var_unpacked_dims.insert_or_assign(port.name, udims);
+      } else {
+        env.var_unpacked_dims.erase(port.name);
+      }
       out.ports.push_back(ElaboratedSignal{
           .name = port.name,
           .port_dir = pdir,
@@ -1533,6 +1563,11 @@ class Elaborator {
               const std::string sname =
                   gen_prefix.empty() ? node.name : (gen_prefix + "." + node.name);
               env.var_types.insert_or_assign(node.name, rt);
+              if (!udims.empty()) {
+                env.var_unpacked_dims.insert_or_assign(node.name, udims);
+              } else {
+                env.var_unpacked_dims.erase(node.name);
+              }
               out.signals.push_back(ElaboratedSignal{
                   .name = sname,
                   .port_dir = PortDir::kNone,
@@ -1589,7 +1624,13 @@ class Elaborator {
               for (const std::string& ti : node.target_instances) {
                 ab.resolved_instances.push_back(SubstituteBindPathParams(ti, env));
               }
-              ab.bind_params = env.params;
+              // Capture module + all enclosing generate-scope parameters without copying `$unit`.
+              for (const ScopeEnv* cur = &env; cur != nullptr && cur->parent != nullptr;
+                   cur = cur->parent) {
+                for (const auto& [k, v] : cur->params) {
+                  ab.bind_params.try_emplace(k, v);
+                }
+              }
               out.active_binds.push_back(std::move(ab));
               return OkStatus();
             } else if constexpr (std::is_same_v<T, DefparamDecl>) {
@@ -1682,7 +1723,8 @@ class Elaborator {
                       Error::Make(ErrorCode::kElaboration,
                                   "generate-for loop exceeded maximum iteration limit", node.loc));
                 }
-                ScopeEnv iter_env = env;
+                ScopeEnv iter_env;
+                iter_env.parent = &env;
                 const Logic4 genvar_val = Logic4::FromI64(32, cur, true);
                 iter_env.params.insert_or_assign(node.var_name, genvar_val);
                 SV_ASSIGN_OR_RETURN(const int64_t cond, EvalConstI64(*node.cond_expr, iter_env));
@@ -1906,10 +1948,9 @@ class Elaborator {
                       lookup = &pit->second;
                     }
                   }
-                  if (const auto tit = lookup->typedefs.find(ov_id->name);
-                      tit != lookup->typedefs.end()) {
+                  if (const ResolvedType* tv = lookup->FindTypedef(ov_id->name); tv != nullptr) {
                     if (!target_name.empty()) {
-                      child_type_overrides.insert_or_assign(target_name, tit->second);
+                      child_type_overrides.insert_or_assign(target_name, *tv);
                     }
                     continue;
                   }
@@ -1924,22 +1965,22 @@ class Elaborator {
                     }
                     continue;
                   }
-                  if (const auto agit = lookup->aggregate_params.find(ov_id->name);
-                      agit != lookup->aggregate_params.end() && !agit->second.IsScalar()) {
+                  if (const AggregateConstValue* agv = lookup->FindAggregateParam(ov_id->name);
+                      agv != nullptr && !agv->IsScalar()) {
                     if (!target_name.empty()) {
                       child_aggregate_overrides.insert_or_assign(
-                          target_name, std::make_shared<const AggregateConstValue>(agit->second));
-                      if (const auto ait = lookup->array_params.find(ov_id->name);
-                          ait != lookup->array_params.end()) {
-                        child_array_overrides.insert_or_assign(target_name, ait->second);
+                          target_name, std::make_shared<const AggregateConstValue>(*agv));
+                      if (const std::vector<ConstValue>* av = lookup->FindArrayParam(ov_id->name);
+                          av != nullptr) {
+                        child_array_overrides.insert_or_assign(target_name, *av);
                       }
                     }
                     continue;
                   }
-                  if (const auto ait = lookup->array_params.find(ov_id->name);
-                      ait != lookup->array_params.end()) {
+                  if (const std::vector<ConstValue>* av = lookup->FindArrayParam(ov_id->name);
+                      av != nullptr) {
                     if (!target_name.empty()) {
-                      child_array_overrides.insert_or_assign(target_name, ait->second);
+                      child_array_overrides.insert_or_assign(target_name, *av);
                     }
                     continue;
                   }
@@ -2179,8 +2220,8 @@ class Elaborator {
             lookup = &pit->second;
           }
         }
-        if (const auto tit = lookup->typedefs.find(dt.type_name); tit != lookup->typedefs.end()) {
-          rt = tit->second;
+        if (const ResolvedType* tv = lookup->FindTypedef(dt.type_name); tv != nullptr) {
+          rt = *tv;
           if (dt.net_kind != NetKind::kNone) {
             rt.net_kind = dt.net_kind;
             rt.drive_strength = dt.drive_strength;
@@ -2190,14 +2231,14 @@ class Elaborator {
           const size_t dot = dt.type_name.find('.');
           const std::string root_name =
               (dot == std::string::npos) ? dt.type_name : dt.type_name.substr(0, dot);
-          if (const auto vit = env.var_types.find(root_name); vit != env.var_types.end()) {
+          if (const ResolvedType* vt = env.FindVarType(root_name); vt != nullptr) {
             if (dot == std::string::npos) {
-              rt = vit->second;
+              rt = *vt;
               rt.net_kind = dt.net_kind;
               rt.drive_strength = dt.drive_strength;
               rt.charge_strength = dt.charge_strength;
             } else {
-              const std::vector<ResolvedStructField>* fields = &vit->second.struct_fields;
+              const std::vector<ResolvedStructField>* fields = &vt->struct_fields;
               const ResolvedStructField* matched = nullptr;
               size_t pos = dot + 1;
               while (pos <= dt.type_name.size()) {
@@ -2320,6 +2361,8 @@ class Elaborator {
       int32_t first_msb = 0;
       int32_t first_lsb = 0;
       uint32_t first_span = 1;
+      std::vector<std::pair<int32_t, int32_t>> new_packed_dims;
+      new_packed_dims.reserve(dt.packed_dims.size() + rt.packed_dims.size());
       for (size_t i = 0; i < dt.packed_dims.size(); ++i) {
         const RangeDim& d = dt.packed_dims[i];
         if (d.kind == RangeDim::Kind::kRange && d.msb != nullptr && d.lsb != nullptr) {
@@ -2332,7 +2375,7 @@ class Elaborator {
           }
           const uint32_t span = *span_opt;
           packed_mult *= span;
-          rt.packed_dims.emplace_back(static_cast<int32_t>(hi), static_cast<int32_t>(lo));
+          new_packed_dims.emplace_back(static_cast<int32_t>(hi), static_cast<int32_t>(lo));
           if (i == 0) {
             first_msb = static_cast<int32_t>(hi);
             first_lsb = static_cast<int32_t>(lo);
@@ -2342,7 +2385,7 @@ class Elaborator {
           SV_ASSIGN_OR_RETURN(const int64_t sz, EvalConstI64(*d.msb, env));
           const auto span = static_cast<uint32_t>(std::max<int64_t>(1, sz));
           packed_mult *= span;
-          rt.packed_dims.emplace_back(static_cast<int32_t>(span - 1), 0);
+          new_packed_dims.emplace_back(static_cast<int32_t>(span - 1), 0);
           if (i == 0) {
             first_msb = static_cast<int32_t>(span - 1);
             first_lsb = 0;
@@ -2350,8 +2393,10 @@ class Elaborator {
           }
         }
       }
+      new_packed_dims.insert(new_packed_dims.end(), rt.packed_dims.begin(), rt.packed_dims.end());
+      rt.packed_dims = std::move(new_packed_dims);
       rt.width = std::max<uint32_t>(1, packed_mult);
-      const bool multi_packed = (dt.packed_dims.size() >= 2) || (base_w > 1u);
+      const bool multi_packed = (rt.packed_dims.size() >= 2) || (base_w > 1u);
       rt.msb = multi_packed ? static_cast<int32_t>(rt.width - 1) : first_msb;
       rt.lsb = multi_packed ? 0 : first_lsb;
       if (multi_packed && first_span > 0) {
@@ -2367,7 +2412,8 @@ class Elaborator {
         [&](const auto& node) {
           using T = std::decay_t<decltype(node)>;
           if constexpr (std::is_same_v<T, BlockStmt>) {
-            ScopeEnv local_env = env;
+            ScopeEnv local_env;
+            local_env.parent = &env;
             for (const std::unique_ptr<TypedefDecl>& td : node.local_typedefs) {
               if (td != nullptr) {
                 if (auto rt = ResolveType(td->type, local_env); rt.has_value()) {
@@ -3198,13 +3244,13 @@ class Elaborator {
             return false;
         }
       };
-      for (const ElaboratedSignal& sig : inst.signals) {
+      for (const ElaboratedSignal& sig : inst.Signals()) {
         if (is_2state_net(sig.type)) {
           SV_RETURN_IF_ERROR(EmitTier2Error(
               sv::Format("net '{}' cannot have a 2-state data type", sig.name), sig.loc));
         }
       }
-      for (const ElaboratedSignal& port : inst.ports) {
+      for (const ElaboratedSignal& port : inst.Ports()) {
         if (is_2state_net(port.type)) {
           SV_RETURN_IF_ERROR(EmitTier2Error(
               sv::Format("net port '{}' cannot have a 2-state data type", port.name), port.loc));
@@ -3221,12 +3267,12 @@ class Elaborator {
         }
       }
       const std::unordered_set<std::string> empty_ro;
-      for (const ProcessDecl* proc : inst.processes) {
+      for (const ProcessDecl* proc : inst.Processes()) {
         if (proc != nullptr) {
           SV_RETURN_IF_ERROR(ValidateStmtSemantics(proc->body.get(), mod_const_vars, empty_ro));
         }
       }
-      for (const SubprogramDecl* sub : inst.subprograms) {
+      for (const SubprogramDecl* sub : inst.Subprograms()) {
         if (sub == nullptr) {
           continue;
         }
@@ -3253,7 +3299,7 @@ class Elaborator {
       // 3. IEEE 1800-2023 §16.10–§16.13: SVA local variables, match items, multi-clock rules,
       // and bounded range checks on `s_always` / weak `eventually`.
       const std::unordered_set<std::string> empty_sva_set;
-      for (const ConcurrentAssertDecl* ca : inst.concurrent_asserts) {
+      for (const ConcurrentAssertDecl* ca : inst.ConcurrentAsserts()) {
         if (ca != nullptr) {
           const std::string clk0 = ca->prop.clock_event.has_value()
                                        ? ClockEventKey(*ca->prop.clock_event)
@@ -3263,7 +3309,7 @@ class Elaborator {
                                                       /*check_match_targets=*/false));
         }
       }
-      for (const SvaNamedDecl* sd : inst.sva_decls) {
+      for (const SvaNamedDecl* sd : inst.SvaDecls()) {
         if (sd == nullptr) {
           continue;
         }
@@ -3307,7 +3353,7 @@ class Elaborator {
   // ===========================================================================
 
   static std::string SubstituteBindPathParams(const std::string& raw, const ScopeEnv& env) {
-    if (raw.find('[') == std::string::npos || env.params.empty()) {
+    if (raw.find('[') == std::string::npos) {
       return raw;
     }
     std::string out;
@@ -3318,8 +3364,8 @@ class Elaborator {
         const size_t close = raw.find(']', i + 1u);
         if (close != std::string::npos) {
           const std::string inner = raw.substr(i + 1u, close - i - 1u);
-          if (const auto pit = env.params.find(inner); pit != env.params.end()) {
-            if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+          if (const ConstValue* pv = env.FindParam(inner); pv != nullptr) {
+            if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
               const auto iv = static_cast<int64_t>(lv->Resize(64, true).ToU64().value_or(0));
               out.push_back('[');
               out += std::to_string(iv);
@@ -3512,10 +3558,10 @@ class Elaborator {
       for (;;) {
         const std::string key =
             cur_gp.empty() ? std::string(name) : (std::string(cur_gp) + "." + std::string(name));
-        if (const auto* s = lookup_in_vec(parent.signals, key); s != nullptr) {
+        if (const auto* s = lookup_in_vec(parent.Signals(), key); s != nullptr) {
           return s;
         }
-        if (const auto* p = lookup_in_vec(parent.ports, key); p != nullptr) {
+        if (const auto* p = lookup_in_vec(parent.Ports(), key); p != nullptr) {
           return p;
         }
         if (cur_gp.empty()) {
@@ -3533,7 +3579,7 @@ class Elaborator {
           return true;
         }
       }
-      for (const InstanceArrayInfo& arr : parent.instance_arrays) {
+      for (const InstanceArrayInfo& arr : parent.InstanceArrays()) {
         if (arr.is_interface && arr.base_name == name) {
           return true;
         }
@@ -3553,7 +3599,7 @@ class Elaborator {
       if (const size_t br = base_name.rfind('['); br != std::string::npos) {
         base_name.resize(br);
       }
-      for (const InstanceArrayInfo& arr : parent.instance_arrays) {
+      for (const InstanceArrayInfo& arr : parent.InstanceArrays()) {
         if (arr.base_name == base_name) {
           pos_from_right =
               static_cast<uint32_t>(arr.left >= arr.right ? (idx - arr.right) : (arr.right - idx));
@@ -3574,8 +3620,8 @@ class Elaborator {
       }
     }
 
-    for (size_t pidx = 0; pidx < child.ports.size(); ++pidx) {
-      const ElaboratedSignal& port = child.ports[pidx];
+    for (size_t pidx = 0; pidx < child.Ports().size(); ++pidx) {
+      const ElaboratedSignal& port = child.Ports()[pidx];
       const NamedConn* matched = nullptr;
       size_t pos_cursor = 0;
       for (const NamedConn& nc : conns) {
@@ -3730,7 +3776,8 @@ class Elaborator {
 
   void PreCollectRootDefparams(const std::vector<const ModuleDecl*>& tops,
                                const std::unordered_map<std::string, ConstValue>& top_overrides) {
-    ScopeEnv root_env = unit_scope_;
+    ScopeEnv root_env;
+    root_env.parent = &unit_scope_;
     for (const auto& [k, v] : top_overrides) {
       root_env.params.insert_or_assign(k, v);
     }
@@ -4088,6 +4135,8 @@ class Elaborator {
   const ElaborateOptions& opts_;
   ScopeEnv unit_scope_;
   std::vector<ScopeEnv> isolated_unit_scopes_;
+  std::shared_ptr<const UnitScopeTables> unit_scope_tables_;
+  std::vector<std::shared_ptr<const UnitScopeTables>> isolated_unit_tables_;
   std::unordered_map<std::string, const PackageDecl*> packages_;
   std::unordered_map<std::string, ScopeEnv> pkg_envs_;
   std::unordered_map<std::string, const ModuleDecl*> modules_;
@@ -4123,7 +4172,7 @@ size_t CountInstances(const ElaboratedInstance& inst) noexcept {
 }
 
 size_t CountSignals(const ElaboratedInstance& inst) noexcept {
-  size_t n = inst.ports.size() + inst.signals.size();
+  size_t n = inst.Ports().size() + inst.Signals().size();
   for (const ElaboratedInstance& c : inst.children) {
     n += CountSignals(c);
   }
@@ -4200,12 +4249,12 @@ const ElaboratedSignal* FindSignalByFullPath(const std::vector<ElaboratedInstanc
     const std::string_view sig_part = full_path.substr(dot + 1u);
     if (const ElaboratedInstance* inst = FindInstanceAcrossRoots(roots, inst_part);
         inst != nullptr) {
-      for (const ElaboratedSignal& s : inst->signals) {
+      for (const ElaboratedSignal& s : inst->Signals()) {
         if (s.name == sig_part) {
           return &s;
         }
       }
-      for (const ElaboratedSignal& p : inst->ports) {
+      for (const ElaboratedSignal& p : inst->Ports()) {
         if (p.name == sig_part) {
           return &p;
         }
@@ -4224,7 +4273,7 @@ const SubprogramDecl* FindSubprogramInScopePath(const std::vector<ElaboratedInst
                                                 std::string_view fn_name) {
   if (const ElaboratedInstance* inst = FindInstanceAcrossRoots(roots, scope_path);
       inst != nullptr) {
-    for (const SubprogramDecl* sub : inst->subprograms) {
+    for (const SubprogramDecl* sub : inst->Subprograms()) {
       if (sub != nullptr && sub->name == fn_name) {
         return sub;
       }
@@ -4358,7 +4407,7 @@ const SubprogramDecl* ElaboratedDesign::ResolveHierarchicalSubprogram(
 
   const size_t last_dot = raw_path.rfind('.');
   if (last_dot == std::string_view::npos) {
-    for (const SubprogramDecl* sub : from_inst.subprograms) {
+    for (const SubprogramDecl* sub : from_inst.Subprograms()) {
       if (sub != nullptr && sub->name == raw_path) {
         return sub;
       }

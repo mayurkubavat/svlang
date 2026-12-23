@@ -59,7 +59,7 @@ void PrintHierarchy(const sv::sema::ElaboratedInstance& inst, int depth) {
     std::fputs("  ", stdout);
   }
   std::fprintf(stdout, "%s (%s) signals=%zu ports=%zu\n", inst.full_path.c_str(),
-               inst.module_name.c_str(), inst.signals.size(), inst.ports.size());
+               inst.module_name.c_str(), inst.Signals().size(), inst.Ports().size());
   for (const auto& child : inst.children) {
     PrintHierarchy(child, depth + 1);
   }

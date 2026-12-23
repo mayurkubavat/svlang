@@ -133,3 +133,8 @@ add_executable(sv_hardening_regression_test hardening_regression_test.cpp)
 target_link_libraries(sv_hardening_regression_test PRIVATE sv::sdk)
 svlang_apply_strict_cxx(sv_hardening_regression_test)
 add_test(NAME sv_hardening_regression_test COMMAND sv_hardening_regression_test)
+
+add_executable(sv_elab_scale_bits_macro_test elab_scale_bits_macro_test.cpp)
+target_link_libraries(sv_elab_scale_bits_macro_test PRIVATE sv::sema)
+svlang_apply_strict_cxx(sv_elab_scale_bits_macro_test)
+add_test(NAME sv_elab_scale_bits_macro_test COMMAND sv_elab_scale_bits_macro_test)

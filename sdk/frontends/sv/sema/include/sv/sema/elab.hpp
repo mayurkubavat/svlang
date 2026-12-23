@@ -409,6 +409,24 @@ struct ElaboratedTimingCheck {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+/// Shared immutable compilation-unit (`$unit`) compile-time symbol tables referenced by
+/// `CanonicalInstanceBody` via `std::shared_ptr<const UnitScopeTables>` so `-mfcu` / `-sfcu`
+/// unit-level symbols are never copied into every module body or instance.
+struct UnitScopeTables {
+  /// Unit-level scalar parameter/localparam map.
+  std::unordered_map<std::string, ConstValue> params;
+  /// Unit-level unpacked-array parameter map.
+  std::unordered_map<std::string, std::vector<ConstValue>> array_params;
+  /// Unit-level aggregate constant parameter map.
+  std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> aggregate_params;
+  /// Unit-level parameter resolved types.
+  std::unordered_map<std::string, ResolvedType> param_types;
+  /// Unit-level typedef map.
+  std::unordered_map<std::string, ResolvedType> typedefs;
+  /// Unit-level enum constant map.
+  std::unordered_map<std::string, Logic4> enum_constants;
+};
+
 /// Immutable Flyweight holding module-local elaborated metadata shared across
 /// identically parameterized instantiations of the same `ModuleDecl`.
 struct CanonicalInstanceBody {
@@ -430,6 +448,8 @@ struct CanonicalInstanceBody {
   const ModuleDecl* decl = nullptr;
   /// Source location in the compilation unit.
   SourceLoc loc = SourceLoc::Unknown();
+  /// Shared immutable `$unit` scope inherited by this module's compilation unit.
+  std::shared_ptr<const UnitScopeTables> unit_scope;
 
   /// Parameter list or map.
   std::unordered_map<std::string, ConstValue> params;
@@ -638,6 +658,10 @@ class PartitionedElabCache {
 };
 
 /// Concrete elaborated module or interface instance node.
+///
+/// Stores only per-instance hierarchy metadata (`inst_name`, `full_path`, `port_bindings`,
+/// `children`, `inst_ast`, `gen_ctx`, and `canonical_body`). Immutable module-local symbol
+/// tables and elaborated items live on the shared Flyweight `CanonicalInstanceBody` (`Body()`).
 struct ElaboratedInstance {
   /// Local instance identifier name.
   std::string inst_name;
@@ -658,72 +682,8 @@ struct ElaboratedInstance {
   std::optional<Timescale> timescale;
   const ModuleDecl* decl = nullptr;  ///< Non-owning pointer into `CompilationUnit`.
 
-  /// Parameter list or map.
-  std::unordered_map<std::string, ConstValue> params;
-  /// Array params.
-  std::unordered_map<std::string, std::vector<ConstValue>> array_params;
-  /// Aggregate params.
-  std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> aggregate_params;
-  /// Param types.
-  std::unordered_map<std::string, ResolvedType> param_types;
-  /// Typedefs.
-  std::unordered_map<std::string, ResolvedType> typedefs;
-  /// Enum constants.
-  std::unordered_map<std::string, Logic4> enum_constants;
-
-  /// Port declarations.
-  std::vector<ElaboratedSignal> ports;
-  /// Signal declarations or references.
-  std::vector<ElaboratedSignal> signals;
-  /// Assigns.
-  std::vector<const ContinuousAssignDecl*> assigns;
-  /// Assign gen ctxs.
-  std::vector<std::shared_ptr<const GenerateContext>> assign_gen_ctxs;
-  /// Aliases.
-  std::vector<const AliasDecl*> aliases;
-  /// Default disable iff.
-  const DefaultDisableIffDecl* default_disable_iff = nullptr;
-  /// Processes.
-  std::vector<const ProcessDecl*> processes;
-  /// Process gen ctxs.
-  std::vector<std::shared_ptr<const GenerateContext>> process_gen_ctxs;
-  /// Gates.
-  std::vector<const GateInstDecl*> gates;
-  /// Gate gen ctxs.
-  std::vector<std::shared_ptr<const GenerateContext>> gate_gen_ctxs;
-  /// Subprograms.
-  std::vector<const SubprogramDecl*> subprograms;
-  /// Dpi decls.
-  std::vector<const DpiImportDecl*> dpi_decls;
-  /// Modports.
-  std::vector<const ModportDecl*> modports;
-  /// Clockings.
-  std::vector<const ClockingDecl*> clockings;
-  /// Binds.
-  std::vector<const BindDecl*> binds;
-  /// Active binds.
-  std::vector<ActiveBind> active_binds;
-  /// Port bindings.
+  /// Port bindings connecting this instance's ports to its parent scope.
   std::vector<ElaboratedPortBinding> port_bindings;
-  /// Instance arrays.
-  std::vector<InstanceArrayInfo> instance_arrays;
-  /// Classes.
-  std::vector<const ClassDecl*> classes;
-  /// Out of block constraints.
-  std::vector<const ConstraintDecl*> out_of_block_constraints;
-  /// Covergroups.
-  std::vector<const CovergroupDecl*> covergroups;
-  /// Bound transition bins.
-  std::vector<BoundTransitionBin> bound_transition_bins;
-  /// Sva decls.
-  std::vector<const SvaNamedDecl*> sva_decls;
-  /// Concurrent asserts.
-  std::vector<const ConcurrentAssertDecl*> concurrent_asserts;
-  /// Concurrent assert gen ctxs.
-  std::vector<std::shared_ptr<GenerateContext>> concurrent_assert_gen_ctxs;
-  /// Timing checks.
-  std::vector<ElaboratedTimingCheck> timing_checks;
-
   /// Child instances (including `generate` unrolled, instance-array, and `bind` instances).
   std::vector<ElaboratedInstance> children;
   /// Port connections binding this instance's ports to its parent scope (`nullptr` for top).
@@ -738,6 +698,230 @@ struct ElaboratedInstance {
   SourceLoc loc = SourceLoc::Unknown();
   /// Shared immutable Flyweight body for identically parameterized instances.
   std::shared_ptr<const CanonicalInstanceBody> canonical_body;
+
+  /// Returns the shared immutable `CanonicalInstanceBody` (or an empty sentinel when unset).
+  [[nodiscard]] const CanonicalInstanceBody& Body() const noexcept {
+    static const CanonicalInstanceBody kEmpty;
+    return canonical_body != nullptr ? *canonical_body : kEmpty;
+  }
+
+  /// Returns the inherited compilation-unit (`$unit`) symbol tables, if any.
+  [[nodiscard]] const UnitScopeTables* UnitScope() const noexcept {
+    return Body().unit_scope.get();
+  }
+
+  /// Module-local scalar parameter map (use `FindParam` to include inherited `$unit` params).
+  [[nodiscard]] const std::unordered_map<std::string, ConstValue>& Params() const noexcept {
+    return Body().params;
+  }
+  /// Module-local array parameter map (use `FindArrayParam` to include inherited `$unit` params).
+  [[nodiscard]] const std::unordered_map<std::string, std::vector<ConstValue>>& ArrayParams()
+      const noexcept {
+    return Body().array_params;
+  }
+  /// Module-local aggregate parameter map (use `FindAggregateParam` for `$unit` fallback).
+  [[nodiscard]] const std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>&
+  AggregateParams() const noexcept {
+    return Body().aggregate_params;
+  }
+  /// Module-local parameter type map (use `FindParamType` for `$unit` fallback).
+  [[nodiscard]] const std::unordered_map<std::string, ResolvedType>& ParamTypes() const noexcept {
+    return Body().param_types;
+  }
+  /// Module-local typedef map (use `FindTypedef` for `$unit` fallback).
+  [[nodiscard]] const std::unordered_map<std::string, ResolvedType>& Typedefs() const noexcept {
+    return Body().typedefs;
+  }
+  /// Module-local enum constant map (use `FindEnumConstant` for `$unit` fallback).
+  [[nodiscard]] const std::unordered_map<std::string, Logic4>& EnumConstants() const noexcept {
+    return Body().enum_constants;
+  }
+
+  /// Looks up a scalar parameter in module-local scope, falling back to `$unit`.
+  [[nodiscard]] const ConstValue* FindParam(const std::string& name) const noexcept {
+    const auto& b = Body();
+    if (const auto it = b.params.find(name); it != b.params.end()) {
+      return &it->second;
+    }
+    if (b.unit_scope != nullptr) {
+      if (const auto it = b.unit_scope->params.find(name); it != b.unit_scope->params.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+  /// Looks up an unpacked-array parameter in module-local scope, falling back to `$unit`.
+  [[nodiscard]] const std::vector<ConstValue>* FindArrayParam(
+      const std::string& name) const noexcept {
+    const auto& b = Body();
+    if (const auto it = b.array_params.find(name); it != b.array_params.end()) {
+      return &it->second;
+    }
+    if (b.unit_scope != nullptr) {
+      if (const auto it = b.unit_scope->array_params.find(name);
+          it != b.unit_scope->array_params.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+  /// Looks up an aggregate parameter in module-local scope, falling back to `$unit`.
+  [[nodiscard]] const std::shared_ptr<const AggregateConstValue>* FindAggregateParam(
+      const std::string& name) const noexcept {
+    const auto& b = Body();
+    if (const auto it = b.aggregate_params.find(name); it != b.aggregate_params.end()) {
+      return &it->second;
+    }
+    if (b.unit_scope != nullptr) {
+      if (const auto it = b.unit_scope->aggregate_params.find(name);
+          it != b.unit_scope->aggregate_params.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+  /// Looks up a parameter's resolved type in module-local scope, falling back to `$unit`.
+  [[nodiscard]] const ResolvedType* FindParamType(const std::string& name) const noexcept {
+    const auto& b = Body();
+    if (const auto it = b.param_types.find(name); it != b.param_types.end()) {
+      return &it->second;
+    }
+    if (b.unit_scope != nullptr) {
+      if (const auto it = b.unit_scope->param_types.find(name);
+          it != b.unit_scope->param_types.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+  /// Looks up a typedef in module-local scope, falling back to `$unit`.
+  [[nodiscard]] const ResolvedType* FindTypedef(const std::string& name) const noexcept {
+    const auto& b = Body();
+    if (const auto it = b.typedefs.find(name); it != b.typedefs.end()) {
+      return &it->second;
+    }
+    if (b.unit_scope != nullptr) {
+      if (const auto it = b.unit_scope->typedefs.find(name); it != b.unit_scope->typedefs.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+  /// Looks up an enum constant in module-local scope, falling back to `$unit`.
+  [[nodiscard]] const Logic4* FindEnumConstant(const std::string& name) const noexcept {
+    const auto& b = Body();
+    if (const auto it = b.enum_constants.find(name); it != b.enum_constants.end()) {
+      return &it->second;
+    }
+    if (b.unit_scope != nullptr) {
+      if (const auto it = b.unit_scope->enum_constants.find(name);
+          it != b.unit_scope->enum_constants.end()) {
+        return &it->second;
+      }
+    }
+    return nullptr;
+  }
+
+  /// Port declarations on the shared canonical body.
+  [[nodiscard]] const std::vector<ElaboratedSignal>& Ports() const noexcept { return Body().ports; }
+  /// Signal declarations on the shared canonical body.
+  [[nodiscard]] const std::vector<ElaboratedSignal>& Signals() const noexcept {
+    return Body().signals;
+  }
+  /// Continuous assignments on the shared canonical body.
+  [[nodiscard]] const std::vector<const ContinuousAssignDecl*>& Assigns() const noexcept {
+    return Body().assigns;
+  }
+  /// Generate contexts aligned with `Assigns()`.
+  [[nodiscard]] const std::vector<std::shared_ptr<const GenerateContext>>& AssignGenCtxs()
+      const noexcept {
+    return Body().assign_gen_ctxs;
+  }
+  /// Net alias declarations on the shared canonical body.
+  [[nodiscard]] const std::vector<const AliasDecl*>& Aliases() const noexcept {
+    return Body().aliases;
+  }
+  /// Default `disable iff` declaration on the shared canonical body.
+  [[nodiscard]] const DefaultDisableIffDecl* DefaultDisableIff() const noexcept {
+    return Body().default_disable_iff;
+  }
+  /// Procedural processes on the shared canonical body.
+  [[nodiscard]] const std::vector<const ProcessDecl*>& Processes() const noexcept {
+    return Body().processes;
+  }
+  /// Generate contexts aligned with `Processes()`.
+  [[nodiscard]] const std::vector<std::shared_ptr<const GenerateContext>>& ProcessGenCtxs()
+      const noexcept {
+    return Body().process_gen_ctxs;
+  }
+  /// Gate primitive instances on the shared canonical body.
+  [[nodiscard]] const std::vector<const GateInstDecl*>& Gates() const noexcept {
+    return Body().gates;
+  }
+  /// Generate contexts aligned with `Gates()`.
+  [[nodiscard]] const std::vector<std::shared_ptr<const GenerateContext>>& GateGenCtxs()
+      const noexcept {
+    return Body().gate_gen_ctxs;
+  }
+  /// Subprogram declarations on the shared canonical body.
+  [[nodiscard]] const std::vector<const SubprogramDecl*>& Subprograms() const noexcept {
+    return Body().subprograms;
+  }
+  /// DPI import declarations on the shared canonical body.
+  [[nodiscard]] const std::vector<const DpiImportDecl*>& DpiDecls() const noexcept {
+    return Body().dpi_decls;
+  }
+  /// Interface modport declarations on the shared canonical body.
+  [[nodiscard]] const std::vector<const ModportDecl*>& Modports() const noexcept {
+    return Body().modports;
+  }
+  /// Clocking block declarations on the shared canonical body.
+  [[nodiscard]] const std::vector<const ClockingDecl*>& Clockings() const noexcept {
+    return Body().clockings;
+  }
+  /// Raw `bind` directives on the shared canonical body.
+  [[nodiscard]] const std::vector<const BindDecl*>& Binds() const noexcept { return Body().binds; }
+  /// Active generate-evaluated `bind` directives on the shared canonical body.
+  [[nodiscard]] const std::vector<ActiveBind>& ActiveBinds() const noexcept {
+    return Body().active_binds;
+  }
+  /// Instance array descriptors on the shared canonical body.
+  [[nodiscard]] const std::vector<InstanceArrayInfo>& InstanceArrays() const noexcept {
+    return Body().instance_arrays;
+  }
+  /// Class declarations on the shared canonical body.
+  [[nodiscard]] const std::vector<const ClassDecl*>& Classes() const noexcept {
+    return Body().classes;
+  }
+  /// Out-of-block constraint declarations on the shared canonical body.
+  [[nodiscard]] const std::vector<const ConstraintDecl*>& OutOfBlockConstraints() const noexcept {
+    return Body().out_of_block_constraints;
+  }
+  /// Covergroup declarations on the shared canonical body.
+  [[nodiscard]] const std::vector<const CovergroupDecl*>& Covergroups() const noexcept {
+    return Body().covergroups;
+  }
+  /// Semantically bound covergroup transition bins on the shared canonical body.
+  [[nodiscard]] const std::vector<BoundTransitionBin>& BoundTransitionBins() const noexcept {
+    return Body().bound_transition_bins;
+  }
+  /// Named SVA sequence/property declarations on the shared canonical body.
+  [[nodiscard]] const std::vector<const SvaNamedDecl*>& SvaDecls() const noexcept {
+    return Body().sva_decls;
+  }
+  /// Concurrent assertion/assumption/cover directives on the shared canonical body.
+  [[nodiscard]] const std::vector<const ConcurrentAssertDecl*>& ConcurrentAsserts() const noexcept {
+    return Body().concurrent_asserts;
+  }
+  /// Generate contexts aligned with `ConcurrentAsserts()`.
+  [[nodiscard]] const std::vector<std::shared_ptr<GenerateContext>>& ConcurrentAssertGenCtxs()
+      const noexcept {
+    return Body().concurrent_assert_gen_ctxs;
+  }
+  /// Validated specify timing checks on the shared canonical body.
+  [[nodiscard]] const std::vector<ElaboratedTimingCheck>& TimingChecks() const noexcept {
+    return Body().timing_checks;
+  }
 };
 
 /// Top-level elaboration options (mirrors CLI `--top`, `--config`, and `-G NAME=VAL`).
@@ -798,6 +982,8 @@ struct ElaboratedDesign {
   std::unordered_map<std::string, const DpiImportDecl*> unit_dpi_decls;
   /// Unit enums.
   std::unordered_map<std::string, Logic4> unit_enums;
+  /// Shared immutable global `$unit` scope tables (params, typedefs, enums, etc.).
+  std::shared_ptr<const UnitScopeTables> unit_scope;
   /// Unit binds.
   std::vector<const BindDecl*> unit_binds;
   /// Unit imports.

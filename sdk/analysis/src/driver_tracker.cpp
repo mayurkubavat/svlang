@@ -218,15 +218,15 @@ class DriverCollector {
   DriverCollector(const sema::ElaboratedInstance& inst, const AnalysisOptions& opts,
                   std::vector<DriverRecord>& out_drivers)
       : inst_(inst), opts_(opts), drivers_(out_drivers) {
-    signals_.reserve(inst_.ports.size() + inst_.signals.size());
-    for (const sema::ElaboratedSignal& p : inst_.ports) {
+    signals_.reserve(inst_.Ports().size() + inst_.Signals().size());
+    for (const sema::ElaboratedSignal& p : inst_.Ports()) {
       signals_.insert_or_assign(p.name, &p);
     }
-    for (const sema::ElaboratedSignal& s : inst_.signals) {
+    for (const sema::ElaboratedSignal& s : inst_.Signals()) {
       signals_.insert_or_assign(s.name, &s);
     }
-    subprograms_.reserve(inst_.subprograms.size());
-    for (const syntax::SubprogramDecl* sub : inst_.subprograms) {
+    subprograms_.reserve(inst_.Subprograms().size());
+    for (const syntax::SubprogramDecl* sub : inst_.Subprograms()) {
       if (sub != nullptr && !sub->name.empty()) {
         subprograms_.insert_or_assign(sub->name, sub);
       }
@@ -311,12 +311,11 @@ class DriverCollector {
                 return ConstValueToI64(git->second);
               }
             }
-            if (const auto pit = inst_.params.find(node.name); pit != inst_.params.end()) {
-              return ConstValueToI64(pit->second);
+            if (const auto* pv = inst_.FindParam(node.name); pv != nullptr) {
+              return ConstValueToI64(*pv);
             }
-            if (const auto eit = inst_.enum_constants.find(node.name);
-                eit != inst_.enum_constants.end()) {
-              return Logic4ToI64(eit->second);
+            if (const auto* ev = inst_.FindEnumConstant(node.name); ev != nullptr) {
+              return Logic4ToI64(*ev);
             }
             if (!node.package_scope.empty()) {
               std::string qualified;
@@ -324,12 +323,11 @@ class DriverCollector {
               qualified.append(node.package_scope);
               qualified.append("::");
               qualified.append(node.name);
-              if (const auto pit = inst_.params.find(qualified); pit != inst_.params.end()) {
-                return ConstValueToI64(pit->second);
+              if (const auto* pv = inst_.FindParam(qualified); pv != nullptr) {
+                return ConstValueToI64(*pv);
               }
-              if (const auto eit = inst_.enum_constants.find(qualified);
-                  eit != inst_.enum_constants.end()) {
-                return Logic4ToI64(eit->second);
+              if (const auto* ev = inst_.FindEnumConstant(qualified); ev != nullptr) {
+                return Logic4ToI64(*ev);
               }
             }
             return std::nullopt;
@@ -915,27 +913,27 @@ class DriverCollector {
   }
 
   void CollectContinuousAssigns() {
-    for (size_t i = 0u; i < inst_.assigns.size(); ++i) {
+    for (size_t i = 0u; i < inst_.Assigns().size(); ++i) {
       if (IsCancelled()) {
         return;
       }
-      const syntax::ContinuousAssignDecl* ca = inst_.assigns[i];
+      const syntax::ContinuousAssignDecl* ca = inst_.Assigns()[i];
       if (ca == nullptr || ca->lhs == nullptr) {
         continue;
       }
       const sema::GenerateContext* gen_ctx =
-          (i < inst_.assign_gen_ctxs.size()) ? inst_.assign_gen_ctxs[i].get() : nullptr;
+          (i < inst_.AssignGenCtxs().size()) ? inst_.AssignGenCtxs()[i].get() : nullptr;
       const uint32_t proc_id = AllocDriverId();
       ExtractLhs(ca->lhs.get(), gen_ctx, DriverKind::kContinuousAssign, proc_id, ca->loc);
     }
   }
 
   void CollectProcesses() {
-    for (size_t i = 0u; i < inst_.processes.size(); ++i) {
+    for (size_t i = 0u; i < inst_.Processes().size(); ++i) {
       if (IsCancelled()) {
         return;
       }
-      const syntax::ProcessDecl* proc = inst_.processes[i];
+      const syntax::ProcessDecl* proc = inst_.Processes()[i];
       if (proc == nullptr || proc->body == nullptr) {
         continue;
       }
@@ -944,7 +942,7 @@ class DriverCollector {
         continue;
       }
       const sema::GenerateContext* gen_ctx =
-          (i < inst_.process_gen_ctxs.size()) ? inst_.process_gen_ctxs[i].get() : nullptr;
+          (i < inst_.ProcessGenCtxs().size()) ? inst_.ProcessGenCtxs()[i].get() : nullptr;
       const uint32_t proc_id = AllocDriverId();
       VisitStmt(proc->body.get(), gen_ctx, *kind, proc_id, proc->loc);
     }
@@ -979,12 +977,12 @@ class DriverCollector {
       if (IsCancelled()) {
         return;
       }
-      if (child.inst_ast == nullptr || child.ports.empty()) {
+      if (child.inst_ast == nullptr || child.Ports().empty()) {
         continue;
       }
       std::unordered_map<std::string_view, const sema::ElaboratedSignal*> child_port_by_name;
-      child_port_by_name.reserve(child.ports.size());
-      for (const sema::ElaboratedSignal& p : child.ports) {
+      child_port_by_name.reserve(child.Ports().size());
+      for (const sema::ElaboratedSignal& p : child.Ports()) {
         child_port_by_name.insert_or_assign(p.name, &p);
       }
 
@@ -1005,8 +1003,8 @@ class DriverCollector {
               pit != child_port_by_name.end()) {
             child_port = pit->second;
           }
-        } else if (ci < child.ports.size()) {
-          child_port = &child.ports[ci];
+        } else if (ci < child.Ports().size()) {
+          child_port = &child.Ports()[ci];
           connected_ports.insert(child_port->name);
         }
 
@@ -1031,7 +1029,7 @@ class DriverCollector {
 
       if (has_wildcard) {
         // IEEE 1800-2023 §23.3.2.4 wildcard `.*` port connections.
-        for (const sema::ElaboratedSignal& p : child.ports) {
+        for (const sema::ElaboratedSignal& p : child.Ports()) {
           if (connected_ports.contains(p.name)) {
             continue;
           }

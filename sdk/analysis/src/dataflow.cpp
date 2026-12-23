@@ -96,15 +96,15 @@ DefiniteAssignAnalyzer::DefiniteAssignAnalyzer(const sema::ElaboratedInstance& i
                                                const AnalysisOptions& opts,
                                                std::vector<AnalysisFinding>& findings)
     : inst_(inst), opts_(opts), findings_(findings) {
-  module_signals_.reserve(inst_.ports.size() + inst_.signals.size());
-  for (const sema::ElaboratedSignal& port : inst_.ports) {
+  module_signals_.reserve(inst_.Ports().size() + inst_.Signals().size());
+  for (const sema::ElaboratedSignal& port : inst_.Ports()) {
     module_signals_.try_emplace(port.name, &port);
   }
-  for (const sema::ElaboratedSignal& sig : inst_.signals) {
+  for (const sema::ElaboratedSignal& sig : inst_.Signals()) {
     module_signals_.try_emplace(sig.name, &sig);
   }
-  subprograms_.reserve(inst_.subprograms.size());
-  for (const syntax::SubprogramDecl* sub : inst_.subprograms) {
+  subprograms_.reserve(inst_.Subprograms().size());
+  for (const syntax::SubprogramDecl* sub : inst_.Subprograms()) {
     if (sub != nullptr) {
       subprograms_.try_emplace(sub->name, sub);
     }
@@ -870,8 +870,8 @@ bool DefiniteAssignAnalyzer::IsCompileTimeConstant(std::string_view name) const 
       return true;
     }
   }
-  return inst_.params.contains(key) || inst_.array_params.contains(key) ||
-         inst_.enum_constants.contains(key);
+  return inst_.FindParam(key) != nullptr || inst_.FindArrayParam(key) != nullptr ||
+         inst_.FindEnumConstant(key) != nullptr;
 }
 
 void DefiniteAssignAnalyzer::RecordRead(const std::string& name, SourceLoc loc,
@@ -1093,12 +1093,11 @@ std::optional<Logic4> DefiniteAssignAnalyzer::EvalConstExpr(
               }
             }
           }
-          if (const auto it = inst_.enum_constants.find(node.name);
-              it != inst_.enum_constants.end()) {
-            return it->second;
+          if (const auto* ev = inst_.FindEnumConstant(node.name); ev != nullptr) {
+            return *ev;
           }
-          if (const auto it = inst_.params.find(node.name); it != inst_.params.end()) {
-            if (const auto* l4 = std::get_if<Logic4>(&it->second)) {
+          if (const auto* pv = inst_.FindParam(node.name); pv != nullptr) {
+            if (const auto* l4 = std::get_if<Logic4>(pv)) {
               return *l4;
             }
           }
@@ -1249,9 +1248,9 @@ bool DefiniteAssignAnalyzer::ResolveEnumMembers(
     const syntax::Expr& selector, std::vector<std::pair<std::string, Logic4>>& out_members) const {
   if (const auto* cast = std::get_if<syntax::CastExpr>(&selector.node)) {
     if (!cast->target_type.empty()) {
-      if (const auto td_it = inst_.typedefs.find(std::string(std::string_view(cast->target_type)));
-          td_it != inst_.typedefs.end() && !td_it->second.enum_members.empty()) {
-        out_members = td_it->second.enum_members;
+      if (const auto* td = inst_.FindTypedef(std::string(std::string_view(cast->target_type)));
+          td != nullptr && !td->enum_members.empty()) {
+        out_members = td->enum_members;
         return true;
       }
     }
@@ -1271,9 +1270,9 @@ bool DefiniteAssignAnalyzer::ResolveEnumMembers(
       return false;
     }
     if (local->ast_type->kind == syntax::BaseTypeKind::kNamed) {
-      if (const auto td_it = inst_.typedefs.find(local->ast_type->type_name);
-          td_it != inst_.typedefs.end() && !td_it->second.enum_members.empty()) {
-        out_members = td_it->second.enum_members;
+      if (const auto* td = inst_.FindTypedef(local->ast_type->type_name);
+          td != nullptr && !td->enum_members.empty()) {
+        out_members = td->enum_members;
         return true;
       }
       return false;
@@ -1338,17 +1337,17 @@ InstanceDataflowSummary AnalyzeInstanceDataflow(const sema::ElaboratedInstance& 
   }
 
   DefiniteAssignAnalyzer analyzer(inst, opts, findings);
-  result.procedures.reserve(inst.processes.size());
-  for (size_t i = 0u; i < inst.processes.size(); ++i) {
+  result.procedures.reserve(inst.Processes().size());
+  for (size_t i = 0u; i < inst.Processes().size(); ++i) {
     if (opts.cancel != nullptr && opts.cancel->IsCancelled()) {
       break;
     }
-    const syntax::ProcessDecl* proc = inst.processes[i];
+    const syntax::ProcessDecl* proc = inst.Processes()[i];
     if (proc == nullptr) {
       continue;
     }
     const sema::GenerateContext* gen_ctx =
-        i < inst.process_gen_ctxs.size() ? inst.process_gen_ctxs[i].get() : nullptr;
+        i < inst.ProcessGenCtxs().size() ? inst.ProcessGenCtxs()[i].get() : nullptr;
     result.procedures.push_back(analyzer.AnalyzeProcess(static_cast<uint32_t>(i), *proc, gen_ctx));
   }
   return result;

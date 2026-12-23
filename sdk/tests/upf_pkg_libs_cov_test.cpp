@@ -77,11 +77,11 @@ std::optional<int64_t> ParamI64(const sv::sema::ElaboratedInstance* inst, std::s
   if (inst == nullptr) {
     return std::nullopt;
   }
-  const auto it = inst->params.find(std::string(name));
-  if (it == inst->params.end()) {
+  const auto* pv = inst->FindParam(std::string(name));
+  if (pv == nullptr) {
     return std::nullopt;
   }
-  if (const auto* lv = std::get_if<sv::Logic4>(&it->second); lv != nullptr) {
+  if (const auto* lv = std::get_if<sv::Logic4>(pv); lv != nullptr) {
     if (const auto u = lv->Resize(64, lv->IsSigned()).ToU64(); u.has_value()) {
       return static_cast<int64_t>(*u);
     }
@@ -708,7 +708,7 @@ void TestPartitionedIncrementalElaborationReuseAndInvalidation() {
     EXPECT_TRUE(dut != nullptr);
     if (dut != nullptr) {
       EXPECT_EQ(ParamI64(dut, "EFF_W").value_or(-1), 32 + 64);
-      EXPECT_TRUE(std::ranges::any_of(dut->ports,
+      EXPECT_TRUE(std::ranges::any_of(dut->Ports(),
                                       [](const auto& port) { return port.name == "parity_o"; }));
     }
   }
@@ -820,10 +820,10 @@ endmodule
   if (top == nullptr) {
     return;
   }
-  EXPECT_EQ(top->bound_transition_bins.size(), 16u);
+  EXPECT_EQ(top->BoundTransitionBins().size(), 16u);
 
   // 1. Single transition: `0 => 1 => 2`
-  if (const auto* b = find_bound(top->bound_transition_bins, "t_single"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "t_single"); b != nullptr) {
     EXPECT_EQ(b->bin_kind, 6u);
     EXPECT_EQ(b->sequences.size(), 1u);
     EXPECT_EQ(b->sequences[0].size(), 3u);
@@ -835,7 +835,7 @@ endmodule
   }
 
   // 2. List transition: `(0, 1 => 2, 3)`
-  if (const auto* b = find_bound(top->bound_transition_bins, "t_list"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "t_list"); b != nullptr) {
     EXPECT_EQ(b->sequences.size(), 1u);
     EXPECT_EQ(b->sequences[0].size(), 2u);
     EXPECT_EQ(b->sequences[0][0].values.size(), 2u);
@@ -849,7 +849,7 @@ endmodule
   }
 
   // 3. Range transition: `([0:1], [4:5] => [2:3])`
-  if (const auto* b = find_bound(top->bound_transition_bins, "t_range"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "t_range"); b != nullptr) {
     EXPECT_EQ(b->sequences[0][0].values.size(), 2u);
     EXPECT_TRUE(b->sequences[0][0].values[0].is_range);
     EXPECT_EQ(b->sequences[0][0].values[0].low, 0);
@@ -863,7 +863,7 @@ endmodule
   }
 
   // 4. Consecutive repetition: `3[*3]` and `1 => 3[*2:4] => 5`
-  if (const auto* b = find_bound(top->bound_transition_bins, "t_consec_fixed"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "t_consec_fixed"); b != nullptr) {
     EXPECT_EQ(b->sequences[0].size(), 1u);
     EXPECT_EQ(b->sequences[0][0].repeat_kind, sv::sema::TransRepeatKind::kConsecutive);
     EXPECT_EQ(b->sequences[0][0].min_repeat, 3u);
@@ -871,7 +871,7 @@ endmodule
   } else {
     EXPECT_TRUE(false);
   }
-  if (const auto* b = find_bound(top->bound_transition_bins, "t_consec_range"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "t_consec_range"); b != nullptr) {
     EXPECT_EQ(b->sequences[0].size(), 3u);
     EXPECT_EQ(b->sequences[0][1].repeat_kind, sv::sema::TransRepeatKind::kConsecutive);
     EXPECT_EQ(b->sequences[0][1].min_repeat, 2u);
@@ -881,14 +881,14 @@ endmodule
   }
 
   // 5. Goto repetition: `3[->2]` and `3[->1:3]`
-  if (const auto* b = find_bound(top->bound_transition_bins, "t_goto_fixed"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "t_goto_fixed"); b != nullptr) {
     EXPECT_EQ(b->sequences[0][1].repeat_kind, sv::sema::TransRepeatKind::kGoto);
     EXPECT_EQ(b->sequences[0][1].min_repeat, 2u);
     EXPECT_EQ(b->sequences[0][1].max_repeat, 2u);
   } else {
     EXPECT_TRUE(false);
   }
-  if (const auto* b = find_bound(top->bound_transition_bins, "t_goto_range"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "t_goto_range"); b != nullptr) {
     EXPECT_EQ(b->sequences[0][1].repeat_kind, sv::sema::TransRepeatKind::kGoto);
     EXPECT_EQ(b->sequences[0][1].min_repeat, 1u);
     EXPECT_EQ(b->sequences[0][1].max_repeat, 3u);
@@ -897,14 +897,14 @@ endmodule
   }
 
   // 6. Non-consecutive repetition: `3[=2]` and `3[=1:3]`
-  if (const auto* b = find_bound(top->bound_transition_bins, "t_nonconsec_fix"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "t_nonconsec_fix"); b != nullptr) {
     EXPECT_EQ(b->sequences[0][1].repeat_kind, sv::sema::TransRepeatKind::kNonConsecutive);
     EXPECT_EQ(b->sequences[0][1].min_repeat, 2u);
     EXPECT_EQ(b->sequences[0][1].max_repeat, 2u);
   } else {
     EXPECT_TRUE(false);
   }
-  if (const auto* b = find_bound(top->bound_transition_bins, "t_nonconsec_rng"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "t_nonconsec_rng"); b != nullptr) {
     EXPECT_EQ(b->sequences[0][1].repeat_kind, sv::sema::TransRepeatKind::kNonConsecutive);
     EXPECT_EQ(b->sequences[0][1].min_repeat, 1u);
     EXPECT_EQ(b->sequences[0][1].max_repeat, 3u);
@@ -913,39 +913,39 @@ endmodule
   }
 
   // 7. Multi-sequence, array, fixed-size array, ignore, illegal, wildcard, default sequence.
-  if (const auto* b = find_bound(top->bound_transition_bins, "t_multi_seq"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "t_multi_seq"); b != nullptr) {
     EXPECT_EQ(b->sequences.size(), 2u);
   } else {
     EXPECT_TRUE(false);
   }
-  if (const auto* b = find_bound(top->bound_transition_bins, "t_arr"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "t_arr"); b != nullptr) {
     EXPECT_EQ(b->bin_kind, 7u);
   } else {
     EXPECT_TRUE(false);
   }
-  if (const auto* b = find_bound(top->bound_transition_bins, "t_fixed_arr"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "t_fixed_arr"); b != nullptr) {
     EXPECT_EQ(b->bin_kind, 7u);
     EXPECT_TRUE(b->fixed_array_size.has_value());
     EXPECT_EQ(b->fixed_array_size.value_or(0u), 2u);
   } else {
     EXPECT_TRUE(false);
   }
-  if (const auto* b = find_bound(top->bound_transition_bins, "ig_trans"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "ig_trans"); b != nullptr) {
     EXPECT_EQ(b->bin_kind, 8u);
   } else {
     EXPECT_TRUE(false);
   }
-  if (const auto* b = find_bound(top->bound_transition_bins, "il_trans"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "il_trans"); b != nullptr) {
     EXPECT_EQ(b->bin_kind, 9u);
   } else {
     EXPECT_TRUE(false);
   }
-  if (const auto* b = find_bound(top->bound_transition_bins, "wc_tr"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "wc_tr"); b != nullptr) {
     EXPECT_TRUE(b->is_wildcard);
   } else {
     EXPECT_TRUE(false);
   }
-  if (const auto* b = find_bound(top->bound_transition_bins, "def_seq"); b != nullptr) {
+  if (const auto* b = find_bound(top->BoundTransitionBins(), "def_seq"); b != nullptr) {
     EXPECT_EQ(b->bin_kind, 10u);
   } else {
     EXPECT_TRUE(false);

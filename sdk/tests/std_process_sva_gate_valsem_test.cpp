@@ -105,11 +105,11 @@ ElabFixture ParseAndElab(std::string_view src, std::string_view top = "top") {
 
 std::optional<int64_t> FindParamI64(const sv::sema::ElaboratedInstance& inst,
                                     std::string_view name) {
-  auto it = inst.params.find(std::string(name));
-  if (it == inst.params.end()) {
+  const auto* pv = inst.FindParam(std::string(name));
+  if (pv == nullptr) {
     return std::nullopt;
   }
-  if (const auto* lv = std::get_if<sv::Logic4>(&it->second); lv != nullptr) {
+  if (const auto* lv = std::get_if<sv::Logic4>(pv); lv != nullptr) {
     if (const auto u = lv->ToU64(); u.has_value()) {
       return static_cast<int64_t>(*u);
     }
@@ -119,11 +119,11 @@ std::optional<int64_t> FindParamI64(const sv::sema::ElaboratedInstance& inst,
 
 std::optional<sv::Logic4> FindParamLogic(const sv::sema::ElaboratedInstance& inst,
                                          std::string_view name) {
-  auto it = inst.params.find(std::string(name));
-  if (it == inst.params.end()) {
+  const auto* pv = inst.FindParam(std::string(name));
+  if (pv == nullptr) {
     return std::nullopt;
   }
-  if (const auto* lv = std::get_if<sv::Logic4>(&it->second); lv != nullptr) {
+  if (const auto* lv = std::get_if<sv::Logic4>(pv); lv != nullptr) {
     return *lv;
   }
   return std::nullopt;
@@ -461,8 +461,8 @@ endmodule
   EXPECT_TRUE(f.Ok());
   EXPECT_FALSE(f.diags.HasErrors());
   if (f.Ok()) {
-    EXPECT_EQ(f.Root().sva_decls.size(), 3u);
-    const sv::syntax::SvaNamedDecl* s_local = f.Root().sva_decls[0];
+    EXPECT_EQ(f.Root().SvaDecls().size(), 3u);
+    const sv::syntax::SvaNamedDecl* s_local = f.Root().SvaDecls()[0];
     EXPECT_TRUE(s_local->is_sequence);
     EXPECT_EQ(s_local->local_vars.size(), 1u);
     EXPECT_EQ(s_local->local_vars[0].name, "v");
@@ -475,12 +475,12 @@ endmodule
     }
 
     // Verify multi-clock sequence and property AST preserve inner clock_event nodes.
-    const sv::syntax::SvaNamedDecl* s_mc = f.Root().sva_decls[1];
+    const sv::syntax::SvaNamedDecl* s_mc = f.Root().SvaDecls()[1];
     EXPECT_TRUE(s_mc->body.clock_event.has_value());
     EXPECT_TRUE(s_mc->body.root_seq != nullptr && s_mc->body.root_seq->rhs != nullptr &&
                 s_mc->body.root_seq->rhs->kind == sv::syntax::SvaSeqExpr::Kind::kClocked);
 
-    const sv::syntax::SvaNamedDecl* p_mc = f.Root().sva_decls[2];
+    const sv::syntax::SvaNamedDecl* p_mc = f.Root().SvaDecls()[2];
     EXPECT_TRUE(p_mc->body.clock_event.has_value());
     EXPECT_TRUE(p_mc->body.root_prop != nullptr && p_mc->body.root_prop->rhs != nullptr &&
                 p_mc->body.root_prop->rhs->kind == sv::syntax::SvaPropExpr::Kind::kClocked);
@@ -615,7 +615,7 @@ endmodule
   EXPECT_FALSE(f.diags.HasErrors());
   if (f.Ok()) {
     auto find_sig = [&](std::string_view nm) -> const sv::sema::ElaboratedSignal* {
-      for (const auto& s : f.Root().signals) {
+      for (const auto& s : f.Root().Signals()) {
         if (s.name == nm) {
           return &s;
         }
@@ -634,13 +634,13 @@ endmodule
               sv::syntax::DriveStrength::kStrong0);
     EXPECT_EQ(find_sig("str_net")->type.drive_strength.strength1,
               sv::syntax::DriveStrength::kWeak1);
-    EXPECT_EQ(f.Root().aliases.size(), 1u);
-    EXPECT_EQ(f.Root().gates.size(), 13u);
-    EXPECT_EQ(f.Root().gates[0]->drive_strength.strength1, sv::syntax::DriveStrength::kStrong1);
-    EXPECT_EQ(f.Root().gates[0]->drive_strength.strength0, sv::syntax::DriveStrength::kPull0);
+    EXPECT_EQ(f.Root().Aliases().size(), 1u);
+    EXPECT_EQ(f.Root().Gates().size(), 13u);
+    EXPECT_EQ(f.Root().Gates()[0]->drive_strength.strength1, sv::syntax::DriveStrength::kStrong1);
+    EXPECT_EQ(f.Root().Gates()[0]->drive_strength.strength0, sv::syntax::DriveStrength::kPull0);
     // `wire (strong0, weak1) str_net = a;` + `assign (pull1, weak0) wa = a;`
     bool found_pull1_weak0_assign = false;
-    for (const auto* ca : f.Root().assigns) {
+    for (const auto* ca : f.Root().Assigns()) {
       if (ca->drive_strength.strength1 == sv::syntax::DriveStrength::kPull1 &&
           ca->drive_strength.strength0 == sv::syntax::DriveStrength::kWeak0) {
         found_pull1_weak0_assign = true;
@@ -753,7 +753,7 @@ endmodule
   EXPECT_TRUE(sb->paths[3].polarity.find("+:") != std::string::npos);
 
   EXPECT_EQ(sb->timing_checks.size(), 12u);
-  EXPECT_EQ(f.Root().timing_checks.size(), 12u);
+  EXPECT_EQ(f.Root().TimingChecks().size(), 12u);
   const sv::syntax::TimingCheckKind kExpected[12] = {
       sv::syntax::TimingCheckKind::kSetup,     sv::syntax::TimingCheckKind::kHold,
       sv::syntax::TimingCheckKind::kSetuphold, sv::syntax::TimingCheckKind::kRecovery,
@@ -764,10 +764,10 @@ endmodule
   };
   for (size_t i = 0; i < 12u; ++i) {
     EXPECT_EQ(sb->timing_checks[i].kind, kExpected[i]);
-    EXPECT_TRUE(f.Root().timing_checks[i].notifier_valid);
+    EXPECT_TRUE(f.Root().TimingChecks()[i].notifier_valid);
   }
-  EXPECT_TRUE(f.Root().timing_checks[2].has_negative_limit);
-  EXPECT_TRUE(f.Root().timing_checks[5].has_negative_limit);
+  EXPECT_TRUE(f.Root().TimingChecks()[2].has_negative_limit);
+  EXPECT_TRUE(f.Root().TimingChecks()[5].has_negative_limit);
 }
 
 // =============================================================================

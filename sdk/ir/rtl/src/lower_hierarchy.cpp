@@ -225,10 +225,10 @@ Status RtlLowerer::RegisterHierarchy(const sema::ElaboratedInstance& inst, bool 
     return OkStatus();
   };
 
-  for (const sema::ElaboratedSignal& p : inst.ports) {
+  for (const sema::ElaboratedSignal& p : inst.Ports()) {
     SV_RETURN_IF_ERROR(reg_sig(p, /*is_port=*/true));
   }
-  for (const sema::ElaboratedSignal& s : inst.signals) {
+  for (const sema::ElaboratedSignal& s : inst.Signals()) {
     SV_RETURN_IF_ERROR(reg_sig(s, /*is_port=*/false));
   }
   for (const sema::ElaboratedInstance& child : inst.children) {
@@ -434,10 +434,10 @@ Status RtlLowerer::RecordBitRangeDriver(SignalInfo& si, uint32_t hi, uint32_t lo
 
 Status RtlLowerer::CollectDrivers(const sema::ElaboratedInstance& inst, bool /*is_root*/) {
   // 1. Continuous assignments.
-  for (size_t ai = 0; ai < inst.assigns.size(); ++ai) {
-    const ContinuousAssignDecl* ca = inst.assigns[ai];
+  for (size_t ai = 0; ai < inst.Assigns().size(); ++ai) {
+    const ContinuousAssignDecl* ca = inst.Assigns()[ai];
     const sema::GenerateContext* gctx =
-        (ai < inst.assign_gen_ctxs.size()) ? inst.assign_gen_ctxs[ai].get() : nullptr;
+        (ai < inst.AssignGenCtxs().size()) ? inst.AssignGenCtxs()[ai].get() : nullptr;
     GenCtxGuard guard(cur_gen_ctx_, gctx);
     if (ca == nullptr || ca->lhs == nullptr || ca->rhs == nullptr) {
       continue;
@@ -521,10 +521,10 @@ Status RtlLowerer::CollectDrivers(const sema::ElaboratedInstance& inst, bool /*i
   }
 
   // 2. Processes (classify initial / clocked / combinational + allocate States).
-  for (size_t pi = 0; pi < inst.processes.size(); ++pi) {
-    const ProcessDecl* proc = inst.processes[pi];
+  for (size_t pi = 0; pi < inst.Processes().size(); ++pi) {
+    const ProcessDecl* proc = inst.Processes()[pi];
     const sema::GenerateContext* gctx =
-        (pi < inst.process_gen_ctxs.size()) ? inst.process_gen_ctxs[pi].get() : nullptr;
+        (pi < inst.ProcessGenCtxs().size()) ? inst.ProcessGenCtxs()[pi].get() : nullptr;
     GenCtxGuard guard(cur_gen_ctx_, gctx);
     if (proc == nullptr) {
       continue;
@@ -614,14 +614,14 @@ Status RtlLowerer::StitchChildPorts(const sema::ElaboratedInstance& parent,
     }
     const sema::ElaboratedSignal* cport = nullptr;
     if (!conn.port_name.empty()) {
-      for (const auto& p : child.ports) {
+      for (const auto& p : child.Ports()) {
         if (p.name == conn.port_name) {
           cport = &p;
           break;
         }
       }
-    } else if (i < child.ports.size()) {
-      cport = &child.ports[i];
+    } else if (i < child.Ports().size()) {
+      cport = &child.Ports()[i];
     }
     if (cport == nullptr) {
       continue;

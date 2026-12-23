@@ -397,39 +397,6 @@ ElaboratedInstance MaterializeInstanceFromBody(
   out.decl = body->decl;
   out.loc = body->loc;
 
-  out.params = body->params;
-  out.array_params = body->array_params;
-  out.aggregate_params = body->aggregate_params;
-  out.param_types = body->param_types;
-  out.typedefs = body->typedefs;
-  out.enum_constants = body->enum_constants;
-
-  out.ports = body->ports;
-  out.signals = body->signals;
-  out.assigns = body->assigns;
-  out.assign_gen_ctxs = body->assign_gen_ctxs;
-  out.aliases = body->aliases;
-  out.default_disable_iff = body->default_disable_iff;
-  out.processes = body->processes;
-  out.process_gen_ctxs = body->process_gen_ctxs;
-  out.gates = body->gates;
-  out.gate_gen_ctxs = body->gate_gen_ctxs;
-  out.subprograms = body->subprograms;
-  out.dpi_decls = body->dpi_decls;
-  out.modports = body->modports;
-  out.clockings = body->clockings;
-  out.binds = body->binds;
-  out.active_binds = body->active_binds;
-  out.instance_arrays = body->instance_arrays;
-  out.classes = body->classes;
-  out.out_of_block_constraints = body->out_of_block_constraints;
-  out.covergroups = body->covergroups;
-  out.bound_transition_bins = body->bound_transition_bins;
-  out.sva_decls = body->sva_decls;
-  out.concurrent_asserts = body->concurrent_asserts;
-  out.concurrent_assert_gen_ctxs = body->concurrent_assert_gen_ctxs;
-  out.timing_checks = body->timing_checks;
-
   out.children.reserve(body->child_specs.size());
   return out;
 }

@@ -647,7 +647,8 @@ class SpecDiscoverer {
 
   void ScanModuleItems(const std::vector<ModuleItem>& items, const SubstEnv& senv) {
     SubstEnv local_env = senv;
-    ElabScopeEnv eval_env = unit_scope_;
+    ElabScopeEnv eval_env;
+    eval_env.parent = &unit_scope_;
     for (const auto& [k, v] : local_env.val_params) {
       eval_env.params.insert_or_assign(k, v);
     }

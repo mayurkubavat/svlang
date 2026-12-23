@@ -319,13 +319,11 @@ endmodule
       auto elab = sv::sema::Elaborate(*cu, sv::sema::ElaborateOptions{.top_module = "top"});
       EXPECT_TRUE(elab.has_value());
       if (elab.has_value() && !elab->roots.empty()) {
-        const auto& params = elab->roots[0].params;
+        const auto& root = elab->roots[0];
         auto find_p = [&](std::string_view nm) -> uint64_t {
-          for (const auto& [k, v] : params) {
-            if (k == nm) {
-              if (const auto* lv = std::get_if<sv::Logic4>(&v); lv != nullptr) {
-                return lv->ToU64().value_or(0u);
-              }
+          if (const auto* v = root.FindParam(std::string(nm)); v != nullptr) {
+            if (const auto* lv = std::get_if<sv::Logic4>(v); lv != nullptr) {
+              return lv->ToU64().value_or(0u);
             }
           }
           return 0u;
@@ -643,12 +641,12 @@ endmodule
     if (inst == nullptr) {
       return;
     }
-    const auto it = inst->params.find(std::string(name));
-    EXPECT_TRUE(it != inst->params.end());
-    if (it == inst->params.end()) {
+    const auto* pv = inst->FindParam(std::string(name));
+    EXPECT_TRUE(pv != nullptr);
+    if (pv == nullptr) {
       return;
     }
-    const auto* lv = std::get_if<sv::Logic4>(&it->second);
+    const auto* lv = std::get_if<sv::Logic4>(pv);
     EXPECT_TRUE(lv != nullptr);
     if (lv != nullptr) {
       EXPECT_TRUE(lv->Width() == width);
@@ -664,12 +662,12 @@ endmodule
     if (inst == nullptr) {
       return;
     }
-    const auto it = inst->params.find(std::string(name));
-    EXPECT_TRUE(it != inst->params.end());
-    if (it == inst->params.end()) {
+    const auto* pv = inst->FindParam(std::string(name));
+    EXPECT_TRUE(pv != nullptr);
+    if (pv == nullptr) {
       return;
     }
-    const auto* sv_str = std::get_if<std::string>(&it->second);
+    const auto* sv_str = std::get_if<std::string>(pv);
     EXPECT_TRUE(sv_str != nullptr && *sv_str == expected);
   };
 
@@ -776,12 +774,12 @@ endmodule
     if (inst == nullptr) {
       return;
     }
-    const auto it = inst->params.find(std::string(name));
-    EXPECT_TRUE(it != inst->params.end());
-    if (it == inst->params.end()) {
+    const auto* pv = inst->FindParam(std::string(name));
+    EXPECT_TRUE(pv != nullptr);
+    if (pv == nullptr) {
       return;
     }
-    const auto* lv = std::get_if<sv::Logic4>(&it->second);
+    const auto* lv = std::get_if<sv::Logic4>(pv);
     EXPECT_TRUE(lv != nullptr);
     if (lv != nullptr) {
       EXPECT_TRUE(lv->Width() == width);
@@ -808,17 +806,17 @@ endmodule
   // `typedef real` string fallback parses `"2.5"` into `double(2.5)`.
   EXPECT_TRUE(top_i != nullptr);
   if (top_i != nullptr) {
-    const auto it = top_i->params.find("RT");
-    EXPECT_TRUE(it != top_i->params.end());
-    if (it != top_i->params.end()) {
-      const auto* dv = std::get_if<double>(&it->second);
+    const auto* pv = top_i->FindParam("RT");
+    EXPECT_TRUE(pv != nullptr);
+    if (pv != nullptr) {
+      const auto* dv = std::get_if<double>(pv);
       EXPECT_TRUE(dv != nullptr && *dv == 2.5);
     }
     // Huge real override on packed parameter safely saturates without UB.
-    const auto hit = top_i->params.find("HUGE_PACKED");
-    EXPECT_TRUE(hit != top_i->params.end());
-    if (hit != top_i->params.end()) {
-      const auto* lv = std::get_if<sv::Logic4>(&hit->second);
+    const auto* hpv = top_i->FindParam("HUGE_PACKED");
+    EXPECT_TRUE(hpv != nullptr);
+    if (hpv != nullptr) {
+      const auto* lv = std::get_if<sv::Logic4>(hpv);
       EXPECT_TRUE(lv != nullptr && lv->Width() == 8u && !lv->IsSigned());
     }
   }
