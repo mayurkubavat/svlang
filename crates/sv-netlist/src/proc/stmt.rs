@@ -126,6 +126,7 @@ impl<'a> DesignLowerer<'a> {
             SyntaxKind::SeqBlock => {
                 let saved_decls = ctx.local_decls.clone();
                 let saved_tdefs = ctx.local_typedefs.clone();
+                let saved_tdef_bounds = ctx.local_typedef_bounds.clone();
                 for ch in t.children(stmt) {
                     if !matches!(
                         t.kind(ch),
@@ -134,7 +135,7 @@ impl<'a> DesignLowerer<'a> {
                         self.exec_stmt(tree_idx, ch, ctx);
                     }
                 }
-                ctx.restore_scope(&self.builder, saved_decls, saved_tdefs);
+                ctx.restore_scope(&self.builder, saved_decls, saved_tdefs, saved_tdef_bounds);
             }
             SyntaxKind::DataDecl | SyntaxKind::ParamDecl => {
                 self.exec_local_decl(tree_idx, stmt, ctx);

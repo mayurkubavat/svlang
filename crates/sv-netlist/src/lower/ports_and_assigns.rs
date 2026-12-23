@@ -3,7 +3,8 @@
 
 use sv_semantic::expr::is_streaming_concat_node;
 use sv_semantic::{
-    CVal, ExprArena, ExprBinder, ExprId, ExprKind, InstanceId, Loc, PortConn, PortDir, RtlType, SymbolKind,
+    ArrayPortMode, ArrayPortSlice, CVal, ExprArena, ExprBinder, ExprId, ExprKind, InstanceId, Loc, PortConn, PortDir,
+    RtlType, SymbolKind,
 };
 use sv_syntax::{NodeId, SyntaxKind};
 
@@ -21,6 +22,8 @@ impl<'a> DesignLowerer<'a> {
         let ports = child.ports.clone();
         let conns = child.port_conns.clone();
         let inst_loc = child.loc;
+        let array_meta = child.array_meta;
+        let port_bindings = self.design.port_bindings.get(&child_id).cloned();
 
         for (port_idx, port_sid) in ports.into_iter().enumerate() {
             let port_sym = self.design.symbol(port_sid);
@@ -33,6 +36,11 @@ impl<'a> DesignLowerer<'a> {
             let port_loc = port_sym.loc;
             let port_default = port_sym.init_node;
             let port_default_prefix = port_sym.init_scope_prefix.clone();
+
+            let binding_slice: Option<ArrayPortSlice> = port_bindings
+                .as_ref()
+                .and_then(|bs| bs.iter().find(|b| b.child_port == port_sid))
+                .and_then(|b| b.array_slice);
 
             let conn_opt: Option<PortConn> = conns
                 .iter()
@@ -49,18 +57,42 @@ impl<'a> DesignLowerer<'a> {
                         Some(conn) if conn.implicit_named || conn.wildcard => {
                             let parent_inst = self.design.instance(parent_id);
                             if let Some(psid) = parent_inst.resolve_lexical(&conn.scope_prefix, &port_name) {
-                                // Synthesize bound reference to `psid`, coerced to `port_ty`!
-                                let mut arena = ExprArena::new();
                                 let psym = self.design.symbol(psid);
-                                let raw_id =
-                                    arena.alloc(ExprKind::Symbol(psid), psym.ty.clone(), psym.cval.clone(), conn.loc);
-                                let bound_id = if let Some((pw, ps, p4)) = port_ty.integral_shape() {
-                                    arena.coerce(raw_id, pw, ps, p4, conn.loc)
+                                let pty = psym.ty.clone();
+                                let pcval = psym.cval.clone();
+                                let mode = self.resolve_array_port_mode(
+                                    binding_slice,
+                                    array_meta,
+                                    &pty,
+                                    &port_ty,
+                                    &port_name,
+                                    conn.loc,
+                                );
+                                if array_meta.is_some() && mode.is_none() {
+                                    continue;
+                                }
+                                let mut arena = ExprArena::new();
+                                let raw_id = arena.alloc(ExprKind::Symbol(psid), pty.clone(), pcval, conn.loc);
+                                if matches!(
+                                    mode,
+                                    Some(ArrayPortMode::Slice { .. } | ArrayPortMode::UnpackedElement { .. })
+                                ) {
+                                    if let Some(raw_val) = self.eval_comb_expr(&arena, raw_id) {
+                                        if let Some(val) =
+                                            self.slice_array_port_input(raw_val, &pty, mode, &port_ty, conn.loc)
+                                        {
+                                            self.drive_obj_slot(&child_slot, val, DriverKind::InputPort, conn.loc);
+                                        }
+                                    }
                                 } else {
-                                    raw_id
-                                };
-                                if let Some(val) = self.eval_comb_expr(&arena, bound_id) {
-                                    self.drive_obj_slot(&child_slot, val, DriverKind::InputPort, conn.loc);
+                                    let bound_id = if let Some((pw, ps, p4)) = port_ty.integral_shape() {
+                                        arena.coerce(raw_id, pw, ps, p4, conn.loc)
+                                    } else {
+                                        raw_id
+                                    };
+                                    if let Some(val) = self.eval_comb_expr(&arena, bound_id) {
+                                        self.drive_obj_slot(&child_slot, val, DriverKind::InputPort, conn.loc);
+                                    }
                                 }
                             } else if conn.wildcard && port_default.is_some() {
                                 if let Some((dt, dn)) = port_default {
@@ -83,6 +115,71 @@ impl<'a> DesignLowerer<'a> {
                         }
                         Some(conn) if conn.expr.is_some() => {
                             let (tr, nd) = conn.expr.expect("checked Some");
+                            let is_context_only_literal = {
+                                let t = &self.trees[tr];
+                                let mut cur = nd;
+                                while t.kind(cur) == SyntaxKind::ParenExpr {
+                                    let Some(inner) = t.children(cur).find(|&c| t.kind(c) != SyntaxKind::Attribute)
+                                    else {
+                                        break;
+                                    };
+                                    cur = inner;
+                                }
+                                match t.kind(cur) {
+                                    SyntaxKind::AssignPattern => true,
+                                    SyntaxKind::Literal => {
+                                        let raw = t.bare_text(cur);
+                                        matches!(raw.trim(), "'0" | "'1" | "'x" | "'X" | "'z" | "'Z")
+                                    }
+                                    _ => false,
+                                }
+                            };
+                            if (binding_slice.is_some() || array_meta.is_some()) && !is_context_only_literal {
+                                let mut self_arena = ExprArena::new();
+                                let self_eid_opt = {
+                                    let mut binder = ExprBinder::new(
+                                        self.trees,
+                                        self.design,
+                                        parent_id,
+                                        &conn.scope_prefix,
+                                        &conn.gen_consts,
+                                        &mut self_arena,
+                                    );
+                                    let out = binder.bind_self(tr, nd);
+                                    self.flush_expr_diags(binder.diags);
+                                    out
+                                };
+                                if let Some(self_eid) = self_eid_opt {
+                                    let actual_ty = self_arena.get(self_eid).ty.clone();
+                                    let mode = self.resolve_array_port_mode(
+                                        binding_slice,
+                                        array_meta,
+                                        &actual_ty,
+                                        &port_ty,
+                                        &port_name,
+                                        conn.loc,
+                                    );
+                                    if matches!(
+                                        mode,
+                                        Some(ArrayPortMode::Slice { .. } | ArrayPortMode::UnpackedElement { .. })
+                                    ) {
+                                        if let Some(raw_val) = self.eval_comb_expr(&self_arena, self_eid) {
+                                            if let Some(val) = self
+                                                .slice_array_port_input(raw_val, &actual_ty, mode, &port_ty, conn.loc)
+                                            {
+                                                self.drive_obj_slot(&child_slot, val, DriverKind::InputPort, conn.loc);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    if mode.is_none() {
+                                        // Incompatible width on instance array already diagnosed.
+                                        continue;
+                                    }
+                                } else {
+                                    continue;
+                                }
+                            }
                             let mut arena = ExprArena::new();
                             let mut binder = ExprBinder::new(
                                 self.trees,
@@ -124,8 +221,43 @@ impl<'a> DesignLowerer<'a> {
                             if let Some(psid) = parent_inst.resolve_lexical(&conn.scope_prefix, &port_name) {
                                 if let Some(pslot) = self.sym_slots.get(&psid).cloned() {
                                     let pty = self.design.symbol(psid).ty.clone();
-                                    let coerced = self.coerce_obj_val(child_val, &port_ty, &pty, conn.loc);
-                                    self.drive_obj_slot(&pslot, coerced, DriverKind::ChildOutput, conn.loc);
+                                    let mode = self.resolve_array_port_mode(
+                                        binding_slice,
+                                        array_meta,
+                                        &pty,
+                                        &port_ty,
+                                        &port_name,
+                                        conn.loc,
+                                    );
+                                    match mode {
+                                        Some(ArrayPortMode::Slice { lsb, width }) => {
+                                            self.drive_slot_array_slice(
+                                                &pslot,
+                                                lsb,
+                                                width,
+                                                child_val,
+                                                &port_ty,
+                                                DriverKind::ChildOutput,
+                                                conn.loc,
+                                            );
+                                        }
+                                        Some(ArrayPortMode::UnpackedElement { index }) => {
+                                            self.drive_slot_unpacked_elem(
+                                                &pslot,
+                                                &pty,
+                                                index,
+                                                child_val,
+                                                &port_ty,
+                                                DriverKind::ChildOutput,
+                                                conn.loc,
+                                            );
+                                        }
+                                        None if array_meta.is_some() => {}
+                                        _ => {
+                                            let coerced = self.coerce_obj_val(child_val, &port_ty, &pty, conn.loc);
+                                            self.drive_obj_slot(&pslot, coerced, DriverKind::ChildOutput, conn.loc);
+                                        }
+                                    }
                                 }
                             } else if !conn.wildcard {
                                 self.builder.err(
@@ -136,17 +268,34 @@ impl<'a> DesignLowerer<'a> {
                         }
                         Some(conn) if conn.expr.is_some() => {
                             let (tr, nd) = conn.expr.expect("checked Some");
-                            self.drive_lhs_expr_continuous(
-                                parent_id,
-                                tr,
-                                nd,
-                                &conn.scope_prefix,
-                                &conn.gen_consts,
-                                child_val,
-                                &port_ty,
-                                DriverKind::ChildOutput,
-                                conn.loc,
-                            );
+                            if binding_slice.is_some() || array_meta.is_some() {
+                                self.drive_array_port_output_expr(
+                                    parent_id,
+                                    tr,
+                                    nd,
+                                    &conn.scope_prefix,
+                                    &conn.gen_consts,
+                                    child_val,
+                                    &port_ty,
+                                    &port_name,
+                                    binding_slice,
+                                    array_meta,
+                                    DriverKind::ChildOutput,
+                                    conn.loc,
+                                );
+                            } else {
+                                self.drive_lhs_expr_continuous(
+                                    parent_id,
+                                    tr,
+                                    nd,
+                                    &conn.scope_prefix,
+                                    &conn.gen_consts,
+                                    child_val,
+                                    &port_ty,
+                                    DriverKind::ChildOutput,
+                                    conn.loc,
+                                );
+                            }
                         }
                         _ => {
                             // Explicitly unconnected output `.out()` is allowed in Verilog and SystemVerilog.
@@ -160,7 +309,19 @@ impl<'a> DesignLowerer<'a> {
                             if let Some(psid) = parent_inst.resolve_lexical(&conn.scope_prefix, &port_name) {
                                 if let Some(pslot) = self.sym_slots.get(&psid).cloned() {
                                     let p_is_net = is_net_symbol(self.design, psid);
-                                    self.equate_inout_slots(&child_slot, &pslot, p_is_net, conn.loc);
+                                    let pty = self.design.symbol(psid).ty.clone();
+                                    let mode = self.resolve_array_port_mode(
+                                        binding_slice,
+                                        array_meta,
+                                        &pty,
+                                        &port_ty,
+                                        &port_name,
+                                        conn.loc,
+                                    );
+                                    if array_meta.is_some() && mode.is_none() {
+                                        continue;
+                                    }
+                                    self.equate_inout_slots_with_mode(&child_slot, &pslot, p_is_net, mode, conn.loc);
                                 }
                             } else if !conn.wildcard {
                                 self.builder.err(
@@ -187,7 +348,19 @@ impl<'a> DesignLowerer<'a> {
                                 out
                             };
                             if let Some(eid) = eid_opt {
-                                self.equate_inout_bound_expr(&arena, eid, &child_slot, conn.loc);
+                                let actual_ty = arena.get(eid).ty.clone();
+                                let mode = self.resolve_array_port_mode(
+                                    binding_slice,
+                                    array_meta,
+                                    &actual_ty,
+                                    &port_ty,
+                                    &port_name,
+                                    conn.loc,
+                                );
+                                if array_meta.is_some() && mode.is_none() {
+                                    continue;
+                                }
+                                self.equate_inout_bound_expr_with_mode(&arena, eid, &child_slot, mode, conn.loc);
                             }
                         }
                         _ => {
@@ -197,6 +370,383 @@ impl<'a> DesignLowerer<'a> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn resolve_array_port_mode(
+        &mut self,
+        binding_slice: Option<ArrayPortSlice>,
+        array_meta: Option<(u32, usize)>,
+        actual_ty: &RtlType,
+        port_ty: &RtlType,
+        port_name: &str,
+        loc: Loc,
+    ) -> Option<ArrayPortMode> {
+        if let Some(slice) = binding_slice {
+            return Some(slice.mode);
+        }
+        let (pos_from_right, array_len) = array_meta?;
+        let elem_index = array_len.saturating_sub(1).saturating_sub(pos_from_right as usize);
+        if let RtlType::UnpackedArray { dims, .. } = actual_ty {
+            let port_udims = match port_ty {
+                RtlType::UnpackedArray { dims: pdims, .. } => pdims.as_slice(),
+                _ => &[],
+            };
+            if dims.len() == port_udims.len() + 1
+                && dims.first().is_some_and(|&(l, r)| (l.abs_diff(r) + 1) as usize == array_len)
+                && dims[1..]
+                    .iter()
+                    .zip(port_udims.iter())
+                    .all(|(&(al, ar), &(pl, pr))| al.abs_diff(ar) == pl.abs_diff(pr))
+            {
+                return Some(ArrayPortMode::UnpackedElement { index: elem_index });
+            }
+            if dims.len() == port_udims.len()
+                && dims.iter().zip(port_udims.iter()).all(|(&(al, ar), &(pl, pr))| al.abs_diff(ar) == pl.abs_diff(pr))
+            {
+                return Some(ArrayPortMode::ScalarFanout);
+            }
+            self.builder.err(
+                loc,
+                format!(
+                    "unpacked array connection is incompatible with port '{port_name}' on {array_len}-element instance array"
+                ),
+            );
+            return None;
+        }
+        if matches!(actual_ty, RtlType::UnpackedStruct { .. } | RtlType::TaggedUnion { packed: false, .. }) {
+            if matches!(
+                (actual_ty, port_ty),
+                (RtlType::UnpackedStruct { .. }, RtlType::UnpackedStruct { .. })
+                    | (RtlType::TaggedUnion { packed: false, .. }, RtlType::TaggedUnion { packed: false, .. })
+            ) {
+                return Some(ArrayPortMode::ScalarFanout);
+            }
+            self.builder.err(
+                loc,
+                format!(
+                    "unpacked aggregate connection is incompatible with port '{port_name}' on {array_len}-element instance array"
+                ),
+            );
+            return None;
+        }
+        if let (Some(pw), Some(aw)) = (port_ty.bit_width(), actual_ty.bit_width()) {
+            if pw > 0 && aw > 0 {
+                if aw == pw {
+                    return Some(ArrayPortMode::ScalarFanout);
+                }
+                if aw == (array_len as u32).saturating_mul(pw) {
+                    return Some(ArrayPortMode::Slice { lsb: pos_from_right * pw, width: pw });
+                }
+                self.builder.err(
+                    loc,
+                    format!(
+                        "port '{port_name}' width ({pw}) is incompatible with connection width ({aw}) on {array_len}-element instance array"
+                    ),
+                );
+                return None;
+            }
+        }
+        self.builder.err(
+            loc,
+            format!("port '{port_name}' type is incompatible with connection on {array_len}-element instance array"),
+        );
+        None
+    }
+
+    fn unpacked_elem_ty(actual_ty: &RtlType) -> Option<RtlType> {
+        if let RtlType::UnpackedArray { elem, dims } = actual_ty {
+            if dims.len() > 1 {
+                Some(RtlType::UnpackedArray { elem: elem.clone(), dims: dims[1..].to_vec() })
+            } else {
+                Some((**elem).clone())
+            }
+        } else {
+            None
+        }
+    }
+
+    fn slice_array_port_input(
+        &mut self,
+        raw_val: ObjVal,
+        actual_ty: &RtlType,
+        mode: Option<ArrayPortMode>,
+        port_ty: &RtlType,
+        loc: Loc,
+    ) -> Option<ObjVal> {
+        match mode {
+            Some(ArrayPortMode::Slice { lsb, width }) => {
+                let v = raw_val.as_packed()?;
+                let (vw, _, four) = self.builder.node_shape(v);
+                if width == 0 || lsb.saturating_add(width) > vw {
+                    return None;
+                }
+                let slice_v = self.builder.alloc_op(
+                    NetOp::Slice { hi: lsb + width - 1, lo: lsb },
+                    vec![v],
+                    width,
+                    false,
+                    four,
+                    loc,
+                );
+                let slice_ty = RtlType::Integral { width, signed: false, four_state: four };
+                Some(self.coerce_obj_val(ObjVal::Packed(slice_v), &slice_ty, port_ty, loc))
+            }
+            Some(ArrayPortMode::UnpackedElement { index }) => match raw_val {
+                ObjVal::Elems { left, right, elems } => {
+                    let phys = if left <= right { index } else { elems.len().saturating_sub(1).saturating_sub(index) };
+                    let elem_val = elems.into_iter().nth(phys)?;
+                    let elem_ty = Self::unpacked_elem_ty(actual_ty).unwrap_or_else(|| port_ty.clone());
+                    Some(self.coerce_obj_val(elem_val, &elem_ty, port_ty, loc))
+                }
+                _ => None,
+            },
+            _ => Some(self.coerce_obj_val(raw_val, actual_ty, port_ty, loc)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drive_slot_array_slice(
+        &mut self,
+        pslot: &ObjSlot,
+        lsb: u32,
+        width: u32,
+        child_val: ObjVal,
+        port_ty: &RtlType,
+        kind: DriverKind,
+        loc: Loc,
+    ) {
+        let ObjSlot::Packed(sidx) = *pslot else {
+            self.builder.err(loc, "sliced instance-array output port requires a packed target");
+            return;
+        };
+        let slice_ty = RtlType::Integral { width, signed: false, four_state: self.slots[sidx].four_state };
+        let coerced = self.coerce_obj_val(child_val, port_ty, &slice_ty, loc);
+        if let Some(rv) = coerced.as_packed() {
+            let resized = self.builder.resize_val(rv, width, false, false, loc);
+            if width > 0 && lsb.saturating_add(width) <= self.slots[sidx].width {
+                self.slots[sidx].add_driver(lsb, lsb + width - 1, resized, kind, loc);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drive_slot_unpacked_elem(
+        &mut self,
+        pslot: &ObjSlot,
+        parent_ty: &RtlType,
+        index: usize,
+        child_val: ObjVal,
+        port_ty: &RtlType,
+        kind: DriverKind,
+        loc: Loc,
+    ) {
+        let ObjSlot::Elems { left, right, elems } = pslot else {
+            self.builder.err(loc, "unpacked instance-array output port requires an unpacked array target");
+            return;
+        };
+        let phys = if *left <= *right { index } else { elems.len().saturating_sub(1).saturating_sub(index) };
+        if let Some(eslot) = elems.get(phys) {
+            let elem_ty = Self::unpacked_elem_ty(parent_ty).unwrap_or_else(|| port_ty.clone());
+            let coerced = self.coerce_obj_val(child_val, port_ty, &elem_ty, loc);
+            self.drive_obj_slot(eslot, coerced, kind, loc);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drive_array_port_output_expr(
+        &mut self,
+        inst_id: InstanceId,
+        tree_idx: usize,
+        lhs_node: NodeId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        child_val: ObjVal,
+        port_ty: &RtlType,
+        port_name: &str,
+        binding_slice: Option<ArrayPortSlice>,
+        array_meta: Option<(u32, usize)>,
+        kind: DriverKind,
+        loc: Loc,
+    ) {
+        self.check_modport_lhs_legality(inst_id, tree_idx, lhs_node, scope_prefix, loc);
+        let mut arena = ExprArena::new();
+        let mut binder = ExprBinder::new(self.trees, self.design, inst_id, scope_prefix, gen_consts, &mut arena);
+        let Some(lhs_eid) = binder.bind_self(tree_idx, lhs_node) else {
+            self.flush_expr_diags(binder.diags);
+            return;
+        };
+        self.flush_expr_diags(binder.diags);
+        let lhs_ty = arena.get(lhs_eid).ty.clone();
+        let mode = self.resolve_array_port_mode(binding_slice, array_meta, &lhs_ty, port_ty, port_name, loc);
+        match mode {
+            Some(ArrayPortMode::Slice { lsb, width }) => {
+                let slice_ty = RtlType::Integral { width, signed: false, four_state: lhs_ty.is_four_state() };
+                let coerced = self.coerce_obj_val(child_val, port_ty, &slice_ty, loc);
+                if let Some(rv) = coerced.as_packed() {
+                    let resized = self.builder.resize_val(rv, width, false, false, loc);
+                    self.drive_bound_lhs_packed_subslice(&arena, lhs_eid, lsb, width, resized, kind, loc);
+                }
+            }
+            Some(ArrayPortMode::UnpackedElement { index }) => {
+                if let Some((slot, 0, _)) = self.resolve_const_lhs_slice(&arena, lhs_eid, loc) {
+                    self.drive_slot_unpacked_elem(&slot, &lhs_ty, index, child_val, port_ty, kind, loc);
+                } else {
+                    self.builder.err(loc, "unpacked instance-array output port target must resolve to an array");
+                }
+            }
+            Some(ArrayPortMode::ScalarFanout) => {
+                let coerced = self.coerce_obj_val(child_val, port_ty, &lhs_ty, loc);
+                self.drive_bound_lhs_continuous(&arena, lhs_eid, coerced, kind, loc);
+            }
+            None => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drive_bound_lhs_packed_subslice(
+        &mut self,
+        arena: &ExprArena,
+        lhs_eid: ExprId,
+        sub_lo: u32,
+        sub_w: u32,
+        rhs_val: crate::ir::ValueId,
+        kind: DriverKind,
+        loc: Loc,
+    ) {
+        if sub_w == 0 {
+            return;
+        }
+        if let ExprKind::Concat(parts) = &arena.get(lhs_eid).kind {
+            let parts = parts.clone();
+            let mut non_empty = Vec::with_capacity(parts.len());
+            let mut total_pw = 0u32;
+            for p in parts {
+                if matches!(arena.get(p).kind, ExprKind::Replicate { count: 0, .. }) {
+                    continue;
+                }
+                let Some(pw) = arena.get(p).ty.bit_width() else {
+                    self.builder.err(loc, "concatenation LHS element must be packed");
+                    return;
+                };
+                total_pw = total_pw.saturating_add(pw);
+                non_empty.push((p, pw));
+            }
+            let (_, _, four) = self.builder.node_shape(rhs_val);
+            let mut part_hi_end = total_pw;
+            for (part_eid, pw) in non_empty {
+                let part_lo_in_concat = part_hi_end - pw;
+                part_hi_end = part_lo_in_concat;
+                let ov_lo = part_lo_in_concat.max(sub_lo);
+                let ov_end = (part_lo_in_concat + pw).min(sub_lo + sub_w);
+                if ov_lo < ov_end {
+                    let ov_w = ov_end - ov_lo;
+                    let r_lo = ov_lo - sub_lo;
+                    let p_lo = ov_lo - part_lo_in_concat;
+                    let r_slice = self.builder.alloc_op(
+                        NetOp::Slice { hi: r_lo + ov_w - 1, lo: r_lo },
+                        vec![rhs_val],
+                        ov_w,
+                        false,
+                        four,
+                        loc,
+                    );
+                    self.drive_bound_lhs_packed_subslice(arena, part_eid, p_lo, ov_w, r_slice, kind, loc);
+                }
+            }
+            return;
+        }
+        if let Some((ObjSlot::Packed(sidx), base_lo, base_w)) = self.resolve_const_lhs_slice(arena, lhs_eid, loc) {
+            if sub_lo.saturating_add(sub_w) <= base_w {
+                let resized = self.builder.resize_val(rhs_val, sub_w, false, false, loc);
+                self.slots[sidx].add_driver(base_lo + sub_lo, base_lo + sub_lo + sub_w - 1, resized, kind, loc);
+            }
+        } else {
+            self.builder.err(loc, "instance-array output port LHS must have constant bit/element bounds");
+        }
+    }
+
+    fn equate_inout_slots_with_mode(
+        &mut self,
+        child_slot: &ObjSlot,
+        parent_slot: &ObjSlot,
+        parent_is_net: bool,
+        mode: Option<ArrayPortMode>,
+        loc: Loc,
+    ) {
+        match mode {
+            Some(ArrayPortMode::Slice { lsb, width }) => {
+                let (ObjSlot::Packed(cs), ObjSlot::Packed(ps)) = (child_slot, parent_slot) else {
+                    self.builder.err(loc, "sliced instance-array inout port requires packed nets");
+                    return;
+                };
+                if !self.slots[*ps].is_net && !parent_is_net {
+                    self.builder.err(
+                        loc,
+                        format!("inout port connection '{}' must be a net, not a variable", self.slots[*ps].name),
+                    );
+                    return;
+                }
+                let avail = self.slots[*ps].width.saturating_sub(lsb);
+                let common_w = self.slots[*cs].width.min(width).min(avail);
+                if common_w > 0 {
+                    self.net_equivs.push(NetEquiv {
+                        sidx_a: *cs,
+                        lo_a: 0,
+                        sidx_b: *ps,
+                        lo_b: lsb,
+                        width: common_w,
+                        loc,
+                    });
+                }
+            }
+            Some(ArrayPortMode::UnpackedElement { index }) => {
+                let ObjSlot::Elems { left, right, elems } = parent_slot else {
+                    self.builder.err(loc, "unpacked instance-array inout port requires an unpacked net array");
+                    return;
+                };
+                let phys = if *left <= *right { index } else { elems.len().saturating_sub(1).saturating_sub(index) };
+                if let Some(eslot) = elems.get(phys) {
+                    self.equate_inout_slots(child_slot, eslot, parent_is_net, loc);
+                }
+            }
+            _ => self.equate_inout_slots(child_slot, parent_slot, parent_is_net, loc),
+        }
+    }
+
+    fn equate_inout_bound_expr_with_mode(
+        &mut self,
+        arena: &ExprArena,
+        eid: ExprId,
+        child_slot: &ObjSlot,
+        mode: Option<ArrayPortMode>,
+        loc: Loc,
+    ) {
+        match mode {
+            Some(ArrayPortMode::Slice { lsb, width }) => {
+                if let ObjSlot::Packed(cs) = child_slot {
+                    let cw = self.slots[*cs].width.min(width);
+                    if cw > 0 {
+                        self.equate_inout_bound_slice(arena, eid, *cs, 0, lsb, cw, loc);
+                    }
+                } else {
+                    self.builder.err(loc, "sliced instance-array inout port requires a packed child port");
+                }
+            }
+            Some(ArrayPortMode::UnpackedElement { index }) => {
+                let root_is_net = expr_root_symbol(arena, eid).is_some_and(|sid| is_net_symbol(self.design, sid));
+                if let Some((ObjSlot::Elems { left, right, elems }, 0, _)) =
+                    self.resolve_const_lhs_slice(arena, eid, loc)
+                {
+                    let phys = if left <= right { index } else { elems.len().saturating_sub(1).saturating_sub(index) };
+                    if let Some(eslot) = elems.get(phys) {
+                        self.equate_inout_slots(child_slot, eslot, root_is_net, loc);
+                    }
+                } else {
+                    self.builder.err(loc, "unpacked instance-array inout port connection must resolve to a net array");
+                }
+            }
+            _ => self.equate_inout_bound_expr(arena, eid, child_slot, loc),
         }
     }
 

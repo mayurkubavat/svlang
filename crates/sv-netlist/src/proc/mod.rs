@@ -78,6 +78,7 @@ pub(crate) struct ProcCtx {
     pub cur_locals: FxMap<LocalId, ObjVal>,
     pub local_decls: FxMap<String, LocalBinding>,
     pub local_typedefs: FxMap<String, RtlType>,
+    pub local_typedef_bounds: FxMap<String, (i128, i128)>,
     pub slot_writes: FxMap<usize, SlotWriteState>,
     pub ret_local: Option<(LocalId, RtlType)>,
     pub def_gated: bool,
@@ -114,6 +115,7 @@ impl ProcCtx {
             cur_locals: FxMap::default(),
             local_decls: FxMap::default(),
             local_typedefs: FxMap::default(),
+            local_typedef_bounds: FxMap::default(),
             slot_writes: FxMap::default(),
             ret_local: None,
             def_gated: false,
@@ -155,6 +157,7 @@ impl ProcCtx {
         builder: &NetBuilder,
         mut saved_decls: FxMap<String, LocalBinding>,
         saved_tdefs: FxMap<String, RtlType>,
+        saved_tdef_bounds: FxMap<String, (i128, i128)>,
     ) {
         for lb in saved_decls.values_mut() {
             if let Some(ov) = self.cur_locals.get(&lb.id) {
@@ -163,6 +166,7 @@ impl ProcCtx {
         }
         self.local_decls = saved_decls;
         self.local_typedefs = saved_tdefs;
+        self.local_typedef_bounds = saved_tdef_bounds;
     }
 
     pub fn is_statically_unreachable(&self, builder: &NetBuilder) -> bool {
@@ -1000,6 +1004,7 @@ impl<'a> DesignLowerer<'a> {
             ExprBinder::new(self.trees, self.design, ctx.inst_id, &ctx.scope_prefix, &ctx.gen_consts, arena);
         binder.locals = ctx.local_decls.clone();
         binder.local_typedefs = ctx.local_typedefs.clone();
+        binder.local_typedef_bounds = ctx.local_typedef_bounds.clone();
         binder
     }
 

@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use sv_btor2::{write, Clock, Options};
+use sv_btor2::{write, Clock, NonResettableInit, Options};
 use sv_netlist::{lower_dual_rail, lower_trees, DualRailConfig, LowerConfig, Netlist, TwoStateInitPolicy};
 use sv_syntax::parse_source;
 
@@ -842,4 +842,151 @@ fn mc4_btor2_periodic_multiclock_safety_liveness_async_disable_and_dual_rail_svl
         !b3.iter().any(|s| s == "mciff.p_ciff"),
         "computed_edge with pre-edge en=0 must NOT fire even when post-edge en=1, got {b3:?}"
     );
+}
+
+#[test]
+fn non_resettable_init_modes_free_zero_one_partial_x_and_anyconst() {
+    let src = "\
+module nr_modes(
+    input  logic       clk,
+    input  logic [3:0] d,
+    output logic [3:0] q_uninit,
+    output logic [3:0] q_partial,
+    output logic [3:0] q_known,
+    output logic [3:0] q_any
+);
+    (* anyconst *) logic [3:0] k;
+    logic [3:0] r_uninit;
+    logic [3:0] r_partial = 4'b10x0;
+    logic [3:0] r_known   = 4'b0101;
+    always_ff @(posedge clk) begin
+        r_uninit  <= d;
+        r_partial <= d;
+        r_known   <= d;
+    end
+    assign q_uninit  = r_uninit;
+    assign q_partial = r_partial;
+    assign q_known   = r_known;
+    assign q_any     = k;
+endmodule
+";
+    let nl = netlist(src);
+
+    let init_const_for = |btor: &str, sym: &str| -> Option<String> {
+        let mut consts = std::collections::HashMap::<u64, String>::new();
+        let mut state_id = None;
+        for line in btor.lines().filter(|l| !l.is_empty() && !l.starts_with(';')) {
+            let w: Vec<&str> = line.split_whitespace().collect();
+            let id: u64 = w[0].parse().ok()?;
+            match w[1] {
+                "const" => {
+                    consts.insert(id, w[3].to_string());
+                }
+                "zero" => {
+                    consts.insert(id, "0".repeat(4));
+                }
+                "ones" => {
+                    consts.insert(id, "1".repeat(4));
+                }
+                "state" if w.get(3).copied() == Some(sym) => {
+                    state_id = Some(id);
+                }
+                "init" if state_id == w[3].parse::<u64>().ok() => {
+                    let cid: u64 = w[4].parse().ok()?;
+                    return consts.get(&cid).cloned();
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+
+    // 1. Free (default): uninit & partial have no `init` line and appear in `x_sources.uninit_states`;
+    //    `r_known` is initialized to `0101`; `anyconst` `k` has no `init` and stays in `anyconst_states`.
+    let mut opts_free = Options::default();
+    opts_free.zero_init = false;
+    opts_free.non_resettable_init = NonResettableInit::Free;
+    let m_free = write(&nl, &opts_free).unwrap();
+    well_formed(&m_free.btor2);
+    assert_eq!(init_const_for(&m_free.btor2, "nr_modes.r_uninit"), None);
+    assert_eq!(init_const_for(&m_free.btor2, "nr_modes.r_partial"), None);
+    assert_eq!(init_const_for(&m_free.btor2, "nr_modes.r_known").as_deref(), Some("0101"));
+    assert_eq!(init_const_for(&m_free.btor2, "nr_modes.k"), None);
+    assert_eq!(m_free.anyconst_states.len(), 1);
+    let free_uninit: Vec<&str> = m_free.x_sources.uninit_states.iter().map(|s| s.symbol.as_str()).collect();
+    assert!(free_uninit.contains(&"nr_modes.r_uninit"));
+    assert!(free_uninit.contains(&"nr_modes.r_partial"));
+
+    // 2. Zero: uninit -> 0000, partial 4'b10x0 -> 1000, known -> 0101, anyconst `k` stays free.
+    let mut opts_zero = Options::default();
+    opts_zero.zero_init = false;
+    opts_zero.non_resettable_init = NonResettableInit::Zero;
+    let m_zero = write(&nl, &opts_zero).unwrap();
+    well_formed(&m_zero.btor2);
+    assert_eq!(init_const_for(&m_zero.btor2, "nr_modes.r_uninit").as_deref(), Some("0000"));
+    assert_eq!(init_const_for(&m_zero.btor2, "nr_modes.r_partial").as_deref(), Some("1000"));
+    assert_eq!(init_const_for(&m_zero.btor2, "nr_modes.r_known").as_deref(), Some("0101"));
+    assert_eq!(init_const_for(&m_zero.btor2, "nr_modes.k"), None);
+    assert!(m_zero.x_sources.uninit_states.is_empty(), "{:?}", m_zero.x_sources.uninit_states);
+    assert_eq!(m_zero.anyconst_states.len(), 1);
+
+    // 3. One: uninit -> 1111, partial 4'b10x0 -> 1010 (known 0s preserved, X filled with 1!),
+    //    known -> 0101, anyconst `k` stays free.
+    let mut opts_one = Options::default();
+    opts_one.zero_init = false;
+    opts_one.non_resettable_init = NonResettableInit::One;
+    let m_one = write(&nl, &opts_one).unwrap();
+    well_formed(&m_one.btor2);
+    assert_eq!(init_const_for(&m_one.btor2, "nr_modes.r_uninit").as_deref(), Some("1111"));
+    assert_eq!(init_const_for(&m_one.btor2, "nr_modes.r_partial").as_deref(), Some("1010"));
+    assert_eq!(init_const_for(&m_one.btor2, "nr_modes.r_known").as_deref(), Some("0101"));
+    assert_eq!(init_const_for(&m_one.btor2, "nr_modes.k"), None);
+    assert!(m_one.x_sources.uninit_states.is_empty(), "{:?}", m_one.x_sources.uninit_states);
+    assert_eq!(m_one.anyconst_states.len(), 1);
+
+    // 4. Unblasted 4-state memory (`default_init: None`) respects `NonResettableInit::{Free, Zero, One}`.
+    let mem_src = "\
+module nr_mem(
+    input  logic       clk,
+    input  logic       we,
+    input  logic [3:0] addr,
+    input  logic [7:0] wdata,
+    output logic [7:0] rdata
+);
+    logic [7:0] mem [0:15];
+    always_ff @(posedge clk) if (we) mem[addr] <= wdata;
+    assign rdata = mem[addr];
+endmodule
+";
+    let mem_cfg = LowerConfig { blast_memories_up_to: Some(0), ..LowerConfig::default() };
+    let nl_mem = netlist_with(mem_src, &mem_cfg);
+    assert_eq!(nl_mem.memories.len(), 1, "memory must remain unblasted");
+
+    let mut mem_free = Options::default();
+    mem_free.zero_init = false;
+    mem_free.non_resettable_init = NonResettableInit::Free;
+    let m_mem_free = write(&nl_mem, &mem_free).unwrap();
+    well_formed(&m_mem_free.btor2);
+    assert!(lines(&m_mem_free.btor2, "init").is_empty(), "Free unblasted memory must not emit init");
+
+    let mut mem_zero = Options::default();
+    mem_zero.zero_init = false;
+    mem_zero.non_resettable_init = NonResettableInit::Zero;
+    let m_mem_zero = write(&nl_mem, &mem_zero).unwrap();
+    well_formed(&m_mem_zero.btor2);
+    assert_eq!(
+        lines(&m_mem_zero.btor2, "init").len(),
+        1,
+        "Zero unblasted memory must emit init:\n{}",
+        m_mem_zero.btor2
+    );
+    assert!(m_mem_zero.btor2.contains("const 1 00000000") || m_mem_zero.btor2.contains("00000000"));
+
+    let mut mem_one = Options::default();
+    mem_one.zero_init = false;
+    mem_one.non_resettable_init = NonResettableInit::One;
+    let m_mem_one = write(&nl_mem, &mem_one).unwrap();
+    well_formed(&m_mem_one.btor2);
+    assert_eq!(lines(&m_mem_one.btor2, "init").len(), 1, "One unblasted memory must emit init:\n{}", m_mem_one.btor2);
+    assert!(m_mem_one.btor2.contains("11111111"), "{}", m_mem_one.btor2);
 }

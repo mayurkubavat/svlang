@@ -951,6 +951,9 @@ pub struct PackageScope {
     pub enum_consts: Vec<(String, CVal, RtlType)>,
     /// Typedef aliases `(name, resolved_ty)`.
     pub typedefs: Vec<(String, RtlType)>,
+    /// 1-D packed vector bounds `(left, right)` for typedef aliases whose underlying type has
+    /// explicit single-dimension packed bounds (e.g. `typedef logic [63:6] addr_t`).
+    pub typedef_bounds: Vec<(String, (i128, i128))>,
     /// Package or unit `function`, `task`, `let`, `sequence`, and `property` declarations `(name, kind, tree, node, loc)`.
     pub subroutines: Vec<(String, ElabItemKind, usize, NodeId, Loc)>,
     /// Parameters of an unpacked type (lookup tables) `(name, ty, tree, initializer node)`.
@@ -1022,6 +1025,12 @@ pub struct Instance {
     pub type_params: Vec<(String, RtlType)>,
     /// Elaborated `typedef`s visible in this instance: `(scope_prefix, alias_name, resolved_ty)`.
     pub typedefs: Vec<(String, String, RtlType)>,
+    /// 1-D packed vector bounds `(scope_prefix, alias_name, (left, right))` for `typedef`s
+    /// whose underlying type has explicit single-dimension packed bounds.
+    pub typedef_bounds: Vec<(String, String, (i128, i128))>,
+    /// Instance-array position `(pos_from_right, array_len)` when this instance is an element
+    /// of a multi-element module/interface instance array (IEEE 1800-2023 §23.3.3.5).
+    pub array_meta: Option<(u32, usize)>,
     /// Package imports visible in this instance: `(scope_prefix, pkg_name, item_or_wildcard)`.
     pub imports: Vec<(String, String, Option<String>)>,
     /// Formal port symbols in header order.
@@ -1116,6 +1125,44 @@ impl Instance {
             };
         }
         self.type_params.iter().find(|(n, _)| n == ident).map(|(_, ty)| ty)
+    }
+
+    /// Resolves 1-D packed vector bounds `(left, right)` of a `typedef` or `type` parameter
+    /// name `ident` from lexical generate scope `scope_prefix`.
+    ///
+    /// Stops at the innermost scope declaring `ident` (mirroring [`Self::resolve_typedef`]) so
+    /// an inner shadowing `typedef int T;` never inherits bounds from an outer `typedef logic [63:6] T;`.
+    pub fn resolve_typedef_bounds(&self, scope_prefix: &str, ident: &str) -> Option<(i128, i128)> {
+        self.resolve_typedef_bounds_scoped(scope_prefix, ident).flatten()
+    }
+
+    /// Like [`Self::resolve_typedef_bounds`], returning `Some(bounds)` when `ident` is declared
+    /// in this instance (`bounds` may be `None` when the shadowing declaration has no custom 1-D
+    /// packed bounds) and `None` when `ident` is not declared in this instance at all.
+    pub(crate) fn resolve_typedef_bounds_scoped(
+        &self,
+        scope_prefix: &str,
+        ident: &str,
+    ) -> Option<Option<(i128, i128)>> {
+        let mut prefix = scope_prefix;
+        loop {
+            if self.typedefs.iter().any(|(sp, n, _)| sp == prefix && n == ident) {
+                let b = self.typedef_bounds.iter().find(|(sp, n, _)| sp == prefix && n == ident).map(|(_, _, b)| *b);
+                return Some(b);
+            }
+            if prefix.is_empty() {
+                break;
+            }
+            prefix = match prefix.rfind('.') {
+                Some(i) => &prefix[..i],
+                None => "",
+            };
+        }
+        if self.type_params.iter().any(|(n, _)| n == ident) {
+            let b = self.typedef_bounds.iter().find(|(sp, n, _)| sp.is_empty() && n == ident).map(|(_, _, b)| *b);
+            return Some(b);
+        }
+        None
     }
 }
 
@@ -1262,6 +1309,29 @@ impl ElaboratedDesign {
             }
         }
         own("$unit")
+    }
+
+    /// 1-D packed vector bounds `(left, right)` of a typedef as code inside package `pkg_name`
+    /// sees it (mirroring [`Self::resolve_type_in_package`] without leaking across shadowing).
+    pub fn resolve_type_bounds_in_package(&self, pkg_name: &str, name: &str) -> Option<(i128, i128)> {
+        let own = |p: &'_ str| -> Option<Option<(i128, i128)>> {
+            let sc = self.package_scope(p)?;
+            if sc.typedefs.iter().any(|(n, _)| n == name) {
+                return Some(sc.typedef_bounds.iter().find(|(n, _)| n == name).map(|(_, b)| *b));
+            }
+            None
+        };
+        if let Some(found) = own(pkg_name) {
+            return found;
+        }
+        for (imp_pkg, item) in &self.package_scope(pkg_name)?.imports {
+            if item.as_deref().is_none_or(|x| x == name) && imp_pkg != pkg_name {
+                if let Some(found) = own(imp_pkg) {
+                    return found;
+                }
+            }
+        }
+        own("$unit").flatten()
     }
 
     /// A function or task as code inside package `pkg_name` sees it
@@ -1445,6 +1515,59 @@ impl ElaboratedDesign {
                 if let Some(p) = self.packages.get(imp_pkg) {
                     if let Some((_, ty)) = p.typedefs.iter().find(|(n, _)| n == name) {
                         return Some(ty);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolves 1-D packed vector bounds `(left, right)` for a named `typedef` visible in
+    /// `(inst_id, scope_prefix)` (mirroring [`Self::resolve_named_type`] without leaking across
+    /// shadowing declarations).
+    pub fn resolve_named_type_bounds(
+        &self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        pkg: Option<&str>,
+        name: &str,
+    ) -> Option<(i128, i128)> {
+        let inst = self.instance(inst_id);
+        let unit_sc = self.unit_scope_for(inst.def_node.0);
+        if let Some(pkg_name) = pkg {
+            let p = if pkg_name == "$unit" { unit_sc } else { self.packages.get(pkg_name)? };
+            return p.typedef_bounds.iter().find(|(n, _)| n == name).map(|(_, b)| *b);
+        }
+        if let Some(found) = inst.resolve_typedef_bounds_scoped(scope_prefix, name) {
+            return found;
+        }
+        let mut prefix = scope_prefix;
+        loop {
+            for (sp, imp_pkg, item) in &inst.imports {
+                if sp == prefix && item.as_deref().is_none_or(|x| x == name) {
+                    if let Some(p) = self.packages.get(imp_pkg) {
+                        if p.typedefs.iter().any(|(n, _)| n == name) {
+                            return p.typedef_bounds.iter().find(|(n, _)| n == name).map(|(_, b)| *b);
+                        }
+                    }
+                }
+            }
+            if prefix.is_empty() {
+                break;
+            }
+            prefix = match prefix.rfind('.') {
+                Some(i) => &prefix[..i],
+                None => "",
+            };
+        }
+        if unit_sc.typedefs.iter().any(|(n, _)| n == name) {
+            return unit_sc.typedef_bounds.iter().find(|(n, _)| n == name).map(|(_, b)| *b);
+        }
+        for (imp_pkg, item) in &unit_sc.imports {
+            if item.as_deref().is_none_or(|x| x == name) {
+                if let Some(p) = self.packages.get(imp_pkg) {
+                    if p.typedefs.iter().any(|(n, _)| n == name) {
+                        return p.typedef_bounds.iter().find(|(n, _)| n == name).map(|(_, b)| *b);
                     }
                 }
             }

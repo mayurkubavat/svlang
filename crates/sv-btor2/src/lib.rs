@@ -150,6 +150,19 @@ impl Model {
     }
 }
 
+/// Initial value policy for registers and latches without a known initial value
+/// (corresponding to formal `-non_resettable_regs 0|1|x`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum NonResettableInit {
+    /// Leave uninitialized registers and unknown initializer bits unconstrained (`Init::Free`).
+    #[default]
+    Free,
+    /// Initialize uninitialized registers and unknown initializer bits to `0`.
+    Zero,
+    /// Initialize uninitialized registers and unknown initializer bits to `1`.
+    One,
+}
+
 /// How to write the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -186,6 +199,10 @@ pub struct Options {
     /// step. Two designs compared this way start from the same state even when they have no
     /// reset. Off by default (such a register starts free); `SVLANG_BTOR2_ZERO_INIT=1` turns it on.
     pub zero_init: bool,
+    /// Initial value policy for registers and latches without a known initial value
+    /// (`Free`, `Zero`, or `One`). Defaults to [`NonResettableInit::Free`]; when set to `Zero`
+    /// or `One` it overrides [`Self::zero_init`].
+    pub non_resettable_init: NonResettableInit,
     /// Lower X and Z bits of constants (`'x`, out-of-range array reads) as 0 instead of fresh
     /// free `<prefix>_x_<n>` inputs, matching synthesis refinement and zero-X lowering.
     /// Off by default; `SVLANG_BTOR2_X_IS_ZERO=1` turns it on.
@@ -237,8 +254,21 @@ impl Default for Options {
             clocks: Vec::new(),
             reset: None,
             zero_init: std::env::var("SVLANG_BTOR2_ZERO_INIT").is_ok_and(|v| v == "1"),
+            non_resettable_init: NonResettableInit::Free,
             x_is_zero: std::env::var("SVLANG_BTOR2_X_IS_ZERO").is_ok_and(|v| v == "1"),
             metastability_injection: false,
+        }
+    }
+}
+
+impl Options {
+    /// Effective initial value policy for non-resettable / uninitialized registers,
+    /// combining [`Self::non_resettable_init`] with legacy [`Self::zero_init`].
+    #[must_use]
+    pub const fn effective_non_resettable_init(&self) -> NonResettableInit {
+        match self.non_resettable_init {
+            NonResettableInit::Free if self.zero_init => NonResettableInit::Zero,
+            other => other,
         }
     }
 }
@@ -376,6 +406,17 @@ pub(crate) fn bits(c: &CVal, w: u32) -> String {
         .map(|i| match c.bit_state(i) {
             BitState::One => '1',
             _ => '0',
+        })
+        .collect()
+}
+
+/// Formats `c` as an MSB-first binary string of length `w`, mapping X and Z bits to `1`.
+pub(crate) fn bits_x_as_one(c: &CVal, w: u32) -> String {
+    (0..w)
+        .rev()
+        .map(|i| match c.bit_state(i) {
+            BitState::Zero => '0',
+            _ => '1',
         })
         .collect()
 }

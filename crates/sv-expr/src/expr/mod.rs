@@ -63,6 +63,8 @@ pub struct ExprBinder<'a> {
     pub expr_substs: FxMap<String, ExprId>,
     /// Active subroutine local `typedef`s.
     pub local_typedefs: FxMap<String, RtlType>,
+    /// 1-D packed vector bounds for subroutine local `typedef`s.
+    pub local_typedef_bounds: FxMap<String, (i128, i128)>,
     /// Shared expression arena.
     pub arena: &'a mut ExprArena,
     /// Collected fail-closed binding/typing diagnostics.
@@ -96,6 +98,7 @@ impl<'a> ExprBinder<'a> {
             locals: FxMap::default(),
             expr_substs: FxMap::default(),
             local_typedefs: FxMap::default(),
+            local_typedef_bounds: FxMap::default(),
             arena,
             diags: Vec::new(),
             let_depth: 0,
@@ -1939,18 +1942,27 @@ impl<'a> ExprBinder<'a> {
         match &be.ty {
             RtlType::PackedArray { left, right, .. } => (*left, *right),
             _ => {
-                if let ExprKind::Symbol(sid) = be.kind {
+                // Unwrap nested unpacked `ArrayIndex` chains (`arr[i][j]`) when indexing into
+                // a leaf `Integral` element so `logic [63:6] arr [0:3]` preserves `(63, 6)`.
+                let mut root_id = base_id;
+                if matches!(be.ty, RtlType::Integral { .. }) {
+                    while let ExprKind::ArrayIndex { base, .. } = self.arena.get(root_id).kind {
+                        root_id = base;
+                    }
+                }
+                let re = self.arena.get(root_id);
+                if let ExprKind::Symbol(sid) = re.kind {
                     if let Some(b) = self.design.symbol(sid).packed_bounds {
                         return b;
                     }
                 }
                 // A struct or union member is indexed against the range it is declared with.
-                if let ExprKind::Member { base, field, .. } = &be.kind {
+                if let ExprKind::Member { base, field, .. } = &re.kind {
                     if let Some(b) = self.arena.get(*base).ty.packed_field(field).and_then(|f| f.bounds) {
                         return b;
                     }
                 }
-                if let ExprKind::Local(lid) = be.kind {
+                if let ExprKind::Local(lid) = re.kind {
                     for lb in self.locals.values() {
                         if lb.id == lid {
                             if let Some(b) = lb.packed_bounds {

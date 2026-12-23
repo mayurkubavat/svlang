@@ -116,19 +116,13 @@ impl<'a> DesignLowerer<'a> {
                     self.builder.err(loc, format!("local variable '{name}' has non-synthesizable type '{reason}'"));
                     continue;
                 }
-                let pbounds = explicit_dt.and_then(|dt| {
-                    let pdims: Vec<NodeId> = self.trees[tree_idx]
-                        .children(dt)
-                        .filter(|&c| self.trees[tree_idx].kind(c) == SyntaxKind::Dim)
-                        .collect();
-                    let integral_leaf = matches!(resolved_ty, RtlType::Integral { .. })
-                        || matches!(&resolved_ty, RtlType::UnpackedArray { elem, .. } if matches!(**elem, RtlType::Integral { .. }));
-                    if pdims.len() == 1 && integral_leaf {
-                        binder.eval_dim_bounds(tree_idx, pdims[0])
-                    } else {
-                        None
-                    }
-                });
+                let pbounds = binder.resolve_dtype_packed_bounds(
+                    tree_idx,
+                    explicit_dt,
+                    &resolved_ty,
+                    Some(ctx.inst_id),
+                    &ctx.scope_prefix,
+                );
                 let diags = binder.diags;
                 self.flush_expr_diags(diags);
                 if !crate::lower::validate_rtl_type(&mut self.builder, &name, &resolved_ty, loc) {
@@ -281,8 +275,16 @@ impl<'a> DesignLowerer<'a> {
         let mut arena = ExprArena::new();
         let mut binder = self.make_proc_binder(ctx, &mut arena);
         let ty_opt = binder.eval_simple_dtype(tree_idx, dt, Some(ctx.inst_id), &ctx.scope_prefix);
+        let pbounds = ty_opt.as_ref().and_then(|ty| {
+            binder.resolve_dtype_packed_bounds(tree_idx, Some(dt), ty, Some(ctx.inst_id), &ctx.scope_prefix)
+        });
         self.flush_expr_diags(binder.diags);
         if let Some(ty) = ty_opt {
+            if let Some(pb) = pbounds {
+                ctx.local_typedef_bounds.insert(name.clone(), pb);
+            } else {
+                ctx.local_typedef_bounds.remove(&name);
+            }
             ctx.local_typedefs.insert(name, ty);
         }
     }
@@ -364,6 +366,7 @@ impl<'a> DesignLowerer<'a> {
         self.with_loop_jump_scope(ctx, loc, |this, ctx| {
             let saved_decls = ctx.local_decls.clone();
             let saved_tdefs = ctx.local_typedefs.clone();
+            let saved_tdef_bounds = ctx.local_typedef_bounds.clone();
             let zero = this.builder.alloc_const(CVal::new(1, false, 0), false, loc);
 
             let mut last_dt: Option<NodeId> = None;
@@ -410,7 +413,7 @@ impl<'a> DesignLowerer<'a> {
                 iter += 1;
             }
 
-            ctx.restore_scope(&this.builder, saved_decls, saved_tdefs);
+            ctx.restore_scope(&this.builder, saved_decls, saved_tdefs, saved_tdef_bounds);
         });
     }
 
@@ -563,6 +566,7 @@ impl<'a> DesignLowerer<'a> {
         self.with_loop_jump_scope(ctx, loc, |this, ctx| {
             let saved_decls = ctx.local_decls.clone();
             let saved_tdefs = ctx.local_typedefs.clone();
+            let saved_tdef_bounds = ctx.local_typedef_bounds.clone();
 
             // Allocate one `LocalId` per named loop variable.
             let var_lids: Vec<Option<(String, LocalId)>> =
@@ -571,7 +575,7 @@ impl<'a> DesignLowerer<'a> {
             let mut total_iters = 0usize;
             this.run_foreach_dim(tree_idx, body, &dims, &var_lids, 0, &mut total_iters, ctx, loc);
 
-            ctx.restore_scope(&this.builder, saved_decls, saved_tdefs);
+            ctx.restore_scope(&this.builder, saved_decls, saved_tdefs, saved_tdef_bounds);
         });
     }
 
@@ -793,9 +797,22 @@ impl<'a> DesignLowerer<'a> {
         sub_ctx.cur_locals.insert(ret_lid, def_ret.clone());
         sub_ctx.ret_local = Some((ret_lid, ret_ty.clone()));
         if *ret_ty != RtlType::Void {
+            let ret_bounds = {
+                let mut arena = ExprArena::new();
+                let mut binder = self.make_proc_binder(&sub_ctx, &mut arena);
+                let pb = binder.resolve_function_return_packed_bounds(
+                    fn_tree,
+                    fn_node,
+                    ret_ty,
+                    callee_inst,
+                    callee_scope_prefix,
+                );
+                self.flush_expr_diags(binder.diags);
+                pb
+            };
             sub_ctx.local_decls.insert(
                 name.to_string(),
-                LocalBinding { id: ret_lid, ty: ret_ty.clone(), packed_bounds: None, cval: None },
+                LocalBinding { id: ret_lid, ty: ret_ty.clone(), packed_bounds: ret_bounds, cval: None },
             );
         }
 
@@ -812,7 +829,7 @@ impl<'a> DesignLowerer<'a> {
                 );
                 return None;
             }
-            let fty = ({
+            let (fty, fpbounds) = ({
                 let mut arena = ExprArena::new();
                 let mut binder = self.make_proc_binder(&sub_ctx, &mut arena);
                 let r = binder.resolve_subroutine_dtype(
@@ -822,8 +839,11 @@ impl<'a> DesignLowerer<'a> {
                     callee_inst,
                     callee_scope_prefix,
                 );
+                let pb = r.as_ref().and_then(|ty| {
+                    binder.resolve_dtype_packed_bounds(fn_tree, formal.dtype, ty, callee_inst, callee_scope_prefix)
+                });
                 self.flush_expr_diags(binder.diags);
-                r
+                r.map(|ty| (ty, pb))
             })?;
             let flid = self.alloc_local_id();
             let aval = args
@@ -835,7 +855,7 @@ impl<'a> DesignLowerer<'a> {
             sub_ctx.cur_locals.insert(flid, aval);
             sub_ctx
                 .local_decls
-                .insert(formal.name.clone(), LocalBinding { id: flid, ty: fty, packed_bounds: None, cval });
+                .insert(formal.name.clone(), LocalBinding { id: flid, ty: fty, packed_bounds: fpbounds, cval });
         }
 
         let checks_before = self.builder.checks.len();
@@ -991,12 +1011,15 @@ impl<'a> DesignLowerer<'a> {
 
         let mut copy_outs: Vec<(LocalId, RtlType, NodeId)> = Vec::new();
         for (i, formal) in formals.iter().enumerate() {
-            let Some(fty) = ({
+            let Some((fty, fpbounds)) = ({
                 let mut arena = ExprArena::new();
                 let mut binder = self.make_proc_binder(&sub_ctx, &mut arena);
                 let r = binder.resolve_subroutine_dtype(sub_tree, formal.dtype, formal.decl, sub_inst, &sub_prefix);
+                let pb = r.as_ref().and_then(|ty| {
+                    binder.resolve_dtype_packed_bounds(sub_tree, formal.dtype, ty, sub_inst, &sub_prefix)
+                });
                 self.flush_expr_diags(binder.diags);
-                r
+                r.map(|ty| (ty, pb))
             }) else {
                 return;
             };
@@ -1044,17 +1067,20 @@ impl<'a> DesignLowerer<'a> {
             sub_ctx.cur_locals.insert(flid, init_ov);
             sub_ctx
                 .local_decls
-                .insert(formal.name.clone(), LocalBinding { id: flid, ty: fty, packed_bounds: None, cval });
+                .insert(formal.name.clone(), LocalBinding { id: flid, ty: fty, packed_bounds: fpbounds, cval });
         }
 
         // Optional function return local if calling a non-void function as a statement.
         if sub_kind == ElabItemKind::FunctionDecl {
-            let Some(ret_ty) = ({
+            let Some((ret_ty, ret_bounds)) = ({
                 let mut arena = ExprArena::new();
                 let mut binder = self.make_proc_binder(&sub_ctx, &mut arena);
                 let r = binder.resolve_function_return_type(sub_tree, sub_node, sub_inst, &sub_prefix);
+                let pb = r.as_ref().and_then(|ty| {
+                    binder.resolve_function_return_packed_bounds(sub_tree, sub_node, ty, sub_inst, &sub_prefix)
+                });
                 self.flush_expr_diags(binder.diags);
-                r
+                r.map(|ty| (ty, pb))
             }) else {
                 return;
             };
@@ -1065,7 +1091,7 @@ impl<'a> DesignLowerer<'a> {
                 sub_ctx.ret_local = Some((rlid, ret_ty.clone()));
                 sub_ctx
                     .local_decls
-                    .insert(name.clone(), LocalBinding { id: rlid, ty: ret_ty, packed_bounds: None, cval: None });
+                    .insert(name.clone(), LocalBinding { id: rlid, ty: ret_ty, packed_bounds: ret_bounds, cval: None });
             }
         }
 

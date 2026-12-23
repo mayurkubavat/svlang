@@ -479,6 +479,86 @@ impl<'a> ExprBinder<'a> {
         }
     }
 
+    fn leaf_is_integral(mut ty: &RtlType) -> bool {
+        while let RtlType::UnpackedArray { elem, .. } = ty {
+            ty = elem;
+        }
+        matches!(ty, RtlType::Integral { .. })
+    }
+
+    /// Resolves 1-D packed vector bounds `(left, right)` for a CST `DataType` node `dtype`
+    /// whose resolved [`RtlType`] is `resolved_ty`, supporting inline ranges (`logic [63:6]`,
+    /// `logic [6:63]`) and `typedef`-backed packed ranges (`typedef logic [63:6] addr_t`).
+    pub fn resolve_dtype_packed_bounds(
+        &mut self,
+        tree_idx: usize,
+        dtype: Option<NodeId>,
+        resolved_ty: &RtlType,
+        owner_inst: Option<InstanceId>,
+        owner_prefix: &str,
+    ) -> Option<(i128, i128)> {
+        if !Self::leaf_is_integral(resolved_ty) {
+            return None;
+        }
+        let dt = dtype?;
+        let pdims: Vec<NodeId> = {
+            let t = self.tree(tree_idx);
+            t.children(dt).filter(|&c| t.kind(c) == SyntaxKind::Dim).collect()
+        };
+        if pdims.len() == 1 {
+            return self.eval_dim_bounds(tree_idx, pdims[0]);
+        }
+        if !pdims.is_empty() {
+            return None;
+        }
+        let t = self.tree(tree_idx);
+        let head: Vec<&str> =
+            t.token_range(dt).into_iter().map(|ti| &*t.tokens[ti as usize].text).take_while(|x| *x != "[").collect();
+        let inst = owner_inst.unwrap_or(self.inst_id);
+        match head.as_slice() {
+            [pkg, "::", nm] => self.design.resolve_named_type_bounds(inst, owner_prefix, Some(pkg), nm),
+            [nm] => {
+                if self.local_typedefs.contains_key(*nm) {
+                    return self.local_typedef_bounds.get(*nm).copied();
+                }
+                match enclosing_package(t, dt) {
+                    Some(pkg) => self.design.resolve_type_bounds_in_package(&pkg, nm),
+                    None => self.design.resolve_named_type_bounds(inst, owner_prefix, None, nm),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves 1-D packed vector bounds `(left, right)` for a `FunctionDecl` return type,
+    /// supporting explicit `DataType` returns (`function logic [63:6] f(...)`, `typedef` returns)
+    /// and implicit vector returns (`function [63:6] f(...)`).
+    pub fn resolve_function_return_packed_bounds(
+        &mut self,
+        tree_idx: usize,
+        fn_node: NodeId,
+        resolved_ty: &RtlType,
+        owner_inst: Option<InstanceId>,
+        owner_prefix: &str,
+    ) -> Option<(i128, i128)> {
+        if !Self::leaf_is_integral(resolved_ty) {
+            return None;
+        }
+        let rt = self.tree(tree_idx).child(fn_node, SyntaxKind::ReturnType)?;
+        if let Some(dt) = self.tree(tree_idx).child(rt, SyntaxKind::DataType) {
+            return self.resolve_dtype_packed_bounds(tree_idx, Some(dt), resolved_ty, owner_inst, owner_prefix);
+        }
+        let dims: Vec<NodeId> = {
+            let t = self.tree(tree_idx);
+            t.children(rt).filter(|&c| t.kind(c) == SyntaxKind::Dim).collect()
+        };
+        if dims.len() == 1 {
+            self.eval_dim_bounds(tree_idx, dims[0])
+        } else {
+            None
+        }
+    }
+
     /// Evaluates a CST `DataType` node inside `(owner_inst, owner_prefix)` into an [`RtlType`],
     /// supporting built-in integer/vector keywords, inline packed and unpacked `struct`/`union`
     /// types, and scoped or lexical `typedef`s.

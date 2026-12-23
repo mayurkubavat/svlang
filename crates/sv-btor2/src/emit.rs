@@ -20,7 +20,10 @@ use std::fmt::Write as _;
 use sv_netlist::{CheckKind, FreeKind, MemId, NetOp, ValueId, ValueKind};
 use sv_semantic::{BitState, CVal, PropKind, SampledKind};
 
-use crate::{bits, check_label, rejected, symbol, unsupported, Btor2AbstractionInput, Btor2XSource, Fail, Writer};
+use crate::{
+    bits, bits_x_as_one, check_label, rejected, symbol, unsupported, Btor2AbstractionInput, Btor2XSource, Fail,
+    NonResettableInit, Writer,
+};
 
 impl Writer<'_> {
     // ---- Btor2 lines
@@ -506,7 +509,8 @@ impl Writer<'_> {
     fn sampled(&mut self, i: usize) -> Result<u32, Fail> {
         let s = &self.nl.sampled[i];
         let (kind, depth, gate_id, expr, clock) = (s.kind, s.depth, s.gate, s.expr, s.clock);
-        let zero_init = !self.nl.value(expr).four_state || self.opts.zero_init;
+        let zero_init =
+            !self.nl.value(expr).four_state || self.opts.effective_non_resettable_init() == NonResettableInit::Zero;
         let v = self.value(expr)?;
         let gate = match gate_id {
             Some(g) => {
@@ -611,16 +615,33 @@ impl Writer<'_> {
         let mem_init = mem.init.clone();
         let iw = self.mem_index_width(id);
         let s = self.array_sort(iw, mem_width);
-        let m = match mem_default {
-            Some(ref def_c) if def_c.known() || self.opts.zero_init => {
-                let c_id = self.konst(bits(def_c, mem_width));
+        let nr_mode = self.opts.effective_non_resettable_init();
+        let fill_cval = |cv: &CVal| match nr_mode {
+            NonResettableInit::One => bits_x_as_one(cv, mem_width),
+            _ => bits(cv, mem_width),
+        };
+        let effective_default = match mem_default {
+            Some(ref def_c) if def_c.known() => Some(bits(def_c, mem_width)),
+            Some(ref def_c) => match nr_mode {
+                NonResettableInit::Zero | NonResettableInit::One => Some(fill_cval(def_c)),
+                NonResettableInit::Free => None,
+            },
+            None => match nr_mode {
+                NonResettableInit::Zero => Some("0".repeat(mem_width as usize)),
+                NonResettableInit::One => Some("1".repeat(mem_width as usize)),
+                NonResettableInit::Free => None,
+            },
+        };
+        let m = match effective_default {
+            Some(def_bits) => {
+                let c_id = self.konst(def_bits);
                 if mem_init.is_empty() {
                     let name = self.unique(&mem_name);
                     let m = self.line(format!("state {s} {name}"));
                     self.line(format!("init {s} {m} {c_id}"));
                     m
                 } else {
-                    if !self.opts.zero_init && mem_init.iter().any(|(_, cv)| !cv.known()) {
+                    if nr_mode == NonResettableInit::Free && mem_init.iter().any(|(_, cv)| !cv.known()) {
                         return unsupported(format!(
                             "unknown initial word values of memory {} kept as an array (raise the blast limit)",
                             mem_name
@@ -633,7 +654,7 @@ impl Writer<'_> {
                     let mut cur = base;
                     for (idx, cv) in &mem_init {
                         let idx_n = self.num(iw, u64::from(*idx));
-                        let val_n = self.konst(bits(cv, mem_width));
+                        let val_n = self.konst(fill_cval(cv));
                         cur = self.line(format!("write {s} {cur} {idx_n} {val_n}"));
                     }
                     let name = self.unique(&mem_name);
@@ -642,7 +663,7 @@ impl Writer<'_> {
                     m
                 }
             }
-            _ => {
+            None => {
                 if !mem_init.is_empty() {
                     return unsupported(format!(
                         "initial values of memory {} kept as an array (raise the blast limit)",
@@ -667,14 +688,24 @@ impl Writer<'_> {
         self.line(body);
     }
 
-    /// Returns the bit string of a register's initial value: its own when known, known `1` bits
-    /// preserved with unknown bits zeroed under [`crate::Options::zero_init`], all-0 when
-    /// `init` is `None` under [`crate::Options::zero_init`], else `None` (free).
+    /// Returns the bit string of a register's initial value: its own when known; under
+    /// [`NonResettableInit::Zero`] / [`NonResettableInit::One`], known bits are preserved and
+    /// unknown/missing bits are filled with `'0'` / `'1'` respectively; under
+    /// [`NonResettableInit::Free`], returns `None` (unconstrained).
     pub(crate) fn init_bits(&self, st: &sv_netlist::State) -> Option<String> {
+        let mode = self.opts.effective_non_resettable_init();
         match st.init.as_ref() {
-            Some(init) if init.known() || self.opts.zero_init => Some(bits(init, st.width)),
-            None if self.opts.zero_init => Some("0".repeat(st.width as usize)),
-            _ => None,
+            Some(init) if init.known() => Some(bits(init, st.width)),
+            Some(init) => match mode {
+                NonResettableInit::Zero => Some(bits(init, st.width)),
+                NonResettableInit::One => Some(bits_x_as_one(init, st.width)),
+                NonResettableInit::Free => None,
+            },
+            None => match mode {
+                NonResettableInit::Zero => Some("0".repeat(st.width as usize)),
+                NonResettableInit::One => Some("1".repeat(st.width as usize)),
+                NonResettableInit::Free => None,
+            },
         }
     }
 
@@ -695,9 +726,11 @@ impl Writer<'_> {
     }
 
     /// Emits initialization metadata for state `sidx` (`node`, symbol `sym`):
-    /// - Known initial value (or `zero_init`): emits `init <sort> <node> <const>`.
-    /// - Partial-X initial value with `!zero_init`: leaves `node` uninitialized (`Init::Free`)
-    ///   and constrains its known bits at cycle 0 via `implies(init_step, eq(and(node, mask), vals))`.
+    /// - Known initial value (or [`NonResettableInit::Zero`]/[`NonResettableInit::One`]):
+    ///   emits `init <sort> <node> <const>`.
+    /// - Partial-X initial value under [`NonResettableInit::Free`]: leaves `node` uninitialized
+    ///   (`Init::Free`) and constrains its known bits at cycle 0 via
+    ///   `implies(init_step, eq(and(node, mask), vals))`.
     /// - Records genuinely 4-state uninitialized/partial-X states in `x_sources.uninit_states`
     ///   (never recording 2-state `four_state == false` states).
     pub(crate) fn emit_state_init(&mut self, sidx: usize, node: u32, sym: String) {

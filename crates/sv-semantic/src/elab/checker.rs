@@ -201,6 +201,8 @@ impl<'b, 't> Elab<'b, 't> {
             params: Vec::new(),
             type_params: Vec::new(),
             typedefs: Vec::new(),
+            typedef_bounds: Vec::new(),
+            array_meta: None,
             imports: chk_imports,
             ports: Vec::new(),
             port_conns: port_conns.clone(),

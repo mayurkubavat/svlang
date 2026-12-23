@@ -792,6 +792,8 @@ mod tests {
             params: Vec::new(),
             type_params: Vec::new(),
             typedefs: Vec::new(),
+            typedef_bounds: Vec::new(),
+            array_meta: None,
             imports: Vec::new(),
             ports: Vec::new(),
             port_conns: Vec::new(),

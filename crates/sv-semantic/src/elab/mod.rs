@@ -572,8 +572,12 @@ impl<'b, 't> Elab<'b, 't> {
         } else {
             b.rtl_type(Some(dt), Some(td), scope, &env, 0)
         };
+        let pbounds = b.packed_1d_bounds(Some(dt), scope, &env, 0);
         *b.inst.borrow_mut() = Vals::default();
         let prefix = self.cur_gen_prefix();
+        if let Some(pb) = pbounds {
+            self.design.instances[inst_id.0 as usize].typedef_bounds.push((prefix.clone(), tname.to_string(), pb));
+        }
         self.design.instances[inst_id.0 as usize].typedefs.push((prefix, tname.to_string(), resolved));
     }
 
@@ -725,6 +729,7 @@ impl<'b, 't> Elab<'b, 't> {
             params: Vec::new(),
             enum_consts: Vec::new(),
             typedefs: Vec::new(),
+            typedef_bounds: Vec::new(),
             subroutines: Vec::new(),
             array_params: Vec::new(),
         };
@@ -814,6 +819,9 @@ impl<'b, 't> Elab<'b, 't> {
                         }
                     }
                     if let Some(tname) = alias {
+                        if let Some(pb) = b.packed_1d_bounds(Some(dt), scope_idx, empty, 0) {
+                            out.typedef_bounds.push((tname.clone(), pb));
+                        }
                         out.typedefs.push((tname, rty));
                     }
                 }
@@ -1496,6 +1504,8 @@ impl<'b, 't> Elab<'b, 't> {
                 params: Vec::new(),
                 type_params: Vec::new(),
                 typedefs: Vec::new(),
+                typedef_bounds: Vec::new(),
+                array_meta: None,
                 imports: Vec::new(),
                 ports: Vec::new(),
                 port_conns,
@@ -1808,14 +1818,15 @@ impl<'b, 't> Elab<'b, 't> {
                 (None, scope, env.clone())
             };
             let bound_vals = env.get(&name).and_then(|bd| bd.vals.clone());
-            let rty = match &actual_dt {
+            let (rty, tp_pbounds) = match &actual_dt {
                 Some((dt_node, dt_scope, dt_env)) => {
                     let saved = bound_vals.map(|v| b.inst.replace(v));
                     let r = b.rtl_data_type(*dt_node, *dt_scope, dt_env, Some(name.clone()), 0);
+                    let pb = b.packed_1d_bounds(Some(*dt_node), *dt_scope, dt_env, 0);
                     if let Some(sv) = saved {
                         *b.inst.borrow_mut() = sv;
                     }
-                    r
+                    (r, pb)
                 }
                 None => {
                     if self.checked.insert(d) {
@@ -1825,7 +1836,7 @@ impl<'b, 't> Elab<'b, 't> {
                             message: format!("type parameter '{name}' has no type assigned"),
                         });
                     }
-                    RtlType::Integral { width: 1, signed: false, four_state: true }
+                    (RtlType::Integral { width: 1, signed: false, four_state: true }, None)
                 }
             };
             // IEEE 1800-2023 §6.20.3: enforce type parameter restriction (`type enum/struct/union/class/interface class`).
@@ -1918,6 +1929,9 @@ impl<'b, 't> Elab<'b, 't> {
                         message: format!("type parameter '{name}' requires a {label} type"),
                     });
                 }
+            }
+            if let Some(pb) = tp_pbounds {
+                self.design.instances[inst_id.0 as usize].typedef_bounds.push((String::new(), name.clone(), pb));
             }
             self.design.instances[inst_id.0 as usize].type_params.push((name, rty));
         }
@@ -3212,6 +3226,8 @@ impl<'b, 't> Elab<'b, 't> {
                         params: Vec::new(),
                         type_params: Vec::new(),
                         typedefs: Vec::new(),
+                        typedef_bounds: Vec::new(),
+                        array_meta: None,
                         imports: Vec::new(),
                         ports: Vec::new(),
                         port_conns: port_conns.clone(),
@@ -3279,6 +3295,7 @@ impl<'b, 't> Elab<'b, 't> {
             return;
         }
         let Some(&cid) = self.design.inst_by_path.get(child_path) else { return };
+        self.design.instances[cid.0 as usize].array_meta = array_meta;
         let Some(pid) = self.design.instances[cid.0 as usize].parent else { return };
         let child_ports: Vec<SymbolId> = self.design.instances[cid.0 as usize].ports.clone();
         if child_ports.is_empty() {
@@ -3411,15 +3428,53 @@ impl<'b, 't> Elab<'b, 't> {
                 let p = &self.design.symbols[psid.0 as usize];
                 let elem_index = array_len.saturating_sub(1).saturating_sub(pos_from_right as usize);
                 if let RtlType::UnpackedArray { dims, .. } = &p.ty {
-                    if let Some(&(l, r)) = dims.first() {
-                        let ulen = (l.abs_diff(r) + 1) as usize;
-                        if ulen == array_len {
-                            array_slice = Some(ArrayPortSlice {
-                                elem_index,
-                                array_len,
-                                mode: ArrayPortMode::UnpackedElement { index: elem_index },
-                            });
-                        }
+                    let port_udims = match &port_ty {
+                        RtlType::UnpackedArray { dims: pdims, .. } => pdims.as_slice(),
+                        _ => &[],
+                    };
+                    if dims.len() == port_udims.len() + 1
+                        && dims.first().is_some_and(|&(l, r)| (l.abs_diff(r) + 1) as usize == array_len)
+                        && dims[1..]
+                            .iter()
+                            .zip(port_udims.iter())
+                            .all(|(&(al, ar), &(pl, pr))| al.abs_diff(ar) == pl.abs_diff(pr))
+                    {
+                        array_slice = Some(ArrayPortSlice {
+                            elem_index,
+                            array_len,
+                            mode: ArrayPortMode::UnpackedElement { index: elem_index },
+                        });
+                    } else if dims.len() == port_udims.len()
+                        && dims
+                            .iter()
+                            .zip(port_udims.iter())
+                            .all(|(&(al, ar), &(pl, pr))| al.abs_diff(ar) == pl.abs_diff(pr))
+                    {
+                        array_slice = Some(ArrayPortSlice { elem_index, array_len, mode: ArrayPortMode::ScalarFanout });
+                    } else if self.checked.insert(diag_node) {
+                        new_diags.push((
+                            diag_node,
+                            format!(
+                                "unpacked array connection '{}' is incompatible with port '{port_name}' on {array_len}-element instance array",
+                                p.name
+                            ),
+                        ));
+                    }
+                } else if matches!(p.ty, RtlType::UnpackedStruct { .. } | RtlType::TaggedUnion { packed: false, .. }) {
+                    if matches!(
+                        (&p.ty, &port_ty),
+                        (RtlType::UnpackedStruct { .. }, RtlType::UnpackedStruct { .. })
+                            | (RtlType::TaggedUnion { packed: false, .. }, RtlType::TaggedUnion { packed: false, .. })
+                    ) {
+                        array_slice = Some(ArrayPortSlice { elem_index, array_len, mode: ArrayPortMode::ScalarFanout });
+                    } else if self.checked.insert(diag_node) {
+                        new_diags.push((
+                            diag_node,
+                            format!(
+                                "unpacked aggregate connection '{}' is incompatible with port '{port_name}' on {array_len}-element instance array",
+                                p.name
+                            ),
+                        ));
                     }
                 } else if let (Some(pw), Some(aw)) = (port_ty.bit_width(), p.ty.bit_width()) {
                     if pw > 0 && aw > 0 {
@@ -3441,6 +3496,17 @@ impl<'b, 't> Elab<'b, 't> {
                             ));
                         }
                     }
+                } else if !matches!(port_ty, RtlType::Interface { .. })
+                    && !matches!(p.ty, RtlType::Interface { .. })
+                    && self.checked.insert(diag_node)
+                {
+                    new_diags.push((
+                        diag_node,
+                        format!(
+                            "port '{port_name}' type is incompatible with connection '{}' on {array_len}-element instance array",
+                            p.name
+                        ),
+                    ));
                 }
             }
             bindings.push(PortBinding {

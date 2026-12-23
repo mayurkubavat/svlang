@@ -828,3 +828,425 @@ endmodule
         other => panic!("expected LowerOutcome::Unsupported for posedge UDP with `*` non-hold row, got {other:#?}"),
     }
 }
+
+// ============================================================================
+// Subroutine formal/return packed_bounds (inline, ascending, implicit, typedef)
+// ============================================================================
+
+#[test]
+fn subroutine_formal_and_return_packed_bounds_non_zero_lsb() {
+    let src = r#"
+package addr_pkg;
+    typedef logic [63:6] pkg_addr_t;
+
+    function automatic logic [4:0] pkg_lo5(input pkg_addr_t a);
+        return a[10:6];
+    endfunction
+endpackage
+
+module sub_pbounds (
+    input  logic [63:6] addr,
+    input  logic [6:13] asc_in,
+    output logic        b6,
+    output logic [4:0]  lo5,
+    output logic [3:0]  idx_ps,
+    output logic [3:0]  asc_hi,
+    output logic        asc_lsb,
+    output logic [7:0]  ret_assigned,
+    output logic [7:0]  imp_ret,
+    output logic [4:0]  pkg_td_lo5,
+    output logic [4:0]  mod_td_lo5,
+    output logic [7:0]  task_out,
+    output logic [7:0]  task_io
+);
+    typedef logic [63:6] mod_addr_t;
+
+    function automatic logic get_bit6(input logic [63:6] a);
+        return a[6];
+    endfunction
+
+    function automatic logic [4:0] get_lo5(input logic [63:6] a);
+        return a[10:6];
+    endfunction
+
+    function automatic logic [3:0] get_idx_ps(input logic [63:6] a);
+        return a[6 +: 4];
+    endfunction
+
+    function automatic logic [3:0] get_asc_hi(input logic [6:13] x);
+        return x[6:9];
+    endfunction
+
+    function automatic logic get_asc_lsb(input logic [6:13] x);
+        return x[13];
+    endfunction
+
+    function automatic logic [13:6] build_ret(input logic [3:0] hi, input logic [3:0] lo);
+        build_ret = '0;
+        build_ret[13:10] = hi;
+        build_ret[9:6]   = lo;
+    endfunction
+
+    function automatic [13:6] build_imp(input logic [3:0] hi, input logic [3:0] lo);
+        build_imp = '0;
+        build_imp[13:10] = hi;
+        build_imp[9:6]   = lo;
+    endfunction
+
+    function automatic logic [4:0] get_mod_td(input mod_addr_t a);
+        mod_addr_t tmp;
+        tmp = a;
+        return tmp[10:6];
+    endfunction
+
+    task automatic write_slices(
+        input  logic [13:6] src,
+        output logic [13:6] dst,
+        inout  logic [13:6] io
+    );
+        dst = '0;
+        dst[9:6]   = src[13:10];
+        dst[13:10] = src[9:6];
+        io[9:6]    = ~io[9:6];
+    endtask
+
+    always_comb begin
+        logic [13:6] io_tmp;
+        b6           = get_bit6(addr);
+        lo5          = get_lo5(addr);
+        idx_ps       = get_idx_ps(addr);
+        asc_hi       = get_asc_hi(asc_in);
+        asc_lsb      = get_asc_lsb(asc_in);
+        ret_assigned = build_ret(4'hA, 4'h5);
+        imp_ret      = build_imp(4'hC, 4'h3);
+        pkg_td_lo5   = addr_pkg::pkg_lo5(addr);
+        mod_td_lo5   = get_mod_td(addr);
+        io_tmp       = 8'hF0;
+        write_slices(8'h3C, task_out, io_tmp);
+        task_io      = io_tmp;
+    end
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let mut sim = NetlistSim::new(&nl);
+    // `addr` is [63:6] (58 bits). Physical bits [4:0] correspond to SV [10:6].
+    // Put 5'b10110 (0x16) in physical bits [4:0] and non-zero pattern above so wrong-offset bugs show immediately.
+    sim.set_u("addr", (0xDEAD_BEEFi128 << 5) | 0b1_0110);
+    // `asc_in` is [6:13] (8 bits): SV bit 6 is physical MSB (bit 7), SV bit 13 is physical LSB (bit 0).
+    sim.set_u("asc_in", 0b1010_0001);
+
+    assert_eq!(sim.out_i("b6"), 0, "a[6] is physical bit 0");
+    assert_eq!(sim.out_i("lo5"), 0b1_0110, "a[10:6] is physical bits [4:0]");
+    assert_eq!(sim.out_i("idx_ps"), 0b0110, "a[6 +: 4] is physical bits [3:0]");
+    assert_eq!(sim.out_i("asc_hi"), 0b1010, "asc[6:9] is physical MSB nibble [7:4]");
+    assert_eq!(sim.out_i("asc_lsb"), 1, "asc[13] is physical LSB bit 0");
+    assert_eq!(sim.out_i("ret_assigned"), 0xA5, "function return local [13:10]/[9:6] writes");
+    assert_eq!(sim.out_i("imp_ret"), 0xC3, "implicit vector return [13:6] writes");
+    assert_eq!(sim.out_i("pkg_td_lo5"), 0b1_0110, "package typedef [63:6] formal bounds");
+    assert_eq!(sim.out_i("mod_td_lo5"), 0b1_0110, "module typedef [63:6] formal & local bounds");
+    assert_eq!(sim.out_i("task_out"), 0xC3, "task output [13:6] slice writes");
+    assert_eq!(sim.out_i("task_io"), 0xFF, "task inout [13:6] read-modify-write on [9:6]");
+}
+
+// ============================================================================
+// Instance-array wide port actual slicing (IEEE 1800-2023 §23.3.3.5)
+// ============================================================================
+
+#[test]
+fn instance_array_wide_port_slicing_packed_unpacked_expr_and_inout() {
+    let src = r#"
+module lane (
+    input  logic [7:0] a,
+    input  logic [7:0] mask,
+    output logic [7:0] y
+);
+    assign y = a ^ mask;
+endmodule
+
+module io_lane (
+    input  logic en,
+    input  logic d,
+    inout  wire  pad,
+    output logic obs
+);
+    assign pad = en ? d : 1'bz;
+    assign obs = pad;
+endmodule
+
+module inst_arr_top (
+    input  logic [31:0]      in_bus,
+    input  logic [35:0]      wider_bus,
+    input  logic [15:0]      hi16,
+    input  logic [15:0]      lo16,
+    input  logic [7:0]       mask,
+    input  logic [3:0][7:0]  md_in,
+    input  logic [7:0]       u_asc_in [0:3],
+    input  logic [7:0]       u_desc_in [3:0],
+    input  logic [3:0]       io_en,
+    input  logic [3:0]       io_d,
+    output logic [31:0]      out_desc,
+    output logic [31:0]      out_asc,
+    output logic [31:0]      out_slice_expr,
+    output logic [15:0]      out_hi16,
+    output logic [15:0]      out_lo16,
+    output logic [3:0][7:0]  md_out,
+    output logic [7:0]       u_asc_out [0:3],
+    output logic [7:0]       u_desc_out [3:0],
+    output logic [3:0]       io_obs
+);
+    // 1. Descending instance array [3:0] with wide packed input/output + scalar fanout `mask`.
+    lane u_desc [3:0] (
+        .a    (in_bus),
+        .mask (mask),
+        .y    (out_desc)
+    );
+
+    // 2. Ascending instance array [0:3]: u_asc[3] is rightmost -> LSB [7:0], u_asc[0] -> MSB [31:24].
+    //    Since both input & output slice consistently, out_asc == in_bus ^ {4{mask}} and
+    //    we also check slice-expr input `wider_bus[35:4]` and concat input/output.
+    lane u_asc [0:3] (
+        .a    (in_bus),
+        .mask (mask),
+        .y    (out_asc)
+    );
+
+    // 3. Non-symbol packed expressions: part-select actual input and concatenation actual input/output.
+    lane u_expr [3:0] (
+        .a    (wider_bus[35:4]),
+        .mask (8'h0F),
+        .y    (out_slice_expr)
+    );
+
+    lane u_concat [3:0] (
+        .a    ({hi16, lo16}),
+        .mask (8'hFF),
+        .y    ({out_hi16, out_lo16})
+    );
+
+    // 4. Multi-dimensional packed array [3:0][7:0] (32 bits total).
+    lane u_md [3:0] (
+        .a    (md_in),
+        .mask (8'h55),
+        .y    (md_out)
+    );
+
+    // 5. Unpacked array connections: ascending [0:3] and descending [3:0].
+    lane u_unp_asc [0:3] (
+        .a    (u_asc_in),
+        .mask (8'h01),
+        .y    (u_asc_out)
+    );
+    lane u_unp_desc [3:0] (
+        .a    (u_desc_in),
+        .mask (8'h02),
+        .y    (u_desc_out)
+    );
+
+    // 6. Wide packed `inout` wire bus sliced across 4 instances.
+    wire [3:0] pad_bus;
+    io_lane u_io [3:0] (
+        .en  (io_en),
+        .d   (io_d),
+        .pad (pad_bus),
+        .obs (io_obs)
+    );
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let mut sim = NetlistSim::new(&nl);
+    sim.set_u("in_bus", 0x1234_5678);
+    sim.set_u("wider_bus", 0xA_BCDE_F010);
+    sim.set_u("hi16", 0x1122);
+    sim.set_u("lo16", 0x3344);
+    sim.set_u("mask", 0xAA);
+    sim.set_u("md_in", 0x0102_0304);
+    sim.set_u("u_asc_in[0]", 0x10);
+    sim.set_u("u_asc_in[1]", 0x20);
+    sim.set_u("u_asc_in[2]", 0x30);
+    sim.set_u("u_asc_in[3]", 0x40);
+    sim.set_u("u_desc_in[0]", 0x50);
+    sim.set_u("u_desc_in[1]", 0x60);
+    sim.set_u("u_desc_in[2]", 0x70);
+    sim.set_u("u_desc_in[3]", 0x80);
+    sim.set_u("io_en", 0b1111);
+    sim.set_u("io_d", 0b1010);
+
+    assert_eq!(sim.out_i("out_desc"), 0x1234_5678 ^ 0xAAAA_AAAA);
+    assert_eq!(sim.out_i("out_asc"), 0x1234_5678 ^ 0xAAAA_AAAA);
+    assert_eq!(sim.out_i("out_slice_expr"), 0xABCD_EF01 ^ 0x0F0F_0F0F);
+    assert_eq!(sim.out_i("out_hi16"), 0x1122 ^ 0xFFFF);
+    assert_eq!(sim.out_i("out_lo16"), 0x3344 ^ 0xFFFF);
+    assert_eq!(sim.out_i("md_out"), 0x0102_0304 ^ 0x5555_5555);
+    assert_eq!(sim.out_i("u_asc_out[0]"), 0x11);
+    assert_eq!(sim.out_i("u_asc_out[1]"), 0x21);
+    assert_eq!(sim.out_i("u_asc_out[2]"), 0x31);
+    assert_eq!(sim.out_i("u_asc_out[3]"), 0x41);
+    assert_eq!(sim.out_i("u_desc_out[0]"), 0x52);
+    assert_eq!(sim.out_i("u_desc_out[1]"), 0x62);
+    assert_eq!(sim.out_i("u_desc_out[2]"), 0x72);
+    assert_eq!(sim.out_i("u_desc_out[3]"), 0x82);
+    assert_eq!(sim.out_i("io_obs"), 0b1010);
+}
+
+#[test]
+fn instance_array_lane_ordering_distinguishes_ascending_and_descending() {
+    // Distinct per-instance behavior: child outputs its own input mixed with a wide packed input,
+    // while connecting a descending unpacked array to a wide packed output verifies exact lane order.
+    let src = r#"
+module pass8 (
+    input  logic [7:0] a,
+    output logic [7:0] y
+);
+    assign y = a;
+endmodule
+
+module arr_order (
+    input  logic [7:0]  asc_in  [0:3],
+    input  logic [7:0]  desc_in [3:0],
+    output logic [31:0] from_asc_inst,
+    output logic [31:0] from_desc_inst
+);
+    // Ascending instance array u0[0:3]:
+    //   u0[0] is leftmost  -> asc_in[0] -> MSB [31:24]
+    //   u0[3] is rightmost -> asc_in[3] -> LSB [7:0]
+    pass8 u0 [0:3] (.a(asc_in), .y(from_asc_inst));
+
+    // Descending instance array u1[3:0]:
+    //   u1[3] is leftmost  -> desc_in[3] -> MSB [31:24]
+    //   u1[0] is rightmost -> desc_in[0] -> LSB [7:0]
+    pass8 u1 [3:0] (.a(desc_in), .y(from_desc_inst));
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let mut sim = NetlistSim::new(&nl);
+    sim.set_u("asc_in[0]", 0xAA);
+    sim.set_u("asc_in[1]", 0xBB);
+    sim.set_u("asc_in[2]", 0xCC);
+    sim.set_u("asc_in[3]", 0xDD);
+    sim.set_u("desc_in[3]", 0x11);
+    sim.set_u("desc_in[2]", 0x22);
+    sim.set_u("desc_in[1]", 0x33);
+    sim.set_u("desc_in[0]", 0x44);
+
+    assert_eq!(sim.out_i("from_asc_inst"), 0xAABB_CCDD, "leftmost asc_in[0] -> MSB, rightmost asc_in[3] -> LSB");
+    assert_eq!(sim.out_i("from_desc_inst"), 0x1122_3344, "leftmost desc_in[3] -> MSB, rightmost desc_in[0] -> LSB");
+}
+
+#[test]
+fn review_must_fix_typedef_shadowing_array_elem_bounds_and_inst_arr_fanout() {
+    // 1. Inner `typedef int shadow_t` must NOT inherit `[63:6]` bounds from outer package `shadow_t`,
+    //    and indexing an element of `input logic [63:6] arr [0:1]` (`arr[0][10:6]`) must preserve `[63:6]`.
+    let src_pbounds = r#"
+package outer_shadow_pkg;
+    typedef logic [63:6] shadow_t;
+endpackage
+
+module shadow_and_arr_bounds (
+    input  int          x_in,
+    input  logic [63:6] arr_in [0:1],
+    output logic        shadow_lsb,
+    output logic [4:0]  arr0_lo5,
+    output logic [4:0]  arr1_lo5
+);
+    import outer_shadow_pkg::*;
+    typedef int shadow_t;
+
+    function automatic logic get_shadow_lsb(input shadow_t v);
+        return v[0];
+    endfunction
+
+    function automatic logic [4:0] get_arr_lo5(input logic [63:6] a [0:1], input logic sel);
+        return sel ? a[1][10:6] : a[0][10:6];
+    endfunction
+
+    always_comb begin
+        shadow_lsb = get_shadow_lsb(x_in);
+        arr0_lo5   = get_arr_lo5(arr_in, 1'b0);
+        arr1_lo5   = get_arr_lo5(arr_in, 1'b1);
+    end
+endmodule
+"#;
+    let nl_pb = expect_lowered(lower_src(src_pbounds));
+    let mut sim_pb = NetlistSim::new(&nl_pb);
+    sim_pb.set_u("x_in", 1);
+    sim_pb.set_u("arr_in[0]", 0b1_0101);
+    sim_pb.set_u("arr_in[1]", 0b0_1010);
+    assert_eq!(sim_pb.out_i("shadow_lsb"), 1, "shadowed `int` must index bit 0 as LSB, not OOB under [63:6]");
+    assert_eq!(sim_pb.out_i("arr0_lo5"), 0b1_0101, "arr[0][10:6] must preserve [63:6] bounds");
+    assert_eq!(sim_pb.out_i("arr1_lo5"), 0b0_1010, "arr[1][10:6] must preserve [63:6] bounds");
+
+    // 2. Whole-UnpackedArray fanout (even when ulen == array_len), UnpackedStruct fanout, and `'0` literal fanout.
+    let src_fanout = r#"
+typedef struct {
+    logic [7:0] a;
+    logic [7:0] b;
+} pair_u_t;
+
+module fan_leaf (
+    input  logic [7:0] tbl [0:1],
+    input  pair_u_t    cfg,
+    input  logic [7:0] fill,
+    output logic [7:0] y
+);
+    assign y = tbl[0] ^ tbl[1] ^ cfg.a ^ cfg.b ^ fill;
+endmodule
+
+module fan_top (
+    input  logic [7:0]  parent_tbl [0:1],
+    input  pair_u_t     parent_cfg,
+    output logic [15:0] y_bus
+);
+    fan_leaf u [1:0] (
+        .tbl  (parent_tbl),
+        .cfg  (parent_cfg),
+        .fill ('0),
+        .y    (y_bus)
+    );
+endmodule
+"#;
+    let nl_fan = expect_lowered(lower_src(src_fanout));
+    let mut sim_fan = NetlistSim::new(&nl_fan);
+    sim_fan.set_u("parent_tbl[0]", 0x12);
+    sim_fan.set_u("parent_tbl[1]", 0x34);
+    sim_fan.set_u("parent_cfg.a", 0x56);
+    sim_fan.set_u("parent_cfg.b", 0x78);
+    let expected = 0x12 ^ 0x34 ^ 0x56 ^ 0x78;
+    assert_eq!(sim_fan.out_i("y_bus"), (expected << 8) | expected);
+
+    // 3. Incompatible unpacked array length on instance array must fail closed (not silently disconnect).
+    let src_bad_unp = r#"
+module leaf8 (input logic [7:0] a, output logic [7:0] y);
+    assign y = a;
+endmodule
+
+module bad_unp_top (
+    input  logic [7:0]  bad_in [0:5],
+    output logic [31:0] y_bus
+);
+    leaf8 u [3:0] (.a(bad_in), .y(y_bus));
+endmodule
+"#;
+    assert!(
+        matches!(lower_src(src_bad_unp), LowerOutcome::Error(_)),
+        "mismatched unpacked array length [0:5] on 4-element instance array must fail closed"
+    );
+
+    // 4. Packed actual connected to an unpacked-array port on an instance array must fail closed
+    //    (never silently leave the child port disconnected).
+    let src_packed_to_unp = r#"
+module unp_leaf (input logic [7:0] tbl [0:1], output logic [7:0] y);
+    assign y = tbl[0] ^ tbl[1];
+endmodule
+
+module bad_packed_to_unp_top (
+    input  logic [7:0]  packed_x,
+    output logic [15:0] y_bus
+);
+    unp_leaf u [1:0] (.tbl(packed_x), .y(y_bus));
+endmodule
+"#;
+    assert!(
+        matches!(lower_src(src_packed_to_unp), LowerOutcome::Error(_)),
+        "packed actual to unpacked-array port on instance array must fail closed"
+    );
+}
