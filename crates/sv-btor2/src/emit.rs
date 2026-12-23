@@ -10,20 +10,148 @@
 //!   width across all read and write ports (`>= addr_bits(depth)` and `>= 1`),
 //!   resizing every port address via zero-extension/slicing so Btor2 `read`/`write`
 //!   sorts always match.
-//! - [`NetOp::CaseEq`]/[`NetOp::CaseNeq`] on 4-state operands and [`NetOp::IsUnknown`]
-//!   are rejected with [`Fail::Rejected`] rather than approximated in 2-state Btor2.
+//! - [`NetOp::CaseEq`]/[`NetOp::CaseNeq`] on 4-state operands is governed by
+//!   [`crate::Options::case_eq_mode`] (default [`crate::CaseEqMode::Reject`]);
+//!   [`NetOp::IsUnknown`] is always rejected with [`Fail::Rejected`] in 2-state Btor2.
 //! - Partial undriven slices compare against the parent signal's full declared
 //!   width so `[3:0]` of an 8-bit signal is never mislabeled as the whole signal.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use sv_netlist::{CheckKind, FreeKind, MemId, NetOp, ValueId, ValueKind};
+use sv_netlist::{CheckKind, ClockSpec, FreeKind, MemId, NetOp, Netlist, ValueId, ValueKind};
 use sv_semantic::{BitState, CVal, PropKind, SampledKind};
 
 use crate::{
-    bits, bits_x_as_one, check_label, rejected, symbol, unsupported, Btor2AbstractionInput, Btor2XSource, Fail,
-    NonResettableInit, Writer,
+    bits, bits_x_as_one, check_label, rejected, symbol, unsupported, Btor2AbstractionInput, Btor2XSource, CaseEqMode,
+    Fail, NonResettableInit, Writer,
 };
+
+/// Classification of statically reachable `X`/`Z` constant bits in a netlist operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaticXz {
+    /// No `X`/`Z` constant bits are statically reachable in the combinational cone.
+    None,
+    /// Some `X`/`Z` constant bit is reachable in the combinational cone (e.g. through a `Mux`
+    /// or arithmetic/bitwise op), so the operand may evaluate to `X`/`Z` dynamically.
+    Maybe,
+    /// At least one bit of the operand is structurally guaranteed to be a static `X`/`Z`
+    /// constant bit (through `Const`, `Concat`, `Slice`, `ZeroExt`, `SignExt`, `CastFourState`).
+    Definite,
+}
+
+/// Decision for lowering a `NetOp::CaseEq` / `NetOp::CaseNeq` node in Btor2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaseEqDecision {
+    /// Lower operands normally and emit 2-state `eq` / `neq`.
+    TwoStateCompare,
+    /// Short-circuit to constant `0` / `1` without lowering operands.
+    FoldConst(bool),
+    /// Fail closed with the given rejection reason.
+    Reject(&'static str),
+}
+
+/// Returns `true` if `root` structurally guarantees at least one static `X`/`Z` constant bit
+/// (memoized on `(ValueId, lo, hi)` to prevent exponential blowup on DAG diamonds).
+fn has_definite_const_xz_bit(nl: &Netlist, root: ValueId) -> bool {
+    let mut visited: HashSet<(u32, u32, u32)> = HashSet::new();
+    let mut stack: Vec<(ValueId, u32, u32)> = vec![(root, 0, nl.value(root).width.saturating_sub(1))];
+    while let Some((id, lo, hi)) = stack.pop() {
+        let v = nl.value(id);
+        if !v.four_state || !visited.insert((id.0, lo, hi)) {
+            continue;
+        }
+        match &v.kind {
+            ValueKind::Const(c) => {
+                if (lo..=hi.min(v.width.saturating_sub(1)))
+                    .any(|bit| matches!(c.bit_state(bit), BitState::X | BitState::Z))
+                {
+                    return true;
+                }
+            }
+            ValueKind::Op { op: NetOp::CastFourState { four_state: true }, args } => {
+                stack.push((args[0], lo, hi));
+            }
+            ValueKind::Op { op: NetOp::Slice { lo: slo, .. }, args } => {
+                stack.push((args[0], slo + lo, slo + hi));
+            }
+            ValueKind::Op { op: NetOp::ZeroExt { .. }, args } => {
+                let aw = nl.value(args[0]).width;
+                if aw > 0 && lo < aw {
+                    stack.push((args[0], lo, hi.min(aw - 1)));
+                }
+            }
+            ValueKind::Op { op: NetOp::SignExt { .. }, args } => {
+                let aw = nl.value(args[0]).width;
+                if aw > 0 {
+                    stack.push((args[0], lo.min(aw - 1), hi.min(aw - 1)));
+                }
+            }
+            ValueKind::Op { op: NetOp::Concat, args } => {
+                // `Concat` is MSB-first; walk LSB-to-MSB to project `[lo..=hi]` onto overlapping parts.
+                let mut cur_lo = 0u32;
+                for &part in args.iter().rev() {
+                    let pw = nl.value(part).width;
+                    if pw == 0 {
+                        continue;
+                    }
+                    let cur_hi = cur_lo + pw - 1;
+                    if cur_hi >= lo && cur_lo <= hi {
+                        let sub_lo = lo.saturating_sub(cur_lo);
+                        let sub_hi = hi.min(cur_hi) - cur_lo;
+                        stack.push((part, sub_lo, sub_hi));
+                    }
+                    cur_lo += pw;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns `true` if any `Const` with an `X`/`Z` bit is reachable in the combinational
+/// 4-state `Op` cone of `root` (stopping at sequential/leaf boundaries and 2-state casts).
+fn has_reachable_const_xz(nl: &Netlist, root: ValueId) -> bool {
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut stack: Vec<ValueId> = vec![root];
+    while let Some(id) = stack.pop() {
+        let v = nl.value(id);
+        if !v.four_state || !visited.insert(id.0) {
+            continue;
+        }
+        match &v.kind {
+            ValueKind::Const(c) => {
+                if !c.known() {
+                    return true;
+                }
+            }
+            ValueKind::Op { op: NetOp::CastFourState { four_state: false }, .. } => {}
+            ValueKind::Op { args, .. } => {
+                for &a in args {
+                    stack.push(a);
+                }
+            }
+            ValueKind::Input(_)
+            | ValueKind::Undriven(_)
+            | ValueKind::StateOut(_)
+            | ValueKind::MemRead { .. }
+            | ValueKind::Sampled(_)
+            | ValueKind::ClockEdge(_) => {}
+        }
+    }
+    false
+}
+
+fn classify_static_xz(nl: &Netlist, root: ValueId) -> StaticXz {
+    if has_definite_const_xz_bit(nl, root) {
+        StaticXz::Definite
+    } else if has_reachable_const_xz(nl, root) {
+        StaticXz::Maybe
+    } else {
+        StaticXz::None
+    }
+}
 
 impl Writer<'_> {
     // ---- Btor2 lines
@@ -288,6 +416,18 @@ impl Writer<'_> {
             }
             ValueKind::Sampled(i) => self.sampled(*i)?,
             ValueKind::ClockEdge(c) => self.clock_edge_node(*c)?,
+            ValueKind::Op { op: op @ (NetOp::CaseEq | NetOp::CaseNeq), args } => {
+                let is_eq = matches!(op, NetOp::CaseEq);
+                match self.case_eq_decision(is_eq, args) {
+                    CaseEqDecision::TwoStateCompare => {
+                        let a0 = self.value(args[0])?;
+                        let a1 = self.value(args[1])?;
+                        self.cmp(if is_eq { "eq" } else { "neq" }, a0, a1)
+                    }
+                    CaseEqDecision::FoldConst(val) => self.num(1, u64::from(val)),
+                    CaseEqDecision::Reject(msg) => return rejected(msg),
+                }
+            }
             ValueKind::Op { op, args } => {
                 let mut a = Vec::with_capacity(args.len());
                 for x in args {
@@ -355,13 +495,11 @@ impl Writer<'_> {
             Eq => self.cmp("eq", a[0], a[1]),
             Neq => self.cmp("neq", a[0], a[1]),
             CaseEq | CaseNeq => {
-                let (lv, rv) = (self.nl.value(ids[0]), self.nl.value(ids[1]));
-                if !lv.four_state && !rv.four_state {
-                    self.cmp(if matches!(op, CaseEq) { "eq" } else { "neq" }, a[0], a[1])
-                } else {
-                    return rejected(
-                        "case equality (=== / !==) on 4-state values (X and Z are not modelled: lower with lower_dual_rail first)",
-                    );
+                let is_eq = matches!(op, CaseEq);
+                match self.case_eq_decision(is_eq, ids) {
+                    CaseEqDecision::TwoStateCompare => self.cmp(if is_eq { "eq" } else { "neq" }, a[0], a[1]),
+                    CaseEqDecision::FoldConst(val) => self.num(1, u64::from(val)),
+                    CaseEqDecision::Reject(msg) => return rejected(msg),
                 }
             }
             WildEq { rhs } | WildNeq { rhs } => {
@@ -776,6 +914,201 @@ impl Writer<'_> {
         self.line(body);
     }
 
+    /// Classifies how `CaseEq` / `CaseNeq` with operands `args` should be lowered under
+    /// [`crate::Options::case_eq_mode`].
+    fn case_eq_decision(&self, is_eq: bool, args: &[ValueId]) -> CaseEqDecision {
+        let (lv, rv) = (self.nl.value(args[0]), self.nl.value(args[1]));
+        if !lv.four_state && !rv.four_state {
+            return CaseEqDecision::TwoStateCompare;
+        }
+        let l_xz = classify_static_xz(self.nl, args[0]);
+        let r_xz = classify_static_xz(self.nl, args[1]);
+        match self.opts.case_eq_mode {
+            CaseEqMode::Reject => CaseEqDecision::Reject(
+                "case equality (=== / !==) on 4-state values (X and Z are not modelled: lower with lower_dual_rail first)",
+            ),
+            CaseEqMode::TwoStateKnown => match (l_xz, r_xz) {
+                (StaticXz::None, StaticXz::None) => CaseEqDecision::TwoStateCompare,
+                (StaticXz::Definite, StaticXz::None) | (StaticXz::None, StaticXz::Definite) => CaseEqDecision::Reject(
+                    "case equality (=== / !==) against X/Z literal (X and Z are not modelled: lower with lower_dual_rail first)",
+                ),
+                _ => CaseEqDecision::Reject(
+                    "case equality (=== / !==) with ambiguous X/Z operands (X and Z are not modelled: lower with lower_dual_rail first)",
+                ),
+            },
+            CaseEqMode::TwoStateAll => match (l_xz, r_xz) {
+                (StaticXz::None, StaticXz::None) => CaseEqDecision::TwoStateCompare,
+                (StaticXz::Definite, StaticXz::None) | (StaticXz::None, StaticXz::Definite) => {
+                    // Under 2-state semantics no non-X signal bit is X/Z, so `===` against a
+                    // definite static X/Z literal is strictly 0 and `!==` is strictly 1.
+                    CaseEqDecision::FoldConst(!is_eq)
+                }
+                _ => CaseEqDecision::Reject(
+                    "case equality (=== / !==) with ambiguous X/Z operands (X and Z are not modelled: lower with lower_dual_rail first)",
+                ),
+            },
+        }
+    }
+
+    /// Returns `true` when `id` is a `CaseEq`/`CaseNeq` node that short-circuits to a
+    /// constant under [`CaseEqMode::TwoStateAll`] without reading its operands.
+    pub(crate) fn is_folded_case_eq(&self, id: ValueId) -> bool {
+        matches!(
+            &self.nl.value(id).kind,
+            ValueKind::Op { op: op @ (NetOp::CaseEq | NetOp::CaseNeq), args }
+                if matches!(self.case_eq_decision(matches!(op, NetOp::CaseEq), args), CaseEqDecision::FoldConst(_))
+        )
+    }
+
+    /// Under [`CaseEqMode::TwoStateAll`], returns a mask of dead `Const` and pure structural
+    /// wrapper nodes (`Concat`, `Slice`, `ZeroExt`, `SignExt`, `CastFourState`) whose sole
+    /// consumers are short-circuited `CaseEq`/`CaseNeq` comparisons, so they are not eagerly
+    /// emitted as spurious `<prefix>_x_*` free inputs or recorded in `x_sources.x_const_inputs`
+    /// (while never suppressing failable ops on unrelated dead wires).
+    fn dead_folded_case_eq_nodes(&self, trace_outputs: bool) -> Option<Vec<bool>> {
+        if self.opts.case_eq_mode != CaseEqMode::TwoStateAll {
+            return None;
+        }
+        let nl = self.nl;
+        let n = nl.values.len();
+        let mut folded = vec![false; n];
+        let mut any_folded = false;
+        for (i, slot) in folded.iter_mut().enumerate() {
+            if self.is_folded_case_eq(ValueId(i as u32)) {
+                *slot = true;
+                any_folded = true;
+            }
+        }
+        if !any_folded {
+            return None;
+        }
+
+        let mut live = vec![false; n];
+        let mut stack: Vec<ValueId> = Vec::new();
+        let mark = |id: ValueId, live: &mut [bool], stack: &mut Vec<ValueId>| {
+            let idx = id.0 as usize;
+            if idx < live.len() && !live[idx] {
+                live[idx] = true;
+                stack.push(id);
+            }
+        };
+        let mark_clk = |c: ClockSpec, live: &mut [bool], stack: &mut Vec<ValueId>| {
+            mark(c.signal, live, stack);
+            if let Some(iff) = c.iff {
+                mark(iff, live, stack);
+            }
+        };
+
+        for (i, v) in nl.values.iter().enumerate() {
+            if matches!(
+                v.kind,
+                ValueKind::Input(_)
+                    | ValueKind::Undriven(_)
+                    | ValueKind::StateOut(_)
+                    | ValueKind::ClockEdge(_)
+                    | ValueKind::MemRead { .. }
+            ) {
+                mark(ValueId(i as u32), &mut live, &mut stack);
+            }
+        }
+        for o in &nl.outputs {
+            mark(o.value, &mut live, &mut stack);
+        }
+        for st in &nl.states {
+            if self.cut(&st.name) {
+                continue;
+            }
+            mark(st.out, &mut live, &mut stack);
+            mark(st.next, &mut live, &mut stack);
+            if let Some(c) = st.clock {
+                mark_clk(c, &mut live, &mut stack);
+            }
+            if let Some(en) = st.latch_enable {
+                mark(en, &mut live, &mut stack);
+            }
+            if let Some(ar) = &st.async_reset {
+                mark(ar.signal, &mut live, &mut stack);
+                mark(ar.value, &mut live, &mut stack);
+            }
+        }
+        for m in &nl.memories {
+            for wp in &m.writes {
+                mark(wp.addr, &mut live, &mut stack);
+                mark(wp.data, &mut live, &mut stack);
+                mark(wp.enable, &mut live, &mut stack);
+                if let Some(c) = wp.clock {
+                    mark_clk(c, &mut live, &mut stack);
+                }
+            }
+        }
+        for s in &nl.sampled {
+            mark(s.out, &mut live, &mut stack);
+            mark(s.expr, &mut live, &mut stack);
+            if let Some(c) = s.clock {
+                mark_clk(c, &mut live, &mut stack);
+            }
+            if let Some(g) = s.gate {
+                mark(g, &mut live, &mut stack);
+            }
+        }
+        for c in &nl.checks {
+            mark(c.enable, &mut live, &mut stack);
+            mark(c.expr, &mut live, &mut stack);
+            if let Some(clk) = c.clock {
+                mark_clk(clk, &mut live, &mut stack);
+            }
+        }
+        for l in &nl.liveness {
+            mark(l.signal, &mut live, &mut stack);
+            mark_clk(l.clock, &mut live, &mut stack);
+        }
+        if let Some(r) = self.opts.reset {
+            mark(r.value, &mut live, &mut stack);
+        }
+        if trace_outputs {
+            for t in &nl.traces {
+                mark(t.value, &mut live, &mut stack);
+            }
+        }
+
+        while let Some(id) = stack.pop() {
+            if folded[id.0 as usize] {
+                // Short-circuited `CaseEq`/`CaseNeq` does not consume its operands.
+                continue;
+            }
+            match &nl.value(id).kind {
+                ValueKind::MemRead { addr, .. } => mark(*addr, &mut live, &mut stack),
+                ValueKind::ClockEdge(c) => mark_clk(*c, &mut live, &mut stack),
+                ValueKind::Op { args, .. } => {
+                    for &a in args {
+                        mark(a, &mut live, &mut stack);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Some(
+            (0..n)
+                .map(|i| {
+                    !live[i]
+                        && matches!(
+                            nl.values[i].kind,
+                            ValueKind::Const(_)
+                                | ValueKind::Op {
+                                    op: NetOp::Concat
+                                        | NetOp::Slice { .. }
+                                        | NetOp::ZeroExt { .. }
+                                        | NetOp::SignExt { .. }
+                                        | NetOp::CastFourState { .. },
+                                    ..
+                                }
+                        )
+                })
+                .collect(),
+        )
+    }
+
     // ---- driver
 
     /// Runs the full Btor2 emission sequence: init constants, clock waves, DAG values,
@@ -792,9 +1125,13 @@ impl Writer<'_> {
             }
         }
         self.clock_waves();
+        let skip_dead_xz = self.dead_folded_case_eq_nodes(trace_outputs);
         // Values in netlist order (topological), so names come out in
         // declaration order.
         for i in 0..nl.values.len() {
+            if skip_dead_xz.as_ref().is_some_and(|skip| skip[i]) {
+                continue;
+            }
             self.value(ValueId(i as u32))?;
         }
         // Concurrent properties are written through the checks Netlist::compile_properties

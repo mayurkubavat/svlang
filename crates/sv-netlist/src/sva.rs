@@ -136,6 +136,10 @@ pub struct PropertyOptions {
     /// Likewise `<name>:witness`: an attempt that is checked and where the consequent holds
     /// (the assertion compiled as a cover).
     pub witness_covers: bool,
+    /// When `true`, lowers `$isunknown(x)` as constant `0` and treats `x`/`z` control bits in
+    /// `$countbits` as matching `0` bits when lowering external properties (mirroring
+    /// [`crate::LowerConfig::isunknown_is_false`]).
+    pub isunknown_is_false: bool,
 }
 
 /// [`PropertyOptions::skip_cycles`] for the properties on one clock and edge.
@@ -1915,7 +1919,15 @@ impl Netlist {
                 None => (x.arena, x.property),
             };
             lowered.push(
-                match crate::lower::lower_external_property_with_clocked(self, trees, design, ar, pr, false) {
+                match crate::lower::lower_external_property_with_clocked(
+                    self,
+                    trees,
+                    design,
+                    ar,
+                    pr,
+                    false,
+                    opts.isunknown_is_false,
+                ) {
                     Ok((pairs, clocked_pairs)) => {
                         let at = self.prop_expr_values.len();
                         self.prop_expr_values.extend(pairs.iter().map(|&(_, v)| Some(v)));

@@ -1324,3 +1324,177 @@ fn wide_pow_exponent_above_128_bits_is_rejected() {
     let err = write(&nl, &Options::default()).unwrap_err();
     assert!(matches!(err, Fail::Unsupported(ref msg) if msg.contains("exponent")), "{err}");
 }
+
+#[test]
+fn case_eq_modes_handle_known_operands_and_xz_literals_soundly() {
+    // 1. Standard SVA reset guard `disable iff (creset !== 1'b0)` + RTL `===` on known 4-state signals.
+    let mut known_nl = netlist(
+        "module k(input logic clk, creset, input logic [3:0] a, b, output logic eq_ab, neq_rst);\n\
+           assign eq_ab = (a === b);\n\
+           assign neq_rst = (creset !== 1'b0);\n\
+           p_rst: assert property (@(posedge clk) disable iff (creset !== 1'b0) (a === b) |-> (a == b));\n\
+         endmodule\n",
+    );
+    let _ = known_nl.compile_properties(&sv_netlist::PropertyOptions::default());
+
+    // Default `CaseEqMode::Reject` rejects 4-state `===`/`!==`.
+    assert!(matches!(write(&known_nl, &Options::default()), Err(Fail::Rejected(_))));
+
+    // `CaseEqMode::TwoStateKnown` accepts and simulates identically to 2-state eq/neq.
+    let mut known_opts = Options::default();
+    known_opts.case_eq_mode = sv_btor2::CaseEqMode::TwoStateKnown;
+    known_opts.trace_outputs = true;
+    let m = write(&known_nl, &known_opts).unwrap();
+    well_formed(&m.btor2);
+    let mut sim = BtorSim::new(&m.btor2);
+    sim.eval(&[("k.clk", 0), ("k.creset", 0), ("k.a", 5), ("k.b", 5)]);
+    assert_eq!(sim.out("k.eq_ab"), 1);
+    assert_eq!(sim.out("k.neq_rst"), 0);
+    sim.eval(&[("k.clk", 0), ("k.creset", 1), ("k.a", 5), ("k.b", 6)]);
+    assert_eq!(sim.out("k.eq_ab"), 0);
+    assert_eq!(sim.out("k.neq_rst"), 1);
+
+    // 2. Explicit X/Z literal comparison (`a === 4'bxxxx`, `a !== 1'bx`, `{b, 2'bxx}`).
+    let xz_nl = netlist(
+        "module xz(input logic [3:0] a, input logic [1:0] b, output logic is_x, not_x, is_cat_x);\n\
+           assign is_x = (a === 4'bxxxx);\n\
+           assign not_x = (a !== 4'b10xz);\n\
+           assign is_cat_x = (a === {b, 2'bxx});\n\
+         endmodule\n",
+    );
+    // `TwoStateKnown` still rejects X/Z literal comparisons.
+    let err = write(&xz_nl, &known_opts).unwrap_err();
+    assert!(matches!(err, Fail::Rejected(ref msg) if msg.contains("X/Z literal")), "{err}");
+
+    // `TwoStateAll` folds `=== <xz>` -> 0 and `!== <xz>` -> 1 with zero free `svlang_x_*` inputs.
+    let mut all_opts = Options::default();
+    all_opts.case_eq_mode = sv_btor2::CaseEqMode::TwoStateAll;
+    all_opts.trace_outputs = true;
+    let m_xz = write(&xz_nl, &all_opts).unwrap();
+    well_formed(&m_xz.btor2);
+    assert!(
+        m_xz.x_sources.x_const_inputs.is_empty(),
+        "TwoStateAll must not emit free X inputs: {:?}",
+        m_xz.x_sources.x_const_inputs
+    );
+    assert!(
+        !lines(&m_xz.btor2, "input").iter().any(|l| l.contains("svlang_x_")),
+        "unexpected svlang_x_ input:\n{}",
+        m_xz.btor2
+    );
+    let mut sim_xz = BtorSim::new(&m_xz.btor2);
+    sim_xz.eval(&[("xz.a", 0), ("xz.b", 0)]);
+    assert_eq!(sim_xz.out("xz.is_x"), 0);
+    assert_eq!(sim_xz.out("xz.not_x"), 1);
+    assert_eq!(sim_xz.out("xz.is_cat_x"), 0);
+
+    // 3. Both operands statically containing X/Z bits stay fail-closed even under `TwoStateAll`.
+    let both_xz_nl = netlist(
+        "module bxz(input logic [1:0] a, b, output logic eq);\n\
+           assign eq = ({a, 2'bxx} === {b, 2'bxx});\n\
+         endmodule\n",
+    );
+    let err_both = write(&both_xz_nl, &all_opts).unwrap_err();
+    assert!(matches!(err_both, Fail::Rejected(ref msg) if msg.contains("ambiguous X/Z")), "{err_both}");
+
+    // 4. Conditional/computed X/Z cones MUST fail closed in BOTH `TwoStateKnown` and `TwoStateAll`
+    //    (never falsely proving `4'bxxxx !== (sel ? 4'bxxxx : 4'b0000)` or bypassing via free X!).
+    let cond_xz_nl = netlist(
+        "module cxz(input logic sel, input logic [3:0] a, output logic p1, p2);\n\
+           logic [3:0] rhs;\n\
+           assign rhs = sel ? 4'bxxxx : 4'b0000;\n\
+           assign p1 = (4'bxxxx !== rhs);\n\
+           assign p2 = (a === rhs);\n\
+         endmodule\n",
+    );
+    for opts in [&known_opts, &all_opts] {
+        let err = write(&cond_xz_nl, opts).unwrap_err();
+        assert!(matches!(err, Fail::Rejected(ref msg) if msg.contains("ambiguous X/Z")), "{err}");
+    }
+
+    // 5. Diamond of 30 concats/slices must not blow up exponentially.
+    let mut diamond_src =
+        String::from("module dia(input logic [1:0] a, output logic eq);\n  logic [1:0] s0;\n  assign s0 = a;\n");
+    for i in 1..=30 {
+        diamond_src.push_str(&format!("  logic [1:0] s{i};\n  assign s{i} = {{s{}[0], s{}[0]}};\n", i - 1, i - 1));
+    }
+    diamond_src.push_str("  assign eq = (s30 === 2'b00);\nendmodule\n");
+    let dia_nl = netlist(&diamond_src);
+    let m_dia = write(&dia_nl, &known_opts).unwrap();
+    well_formed(&m_dia.btor2);
+
+    // 6. Latch cone containing folded `CaseNeq` must not leak spurious `svlang_x_*` inputs via `cone()`.
+    let latch_xz_nl = netlist(
+        "module lxz(input logic en, input logic [3:0] a, output logic q);\n\
+           always_latch if (en) q = (a !== 4'bxxxx);\n\
+         endmodule\n",
+    );
+    let m_lxz = write(&latch_xz_nl, &all_opts).unwrap();
+    well_formed(&m_lxz.btor2);
+    assert!(
+        m_lxz.x_sources.x_const_inputs.is_empty(),
+        "latch cone must not leak free X inputs: {:?}",
+        m_lxz.x_sources.x_const_inputs
+    );
+
+    // 7. Unrelated dead failable op (`$isunknown`) is never silently swallowed when `TwoStateAll` folds another `CaseEq`.
+    let dead_err_nl = sv_netlist::lower_trees(
+        &[sv_syntax::parse_source(
+            "module derr(input logic [3:0] a, output logic ok);\n\
+               logic dead_u;\n\
+               assign dead_u = $isunknown(a);\n\
+               assign ok = (a !== 4'bxxxx);\n\
+             endmodule\n",
+            "derr.sv",
+            Default::default(),
+        )],
+        &[],
+        &[],
+        &LowerConfig { allow_four_state_ops: true, ..LowerConfig::default() },
+    )
+    .unwrap_netlist();
+    let mut all_notrace = Options::default();
+    all_notrace.case_eq_mode = sv_btor2::CaseEqMode::TwoStateAll;
+    let err_dead = write(&dead_err_nl, &all_notrace).unwrap_err();
+    assert!(matches!(err_dead, Fail::Rejected(ref msg) if msg.contains("$isunknown")), "{err_dead}");
+}
+
+#[test]
+fn external_property_honors_isunknown_is_false() {
+    let src = "module ext(input logic clk, input logic [3:0] a);\n\
+                 logic [3:0] r;\n\
+                 always_ff @(posedge clk) r <= a;\n\
+               endmodule\n";
+    let trees = vec![sv_syntax::parse_source(src, "ext.sv", Default::default())];
+    let elab = sv_semantic::elaborate_with_options(&trees, &["ext".to_string()], &[], &[]);
+    assert!(elab.diags.is_empty(), "{:?}", elab.diags);
+    let mut nl = sv_netlist::lower_design(&trees, &elab.design, &LowerConfig::default()).unwrap_netlist();
+
+    let ext_tree = sv_syntax::parse_source(
+        "module __ext; assert property (@(posedge clk) !$isunknown(r)); endmodule",
+        "<ext>",
+        Default::default(),
+    );
+    let ca_node =
+        ext_tree.preorder().into_iter().find(|&n| ext_tree.kind(n) == sv_syntax::SyntaxKind::ConcurrentAssert).unwrap();
+    let mut arena = sv_semantic::ExprArena::new();
+    let mut binder = sv_semantic::SvaBinder::new(&trees, &elab.design, &mut arena).with_extra_tree(&ext_tree);
+    let top_id = elab.design.tops[0];
+    let prop = binder.bind_concurrent_assert(trees.len(), ca_node, top_id, "", &[], None).unwrap();
+    assert!(binder.diags.is_empty(), "{:?}", binder.diags);
+    let ext = [sv_netlist::ExternalProperty { arena: &arena, property: &prop, name: "ext.p_no_x".into() }];
+
+    // Default `isunknown_is_false = false` rejects `$isunknown` in external properties.
+    let res_default =
+        nl.compile_external_properties_with_trees(&trees, &elab.design, &ext, &sv_netlist::PropertyOptions::default());
+    assert!(res_default[0].is_err(), "expected $isunknown rejection by default");
+
+    // With `isunknown_is_false = true`, external property compiles cleanly.
+    let mut popts = sv_netlist::PropertyOptions::default();
+    popts.isunknown_is_false = true;
+    let res_ok = nl.compile_external_properties_with_trees(&trees, &elab.design, &ext, &popts);
+    assert!(res_ok[0].is_ok(), "expected $isunknown to compile: {:?}", res_ok[0]);
+    let m = write(&nl, &Options::default()).unwrap();
+    well_formed(&m.btor2);
+    assert!(lines(&m.btor2, "bad").iter().any(|l| l.ends_with(" ext.p_no_x")));
+}

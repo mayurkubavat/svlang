@@ -34,7 +34,8 @@
 //!   [`Fail::Rejected`].
 //! - **Four-state values:** X/Z constant bits and undriven slices become free
 //!   inputs (tracked in [`Model::x_sources`]) unless [`Options::x_is_zero`] is
-//!   set. Explicit 4-state `===`/`!==` and `$isunknown` are rejected with
+//!   set. Explicit 4-state `===`/`!==` is governed by [`Options::case_eq_mode`]
+//!   (default [`CaseEqMode::Reject`]); `$isunknown` is rejected with
 //!   [`Fail::Rejected`] unless lowered first via `sv_netlist::lower_dual_rail`.
 //! - **Properties:** immediate checks and compiled concurrent checks emit `bad`
 //!   / `constraint` / `justice` / `fair` lines. Uncompiled concurrent assumptions
@@ -150,6 +151,25 @@ impl Model {
     }
 }
 
+/// Policy for lowering 4-state case equality (`===` / `!==`, [`sv_netlist::NetOp::CaseEq`] /
+/// [`sv_netlist::NetOp::CaseNeq`]) into two-state Btor2.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CaseEqMode {
+    /// Reject any `===` / `!==` where either operand is 4-state (`four_state == true`),
+    /// requiring `sv_netlist::lower_dual_rail` first (default, fail-closed library contract).
+    #[default]
+    Reject,
+    /// Lower 4-state `===` / `!==` to 2-state `eq` / `neq` when neither operand statically
+    /// contains `X` or `Z` constant bits (e.g. `disable iff (rst !== 1'b0)`, `a === b`).
+    /// Comparisons against `X`/`Z` literals (e.g. `a === 4'bxxxx`, `a !== 1'bx`) still fail closed.
+    TwoStateKnown,
+    /// Lower known-operand 4-state `===` / `!==` to 2-state `eq` / `neq`, and short-circuit
+    /// comparisons where exactly one operand statically contains `X`/`Z` constant bits to
+    /// constant `0` (`===`) or `1` (`!==`) without emitting free `<prefix>_x_*` inputs.
+    /// Comparisons where both operands contain static `X`/`Z` bits still fail closed.
+    TwoStateAll,
+}
+
 /// Initial value policy for registers and latches without a known initial value
 /// (corresponding to formal `-non_resettable_regs 0|1|x`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -211,6 +231,9 @@ pub struct Options {
     /// crossings before emitting Btor2 so multi-clock crossing boundaries include symbolic
     /// non-deterministic metastability muxes. Off by default.
     pub metastability_injection: bool,
+    /// Policy for lowering 4-state `===` / `!==` ([`sv_netlist::NetOp::CaseEq`] /
+    /// [`sv_netlist::NetOp::CaseNeq`]). Defaults to [`CaseEqMode::Reject`].
+    pub case_eq_mode: CaseEqMode,
 }
 
 /// A reset that the model applies: `value` is true in each of the first `steps` model steps
@@ -257,6 +280,7 @@ impl Default for Options {
             non_resettable_init: NonResettableInit::Free,
             x_is_zero: std::env::var("SVLANG_BTOR2_X_IS_ZERO").is_ok_and(|v| v == "1"),
             metastability_injection: false,
+            case_eq_mode: CaseEqMode::Reject,
         }
     }
 }

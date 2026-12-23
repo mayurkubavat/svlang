@@ -91,7 +91,7 @@ impl Netlist {
         prop: &BoundProperty,
         allow_four_state_ops: bool,
     ) -> Result<Vec<(ExprId, ValueId)>, Vec<NetlistDiag>> {
-        crate::lower::lower_external_property_on_netlist(self, &[], design, arena, prop, allow_four_state_ops)
+        crate::lower::lower_external_property_on_netlist(self, &[], design, arena, prop, allow_four_state_ops, false)
     }
 
     /// Like [`Self::lower_external_property`], additionally accepting the parsed CST `trees`
@@ -104,7 +104,30 @@ impl Netlist {
         prop: &BoundProperty,
         allow_four_state_ops: bool,
     ) -> Result<Vec<(ExprId, ValueId)>, Vec<NetlistDiag>> {
-        crate::lower::lower_external_property_on_netlist(self, trees, design, arena, prop, allow_four_state_ops)
+        crate::lower::lower_external_property_on_netlist(self, trees, design, arena, prop, allow_four_state_ops, false)
+    }
+
+    /// Like [`Self::lower_external_property_with_trees`], additionally accepting
+    /// `isunknown_is_false` so 2-state lowering of `$isunknown` / `$countbits` matches
+    /// [`crate::LowerConfig::isunknown_is_false`].
+    pub fn lower_external_property_with_options(
+        &mut self,
+        trees: &[sv_syntax::Tree],
+        design: &ElaboratedDesign,
+        arena: &ExprArena,
+        prop: &BoundProperty,
+        allow_four_state_ops: bool,
+        isunknown_is_false: bool,
+    ) -> Result<Vec<(ExprId, ValueId)>, Vec<NetlistDiag>> {
+        crate::lower::lower_external_property_on_netlist(
+            self,
+            trees,
+            design,
+            arena,
+            prop,
+            allow_four_state_ops,
+            isunknown_is_false,
+        )
     }
 
     /// Expands eligible [`Memory`] arrays with `depth as usize <= max_depth`:

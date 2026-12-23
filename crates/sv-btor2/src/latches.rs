@@ -80,7 +80,11 @@ impl Writer<'_> {
             }
             stack.push((v, true));
             match &nl.value(v).kind {
-                ValueKind::Op { args, .. } => stack.extend(args.iter().map(|a| (*a, false))),
+                ValueKind::Op { args, .. } => {
+                    if !self.is_folded_case_eq(v) {
+                        stack.extend(args.iter().map(|a| (*a, false)));
+                    }
+                }
                 ValueKind::MemRead { addr, .. } => stack.push((*addr, false)),
                 ValueKind::Sampled(i) => {
                     let s = &nl.sampled[*i];
