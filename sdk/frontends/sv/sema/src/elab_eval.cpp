@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -1280,7 +1281,8 @@ Result<ConstValue> EvalTypedParamElab(
   if (std::holds_alternative<UnboundedConst>(cv)) {
     return cv;
   }
-  if (param.type.kind == BaseTypeKind::kReal) {
+  if (param.type.kind == BaseTypeKind::kReal ||
+      (target_rt.has_value() && target_rt->kind == BaseTypeKind::kReal)) {
     if (const auto dv = ConstToDoubleTwoState(cv); dv.has_value()) {
       return ConstValue{*dv};
     }
@@ -1326,6 +1328,108 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           return ConstValue{std::move(*parsed)};
         } else if constexpr (std::is_same_v<T, RealLiteralExpr>) {
           return ConstValue{node.value};
+        } else if constexpr (std::is_same_v<T, TimeLiteralExpr>) {
+          // IEEE 1800-2023 §5.8 & §3.14.2: scale time literal to enclosing timeunit and round to
+          // enclosing timeprecision.
+          const std::string_view raw = node.raw;
+          size_t unit_start = raw.size();
+          while (unit_start > 0u) {
+            const unsigned char ch = static_cast<unsigned char>(raw[unit_start - 1u]);
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+              --unit_start;
+            } else {
+              break;
+            }
+          }
+          if (unit_start == 0u || unit_start == raw.size()) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kCompile,
+                sv::Format("invalid SystemVerilog time literal '{}'", node.raw), e.loc));
+          }
+          const std::string_view num_raw = raw.substr(0u, unit_start);
+          const std::string_view unit = raw.substr(unit_start);
+          const Timescale ts = env.FindTimescale().value_or(Timescale{});
+          int32_t lit_exp = 0;
+          if (unit == "s") {
+            lit_exp = 0;
+          } else if (unit == "ms") {
+            lit_exp = -3;
+          } else if (unit == "us") {
+            lit_exp = -6;
+          } else if (unit == "ns") {
+            lit_exp = -9;
+          } else if (unit == "ps") {
+            lit_exp = -12;
+          } else if (unit == "fs") {
+            lit_exp = -15;
+          } else if (unit == "step") {
+            lit_exp = ts.precision_exp;
+          } else {
+            return std::unexpected(Error::Make(
+                ErrorCode::kCompile,
+                sv::Format("invalid SystemVerilog time literal '{}'", node.raw), e.loc));
+          }
+          std::string num_clean;
+          num_clean.reserve(num_raw.size());
+          bool is_plain_uint = true;
+          for (const char ch : num_raw) {
+            if (ch == '_') {
+              continue;
+            }
+            if (ch < '0' || ch > '9') {
+              is_plain_uint = false;
+            }
+            num_clean.push_back(ch);
+          }
+          if (num_clean.empty()) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kCompile,
+                sv::Format("invalid SystemVerilog time literal '{}'", node.raw), e.loc));
+          }
+          if (is_plain_uint && lit_exp >= ts.unit_exp) {
+            uint64_t int_val = 0;
+            bool ok = true;
+            for (const char ch : num_clean) {
+              const uint64_t digit = static_cast<uint64_t>(ch - '0');
+              if (int_val > (std::numeric_limits<uint64_t>::max() - digit) / 10u) {
+                ok = false;
+                break;
+              }
+              int_val = int_val * 10u + digit;
+            }
+            const int32_t diff = lit_exp - ts.unit_exp;
+            if (ok && diff >= 0 && diff <= 18) {
+              uint64_t scale = 1u;
+              for (int32_t i = 0; i < diff; ++i) {
+                scale *= 10u;
+              }
+              if (int_val <= std::numeric_limits<uint64_t>::max() / scale) {
+                return ConstValue{static_cast<double>(int_val * scale)};
+              }
+            }
+          }
+          char* end_ptr = nullptr;
+          const double val = std::strtod(num_clean.c_str(), &end_ptr);
+          if (end_ptr == num_clean.c_str() || *end_ptr != '\0') {
+            return std::unexpected(Error::Make(
+                ErrorCode::kCompile,
+                sv::Format("invalid SystemVerilog time literal '{}'", node.raw), e.loc));
+          }
+          auto scale_pow10 = [](double v, int32_t exp10) noexcept -> double {
+            if (exp10 == 0) {
+              return v;
+            }
+            if (exp10 > 0) {
+              return v * std::pow(10.0, static_cast<double>(exp10));
+            }
+            return v / std::pow(10.0, static_cast<double>(-exp10));
+          };
+          if (ts.unit_exp >= ts.precision_exp) {
+            const double in_prec = scale_pow10(val, lit_exp - ts.precision_exp);
+            const double rounded_prec = std::round(in_prec);
+            return ConstValue{scale_pow10(rounded_prec, ts.precision_exp - ts.unit_exp)};
+          }
+          return ConstValue{scale_pow10(val, lit_exp - ts.unit_exp)};
         } else if constexpr (std::is_same_v<T, DollarExpr>) {
           return ConstValue{UnboundedConst{}};
         } else if constexpr (std::is_same_v<T, StringLiteralExpr>) {
@@ -2840,11 +2944,15 @@ std::optional<PackedSliceRef> TryResolvePackedSlice(
       return std::nullopt;
     }
     PackedSliceRef cur = std::move(*base_opt);
-    const auto lhs_r = EvalElabConstI64(*sl->lhs, env, pkg_envs);
     const auto rhs_r = EvalElabConstI64(*sl->rhs, env, pkg_envs);
-    if (!lhs_r.has_value() || !rhs_r.has_value()) {
+    if (!rhs_r.has_value()) {
       return std::nullopt;
     }
+    const auto lhs_r = EvalElabConstI64(*sl->lhs, env, pkg_envs);
+    if (!lhs_r.has_value() && (require_value || sl->kind == SliceKind::kConstRange)) {
+      return std::nullopt;
+    }
+    const int64_t lhs_val = lhs_r.value_or(0);
     int32_t d_msb = static_cast<int32_t>(cur.width - 1u);
     int32_t d_lsb = 0;
     uint32_t elem_w = 1u;
@@ -2858,32 +2966,42 @@ std::optional<PackedSliceRef> TryResolvePackedSlice(
     int64_t low_elem_pos = 0;
     uint32_t elem_cnt = 1u;
     if (sl->kind == SliceKind::kConstRange) {
-      const auto span_opt = sv::base::CheckedRangeSpan(*lhs_r, *rhs_r);
+      const auto span_opt = sv::base::CheckedRangeSpan(lhs_val, *rhs_r);
       if (!span_opt.has_value()) {
         return std::nullopt;
       }
       elem_cnt = *span_opt;
       if (!ascending) {
-        low_elem_pos = std::min(*lhs_r, *rhs_r) - static_cast<int64_t>(d_lsb);
+        low_elem_pos = std::min(lhs_val, *rhs_r) - static_cast<int64_t>(d_lsb);
       } else {
-        low_elem_pos = static_cast<int64_t>(d_lsb) - std::max(*lhs_r, *rhs_r);
+        low_elem_pos = static_cast<int64_t>(d_lsb) - std::max(lhs_val, *rhs_r);
       }
     } else if (sl->kind == SliceKind::kIndexedPlus) {
+      if (*rhs_r > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        return std::nullopt;
+      }
       elem_cnt = static_cast<uint32_t>(std::max<int64_t>(1, *rhs_r));
       if (!ascending) {
-        low_elem_pos = *lhs_r - static_cast<int64_t>(d_lsb);
+        low_elem_pos = lhs_val - static_cast<int64_t>(d_lsb);
       } else {
-        low_elem_pos = static_cast<int64_t>(d_lsb) - (*lhs_r + static_cast<int64_t>(elem_cnt) - 1);
+        low_elem_pos = static_cast<int64_t>(d_lsb) - (lhs_val + static_cast<int64_t>(elem_cnt) - 1);
       }
     } else {
+      if (*rhs_r > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        return std::nullopt;
+      }
       elem_cnt = static_cast<uint32_t>(std::max<int64_t>(1, *rhs_r));
       if (!ascending) {
-        low_elem_pos = (*lhs_r - static_cast<int64_t>(elem_cnt) + 1) - static_cast<int64_t>(d_lsb);
+        low_elem_pos = (lhs_val - static_cast<int64_t>(elem_cnt) + 1) - static_cast<int64_t>(d_lsb);
       } else {
-        low_elem_pos = static_cast<int64_t>(d_lsb) - *lhs_r;
+        low_elem_pos = static_cast<int64_t>(d_lsb) - lhs_val;
       }
     }
-    const uint32_t slice_w = std::max<uint32_t>(1u, elem_cnt * elem_w);
+    const uint64_t wide_slice_w = static_cast<uint64_t>(elem_cnt) * static_cast<uint64_t>(elem_w);
+    if (wide_slice_w == 0u || wide_slice_w > std::numeric_limits<uint32_t>::max()) {
+      return std::nullopt;
+    }
+    const uint32_t slice_w = static_cast<uint32_t>(wide_slice_w);
     cur.bit_lsb += low_elem_pos * static_cast<int64_t>(elem_w);
     cur.width = slice_w;
     cur.is_signed = false;

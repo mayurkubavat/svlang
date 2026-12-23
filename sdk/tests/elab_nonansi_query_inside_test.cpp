@@ -11,6 +11,7 @@
  *           membership) in `localparam`, `generate if`, and constant functions, plus `case inside`,
  *           `casez`, and `casex` in constant functions.
  */
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -99,6 +100,89 @@ void ExpectParamUnknown(const sv::sema::ElaboratedInstance* inst, std::string_vi
     std::fprintf(stderr, "FAIL param '%.*s' in '%s': expected unknown (X), got %lld\n",
                  static_cast<int>(name.size()), name.data(), inst->full_path.c_str(),
                  wide.has_value() ? static_cast<long long>(static_cast<int64_t>(*wide)) : 0LL);
+    ++g_failures;
+  }
+}
+
+void ExpectParamU64(const sv::sema::ElaboratedInstance* inst, std::string_view name,
+                    uint64_t expected) {
+  EXPECT_TRUE(inst != nullptr);
+  if (inst == nullptr) {
+    return;
+  }
+  const auto* pv = inst->FindParam(std::string(name));
+  EXPECT_TRUE(pv != nullptr);
+  if (pv == nullptr) {
+    return;
+  }
+  const auto* lv = std::get_if<sv::Logic4>(pv);
+  EXPECT_TRUE(lv != nullptr);
+  if (lv == nullptr) {
+    return;
+  }
+  const auto wide = lv->Resize(64, false).ToU64();
+  if (!wide.has_value() || *wide != expected) {
+    std::fprintf(stderr, "FAIL param '%.*s' in '%s': expected 0x%llx, got %s\n",
+                 static_cast<int>(name.size()), name.data(), inst->full_path.c_str(),
+                 static_cast<unsigned long long>(expected),
+                 wide.has_value() ? std::to_string(*wide).c_str() : "unknown");
+    ++g_failures;
+  }
+}
+
+void ExpectParamAllBit4(const sv::sema::ElaboratedInstance* inst, std::string_view name,
+                        uint32_t expected_width, sv::Bit4 expected_bit) {
+  EXPECT_TRUE(inst != nullptr);
+  if (inst == nullptr) {
+    return;
+  }
+  const auto* pv = inst->FindParam(std::string(name));
+  EXPECT_TRUE(pv != nullptr);
+  if (pv == nullptr) {
+    return;
+  }
+  const auto* lv = std::get_if<sv::Logic4>(pv);
+  EXPECT_TRUE(lv != nullptr);
+  if (lv == nullptr) {
+    return;
+  }
+  if (lv->Width() != expected_width) {
+    std::fprintf(stderr, "FAIL param '%.*s' width in '%s': expected %u, got %u\n",
+                 static_cast<int>(name.size()), name.data(), inst->full_path.c_str(),
+                 expected_width, lv->Width());
+    ++g_failures;
+    return;
+  }
+  for (uint32_t b = 0; b < lv->Width(); ++b) {
+    if (lv->Bit(b) != expected_bit) {
+      std::fprintf(stderr, "FAIL param '%.*s' bit %u in '%s': unexpected bit value\n",
+                   static_cast<int>(name.size()), name.data(), b, inst->full_path.c_str());
+      ++g_failures;
+      return;
+    }
+  }
+}
+
+void ExpectParamDouble(const sv::sema::ElaboratedInstance* inst, std::string_view name,
+                       double expected, double tol = 1e-12) {
+  EXPECT_TRUE(inst != nullptr);
+  if (inst == nullptr) {
+    return;
+  }
+  const auto* pv = inst->FindParam(std::string(name));
+  EXPECT_TRUE(pv != nullptr);
+  if (pv == nullptr) {
+    return;
+  }
+  const auto* dv = std::get_if<double>(pv);
+  EXPECT_TRUE(dv != nullptr);
+  if (dv == nullptr) {
+    return;
+  }
+  if (std::fabs(*dv - expected) > tol) {
+    std::fprintf(stderr, "FAIL param '%.*s' in '%s': expected %.12g, got %.12g\n",
+                 static_cast<int>(name.size()), name.data(), inst->full_path.c_str(), expected,
+                 *dv);
     ++g_failures;
   }
 }
@@ -1353,12 +1437,405 @@ endmodule
   }
 }
 
+void TestTimeLiteralElabConst() {
+  const char* src = R"sv(
+`timescale 1ns/1ps
+
+package time_pkg;
+  localparam realtime PKG_T = 2ps;
+endpackage
+
+module mod_ps_ps;
+  timeunit 1ps;
+  timeprecision 1ps;
+  localparam realtime X          = 2ps;
+  localparam time     T          = 2ns;
+  localparam realtime STEP       = 1step;
+  localparam realtime ROUND_HALF = 500fs;
+  localparam realtime SUM_PS     = 2ps + 500fs;
+endmodule
+
+module mod_ns_ps;
+  timeunit 1ns;
+  timeprecision 1ps;
+  typedef realtime my_rt_t;
+  localparam realtime X    = 2ps;
+  localparam real     R    = 2.5ns;
+  localparam realtime STEP = 1step;
+  localparam time     T    = 2us;
+  localparam realtime SCI  = 1e2ps;
+  localparam my_rt_t  TD_X = 2ps;
+  localparam bit      TIME_GT_NEG     = (2ns > -1);
+  localparam bit      TIME_LT_NEG     = (2ns < -1);
+  localparam realtime TIME_ADD_NEG    = 2ns + (-1);
+  localparam bit      TIME_IN_NEG     = (2ns inside {[-1 : 5ns]});
+  localparam bit      TIME_IN_NEG_OUT = (2ns inside {[-5 : -1]});
+endmodule
+
+module mod_ns_ns;
+  timeunit 1ns;
+  timeprecision 1ns;
+  localparam realtime X       = 2ps;
+  localparam realtime HALF_NS = 500ps;
+  localparam realtime STEP    = 1step;
+endmodule
+
+module mod_ps_fs;
+  timeunit 1ps;
+  timeprecision 1fs;
+  localparam realtime SUM      = 2ps + 500fs;
+  localparam real     SUM_REAL = 2ps + 500fs;
+  localparam realtime STEP     = 1step;
+  localparam time     T_ROUND  = 2ps + 500fs;
+endmodule
+
+module top_time_lit;
+  import time_pkg::*;
+  localparam realtime FROM_PKG = PKG_T;
+  mod_ps_ps u_ps_ps();
+  mod_ns_ps u_ns_ps();
+  mod_ns_ns u_ns_ns();
+  mod_ps_fs u_ps_fs();
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "time_lit_elab.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_time_lit";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  if (!elab.has_value()) {
+    std::fprintf(stderr, "TestTimeLiteralElabConst failed: %s\n", elab.error().message.c_str());
+  }
+  EXPECT_TRUE(elab.has_value());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  const auto* top = FindInst(*elab, "top_time_lit");
+  ExpectParamDouble(top, "FROM_PKG", 0.002);
+
+  const auto* u_ps_ps = FindInst(*elab, "top_time_lit.u_ps_ps");
+  ExpectParamDouble(u_ps_ps, "X", 2.0);
+  ExpectParamI64(u_ps_ps, "T", 2000);
+  ExpectParamDouble(u_ps_ps, "STEP", 1.0);
+  ExpectParamDouble(u_ps_ps, "ROUND_HALF", 1.0);
+  ExpectParamDouble(u_ps_ps, "SUM_PS", 3.0);
+
+  const auto* u_ns_ps = FindInst(*elab, "top_time_lit.u_ns_ps");
+  ExpectParamDouble(u_ns_ps, "X", 0.002);
+  ExpectParamDouble(u_ns_ps, "R", 2.5);
+  ExpectParamDouble(u_ns_ps, "STEP", 0.001);
+  ExpectParamI64(u_ns_ps, "T", 2000);
+  ExpectParamDouble(u_ns_ps, "SCI", 0.1);
+  ExpectParamDouble(u_ns_ps, "TD_X", 0.002);
+  ExpectParamI64(u_ns_ps, "TIME_GT_NEG", 1);
+  ExpectParamI64(u_ns_ps, "TIME_LT_NEG", 0);
+  ExpectParamDouble(u_ns_ps, "TIME_ADD_NEG", 1.0);
+  ExpectParamI64(u_ns_ps, "TIME_IN_NEG", 1);
+  ExpectParamI64(u_ns_ps, "TIME_IN_NEG_OUT", 0);
+
+  const auto* u_ns_ns = FindInst(*elab, "top_time_lit.u_ns_ns");
+  ExpectParamDouble(u_ns_ns, "X", 0.0);
+  ExpectParamDouble(u_ns_ns, "HALF_NS", 1.0);
+  ExpectParamDouble(u_ns_ns, "STEP", 1.0);
+
+  const auto* u_ps_fs = FindInst(*elab, "top_time_lit.u_ps_fs");
+  ExpectParamDouble(u_ps_fs, "SUM", 2.5);
+  ExpectParamDouble(u_ps_fs, "SUM_REAL", 2.5);
+  ExpectParamDouble(u_ps_fs, "STEP", 0.001);
+  ExpectParamI64(u_ps_fs, "T_ROUND", 3);
+
+  // Compilation-unit `timeunit 1ps;` without `timeprecision` must clamp precision to <= 1ps.
+  {
+    const char* unit_tu_src = R"sv(
+timeunit 1ps;
+localparam realtime U_T    = 2ps;
+localparam realtime U_STEP = 1step;
+
+module top_unit_tu;
+  localparam realtime GOT_T    = U_T;
+  localparam realtime GOT_STEP = U_STEP;
+endmodule
+)sv";
+    sv::syntax::SourceManager usm;
+    sv::DiagnosticBag udiags;
+    auto ucu = sv::syntax::ParseSourceString(usm, "unit_timeunit.sv", unit_tu_src, {}, {}, &udiags);
+    EXPECT_TRUE(ucu.has_value());
+    EXPECT_TRUE(!udiags.HasErrors());
+    if (ucu.has_value()) {
+      sv::sema::ElaborateOptions uopts;
+      uopts.top_module = "top_unit_tu";
+      uopts.sources = &usm;
+      uopts.diagnostics = &udiags;
+      auto uelab = sv::sema::Elaborate(*ucu, uopts);
+      if (!uelab.has_value()) {
+        std::fprintf(stderr, "TestTimeLiteralElabConst (unit_tu) failed: %s\n",
+                     uelab.error().message.c_str());
+      }
+      EXPECT_TRUE(uelab.has_value());
+      if (uelab.has_value()) {
+        const auto* utop = FindInst(*uelab, "top_unit_tu");
+        ExpectParamDouble(utop, "GOT_T", 2.0);
+        ExpectParamDouble(utop, "GOT_STEP", 1.0);
+      }
+    }
+  }
+}
+
+void TestPackedStructAndArrayAssignPatternFills() {
+  const char* src = R"sv(
+module top_pat_fill;
+  typedef struct packed {
+    logic [15:0] field_a;
+    logic [7:0]  field_b;
+    logic [3:0]  field_c;
+  } s_t;
+
+  localparam s_t P_NAMED_DEF = '{field_a: '1, default: '0};
+  localparam s_t P_DEF_ONE   = '{default: '1};
+  localparam s_t P_POS_FILL  = '{'1, '0, '1};
+  localparam s_t P_REP_FILL  = '{2{'1}, '0};
+  localparam s_t P_DEF_X     = '{default: 'x};
+  localparam s_t P_DEF_Z     = '{default: 'z};
+
+  typedef logic [7:0] u8_t;
+  typedef struct packed {
+    u8_t        hi;
+    logic [3:0] mid;
+    u8_t        lo;
+  } tk_t;
+  localparam tk_t P_TYPE_KEY = '{u8_t: '1, default: '0};
+  localparam tk_t P_TYPE_OVR = '{u8_t: '1, lo: 8'h5A, default: '0};
+
+  typedef struct packed {
+    logic [7:0] a;
+    logic [7:0] b;
+  } inner_t;
+  typedef struct packed {
+    inner_t          sub;
+    logic [1:0][7:0] arr;
+  } outer_t;
+
+  localparam outer_t O_NEST_NAMED = '{sub: '{a: '1, default: '0}, arr: '{'1, 8'h5A}};
+  localparam outer_t O_NEST_DEF1  = '{default: '1};
+  localparam outer_t O_NEST_SUBD1 = '{sub: '{default: '1}, arr: '{default: '1}};
+
+  localparam logic [3:0][7:0]      PA_DEF1       = '{default: '1};
+  localparam logic [3:0][7:0]      PA_POS        = '{'1, '0, '1, 8'hA5};
+  localparam logic [3:0][7:0]      PA_REP        = '{2{'1}, 2{'0}};
+  localparam logic [1:0][1:0][7:0] PA_3D_DEF     = '{default: '{'1, 8'h3C}};
+  localparam inner_t [1:0]         PA_STRUCT_DEF = '{default: '{a: '1, default: '0}};
+
+  // IEEE 1800-2023 §11.8.2: LHS target supplies width only, never RHS signedness.
+  typedef struct packed {
+    shortint s;
+  } st_s_t;
+  typedef struct packed {
+    logic [15:0] u;
+  } st_u_t;
+  localparam st_s_t P_S_NOT  = '{s: ~8'h80};
+  localparam st_s_t P_S_ADD  = '{s: 8'h80 + 8'h00};
+  localparam st_u_t P_U_ADD  = '{u: 8'sh80 + 8'sd0};
+  localparam st_u_t P_U_ASHR = '{u: 8'sh80 >>> 1};
+
+  localparam shortint [1:0]    PA_S_MIX = '{~8'h80, 8'h80 + 8'h00};
+  localparam shortint [1:0]    PA_S_DEF = '{default: ~8'h80};
+  localparam logic [1:0][15:0] PA_U_MIX = '{8'sh80 + 8'sd0, 8'sh80 >>> 1};
+  localparam logic [1:0][15:0] PA_U_DEF = '{default: 8'sh80 >>> 1};
+
+  // 2D packed array of integer atom type (`byte`).
+  localparam byte [1:0][3:0] PA_BYTE_2D = '{default: '{default: 8'hAA}};
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "pat_fill.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_pat_fill";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  if (!elab.has_value()) {
+    std::fprintf(stderr, "TestPackedStructAndArrayAssignPatternFills failed: %s\n",
+                 elab.error().message.c_str());
+  }
+  EXPECT_TRUE(elab.has_value());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  const auto* top = FindInst(*elab, "top_pat_fill");
+  ExpectParamU64(top, "P_NAMED_DEF", 0xFFFF000ULL);
+  ExpectParamU64(top, "P_DEF_ONE", 0xFFFFFFFULL);
+  ExpectParamU64(top, "P_POS_FILL", 0xFFFF00FULL);
+  ExpectParamU64(top, "P_REP_FILL", 0xFFFFFF0ULL);
+  ExpectParamAllBit4(top, "P_DEF_X", 28u, sv::Bit4::kX);
+  ExpectParamAllBit4(top, "P_DEF_Z", 28u, sv::Bit4::kZ);
+
+  ExpectParamU64(top, "P_TYPE_KEY", 0xFF0FFULL);
+  ExpectParamU64(top, "P_TYPE_OVR", 0xFF05AULL);
+
+  ExpectParamU64(top, "O_NEST_NAMED", 0xFF00FF5AULL);
+  ExpectParamU64(top, "O_NEST_DEF1", 0xFFFFFFFFULL);
+  ExpectParamU64(top, "O_NEST_SUBD1", 0xFFFFFFFFULL);
+
+  ExpectParamU64(top, "PA_DEF1", 0xFFFFFFFFULL);
+  ExpectParamU64(top, "PA_POS", 0xFF00FFA5ULL);
+  ExpectParamU64(top, "PA_REP", 0xFFFF0000ULL);
+  ExpectParamU64(top, "PA_3D_DEF", 0xFF3CFF3CULL);
+  ExpectParamU64(top, "PA_STRUCT_DEF", 0xFF00FF00ULL);
+
+  ExpectParamU64(top, "P_S_NOT", 0xFF7FULL);
+  ExpectParamU64(top, "P_S_ADD", 0x0080ULL);
+  ExpectParamU64(top, "P_U_ADD", 0xFF80ULL);
+  ExpectParamU64(top, "P_U_ASHR", 0xFFC0ULL);
+
+  ExpectParamU64(top, "PA_S_MIX", 0xFF7F0080ULL);
+  ExpectParamU64(top, "PA_S_DEF", 0xFF7FFF7FULL);
+  ExpectParamU64(top, "PA_U_MIX", 0xFF80FFC0ULL);
+  ExpectParamU64(top, "PA_U_DEF", 0xFFC0FFC0ULL);
+
+  ExpectParamU64(top, "PA_BYTE_2D", 0xAAAAAAAAAAAAAAAAULL);
+}
+
+void TestMultiDimPackedSliceWidth() {
+  // 1. Clean multi-dim packed slices & constant-expr slice width inference (ZERO [W3507]).
+  {
+    const char* clean_src = R"sv(
+module sink_512 (input logic [511:0] d);
+endmodule
+
+module sink_256 (input logic [255:0] d);
+endmodule
+
+module sink_128 (input logic [127:0] d);
+endmodule
+
+module top_md_clean (
+  input logic [3:0][255:0]     bus,
+  input logic [1:0][3:0][63:0] cube,
+  input logic                  half
+);
+  sink_512 u_plus  (.d(bus[half*2 +: 2]));
+  sink_512 u_minus (.d(bus[3 -: 2]));
+  sink_512 u_range (.d(bus[3:2]));
+  sink_256 u_idx   (.d(bus[1]));
+  sink_128 u_cube  (.d(cube[0][1 +: 2]));
+
+  // Constant expression multi-dim packed slice width inference (`InferConstType`).
+  localparam logic [3:0][7:0] C_BUS       = 32'hFFFF_1234;
+  localparam bit              C_EQ_PLUS   = (C_BUS[2 +: 2] == '1);
+  localparam bit              C_EQ_RANGE  = (C_BUS[3:2] == '1);
+  localparam int              C_CAT_BITS  = $bits({C_BUS[3:2], 16'hABCD});
+  localparam logic [15:0]     C_SLICE_VAL = C_BUS[1 +: 2];
+endmodule
+)sv";
+
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto cu = sv::syntax::ParseSourceString(sm, "md_clean.sv", clean_src, {}, {}, &diags);
+    EXPECT_TRUE(cu.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (cu.has_value()) {
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_md_clean";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      if (!elab.has_value()) {
+        std::fprintf(stderr, "TestMultiDimPackedSliceWidth (clean) failed: %s\n",
+                     elab.error().message.c_str());
+      }
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+
+      size_t width_warns = 0;
+      for (const auto& d : diags.Diagnostics()) {
+        if (d.code == sv::DiagnosticCode::kWarnPortWidthMismatch) {
+          ++width_warns;
+          std::fprintf(stderr, "Unexpected W3507: %s\n", d.message.c_str());
+        }
+      }
+      EXPECT_TRUE(width_warns == 0u);
+
+      if (elab.has_value()) {
+        const auto* top = FindInst(*elab, "top_md_clean");
+        ExpectParamI64(top, "C_EQ_PLUS", 1);
+        ExpectParamI64(top, "C_EQ_RANGE", 1);
+        ExpectParamI64(top, "C_CAT_BITS", 32);
+        ExpectParamU64(top, "C_SLICE_VAL", 0xFF12ULL);
+      }
+    }
+  }
+
+  // 2. Real mismatch: connecting 512-bit slices to 256-bit ports MUST emit [W3507] (256 vs 512).
+  {
+    const char* bad_src = R"sv(
+module sink_256 (input logic [255:0] d);
+endmodule
+
+module top_md_mismatch (
+  input logic [3:0][255:0] bus,
+  input logic              half
+);
+  sink_256 u_bad_plus  (.d(bus[half*2 +: 2]));
+  sink_256 u_bad_range (.d(bus[3:2]));
+endmodule
+)sv";
+
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto cu = sv::syntax::ParseSourceString(sm, "md_mismatch.sv", bad_src, {}, {}, &diags);
+    EXPECT_TRUE(cu.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (cu.has_value()) {
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_md_mismatch";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(elab.has_value());
+
+      size_t width_warns = 0;
+      for (const auto& d : diags.Diagnostics()) {
+        if (d.code == sv::DiagnosticCode::kWarnPortWidthMismatch &&
+            d.severity == sv::DiagnosticSeverity::kWarning) {
+          ++width_warns;
+          EXPECT_TRUE(d.message.find("has width 256, but connected expression has width 512") !=
+                      std::string::npos);
+        }
+      }
+      EXPECT_TRUE(width_warns == 2u);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   TestNonAnsiBodyDeclsAndAnsiNonShadowing();
   TestArrayQueryFunctionsIeee20_7();
   TestInsideExprAndCaseInsideConstFunc();
+  TestTimeLiteralElabConst();
+  TestPackedStructAndArrayAssignPatternFills();
+  TestMultiDimPackedSliceWidth();
   if (g_failures != 0) {
     std::fprintf(stderr, "elab_nonansi_query_inside_test: %d failure(s)\n", g_failures);
     return 1;

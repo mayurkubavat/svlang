@@ -152,6 +152,143 @@ const ElaboratedSignal* LookupParentSignal(
   return nullptr;
 }
 
+struct PortExprPackedShape {
+  uint32_t width = 0;
+  uint32_t packed_elem_width = 0;
+  std::vector<std::pair<int32_t, int32_t>> packed_dims;
+  const std::vector<ResolvedStructField>* struct_fields = nullptr;
+  size_t unpacked_rank = 0;
+  bool checkable_integral = false;
+};
+
+std::optional<PortExprPackedShape> InferPortConnPackedShape(
+    const Expr* e, const std::unordered_map<std::string, const ElaboratedSignal*>& parent_sigs,
+    std::string_view gen_prefix) {
+  if (e == nullptr) {
+    return std::nullopt;
+  }
+  if (const auto* id = BareIdentOf(e); id != nullptr) {
+    const ElaboratedSignal* sig = LookupParentSignal(id->name, parent_sigs, gen_prefix);
+    if (sig == nullptr) {
+      return std::nullopt;
+    }
+    PortExprPackedShape sh;
+    sh.width = sig->type.width;
+    sh.packed_elem_width = sig->type.packed_elem_width;
+    sh.packed_dims = sig->type.packed_dims;
+    sh.struct_fields = &sig->type.struct_fields;
+    sh.unpacked_rank = sig->unpacked_dims.size();
+    ElaboratedSignal elem_sig = *sig;
+    elem_sig.unpacked_dims.clear();
+    sh.checkable_integral = IsCheckableIntegralSignal(elem_sig);
+    return sh;
+  }
+  if (const auto* mem = std::get_if<MemberExpr>(&e->node); mem != nullptr) {
+    auto base = InferPortConnPackedShape(mem->base.get(), parent_sigs, gen_prefix);
+    if (!base.has_value() || base->unpacked_rank > 0u || base->packed_elem_width > 0u ||
+        base->struct_fields == nullptr) {
+      return std::nullopt;
+    }
+    for (const ResolvedStructField& sf : *base->struct_fields) {
+      if (sf.name == mem->member) {
+        PortExprPackedShape sh;
+        sh.width = sf.width;
+        sh.packed_elem_width = sf.packed_elem_width;
+        sh.packed_dims = sf.packed_dims;
+        sh.struct_fields = &sf.sub_fields;
+        sh.unpacked_rank = sf.unpacked_dims.size();
+        sh.checkable_integral =
+            sf.is_packed && sf.width > 0u && !sf.is_real && !sf.is_string && !sf.is_void;
+        return sh;
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto* ix = std::get_if<IndexExpr>(&e->node); ix != nullptr) {
+    auto base = InferPortConnPackedShape(ix->base.get(), parent_sigs, gen_prefix);
+    if (!base.has_value()) {
+      return std::nullopt;
+    }
+    if (base->unpacked_rank > 0u) {
+      --base->unpacked_rank;
+      return base;
+    }
+    if (!base->checkable_integral) {
+      return std::nullopt;
+    }
+    const uint32_t elem_w = base->packed_elem_width > 0u ? base->packed_elem_width : 1u;
+    const bool had_packed_dims = !base->packed_dims.empty();
+    base->width = elem_w;
+    if (had_packed_dims) {
+      base->packed_dims.erase(base->packed_dims.begin());
+    } else {
+      base->struct_fields = nullptr;
+    }
+    if (!base->packed_dims.empty()) {
+      const auto [n_msb, n_lsb] = base->packed_dims.front();
+      const int64_t hi64 = std::max(n_msb, n_lsb);
+      const int64_t lo64 = std::min(n_msb, n_lsb);
+      const uint64_t span64 = static_cast<uint64_t>(hi64 - lo64) + 1u;
+      const bool has_fields = base->struct_fields != nullptr && !base->struct_fields->empty();
+      const bool still_multi = base->packed_dims.size() > 1u || has_fields || elem_w > span64;
+      base->packed_elem_width =
+          still_multi ? std::max<uint32_t>(1u, static_cast<uint32_t>(elem_w / span64)) : 0u;
+    } else {
+      base->packed_elem_width = 0u;
+    }
+    return base;
+  }
+  if (const auto* sl = std::get_if<SliceExpr>(&e->node); sl != nullptr) {
+    auto base = InferPortConnPackedShape(sl->base.get(), parent_sigs, gen_prefix);
+    if (!base.has_value() || base->unpacked_rank > 0u || !base->checkable_integral) {
+      return std::nullopt;
+    }
+    std::optional<uint64_t> elem_cnt;
+    if (sl->kind == SliceKind::kIndexedPlus || sl->kind == SliceKind::kIndexedMinus) {
+      if (sl->rhs != nullptr) {
+        if (const auto* rlit = std::get_if<IntLiteralExpr>(&sl->rhs->node); rlit != nullptr) {
+          const auto cnt = ParsePlainDecimalU32(rlit->raw);
+          if (cnt.has_value() && *cnt > 0u) {
+            elem_cnt = *cnt;
+          }
+        }
+      }
+    } else if (sl->lhs != nullptr && sl->rhs != nullptr) {
+      const auto* llit = std::get_if<IntLiteralExpr>(&sl->lhs->node);
+      const auto* rlit = std::get_if<IntLiteralExpr>(&sl->rhs->node);
+      if (llit != nullptr && rlit != nullptr) {
+        const auto hi = ParsePlainDecimalU32(llit->raw);
+        const auto lo = ParsePlainDecimalU32(rlit->raw);
+        if (hi.has_value() && lo.has_value()) {
+          const uint64_t hi64 = std::max(*hi, *lo);
+          const uint64_t lo64 = std::min(*hi, *lo);
+          elem_cnt = (hi64 - lo64) + 1u;
+        }
+      }
+    }
+    if (!elem_cnt.has_value()) {
+      return std::nullopt;
+    }
+    const uint64_t elem_w = base->packed_elem_width > 0u ? base->packed_elem_width : 1u;
+    if (*elem_cnt > 0xFFFF'FFFFu / elem_w) {
+      return std::nullopt;
+    }
+    const uint64_t total_w = (*elem_cnt) * elem_w;
+    if (total_w == 0u || total_w > 0xFFFF'FFFFu) {
+      return std::nullopt;
+    }
+    base->width = static_cast<uint32_t>(total_w);
+    if (!base->packed_dims.empty()) {
+      base->packed_dims.front() = {static_cast<int32_t>(*elem_cnt - 1u), 0};
+    } else {
+      base->struct_fields = nullptr;
+    }
+    base->packed_elem_width = (elem_w > 1u) ? static_cast<uint32_t>(elem_w) : 0u;
+    return base;
+  }
+  return std::nullopt;
+}
+
 std::optional<uint32_t> InferPortConnExprWidth(
     const Expr* e, const std::unordered_map<std::string, const ElaboratedSignal*>& parent_sigs,
     std::string_view gen_prefix) {
@@ -179,6 +316,18 @@ std::optional<uint32_t> InferPortConnExprWidth(
     return std::nullopt;
   }
   if (const auto* sl = std::get_if<SliceExpr>(&e->node); sl != nullptr) {
+    if (const auto sh = InferPortConnPackedShape(e, parent_sigs, gen_prefix);
+        sh.has_value() && sh->unpacked_rank == 0u && sh->checkable_integral) {
+      return sh->width;
+    }
+    // If the base resolved to a known signal/select (e.g. an unpacked array or non-checkable
+    // signal), avoid guessing a 1-bit element width and emitting a false [W3507].
+    if (const auto base_sh = InferPortConnPackedShape(sl->base.get(), parent_sigs, gen_prefix);
+        base_sh.has_value()) {
+      return std::nullopt;
+    }
+    // Fallback for indexed part-select on arbitrary non-signal expressions (e.g. `(a + b)[0 +:
+    // 8]`).
     if (sl->kind == SliceKind::kIndexedPlus || sl->kind == SliceKind::kIndexedMinus) {
       if (sl->rhs != nullptr) {
         if (const auto* rlit = std::get_if<IntLiteralExpr>(&sl->rhs->node); rlit != nullptr) {
@@ -188,32 +337,13 @@ std::optional<uint32_t> InferPortConnExprWidth(
           }
         }
       }
-      return std::nullopt;
-    }
-    if (const auto* base_id = BareIdentOf(sl->base.get()); base_id != nullptr) {
-      const ElaboratedSignal* bsig = LookupParentSignal(base_id->name, parent_sigs, gen_prefix);
-      if (bsig != nullptr && IsCheckableIntegralSignal(*bsig) &&
-          bsig->type.packed_elem_width == 0u && sl->lhs != nullptr && sl->rhs != nullptr) {
-        const auto* llit = std::get_if<IntLiteralExpr>(&sl->lhs->node);
-        const auto* rlit = std::get_if<IntLiteralExpr>(&sl->rhs->node);
-        if (llit != nullptr && rlit != nullptr) {
-          const auto hi = ParsePlainDecimalU32(llit->raw);
-          const auto lo = ParsePlainDecimalU32(rlit->raw);
-          if (hi.has_value() && lo.has_value()) {
-            return (*hi >= *lo) ? (*hi - *lo + 1u) : (*lo - *hi + 1u);
-          }
-        }
-      }
     }
     return std::nullopt;
   }
   if (const auto* ix = std::get_if<IndexExpr>(&e->node); ix != nullptr) {
-    if (const auto* base_id = BareIdentOf(ix->base.get()); base_id != nullptr) {
-      const ElaboratedSignal* bsig = LookupParentSignal(base_id->name, parent_sigs, gen_prefix);
-      if (bsig != nullptr && IsCheckableIntegralSignal(*bsig) &&
-          bsig->type.packed_elem_width == 0u) {
-        return 1u;
-      }
+    if (const auto sh = InferPortConnPackedShape(e, parent_sigs, gen_prefix);
+        sh.has_value() && sh->unpacked_rank == 0u && sh->checkable_integral) {
+      return sh->width;
     }
     return std::nullopt;
   }

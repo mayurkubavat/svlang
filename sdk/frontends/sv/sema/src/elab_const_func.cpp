@@ -29,7 +29,7 @@ constexpr uint32_t kMaxConstFuncDepth = 32;
 constexpr uint32_t kMaxConstFuncSteps = 4096;
 
 void PackBitsAt(Logic4& dst, const Logic4& src, uint32_t lsb_offset, uint32_t width) noexcept {
-  const Logic4 resized = src.Resize(width, false);
+  const Logic4 resized = src.Resize(width, src.IsSigned());
   for (uint32_t b = 0; b < width && (lsb_offset + b) < dst.Width(); ++b) {
     dst.SetBit(lsb_offset + b, resized.Bit(b));
   }
@@ -234,17 +234,64 @@ bool IsPatternTypeKey(const PatternItem& item, const ResolvedType* target_type,
   return env.FindTypedef(*item.key) != nullptr;
 }
 
+bool StructFieldMatchesTypeKey(const ResolvedStructField& f, std::string_view key,
+                               const ElabScopeEnv& env) {
+  if (const ResolvedType* td = env.FindTypedef(std::string(key)); td != nullptr) {
+    return AreTypesMatchingElab(StructFieldToType(f), *td);
+  }
+  if (!f.sub_fields.empty() || !f.packed_dims.empty()) {
+    return false;
+  }
+  if (key == "logic" || key == "reg") {
+    return f.four_state && f.width == 1u && !f.is_signed;
+  }
+  if (key == "bit") {
+    return !f.four_state && f.width == 1u && !f.is_signed;
+  }
+  if (key == "byte") {
+    return !f.four_state && f.width == 8u && f.is_signed;
+  }
+  if (key == "shortint") {
+    return !f.four_state && f.width == 16u && f.is_signed;
+  }
+  if (key == "int") {
+    return !f.four_state && f.width == 32u && f.is_signed;
+  }
+  if (key == "longint") {
+    return !f.four_state && f.width == 64u && f.is_signed;
+  }
+  if (key == "integer") {
+    return f.four_state && f.width == 32u && f.is_signed;
+  }
+  return false;
+}
+
+Result<ConstValue> EvalStructFieldPatternValue(
+    const Expr& val_expr, const ResolvedStructField& field, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc) {
+  if (const auto* nested = std::get_if<AssignPatternExpr>(&val_expr.node);
+      nested != nullptr &&
+      (!field.sub_fields.empty() || field.packed_elem_width > 0u || !field.packed_dims.empty())) {
+    const ResolvedType sub_rt = StructFieldToType(field);
+    return EvalElabAssignPattern(*nested, &sub_rt, env, pkg_envs, loc);
+  }
+  return EvalElabConst(val_expr, env, pkg_envs, field.width, std::nullopt);
+}
+
 Result<ConstValue> EvalPatternForStruct(
     const AssignPatternExpr& pat, const ResolvedType& rt, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc) {
   Logic4 out = Logic4::Zero(rt.width, rt.is_signed);
 
-  // Apply explicit `default:` item first if present.
+  // 1. Apply explicit `default:` item first if present, evaluating per-field in each field's
+  //    width context (IEEE 1800-2023 §10.9.2, §11.8.2: LHS supplies width only, never RHS
+  //    signedness) so unsized fills (`'1`, `'0`, `'x`, `'z`) and nested patterns expand properly.
   for (const PatternItem& item : pat.items) {
     if (item.key.has_value() && *item.key == "default" && item.value != nullptr) {
-      SV_ASSIGN_OR_RETURN(ConstValue dv, EvalElabConst(*item.value, env, pkg_envs));
-      if (const auto* lv = std::get_if<Logic4>(&dv); lv != nullptr) {
-        for (const ResolvedStructField& f : rt.struct_fields) {
+      for (const ResolvedStructField& f : rt.struct_fields) {
+        SV_ASSIGN_OR_RETURN(ConstValue dv,
+                            EvalStructFieldPatternValue(*item.value, f, env, pkg_envs, loc));
+        if (const auto* lv = std::get_if<Logic4>(&dv); lv != nullptr) {
           PackBitsAt(out, *lv, f.lsb_offset, f.width);
         }
       }
@@ -252,6 +299,29 @@ Result<ConstValue> EvalPatternForStruct(
     }
   }
 
+  // 2. Apply type-keyed items (e.g. `int: '1`, `my_t: '1`) before member-name overrides.
+  for (const PatternItem& item : pat.items) {
+    if (item.value == nullptr || !item.key.has_value() || *item.key == "default") {
+      continue;
+    }
+    const bool matches_member = std::ranges::any_of(
+        rt.struct_fields, [&](const ResolvedStructField& f) { return f.name == *item.key; });
+    if (matches_member || !IsPatternTypeKey(item, &rt, env)) {
+      continue;
+    }
+    for (const ResolvedStructField& f : rt.struct_fields) {
+      if (!StructFieldMatchesTypeKey(f, *item.key, env)) {
+        continue;
+      }
+      SV_ASSIGN_OR_RETURN(ConstValue fv,
+                          EvalStructFieldPatternValue(*item.value, f, env, pkg_envs, loc));
+      if (const auto* lv = std::get_if<Logic4>(&fv); lv != nullptr) {
+        PackBitsAt(out, *lv, f.lsb_offset, f.width);
+      }
+    }
+  }
+
+  // 3. Apply positional, replicated, and member-name keyed items (highest precedence).
   size_t pos_idx = 0;
   for (const PatternItem& item : pat.items) {
     if (item.value == nullptr) {
@@ -270,7 +340,8 @@ Result<ConstValue> EvalPatternForStruct(
               break;
             }
             const ResolvedStructField& field = rt.struct_fields[pos_idx++];
-            SV_ASSIGN_OR_RETURN(ConstValue fv, EvalElabConst(*el, env, pkg_envs));
+            SV_ASSIGN_OR_RETURN(ConstValue fv,
+                                EvalStructFieldPatternValue(*el, field, env, pkg_envs, loc));
             if (const auto* lv = std::get_if<Logic4>(&fv); lv != nullptr) {
               PackBitsAt(out, *lv, field.lsb_offset, field.width);
             }
@@ -294,18 +365,8 @@ Result<ConstValue> EvalPatternForStruct(
     if (field == nullptr) {
       continue;
     }
-    ConstValue fv;
-    if (const auto* nested = std::get_if<AssignPatternExpr>(&item.value->node);
-        nested != nullptr && !field->sub_fields.empty()) {
-      ResolvedType sub_rt;
-      sub_rt.width = field->width;
-      sub_rt.is_signed = field->is_signed;
-      sub_rt.struct_fields = field->sub_fields;
-      sub_rt.packed_elem_width = field->packed_elem_width;
-      SV_ASSIGN_OR_RETURN(fv, EvalElabAssignPattern(*nested, &sub_rt, env, pkg_envs, loc));
-    } else {
-      SV_ASSIGN_OR_RETURN(fv, EvalElabConst(*item.value, env, pkg_envs));
-    }
+    SV_ASSIGN_OR_RETURN(ConstValue fv,
+                        EvalStructFieldPatternValue(*item.value, *field, env, pkg_envs, loc));
     if (const auto* lv = std::get_if<Logic4>(&fv); lv != nullptr) {
       PackBitsAt(out, *lv, field->lsb_offset, field->width);
     }
@@ -1737,7 +1798,12 @@ Result<ConstValue> EvalElabAssignPattern(
         target_type = tv;
       }
     } else if (pat.target_data_type != nullptr) {
-      if (auto tw = EvalTypeBitWidthElab(*pat.target_data_type, env, pkg_envs); tw.has_value()) {
+      if (auto rt_res = ResolveDataTypeElab(*pat.target_data_type, env, pkg_envs);
+          rt_res.has_value()) {
+        local_rt = std::move(*rt_res);
+        target_type = &local_rt;
+      } else if (auto tw = EvalTypeBitWidthElab(*pat.target_data_type, env, pkg_envs);
+                 tw.has_value()) {
         local_rt.kind = pat.target_data_type->kind;
         local_rt.width = std::max<uint32_t>(1u, *tw);
         local_rt.is_signed = pat.target_data_type->is_signed;
@@ -1752,10 +1818,32 @@ Result<ConstValue> EvalElabAssignPattern(
     ResolvedType elem_rt;
     elem_rt.width = ew;
     elem_rt.is_signed = target_type->is_signed;
+    elem_rt.is_packed = target_type->is_packed;
+    elem_rt.four_state = target_type->four_state;
     elem_rt.struct_fields = target_type->struct_fields;
+    if (target_type->packed_dims.size() > 1u) {
+      elem_rt.packed_dims.assign(target_type->packed_dims.begin() + 1,
+                                 target_type->packed_dims.end());
+      const auto [n_msb, n_lsb] = elem_rt.packed_dims.front();
+      const uint32_t n_span = std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(n_msb, n_lsb));
+      elem_rt.msb = n_msb;
+      elem_rt.lsb = n_lsb;
+      if (elem_rt.packed_dims.size() > 1u || !elem_rt.struct_fields.empty() || ew > n_span) {
+        elem_rt.packed_elem_width = std::max<uint32_t>(1u, ew / n_span);
+      }
+    } else {
+      elem_rt.msb = static_cast<int32_t>(ew > 0u ? ew - 1u : 0u);
+      elem_rt.lsb = 0;
+    }
+    auto eval_elem = [&](const Expr& elem_expr) -> Result<ConstValue> {
+      if (const auto* nested = std::get_if<AssignPatternExpr>(&elem_expr.node); nested != nullptr) {
+        return EvalElabAssignPattern(*nested, &elem_rt, env, pkg_envs, loc);
+      }
+      return EvalElabConst(elem_expr, env, pkg_envs, ew, std::nullopt);
+    };
     for (const PatternItem& item : pat.items) {
       if (item.key.has_value() && *item.key == "default" && item.value != nullptr) {
-        SV_ASSIGN_OR_RETURN(ConstValue dv, EvalElabConst(*item.value, env, pkg_envs, ew));
+        SV_ASSIGN_OR_RETURN(ConstValue dv, eval_elem(*item.value));
         if (const auto* lv = std::get_if<Logic4>(&dv); lv != nullptr) {
           for (uint32_t idx = 0; idx < count; ++idx) {
             PackBitsAt(out, *lv, idx * ew, ew);
@@ -1782,14 +1870,7 @@ Result<ConstValue> EvalElabAssignPattern(
               if (el == nullptr || pos_idx >= count) {
                 break;
               }
-              ConstValue ev;
-              if (const auto* nested = std::get_if<AssignPatternExpr>(&el->node);
-                  nested != nullptr) {
-                SV_ASSIGN_OR_RETURN(ev,
-                                    EvalElabAssignPattern(*nested, &elem_rt, env, pkg_envs, loc));
-              } else {
-                SV_ASSIGN_OR_RETURN(ev, EvalElabConst(*el, env, pkg_envs, ew));
-              }
+              SV_ASSIGN_OR_RETURN(ConstValue ev, eval_elem(*el));
               if (const auto* lv = std::get_if<Logic4>(&ev); lv != nullptr) {
                 const uint32_t elem_slot = count - 1u - static_cast<uint32_t>(pos_idx);
                 PackBitsAt(out, *lv, elem_slot * ew, ew);
@@ -1825,13 +1906,7 @@ Result<ConstValue> EvalElabAssignPattern(
         elem_slot = count - 1u - static_cast<uint32_t>(pos_idx);
         ++pos_idx;
       }
-      ConstValue ev;
-      if (const auto* nested = std::get_if<AssignPatternExpr>(&item.value->node);
-          nested != nullptr) {
-        SV_ASSIGN_OR_RETURN(ev, EvalElabAssignPattern(*nested, &elem_rt, env, pkg_envs, loc));
-      } else {
-        SV_ASSIGN_OR_RETURN(ev, EvalElabConst(*item.value, env, pkg_envs, ew));
-      }
+      SV_ASSIGN_OR_RETURN(ConstValue ev, eval_elem(*item.value));
       if (const auto* lv = std::get_if<Logic4>(&ev); lv != nullptr && elem_slot.has_value()) {
         PackBitsAt(out, *lv, *elem_slot * ew, ew);
       }

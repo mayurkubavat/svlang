@@ -25,6 +25,9 @@ struct ElabScopeEnv {
   /// inherited by pointer instead of deep-copying all symbol maps.
   const ElabScopeEnv* parent = nullptr;
 
+  /// Active IEEE 1800-2023 §3.14.2 / §22.7 timescale for this scope (if explicitly set).
+  std::optional<Timescale> timescale;
+
   std::unordered_map<std::string, ConstValue> params;
   std::unordered_map<std::string, std::vector<ConstValue>> array_params;
   std::unordered_map<std::string, AggregateConstValue> aggregate_params;
@@ -34,6 +37,15 @@ struct ElabScopeEnv {
   std::unordered_map<std::string, std::vector<ResolvedUnpackedDim>> var_unpacked_dims;
   std::unordered_map<std::string, Logic4> enums;
   std::unordered_map<std::string, const SubprogramDecl*> functions;
+
+  [[nodiscard]] std::optional<Timescale> FindTimescale() const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (cur->timescale.has_value()) {
+        return cur->timescale;
+      }
+    }
+    return std::nullopt;
+  }
 
   [[nodiscard]] const ConstValue* FindParam(const std::string& name) const noexcept {
     for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {

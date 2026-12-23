@@ -111,9 +111,23 @@ class Elaborator {
   Elaborator(const CompilationUnit& unit, const ElaborateOptions& opts)
       : unit_(unit), opts_(opts) {}
 
+  Timescale EffectiveUnitTimescale() const noexcept {
+    Timescale ts = unit_.timescale;
+    if (unit_.unit_timeunit_exp.has_value()) {
+      ts.unit_exp = *unit_.unit_timeunit_exp;
+    }
+    if (unit_.unit_timeprecision_exp.has_value()) {
+      ts.precision_exp = *unit_.unit_timeprecision_exp;
+    } else {
+      ts.precision_exp = std::min(ts.precision_exp, ts.unit_exp);
+    }
+    return ts;
+  }
+
   Result<ElaboratedDesign> Run() {
     ElaboratedDesign design;
     design.timescale = unit_.timescale;
+    unit_scope_.timescale = EffectiveUnitTimescale();
     const size_t errs_before =
         (opts_.diagnostics != nullptr) ? opts_.diagnostics->ErrorCount() : 0u;
 
@@ -238,6 +252,7 @@ class Elaborator {
     isolated_unit_scopes_.reserve(unit_.isolated_unit_items.size());
     for (const std::vector<ModuleItem>& file_items : unit_.isolated_unit_items) {
       ScopeEnv iso_env;
+      iso_env.timescale = EffectiveUnitTimescale();
       for (const ModuleItem& item : file_items) {
         if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {
           if (auto rt = ResolveType(td->type, iso_env); rt.has_value()) {
@@ -727,6 +742,9 @@ class Elaborator {
   Status CollectPackageSymbols(const PackageDecl& pkg) {
     ScopeEnv internal_env;
     ScopeEnv export_env;
+    const Timescale unit_ts = EffectiveUnitTimescale();
+    internal_env.timescale = unit_ts;
+    export_env.timescale = unit_ts;
     std::vector<ImportDecl> pkg_imports;
     for (const ModuleItem& item : pkg.items) {
       if (const auto* sub = std::get_if<SubprogramDecl>(&item.node);
@@ -1098,6 +1116,7 @@ class Elaborator {
         has_iso_unit ? isolated_unit_scopes_[mod.compilation_unit_id - 1u] : unit_scope_;
     ScopeEnv env;
     env.parent = &base_unit_scope;
+    env.timescale = mod.timescale.value_or(EffectiveUnitTimescale());
     CanonicalInstanceBody out;
     out.module_name = mod.name;
     out.library_name = mod.library_name.empty() ? "work" : mod.library_name;

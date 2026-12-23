@@ -109,6 +109,8 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
             return {.width = parsed->Width(), .is_signed = parsed->IsSigned()};
           }
           return {.width = 32u, .is_signed = true};
+        } else if constexpr (std::is_same_v<T, TimeLiteralExpr>) {
+          return {.width = 64u, .is_signed = true};
         } else if constexpr (std::is_same_v<T, StringLiteralExpr>) {
           const uint32_t w =
               node.value.empty() ? 8u : static_cast<uint32_t>(node.value.size() * 8u);
@@ -307,6 +309,10 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
           }
           return {.width = 32u, .is_signed = true};
         } else if constexpr (std::is_same_v<T, SliceExpr>) {
+          if (auto pslice = TryResolvePackedSlice(e, env, pkg_envs, /*require_value=*/false);
+              pslice.has_value()) {
+            return {.width = pslice->width, .is_signed = pslice->is_signed};
+          }
           if (node.kind == SliceKind::kConstRange) {
             const auto hi = EvalElabConstI64(*node.lhs, env, pkg_envs);
             const auto lo = EvalElabConstI64(*node.rhs, env, pkg_envs);
