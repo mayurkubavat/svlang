@@ -306,8 +306,21 @@ class Elaborator {
     SV_RETURN_IF_ERROR(detail::ValidateUnitConformanceSemantics(
         unit_, pkg_envs_, unit_scope_, emit_conformance_err, emit_conformance_coded));
 
+    std::vector<std::string> explicit_tops;
+    auto push_explicit_top = [&](const std::string& name) {
+      if (!name.empty() && std::ranges::find(explicit_tops, name) == explicit_tops.end()) {
+        explicit_tops.push_back(name);
+      }
+    };
+    if (opts_.top_module.has_value()) {
+      push_explicit_top(*opts_.top_module);
+    }
+    for (const std::string& tm : opts_.top_modules) {
+      push_explicit_top(tm);
+    }
+
     if (unit_.modules.empty()) {
-      if (opts_.allow_no_modules && !opts_.top_module.has_value()) {
+      if (opts_.allow_no_modules && explicit_tops.empty()) {
         detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, unit_scope_,
                                                 class_specializations_);
         design.class_specializations = std::move(class_specializations_);
@@ -338,22 +351,31 @@ class Elaborator {
         RecordElabError(DiagnosticCode::kElabConfigBinding, err);
         return std::unexpected(err);
       }
-    } else if (opts_.top_module.has_value()) {
-      if (!modules_.contains(*opts_.top_module)) {
+    } else if (!explicit_tops.empty()) {
+      if (explicit_tops.size() == 1u && !modules_.contains(explicit_tops.front())) {
         for (const ConfigDecl& cfg : unit_.configs) {
-          if (cfg.name == *opts_.top_module) {
+          if (cfg.name == explicit_tops.front()) {
             active_config_ = &cfg;
             break;
           }
         }
       } else if (unit_.configs.size() == 1u) {
         const ConfigDecl& cfg = unit_.configs.front();
-        for (const auto& [lib, cell] : cfg.design_cells) {
-          (void)lib;
-          if (cell == *opts_.top_module) {
-            active_config_ = &cfg;
+        bool all_in_cfg = !cfg.design_cells.empty();
+        for (const std::string& req_top : explicit_tops) {
+          std::string_view cell_only = req_top;
+          if (const size_t dot = cell_only.rfind('.'); dot != std::string_view::npos) {
+            cell_only = cell_only.substr(dot + 1u);
+          }
+          const bool matched = std::ranges::any_of(
+              cfg.design_cells, [&](const auto& lc) { return lc.second == cell_only; });
+          if (!matched) {
+            all_in_cfg = false;
             break;
           }
+        }
+        if (all_in_cfg) {
+          active_config_ = &cfg;
         }
       }
     } else if (unit_.configs.size() == 1u) {
@@ -385,25 +407,47 @@ class Elaborator {
     }
 
     // 2. Determine top module(s).
-    const bool top_is_config_name = opts_.top_module.has_value() && active_config_ != nullptr &&
-                                    *opts_.top_module == active_config_->name &&
-                                    !modules_.contains(*opts_.top_module);
+    const bool top_is_config_name = explicit_tops.size() == 1u && active_config_ != nullptr &&
+                                    explicit_tops.front() == active_config_->name &&
+                                    !modules_.contains(explicit_tops.front());
     std::vector<const ModuleDecl*> tops;
-    if (opts_.top_module.has_value() && !top_is_config_name) {
-      const auto it = modules_.find(*opts_.top_module);
-      if (it == modules_.end()) {
-        std::vector<std::string_view> names;
-        names.reserve(unit_.modules.size());
-        for (const ModuleDecl& m : unit_.modules) {
-          names.push_back(m.name);
+    if (!explicit_tops.empty() && !top_is_config_name) {
+      std::vector<std::string_view> names;
+      for (const std::string& req_top : explicit_tops) {
+        const ModuleDecl* found = nullptr;
+        if (const auto it = modules_.find(req_top); it != modules_.end()) {
+          found = it->second;
+        } else if (const size_t dot = req_top.find('.');
+                   dot != std::string::npos && dot > 0u && dot + 1u < req_top.size()) {
+          found = LookupModuleInLib(req_top.substr(0, dot), req_top.substr(dot + 1u));
         }
-        const Error err = Error::Make(ErrorCode::kElaboration,
-                                      sv::Format("top module '{}' not found", *opts_.top_module))
-                              .WithSuggestions(DidYouMean(*opts_.top_module, names));
-        RecordElabError(DiagnosticCode::kElabUnknownTop, err);
-        return std::unexpected(err);
+        if (found == nullptr) {
+          if (names.empty()) {
+            names.reserve(unit_.modules.size());
+            for (const ModuleDecl& m : unit_.modules) {
+              names.push_back(m.name);
+            }
+          }
+          const Error err =
+              Error::Make(ErrorCode::kElaboration, sv::Format("top module '{}' not found", req_top))
+                  .WithSuggestions(DidYouMean(req_top, names));
+          if (Recovering()) {
+            RecordElabError(DiagnosticCode::kElabUnknownTop, err);
+            continue;
+          }
+          RecordElabError(DiagnosticCode::kElabUnknownTop, err);
+          return std::unexpected(err);
+        }
+        if (std::ranges::find(tops, found) == tops.end()) {
+          tops.push_back(found);
+        }
       }
-      tops.push_back(it->second);
+      if (tops.empty()) {
+        return std::unexpected(
+            opts_.diagnostics != nullptr
+                ? opts_.diagnostics->FirstError()
+                : Error::Make(ErrorCode::kElaboration, "no valid top modules found"));
+      }
     } else if (active_config_ != nullptr && !active_config_->design_cells.empty()) {
       for (const auto& [lib, cell] : active_config_->design_cells) {
         const ModuleDecl* found = LookupModuleInLib(lib, cell);

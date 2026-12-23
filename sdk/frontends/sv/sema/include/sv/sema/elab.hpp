@@ -740,8 +740,10 @@ struct ElaboratedInstance {
 
 /// Top-level elaboration options (mirrors CLI `--top`, `--config`, and `-G NAME=VAL`).
 struct ElaborateOptions {
-  /// Top module.
+  /// Optional single explicit top module (legacy alias merged before `top_modules`).
   std::optional<std::string> top_module;
+  /// Explicit top module(s) to elaborate as sibling roots (supports `<lib>.<module>`).
+  std::vector<std::string> top_modules;
   std::optional<std::string> config_name;  ///< Optional Clause 33 `config` declaration name.
   /// Param overrides.
   std::unordered_map<std::string, std::string> param_overrides;

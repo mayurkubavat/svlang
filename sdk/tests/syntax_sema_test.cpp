@@ -3286,6 +3286,54 @@ endmodule
   }
 }
 
+void TestExplicitMultiTopElaboration() {
+  const std::string src = R"sv(
+module glbl;
+  logic gsr = 1'b1;
+endmodule
+
+module top_a #(parameter int W = 4);
+  logic [W-1:0] a;
+endmodule
+
+module top_b #(parameter int W = 8);
+  logic [W-1:0] b;
+endmodule
+
+module unused_mod;
+  logic x;
+endmodule
+)sv";
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "multi_top.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions opts;
+  opts.top_modules = {"top_a", "top_b", "glbl"};
+  opts.param_overrides["top_a.W"] = "12";
+  opts.param_overrides["top_b.W"] = "20";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*unit, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(elab->roots.size() == 3u);
+  if (elab->roots.size() == 3u) {
+    EXPECT_TRUE(elab->roots[0].module_name == "top_a");
+    EXPECT_TRUE(elab->roots[1].module_name == "top_b");
+    EXPECT_TRUE(elab->roots[2].module_name == "glbl");
+    EXPECT_TRUE(elab->roots[0].signals.size() == 1u && elab->roots[0].signals[0].type.width == 12u);
+    EXPECT_TRUE(elab->roots[1].signals.size() == 1u && elab->roots[1].signals[0].type.width == 20u);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3317,6 +3365,7 @@ int main() {
   TestAggregateConstEval();
   TestConfigDefparamAndSemanticWarnings();
   TestWaitOrderAndDelayedTriggerAst();
+  TestExplicitMultiTopElaboration();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;
