@@ -365,19 +365,7 @@ Result<AggregateConstValue> EvalAggregateMethodCall(
 
 // IEEE 1800-2023 §5.9: string literal in an integral context packs big-endian 8 bits/char.
 Logic4 PackStringLiteralToLogic4(std::string_view s) {
-  if (s.empty()) {
-    return Logic4::Zero(8u, false);
-  }
-  const auto width = static_cast<uint32_t>(s.size() * 8u);
-  Logic4 out = Logic4::Zero(width, false);
-  for (size_t i = 0; i < s.size(); ++i) {
-    const auto ch = static_cast<uint32_t>(static_cast<uint8_t>(s[i]));
-    const auto byte_lsb = static_cast<uint32_t>((s.size() - 1u - i) * 8u);
-    for (uint32_t b = 0; b < 8u; ++b) {
-      out.SetBit(byte_lsb + b, ((ch >> b) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
-    }
-  }
-  return out;
+  return PackStringLiteralToLogic4Elab(s);
 }
 
 Result<Logic4> ExpectLogicConst(Result<ConstValue> res, SourceLoc loc) {
@@ -395,25 +383,562 @@ Result<Logic4> ExpectLogicConst(Result<ConstValue> res, SourceLoc loc) {
       Error::Make(ErrorCode::kElaboration, "expected integer constant expression", loc));
 }
 
-std::optional<double> ConstToDouble(const ConstValue& cv) noexcept {
+std::optional<double> ConstToDoubleTwoState(const ConstValue& cv) noexcept {
+  if (const auto dv = ConstValueToDoubleElab(cv); dv.has_value()) {
+    return dv;
+  }
+  if (const auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+    return ConstValueToDoubleElab(ConstValue{lv->ToTwoState()});
+  }
+  return std::nullopt;
+}
+
+struct ArrayQueryDim {
+  int64_t left = 0;
+  int64_t right = 0;
+  int64_t size = 0;
+  bool is_unpacked = false;
+  bool is_variable = false;
+  bool is_assoc = false;
+};
+
+void AppendPackedDimsFromResolvedType(const ResolvedType& rt, std::vector<ArrayQueryDim>& dims) {
+  auto push_packed = [&](int64_t msb, int64_t lsb) {
+    const int64_t sz = (msb >= lsb) ? (msb - lsb + 1) : (lsb - msb + 1);
+    dims.push_back(ArrayQueryDim{
+        .left = msb,
+        .right = lsb,
+        .size = sz,
+        .is_unpacked = false,
+        .is_variable = false,
+        .is_assoc = false,
+    });
+  };
+
+  if (!rt.packed_dims.empty()) {
+    uint64_t dims_prod = 1u;
+    bool prod_ok = true;
+    for (const auto& [msb, lsb] : rt.packed_dims) {
+      push_packed(msb, lsb);
+      const auto span = static_cast<uint64_t>(dims.back().size);
+      if (span == 0u || dims_prod > std::numeric_limits<uint64_t>::max() / span) {
+        prod_ok = false;
+      } else {
+        dims_prod *= span;
+      }
+    }
+    if (rt.is_packed && prod_ok && dims_prod > 0u) {
+      if (rt.width > dims_prod && (rt.width % dims_prod) == 0u) {
+        const uint64_t elem_bits = rt.width / dims_prod;
+        push_packed(static_cast<int64_t>(elem_bits) - 1, 0);
+      } else if (!rt.struct_fields.empty() && rt.width == dims_prod) {
+        push_packed(0, 0);
+      }
+    }
+    return;
+  }
+
+  if (rt.kind == BaseTypeKind::kString) {
+    // IEEE 1800-2023 §20.7: `string` contributes 1 variable-size non-unpacked dimension
+    // (`$dimensions(s) == 1`, `$unpacked_dimensions(s) == 0`).
+    dims.push_back(ArrayQueryDim{
+        .left = 0,
+        .right = -1,
+        .size = 0,
+        .is_unpacked = false,
+        .is_variable = true,
+        .is_assoc = false,
+    });
+    return;
+  }
+
+  if (!rt.is_packed || rt.kind == BaseTypeKind::kReal || rt.kind == BaseTypeKind::kEvent ||
+      rt.kind == BaseTypeKind::kVoid || rt.kind == BaseTypeKind::kChandle ||
+      rt.kind == BaseTypeKind::kVirtualInterface || rt.kind == BaseTypeKind::kNamed) {
+    return;
+  }
+  if (!rt.struct_fields.empty()) {
+    push_packed(static_cast<int64_t>(std::max<uint32_t>(1u, rt.width)) - 1, 0);
+    return;
+  }
+  const bool is_int_atom = (rt.kind == BaseTypeKind::kByte || rt.kind == BaseTypeKind::kShortint ||
+                            rt.kind == BaseTypeKind::kInt || rt.kind == BaseTypeKind::kLongint ||
+                            rt.kind == BaseTypeKind::kInteger || rt.kind == BaseTypeKind::kTime);
+  if (is_int_atom || rt.width > 1u || rt.msb != 0 || rt.lsb != 0) {
+    push_packed(rt.msb, rt.lsb);
+  }
+}
+
+void AppendUnpackedDimsFromResolved(const std::vector<ResolvedUnpackedDim>& udims,
+                                    std::vector<ArrayQueryDim>& dims) {
+  for (const ResolvedUnpackedDim& ud : udims) {
+    if (ud.kind == RangeDim::Kind::kRange) {
+      const int64_t left = ud.left;
+      const int64_t right = ud.right;
+      const int64_t sz = (ud.count > 0u)
+                             ? static_cast<int64_t>(ud.count)
+                             : ((left >= right) ? (left - right + 1) : (right - left + 1));
+      dims.push_back(ArrayQueryDim{
+          .left = left,
+          .right = right,
+          .size = sz,
+          .is_unpacked = true,
+          .is_variable = false,
+          .is_assoc = false,
+      });
+    } else if (ud.kind == RangeDim::Kind::kSize) {
+      const auto sz = static_cast<int64_t>(ud.count);
+      dims.push_back(ArrayQueryDim{
+          .left = 0,
+          .right = (sz > 0) ? (sz - 1) : -1,
+          .size = sz,
+          .is_unpacked = true,
+          .is_variable = false,
+          .is_assoc = false,
+      });
+    } else if (ud.kind == RangeDim::Kind::kAssociative) {
+      dims.push_back(ArrayQueryDim{
+          .left = 0,
+          .right = 0,
+          .size = static_cast<int64_t>(ud.count),
+          .is_unpacked = true,
+          .is_variable = true,
+          .is_assoc = true,
+      });
+    } else {
+      const auto sz = static_cast<int64_t>(ud.count);
+      dims.push_back(ArrayQueryDim{
+          .left = 0,
+          .right = (sz > 0) ? (sz - 1) : -1,
+          .size = sz,
+          .is_unpacked = true,
+          .is_variable = true,
+          .is_assoc = false,
+      });
+    }
+  }
+}
+
+Status CollectArrayQueryDims(const Expr& arg, const ElabScopeEnv& env,
+                             const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
+                             ElabScopeEnv* mut_env, std::vector<ArrayQueryDim>& dims,
+                             size_t& unpacked_count) {
+  dims.clear();
+  unpacked_count = 0u;
+
+  // 1. Explicit type argument (`$low(logic [15:8])`, `$size(my_vec_t)`).
+  if (const auto* ta = std::get_if<TypeArgExpr>(&arg.node); ta != nullptr && ta->type != nullptr) {
+    SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveDataTypeElab(*ta->type, env, pkg_envs));
+    AppendUnpackedDimsFromResolved(rt.unpacked_dims, dims);
+    unpacked_count = rt.unpacked_dims.size();
+    AppendPackedDimsFromResolvedType(rt, dims);
+    return OkStatus();
+  }
+
+  // 2. Identifier lookup (direct or compound root under IndexExpr/SliceExpr/MemberExpr):
+  //    handle lexical shadowing between typedefs and values/vars, and reject completely unknown
+  //    root identifiers instead of silently treating them as 1-bit `logic`.
+  bool shadowed_by_var = false;
+  const Expr* root_expr = &arg;
+  while (root_expr != nullptr) {
+    if (const auto* ix = std::get_if<IndexExpr>(&root_expr->node); ix != nullptr) {
+      root_expr = ix->base.get();
+    } else if (const auto* sl = std::get_if<SliceExpr>(&root_expr->node); sl != nullptr) {
+      root_expr = sl->base.get();
+    } else if (const auto* mem = std::get_if<MemberExpr>(&root_expr->node); mem != nullptr) {
+      root_expr = mem->base.get();
+    } else {
+      break;
+    }
+  }
+  if (root_expr != nullptr) {
+    if (const auto* tid = std::get_if<IdentExpr>(&root_expr->node); tid != nullptr) {
+      const bool is_direct_ident = (root_expr == &arg);
+      const ElabScopeEnv* lookup = &env;
+      if (!tid->package_scope.empty()) {
+        const auto pit = pkg_envs.find(tid->package_scope);
+        if (pit == pkg_envs.end()) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kElaboration,
+              sv::Format("unknown package '{}' in array query function", tid->package_scope),
+              arg.loc));
+        }
+        lookup = &pit->second;
+      }
+      bool found_symbol = false;
+      for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
+        const bool has_var = cur->var_types.contains(tid->name);
+        const bool has_agg =
+            cur->array_params.contains(tid->name) || cur->aggregate_params.contains(tid->name);
+        const bool has_val = cur->param_types.contains(tid->name) ||
+                             cur->params.contains(tid->name) || cur->enums.contains(tid->name);
+        if (has_var || has_agg || has_val) {
+          found_symbol = true;
+          shadowed_by_var = has_var && !has_agg;
+          break;
+        }
+        if (const auto tit = cur->typedefs.find(tid->name); tit != cur->typedefs.end()) {
+          if (is_direct_ident) {
+            AppendUnpackedDimsFromResolved(tit->second.unpacked_dims, dims);
+            unpacked_count = tit->second.unpacked_dims.size();
+            AppendPackedDimsFromResolvedType(tit->second, dims);
+            return OkStatus();
+          }
+          found_symbol = true;
+          break;
+        }
+      }
+      if (!found_symbol) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            sv::Format("unknown identifier '{}' in array query function", tid->name), arg.loc));
+      }
+    }
+  }
+
+  // 3. Aggregate unpacked/associative constant or live constant-function array/queue/assoc.
+  if (!shadowed_by_var) {
+    if (auto agg_res = EvalElabAggregateConst(arg, env, pkg_envs, nullptr, nullptr, mut_env);
+        agg_res.has_value() && (agg_res->IsArray() || agg_res->IsAssoc())) {
+      const AggregateConstValue* cur = &(*agg_res);
+      while (cur != nullptr && (cur->IsArray() || cur->IsAssoc())) {
+        if (const auto* arr = cur->AsArray(); arr != nullptr) {
+          const auto sz = static_cast<int64_t>(arr->elements.size());
+          const bool is_var = arr->is_queue || arr->is_dynamic;
+          const int64_t left = is_var ? 0 : arr->left_bound;
+          const int64_t right = is_var ? (sz > 0 ? sz - 1 : -1) : arr->EffectiveRightBound();
+          dims.push_back(ArrayQueryDim{
+              .left = left,
+              .right = right,
+              .size = sz,
+              .is_unpacked = true,
+              .is_variable = is_var,
+              .is_assoc = false,
+          });
+          ++unpacked_count;
+          cur = !arr->elements.empty() ? &arr->elements.front() : nullptr;
+        } else if (const auto* assoc = cur->AsAssoc(); assoc != nullptr) {
+          dims.push_back(ArrayQueryDim{
+              .left = 0,
+              .right = 0,
+              .size = static_cast<int64_t>(assoc->entries.size()),
+              .is_unpacked = true,
+              .is_variable = true,
+              .is_assoc = true,
+          });
+          ++unpacked_count;
+          cur = !assoc->entries.empty() ? &assoc->entries.begin()->second : nullptr;
+        }
+      }
+
+      // Append packed dimensions of the element type (IEEE 1800-2023 §20.7: unpacked 1..U, then
+      // packed U+1..U+P).
+      const Expr* root = &arg;
+      while (const auto* ix = std::get_if<IndexExpr>(&root->node)) {
+        if (ix->base == nullptr) {
+          break;
+        }
+        root = ix->base.get();
+      }
+      bool appended_elem = false;
+      if (const auto* rid = std::get_if<IdentExpr>(&root->node); rid != nullptr) {
+        const ElabScopeEnv* lookup = &env;
+        if (!rid->package_scope.empty()) {
+          if (const auto pit = pkg_envs.find(rid->package_scope); pit != pkg_envs.end()) {
+            lookup = &pit->second;
+          }
+        }
+        if (const ResolvedType* ptv = lookup->FindParamType(rid->name); ptv != nullptr) {
+          AppendPackedDimsFromResolvedType(*ptv, dims);
+          appended_elem = true;
+        }
+      } else if (std::holds_alternative<MemberExpr>(root->node)) {
+        const InferredExprTypeElab inferred = InferExprTypeWithUnpackedElab(arg, env, pkg_envs);
+        AppendPackedDimsFromResolvedType(inferred.type, dims);
+        appended_elem = true;
+      }
+      if (!appended_elem && cur != nullptr) {
+        if (const auto* lv = cur->AsLogic(); lv != nullptr && lv->Width() > 1u) {
+          dims.push_back(ArrayQueryDim{
+              .left = static_cast<int64_t>(lv->Width()) - 1,
+              .right = 0,
+              .size = static_cast<int64_t>(lv->Width()),
+              .is_unpacked = false,
+              .is_variable = false,
+              .is_assoc = false,
+          });
+        }
+      }
+      return OkStatus();
+    }
+  }
+
+  // 4. Packed vectors, variables, ports, typed/untyped params, struct fields, slices/indexes.
+  const InferredExprTypeElab full_rt = InferExprTypeWithUnpackedElab(arg, env, pkg_envs);
+  AppendUnpackedDimsFromResolved(full_rt.unpacked_dims, dims);
+  unpacked_count = full_rt.unpacked_dims.size();
+  AppendPackedDimsFromResolvedType(full_rt.type, dims);
+  if (full_rt.unpacked_dims.empty() && full_rt.type.kind == BaseTypeKind::kString &&
+      !shadowed_by_var && !dims.empty()) {
+    if (auto cv = EvalElabConst(arg, env, pkg_envs, std::nullopt, std::nullopt, mut_env);
+        cv.has_value()) {
+      if (const auto* sv = std::get_if<std::string>(&(*cv)); sv != nullptr) {
+        dims.back().size = static_cast<int64_t>(sv->size());
+        dims.back().right = sv->empty() ? -1 : static_cast<int64_t>(sv->size()) - 1;
+      }
+    }
+  }
+  return OkStatus();
+}
+
+std::optional<Logic4> ConstValueToLogic4(const ConstValue& cv) {
+  if (const auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+    return *lv;
+  }
+  if (const auto* sv = std::get_if<std::string>(&cv); sv != nullptr) {
+    return PackStringLiteralToLogic4(*sv);
+  }
+  return std::nullopt;
+}
+
+bool IsUnsizedFillExpr(const Expr& e) noexcept {
+  if (const auto* il = std::get_if<IntLiteralExpr>(&e.node); il != nullptr) {
+    Bit4 fb = Bit4::kZero;
+    return IsUnsizedFillRaw(il->raw, fb);
+  }
+  return false;
+}
+
+bool IsUnboundedExpr(const Expr& e, const ElabScopeEnv& env,
+                     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) noexcept {
+  if (std::holds_alternative<DollarExpr>(e.node)) {
+    return true;
+  }
+  if (const auto* id = std::get_if<IdentExpr>(&e.node); id != nullptr) {
+    const ElabScopeEnv* lookup = &env;
+    if (!id->package_scope.empty()) {
+      const auto pit = pkg_envs.find(id->package_scope);
+      if (pit == pkg_envs.end()) {
+        return false;
+      }
+      lookup = &pit->second;
+    }
+    if (const ConstValue* pv = lookup->FindParam(id->name); pv != nullptr) {
+      return std::holds_alternative<UnboundedConst>(*pv);
+    }
+  }
+  return false;
+}
+
+bool CouldBeAggregateExpr(const Expr& e) noexcept {
+  return std::holds_alternative<IdentExpr>(e.node) ||
+         std::holds_alternative<AssignPatternExpr>(e.node) ||
+         std::holds_alternative<ConcatExpr>(e.node) || std::holds_alternative<MemberExpr>(e.node) ||
+         std::holds_alternative<IndexExpr>(e.node) || std::holds_alternative<SliceExpr>(e.node) ||
+         std::holds_alternative<CallExpr>(e.node) || std::holds_alternative<TernaryExpr>(e.node) ||
+         std::holds_alternative<CastExpr>(e.node);
+}
+
+ConstTypeInfo InferConstValueType(const ConstValue& cv) noexcept {
+  if (const auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+    return {.width = lv->Width(), .is_signed = lv->IsSigned()};
+  }
+  if (const auto* sv = std::get_if<std::string>(&cv); sv != nullptr) {
+    return {.width = std::max<uint32_t>(8u, static_cast<uint32_t>(sv->size() * 8u)),
+            .is_signed = false};
+  }
+  return {.width = 32u, .is_signed = true};
+}
+
+Result<ConstValue> EvalLhsInContext(const ConstValue& lhs, const Expr* lhs_expr, uint32_t ctx_w,
+                                    bool ctx_sg, const ElabScopeEnv& env,
+                                    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
+                                    ElabScopeEnv* mut_env) {
+  if (lhs_expr == nullptr) {
+    return lhs;
+  }
+  const ConstTypeInfo lhs_ti = InferConstType(*lhs_expr, env, pkg_envs);
+  if (IsUnsizedFillExpr(*lhs_expr) || ctx_w > lhs_ti.width || ctx_sg != lhs_ti.is_signed) {
+    return EvalElabConst(*lhs_expr, env, pkg_envs, ctx_w, ctx_sg, mut_env);
+  }
+  return lhs;
+}
+
+bool MatchSingleInsideScalar(const ConstValue& lhs, const ConstValue& item, bool& saw_unknown) {
+  if (std::holds_alternative<UnboundedConst>(lhs) || std::holds_alternative<UnboundedConst>(item)) {
+    return std::holds_alternative<UnboundedConst>(lhs) &&
+           std::holds_alternative<UnboundedConst>(item);
+  }
+  if (const auto* ls = std::get_if<std::string>(&lhs); ls != nullptr) {
+    if (const auto* is = std::get_if<std::string>(&item); is != nullptr) {
+      return *ls == *is;
+    }
+  }
+  if (std::holds_alternative<double>(lhs) || std::holds_alternative<double>(item)) {
+    if (const auto* lv = std::get_if<Logic4>(&lhs); lv != nullptr && !lv->IsKnown()) {
+      saw_unknown = true;
+      return false;
+    }
+    if (const auto* iv = std::get_if<Logic4>(&item); iv != nullptr && !iv->IsKnown()) {
+      saw_unknown = true;
+      return false;
+    }
+    const auto ld = ConstValueToDoubleElab(lhs);
+    const auto id = ConstValueToDoubleElab(item);
+    return ld.has_value() && id.has_value() && (*ld == *id);
+  }
+  const auto lhs_lv = ConstValueToLogic4(lhs);
+  const auto item_lv = ConstValueToLogic4(item);
+  if (!lhs_lv.has_value() || !item_lv.has_value()) {
+    return false;
+  }
+  const Logic4 eq = EvalConstBinaryLogic(BinaryOp::kWildEq, *lhs_lv, *item_lv);
+  if (eq.IsTrue()) {
+    return true;
+  }
+  if (eq.HasUnknown()) {
+    saw_unknown = true;
+  }
+  return false;
+}
+
+Result<bool> MatchAggregateInside(const ConstValue& lhs, const Expr* lhs_expr,
+                                  const AggregateConstValue& agg, const ElabScopeEnv& env,
+                                  const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
+                                  ElabScopeEnv* mut_env, bool& saw_unknown) {
+  if (const auto* arr = agg.AsArray(); arr != nullptr) {
+    for (const AggregateConstValue& elem : arr->elements) {
+      SV_ASSIGN_OR_RETURN(const bool hit, MatchAggregateInside(lhs, lhs_expr, elem, env, pkg_envs,
+                                                               mut_env, saw_unknown));
+      if (hit) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (const auto* assoc = agg.AsAssoc(); assoc != nullptr) {
+    for (const auto& [_, elem] : assoc->entries) {
+      SV_ASSIGN_OR_RETURN(const bool hit, MatchAggregateInside(lhs, lhs_expr, elem, env, pkg_envs,
+                                                               mut_env, saw_unknown));
+      if (hit) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto sc = ToConstValue(agg); sc.has_value()) {
+    if (lhs_expr != nullptr) {
+      const ConstTypeInfo lhs_ti = InferConstType(*lhs_expr, env, pkg_envs);
+      const ConstTypeInfo sc_ti = InferConstValueType(*sc);
+      const bool lhs_fill = IsUnsizedFillExpr(*lhs_expr);
+      const uint32_t ctx_w = lhs_fill ? sc_ti.width : std::max(lhs_ti.width, sc_ti.width);
+      const bool ctx_sg = lhs_ti.is_signed && sc_ti.is_signed;
+      SV_ASSIGN_OR_RETURN(ConstValue lhs_cur,
+                          EvalLhsInContext(lhs, lhs_expr, ctx_w, ctx_sg, env, pkg_envs, mut_env));
+      return MatchSingleInsideScalar(lhs_cur, *sc, saw_unknown);
+    }
+    return MatchSingleInsideScalar(lhs, *sc, saw_unknown);
+  }
+  return false;
+}
+
+Result<bool> EvalSingleInsideItem(const ConstValue& lhs, const Expr* lhs_expr,
+                                  const Expr& item_expr, const ElabScopeEnv& env,
+                                  const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
+                                  ElabScopeEnv* mut_env, bool& saw_unknown) {
+  const ConstTypeInfo lhs_ti =
+      lhs_expr != nullptr ? InferConstType(*lhs_expr, env, pkg_envs) : InferConstValueType(lhs);
+  const bool lhs_fill = lhs_expr != nullptr && IsUnsizedFillExpr(*lhs_expr);
+
+  if (CouldBeAggregateExpr(item_expr)) {
+    SV_ASSIGN_OR_RETURN(AggregateConstValue agg, EvalElabAggregateConst(item_expr, env, pkg_envs,
+                                                                        nullptr, nullptr, mut_env));
+    if (agg.IsArray() || agg.IsAssoc()) {
+      return MatchAggregateInside(lhs, lhs_expr, agg, env, pkg_envs, mut_env, saw_unknown);
+    }
+    auto sc = ToConstValue(agg);
+    if (!sc.has_value()) {
+      return false;
+    }
+    if (std::holds_alternative<UnboundedConst>(*sc)) {
+      return MatchSingleInsideScalar(lhs, *sc, saw_unknown);
+    }
+    const ConstTypeInfo item_ti = InferConstType(item_expr, env, pkg_envs);
+    const bool item_fill = IsUnsizedFillExpr(item_expr);
+    const uint32_t ctx_w =
+        (lhs_fill && !item_fill)
+            ? item_ti.width
+            : ((!lhs_fill && item_fill) ? lhs_ti.width : std::max(lhs_ti.width, item_ti.width));
+    const bool ctx_sg = lhs_ti.is_signed && item_ti.is_signed;
+    ConstValue item_cv = std::move(*sc);
+    if (item_fill || ctx_w > item_ti.width || ctx_sg != item_ti.is_signed) {
+      SV_ASSIGN_OR_RETURN(item_cv, EvalElabConst(item_expr, env, pkg_envs, ctx_w, ctx_sg, mut_env));
+    }
+    SV_ASSIGN_OR_RETURN(ConstValue lhs_cur,
+                        EvalLhsInContext(lhs, lhs_expr, ctx_w, ctx_sg, env, pkg_envs, mut_env));
+    return MatchSingleInsideScalar(lhs_cur, item_cv, saw_unknown);
+  }
+
+  if (IsUnboundedExpr(item_expr, env, pkg_envs)) {
+    SV_ASSIGN_OR_RETURN(ConstValue item_cv, EvalElabConst(item_expr, env, pkg_envs, std::nullopt,
+                                                          std::nullopt, mut_env));
+    return MatchSingleInsideScalar(lhs, item_cv, saw_unknown);
+  }
+
+  const ConstTypeInfo item_ti = InferConstType(item_expr, env, pkg_envs);
+  const bool item_fill = IsUnsizedFillExpr(item_expr);
+  const uint32_t ctx_w =
+      (lhs_fill && !item_fill)
+          ? item_ti.width
+          : ((!lhs_fill && item_fill) ? lhs_ti.width : std::max(lhs_ti.width, item_ti.width));
+  const bool ctx_sg = lhs_ti.is_signed && item_ti.is_signed;
+  SV_ASSIGN_OR_RETURN(ConstValue item_cv,
+                      EvalElabConst(item_expr, env, pkg_envs, ctx_w, ctx_sg, mut_env));
+  SV_ASSIGN_OR_RETURN(ConstValue lhs_cur,
+                      EvalLhsInContext(lhs, lhs_expr, ctx_w, ctx_sg, env, pkg_envs, mut_env));
+  return MatchSingleInsideScalar(lhs_cur, item_cv, saw_unknown);
+}
+
+}  // namespace
+
+Logic4 PackStringLiteralToLogic4Elab(std::string_view s) {
+  if (s.empty()) {
+    return Logic4::Zero(8u, false);
+  }
+  const auto width = static_cast<uint32_t>(s.size() * 8u);
+  Logic4 out = Logic4::Zero(width, false);
+  for (size_t i = 0; i < s.size(); ++i) {
+    const auto ch = static_cast<uint32_t>(static_cast<uint8_t>(s[i]));
+    const auto byte_lsb = static_cast<uint32_t>((s.size() - 1u - i) * 8u);
+    for (uint32_t b = 0; b < 8u; ++b) {
+      out.SetBit(byte_lsb + b, ((ch >> b) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
+    }
+  }
+  return out;
+}
+
+std::optional<double> ConstValueToDoubleElab(const ConstValue& cv) noexcept {
   if (const auto* dv = std::get_if<double>(&cv); dv != nullptr) {
     return *dv;
   }
   if (const auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
     if (!lv->IsKnown()) {
-      return 0.0;
+      return std::nullopt;
     }
-    if (lv->IsSigned()) {
-      const auto wide = lv->Resize(64, true).ToU64();
-      return wide.has_value() ? static_cast<double>(static_cast<int64_t>(*wide)) : 0.0;
+    const bool is_neg =
+        lv->IsSigned() && lv->Width() > 0u && lv->Bit(lv->Width() - 1u) == Bit4::kOne;
+    const Logic4 mag = is_neg ? Logic4::Zero(lv->Width(), false).Sub(*lv) : *lv;
+    double acc = 0.0;
+    const auto words = mag.ValWords();
+    for (size_t i = 0; i < words.size(); ++i) {
+      if (words[i] != 0u) {
+        acc += std::ldexp(static_cast<double>(words[i]), static_cast<int>(i * 32u));
+      }
     }
-    const auto u = lv->ToU64();
-    return u.has_value() ? static_cast<double>(*u) : 0.0;
+    return is_neg ? -acc : acc;
   }
   return std::nullopt;
 }
-
-}  // namespace
 
 Result<int64_t> EvalElabConstI64(const Expr& e, const ElabScopeEnv& env,
                                  const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
@@ -424,6 +949,315 @@ Result<int64_t> EvalElabConstI64(const Expr& e, const ElabScopeEnv& env,
         Error::Make(ErrorCode::kElaboration, "constant expression contains X/Z", e.loc));
   }
   return static_cast<int64_t>(*wide);
+}
+
+Result<Logic4> EvalElabInsideRanges(const ConstValue& lhs, const std::vector<InsideRange>& ranges,
+                                    const ElabScopeEnv& env,
+                                    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
+                                    SourceLoc loc, ElabScopeEnv* mut_env, const Expr* lhs_expr) {
+  auto has_unknown_logic = [](const ConstValue& cv) noexcept -> bool {
+    const auto* lv = std::get_if<Logic4>(&cv);
+    return lv != nullptr && !lv->IsKnown();
+  };
+
+  const ConstTypeInfo lhs_ti =
+      lhs_expr != nullptr ? InferConstType(*lhs_expr, env, pkg_envs) : InferConstValueType(lhs);
+  const bool lhs_fill = lhs_expr != nullptr && IsUnsizedFillExpr(*lhs_expr);
+
+  bool saw_unknown = false;
+  for (const InsideRange& r : ranges) {
+    if (r.low == nullptr) {
+      continue;
+    }
+    if (r.high == nullptr) {
+      SV_ASSIGN_OR_RETURN(const bool hit, EvalSingleInsideItem(lhs, lhs_expr, *r.low, env, pkg_envs,
+                                                               mut_env, saw_unknown));
+      if (hit) {
+        return Logic4::FromU64(1u, 1u, false);
+      }
+      continue;
+    }
+
+    // IEEE 1800-2023 §11.4.13.1 tolerance ranges (`[val +:% pct]` and `[val +:- tol]`).
+    if (r.is_tol_plus_pct || r.is_tol_plus_minus) {
+      const ConstTypeInfo lo_ti = InferConstType(*r.low, env, pkg_envs);
+      const bool lo_fill = IsUnsizedFillExpr(*r.low);
+      const bool hi_fill = IsUnsizedFillExpr(*r.high);
+      const std::optional<uint32_t> lo_w =
+          lo_fill ? std::optional<uint32_t>{lhs_ti.width} : std::nullopt;
+      const std::optional<uint32_t> hi_w =
+          hi_fill ? std::optional<uint32_t>{std::max(lhs_ti.width, lo_ti.width)} : std::nullopt;
+      SV_ASSIGN_OR_RETURN(ConstValue lo_cv,
+                          EvalElabConst(*r.low, env, pkg_envs, lo_w, std::nullopt, mut_env));
+      SV_ASSIGN_OR_RETURN(ConstValue hi_cv,
+                          EvalElabConst(*r.high, env, pkg_envs, hi_w, std::nullopt, mut_env));
+      const uint32_t lhs_ctx_w =
+          (lhs_fill && !lo_fill) ? lo_ti.width : std::max(lhs_ti.width, lo_ti.width);
+      const bool lhs_ctx_sg = lhs_ti.is_signed;
+      SV_ASSIGN_OR_RETURN(ConstValue lhs_cur, EvalLhsInContext(lhs, lhs_expr, lhs_ctx_w, lhs_ctx_sg,
+                                                               env, pkg_envs, mut_env));
+
+      if (r.is_tol_plus_pct) {
+        if (std::holds_alternative<double>(lhs_cur) || std::holds_alternative<double>(lo_cv) ||
+            std::holds_alternative<double>(hi_cv)) {
+          if (has_unknown_logic(lhs_cur) || has_unknown_logic(lo_cv) || has_unknown_logic(hi_cv)) {
+            saw_unknown = true;
+            continue;
+          }
+          const auto xd = ConstValueToDoubleElab(lhs_cur);
+          const auto vd = ConstValueToDoubleElab(lo_cv);
+          const auto pd = ConstValueToDoubleElab(hi_cv);
+          if (xd.has_value() && vd.has_value() && pd.has_value()) {
+            const double delta = std::abs(*vd) * (*pd) / 100.0;
+            const double r_lo = *vd - delta;
+            const double r_hi = *vd + delta;
+            if (*xd >= r_lo && *xd <= r_hi) {
+              return Logic4::FromU64(1u, 1u, false);
+            }
+          }
+          continue;
+        }
+        const auto lhs_lv = ConstValueToLogic4(lhs_cur);
+        const auto val_lv = ConstValueToLogic4(lo_cv);
+        const auto pct_lv = ConstValueToLogic4(hi_cv);
+        if (!lhs_lv.has_value() || !val_lv.has_value() || !pct_lv.has_value()) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kElaboration, "non-numeric tolerance range in 'inside'", loc));
+        }
+        if (!lhs_lv->IsKnown() || !val_lv->IsKnown() || !pct_lv->IsKnown()) {
+          saw_unknown = true;
+          continue;
+        }
+        const uint32_t w_mul = std::max(lhs_lv->Width(), val_lv->Width() + pct_lv->Width()) + 16u;
+        const Logic4 lhs_w = lhs_lv->Resize(w_mul, lhs_lv->IsSigned()).Resize(w_mul, true);
+        const Logic4 val_w = val_lv->Resize(w_mul, val_lv->IsSigned()).Resize(w_mul, true);
+        const Logic4 pct_w = pct_lv->Resize(w_mul, pct_lv->IsSigned()).Resize(w_mul, true);
+        const Logic4 hundred = Logic4::FromI64(w_mul, 100, true);
+        const bool val_neg = val_w.Bit(w_mul - 1u) == Bit4::kOne;
+        const Logic4 abs_val = val_neg ? Logic4::Zero(w_mul, true).Sub(val_w) : val_w;
+        const Logic4 delta = abs_val.Mul(pct_w);
+        const Logic4 lhs100 = lhs_w.Mul(hundred);
+        const Logic4 val100 = val_w.Mul(hundred);
+        const Logic4 lo_scaled = val100.Sub(delta);
+        const Logic4 hi_scaled = val100.Add(delta);
+        const Logic4 ge = EvalConstBinaryLogic(BinaryOp::kGe, lhs100, lo_scaled);
+        const Logic4 le = EvalConstBinaryLogic(BinaryOp::kLe, lhs100, hi_scaled);
+        const Logic4 in_r = EvalConstBinaryLogic(BinaryOp::kLogAnd, ge, le);
+        if (in_r.IsTrue()) {
+          return Logic4::FromU64(1u, 1u, false);
+        }
+        if (in_r.HasUnknown()) {
+          saw_unknown = true;
+        }
+        continue;
+      }
+
+      // Absolute tolerance `[val +:- tol]`.
+      if (std::holds_alternative<double>(lhs_cur) || std::holds_alternative<double>(lo_cv) ||
+          std::holds_alternative<double>(hi_cv)) {
+        if (has_unknown_logic(lhs_cur) || has_unknown_logic(lo_cv) || has_unknown_logic(hi_cv)) {
+          saw_unknown = true;
+          continue;
+        }
+        const auto xd = ConstValueToDoubleElab(lhs_cur);
+        const auto vd = ConstValueToDoubleElab(lo_cv);
+        const auto td = ConstValueToDoubleElab(hi_cv);
+        if (xd.has_value() && vd.has_value() && td.has_value()) {
+          if (*xd >= (*vd - *td) && *xd <= (*vd + *td)) {
+            return Logic4::FromU64(1u, 1u, false);
+          }
+        }
+        continue;
+      }
+      const auto lhs_lv = ConstValueToLogic4(lhs_cur);
+      const auto val_lv = ConstValueToLogic4(lo_cv);
+      const auto tol_lv = ConstValueToLogic4(hi_cv);
+      if (!lhs_lv.has_value() || !val_lv.has_value() || !tol_lv.has_value()) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kElaboration, "non-numeric tolerance range in 'inside'", loc));
+      }
+      const uint32_t w = std::max({lhs_lv->Width(), val_lv->Width(), tol_lv->Width()}) + 2u;
+      const Logic4 lhs_w = lhs_lv->Resize(w, lhs_lv->IsSigned()).Resize(w, true);
+      const Logic4 val_w = val_lv->Resize(w, val_lv->IsSigned()).Resize(w, true);
+      const Logic4 tol_w = tol_lv->Resize(w, tol_lv->IsSigned()).Resize(w, true);
+      const Logic4 r_lo = val_w.Sub(tol_w);
+      const Logic4 r_hi = val_w.Add(tol_w);
+      const Logic4 ge = EvalConstBinaryLogic(BinaryOp::kGe, lhs_w, r_lo);
+      const Logic4 le = EvalConstBinaryLogic(BinaryOp::kLe, lhs_w, r_hi);
+      const Logic4 in_r = EvalConstBinaryLogic(BinaryOp::kLogAnd, ge, le);
+      if (in_r.IsTrue()) {
+        return Logic4::FromU64(1u, 1u, false);
+      }
+      if (in_r.HasUnknown()) {
+        saw_unknown = true;
+      }
+      continue;
+    }
+
+    // Standard inclusive range `[lo:hi]` with context-determined width/signedness and optional `$`.
+    const bool lo_is_unb = IsUnboundedExpr(*r.low, env, pkg_envs);
+    const bool hi_is_unb = IsUnboundedExpr(*r.high, env, pkg_envs);
+    const bool lo_fill = !lo_is_unb && IsUnsizedFillExpr(*r.low);
+    const bool hi_fill = !hi_is_unb && IsUnsizedFillExpr(*r.high);
+
+    uint32_t ctx_w = 0u;
+    bool ctx_sg = lhs_ti.is_signed;
+    if (!lhs_fill) {
+      ctx_w = std::max(ctx_w, lhs_ti.width);
+    }
+    if (!lo_is_unb) {
+      const ConstTypeInfo lo_ti = InferConstType(*r.low, env, pkg_envs);
+      if (!lo_fill) {
+        ctx_w = std::max(ctx_w, lo_ti.width);
+      }
+      ctx_sg = ctx_sg && lo_ti.is_signed;
+    }
+    if (!hi_is_unb) {
+      const ConstTypeInfo hi_ti = InferConstType(*r.high, env, pkg_envs);
+      if (!hi_fill) {
+        ctx_w = std::max(ctx_w, hi_ti.width);
+      }
+      ctx_sg = ctx_sg && hi_ti.is_signed;
+    }
+    if (ctx_w == 0u) {
+      ctx_w = 1u;
+    }
+
+    SV_ASSIGN_OR_RETURN(ConstValue lo_cv,
+                        EvalElabConst(*r.low, env, pkg_envs, ctx_w, ctx_sg, mut_env));
+    SV_ASSIGN_OR_RETURN(ConstValue hi_cv,
+                        EvalElabConst(*r.high, env, pkg_envs, ctx_w, ctx_sg, mut_env));
+    SV_ASSIGN_OR_RETURN(ConstValue lhs_cur,
+                        EvalLhsInContext(lhs, lhs_expr, ctx_w, ctx_sg, env, pkg_envs, mut_env));
+
+    const bool lo_unb = std::holds_alternative<UnboundedConst>(lo_cv);
+    const bool hi_unb = std::holds_alternative<UnboundedConst>(hi_cv);
+    if (lo_unb && hi_unb) {
+      if (has_unknown_logic(lhs_cur)) {
+        saw_unknown = true;
+        continue;
+      }
+      if (const auto* d = std::get_if<double>(&lhs_cur); d != nullptr && std::isnan(*d)) {
+        continue;
+      }
+      return Logic4::FromU64(1u, 1u, false);
+    }
+    if (std::holds_alternative<double>(lhs_cur) || std::holds_alternative<double>(lo_cv) ||
+        std::holds_alternative<double>(hi_cv)) {
+      const bool lhs_unk = has_unknown_logic(lhs_cur);
+      const bool lo_unk = !lo_unb && has_unknown_logic(lo_cv);
+      const bool hi_unk = !hi_unb && has_unknown_logic(hi_cv);
+      const auto xd = ConstValueToDoubleElab(lhs_cur);
+      const auto lo_d = lo_unb ? std::nullopt : ConstValueToDoubleElab(lo_cv);
+      const auto hi_d = hi_unb ? std::nullopt : ConstValueToDoubleElab(hi_cv);
+
+      Bit4 ge = Bit4::kZero;
+      if (lo_unb) {
+        ge = lhs_unk ? Bit4::kX : ((xd.has_value() && std::isnan(*xd)) ? Bit4::kZero : Bit4::kOne);
+      } else if (lhs_unk || lo_unk) {
+        ge = Bit4::kX;
+      } else if (xd.has_value() && lo_d.has_value() && (*xd >= *lo_d)) {
+        ge = Bit4::kOne;
+      }
+
+      Bit4 le = Bit4::kZero;
+      if (hi_unb) {
+        le = lhs_unk ? Bit4::kX : ((xd.has_value() && std::isnan(*xd)) ? Bit4::kZero : Bit4::kOne);
+      } else if (lhs_unk || hi_unk) {
+        le = Bit4::kX;
+      } else if (xd.has_value() && hi_d.has_value() && (*xd <= *hi_d)) {
+        le = Bit4::kOne;
+      }
+
+      if (ge == Bit4::kOne && le == Bit4::kOne) {
+        return Logic4::FromU64(1u, 1u, false);
+      }
+      if (ge != Bit4::kZero && le != Bit4::kZero) {
+        saw_unknown = true;
+      }
+      continue;
+    }
+    if (const auto* ls = std::get_if<std::string>(&lhs_cur);
+        ls != nullptr && (lo_unb || std::holds_alternative<std::string>(lo_cv)) &&
+        (hi_unb || std::holds_alternative<std::string>(hi_cv))) {
+      const bool ge_ok = lo_unb || (*ls >= std::get<std::string>(lo_cv));
+      const bool le_ok = hi_unb || (*ls <= std::get<std::string>(hi_cv));
+      if (ge_ok && le_ok) {
+        return Logic4::FromU64(1u, 1u, false);
+      }
+      continue;
+    }
+    const auto lhs_lv = ConstValueToLogic4(lhs_cur);
+    if (!lhs_lv.has_value()) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "incompatible LHS type in 'inside' range", loc));
+    }
+    std::optional<Logic4> lo_lv;
+    if (!lo_unb) {
+      lo_lv = ConstValueToLogic4(lo_cv);
+      if (!lo_lv.has_value()) {
+        return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                           "incompatible lower bound in 'inside' range", loc));
+      }
+    }
+    std::optional<Logic4> hi_lv;
+    if (!hi_unb) {
+      hi_lv = ConstValueToLogic4(hi_cv);
+      if (!hi_lv.has_value()) {
+        return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                           "incompatible upper bound in 'inside' range", loc));
+      }
+    }
+    const uint32_t eff_w =
+        std::max({ctx_w, lhs_lv->Width(), lo_lv.has_value() ? lo_lv->Width() : 0u,
+                  hi_lv.has_value() ? hi_lv->Width() : 0u});
+    const Logic4 lhs_eff = lhs_lv->Resize(eff_w, ctx_sg);
+    Logic4 ge = Logic4::FromU64(1u, 1u, false);
+    if (lo_lv.has_value()) {
+      ge = EvalConstBinaryLogic(BinaryOp::kGe, lhs_eff, lo_lv->Resize(eff_w, ctx_sg));
+    }
+    Logic4 le = Logic4::FromU64(1u, 1u, false);
+    if (hi_lv.has_value()) {
+      le = EvalConstBinaryLogic(BinaryOp::kLe, lhs_eff, hi_lv->Resize(eff_w, ctx_sg));
+    }
+    const Logic4 in_r = EvalConstBinaryLogic(BinaryOp::kLogAnd, ge, le);
+    if (in_r.IsTrue()) {
+      return Logic4::FromU64(1u, 1u, false);
+    }
+    if (in_r.HasUnknown()) {
+      saw_unknown = true;
+    }
+  }
+  return saw_unknown ? Bit1Const(Bit4::kX) : Logic4::FromU64(1u, 0u, false);
+}
+
+Result<ConstValue> EvalElabInsideExpr(const InsideExpr& node, const ElabScopeEnv& env,
+                                      const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
+                                      SourceLoc loc, ElabScopeEnv* mut_env) {
+  if (node.value == nullptr) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration, "missing LHS in constant 'inside' expression", loc));
+  }
+  SV_ASSIGN_OR_RETURN(ConstValue lhs, EvalElabConst(*node.value, env, pkg_envs, std::nullopt,
+                                                    std::nullopt, mut_env));
+  SV_ASSIGN_OR_RETURN(Logic4 res, EvalElabInsideRanges(lhs, node.ranges, env, pkg_envs, loc,
+                                                       mut_env, node.value.get()));
+  return ConstValue{std::move(res)};
+}
+
+Result<Logic4> EvalElabInsideItem(const ConstValue& lhs, const Expr& item, const ElabScopeEnv& env,
+                                  const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
+                                  SourceLoc loc, ElabScopeEnv* mut_env, const Expr* lhs_expr) {
+  if (const auto* ie = std::get_if<InsideExpr>(&item.node); ie != nullptr && ie->value == nullptr) {
+    return EvalElabInsideRanges(lhs, ie->ranges, env, pkg_envs, loc, mut_env, lhs_expr);
+  }
+  bool saw_unknown = false;
+  SV_ASSIGN_OR_RETURN(const bool hit, EvalSingleInsideItem(lhs, lhs_expr, item, env, pkg_envs,
+                                                           mut_env, saw_unknown));
+  if (hit) {
+    return Logic4::FromU64(1u, 1u, false);
+  }
+  return saw_unknown ? Bit1Const(Bit4::kX) : Logic4::FromU64(1u, 0u, false);
 }
 
 Result<ConstValue> EvalTypedParamElab(
@@ -447,7 +1281,7 @@ Result<ConstValue> EvalTypedParamElab(
     return cv;
   }
   if (param.type.kind == BaseTypeKind::kReal) {
-    if (const auto dv = ConstToDouble(cv); dv.has_value()) {
+    if (const auto dv = ConstToDoubleTwoState(cv); dv.has_value()) {
       return ConstValue{*dv};
     }
   }
@@ -633,8 +1467,8 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                 ConstValue rhs_cv,
                 EvalElabConst(*node.rhs, env, pkg_envs, std::nullopt, std::nullopt, mut_env));
             if (std::holds_alternative<double>(lhs_cv) || std::holds_alternative<double>(rhs_cv)) {
-              const auto la = ConstToDouble(lhs_cv);
-              const auto rb = ConstToDouble(rhs_cv);
+              const auto la = ConstToDoubleTwoState(lhs_cv);
+              const auto rb = ConstToDoubleTwoState(rhs_cv);
               if (la.has_value() && rb.has_value()) {
                 return ConstValue{std::pow(*la, *rb)};
               }
@@ -655,8 +1489,8 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           SV_ASSIGN_OR_RETURN(ConstValue rhs_cv,
                               EvalElabConst(*node.rhs, env, pkg_envs, w, sg, mut_env));
           if (std::holds_alternative<double>(lhs_cv) || std::holds_alternative<double>(rhs_cv)) {
-            const auto la = ConstToDouble(lhs_cv);
-            const auto rb = ConstToDouble(rhs_cv);
+            const auto la = ConstToDoubleTwoState(lhs_cv);
+            const auto rb = ConstToDoubleTwoState(rhs_cv);
             if (la.has_value() && rb.has_value()) {
               switch (node.op) {
                 case BinaryOp::kAdd:
@@ -916,16 +1750,16 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
             }
             if (id->name == "$rtoi" && node.args.size() == 1 && node.args[0] != nullptr) {
               SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*node.args[0], env, pkg_envs));
-              const double dv = ConstToDouble(cv).value_or(0.0);
+              const double dv = ConstToDoubleTwoState(cv).value_or(0.0);
               return ConstValue{Logic4::FromI64(32, static_cast<int64_t>(dv), true)};
             }
             if (id->name == "$itor" && node.args.size() == 1 && node.args[0] != nullptr) {
               SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*node.args[0], env, pkg_envs));
-              return ConstValue{ConstToDouble(cv).value_or(0.0)};
+              return ConstValue{ConstToDoubleTwoState(cv).value_or(0.0)};
             }
             if (id->name == "$realtobits" && node.args.size() == 1 && node.args[0] != nullptr) {
               SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*node.args[0], env, pkg_envs));
-              const double dv = ConstToDouble(cv).value_or(0.0);
+              const double dv = ConstToDoubleTwoState(cv).value_or(0.0);
               return ConstValue{Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false)};
             }
             if (id->name == "$bitstoreal" && node.args.size() == 1 && node.args[0] != nullptr) {
@@ -936,7 +1770,7 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
             if (id->name == "$shortrealtobits" && node.args.size() == 1 &&
                 node.args[0] != nullptr) {
               SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*node.args[0], env, pkg_envs));
-              const auto fv = static_cast<float>(ConstToDouble(cv).value_or(0.0));
+              const auto fv = static_cast<float>(ConstToDoubleTwoState(cv).value_or(0.0));
               return ConstValue{Logic4::FromU64(32, std::bit_cast<uint32_t>(fv), false)};
             }
             if (id->name == "$bitstoshortreal" && node.args.size() == 1 &&
@@ -955,7 +1789,7 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                  id->name == "$exp" || id->name == "$ln" || id->name == "$log10" ||
                  id->name == "$sqrt" || id->name == "$floor" || id->name == "$ceil")) {
               SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*node.args[0], env, pkg_envs));
-              const double x = ConstToDouble(cv).value_or(0.0);
+              const double x = ConstToDoubleTwoState(cv).value_or(0.0);
               double out = 0.0;
               if (id->name == "$sin")
                 out = std::sin(x);
@@ -999,8 +1833,8 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                 (id->name == "$pow" || id->name == "$atan2" || id->name == "$hypot")) {
               SV_ASSIGN_OR_RETURN(ConstValue cv0, EvalElabConst(*node.args[0], env, pkg_envs));
               SV_ASSIGN_OR_RETURN(ConstValue cv1, EvalElabConst(*node.args[1], env, pkg_envs));
-              const double a = ConstToDouble(cv0).value_or(0.0);
-              const double b = ConstToDouble(cv1).value_or(0.0);
+              const double a = ConstToDoubleTwoState(cv0).value_or(0.0);
+              const double b = ConstToDoubleTwoState(cv1).value_or(0.0);
               if (id->name == "$pow")
                 return ConstValue{std::pow(a, b)};
               if (id->name == "$atan2")
@@ -1086,91 +1920,76 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               const ResolvedType rt = InferExprResolvedTypeElab(*node.args[0], env, pkg_envs);
               return ConstValue{FormatResolvedType(rt)};
             }
-            if ((id->name == "$low" || id->name == "$high" || id->name == "$left" ||
-                 id->name == "$right" || id->name == "$size" || id->name == "$dimensions") &&
-                !node.args.empty() && node.args[0] != nullptr) {
+            if (id->name == "$low" || id->name == "$high" || id->name == "$left" ||
+                id->name == "$right" || id->name == "$size" || id->name == "$dimensions" ||
+                id->name == "$unpacked_dimensions" || id->name == "$increment") {
+              const bool is_dim_count =
+                  (id->name == "$dimensions" || id->name == "$unpacked_dimensions");
+              const bool arity_ok = is_dim_count
+                                        ? (node.args.size() == 1u && node.args[0] != nullptr)
+                                        : (node.args.size() >= 1u && node.args.size() <= 2u &&
+                                           node.args[0] != nullptr &&
+                                           (node.args.size() == 1u || node.args[1] != nullptr));
+              if (!arity_ok) {
+                return std::unexpected(
+                    Error::Make(ErrorCode::kElaboration,
+                                sv::Format("invalid argument count ({}) for array query '{}'",
+                                           node.args.size(), id->name),
+                                e.loc));
+              }
+              std::vector<ArrayQueryDim> dims;
+              size_t unpacked_count = 0u;
+              SV_RETURN_IF_ERROR(CollectArrayQueryDims(*node.args[0], env, pkg_envs, mut_env, dims,
+                                                       unpacked_count));
+              if (id->name == "$dimensions") {
+                return ConstValue{Logic4::FromI64(32u, static_cast<int64_t>(dims.size()), true)};
+              }
+              if (id->name == "$unpacked_dimensions") {
+                return ConstValue{Logic4::FromI64(32u, static_cast<int64_t>(unpacked_count), true)};
+              }
               int64_t dim = 1;
-              if (node.args.size() >= 2 && node.args[1] != nullptr) {
-                SV_ASSIGN_OR_RETURN(dim, EvalElabConstI64(*node.args[1], env, pkg_envs));
+              if (node.args.size() == 2u) {
+                SV_ASSIGN_OR_RETURN(ConstValue dim_cv,
+                                    EvalElabConst(*node.args[1], env, pkg_envs, std::nullopt,
+                                                  std::nullopt, mut_env));
+                SV_ASSIGN_OR_RETURN(Logic4 dim_lv,
+                                    ExpectLogicConst(std::move(dim_cv), node.args[1]->loc));
+                if (!dim_lv.IsKnown()) {
+                  return ConstValue{Logic4::AllX(32u, true)};
+                }
+                const auto wide = dim_lv.Resize(64, dim_lv.IsSigned()).ToU64();
+                if (!wide.has_value()) {
+                  return ConstValue{Logic4::AllX(32u, true)};
+                }
+                dim = static_cast<int64_t>(*wide);
               }
-              if (auto agg_res = EvalElabAggregateConst(*node.args[0], env, pkg_envs, nullptr,
-                                                        nullptr, mut_env);
-                  agg_res.has_value() && (agg_res->IsArray() || agg_res->IsAssoc())) {
-                if (id->name == "$dimensions") {
-                  int64_t dims_cnt = 0;
-                  const AggregateConstValue* cur = &(*agg_res);
-                  while (cur != nullptr && (cur->IsArray() || cur->IsAssoc())) {
-                    ++dims_cnt;
-                    if (const auto* arr = cur->AsArray();
-                        arr != nullptr && !arr->elements.empty()) {
-                      cur = &arr->elements.front();
-                    } else if (const auto* assoc = cur->AsAssoc();
-                               assoc != nullptr && !assoc->entries.empty()) {
-                      cur = &assoc->entries.begin()->second;
-                    } else {
-                      break;
-                    }
-                  }
-                  return ConstValue{Logic4::FromI64(32, dims_cnt, true)};
-                }
-                const AggregateConstValue* cur = &(*agg_res);
-                for (int64_t d = 1; d < dim && cur != nullptr; ++d) {
-                  if (const auto* arr = cur->AsArray(); arr != nullptr && !arr->elements.empty()) {
-                    cur = &arr->elements.front();
-                  } else if (const auto* assoc = cur->AsAssoc();
-                             assoc != nullptr && !assoc->entries.empty()) {
-                    cur = &assoc->entries.begin()->second;
-                  } else {
-                    cur = nullptr;
-                  }
-                }
-                if (cur != nullptr) {
-                  if (const auto* arr = cur->AsArray(); arr != nullptr) {
-                    const auto sz = static_cast<int64_t>(arr->elements.size());
-                    const int64_t left = arr->left_bound;
-                    const int64_t right = arr->EffectiveRightBound();
-                    int64_t ans = 0;
-                    if (id->name == "$size") {
-                      ans = sz;
-                    } else if (id->name == "$left") {
-                      ans = left;
-                    } else if (id->name == "$right") {
-                      ans = sz > 0 ? right : 0;
-                    } else if (id->name == "$low") {
-                      ans = sz > 0 ? std::min(left, right) : 0;
-                    } else {
-                      ans = sz > 0 ? std::max(left, right) : 0;
-                    }
-                    return ConstValue{Logic4::FromI64(32, ans, true)};
-                  }
-                  if (const auto* assoc = cur->AsAssoc(); assoc != nullptr) {
-                    const auto sz = static_cast<int64_t>(assoc->entries.size());
-                    const int64_t ans = (id->name == "$size") ? sz : 0;
-                    return ConstValue{Logic4::FromI64(32, ans, true)};
-                  }
-                }
+              if (dim < 1 || static_cast<size_t>(dim) > dims.size()) {
+                return ConstValue{Logic4::AllX(32u, true)};
               }
-              if (const auto* aid = std::get_if<IdentExpr>(&node.args[0]->node); aid != nullptr) {
-                const ElabScopeEnv* lookup = &env;
-                if (!aid->package_scope.empty()) {
-                  if (const auto pit = pkg_envs.find(aid->package_scope); pit != pkg_envs.end()) {
-                    lookup = &pit->second;
-                  }
+              const ArrayQueryDim& d = dims[static_cast<size_t>(dim - 1)];
+              if (d.is_assoc) {
+                if (id->name == "$size") {
+                  return ConstValue{Logic4::FromI64(32u, d.size, true)};
                 }
-                if (const std::vector<ConstValue>* av = lookup->FindArrayParam(aid->name);
-                    av != nullptr) {
-                  const auto sz = static_cast<int64_t>(av->size());
-                  int64_t ans = 0;
-                  if (id->name == "$size") {
-                    ans = sz;
-                  } else if (id->name == "$low" || id->name == "$left") {
-                    ans = 0;
-                  } else {
-                    ans = sz > 0 ? (sz - 1) : 0;
-                  }
-                  return ConstValue{Logic4::FromI64(32, ans, true)};
-                }
+                return ConstValue{Logic4::AllX(32u, true)};
               }
+              int64_t ans = 0;
+              if (id->name == "$size") {
+                ans = d.size;
+              } else if (d.is_variable && d.size == 0) {
+                ans = (id->name == "$left" || id->name == "$low") ? 0 : -1;
+              } else if (id->name == "$left") {
+                ans = d.left;
+              } else if (id->name == "$right") {
+                ans = d.right;
+              } else if (id->name == "$low") {
+                ans = std::min(d.left, d.right);
+              } else if (id->name == "$high") {
+                ans = std::max(d.left, d.right);
+              } else {
+                ans = (d.left >= d.right) ? 1 : -1;
+              }
+              return ConstValue{Logic4::FromI64(32u, ans, true)};
             }
             if (id->name == "$bits" && node.args.size() == 1 && node.args[0] != nullptr) {
               if (const auto* ta = std::get_if<TypeArgExpr>(&node.args[0]->node);
@@ -1192,7 +2011,16 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                     break;
                   }
                   if (const auto tit = cur->typedefs.find(tid->name); tit != cur->typedefs.end()) {
-                    return ConstValue{Logic4::FromU64(32, tit->second.width, true)};
+                    uint64_t total_bits = tit->second.width;
+                    for (const ResolvedUnpackedDim& ud : tit->second.unpacked_dims) {
+                      if ((ud.kind == RangeDim::Kind::kRange || ud.kind == RangeDim::Kind::kSize) &&
+                          ud.count > 0u) {
+                        if (total_bits <= std::numeric_limits<uint64_t>::max() / ud.count) {
+                          total_bits *= ud.count;
+                        }
+                      }
+                    }
+                    return ConstValue{Logic4::FromU64(32, total_bits, true)};
                   }
                   if (const auto pit2 = cur->params.find(tid->name); pit2 != cur->params.end()) {
                     if (const auto* lv = std::get_if<Logic4>(&pit2->second); lv != nullptr) {
@@ -1239,7 +2067,7 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           if (node.target_type == "real" || (node.target_data_type != nullptr &&
                                              node.target_data_type->kind == BaseTypeKind::kReal)) {
             SV_ASSIGN_OR_RETURN(ConstValue inner, EvalElabConst(*node.operand, env, pkg_envs));
-            return ConstValue{ConstToDouble(inner).value_or(0.0)};
+            return ConstValue{ConstToDoubleTwoState(inner).value_or(0.0)};
           }
           std::optional<uint32_t> target_w;
           std::optional<bool> target_sg;
@@ -1331,6 +2159,8 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
             return ConstValue{std::move(out)};
           }
           return inner;
+        } else if constexpr (std::is_same_v<T, InsideExpr>) {
+          return EvalElabInsideExpr(node, env, pkg_envs, e.loc, mut_env);
         } else if constexpr (std::is_same_v<T, AssignExpr>) {
           SV_ASSIGN_OR_RETURN(ConstValue rv,
                               EvalElabConst(*node.rhs, env, pkg_envs, ctx_width, ctx_signed));
@@ -1405,6 +2235,11 @@ Result<ResolvedType> ResolveStructOrUnionElab(
       continue;
     }
     SV_ASSIGN_OR_RETURN(ResolvedType ft, resolve_field(*f.type));
+    if (!ft.unpacked_dims.empty()) {
+      field_udims.back().insert(field_udims.back().end(), ft.unpacked_dims.begin(),
+                                ft.unpacked_dims.end());
+      ft.unpacked_dims.clear();
+    }
     any_four_state = any_four_state || ft.four_state;
     field_types.push_back(std::move(ft));
   }
@@ -1563,11 +2398,12 @@ Result<ResolvedType> ResolveDataTypeElab(
   rt.modport_name = dt.modport_name;
 
   if (dt.is_type_op && dt.type_op_expr != nullptr) {
-    ResolvedType inferred = InferExprResolvedTypeElab(*dt.type_op_expr, env, pkg_envs);
+    InferredExprTypeElab inferred = InferExprTypeWithUnpackedElab(*dt.type_op_expr, env, pkg_envs);
+    inferred.type.unpacked_dims = std::move(inferred.unpacked_dims);
     if (dt.net_kind != NetKind::kNone) {
-      inferred.net_kind = dt.net_kind;
+      inferred.type.net_kind = dt.net_kind;
     }
-    return inferred;
+    return inferred.type;
   }
 
   switch (dt.kind) {
@@ -2489,8 +3325,18 @@ Result<uint32_t> EvalTypeBitWidthElab(
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
   uint32_t base_w = 1;
   if (dt.is_type_op && dt.type_op_expr != nullptr) {
-    const ResolvedType inferred = InferExprResolvedTypeElab(*dt.type_op_expr, env, pkg_envs);
-    return inferred.width;
+    const InferredExprTypeElab inferred =
+        InferExprTypeWithUnpackedElab(*dt.type_op_expr, env, pkg_envs);
+    uint64_t total_bits = inferred.type.width;
+    for (const ResolvedUnpackedDim& ud : inferred.unpacked_dims) {
+      if ((ud.kind == RangeDim::Kind::kRange || ud.kind == RangeDim::Kind::kSize) &&
+          ud.count > 0u) {
+        if (total_bits <= std::numeric_limits<uint32_t>::max() / ud.count) {
+          total_bits *= ud.count;
+        }
+      }
+    }
+    return static_cast<uint32_t>(total_bits);
   }
   switch (dt.kind) {
     case BaseTypeKind::kLogic:
@@ -2557,7 +3403,16 @@ Result<uint32_t> EvalTypeBitWidthElab(
         }
       }
       if (const ResolvedType* tv = lookup->FindTypedef(dt.type_name); tv != nullptr) {
-        base_w = tv->width;
+        uint64_t total_bits = tv->width;
+        for (const ResolvedUnpackedDim& ud : tv->unpacked_dims) {
+          if ((ud.kind == RangeDim::Kind::kRange || ud.kind == RangeDim::Kind::kSize) &&
+              ud.count > 0u) {
+            if (total_bits <= std::numeric_limits<uint32_t>::max() / ud.count) {
+              total_bits *= ud.count;
+            }
+          }
+        }
+        base_w = static_cast<uint32_t>(total_bits);
       } else {
         base_w = 32;
       }
@@ -2856,6 +3711,8 @@ ResolvedType InferExprResolvedTypeElab(
             return *rt;
           }
           return make_vec(1u, false, true);
+        } else if constexpr (std::is_same_v<T, InsideExpr>) {
+          return make_vec(1u, false, true);
         } else {
           return make_vec(32u, true, false);
         }
@@ -2886,21 +3743,101 @@ InferredExprTypeElab InferExprTypeWithUnpackedElab(
     }
     for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
       if (const auto vit = cur->var_types.find(id->name); vit != cur->var_types.end()) {
-        const auto uit = cur->var_unpacked_dims.find(id->name);
+        std::vector<ResolvedUnpackedDim> combined_udims;
+        if (const auto uit = cur->var_unpacked_dims.find(id->name);
+            uit != cur->var_unpacked_dims.end()) {
+          combined_udims = uit->second;
+        }
+        ResolvedType vt = vit->second;
+        if (!vt.unpacked_dims.empty()) {
+          combined_udims.insert(combined_udims.end(), vt.unpacked_dims.begin(),
+                                vt.unpacked_dims.end());
+          vt.unpacked_dims.clear();
+        }
         return InferredExprTypeElab{
-            .type = vit->second,
-            .unpacked_dims = (uit != cur->var_unpacked_dims.end())
-                                 ? uit->second
-                                 : std::vector<ResolvedUnpackedDim>{},
+            .type = std::move(vt),
+            .unpacked_dims = std::move(combined_udims),
         };
+      }
+      if (const auto agit = cur->aggregate_params.find(id->name);
+          agit != cur->aggregate_params.end() &&
+          (agit->second.IsArray() || agit->second.IsAssoc())) {
+        std::vector<ResolvedUnpackedDim> udims;
+        const AggregateConstValue* a_cur = &agit->second;
+        while (a_cur != nullptr && (a_cur->IsArray() || a_cur->IsAssoc())) {
+          if (const auto* arr = a_cur->AsArray(); arr != nullptr) {
+            ResolvedUnpackedDim rd;
+            if (arr->is_queue) {
+              rd.kind = RangeDim::Kind::kQueue;
+            } else if (arr->is_dynamic) {
+              rd.kind = RangeDim::Kind::kDynamic;
+            } else {
+              rd.kind = RangeDim::Kind::kRange;
+            }
+            rd.left = arr->left_bound;
+            rd.right = static_cast<int32_t>(arr->EffectiveRightBound());
+            rd.count = static_cast<uint32_t>(arr->elements.size());
+            udims.push_back(std::move(rd));
+            a_cur = !arr->elements.empty() ? &arr->elements.front() : nullptr;
+          } else if (const auto* assoc = a_cur->AsAssoc(); assoc != nullptr) {
+            ResolvedUnpackedDim rd;
+            rd.kind = RangeDim::Kind::kAssociative;
+            rd.assoc_key_type = assoc->key_type;
+            rd.count = static_cast<uint32_t>(assoc->entries.size());
+            udims.push_back(std::move(rd));
+            a_cur = !assoc->entries.empty() ? &assoc->entries.begin()->second : nullptr;
+          }
+        }
+        ResolvedType elem_rt;
+        if (const auto ptit = cur->param_types.find(id->name); ptit != cur->param_types.end()) {
+          elem_rt = ptit->second;
+        } else if (a_cur != nullptr) {
+          if (const auto* lv = a_cur->AsLogic(); lv != nullptr) {
+            elem_rt = make_vec(lv->Width(), lv->IsSigned(), true);
+          } else if (a_cur->IsString()) {
+            elem_rt.kind = BaseTypeKind::kString;
+            elem_rt.width = 64u;
+            elem_rt.is_packed = false;
+            elem_rt.four_state = false;
+          } else if (a_cur->IsDouble()) {
+            elem_rt.kind = BaseTypeKind::kReal;
+            elem_rt.width = 64u;
+            elem_rt.is_signed = true;
+            elem_rt.is_packed = false;
+            elem_rt.four_state = false;
+          }
+        }
+        return InferredExprTypeElab{.type = std::move(elem_rt), .unpacked_dims = std::move(udims)};
+      }
+      if (const auto ait = cur->array_params.find(id->name); ait != cur->array_params.end()) {
+        std::vector<ResolvedUnpackedDim> udims;
+        const auto cnt = static_cast<uint32_t>(ait->second.size());
+        udims.push_back(ResolvedUnpackedDim{
+            .kind = RangeDim::Kind::kRange,
+            .left = 0,
+            .right = cnt > 0u ? static_cast<int32_t>(cnt) - 1 : -1,
+            .count = cnt,
+            .assoc_key_type = {},
+        });
+        ResolvedType elem_rt;
+        if (const auto ptit = cur->param_types.find(id->name); ptit != cur->param_types.end()) {
+          elem_rt = ptit->second;
+        } else if (!ait->second.empty()) {
+          if (const auto* lv = std::get_if<Logic4>(&ait->second.front()); lv != nullptr) {
+            elem_rt = make_vec(lv->Width(), lv->IsSigned(), true);
+          }
+        }
+        return InferredExprTypeElab{.type = std::move(elem_rt), .unpacked_dims = std::move(udims)};
       }
       if (cur->param_types.contains(id->name) || cur->params.contains(id->name) ||
           cur->enums.contains(id->name) || cur->typedefs.contains(id->name)) {
         break;
       }
     }
-    return InferredExprTypeElab{.type = InferExprResolvedTypeElab(expr, env, pkg_envs),
-                                .unpacked_dims = {}};
+    ResolvedType rt = InferExprResolvedTypeElab(expr, env, pkg_envs);
+    std::vector<ResolvedUnpackedDim> udims = std::move(rt.unpacked_dims);
+    rt.unpacked_dims.clear();
+    return InferredExprTypeElab{.type = std::move(rt), .unpacked_dims = std::move(udims)};
   }
   if (const auto* mem = std::get_if<MemberExpr>(&expr.node); mem != nullptr) {
     if (mem->base != nullptr) {
@@ -3007,8 +3944,10 @@ InferredExprTypeElab InferExprTypeWithUnpackedElab(
     return InferredExprTypeElab{.type = make_vec(1u, false, bt.type.four_state),
                                 .unpacked_dims = {}};
   }
-  return InferredExprTypeElab{.type = InferExprResolvedTypeElab(expr, env, pkg_envs),
-                              .unpacked_dims = {}};
+  ResolvedType rt = InferExprResolvedTypeElab(expr, env, pkg_envs);
+  std::vector<ResolvedUnpackedDim> udims = std::move(rt.unpacked_dims);
+  rt.unpacked_dims.clear();
+  return InferredExprTypeElab{.type = std::move(rt), .unpacked_dims = std::move(udims)};
 }
 
 Result<ResolvedType> ResolveTypeOpElab(
@@ -3029,7 +3968,9 @@ Result<ResolvedType> ResolveTypeOpElab(
         return *tv;
       }
     }
-    return InferExprResolvedTypeElab(*top.expr, env, pkg_envs);
+    InferredExprTypeElab inferred = InferExprTypeWithUnpackedElab(*top.expr, env, pkg_envs);
+    inferred.type.unpacked_dims = std::move(inferred.unpacked_dims);
+    return inferred.type;
   }
   return ResolvedType{};
 }
@@ -3084,6 +4025,17 @@ bool AreTypesMatchingElab(const ResolvedType& a, const ResolvedType& b) noexcept
   for (size_t i = 0; i < a.enum_members.size(); ++i) {
     if (a.enum_members[i].first != b.enum_members[i].first ||
         a.enum_members[i].second != b.enum_members[i].second) {
+      return false;
+    }
+  }
+  if (a.unpacked_dims.size() != b.unpacked_dims.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.unpacked_dims.size(); ++i) {
+    const ResolvedUnpackedDim& da = a.unpacked_dims[i];
+    const ResolvedUnpackedDim& db = b.unpacked_dims[i];
+    if (da.kind != db.kind || da.left != db.left || da.right != db.right || da.count != db.count ||
+        da.assoc_key_type != db.assoc_key_type) {
       return false;
     }
   }

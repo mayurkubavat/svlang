@@ -2078,6 +2078,13 @@ struct UdpData {
   std::vector<UdpTableRow> rows;
 };
 
+/// Marker item preserving the source-order position of a non-ANSI port declaration in a module
+/// body.
+struct NonAnsiPortRef {
+  /// Index into `ModuleDecl::ports`.
+  size_t port_index = 0;
+};
+
 /// Type alias `ModuleItemVariant`.
 using ModuleItemVariant =
     std::variant<ParamDecl, VarDecl, TypedefDecl, ImportDecl, PackageExportDecl, AliasDecl,
@@ -2085,7 +2092,7 @@ using ModuleItemVariant =
                  ProcessDecl, ContinuousAssignDecl, GateInstDecl, ModuleInstDecl, BindDecl,
                  DefparamDecl, GenvarDecl, GenerateIfDecl, GenerateForDecl, ModportDecl,
                  ClockingDecl, ClassDecl, ConstraintDecl, CovergroupDecl, SvaNamedDecl,
-                 ConcurrentAssertDecl, SpecifyBlockDecl>;
+                 ConcurrentAssertDecl, SpecifyBlockDecl, NonAnsiPortRef>;
 
 /// Represents `ModuleItem` (module item).
 struct ModuleItem {
@@ -2110,8 +2117,12 @@ struct ModuleDecl {
   /// Flag indicating whether is nested.
   bool is_nested = false;
   bool is_automatic = false;  ///< True when declared `module/interface/program automatic`.
-  bool is_extern = false;    ///< True for IEEE 1800-2023 §23.2.1 `extern module/interface/program`.
-  bool is_cell = false;      ///< True when declared inside IEEE 1800-2023 §22.10 `` `celldefine ``.
+  bool is_extern = false;  ///< True for IEEE 1800-2023 §23.2.1 `extern module/interface/program`.
+  bool is_cell = false;    ///< True when declared inside IEEE 1800-2023 §22.10 `` `celldefine ``.
+  /// True when any non-ANSI port declaration (`input`/`output`/`inout`/`ref`) appears in the body.
+  bool has_non_ansi_ports = false;
+  /// True when the header included a `#(...)` parameter port list (even if empty `#()`).
+  bool has_param_port_list = false;
   std::string library_name;  ///< Optional IEEE 1800-2023 §33 logical library name (empty = "work").
   /// Resolved IEEE 1800-2023 §3.14.2 / §22.7 timescale (`timeunit`/`timeprecision` or `` `timescale
   /// ``).

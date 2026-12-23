@@ -129,6 +129,7 @@ class Elaborator {
       if (auto st = CollectPackageSymbols(upf_pkg); st.has_value()) {
         if (const auto pit = pkg_envs_.find(upf_pkg.name); pit != pkg_envs_.end()) {
           design.package_params.insert_or_assign(upf_pkg.name, pit->second.params);
+          design.package_param_types.insert_or_assign(upf_pkg.name, pit->second.param_types);
           design.package_enums.insert_or_assign(upf_pkg.name, pit->second.enums);
           design.package_typedefs.insert_or_assign(upf_pkg.name, pit->second.typedefs);
         }
@@ -144,6 +145,7 @@ class Elaborator {
         RecordElabError(DiagnosticCode::kElabGeneral, st.error());
       } else if (const auto pit = pkg_envs_.find(pkg.name); pit != pkg_envs_.end()) {
         design.package_params.insert_or_assign(pkg.name, pit->second.params);
+        design.package_param_types.insert_or_assign(pkg.name, pit->second.param_types);
         std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> pkg_aggs;
         pkg_aggs.reserve(pit->second.aggregate_params.size());
         for (const auto& [k, v] : pit->second.aggregate_params) {
@@ -164,6 +166,12 @@ class Elaborator {
           }
           RecordElabError(DiagnosticCode::kElabGeneral, rt.error());
         } else {
+          if (auto ust = ResolveTypedefUnpackedDims(*td, unit_scope_, *rt); !ust.has_value()) {
+            if (!Recovering()) {
+              return std::unexpected(std::move(ust).error());
+            }
+            RecordElabError(DiagnosticCode::kElabConstExpr, ust.error());
+          }
           if (td->is_nettype) {
             rt->is_user_nettype = true;
             rt->user_nettype_name = td->name;
@@ -171,9 +179,11 @@ class Elaborator {
             rt->nettype_resolve_fn = td->nettype_resolve_fn;
             rt->nettype_resolve_pkg = td->nettype_resolve_pkg;
           }
-          for (const auto& [ename, eval] : rt->enum_members) {
-            unit_scope_.enums.insert_or_assign(ename, eval);
-            design.unit_enums.insert_or_assign(ename, eval);
+          if (td->type.kind == BaseTypeKind::kEnum) {
+            for (const auto& [ename, eval] : rt->enum_members) {
+              unit_scope_.enums.insert_or_assign(ename, eval);
+              design.unit_enums.insert_or_assign(ename, eval);
+            }
           }
           unit_scope_.typedefs.insert_or_assign(td->name, std::move(*rt));
         }
@@ -231,6 +241,7 @@ class Elaborator {
       for (const ModuleItem& item : file_items) {
         if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {
           if (auto rt = ResolveType(td->type, iso_env); rt.has_value()) {
+            (void)ResolveTypedefUnpackedDims(*td, iso_env, *rt);
             if (td->is_nettype) {
               rt->is_user_nettype = true;
               rt->user_nettype_name = td->name;
@@ -238,8 +249,10 @@ class Elaborator {
               rt->nettype_resolve_fn = td->nettype_resolve_fn;
               rt->nettype_resolve_pkg = td->nettype_resolve_pkg;
             }
-            for (const auto& [ename, eval] : rt->enum_members) {
-              iso_env.enums.insert_or_assign(ename, eval);
+            if (td->type.kind == BaseTypeKind::kEnum) {
+              for (const auto& [ename, eval] : rt->enum_members) {
+                iso_env.enums.insert_or_assign(ename, eval);
+              }
             }
             iso_env.typedefs.insert_or_assign(td->name, std::move(*rt));
           }
@@ -767,6 +780,7 @@ class Elaborator {
         }
       } else if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {
         SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(td->type, internal_env));
+        SV_RETURN_IF_ERROR(ResolveTypedefUnpackedDims(*td, internal_env, rt));
         if (td->is_nettype) {
           rt.is_user_nettype = true;
           rt.user_nettype_name = td->name;
@@ -776,8 +790,10 @@ class Elaborator {
               td->nettype_resolve_pkg.empty() ? pkg.name : td->nettype_resolve_pkg;
         }
         if (td->type.kind == BaseTypeKind::kEnum) {
-          SV_RETURN_IF_ERROR(RegisterEnumConstants(td->type, rt.width, internal_env));
-          SV_RETURN_IF_ERROR(RegisterEnumConstants(td->type, rt.width, export_env));
+          for (const auto& [ename, eval] : rt.enum_members) {
+            internal_env.enums.insert_or_assign(ename, eval);
+            export_env.enums.insert_or_assign(ename, eval);
+          }
         }
         internal_env.typedefs.insert_or_assign(td->name, rt);
         export_env.typedefs.insert_or_assign(td->name, std::move(rt));
@@ -900,14 +916,6 @@ class Elaborator {
       }
     }
     return out;
-  }
-
-  Status RegisterEnumConstants(const DataType& dt, uint32_t width, ScopeEnv& env) {
-    SV_ASSIGN_OR_RETURN(auto members, ExpandEnumMembers(dt, width, dt.is_signed, env));
-    for (auto& [mname, mval] : members) {
-      env.enums.insert_or_assign(std::move(mname), std::move(mval));
-    }
-    return OkStatus();
   }
 
   Result<ElaboratedInstance> ElaborateModule(
@@ -1122,14 +1130,24 @@ class Elaborator {
       if (p.is_type_param) {
         if (type_overrides != nullptr) {
           if (const auto tit = type_overrides->find(p.name); tit != type_overrides->end()) {
-            SV_RETURN_IF_ERROR(ValidateTypeParamRestriction(p, tit->second, p.loc));
+            if (auto vst = ValidateTypeParamRestriction(p, tit->second, p.loc); !vst.has_value()) {
+              if (!Recovering()) {
+                return std::unexpected(std::move(vst).error());
+              }
+              RecordElabError(DiagnosticCode::kElabGeneral, vst.error());
+            }
             env.typedefs.insert_or_assign(p.name, tit->second);
             continue;
           }
         }
         SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(p.type, env));
         if (p.has_default_type) {
-          SV_RETURN_IF_ERROR(ValidateTypeParamRestriction(p, rt, p.loc));
+          if (auto vst = ValidateTypeParamRestriction(p, rt, p.loc); !vst.has_value()) {
+            if (!Recovering()) {
+              return std::unexpected(std::move(vst).error());
+            }
+            RecordElabError(DiagnosticCode::kElabGeneral, vst.error());
+          }
         }
         env.typedefs.insert_or_assign(p.name, std::move(rt));
         continue;
@@ -1138,6 +1156,7 @@ class Elaborator {
         if (const auto agit = aggregate_overrides->find(p.name);
             agit != aggregate_overrides->end() && agit->second != nullptr) {
           if (auto ert = ResolveType(p.type, env); ert.has_value()) {
+            ert->unpacked_dims.clear();
             env.param_types.insert_or_assign(p.name, std::move(*ert));
           }
           env.aggregate_params.insert_or_assign(p.name, *agit->second);
@@ -1152,6 +1171,7 @@ class Elaborator {
       if (array_overrides != nullptr) {
         if (const auto aoit = array_overrides->find(p.name); aoit != array_overrides->end()) {
           if (auto ert = ResolveType(p.type, env); ert.has_value()) {
+            ert->unpacked_dims.clear();
             env.param_types.insert_or_assign(p.name, std::move(*ert));
           }
           env.array_params.insert_or_assign(p.name, aoit->second);
@@ -1180,79 +1200,35 @@ class Elaborator {
       }
     }
 
-    // 2b. Pre-bind non-ANSI module-body `parameter`/`localparam` declarations before port
-    // resolution so non-ANSI port widths (e.g. `module m (a); parameter W = 8; input [W-1:0] a;`)
-    // observe both default values and `#(...)` / `-G` parameter overrides.
-    if (mod.params.empty()) {
-      for (const ModuleItem& item : mod.items) {
-        const auto* bp = std::get_if<ParamDecl>(&item.node);
-        if (bp == nullptr) {
-          continue;
-        }
-        if (bp->is_type_param) {
-          if (!bp->is_localparam && type_overrides != nullptr) {
-            if (const auto tit = type_overrides->find(bp->name); tit != type_overrides->end()) {
-              SV_RETURN_IF_ERROR(ValidateTypeParamRestriction(*bp, tit->second, bp->loc));
-              env.typedefs.insert_or_assign(bp->name, tit->second);
-              continue;
-            }
-          }
-          if (auto rt = ResolveType(bp->type, env); rt.has_value()) {
-            if (bp->has_default_type) {
-              SV_RETURN_IF_ERROR(ValidateTypeParamRestriction(*bp, *rt, bp->loc));
-            }
-            env.typedefs.insert_or_assign(bp->name, std::move(*rt));
-          }
-          continue;
-        }
-        if (!bp->is_localparam && aggregate_overrides != nullptr) {
-          if (const auto agit = aggregate_overrides->find(bp->name);
-              agit != aggregate_overrides->end() && agit->second != nullptr) {
-            if (auto ert = ResolveType(bp->type, env); ert.has_value()) {
-              env.param_types.insert_or_assign(bp->name, std::move(*ert));
-            }
-            env.aggregate_params.insert_or_assign(bp->name, *agit->second);
-            if (array_overrides != nullptr) {
-              if (const auto aoit = array_overrides->find(bp->name);
-                  aoit != array_overrides->end()) {
-                env.array_params.insert_or_assign(bp->name, aoit->second);
-              }
-            }
-            continue;
-          }
-        }
-        if (!bp->is_localparam && array_overrides != nullptr) {
-          if (const auto aoit = array_overrides->find(bp->name); aoit != array_overrides->end()) {
-            if (auto ert = ResolveType(bp->type, env); ert.has_value()) {
-              env.param_types.insert_or_assign(bp->name, std::move(*ert));
-            }
-            env.array_params.insert_or_assign(bp->name, aoit->second);
-            continue;
-          }
-        }
-        if (!bp->is_localparam) {
-          if (const auto oit = overrides.find(bp->name); oit != overrides.end()) {
-            env.params.insert_or_assign(bp->name,
-                                        CastParamOverrideToDeclaredType(*bp, oit->second, env));
-            continue;
-          }
-        }
-        const auto st = detail::BindParamDeclElab(
-            *bp, env, nullptr, pkg_envs_,
-            [this, &env](const DataType& dt) { return ResolveType(dt, env); });
-        (void)st;
-      }
-    }
+    // 2b & 3. Resolve ports.
+    // IEEE 1800-2023 §23.2.2.2: ANSI port headers must NEVER observe body `localparam`/`typedef`/
+    // `enum` declarations (which would otherwise shadow `$unit` or package symbols).
+    // For non-ANSI modules (`mod.has_non_ansi_ports`), run a single source-order pass over
+    // `mod.items` so `ParamDecl`, `TypedefDecl`, and `NonAnsiPortRef` resolve in declaration order
+    // while `out.ports` preserves the header port-list order.
+    const bool allow_body_overrides = !mod.has_param_port_list;
+    std::vector<bool> port_resolved(mod.ports.size(), false);
+    std::vector<std::optional<ElaboratedSignal>> resolved_ports(mod.ports.size());
+    std::unordered_set<const ModuleItem*> prebound_items;
 
-    // 3. Resolve ports.
-    for (const PortDecl& port : mod.ports) {
+    auto resolve_port = [&](size_t pidx) -> Status {
+      if (pidx >= mod.ports.size() || port_resolved[pidx]) {
+        return OkStatus();
+      }
+      const PortDecl& port = mod.ports[pidx];
       auto rt = ResolveType(port.type, env);
       if (!rt.has_value()) {
         if (!Recovering()) {
           return std::unexpected(std::move(rt).error());
         }
         RecordElabError(DiagnosticCode::kElabGeneral, rt.error());
-        continue;
+        port_resolved[pidx] = true;
+        return OkStatus();
+      }
+      if (port.type.kind == BaseTypeKind::kEnum) {
+        for (const auto& [ename, eval] : rt->enum_members) {
+          env.enums.insert_or_assign(ename, eval);
+        }
       }
       std::vector<ResolvedUnpackedDim> udims;
       if (auto ust = ResolveUnpackedDims(port.unpacked_dims, env, udims); !ust.has_value()) {
@@ -1260,6 +1236,10 @@ class Elaborator {
           return std::unexpected(std::move(ust).error());
         }
         RecordElabError(DiagnosticCode::kElabConstExpr, ust.error());
+      }
+      if (!rt->unpacked_dims.empty()) {
+        udims.insert(udims.end(), rt->unpacked_dims.begin(), rt->unpacked_dims.end());
+        rt->unpacked_dims.clear();
       }
       PortDir pdir = port.dir;
       // IEEE 1800-2023 §23.2.2.3: `interface_port_header` does NOT inherit sticky port direction
@@ -1282,7 +1262,7 @@ class Elaborator {
       } else {
         env.var_unpacked_dims.erase(port.name);
       }
-      out.ports.push_back(ElaboratedSignal{
+      resolved_ports[pidx] = ElaboratedSignal{
           .name = port.name,
           .port_dir = pdir,
           .type = std::move(*rt),
@@ -1291,13 +1271,141 @@ class Elaborator {
           .is_static = true,
           .is_untyped = port.is_untyped,
           .loc = port.loc,
-      });
+      };
+      port_resolved[pidx] = true;
+      return OkStatus();
+    };
+
+    if (mod.has_non_ansi_ports) {
+      for (const ModuleItem& item : mod.items) {
+        if (const auto* pref = std::get_if<NonAnsiPortRef>(&item.node); pref != nullptr) {
+          SV_RETURN_IF_ERROR(resolve_port(pref->port_index));
+          continue;
+        }
+        if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {
+          if (auto rt = ResolveType(td->type, env); rt.has_value()) {
+            if (ResolveTypedefUnpackedDims(*td, env, *rt).has_value()) {
+              if (td->is_nettype) {
+                rt->is_user_nettype = true;
+                rt->user_nettype_name = td->name;
+                rt->net_kind = NetKind::kUserDefined;
+                rt->nettype_resolve_fn = td->nettype_resolve_fn;
+                rt->nettype_resolve_pkg = td->nettype_resolve_pkg;
+              }
+              if (td->type.kind == BaseTypeKind::kEnum) {
+                for (const auto& [ename, eval] : rt->enum_members) {
+                  env.enums.insert_or_assign(ename, eval);
+                }
+              }
+              env.typedefs.insert_or_assign(td->name, std::move(*rt));
+              prebound_items.insert(&item);
+            }
+          }
+          continue;
+        }
+        const auto* bp = std::get_if<ParamDecl>(&item.node);
+        if (bp == nullptr) {
+          continue;
+        }
+        // IEEE 1800-2023 §6.20.1: when a module has a `#(...)` parameter port list (even `#()`),
+        // body `parameter` declarations behave as `localparam` and must not absorb overrides.
+        const bool can_override_body_param = allow_body_overrides && !bp->is_localparam;
+        if (bp->is_type_param) {
+          if (can_override_body_param && type_overrides != nullptr) {
+            if (const auto tit = type_overrides->find(bp->name); tit != type_overrides->end()) {
+              if (auto vst = ValidateTypeParamRestriction(*bp, tit->second, bp->loc);
+                  !vst.has_value()) {
+                if (!Recovering()) {
+                  return std::unexpected(std::move(vst).error());
+                }
+                RecordElabError(DiagnosticCode::kElabGeneral, vst.error());
+              }
+              env.typedefs.insert_or_assign(bp->name, tit->second);
+              prebound_items.insert(&item);
+              continue;
+            }
+          }
+          if (auto rt = ResolveType(bp->type, env); rt.has_value()) {
+            if (bp->has_default_type) {
+              if (auto vst = ValidateTypeParamRestriction(*bp, *rt, bp->loc); !vst.has_value()) {
+                if (!Recovering()) {
+                  return std::unexpected(std::move(vst).error());
+                }
+                RecordElabError(DiagnosticCode::kElabGeneral, vst.error());
+              }
+            }
+            env.typedefs.insert_or_assign(bp->name, std::move(*rt));
+            prebound_items.insert(&item);
+          }
+          continue;
+        }
+        if (can_override_body_param && aggregate_overrides != nullptr) {
+          if (const auto agit = aggregate_overrides->find(bp->name);
+              agit != aggregate_overrides->end() && agit->second != nullptr) {
+            if (auto ert = ResolveType(bp->type, env); ert.has_value()) {
+              ert->unpacked_dims.clear();
+              env.param_types.insert_or_assign(bp->name, std::move(*ert));
+            }
+            env.aggregate_params.insert_or_assign(bp->name, *agit->second);
+            if (array_overrides != nullptr) {
+              if (const auto aoit = array_overrides->find(bp->name);
+                  aoit != array_overrides->end()) {
+                env.array_params.insert_or_assign(bp->name, aoit->second);
+              }
+            }
+            prebound_items.insert(&item);
+            continue;
+          }
+        }
+        if (can_override_body_param && array_overrides != nullptr) {
+          if (const auto aoit = array_overrides->find(bp->name); aoit != array_overrides->end()) {
+            if (auto ert = ResolveType(bp->type, env); ert.has_value()) {
+              ert->unpacked_dims.clear();
+              env.param_types.insert_or_assign(bp->name, std::move(*ert));
+            }
+            env.array_params.insert_or_assign(bp->name, aoit->second);
+            prebound_items.insert(&item);
+            continue;
+          }
+        }
+        if (can_override_body_param) {
+          if (const auto oit = overrides.find(bp->name); oit != overrides.end()) {
+            env.params.insert_or_assign(bp->name,
+                                        CastParamOverrideToDeclaredType(*bp, oit->second, env));
+            prebound_items.insert(&item);
+            continue;
+          }
+        }
+        if (const auto st = detail::BindParamDeclElab(
+                *bp, env, nullptr, pkg_envs_,
+                [this, &env](const DataType& dt) { return ResolveType(dt, env); });
+            st.has_value()) {
+          prebound_items.insert(&item);
+        }
+      }
+    }
+
+    for (size_t i = 0; i < mod.ports.size(); ++i) {
+      if (!port_resolved[i]) {
+        SV_RETURN_IF_ERROR(resolve_port(i));
+      }
+    }
+    out.ports.reserve(mod.ports.size());
+    for (std::optional<ElaboratedSignal>& rp : resolved_ports) {
+      if (rp.has_value()) {
+        out.ports.push_back(std::move(*rp));
+      }
     }
 
     // 4. Process module body items (including generate expansion).
-    SV_RETURN_IF_ERROR(ElaborateBodyItems(mod.items, env, out, "", nullptr,
-                                          /*skip_imports=*/true, &overrides, array_overrides,
-                                          type_overrides, aggregate_overrides));
+    // IEEE 1800-2023 §6.20.1 / §6.20.4: body `parameter` declarations only accept overrides
+    // when the module has no `#(...)` parameter port list; otherwise they act as `localparam`.
+    SV_RETURN_IF_ERROR(ElaborateBodyItems(mod.items, env, out, "", nullptr, /*skip_imports=*/true,
+                                          allow_body_overrides ? &overrides : nullptr,
+                                          allow_body_overrides ? array_overrides : nullptr,
+                                          allow_body_overrides ? type_overrides : nullptr,
+                                          allow_body_overrides ? aggregate_overrides : nullptr,
+                                          prebound_items.empty() ? nullptr : &prebound_items));
     SV_RETURN_IF_ERROR(ElaborateSpecifyTimingChecks(out, env));
     SV_RETURN_IF_ERROR(detail::NormalizeProgramAndCheckerBody(mod, out));
 
@@ -1480,9 +1588,13 @@ class Elaborator {
           nullptr,
       const std::unordered_map<std::string, ResolvedType>* body_type_overrides = nullptr,
       const std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>*
-          body_aggregate_overrides = nullptr) {
+          body_aggregate_overrides = nullptr,
+      const std::unordered_set<const ModuleItem*>* skip_items = nullptr) {
     uint32_t gen_construct_num = 0;
     for (const ModuleItem& item : items) {
+      if (skip_items != nullptr && skip_items->contains(&item)) {
+        continue;
+      }
       auto item_st = std::visit(
           [&](const auto& node) -> Status {
             using T = std::decay_t<decltype(node)>;
@@ -1491,6 +1603,8 @@ class Elaborator {
                 return OkStatus();
               }
               return ApplyImport(node, env);
+            } else if constexpr (std::is_same_v<T, NonAnsiPortRef>) {
+              return OkStatus();
             } else if constexpr (std::is_same_v<T, ParamDecl>) {
               if (!node.is_localparam && gen_ctx == nullptr) {
                 if (node.is_type_param && body_type_overrides != nullptr) {
@@ -1505,6 +1619,7 @@ class Elaborator {
                   if (const auto agit = body_aggregate_overrides->find(node.name);
                       agit != body_aggregate_overrides->end() && agit->second != nullptr) {
                     if (auto ert = ResolveType(node.type, env); ert.has_value()) {
+                      ert->unpacked_dims.clear();
                       env.param_types.insert_or_assign(node.name, std::move(*ert));
                     }
                     env.aggregate_params.insert_or_assign(node.name, *agit->second);
@@ -1521,6 +1636,7 @@ class Elaborator {
                   if (const auto aoit = body_array_overrides->find(node.name);
                       aoit != body_array_overrides->end()) {
                     if (auto ert = ResolveType(node.type, env); ert.has_value()) {
+                      ert->unpacked_dims.clear();
                       env.param_types.insert_or_assign(node.name, std::move(*ert));
                     }
                     env.array_params.insert_or_assign(node.name, aoit->second);
@@ -1541,6 +1657,7 @@ class Elaborator {
                   [this, &env](const DataType& dt) { return ResolveType(dt, env); });
             } else if constexpr (std::is_same_v<T, TypedefDecl>) {
               SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(node.type, env));
+              SV_RETURN_IF_ERROR(ResolveTypedefUnpackedDims(node, env, rt));
               if (node.is_nettype) {
                 rt.is_user_nettype = true;
                 rt.user_nettype_name = node.name;
@@ -1549,17 +1666,25 @@ class Elaborator {
                 rt.nettype_resolve_pkg = node.nettype_resolve_pkg;
               }
               if (node.type.kind == BaseTypeKind::kEnum) {
-                SV_RETURN_IF_ERROR(RegisterEnumConstants(node.type, rt.width, env));
+                for (const auto& [ename, eval] : rt.enum_members) {
+                  env.enums.insert_or_assign(ename, eval);
+                }
               }
               env.typedefs.insert_or_assign(node.name, std::move(rt));
               return OkStatus();
             } else if constexpr (std::is_same_v<T, VarDecl>) {
               SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(node.type, env));
               if (node.type.kind == BaseTypeKind::kEnum) {
-                SV_RETURN_IF_ERROR(RegisterEnumConstants(node.type, rt.width, env));
+                for (const auto& [ename, eval] : rt.enum_members) {
+                  env.enums.insert_or_assign(ename, eval);
+                }
               }
               std::vector<ResolvedUnpackedDim> udims;
               SV_RETURN_IF_ERROR(ResolveUnpackedDims(node.unpacked_dims, env, udims));
+              if (!rt.unpacked_dims.empty()) {
+                udims.insert(udims.end(), rt.unpacked_dims.begin(), rt.unpacked_dims.end());
+                rt.unpacked_dims.clear();
+              }
               const std::string sname =
                   gen_prefix.empty() ? node.name : (gen_prefix + "." + node.name);
               env.var_types.insert_or_assign(node.name, rt);
@@ -1630,6 +1755,9 @@ class Elaborator {
                 for (const auto& [k, v] : cur->params) {
                   ab.bind_params.try_emplace(k, v);
                 }
+                for (const auto& [k, v] : cur->param_types) {
+                  ab.bind_param_types.try_emplace(k, v);
+                }
               }
               out.active_binds.push_back(std::move(ab));
               return OkStatus();
@@ -1695,6 +1823,7 @@ class Elaborator {
                   sub_ctx->params = gen_ctx->params;
                   sub_ctx->array_params = gen_ctx->array_params;
                   sub_ctx->aggregate_params = gen_ctx->aggregate_params;
+                  sub_ctx->param_types = gen_ctx->param_types;
                 }
                 return ElaborateBodyItems(node.then_items, env, out, sub, sub_ctx);
               }
@@ -1709,6 +1838,7 @@ class Elaborator {
                   sub_ctx->params = gen_ctx->params;
                   sub_ctx->array_params = gen_ctx->array_params;
                   sub_ctx->aggregate_params = gen_ctx->aggregate_params;
+                  sub_ctx->param_types = gen_ctx->param_types;
                 }
                 return ElaborateBodyItems(node.else_items, env, out, sub, sub_ctx);
               }
@@ -1742,6 +1872,7 @@ class Elaborator {
                   iter_gen_ctx->params = gen_ctx->params;
                   iter_gen_ctx->array_params = gen_ctx->array_params;
                   iter_gen_ctx->aggregate_params = gen_ctx->aggregate_params;
+                  iter_gen_ctx->param_types = gen_ctx->param_types;
                 }
                 iter_gen_ctx->params.insert_or_assign(node.var_name, genvar_val);
                 SV_RETURN_IF_ERROR(
@@ -1869,8 +2000,9 @@ class Elaborator {
                   }
                 }
               }
-              // IEEE 1800-2023 §23.10.2: Validate named parameter overrides against header and
-              // body `parameter` declarations on `child_mod`.
+              // IEEE 1800-2023 §6.20.1 & §23.10.2: Validate named parameter overrides against
+              // header `parameter` ports, or body `parameter` declarations only when `child_mod`
+              // has no `#(...)` parameter port list.
               std::unordered_set<std::string_view> valid_params;
               std::vector<std::string_view> param_names;
               for (const ParamDecl& p : child_mod.params) {
@@ -1879,11 +2011,13 @@ class Elaborator {
                   param_names.push_back(p.name);
                 }
               }
-              for (const ModuleItem& ci : child_mod.items) {
-                if (const auto* bp = std::get_if<ParamDecl>(&ci.node);
-                    bp != nullptr && !bp->is_localparam) {
-                  if (valid_params.insert(bp->name).second) {
-                    param_names.push_back(bp->name);
+              if (!child_mod.has_param_port_list) {
+                for (const ModuleItem& ci : child_mod.items) {
+                  if (const auto* bp = std::get_if<ParamDecl>(&ci.node);
+                      bp != nullptr && !bp->is_localparam) {
+                    if (valid_params.insert(bp->name).second) {
+                      param_names.push_back(bp->name);
+                    }
                   }
                 }
               }
@@ -1898,10 +2032,12 @@ class Elaborator {
                     return &cp;
                   }
                 }
-                for (const ModuleItem& ci : child_mod.items) {
-                  if (const auto* bp = std::get_if<ParamDecl>(&ci.node);
-                      bp != nullptr && !bp->is_localparam && bp->name == pname) {
-                    return bp;
+                if (!child_mod.has_param_port_list) {
+                  for (const ModuleItem& ci : child_mod.items) {
+                    if (const auto* bp = std::get_if<ParamDecl>(&ci.node);
+                        bp != nullptr && !bp->is_localparam && bp->name == pname) {
+                      return bp;
+                    }
                   }
                 }
                 return nullptr;
@@ -1920,6 +2056,21 @@ class Elaborator {
                     RecordElabError(DiagnosticCode::kElabUnknownParam, err,
                                     static_cast<uint32_t>(ov.port_name.size()));
                     continue;
+                  }
+                  return std::unexpected(err);
+                }
+                if (!child_mod.is_primitive && !ov.is_wildcard && ov.port_name.empty() &&
+                    i >= param_names.size()) {
+                  const Error err = Error::Make(
+                      ErrorCode::kElaboration,
+                      sv::Format("too many positional parameter overrides on instance '{}' of '{}' "
+                                 "(got {}, expected at most {})",
+                                 node.inst_name, child_mod.name, i + 1u, param_names.size()),
+                      node.loc);
+                  if (Recovering()) {
+                    RecordElabError(DiagnosticCode::kElabUnknownParam, err,
+                                    static_cast<uint32_t>(node.inst_name.size()));
+                    break;
                   }
                   return std::unexpected(err);
                 }
@@ -2002,6 +2153,12 @@ class Elaborator {
                       target_udims = std::move(*cud);
                       expect_aggregate = true;
                     }
+                  }
+                  if (target_rt.has_value() && !target_rt->unpacked_dims.empty()) {
+                    target_udims.insert(target_udims.end(), target_rt->unpacked_dims.begin(),
+                                        target_rt->unpacked_dims.end());
+                    target_rt->unpacked_dims.clear();
+                    expect_aggregate = true;
                   }
                 }
                 if (expect_aggregate || std::holds_alternative<AssignPatternExpr>(ov.expr->node)) {
@@ -2114,11 +2271,13 @@ class Elaborator {
 
   Result<ResolvedType> ResolveType(const DataType& dt, const ScopeEnv& env) {
     if (dt.is_type_op && dt.type_op_expr != nullptr) {
-      ResolvedType inferred = detail::InferExprResolvedTypeElab(*dt.type_op_expr, env, pkg_envs_);
+      detail::InferredExprTypeElab inferred =
+          detail::InferExprTypeWithUnpackedElab(*dt.type_op_expr, env, pkg_envs_);
+      inferred.type.unpacked_dims = std::move(inferred.unpacked_dims);
       if (dt.net_kind != NetKind::kNone) {
-        inferred.net_kind = dt.net_kind;
+        inferred.type.net_kind = dt.net_kind;
       }
-      return inferred;
+      return inferred.type;
     }
     ResolvedType rt;
     rt.kind = dt.kind;
@@ -2231,9 +2390,12 @@ class Elaborator {
           const size_t dot = dt.type_name.find('.');
           const std::string root_name =
               (dot == std::string::npos) ? dt.type_name : dt.type_name.substr(0, dot);
-          if (const ResolvedType* vt = env.FindVarType(root_name); vt != nullptr) {
+          if (const auto [vt, vud] = env.FindVarTypeAndUnpackedDims(root_name); vt != nullptr) {
             if (dot == std::string::npos) {
               rt = *vt;
+              if (vud != nullptr && !vud->empty()) {
+                rt.unpacked_dims = *vud;
+              }
               rt.net_kind = dt.net_kind;
               rt.drive_strength = dt.drive_strength;
               rt.charge_strength = dt.charge_strength;
@@ -2278,6 +2440,7 @@ class Elaborator {
                 rt.four_state = matched->four_state;
                 rt.packed_elem_width = matched->packed_elem_width;
                 rt.struct_fields = matched->sub_fields;
+                rt.unpacked_dims = matched->unpacked_dims;
               } else {
                 rt.width = 64;
                 rt.four_state = false;
@@ -2417,6 +2580,7 @@ class Elaborator {
             for (const std::unique_ptr<TypedefDecl>& td : node.local_typedefs) {
               if (td != nullptr) {
                 if (auto rt = ResolveType(td->type, local_env); rt.has_value()) {
+                  (void)ResolveTypedefUnpackedDims(*td, local_env, *rt);
                   local_env.typedefs.insert_or_assign(td->name, std::move(*rt));
                 }
               }
@@ -2459,6 +2623,17 @@ class Elaborator {
           }
         },
         s.node);
+  }
+
+  Status ResolveTypedefUnpackedDims(const TypedefDecl& td, const ScopeEnv& env, ResolvedType& rt) {
+    if (td.unpacked_dims.empty()) {
+      return OkStatus();
+    }
+    std::vector<ResolvedUnpackedDim> td_udims;
+    SV_RETURN_IF_ERROR(ResolveUnpackedDims(td.unpacked_dims, env, td_udims));
+    td_udims.insert(td_udims.end(), rt.unpacked_dims.begin(), rt.unpacked_dims.end());
+    rt.unpacked_dims = std::move(td_udims);
+    return OkStatus();
   }
 
   Status ResolveUnpackedDims(const std::vector<RangeDim>& dims, const ScopeEnv& env,
@@ -3860,7 +4035,10 @@ class Elaborator {
       if (rt->kind == BaseTypeKind::kReal) {
         return cast_to_real();
       }
-      if (!rt->struct_fields.empty() || rt->packed_elem_width > 0u) {
+      if (!param.type.packed_dims.empty() || !rt->packed_dims.empty() ||
+          !rt->struct_fields.empty() || rt->packed_elem_width > 0u ||
+          rt->kind == BaseTypeKind::kEnum || rt->kind == BaseTypeKind::kNamed ||
+          !rt->unpacked_dims.empty()) {
         env.param_types.insert_or_assign(param.name, *rt);
       }
       if (rt->is_packed && rt->width > 0u) {

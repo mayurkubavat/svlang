@@ -78,11 +78,9 @@ AggregateConstValue CoerceScalarAggregate(AggregateConstValue val, const Resolve
   }
   if (rt->kind == BaseTypeKind::kReal) {
     if (const auto* lv = val.AsLogic(); lv != nullptr && lv->IsKnown()) {
-      if (lv->IsSigned()) {
-        const auto wide = lv->Resize(64, true).ToU64().value_or(0);
-        return AggregateConstValue::MakeDouble(static_cast<double>(static_cast<int64_t>(wide)));
+      if (const auto dv = ConstValueToDoubleElab(ConstValue{*lv}); dv.has_value()) {
+        return AggregateConstValue::MakeDouble(*dv);
       }
-      return AggregateConstValue::MakeDouble(static_cast<double>(lv->ToU64().value_or(0)));
     }
     return val;
   }
@@ -347,6 +345,60 @@ Result<int64_t> EvalConstCondI64(const Expr& e, ConstExecState& st) {
       Error::Make(ErrorCode::kElaboration, "expected integer constant condition", e.loc));
 }
 
+bool MatchConstCasePattern(CaseKind kind, const ConstValue& sel, const ConstValue& pat) {
+  if (const auto* ss = std::get_if<std::string>(&sel); ss != nullptr) {
+    if (const auto* ps = std::get_if<std::string>(&pat); ps != nullptr) {
+      return *ss == *ps;
+    }
+  }
+  if (std::holds_alternative<double>(sel) || std::holds_alternative<double>(pat)) {
+    const auto sd = ConstValueToDoubleElab(sel);
+    const auto pd = ConstValueToDoubleElab(pat);
+    return sd.has_value() && pd.has_value() && (*sd == *pd);
+  }
+  std::optional<Logic4> slv_opt;
+  if (const auto* slv = std::get_if<Logic4>(&sel); slv != nullptr) {
+    slv_opt = *slv;
+  } else if (const auto* ss = std::get_if<std::string>(&sel); ss != nullptr) {
+    slv_opt = PackStringLiteralToLogic4Elab(*ss);
+  }
+  std::optional<Logic4> plv_opt;
+  if (const auto* plv = std::get_if<Logic4>(&pat); plv != nullptr) {
+    plv_opt = *plv;
+  } else if (const auto* ps = std::get_if<std::string>(&pat); ps != nullptr) {
+    plv_opt = PackStringLiteralToLogic4Elab(*ps);
+  }
+  if (!slv_opt.has_value() || !plv_opt.has_value()) {
+    return false;
+  }
+  const Logic4& slv = *slv_opt;
+  const Logic4& plv = *plv_opt;
+  if (kind == CaseKind::kCase) {
+    return EvalConstBinaryLogic(BinaryOp::kCaseEq, slv, plv).IsTrue();
+  }
+  const uint32_t w = std::max(slv.Width(), plv.Width());
+  const bool sg = slv.IsSigned() && plv.IsSigned();
+  const Logic4 sa = slv.Resize(w, sg);
+  const Logic4 sb = plv.Resize(w, sg);
+  for (uint32_t i = 0; i < w; ++i) {
+    const Bit4 ba = sa.Bit(i);
+    const Bit4 bb = sb.Bit(i);
+    if (kind == CaseKind::kCasez) {
+      if (ba == Bit4::kZ || bb == Bit4::kZ) {
+        continue;
+      }
+    } else if (kind == CaseKind::kCasex) {
+      if (ba == Bit4::kX || ba == Bit4::kZ || bb == Bit4::kX || bb == Bit4::kZ) {
+        continue;
+      }
+    }
+    if (ba != bb) {
+      return false;
+    }
+  }
+  return true;
+}
+
 Result<int64_t> ApplyCompoundI64(BinaryOp op, int64_t a, int64_t b) {
   switch (op) {
     case BinaryOp::kAdd:
@@ -385,6 +437,10 @@ Status InitConstLocalVar(const VarDecl& lv, ConstExecState& st) {
   std::vector<ResolvedUnpackedDim> udims;
   if (!lv.unpacked_dims.empty()) {
     SV_ASSIGN_OR_RETURN(udims, ResolveUnpackedDimsElab(lv.unpacked_dims, st.env, st.pkg_envs));
+  }
+  if (has_rt && !rt.unpacked_dims.empty()) {
+    udims.insert(udims.end(), rt.unpacked_dims.begin(), rt.unpacked_dims.end());
+    rt.unpacked_dims.clear();
   }
   const bool is_aggregate =
       !udims.empty() || (has_rt && !rt.is_packed && !rt.struct_fields.empty());
@@ -659,7 +715,62 @@ Status ExecConstStmt(const Stmt& stmt, ConstExecState& st) {
           }
           return OkStatus();
         } else if constexpr (std::is_same_v<T, CaseStmt>) {
-          SV_ASSIGN_OR_RETURN(const int64_t sel, EvalConstCondI64(*node.selector, st));
+          if (node.kind == CaseKind::kCaseInside) {
+            SV_ASSIGN_OR_RETURN(ConstValue sel, EvalElabConst(*node.selector, st.env, st.pkg_envs,
+                                                              std::nullopt, std::nullopt, &st.env));
+            const CaseItem* def_item = nullptr;
+            for (const CaseItem& ci : node.items) {
+              if (ci.is_default) {
+                def_item = &ci;
+                continue;
+              }
+              for (const ExprPtr& pat : ci.patterns) {
+                if (pat == nullptr) {
+                  continue;
+                }
+                SV_ASSIGN_OR_RETURN(
+                    Logic4 m, EvalElabInsideItem(sel, *pat, st.env, st.pkg_envs, pat->loc, &st.env,
+                                                 node.selector.get()));
+                if (m.IsTrue()) {
+                  if (ci.body != nullptr) {
+                    return ExecConstStmt(*ci.body, st);
+                  }
+                  return OkStatus();
+                }
+              }
+            }
+            if (def_item != nullptr && def_item->body != nullptr) {
+              return ExecConstStmt(*def_item->body, st);
+            }
+            return OkStatus();
+          }
+
+          // IEEE 1800-2023 §12.5: determine one common width and signedness across the case
+          // selector and ALL non-default case item expressions.
+          const ConstTypeInfo sel_ti = InferConstType(*node.selector, st.env, st.pkg_envs);
+          uint32_t common_w = sel_ti.width;
+          bool all_signed = sel_ti.is_signed;
+          for (const CaseItem& ci : node.items) {
+            if (ci.is_default) {
+              continue;
+            }
+            for (const ExprPtr& pat : ci.patterns) {
+              if (pat == nullptr) {
+                continue;
+              }
+              const ConstTypeInfo pti = InferConstType(*pat, st.env, st.pkg_envs);
+              common_w = std::max(common_w, pti.width);
+              all_signed = all_signed && pti.is_signed;
+            }
+          }
+
+          SV_ASSIGN_OR_RETURN(ConstValue sel, EvalElabConst(*node.selector, st.env, st.pkg_envs,
+                                                            common_w, all_signed, &st.env));
+          const bool sel_is_real = std::holds_alternative<double>(sel);
+          if (auto* slv = std::get_if<Logic4>(&sel); slv != nullptr) {
+            const uint32_t eff_w = std::max(common_w, slv->Width());
+            *slv = slv->Resize(eff_w, all_signed);
+          }
           const CaseItem* def_item = nullptr;
           for (const CaseItem& ci : node.items) {
             if (ci.is_default) {
@@ -670,8 +781,18 @@ Status ExecConstStmt(const Stmt& stmt, ConstExecState& st) {
               if (pat == nullptr) {
                 continue;
               }
-              SV_ASSIGN_OR_RETURN(const int64_t pv, EvalConstCondI64(*pat, st));
-              if (pv == sel) {
+              SV_ASSIGN_OR_RETURN(ConstValue pv,
+                                  sel_is_real ? EvalElabConst(*pat, st.env, st.pkg_envs,
+                                                              std::nullopt, std::nullopt, &st.env)
+                                              : EvalElabConst(*pat, st.env, st.pkg_envs, common_w,
+                                                              all_signed, &st.env));
+              if (!sel_is_real) {
+                if (auto* plv = std::get_if<Logic4>(&pv); plv != nullptr) {
+                  const uint32_t eff_w = std::max(common_w, plv->Width());
+                  *plv = plv->Resize(eff_w, all_signed);
+                }
+              }
+              if (MatchConstCasePattern(node.kind, sel, pv)) {
                 if (ci.body != nullptr) {
                   return ExecConstStmt(*ci.body, st);
                 }
@@ -1016,6 +1137,11 @@ Result<AggregateConstValue> EvalElabConstFuncCallAggregate(
           ud.has_value()) {
         formal_udims = std::move(*ud);
       }
+    }
+    if (has_formal_rt && !formal_rt.unpacked_dims.empty()) {
+      formal_udims.insert(formal_udims.end(), formal_rt.unpacked_dims.begin(),
+                          formal_rt.unpacked_dims.end());
+      formal_rt.unpacked_dims.clear();
     }
     if (has_formal_rt) {
       st.env.param_types.insert_or_assign(formal.name, formal_rt);
@@ -1901,11 +2027,34 @@ Status BindParamDeclElab(const ParamDecl& p, ElabScopeEnv& env, GenerateContext*
     return OkStatus();
   }
 
-  // Unpacked arrays (1D or multidimensional), queues, dynamic arrays, and associative arrays.
+  auto bind_param_type = [&](const ResolvedType& rt) {
+    env.param_types.insert_or_assign(p.name, rt);
+    if (gen_ctx != nullptr) {
+      gen_ctx->param_types.insert_or_assign(p.name, rt);
+    }
+  };
+
+  std::optional<ResolvedType> resolved_rt;
   if (!p.unpacked_dims.empty()) {
-    SV_ASSIGN_OR_RETURN(ResolvedType elem_rt, resolve_type(p.type));
-    SV_ASSIGN_OR_RETURN(std::vector<ResolvedUnpackedDim> udims,
-                        ResolveUnpackedDimsElab(p.unpacked_dims, env, pkg_envs));
+    SV_ASSIGN_OR_RETURN(ResolvedType rt, resolve_type(p.type));
+    resolved_rt = std::move(rt);
+  } else if (auto r = resolve_type(p.type); r.has_value()) {
+    resolved_rt = std::move(*r);
+  }
+
+  // Unpacked arrays (1D or multidimensional), queues, dynamic arrays, and associative arrays
+  // (including typedef-carried unpacked dimensions such as `typedef logic [7:0] mem_t [0:3];`).
+  if (!p.unpacked_dims.empty() ||
+      (resolved_rt.has_value() && !resolved_rt->unpacked_dims.empty())) {
+    ResolvedType elem_rt = std::move(*resolved_rt);
+    std::vector<ResolvedUnpackedDim> udims;
+    if (!p.unpacked_dims.empty()) {
+      SV_ASSIGN_OR_RETURN(udims, ResolveUnpackedDimsElab(p.unpacked_dims, env, pkg_envs));
+    }
+    if (!elem_rt.unpacked_dims.empty()) {
+      udims.insert(udims.end(), elem_rt.unpacked_dims.begin(), elem_rt.unpacked_dims.end());
+      elem_rt.unpacked_dims.clear();
+    }
     SV_ASSIGN_OR_RETURN(AggregateConstValue agg,
                         EvalElabAggregateConst(*p.default_value, env, pkg_envs, &elem_rt, &udims));
     if (gen_ctx != nullptr) {
@@ -1934,16 +2083,12 @@ Status BindParamDeclElab(const ParamDecl& p, ElabScopeEnv& env, GenerateContext*
         }
       }
     }
-    env.param_types.insert_or_assign(p.name, std::move(elem_rt));
+    bind_param_type(elem_rt);
     env.aggregate_params.insert_or_assign(p.name, std::move(agg));
     return OkStatus();
   }
 
   // Check if parameter type is an unpacked struct or unpacked union (§7.2, §7.3).
-  std::optional<ResolvedType> resolved_rt;
-  if (auto r = resolve_type(p.type); r.has_value()) {
-    resolved_rt = std::move(*r);
-  }
   if (resolved_rt.has_value() && !resolved_rt->is_packed && !resolved_rt->struct_fields.empty()) {
     SV_ASSIGN_OR_RETURN(
         AggregateConstValue agg,
@@ -1952,7 +2097,7 @@ Status BindParamDeclElab(const ParamDecl& p, ElabScopeEnv& env, GenerateContext*
       gen_ctx->aggregate_params.insert_or_assign(p.name,
                                                  std::make_shared<const AggregateConstValue>(agg));
     }
-    env.param_types.insert_or_assign(p.name, std::move(*resolved_rt));
+    bind_param_type(*resolved_rt);
     env.aggregate_params.insert_or_assign(p.name, std::move(agg));
     return OkStatus();
   }
@@ -1972,7 +2117,7 @@ Status BindParamDeclElab(const ParamDecl& p, ElabScopeEnv& env, GenerateContext*
             p.name, std::make_shared<const AggregateConstValue>(*agv));
       }
       if (const ResolvedType* ptv = lookup->FindParamType(id->name); ptv != nullptr) {
-        env.param_types.insert_or_assign(p.name, *ptv);
+        bind_param_type(*ptv);
       }
       env.aggregate_params.insert_or_assign(p.name, *agv);
       return OkStatus();
@@ -1983,7 +2128,7 @@ Status BindParamDeclElab(const ParamDecl& p, ElabScopeEnv& env, GenerateContext*
   if (const auto* pat = std::get_if<AssignPatternExpr>(&p.default_value->node); pat != nullptr) {
     const ResolvedType* rt_ptr = resolved_rt.has_value() ? &(*resolved_rt) : nullptr;
     if (resolved_rt.has_value()) {
-      env.param_types.insert_or_assign(p.name, *resolved_rt);
+      bind_param_type(*resolved_rt);
     }
     SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabAssignPattern(*pat, rt_ptr, env, pkg_envs, p.loc));
     if (gen_ctx != nullptr) {
@@ -1994,8 +2139,11 @@ Status BindParamDeclElab(const ParamDecl& p, ElabScopeEnv& env, GenerateContext*
   }
 
   if (resolved_rt.has_value() &&
-      (!resolved_rt->struct_fields.empty() || resolved_rt->packed_elem_width > 0u)) {
-    env.param_types.insert_or_assign(p.name, *resolved_rt);
+      (!p.type.packed_dims.empty() || !resolved_rt->packed_dims.empty() ||
+       !resolved_rt->struct_fields.empty() || resolved_rt->packed_elem_width > 0u ||
+       resolved_rt->kind == BaseTypeKind::kEnum || resolved_rt->kind == BaseTypeKind::kNamed ||
+       !resolved_rt->unpacked_dims.empty())) {
+    bind_param_type(*resolved_rt);
   }
 
   auto scalar_res = EvalTypedParamElab(p, env, pkg_envs, resolve_type);

@@ -109,6 +109,10 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
             return {.width = parsed->Width(), .is_signed = parsed->IsSigned()};
           }
           return {.width = 32u, .is_signed = true};
+        } else if constexpr (std::is_same_v<T, StringLiteralExpr>) {
+          const uint32_t w =
+              node.value.empty() ? 8u : static_cast<uint32_t>(node.value.size() * 8u);
+          return {.width = w, .is_signed = false};
         } else if constexpr (std::is_same_v<T, IdentExpr>) {
           const ElabScopeEnv* lookup = &env;
           if (!node.package_scope.empty()) {
@@ -406,6 +410,8 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
           return {.width = 32u, .is_signed = false};
         } else if constexpr (std::is_same_v<T, AssignExpr>) {
           return InferConstType(*node.lhs, env, pkg_envs);
+        } else if constexpr (std::is_same_v<T, InsideExpr>) {
+          return {.width = 1u, .is_signed = false};
         } else if constexpr (std::is_same_v<T, CallExpr>) {
           if (const auto* id = std::get_if<IdentExpr>(&node.callee->node);
               id != nullptr && !node.args.empty()) {
@@ -422,7 +428,10 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
               return {.width = 1u, .is_signed = false};
             }
             if (id->name == "$countones" || id->name == "$countbits" || id->name == "$clog2" ||
-                id->name == "$bits") {
+                id->name == "$bits" || id->name == "$low" || id->name == "$high" ||
+                id->name == "$left" || id->name == "$right" || id->name == "$size" ||
+                id->name == "$dimensions" || id->name == "$unpacked_dimensions" ||
+                id->name == "$increment") {
               return {.width = 32u, .is_signed = true};
             }
           }

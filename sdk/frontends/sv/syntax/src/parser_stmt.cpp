@@ -328,11 +328,22 @@ Result<StmtPtr> Parser::ParseStmt() {
             const SpanAnchor rstart = MarkSpan();
             Advance();
             SV_ASSIGN_OR_RETURN(ExprPtr lo, ParseExpr());
-            SV_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':'"));
+            bool tol_pm = false;
+            bool tol_pct = false;
+            if (Match(TokenKind::kPlusColonMinus)) {
+              tol_pm = true;
+            } else if (Match(TokenKind::kPlusColonPct)) {
+              tol_pct = true;
+            } else {
+              SV_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':'"));
+            }
             SV_ASSIGN_OR_RETURN(ExprPtr hi, ParseExpr());
             SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
             InsideExpr ie;
-            ie.ranges.push_back(InsideRange{.low = std::move(lo), .high = std::move(hi)});
+            ie.ranges.push_back(InsideRange{.low = std::move(lo),
+                                            .high = std::move(hi),
+                                            .is_tol_plus_minus = tol_pm,
+                                            .is_tol_plus_pct = tol_pct});
             item.patterns.push_back(MakeExpr(std::move(ie), rstart));
           } else {
             SV_ASSIGN_OR_RETURN(ExprPtr pat, ParseExpr());

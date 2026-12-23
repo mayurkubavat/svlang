@@ -127,6 +127,14 @@ void HashResolvedType(uint64_t& seed, const ResolvedType& rt) noexcept {
     HashMixU64(seed, (static_cast<uint64_t>(static_cast<uint32_t>(hi)) << 32u) |
                          static_cast<uint64_t>(static_cast<uint32_t>(lo)));
   }
+  HashMixU64(seed, static_cast<uint64_t>(rt.unpacked_dims.size()));
+  for (const ResolvedUnpackedDim& d : rt.unpacked_dims) {
+    HashMixU64(seed, static_cast<uint64_t>(d.kind));
+    HashMixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(d.left)));
+    HashMixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(d.right)));
+    HashMixU64(seed, static_cast<uint64_t>(d.count));
+    HashString(seed, d.assoc_key_type);
+  }
   HashString(seed, rt.type_name);
   HashString(seed, rt.modport_name);
   HashMixU64(seed, static_cast<uint64_t>(rt.struct_fields.size()));
@@ -201,10 +209,19 @@ void HashResolvedType(uint64_t& seed, const ResolvedType& rt) noexcept {
       a.nettype_resolve_pkg != b.nettype_resolve_pkg || a.is_union != b.is_union ||
       a.is_tagged_union != b.is_tagged_union || a.tag_width != b.tag_width ||
       a.tag_lsb != b.tag_lsb || a.packed_elem_width != b.packed_elem_width ||
-      a.packed_dims != b.packed_dims || a.type_name != b.type_name ||
-      a.modport_name != b.modport_name || a.struct_fields.size() != b.struct_fields.size() ||
+      a.packed_dims != b.packed_dims || a.unpacked_dims.size() != b.unpacked_dims.size() ||
+      a.type_name != b.type_name || a.modport_name != b.modport_name ||
+      a.struct_fields.size() != b.struct_fields.size() ||
       a.enum_members.size() != b.enum_members.size()) {
     return false;
+  }
+  for (size_t i = 0; i < a.unpacked_dims.size(); ++i) {
+    const ResolvedUnpackedDim& da = a.unpacked_dims[i];
+    const ResolvedUnpackedDim& db = b.unpacked_dims[i];
+    if (da.kind != db.kind || da.left != db.left || da.right != db.right || da.count != db.count ||
+        da.assoc_key_type != db.assoc_key_type) {
+      return false;
+    }
   }
   for (size_t i = 0; i < a.struct_fields.size(); ++i) {
     if (!StructFieldKeyEqual(a.struct_fields[i], b.struct_fields[i])) {

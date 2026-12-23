@@ -240,7 +240,10 @@ Result<ExprPtr> Parser::ParsePrimaryAndPostfix() {
       } else {
         const bool allow_type_arg = [&]() {
           if (const auto* id = std::get_if<IdentExpr>(&call.callee->node); id != nullptr) {
-            return id->name == "$bits" || id->name == "$typename";
+            return id->name == "$bits" || id->name == "$typename" || id->name == "$dimensions" ||
+                   id->name == "$unpacked_dimensions" || id->name == "$left" ||
+                   id->name == "$right" || id->name == "$low" || id->name == "$high" ||
+                   id->name == "$increment" || id->name == "$size";
           }
           return false;
         }();

@@ -599,6 +599,7 @@ Result<ModuleDecl> Parser::ParseModuleDecl() {
     }
     // Optional parameter port list: `#(parameter ...)`
     if (Match(TokenKind::kHash)) {
+      mod.has_param_port_list = true;
       SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
       SV_RETURN_IF_ERROR(ParseParamPortList(mod.params));
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
@@ -705,6 +706,7 @@ Result<ModuleDecl> Parser::ParseExternDesignElem() {
     SV_RETURN_IF_ERROR(ParseImportDecl(mod.items));
   }
   if (Match(TokenKind::kHash)) {
+    mod.has_param_port_list = true;
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
     SV_RETURN_IF_ERROR(ParseParamPortList(mod.params));
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
@@ -890,6 +892,7 @@ Status Parser::ParsePortList(std::vector<PortDecl>& out) {
 }
 
 Status Parser::ParseNonAnsiPortDecl(ModuleDecl& mod) {
+  mod.has_non_ansi_ports = true;
   const PortDir dir = TokenToPortDir(Advance().kind);
   DataType base_type;
   if (IsBuiltinTypeStart(Peek().kind) || CheckIdentKw("wreal") || CheckIdentKw("interconnect") ||
@@ -908,14 +911,17 @@ Status Parser::ParseNonAnsiPortDecl(ModuleDecl& mod) {
     if (Match(TokenKind::kAssign)) {
       SV_ASSIGN_OR_RETURN(init, ParseExpr());
     }
+    size_t idx = 0;
     auto it = std::ranges::find_if(mod.ports, [&](const PortDecl& p) { return p.name == name; });
     if (it != mod.ports.end()) {
+      idx = static_cast<size_t>(std::distance(mod.ports.begin(), it));
       it->dir = dir;
       it->has_explicit_dir = true;
       it->type = CloneDataType(base_type);
       it->unpacked_dims = std::move(unpacked);
       it->default_value = std::move(init);
     } else {
+      idx = mod.ports.size();
       mod.ports.push_back(PortDecl{
           .dir = dir,
           .type = CloneDataType(base_type),
@@ -926,6 +932,7 @@ Status Parser::ParseNonAnsiPortDecl(ModuleDecl& mod) {
           .loc = loc,
       });
     }
+    mod.items.push_back(ModuleItem{.node = NonAnsiPortRef{.port_index = idx}, .loc = loc});
   } while (Match(TokenKind::kComma));
 
   SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));

@@ -150,6 +150,14 @@ void MixResolvedType(uint64_t& seed, const ResolvedType& rt) noexcept {
     MixStr(seed, en);
     MixLogic4(seed, ev);
   }
+  MixU64(seed, rt.unpacked_dims.size());
+  for (const ResolvedUnpackedDim& d : rt.unpacked_dims) {
+    MixU64(seed, static_cast<uint64_t>(d.kind));
+    MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(d.left)));
+    MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(d.right)));
+    MixU64(seed, d.count);
+    MixStr(seed, d.assoc_key_type);
+  }
 }
 
 void MixResolvedSignal(uint64_t& seed, const ElaboratedSignal& sig) noexcept {
@@ -345,6 +353,8 @@ struct AstHasher {
             for (const InsideRange& r : n.ranges) {
               HashExpr(r.low.get());
               HashExpr(r.high.get());
+              MixBool(seed, r.is_tol_plus_minus);
+              MixBool(seed, r.is_tol_plus_pct);
             }
           } else if constexpr (std::is_same_v<T, CallExpr>) {
             HashExpr(n.callee.get());
@@ -657,6 +667,10 @@ struct AstHasher {
             MixStr(seed, n.nettype_resolve_pkg);
             NotePackage(n.nettype_resolve_pkg);
             HashDataType(n.type);
+            MixU64(seed, n.unpacked_dims.size());
+            for (const RangeDim& d : n.unpacked_dims) {
+              HashRangeDim(d);
+            }
           } else if constexpr (std::is_same_v<T, ImportDecl>) {
             MixStr(seed, n.package_name);
             MixStr(seed, n.symbol_name);
@@ -816,6 +830,8 @@ struct AstHasher {
               HashExpr(tc.limit1.get());
               HashExpr(tc.limit2.get());
             }
+          } else if constexpr (std::is_same_v<T, NonAnsiPortRef>) {
+            MixU64(seed, static_cast<uint64_t>(n.port_index));
           }
         },
         item.node);
@@ -830,6 +846,8 @@ struct AstHasher {
     MixBool(seed, m.is_program);
     MixBool(seed, m.is_checker);
     MixBool(seed, m.is_nested);
+    MixBool(seed, m.has_non_ansi_ports);
+    MixBool(seed, m.has_param_port_list);
     MixU64(seed, m.params.size());
     for (const ParamDecl& p : m.params) {
       HashParamDecl(p);

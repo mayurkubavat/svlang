@@ -34,6 +34,7 @@ struct PendingBind {
   std::string resolved_target;
   std::vector<std::string> resolved_instances;
   std::unordered_map<std::string, ConstValue> enclosing_params;
+  std::unordered_map<std::string, ResolvedType> enclosing_param_types;
   std::unordered_map<std::string, ResolvedType> enclosing_typedefs;
   std::unordered_map<std::string, Logic4> enclosing_enums;
   const UnitScopeTables* enclosing_unit_scope = nullptr;
@@ -48,11 +49,16 @@ void CollectInstanceBinds(const ElaboratedInstance& inst, std::vector<PendingBin
       for (const auto& [k, v] : ab.bind_params) {
         merged.insert_or_assign(k, v);
       }
+      std::unordered_map<std::string, ResolvedType> merged_param_types = inst.ParamTypes();
+      for (const auto& [k, v] : ab.bind_param_types) {
+        merged_param_types.insert_or_assign(k, v);
+      }
       out.push_back(PendingBind{.enclosing_path = inst.full_path,
                                 .gen_prefix = ab.gen_prefix,
                                 .resolved_target = ab.resolved_target,
                                 .resolved_instances = ab.resolved_instances,
                                 .enclosing_params = std::move(merged),
+                                .enclosing_param_types = std::move(merged_param_types),
                                 .enclosing_typedefs = inst.Typedefs(),
                                 .enclosing_enums = inst.EnumConstants(),
                                 .enclosing_unit_scope = inst.UnitScope(),
@@ -66,6 +72,7 @@ void CollectInstanceBinds(const ElaboratedInstance& inst, std::vector<PendingBin
                                 .resolved_target = bd->target_scope,
                                 .resolved_instances = bd->target_instances,
                                 .enclosing_params = inst.Params(),
+                                .enclosing_param_types = inst.ParamTypes(),
                                 .enclosing_typedefs = inst.Typedefs(),
                                 .enclosing_enums = inst.EnumConstants(),
                                 .enclosing_unit_scope = inst.UnitScope(),
@@ -805,6 +812,9 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
             for (const auto& [k, v] : pit->second.params) {
               param_env.params.insert_or_assign(k, v);
             }
+            for (const auto& [k, v] : pit->second.param_types) {
+              param_env.param_types.insert_or_assign(k, v);
+            }
             for (const auto& [k, v] : pit->second.typedefs) {
               param_env.typedefs.insert_or_assign(k, v);
             }
@@ -815,6 +825,10 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
             if (const auto it = pit->second.params.find(imp.symbol_name);
                 it != pit->second.params.end()) {
               param_env.params.insert_or_assign(it->first, it->second);
+            }
+            if (const auto it = pit->second.param_types.find(imp.symbol_name);
+                it != pit->second.param_types.end()) {
+              param_env.param_types.insert_or_assign(it->first, it->second);
             }
             if (const auto it = pit->second.typedefs.find(imp.symbol_name);
                 it != pit->second.typedefs.end()) {
@@ -839,6 +853,9 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
         for (const auto& [k, v] : us->params) {
           param_env.params.insert_or_assign(k, v);
         }
+        for (const auto& [k, v] : us->param_types) {
+          param_env.param_types.insert_or_assign(k, v);
+        }
         for (const auto& [k, v] : us->typedefs) {
           param_env.typedefs.insert_or_assign(k, v);
         }
@@ -853,6 +870,9 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
       for (const auto& [k, v] : pb.enclosing_params) {
         param_env.params.insert_or_assign(k, v);
       }
+      for (const auto& [k, v] : pb.enclosing_param_types) {
+        param_env.param_types.insert_or_assign(k, v);
+      }
       for (const auto& [k, v] : pb.enclosing_typedefs) {
         param_env.typedefs.insert_or_assign(k, v);
       }
@@ -862,6 +882,9 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
       for (const auto& [k, v] : target->Params()) {
         param_env.params.insert_or_assign(k, v);
       }
+      for (const auto& [k, v] : target->ParamTypes()) {
+        param_env.param_types.insert_or_assign(k, v);
+      }
       for (const auto& [k, v] : target->Typedefs()) {
         param_env.typedefs.insert_or_assign(k, v);
       }
@@ -870,17 +893,25 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
       }
 
       std::vector<const ParamDecl*> bound_params;
+      std::unordered_set<std::string_view> valid_bound_params;
+      std::vector<std::string_view> bound_param_names;
       bound_params.reserve(bound_mod.params.size());
       for (const ParamDecl& p : bound_mod.params) {
         if (!p.is_localparam) {
           bound_params.push_back(&p);
+          if (valid_bound_params.insert(p.name).second) {
+            bound_param_names.push_back(p.name);
+          }
         }
       }
-      if (bound_params.empty()) {
+      if (!bound_mod.has_param_port_list) {
         for (const ModuleItem& item : bound_mod.items) {
           if (const auto* pd = std::get_if<ParamDecl>(&item.node);
               pd != nullptr && !pd->is_localparam) {
             bound_params.push_back(pd);
+            if (valid_bound_params.insert(pd->name).second) {
+              bound_param_names.push_back(pd->name);
+            }
           }
         }
       }
@@ -890,12 +921,6 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
             return p;
           }
         }
-        for (const ModuleItem& item : bound_mod.items) {
-          if (const auto* pd = std::get_if<ParamDecl>(&item.node);
-              pd != nullptr && !pd->is_localparam && pd->name == pname) {
-            return pd;
-          }
-        }
         return nullptr;
       };
 
@@ -903,6 +928,23 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
       std::unordered_map<std::string, ResolvedType> child_type_overrides;
       for (size_t i = 0; i < bd.inst.param_overrides.size(); ++i) {
         const NamedConn& ov = bd.inst.param_overrides[i];
+        if (!ov.port_name.empty() && !valid_bound_params.contains(ov.port_name)) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kElaboration,
+                          sv::Format("parameter '{}' does not exist in bound module '{}' "
+                                     "(instance '{}')",
+                                     ov.port_name, bound_mod.name, bd.inst.inst_name),
+                          bd.inst.loc)
+                  .WithSuggestions(DidYouMean(ov.port_name, bound_param_names)));
+        }
+        if (!ov.is_wildcard && ov.port_name.empty() && i >= bound_params.size()) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kElaboration,
+              sv::Format("too many positional parameter overrides on bound instance "
+                         "'{}' of '{}' (got {}, expected at most {})",
+                         bd.inst.inst_name, bound_mod.name, i + 1u, bound_params.size()),
+              bd.inst.loc));
+        }
         if (ov.expr == nullptr) {
           continue;
         }

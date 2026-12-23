@@ -1319,6 +1319,8 @@ using namespace sv::syntax;
             out.timing_checks.push_back(std::move(c));
           }
           return out;
+        } else if constexpr (std::is_same_v<T, NonAnsiPortRef>) {
+          return NonAnsiPortRef{.port_index = n.port_index};
         }
       },
       item.node);
@@ -1346,6 +1348,8 @@ using namespace sv::syntax;
   out.is_primitive = mod.is_primitive;
   out.is_nested = mod.is_nested;
   out.is_automatic = mod.is_automatic;
+  out.has_non_ansi_ports = mod.has_non_ansi_ports;
+  out.has_param_port_list = mod.has_param_port_list;
   out.name = mod.name;
   out.params.reserve(mod.params.size());
   for (const ParamDecl& p : mod.params) {

@@ -2636,6 +2636,7 @@ module agg_top;
   localparam int M_DIM1 = $size(MAT, 1);
   localparam int M_DIM2 = $size(MAT, 2);
   localparam int M_DIMS = $dimensions(MAT);
+  localparam int M_UDIMS = $unpacked_dimensions(MAT);
 
   localparam int CUBE [2][2][2] = '{
     '{'{1, 2}, '{3, 4}},
@@ -2816,7 +2817,10 @@ endmodule
   EXPECT_TRUE(get_i64("M12") == 6);
   EXPECT_TRUE(get_i64("M_DIM1") == 2);
   EXPECT_TRUE(get_i64("M_DIM2") == 3);
-  EXPECT_TRUE(get_i64("M_DIMS") == 2);
+  // IEEE 1800-2023 §20.7: `int` has 1 packed dimension [31:0], so `int MAT [0:1][0:2]` has
+  // 3 total dimensions and 2 unpacked dimensions.
+  EXPECT_TRUE(get_i64("M_DIMS") == 3);
+  EXPECT_TRUE(get_i64("M_UDIMS") == 2);
   EXPECT_TRUE(get_i64("C101") == 6);
   EXPECT_TRUE(get_i64("REP3") == 42);
   EXPECT_TRUE(get_i64("REP2_12") == 9);

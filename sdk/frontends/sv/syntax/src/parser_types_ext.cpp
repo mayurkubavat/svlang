@@ -266,13 +266,23 @@ Status Parser::ParseCallArgList(CompactVector<ExprPtr>& args, CompactVector<std:
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
       args.push_back(std::move(aval));
       push_named_slot(std::move(aname));
-    } else if (allow_type_arg && IsBuiltinTypeStart(Peek().kind) && !Peek(1).Is(TokenKind::kTick)) {
-      // Type argument to `$bits(byte)`, `$bits(int)`, `$bits(logic [15:0])`, etc.
+    } else if (allow_type_arg && IsBuiltinTypeStart(Peek().kind)) {
+      // Speculatively parse a type argument (`$bits(byte)`, `$bits(logic [15:0])`, etc.),
+      // falling back to `ParseExpr()` for casts or assignment patterns like
+      // `$size(logic [7:0]'(4'h5))` or `$size(int'{1})`.
+      const size_t saved_pos = pos_;
       const SpanAnchor tstart = MarkSpan();
-      SV_ASSIGN_OR_RETURN(DataType dt, ParseDataType());
-      args.push_back(
-          MakeExpr(TypeArgExpr{.type = std::make_unique<DataType>(std::move(dt))}, tstart));
-      push_unnamed_slot();
+      if (auto dt = ParseDataType();
+          dt.has_value() && (Check(TokenKind::kComma) || Check(TokenKind::kRParen))) {
+        args.push_back(
+            MakeExpr(TypeArgExpr{.type = std::make_unique<DataType>(std::move(*dt))}, tstart));
+        push_unnamed_slot();
+      } else {
+        pos_ = saved_pos;
+        SV_ASSIGN_OR_RETURN(ExprPtr arg, ParseExpr());
+        args.push_back(std::move(arg));
+        push_unnamed_slot();
+      }
     } else {
       SV_ASSIGN_OR_RETURN(ExprPtr arg, ParseExpr());
       args.push_back(std::move(arg));

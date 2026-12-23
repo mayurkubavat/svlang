@@ -138,3 +138,8 @@ add_executable(sv_elab_scale_bits_macro_test elab_scale_bits_macro_test.cpp)
 target_link_libraries(sv_elab_scale_bits_macro_test PRIVATE sv::sema)
 svlang_apply_strict_cxx(sv_elab_scale_bits_macro_test)
 add_test(NAME sv_elab_scale_bits_macro_test COMMAND sv_elab_scale_bits_macro_test)
+
+add_executable(sv_elab_nonansi_query_inside_test elab_nonansi_query_inside_test.cpp)
+target_link_libraries(sv_elab_nonansi_query_inside_test PRIVATE sv::sema)
+svlang_apply_strict_cxx(sv_elab_nonansi_query_inside_test)
+add_test(NAME sv_elab_nonansi_query_inside_test COMMAND sv_elab_nonansi_query_inside_test)

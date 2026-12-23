@@ -76,19 +76,6 @@ using syntax::Timescale;
 using syntax::TimingCheckDecl;
 using syntax::TimingCheckKind;
 
-/// Lexical scope bindings captured for items elaborated inside a `generate` block
-/// (enclosing generate block prefix + active `genvar` / generate-local parameter values).
-struct GenerateContext {
-  /// Prefix.
-  std::string prefix;
-  /// Parameter list or map.
-  std::unordered_map<std::string, ConstValue> params;
-  /// Array params.
-  std::unordered_map<std::string, std::vector<ConstValue>> array_params;
-  /// Aggregate params.
-  std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> aggregate_params;
-};
-
 /// Resolved unpacked dimension (`[left:right]`, dynamic `[]`, queue `[$]`, or associative).
 struct ResolvedUnpackedDim {
   /// Discriminator kind tag.
@@ -180,6 +167,24 @@ struct ResolvedType {
   std::vector<ResolvedStructField> struct_fields;
   /// Enum members.
   std::vector<std::pair<std::string, Logic4>> enum_members;
+  /// Resolved unpacked dimensions attached to a `typedef` of an unpacked array
+  /// (e.g., `typedef logic [7:0] mem_t [0:3];`).
+  std::vector<ResolvedUnpackedDim> unpacked_dims;
+};
+
+/// Lexical scope bindings captured for items elaborated inside a `generate` block
+/// (enclosing generate block prefix + active `genvar` / generate-local parameter values).
+struct GenerateContext {
+  /// Prefix.
+  std::string prefix;
+  /// Parameter list or map.
+  std::unordered_map<std::string, ConstValue> params;
+  /// Array params.
+  std::unordered_map<std::string, std::vector<ConstValue>> array_params;
+  /// Aggregate params.
+  std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> aggregate_params;
+  /// Resolved parameter types declared in this generate scope.
+  std::unordered_map<std::string, ResolvedType> param_types;
 };
 
 /// Resolved compile-time argument for a parameterized class specialization (`Box #(int, 8)`).
@@ -290,6 +295,8 @@ struct ActiveBind {
   std::vector<std::string> resolved_instances;
   /// Bind params.
   std::unordered_map<std::string, ConstValue> bind_params;
+  /// Resolved parameter types captured from enclosing module and generate scopes.
+  std::unordered_map<std::string, ResolvedType> bind_param_types;
 };
 
 /// Resolved port connection metadata on an elaborated child instance (IEEE 1800-2023 §23.3).
@@ -958,6 +965,9 @@ struct ElaboratedDesign {
   std::unordered_map<std::string, const PackageDecl*> packages;
   /// Package params.
   std::unordered_map<std::string, std::unordered_map<std::string, ConstValue>> package_params;
+  /// Package parameter resolved types.
+  std::unordered_map<std::string, std::unordered_map<std::string, ResolvedType>>
+      package_param_types;
   std::unordered_map<std::string,
                      std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>>
       /// Package aggregate params.

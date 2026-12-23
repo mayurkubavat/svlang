@@ -139,6 +139,8 @@ struct PackedSliceRef {
 [[nodiscard]] bool IsUnsizedFillRaw(std::string_view raw, Bit4& out_bit) noexcept;
 [[nodiscard]] Logic4 FillConstBits(uint32_t width, Bit4 bit, bool is_signed = false);
 [[nodiscard]] Logic4 Bit1Const(Bit4 b);
+[[nodiscard]] Logic4 PackStringLiteralToLogic4Elab(std::string_view s);
+[[nodiscard]] std::optional<double> ConstValueToDoubleElab(const ConstValue& cv) noexcept;
 [[nodiscard]] ConstTypeInfo InferConstType(
     const Expr& e, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
@@ -150,6 +152,24 @@ struct PackedSliceRef {
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
     std::optional<uint32_t> ctx_width = std::nullopt, std::optional<bool> ctx_signed = std::nullopt,
     ElabScopeEnv* mut_env = nullptr);
+
+/// Evaluates IEEE 1800-2023 §11.4.13 `lhs inside { ranges... }` matching, returning 1-bit `Logic4`.
+[[nodiscard]] Result<Logic4> EvalElabInsideRanges(
+    const ConstValue& lhs, const std::vector<InsideRange>& ranges, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc,
+    ElabScopeEnv* mut_env = nullptr, const Expr* lhs_expr = nullptr);
+
+/// Evaluates an IEEE 1800-2023 §11.4.13 `InsideExpr` (`value inside { ... }`).
+[[nodiscard]] Result<ConstValue> EvalElabInsideExpr(
+    const InsideExpr& node, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc,
+    ElabScopeEnv* mut_env = nullptr);
+
+/// Matches a single `case (sel) inside` pattern item (`[lo:hi]`, unpacked array, or scalar/wild).
+[[nodiscard]] Result<Logic4> EvalElabInsideItem(
+    const ConstValue& lhs, const Expr& item, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc,
+    ElabScopeEnv* mut_env = nullptr, const Expr* lhs_expr = nullptr);
 
 /// Evaluates an expression to an `AggregateConstValue` (scalar, struct, union, array, queue,
 /// assoc).
