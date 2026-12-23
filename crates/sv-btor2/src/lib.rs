@@ -18,7 +18,7 @@
 //!   └── pending `next` transitions + optional trace `output` section
 //!        │
 //!        ▼
-//! Model { btor2, notes, steps_per_cycle, x_sources, abstraction_inputs }
+//! Model { btor2, notes, steps_per_cycle, x_sources, anyconst_states, abstraction_inputs }
 //! ```
 //!
 //! # Modelling Contract
@@ -28,9 +28,10 @@
 //!   [`Options::clocks`], primary clock inputs are constrained to square waves
 //!   driven by a shared phase counter; computed clocks (gated/divided) are
 //!   sampled every model step via edge-detection states.
-//! - **Latches:** transparent within a step over a held state (`<prefix>_latch_<n>`),
-//!   with asynchronous reset taking priority over latch enable/hold; combinational
-//!   loops through an open latch are rejected with [`Fail::Rejected`].
+//! - **Latches:** transparent within a step over a held state preserving the
+//!   RTL latch symbol name, with asynchronous reset taking priority over latch
+//!   enable/hold; combinational loops through an open latch are rejected with
+//!   [`Fail::Rejected`].
 //! - **Four-state values:** X/Z constant bits and undriven slices become free
 //!   inputs (tracked in [`Model::x_sources`]) unless [`Options::x_is_zero`] is
 //!   set. Explicit 4-state `===`/`!==` and `$isunknown` are rejected with
@@ -134,6 +135,9 @@ pub struct Model {
     pub steps_per_cycle: u32,
     /// Structured manifest of uninitialized states, X-constant inputs, and undriven inputs emitted in [`Self::btor2`].
     pub x_sources: XSourceManifest,
+    /// Deterministic symbolic constant `state` nodes (`(* anyconst *)`, `next(s) == s`, no `init`)
+    /// emitted in [`Self::btor2`], kept separate from genuine uninitialized 4-state RTL flops/latches.
+    pub anyconst_states: Vec<Btor2XSource>,
     /// Free Btor2 `input` nodes corresponding to formal cutpoints, black-box outputs, and memory
     /// abstractions emitted in [`Self::btor2`].
     pub abstraction_inputs: Vec<Btor2AbstractionInput>,
@@ -284,6 +288,7 @@ pub fn write(nl: &Netlist, options: &Options) -> Result<Model, Fail> {
         notes: w.notes,
         steps_per_cycle,
         x_sources: w.x_sources,
+        anyconst_states: w.anyconst_states,
         abstraction_inputs: w.abstraction_inputs,
     })
 }
@@ -291,8 +296,8 @@ pub fn write(nl: &Netlist, options: &Options) -> Result<Model, Fail> {
 /// Longest run of model steps after which the declared clocks' waves may repeat.
 pub const MAX_CLOCK_CYCLE: u64 = 1 << 16;
 
-/// History on a computed clock: the value's node, the gate's, the edge's, and the depth.
-pub(crate) type HistoryKey = (u32, Option<u32>, u32, u32);
+/// History on a computed clock: `(value, gate, edge, depth, zero_init)`.
+pub(crate) type HistoryKey = (u32, Option<u32>, u32, u32, bool);
 
 /// Stateful emitter that translates a [`Netlist`] into Btor2 text.
 pub(crate) struct Writer<'n> {
@@ -306,8 +311,8 @@ pub(crate) struct Writer<'n> {
     /// Btor2 node of each netlist value.
     pub(crate) node: Vec<Option<u32>>,
     pub(crate) width: HashMap<u32, u32>,
-    /// History registers: (value node, gate node, depth) -> state.
-    pub(crate) history: HashMap<(u32, Option<u32>, u32), u32>,
+    /// History registers: `(value node, gate node, depth, zero_init)` -> state.
+    pub(crate) history: HashMap<(u32, Option<u32>, u32, bool), u32>,
     /// `next` lines to write last (sort, state, value).
     pub(crate) pending: Vec<(u32, u32, u32)>,
     /// Btor2 array state of each non-blasted memory: `(state_node, array_sort, index_width)`.
@@ -321,7 +326,7 @@ pub(crate) struct Writer<'n> {
     pub(crate) reads_clocks: bool,
     /// Previous-step state for a node, keyed by `(node_id, zero_init)`.
     pub(crate) before: HashMap<(u32, bool), u32>,
-    /// History on a computed clock: (value, gate, edge, depth) -> `(state, shown)`.
+    /// History on a computed clock: `(value, gate, edge, depth, zero_init)` -> `(state, shown)`.
     pub(crate) history_computed: HashMap<HistoryKey, (u32, u32)>,
     /// Registers on a clock computed in the design (indices into the netlist's states).
     pub(crate) computed: HashSet<usize>,
@@ -331,8 +336,8 @@ pub(crate) struct Writer<'n> {
     pub(crate) clock_before: HashMap<(u32, bool), u32>,
     /// Latches or computed-clock registers currently open (for combinational-loop detection).
     pub(crate) latch_open: HashSet<usize>,
-    /// Latches written so far.
-    pub(crate) latches: u32,
+    /// Lazily allocated 1-bit `<prefix>_init_step` state (`init 1`, `next 0`) for cycle-0 constraints.
+    pub(crate) init_step: Option<u32>,
     pub(crate) names: HashMap<String, u32>,
     /// Free inputs made for X and Z constant bits so far.
     pub(crate) unknowns: u32,
@@ -340,6 +345,8 @@ pub(crate) struct Writer<'n> {
     pub(crate) node_symbols: HashMap<u32, String>,
     /// Structured manifest of emitted X sources.
     pub(crate) x_sources: XSourceManifest,
+    /// Deterministic `(* anyconst *)` symbolic constant states.
+    pub(crate) anyconst_states: Vec<Btor2XSource>,
     /// Emitted formal abstraction cutpoint / black-box inputs.
     pub(crate) abstraction_inputs: Vec<Btor2AbstractionInput>,
 }
@@ -402,11 +409,12 @@ impl<'n> Writer<'n> {
             computed_regs: Vec::new(),
             clock_before: HashMap::new(),
             latch_open: Default::default(),
-            latches: 0,
+            init_step: None,
             names: HashMap::new(),
             unknowns: 0,
             node_symbols: HashMap::new(),
             x_sources: XSourceManifest::default(),
+            anyconst_states: Vec::new(),
             abstraction_inputs: Vec::new(),
         }
     }

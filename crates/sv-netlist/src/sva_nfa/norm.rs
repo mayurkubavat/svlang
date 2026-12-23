@@ -18,7 +18,7 @@ use super::nfa::{AbortSpec, BoolFormula, NfaSeq, SeqNfaBuilder};
 use super::MAX_NFA_STATES;
 
 #[derive(Clone, Debug)]
-pub(super) enum ValFormula {
+pub(crate) enum ValFormula {
     Const(bool),
     Leaf(ValueId),
     Not(Box<ValFormula>),
@@ -26,13 +26,13 @@ pub(super) enum ValFormula {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ValAbortSpec {
+pub(crate) struct ValAbortSpec {
     pub(crate) reject: bool,
     pub(crate) val: ValueId,
 }
 
 impl ValFormula {
-    pub(super) fn from_bool_formula(bf: &BoolFormula, leaves: &[Option<ValueId>]) -> Result<Self, String> {
+    pub(crate) fn from_bool_formula(bf: &BoolFormula, leaves: &[Option<ValueId>]) -> Result<Self, String> {
         let not_lowered = || "an expression that was not lowered".to_string();
         match bf {
             BoolFormula::Const(c) => Ok(Self::Const(*c)),
@@ -48,7 +48,7 @@ impl ValFormula {
         }
     }
 
-    pub(super) fn max_lookback(&self, nl: &Netlist, memo: &mut Lookback) -> u32 {
+    pub(crate) fn max_lookback(&self, nl: &Netlist, memo: &mut Lookback) -> u32 {
         match self {
             Self::Const(_) => 0,
             Self::Leaf(v) => nl.lookback(*v, memo),
@@ -57,7 +57,7 @@ impl ValFormula {
         }
     }
 
-    pub(super) fn emit(&self, nl: &mut Netlist, loc: Loc) -> ValueId {
+    pub(crate) fn emit(&self, nl: &mut Netlist, loc: Loc) -> ValueId {
         match self {
             Self::Const(c) => nl.sva_const(1, u32::from(*c), loc),
             Self::Leaf(v) => {
@@ -79,7 +79,7 @@ impl ValFormula {
 
 /// Negation Normal Form property IR for `sva_nfa`.
 #[derive(Clone, Debug)]
-pub(super) enum NormProp {
+pub(crate) enum NormProp {
     Seq {
         seq: NfaSeq,
         strong: bool,
@@ -127,7 +127,7 @@ pub(super) fn bf_or(a: BoolFormula, b: BoolFormula) -> BoolFormula {
     )))
 }
 
-pub(super) fn as_bool_formula(p: &PropExpr, neg: bool) -> Result<BoolFormula, String> {
+pub(crate) fn as_bool_formula(p: &PropExpr, neg: bool) -> Result<BoolFormula, String> {
     match p {
         PropExpr::Not(inner) => as_bool_formula(inner, !neg),
         PropExpr::Seq(SeqExpr::Bool(e)) | PropExpr::Weak(SeqExpr::Bool(e)) | PropExpr::Strong(SeqExpr::Bool(e)) => {
@@ -192,10 +192,25 @@ pub(super) fn as_bool_formula(p: &PropExpr, neg: bool) -> Result<BoolFormula, St
 fn delay_norm_prop(np: NormProp, range: CycleRange, strong: bool) -> Result<NormProp, String> {
     bounds_checked(&range, "eventually")?;
     match np {
-        NormProp::Seq { seq, strong: inner_strong } => Ok(NormProp::Seq {
-            seq: NfaSeq::Delay { range, lhs: None, rhs: Box::new(seq) },
-            strong: strong || inner_strong,
-        }),
+        NormProp::Seq { seq, strong: inner_strong } => {
+            let eff_strong = match range.max {
+                CycleBound::Const(_) => inner_strong,
+                CycleBound::Unbounded => {
+                    if strong {
+                        if !inner_strong && seq.has_unbounded_wait() {
+                            return Err("`s_eventually` wrapping a weak sequence with unbounded wait".into());
+                        }
+                        true
+                    } else {
+                        if inner_strong {
+                            return Err("weak unbounded delay wrapping a strong sequence".into());
+                        }
+                        false
+                    }
+                }
+            };
+            Ok(NormProp::Seq { seq: NfaSeq::Delay { range, lhs: None, rhs: Box::new(seq) }, strong: eff_strong })
+        }
         NormProp::NotSeq { seq, negated_weak } if range.max == CycleBound::Const(range.min) => {
             Ok(NormProp::NotSeq { seq: NfaSeq::Delay { range, lhs: None, rhs: Box::new(seq) }, negated_weak })
         }
@@ -213,7 +228,7 @@ fn delay_norm_prop(np: NormProp, range: CycleRange, strong: bool) -> Result<Norm
     }
 }
 
-pub(super) fn norm_prop(p: &PropExpr, neg: bool, default_strong: bool, allow_imp: bool) -> Result<NormProp, String> {
+pub(crate) fn norm_prop(p: &PropExpr, neg: bool, default_strong: bool, allow_imp: bool) -> Result<NormProp, String> {
     match p {
         PropExpr::Not(inner) => norm_prop(inner, !neg, default_strong, true),
         PropExpr::And(a, b) => {
@@ -490,7 +505,7 @@ pub(super) fn norm_prop(p: &PropExpr, neg: bool, default_strong: bool, allow_imp
     }
 }
 
-pub(super) fn peel_aborts(mut np: NormProp) -> (Vec<AbortSpec>, NormProp) {
+pub(crate) fn peel_aborts(mut np: NormProp) -> (Vec<AbortSpec>, NormProp) {
     let mut aborts = Vec::new();
     while let NormProp::Abort { reject, cond, prop } = np {
         aborts.push(AbortSpec { reject, cond });
@@ -502,7 +517,10 @@ pub(super) fn peel_aborts(mut np: NormProp) -> (Vec<AbortSpec>, NormProp) {
 pub(super) fn to_pos_seq(np: NormProp) -> Result<(NfaSeq, bool), String> {
     match np {
         NormProp::Seq { seq, strong } => Ok((seq, strong)),
-        NormProp::NotSeq { seq, negated_weak: true } => Ok((NfaSeq::NotWeak(Box::new(seq)), true)),
+        NormProp::NotSeq { seq, negated_weak: true } => {
+            let st = seq.has_unbounded_wait();
+            Ok((NfaSeq::NotWeak(Box::new(seq)), st))
+        }
         NormProp::NotSeq { seq, negated_weak: false } if !seq.has_unbounded_wait() => {
             Ok((NfaSeq::NotWeak(Box::new(seq)), false))
         }
@@ -511,7 +529,7 @@ pub(super) fn to_pos_seq(np: NormProp) -> Result<(NfaSeq, bool), String> {
     }
 }
 
-pub(super) fn reduce_norm_prop(
+pub(crate) fn reduce_norm_prop(
     nl: &Netlist,
     leaves: &[Option<ValueId>],
     np: NormProp,
@@ -545,7 +563,10 @@ pub(super) fn reduce_norm_prop(
                 (x, y) => {
                     let (s1, st1) = to_pos_seq(x)?;
                     let (s2, st2) = to_pos_seq(y)?;
-                    Ok(NormProp::Seq { seq: NfaSeq::And(Box::new(s1), Box::new(s2)), strong: st1 || st2 })
+                    if st1 != st2 {
+                        return Err("cannot combine strong and weak sequences with `and`".into());
+                    }
+                    Ok(NormProp::Seq { seq: NfaSeq::And(Box::new(s1), Box::new(s2)), strong: st1 })
                 }
             }
         }
@@ -554,7 +575,10 @@ pub(super) fn reduce_norm_prop(
             let rb = reduce_norm_prop(nl, leaves, *b, for_cover)?;
             match (ra, rb) {
                 (NormProp::Seq { seq: s1, strong: st1 }, NormProp::Seq { seq: s2, strong: st2 }) => {
-                    Ok(NormProp::Seq { seq: NfaSeq::Or(Box::new(s1), Box::new(s2)), strong: st1 || st2 })
+                    if st1 != st2 {
+                        return Err("cannot combine strong and weak sequences with `or`".into());
+                    }
+                    Ok(NormProp::Seq { seq: NfaSeq::Or(Box::new(s1), Box::new(s2)), strong: st1 })
                 }
                 (NormProp::NotSeq { seq: s1, negated_weak: nw1 }, NormProp::NotSeq { seq: s2, negated_weak: nw2 })
                     if (nw1 && s1.has_unbounded_wait()) == (nw2 && s2.has_unbounded_wait()) =>
@@ -565,7 +589,10 @@ pub(super) fn reduce_norm_prop(
                 (x, y) => {
                     let (s1, st1) = to_pos_seq(x)?;
                     let (s2, st2) = to_pos_seq(y)?;
-                    Ok(NormProp::Seq { seq: NfaSeq::Or(Box::new(s1), Box::new(s2)), strong: st1 || st2 })
+                    if st1 != st2 {
+                        return Err("cannot combine strong and weak sequences with `or`".into());
+                    }
+                    Ok(NormProp::Seq { seq: NfaSeq::Or(Box::new(s1), Box::new(s2)), strong: st1 })
                 }
             }
         }
@@ -650,11 +677,15 @@ pub(super) fn reduce_followed_by(
         return Err("a sequence that has no match, used as a property".into());
     }
 
+    let lhs_unbounded = nfa_lhs.has_unbounded_wait();
+    if lhs_unbounded && !r_strong && r_seq.has_unbounded_wait() {
+        return Err("followed-by (#-#, #=#) with unbounded antecedent and weak unbounded consequent".into());
+    }
     let combined = if overlapped {
         NfaSeq::Fusion(Box::new(nfa_lhs.clone()), Box::new(r_seq))
     } else {
         NfaSeq::Delay { range: CycleRange::exact(1), lhs: Some(Box::new(nfa_lhs.clone())), rhs: Box::new(r_seq) }
     };
-    let eff_strong = r_strong || nfa_lhs.has_unbounded_wait();
+    let eff_strong = r_strong || lhs_unbounded;
     Ok(NormProp::Seq { seq: combined, strong: eff_strong })
 }

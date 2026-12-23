@@ -318,6 +318,21 @@ fn multi_clock_checks_emit_edge_triggered_check_cells() {
 }
 
 #[test]
+fn multiclock_clock_edge_and_model_step_fail_closed_with_unsupported() {
+    let mut nl = netlist(
+        "module mc_u (input logic c1, c2, a, b);\n\
+           p: assert property (@(posedge c1) a |-> @(posedge c2) b);\n\
+         endmodule\n",
+    );
+    nl.compile_properties(&Default::default());
+    let err = write(&nl, &Options::default()).unwrap_err();
+    assert!(
+        matches!(err, Fail::Unsupported(ref msg) if msg.contains("ClockEdge") || msg.contains("model-step")),
+        "{err}"
+    );
+}
+
+#[test]
 fn wide_pow_exponent_is_not_truncated() {
     let nl = netlist(
         "module p (input logic [7:0] a, output logic [7:0] y);\n\

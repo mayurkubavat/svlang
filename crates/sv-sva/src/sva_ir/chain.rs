@@ -814,7 +814,7 @@ impl<'a> SvaBinder<'a> {
                         let loc = self.arena.get(eq).loc;
                         self.arena.alloc(
                             crate::expr::ExprKind::Binary { op: crate::expr::BinaryOp::LogOr, lhs: prev, rhs: eq },
-                            crate::elab_ir::RtlType::Integral { width: 1, signed: false, four_state: true },
+                            crate::elab_ir::RtlType::Integral { width: 1, signed: false, four_state: false },
                             None,
                             loc,
                         )
@@ -828,7 +828,7 @@ impl<'a> SvaBinder<'a> {
         acc.map(|prop| SvaValue::Prop { prop, disable_iff: None })
     }
 
-    /// Binds an equality comparison `sel == pat` for a property `case` item.
+    /// Binds a case-equality comparison `sel === pat` for a property `case` item (IEEE 1800-2023 §16.12.16).
     fn bind_case_eq(&mut self, sel: NodeId, pat: NodeId, ctx: SvaBindCtx<'_>) -> Option<ExprId> {
         let SvaBindCtx { tree_idx, inst_id, scope_prefix, gen_consts, substs, .. } = ctx;
         let (s, p, b_diags) = {
@@ -848,8 +848,8 @@ impl<'a> SvaBinder<'a> {
         let lhs = self.arena.coerce(s, cw, cs, c4, loc);
         let rhs = self.arena.coerce(p, cw, cs, c4, loc);
         Some(self.arena.alloc(
-            crate::expr::ExprKind::Binary { op: crate::expr::BinaryOp::Eq, lhs, rhs },
-            crate::elab_ir::RtlType::Integral { width: 1, signed: false, four_state: c4 },
+            crate::expr::ExprKind::Binary { op: crate::expr::BinaryOp::CaseEq, lhs, rhs },
+            crate::elab_ir::RtlType::Integral { width: 1, signed: false, four_state: false },
             None,
             loc,
         ))

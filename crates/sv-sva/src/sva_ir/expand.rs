@@ -474,14 +474,150 @@ impl<'a> SvaBinder<'a> {
         Some((assigns, calls))
     }
 
-    fn clocks_differ(&self, a: &SvaClock, b: &SvaClock) -> bool {
-        if a.edge != b.edge {
+    fn exprs_equal(&self, a: ExprId, b: ExprId) -> bool {
+        if a == b {
             return true;
         }
-        self.arena.get(a.signal).kind != self.arena.get(b.signal).kind
+        match (&self.arena.get(a).kind, &self.arena.get(b).kind) {
+            (ExprKind::Symbol(x), ExprKind::Symbol(y)) => x == y,
+            (ExprKind::Local(x), ExprKind::Local(y)) => x == y,
+            (ExprKind::Const(x), ExprKind::Const(y)) => x == y,
+            (ExprKind::UnbasedUnsized(x), ExprKind::UnbasedUnsized(y)) => x == y,
+            (ExprKind::Unary { op: o1, arg: a1 }, ExprKind::Unary { op: o2, arg: a2 }) => {
+                o1 == o2 && self.exprs_equal(*a1, *a2)
+            }
+            (ExprKind::Binary { op: o1, lhs: l1, rhs: r1 }, ExprKind::Binary { op: o2, lhs: l2, rhs: r2 }) => {
+                o1 == o2 && self.exprs_equal(*l1, *l2) && self.exprs_equal(*r1, *r2)
+            }
+            (
+                ExprKind::Cond { cond: c1, then_val: t1, else_val: e1 },
+                ExprKind::Cond { cond: c2, then_val: t2, else_val: e2 },
+            ) => self.exprs_equal(*c1, *c2) && self.exprs_equal(*t1, *t2) && self.exprs_equal(*e1, *e2),
+            (ExprKind::Inside { expr: e1, items: i1 }, ExprKind::Inside { expr: e2, items: i2 }) => {
+                self.exprs_equal(*e1, *e2)
+                    && i1.len() == i2.len()
+                    && i1.iter().zip(i2).all(|(x, y)| match (x, y) {
+                        (crate::expr::InsideItem::Single(u), crate::expr::InsideItem::Single(v)) => {
+                            self.exprs_equal(*u, *v)
+                        }
+                        (crate::expr::InsideItem::Range(l1, h1), crate::expr::InsideItem::Range(l2, h2)) => {
+                            self.exprs_equal(*l1, *l2) && self.exprs_equal(*h1, *h2)
+                        }
+                        _ => false,
+                    })
+            }
+            (ExprKind::Concat(p1), ExprKind::Concat(p2)) => {
+                p1.len() == p2.len() && p1.iter().zip(p2).all(|(&x, &y)| self.exprs_equal(x, y))
+            }
+            (ExprKind::Replicate { count: c1, expr: e1 }, ExprKind::Replicate { count: c2, expr: e2 }) => {
+                c1 == c2 && self.exprs_equal(*e1, *e2)
+            }
+            (
+                ExprKind::Member { base: b1, field: f1, packed_slice: p1 },
+                ExprKind::Member { base: b2, field: f2, packed_slice: p2 },
+            ) => f1 == f2 && p1 == p2 && self.exprs_equal(*b1, *b2),
+            (
+                ExprKind::BitSelect { base: b1, index: i1, bounds: bn1, elem_width: w1 },
+                ExprKind::BitSelect { base: b2, index: i2, bounds: bn2, elem_width: w2 },
+            ) => bn1 == bn2 && w1 == w2 && self.exprs_equal(*b1, *b2) && self.exprs_equal(*i1, *i2),
+            (
+                ExprKind::PartSelect { base: b1, msb: m1, lsb: l1, bounds: bn1, elem_width: w1 },
+                ExprKind::PartSelect { base: b2, msb: m2, lsb: l2, bounds: bn2, elem_width: w2 },
+            ) => m1 == m2 && l1 == l2 && bn1 == bn2 && w1 == w2 && self.exprs_equal(*b1, *b2),
+            (
+                ExprKind::IndexedPartSelect {
+                    base: b1,
+                    base_idx: i1,
+                    width: w1,
+                    ascending: a1,
+                    bounds: bn1,
+                    elem_width: ew1,
+                },
+                ExprKind::IndexedPartSelect {
+                    base: b2,
+                    base_idx: i2,
+                    width: w2,
+                    ascending: a2,
+                    bounds: bn2,
+                    elem_width: ew2,
+                },
+            ) => {
+                w1 == w2
+                    && a1 == a2
+                    && bn1 == bn2
+                    && ew1 == ew2
+                    && self.exprs_equal(*b1, *b2)
+                    && self.exprs_equal(*i1, *i2)
+            }
+            (
+                ExprKind::ArrayIndex { base: b1, index: i1, dim: d1 },
+                ExprKind::ArrayIndex { base: b2, index: i2, dim: d2 },
+            ) => d1 == d2 && self.exprs_equal(*b1, *b2) && self.exprs_equal(*i1, *i2),
+            (
+                ExprKind::Resize { arg: a1, width: w1, signed: s1 },
+                ExprKind::Resize { arg: a2, width: w2, signed: s2 },
+            ) => w1 == w2 && s1 == s2 && self.exprs_equal(*a1, *a2),
+            (ExprKind::CastSign { arg: a1, signed: s1 }, ExprKind::CastSign { arg: a2, signed: s2 }) => {
+                s1 == s2 && self.exprs_equal(*a1, *a2)
+            }
+            (
+                ExprKind::CastFourState { arg: a1, four_state: f1 },
+                ExprKind::CastFourState { arg: a2, four_state: f2 },
+            ) => f1 == f2 && self.exprs_equal(*a1, *a2),
+            (ExprKind::SysCall { func: f1, args: a1 }, ExprKind::SysCall { func: f2, args: a2 }) => {
+                f1 == f2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(&x, &y)| self.exprs_equal(x, y))
+            }
+            (
+                ExprKind::Sampled { kind: k1, expr: e1, depth: d1, gate: g1, clock: c1, clock_posedge: cp1 },
+                ExprKind::Sampled { kind: k2, expr: e2, depth: d2, gate: g2, clock: c2, clock_posedge: cp2 },
+            ) => {
+                k1 == k2
+                    && d1 == d2
+                    && cp1 == cp2
+                    && self.exprs_equal(*e1, *e2)
+                    && self.opt_exprs_equal(*g1, *g2)
+                    && self.opt_exprs_equal(*c1, *c2)
+            }
+            (
+                ExprKind::FuncCall { callee: c1, callee_inst: ci1, callee_scope_prefix: sp1, name: n1, args: a1 },
+                ExprKind::FuncCall { callee: c2, callee_inst: ci2, callee_scope_prefix: sp2, name: n2, args: a2 },
+            ) => {
+                c1 == c2
+                    && ci1 == ci2
+                    && sp1 == sp2
+                    && n1 == n2
+                    && a1.len() == a2.len()
+                    && a1.iter().zip(a2).all(|(&x, &y)| self.exprs_equal(x, y))
+            }
+            (ExprKind::AssignPattern(e1), ExprKind::AssignPattern(e2)) => {
+                e1.len() == e2.len()
+                    && e1.iter().zip(e2).all(|((k1, x1), (k2, x2))| k1 == k2 && self.exprs_equal(*x1, *x2))
+            }
+            (
+                ExprKind::Tagged { member: m1, tag_index: t1, value: v1 },
+                ExprKind::Tagged { member: m2, tag_index: t2, value: v2 },
+            ) => m1 == m2 && t1 == t2 && self.opt_exprs_equal(*v1, *v2),
+            (
+                ExprKind::Matches { expr: e1, tagged_member: m1, guard: g1 },
+                ExprKind::Matches { expr: e2, tagged_member: m2, guard: g2 },
+            ) => m1 == m2 && self.exprs_equal(*e1, *e2) && self.opt_exprs_equal(*g1, *g2),
+            _ => false,
+        }
     }
 
-    fn seq_leading_clock<'b>(&self, seq: &'b SeqExpr) -> Option<&'b SvaClock> {
+    fn opt_exprs_equal(&self, a: Option<ExprId>, b: Option<ExprId>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => self.exprs_equal(x, y),
+            _ => false,
+        }
+    }
+
+    fn clocks_differ(&self, a: &SvaClock, b: &SvaClock) -> bool {
+        a.edge != b.edge || !self.exprs_equal(a.signal, b.signal) || !self.opt_exprs_equal(a.iff, b.iff)
+    }
+
+    pub(super) fn seq_leading_clock<'b>(&self, seq: &'b SeqExpr) -> Option<&'b SvaClock> {
         match seq {
             SeqExpr::Clocked { clock, .. } => Some(clock),
             SeqExpr::MatchItems { seq: inner, .. }
@@ -489,6 +625,12 @@ impl<'a> SvaBinder<'a> {
             | SeqExpr::FirstMatch(inner)
             | SeqExpr::Throughout { seq: inner, .. } => self.seq_leading_clock(inner),
             SeqExpr::Fusion(l, _) | SeqExpr::Delay { lhs: Some(l), .. } => self.seq_leading_clock(l),
+            SeqExpr::And(a, b) | SeqExpr::Or(a, b) | SeqExpr::Intersect(a, b) | SeqExpr::Within(a, b) => {
+                match (self.seq_leading_clock(a), self.seq_leading_clock(b)) {
+                    (Some(ca), Some(cb)) if !self.clocks_differ(ca, cb) => Some(ca),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -505,6 +647,12 @@ impl<'a> SvaBinder<'a> {
                 self.seq_trailing_clock(r, lc)
             }
             SeqExpr::Delay { lhs: None, rhs, .. } => self.seq_trailing_clock(rhs, cur),
+            SeqExpr::And(a, b) | SeqExpr::Or(a, b) | SeqExpr::Intersect(a, b) | SeqExpr::Within(a, b) => {
+                match (self.seq_trailing_clock(a, cur), self.seq_trailing_clock(b, cur)) {
+                    (Some(ca), Some(cb)) if !self.clocks_differ(ca, cb) => Some(ca),
+                    _ => cur,
+                }
+            }
             _ => cur,
         }
     }
@@ -592,21 +740,67 @@ impl<'a> SvaBinder<'a> {
         match prop {
             PropExpr::Seq(s) | PropExpr::Strong(s) | PropExpr::Weak(s) => self.validate_multiclock_seq(s, cur_clk, loc),
             PropExpr::Clocked { clock, prop: inner } => self.validate_multiclock_prop(inner, Some(clock), loc),
-            PropExpr::Not(inner)
-            | PropExpr::Nexttime { prop: inner, .. }
-            | PropExpr::Always { prop: inner, .. }
-            | PropExpr::Eventually { prop: inner, .. }
-            | PropExpr::AcceptOn { prop: inner, .. } => self.validate_multiclock_prop(inner, cur_clk, loc),
-            PropExpr::And(a, b)
-            | PropExpr::Or(a, b)
-            | PropExpr::Implies(a, b)
-            | PropExpr::Iff(a, b)
-            | PropExpr::Until { lhs: a, rhs: b, .. } => {
+            PropExpr::Not(inner) | PropExpr::AcceptOn { prop: inner, .. } => {
+                self.validate_multiclock_prop(inner, cur_clk, loc)
+            }
+            PropExpr::Nexttime { prop: inner, .. } => {
+                if cur_clk.is_none() {
+                    self.err(
+                        loc,
+                        "temporal property operator 'nexttime' requires a leading clock (IEEE 1800-2023 §16.16.1)",
+                    );
+                    return false;
+                }
+                self.validate_multiclock_prop(inner, cur_clk, loc)
+            }
+            PropExpr::Always { prop: inner, .. } => {
+                if cur_clk.is_none() {
+                    self.err(
+                        loc,
+                        "temporal property operator 'always' requires a leading clock (IEEE 1800-2023 §16.16.1)",
+                    );
+                    return false;
+                }
+                self.validate_multiclock_prop(inner, cur_clk, loc)
+            }
+            PropExpr::Eventually { prop: inner, .. } => {
+                if cur_clk.is_none() {
+                    self.err(
+                        loc,
+                        "temporal property operator 'eventually' requires a leading clock (IEEE 1800-2023 §16.16.1)",
+                    );
+                    return false;
+                }
+                self.validate_multiclock_prop(inner, cur_clk, loc)
+            }
+            PropExpr::Until { lhs: a, rhs: b, .. } => {
+                if cur_clk.is_none() {
+                    self.err(
+                        loc,
+                        "temporal property operator 'until' requires a leading clock (IEEE 1800-2023 §16.16.1)",
+                    );
+                    return false;
+                }
+                self.validate_multiclock_prop(a, cur_clk, loc) && self.validate_multiclock_prop(b, cur_clk, loc)
+            }
+            PropExpr::And(a, b) | PropExpr::Or(a, b) | PropExpr::Implies(a, b) | PropExpr::Iff(a, b) => {
                 self.validate_multiclock_prop(a, cur_clk, loc) && self.validate_multiclock_prop(b, cur_clk, loc)
             }
             PropExpr::OverlappedImplication { lhs, rhs }
             | PropExpr::NonOverlappedImplication { lhs, rhs }
             | PropExpr::FollowedBy { lhs, rhs, .. } => {
+                if cur_clk.is_none() && self.seq_leading_clock(lhs).is_none() {
+                    let op = match prop {
+                        PropExpr::OverlappedImplication { .. } => "|->",
+                        PropExpr::NonOverlappedImplication { .. } => "|=>",
+                        _ => "#-#/#=#",
+                    };
+                    self.err(
+                        loc,
+                        format!("temporal property operator '{op}' requires a leading clock (IEEE 1800-2023 §16.16.1)"),
+                    );
+                    return false;
+                }
                 if !self.validate_multiclock_seq(lhs, cur_clk, loc) {
                     return false;
                 }

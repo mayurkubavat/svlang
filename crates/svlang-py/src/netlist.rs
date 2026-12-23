@@ -16,7 +16,7 @@ use crate::diagnostics::Location;
 use crate::{kinds, SvlangError};
 
 /// The kinds a [`Value`] can have, as `Value.kind` returns them.
-pub const VALUE_KINDS: &[&str] = &["Input", "Const", "StateOut", "Op", "MemRead", "Sampled", "Undriven"];
+pub const VALUE_KINDS: &[&str] = &["Input", "Const", "StateOut", "Op", "MemRead", "Sampled", "Undriven", "ClockEdge"];
 
 /// Why a design could not be lowered to a [`Netlist`].
 #[pyclass(frozen, get_all, module = "pysvlang")]
@@ -404,11 +404,12 @@ fn two_state_bits_for_int(bits: &str) -> Option<&str> {
     }
 }
 
-/// Converts a netlist [`svlang::netlist::Edge`] into `"posedge"` or `"negedge"`.
+/// Converts a netlist [`svlang::netlist::Edge`] into `"posedge"`, `"negedge"`, or `"edge"`.
 fn edge_name(e: svlang::netlist::Edge) -> &'static str {
     match e {
         svlang::netlist::Edge::Posedge => "posedge",
         svlang::netlist::Edge::Negedge => "negedge",
+        svlang::netlist::Edge::AnyEdge => "edge",
     }
 }
 
@@ -485,6 +486,7 @@ impl Value {
             MemRead { .. } => "MemRead",
             Sampled(_) => "Sampled",
             Undriven(_) => "Undriven",
+            ClockEdge(_) => "ClockEdge",
         }
     }
 
@@ -537,6 +539,7 @@ impl Value {
                 let s = &self.nl.sampled[*i];
                 std::iter::once(s.expr).chain(s.gate).map(|v| self.at(v)).collect()
             }
+            ValueKind::ClockEdge(c) => std::iter::once(c.signal).chain(c.iff).map(|v| self.at(v)).collect(),
             _ => Vec::new(),
         }
     }

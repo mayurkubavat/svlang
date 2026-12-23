@@ -17,7 +17,7 @@ use sv_semantic::{CVal, ElabItem, ElabItemKind, ExprArena, InstanceId, Loc, Loca
 use sv_syntax::{Child, NodeId, SyntaxKind, Tree};
 
 use crate::builder::NetBuilder;
-use crate::expr_lower::{make_oob_obj_val, mux_obj_val, FuncInliner, ObjVal};
+use crate::expr_lower::{make_oob_obj_val, FuncInliner, ObjVal};
 use crate::lower::{own_first_tok, DesignLowerer};
 use crate::proc::{own_toks, ProcCtx, ProcKind};
 
@@ -310,65 +310,108 @@ impl<'a> DesignLowerer<'a> {
         ctx.loop_depth -= 1;
     }
 
+    /// Executes an inner loop body with `break_cond`/`continue_cond` reset to `0`,
+    /// gating all loop side effects on `enter = !saved_break & !saved_cont` when an
+    /// enclosing loop has a dynamic `break` or `continue` in flight.
+    fn with_loop_jump_scope<F>(&mut self, ctx: &mut ProcCtx, loc: Loc, run: F)
+    where
+        F: FnOnce(&mut Self, &mut ProcCtx),
+    {
+        let saved_break = ctx.break_cond;
+        let saved_cont = ctx.continue_cond;
+        let not_brk = self.builder.alloc_not1(saved_break, loc);
+        let not_cnt = self.builder.alloc_not1(saved_cont, loc);
+        let enter = self.builder.alloc_and1(not_brk, not_cnt, loc);
+        let zero = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
+
+        if self.is_const_one(enter) {
+            ctx.break_cond = zero;
+            ctx.continue_cond = zero;
+            run(self, ctx);
+            ctx.break_cond = saved_break;
+            ctx.continue_cond = saved_cont;
+            return;
+        }
+        if self.builder.const_cval(enter).is_some_and(|cv| cv.known() && !cv.is_true()) {
+            return;
+        }
+
+        let pre_ctx = ctx.clone();
+        let mut inner_ctx = ctx.clone();
+        inner_ctx.path_cond = self.builder.alloc_and1(ctx.path_cond, enter, loc);
+        inner_ctx.def_gated = true;
+        inner_ctx.break_cond = zero;
+        inner_ctx.continue_cond = zero;
+        run(self, &mut inner_ctx);
+        let mut merged = self.merge_branch_ctxs(
+            enter,
+            inner_ctx,
+            pre_ctx,
+            false,
+            crate::ir::BranchOrigin::If,
+            crate::ir::DecisionModifier::None,
+            loc,
+        );
+        merged.break_cond = saved_break;
+        merged.continue_cond = saved_cont;
+        *ctx = merged;
+    }
+
     fn exec_for_loop(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx, loc: Loc) {
         let (inits, cond_opt, steps, Some(body)) = split_for_header(&self.trees[tree_idx], stmt) else {
             return;
         };
-        let saved_decls = ctx.local_decls.clone();
-        let saved_tdefs = ctx.local_typedefs.clone();
-        let saved_break = ctx.break_cond;
-        let saved_cont = ctx.continue_cond;
-        let zero = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
-        ctx.break_cond = zero;
-        ctx.continue_cond = zero;
+        self.with_loop_jump_scope(ctx, loc, |this, ctx| {
+            let saved_decls = ctx.local_decls.clone();
+            let saved_tdefs = ctx.local_typedefs.clone();
+            let zero = this.builder.alloc_const(CVal::new(1, false, 0), false, loc);
 
-        let mut last_dt: Option<NodeId> = None;
-        for init_n in inits {
-            if self.trees[tree_idx].kind(init_n) == SyntaxKind::DataDecl {
-                last_dt = self.exec_local_decl_with_fallback(tree_idx, init_n, last_dt, false, ctx);
-            } else {
-                self.exec_expr_stmt(tree_idx, init_n, ctx);
-            }
-        }
-        // Any loop variable freshly declared in `for (int i = 0; ...)` goes out of scope on exit,
-        // so advancing it unconditionally in `steps` preserves constant unrolling across dynamic `break`s!
-        let header_lids: Vec<LocalId> = ctx
-            .local_decls
-            .iter()
-            .filter_map(|(k, lb)| (saved_decls.get(k).map(|old| old.id) != Some(lb.id)).then_some(lb.id))
-            .collect();
-
-        let max_iters = self.config.max_loop_iters;
-        let mut iter = 0usize;
-        loop {
-            if let Some(cond_n) = cond_opt {
-                let Some(go) = self.eval_static_loop_cond(tree_idx, cond_n, ctx, loc) else {
-                    break;
-                };
-                if !go {
-                    break;
+            let mut last_dt: Option<NodeId> = None;
+            for init_n in inits {
+                if this.trees[tree_idx].kind(init_n) == SyntaxKind::DataDecl {
+                    last_dt = this.exec_local_decl_with_fallback(tree_idx, init_n, last_dt, false, ctx);
+                } else {
+                    this.exec_expr_stmt(tree_idx, init_n, ctx);
                 }
             }
-            if iter >= max_iters {
-                self.builder.unsup(loc, format!("loop exceeded max_loop_iters ({max_iters})"));
-                break;
-            }
-            self.exec_stmt(tree_idx, body, ctx);
-            ctx.continue_cond = zero;
-            if self.is_const_one(ctx.break_cond) || self.is_const_one(ctx.returned_cond) {
-                break;
-            }
-            let prev_uncond = std::mem::replace(&mut ctx.unconditional_lids, header_lids.clone());
-            for &step_n in &steps {
-                self.exec_expr_stmt(tree_idx, step_n, ctx);
-            }
-            ctx.unconditional_lids = prev_uncond;
-            iter += 1;
-        }
+            // Any loop variable freshly declared in `for (int i = 0; ...)` goes out of scope on exit,
+            // so advancing it unconditionally in `steps` preserves constant unrolling across dynamic `break`s!
+            let header_lids: Vec<LocalId> = ctx
+                .local_decls
+                .iter()
+                .filter_map(|(k, lb)| (saved_decls.get(k).map(|old| old.id) != Some(lb.id)).then_some(lb.id))
+                .collect();
 
-        ctx.break_cond = saved_break;
-        ctx.continue_cond = saved_cont;
-        ctx.restore_scope(&self.builder, saved_decls, saved_tdefs);
+            let max_iters = this.config.max_loop_iters;
+            let mut iter = 0usize;
+            loop {
+                if let Some(cond_n) = cond_opt {
+                    let Some(go) = this.eval_static_loop_cond(tree_idx, cond_n, ctx, loc) else {
+                        break;
+                    };
+                    if !go {
+                        break;
+                    }
+                }
+                if iter >= max_iters {
+                    this.builder.unsup(loc, format!("loop exceeded max_loop_iters ({max_iters})"));
+                    break;
+                }
+                this.exec_stmt(tree_idx, body, ctx);
+                ctx.continue_cond = zero;
+                if this.is_const_one(ctx.break_cond) || this.is_const_one(ctx.returned_cond) {
+                    break;
+                }
+                let prev_uncond = std::mem::replace(&mut ctx.unconditional_lids, header_lids.clone());
+                for &step_n in &steps {
+                    this.exec_expr_stmt(tree_idx, step_n, ctx);
+                }
+                ctx.unconditional_lids = prev_uncond;
+                iter += 1;
+            }
+
+            ctx.restore_scope(&this.builder, saved_decls, saved_tdefs);
+        });
     }
 
     fn exec_while_loop(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx, loc: Loc) {
@@ -377,32 +420,26 @@ impl<'a> DesignLowerer<'a> {
             .filter(|&c| !matches!(self.trees[tree_idx].kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel))
             .collect();
         let (Some(&cond_n), Some(&body)) = (kids.first(), kids.get(1)) else { return };
-        let saved_break = ctx.break_cond;
-        let saved_cont = ctx.continue_cond;
-        let zero = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
-        ctx.break_cond = zero;
-        ctx.continue_cond = zero;
-
-        let max_iters = self.config.max_loop_iters;
-        let mut iter = 0usize;
-        while let Some(go) = self.eval_static_loop_cond(tree_idx, cond_n, ctx, loc) {
-            if !go {
-                break;
+        self.with_loop_jump_scope(ctx, loc, |this, ctx| {
+            let zero = this.builder.alloc_const(CVal::new(1, false, 0), false, loc);
+            let max_iters = this.config.max_loop_iters;
+            let mut iter = 0usize;
+            while let Some(go) = this.eval_static_loop_cond(tree_idx, cond_n, ctx, loc) {
+                if !go {
+                    break;
+                }
+                if iter >= max_iters {
+                    this.builder.unsup(loc, format!("while loop exceeded max_loop_iters ({max_iters})"));
+                    break;
+                }
+                this.exec_stmt(tree_idx, body, ctx);
+                ctx.continue_cond = zero;
+                if this.is_const_one(ctx.break_cond) || this.is_const_one(ctx.returned_cond) {
+                    break;
+                }
+                iter += 1;
             }
-            if iter >= max_iters {
-                self.builder.unsup(loc, format!("while loop exceeded max_loop_iters ({max_iters})"));
-                break;
-            }
-            self.exec_stmt(tree_idx, body, ctx);
-            ctx.continue_cond = zero;
-            if self.is_const_one(ctx.break_cond) || self.is_const_one(ctx.returned_cond) {
-                break;
-            }
-            iter += 1;
-        }
-
-        ctx.break_cond = saved_break;
-        ctx.continue_cond = saved_cont;
+        });
     }
 
     fn exec_do_while_loop(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx, loc: Loc) {
@@ -411,33 +448,27 @@ impl<'a> DesignLowerer<'a> {
             .filter(|&c| !matches!(self.trees[tree_idx].kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel))
             .collect();
         let (Some(&body), Some(&cond_n)) = (kids.first(), kids.get(1)) else { return };
-        let saved_break = ctx.break_cond;
-        let saved_cont = ctx.continue_cond;
-        let zero = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
-        ctx.break_cond = zero;
-        ctx.continue_cond = zero;
-
-        let max_iters = self.config.max_loop_iters;
-        let mut iter = 0usize;
-        loop {
-            if iter >= max_iters {
-                self.builder.unsup(loc, format!("do...while loop exceeded max_loop_iters ({max_iters})"));
-                break;
+        self.with_loop_jump_scope(ctx, loc, |this, ctx| {
+            let zero = this.builder.alloc_const(CVal::new(1, false, 0), false, loc);
+            let max_iters = this.config.max_loop_iters;
+            let mut iter = 0usize;
+            loop {
+                if iter >= max_iters {
+                    this.builder.unsup(loc, format!("do...while loop exceeded max_loop_iters ({max_iters})"));
+                    break;
+                }
+                this.exec_stmt(tree_idx, body, ctx);
+                ctx.continue_cond = zero;
+                if this.is_const_one(ctx.break_cond) || this.is_const_one(ctx.returned_cond) {
+                    break;
+                }
+                let Some(go) = this.eval_static_loop_cond(tree_idx, cond_n, ctx, loc) else { break };
+                if !go {
+                    break;
+                }
+                iter += 1;
             }
-            self.exec_stmt(tree_idx, body, ctx);
-            ctx.continue_cond = zero;
-            if self.is_const_one(ctx.break_cond) || self.is_const_one(ctx.returned_cond) {
-                break;
-            }
-            let Some(go) = self.eval_static_loop_cond(tree_idx, cond_n, ctx, loc) else { break };
-            if !go {
-                break;
-            }
-            iter += 1;
-        }
-
-        ctx.break_cond = saved_break;
-        ctx.continue_cond = saved_cont;
+        });
     }
 
     fn exec_repeat_loop(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx, loc: Loc) {
@@ -470,22 +501,16 @@ impl<'a> DesignLowerer<'a> {
             return;
         }
 
-        let saved_break = ctx.break_cond;
-        let saved_cont = ctx.continue_cond;
-        let zero = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
-        ctx.break_cond = zero;
-        ctx.continue_cond = zero;
-
-        for _ in 0..n {
-            self.exec_stmt(tree_idx, body, ctx);
-            ctx.continue_cond = zero;
-            if self.is_const_one(ctx.break_cond) || self.is_const_one(ctx.returned_cond) {
-                break;
+        self.with_loop_jump_scope(ctx, loc, |this, ctx| {
+            let zero = this.builder.alloc_const(CVal::new(1, false, 0), false, loc);
+            for _ in 0..n {
+                this.exec_stmt(tree_idx, body, ctx);
+                ctx.continue_cond = zero;
+                if this.is_const_one(ctx.break_cond) || this.is_const_one(ctx.returned_cond) {
+                    break;
+                }
             }
-        }
-
-        ctx.break_cond = saved_break;
-        ctx.continue_cond = saved_cont;
+        });
     }
 
     fn exec_forever_loop(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx, loc: Loc) {
@@ -495,28 +520,22 @@ impl<'a> DesignLowerer<'a> {
         else {
             return;
         };
-        let saved_break = ctx.break_cond;
-        let saved_cont = ctx.continue_cond;
-        let zero = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
-        ctx.break_cond = zero;
-        ctx.continue_cond = zero;
-
-        let max_iters = self.config.max_loop_iters;
-        let mut exited = false;
-        for _ in 0..max_iters {
-            self.exec_stmt(tree_idx, body, ctx);
-            ctx.continue_cond = zero;
-            if self.is_const_one(ctx.break_cond) || self.is_const_one(ctx.returned_cond) {
-                exited = true;
-                break;
+        self.with_loop_jump_scope(ctx, loc, |this, ctx| {
+            let zero = this.builder.alloc_const(CVal::new(1, false, 0), false, loc);
+            let max_iters = this.config.max_loop_iters;
+            let mut exited = false;
+            for _ in 0..max_iters {
+                this.exec_stmt(tree_idx, body, ctx);
+                ctx.continue_cond = zero;
+                if this.is_const_one(ctx.break_cond) || this.is_const_one(ctx.returned_cond) {
+                    exited = true;
+                    break;
+                }
             }
-        }
-        if !exited {
-            self.builder.unsup(loc, "unbounded 'forever' loop is not synthesizable in RTL");
-        }
-
-        ctx.break_cond = saved_break;
-        ctx.continue_cond = saved_cont;
+            if !exited {
+                this.builder.unsup(loc, "unbounded 'forever' loop is not synthesizable in RTL");
+            }
+        });
     }
 
     fn exec_foreach_loop(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx, loc: Loc) {
@@ -541,24 +560,19 @@ impl<'a> DesignLowerer<'a> {
             return;
         }
 
-        let saved_decls = ctx.local_decls.clone();
-        let saved_tdefs = ctx.local_typedefs.clone();
-        let saved_break = ctx.break_cond;
-        let saved_cont = ctx.continue_cond;
-        let zero = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
-        ctx.break_cond = zero;
-        ctx.continue_cond = zero;
+        self.with_loop_jump_scope(ctx, loc, |this, ctx| {
+            let saved_decls = ctx.local_decls.clone();
+            let saved_tdefs = ctx.local_typedefs.clone();
 
-        // Allocate one `LocalId` per named loop variable.
-        let var_lids: Vec<Option<(String, LocalId)>> =
-            vars.into_iter().map(|vo| vo.map(|nm| (nm, self.alloc_local_id()))).collect();
+            // Allocate one `LocalId` per named loop variable.
+            let var_lids: Vec<Option<(String, LocalId)>> =
+                vars.into_iter().map(|vo| vo.map(|nm| (nm, this.alloc_local_id()))).collect();
 
-        let mut total_iters = 0usize;
-        self.run_foreach_dim(tree_idx, body, &dims, &var_lids, 0, &mut total_iters, ctx, loc);
+            let mut total_iters = 0usize;
+            this.run_foreach_dim(tree_idx, body, &dims, &var_lids, 0, &mut total_iters, ctx, loc);
 
-        ctx.break_cond = saved_break;
-        ctx.continue_cond = saved_cont;
-        ctx.restore_scope(&self.builder, saved_decls, saved_tdefs);
+            ctx.restore_scope(&this.builder, saved_decls, saved_tdefs);
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -940,7 +954,13 @@ impl<'a> DesignLowerer<'a> {
             return;
         }
 
-        let caller_reach = ctx.effective_reach(&mut self.builder, loc);
+        let caller_local = ctx.local_reach(&mut self.builder, loc);
+        if self.builder.const_cval(caller_local).is_some_and(|cv| cv.known() && !cv.is_true()) {
+            return;
+        }
+        let local_is_one = self.is_const_one(caller_local);
+        let pre_ctx = (!local_is_one).then(|| ctx.clone());
+        let caller_reach = self.builder.alloc_and1(ctx.path_cond, caller_local, loc);
         let reach_is_one = self.is_const_one(caller_reach);
         let owner_inst = sub_inst.unwrap_or(ctx.inst_id);
         let gen_consts = self.collect_scope_gen_consts(owner_inst, &sub_prefix);
@@ -1059,13 +1079,41 @@ impl<'a> DesignLowerer<'a> {
         }
         self.call_stack.pop();
 
-        ctx.cur_syms = sub_ctx.cur_syms;
-        ctx.slot_writes = sub_ctx.slot_writes;
+        let copy_out_vals: Vec<(ObjVal, RtlType, NodeId)> = copy_outs
+            .into_iter()
+            .filter_map(|(flid, fty, actual_lhs)| {
+                sub_ctx.cur_locals.get(&flid).cloned().map(|ov| (ov, fty, actual_lhs))
+            })
+            .collect();
 
-        // Copy `output` and `inout` formals back into caller actuals.
-        for (flid, fty, actual_lhs) in copy_outs {
-            let Some(out_ov) = sub_ctx.cur_locals.get(&flid).cloned() else { continue };
-            let _ = mux_obj_val;
+        if let Some(pre_ctx) = pre_ctx {
+            let saved_ret = pre_ctx.returned_cond;
+            let saved_brk = pre_ctx.break_cond;
+            let saved_cnt = pre_ctx.continue_cond;
+            let saved_locals = pre_ctx.cur_locals.clone();
+            let saved_decls = pre_ctx.local_decls.clone();
+            let mut merged = self.merge_branch_ctxs(
+                caller_local,
+                sub_ctx,
+                pre_ctx,
+                false,
+                crate::ir::BranchOrigin::If,
+                crate::ir::DecisionModifier::None,
+                loc,
+            );
+            merged.returned_cond = saved_ret;
+            merged.break_cond = saved_brk;
+            merged.continue_cond = saved_cnt;
+            merged.cur_locals = saved_locals;
+            merged.local_decls = saved_decls;
+            *ctx = merged;
+        } else {
+            ctx.cur_syms = sub_ctx.cur_syms;
+            ctx.slot_writes = sub_ctx.slot_writes;
+        }
+
+        // Copy `output` and `inout` formals back into caller actuals (gated on `ctx.local_reach()` == `caller_local`).
+        for (out_ov, fty, actual_lhs) in copy_out_vals {
             self.write_subroutine_output_to_caller(tree_idx, actual_lhs, out_ov, &fty, ctx, loc);
         }
     }

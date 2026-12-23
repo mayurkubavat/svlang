@@ -8,7 +8,7 @@ use sv_syntax::{Child, NodeId, SyntaxKind};
 use crate::builder::{BuildKind, NetBuilder};
 use crate::drivers::{DriverKind, NetEquiv, TriEnable};
 use crate::expr_lower::{extract_lsb_bit0, ObjSlot, ObjVal};
-use crate::ir::{ClockSpec, Edge, NetOp, State, StateId, ValueId};
+use crate::ir::{AsyncReset, ClockSpec, Edge, NetOp, State, StateId, ValueId};
 
 use super::tristate::TriObjVal;
 use super::{own_first_tok, DesignLowerer};
@@ -567,9 +567,6 @@ impl<'a> DesignLowerer<'a> {
             } else {
                 format!("{inst_path}.{}.{inst_label}.q", item.scope_prefix)
             };
-            let state_id = StateId(self.builder.states.len() as u32);
-            let out_val =
-                self.builder.alloc_raw(1, false, true, BuildKind::StateOut(state_id), Some(state_name.clone()), loc);
             let init_cv = match udp.init {
                 Some(b'0') => Some(CVal::new(1, false, 0)),
                 Some(b'1') => Some(CVal::new(1, false, 1)),
@@ -577,17 +574,131 @@ impl<'a> DesignLowerer<'a> {
                 _ => None,
             };
 
-            if let Some((ccol, cedge)) = clk_col {
+            let out_val = if let Some((ccol, cedge)) = clk_col {
                 // Edge-triggered sequential UDP (`State` clocked by `(in_vals[ccol], cedge)`).
-                let mut sync_next = out_val;
-                for row in udp.rows.iter().rev() {
-                    let row_is_active_edge = match row.inputs[ccol] {
-                        UdpInputSym::Edge(b'0', b'1') | UdpInputSym::EdgePotPos => cedge == Edge::Posedge,
-                        UdpInputSym::Edge(b'1', b'0') | UdpInputSym::EdgePotNeg => cedge == Edge::Negedge,
+                let is_edge_sym = |sym: UdpInputSym| -> bool {
+                    matches!(
+                        sym,
+                        UdpInputSym::Edge(_, _)
+                            | UdpInputSym::EdgeAny
+                            | UdpInputSym::EdgePotPos
+                            | UdpInputSym::EdgePotNeg
+                    )
+                };
+                let is_wildcard_level =
+                    |sym: UdpInputSym| -> bool { matches!(sym, UdpInputSym::LevelAny | UdpInputSym::LevelBit) };
+                let matches_0 = |b: u8| matches!(b, b'0' | b'?' | b'b' | b'B');
+                let matches_1 = |b: u8| matches!(b, b'1' | b'?' | b'b' | b'B');
+                let edge_matches_clk = |sym: UdpInputSym| -> bool {
+                    match sym {
+                        UdpInputSym::Edge(a, b) => match cedge {
+                            Edge::Posedge => matches_0(a) && matches_1(b),
+                            Edge::Negedge => matches_1(a) && matches_0(b),
+                            Edge::AnyEdge => (matches_0(a) && matches_1(b)) || (matches_1(a) && matches_0(b)),
+                        },
+                        UdpInputSym::EdgePotPos => cedge == Edge::Posedge,
+                        UdpInputSym::EdgePotNeg => cedge == Edge::Negedge,
                         UdpInputSym::EdgeAny => true,
                         _ => false,
-                    };
-                    if !row_is_active_edge {
+                    }
+                };
+                let is_opposite_real_edge = |sym: UdpInputSym| -> bool {
+                    match cedge {
+                        Edge::Posedge => {
+                            matches!(
+                                sym,
+                                UdpInputSym::Edge(a, b) if matches_1(a) && matches_0(b)
+                            ) || matches!(sym, UdpInputSym::EdgePotNeg)
+                        }
+                        Edge::Negedge => {
+                            matches!(
+                                sym,
+                                UdpInputSym::Edge(a, b) if matches_0(a) && matches_1(b)
+                            ) || matches!(sym, UdpInputSym::EdgePotPos)
+                        }
+                        Edge::AnyEdge => false,
+                    }
+                };
+
+                // Inspect non-active-edge rows where `output != NoChange` for a single
+                // unambiguous level-sensitive asynchronous reset/preset control.
+                let mut async_ctrl: Option<(usize, bool, UdpOutSym)> = None;
+                let mut unsupported_non_edge = false;
+                for row in &udp.rows {
+                    if row.output == UdpOutSym::NoChange {
+                        continue;
+                    }
+                    if is_opposite_real_edge(row.inputs[ccol]) || row.inputs[ccol] == UdpInputSym::EdgeAny {
+                        unsupported_non_edge = true;
+                        break;
+                    }
+                    if edge_matches_clk(row.inputs[ccol]) {
+                        continue;
+                    }
+                    let has_any_edge = row.inputs.iter().any(|&s| is_edge_sym(s));
+                    if has_any_edge {
+                        let non_clk_edge = row.inputs.iter().enumerate().any(|(ci, &s)| ci != ccol && is_edge_sym(s));
+                        if non_clk_edge {
+                            unsupported_non_edge = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if !is_wildcard_level(row.inputs[ccol]) || !row.state.is_none_or(is_wildcard_level) {
+                        unsupported_non_edge = true;
+                        break;
+                    }
+                    let constrained: Vec<(usize, UdpInputSym)> = row
+                        .inputs
+                        .iter()
+                        .enumerate()
+                        .filter(|&(ci, &s)| ci != ccol && !is_wildcard_level(s))
+                        .map(|(ci, &s)| (ci, s))
+                        .collect();
+                    if constrained.len() == 1 && matches!(constrained[0].1, UdpInputSym::Level0 | UdpInputSym::Level1) {
+                        let cand = (constrained[0].0, constrained[0].1 == UdpInputSym::Level1, row.output);
+                        match async_ctrl {
+                            None => async_ctrl = Some(cand),
+                            Some(prev) if prev == cand => {}
+                            Some(_) => {
+                                unsupported_non_edge = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        unsupported_non_edge = true;
+                        break;
+                    }
+                }
+                if unsupported_non_edge {
+                    self.builder.unsup(
+                        loc,
+                        format!(
+                            "sequential UDP '{udp_name}' has multiple or ambiguous asynchronous/non-edge transition rows"
+                        ),
+                    );
+                    continue;
+                }
+
+                let state_id = StateId(self.builder.states.len() as u32);
+                let out_val = self.builder.alloc_raw(
+                    1,
+                    false,
+                    true,
+                    BuildKind::StateOut(state_id),
+                    Some(state_name.clone()),
+                    loc,
+                );
+                let async_reset = async_ctrl.map(|(rcol, active_high, rst_out)| {
+                    let rst_val = out_const(&mut self.builder, rst_out, out_val);
+                    AsyncReset { signal: in_vals[rcol], active_high, value: rst_val }
+                });
+
+                // IEEE 1800 §29.3.5: unmatched active-edge input combinations produce `1'bx`
+                // unless an explicit `-` hold rule covers them.
+                let mut sync_next = self.builder.alloc_const(CVal::all_x(1, false), true, loc);
+                for row in udp.rows.iter().rev() {
+                    if !edge_matches_clk(row.inputs[ccol]) {
                         continue;
                     }
                     let mut cond = self.builder.alloc_const(CVal::new(1, false, 1), false, loc);
@@ -615,7 +726,7 @@ impl<'a> DesignLowerer<'a> {
                         sync_next = self.builder.alloc_op(NetOp::Mux, vec![cond, rv, sync_next], 1, false, true, loc);
                     }
                 }
-                let clk = ClockSpec { signal: in_vals[ccol], edge: cedge };
+                let clk = ClockSpec::simple(in_vals[ccol], cedge);
                 self.builder.states.push(State {
                     id: state_id,
                     name: state_name,
@@ -623,15 +734,26 @@ impl<'a> DesignLowerer<'a> {
                     signed: false,
                     four_state: true,
                     clock: Some(clk),
-                    async_reset: None,
+                    async_reset,
                     latch_enable: None,
+                    model_step: false,
                     init: init_cv,
                     next: sync_next,
                     out: out_val,
                     loc,
                 });
+                out_val
             } else {
                 // Level-sensitive sequential UDP (transparent latch).
+                let state_id = StateId(self.builder.states.len() as u32);
+                let out_val = self.builder.alloc_raw(
+                    1,
+                    false,
+                    true,
+                    BuildKind::StateOut(state_id),
+                    Some(state_name.clone()),
+                    loc,
+                );
                 let mut next_v = out_val;
                 let mut latch_en = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
                 for row in udp.rows.iter().rev() {
@@ -670,12 +792,14 @@ impl<'a> DesignLowerer<'a> {
                     clock: None,
                     async_reset: None,
                     latch_enable: Some(latch_en),
+                    model_step: false,
                     init: init_cv,
                     next: next_v,
                     out: out_val,
                     loc,
                 });
-            }
+                out_val
+            };
 
             if let Some(oe) = out_eid {
                 self.drive_bound_lhs_continuous(&arena, oe, ObjVal::Packed(out_val), DriverKind::ContinuousAssign, loc);

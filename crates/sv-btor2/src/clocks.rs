@@ -21,7 +21,7 @@
 use sv_netlist::{ClockSpec, Edge, ValueId, ValueKind};
 use sv_semantic::SampledKind;
 
-use crate::{rejected, unsupported, Btor2XSource, Fail, Writer, MAX_CLOCK_CYCLE};
+use crate::{rejected, unsupported, Fail, Writer, MAX_CLOCK_CYCLE};
 
 /// A clock that the model drives as a square wave over model steps.
 pub(crate) struct Wave {
@@ -65,6 +65,9 @@ impl Writer<'_> {
         let mut computed: Vec<usize> = Vec::new();
         let is_input = |v: ValueId| matches!(nl.value(v).kind, ValueKind::Input(_));
         for (i, s) in nl.states.iter().enumerate() {
+            if s.model_step {
+                continue;
+            }
             match s.clock {
                 Some(c) if !self.opts.clocks.is_empty() && !is_input(c.signal) => computed.push(i),
                 Some(c) => uses.push((c, s.name.clone())),
@@ -98,14 +101,34 @@ impl Writer<'_> {
                 None => {}
             }
         }
-        // Everything on one edge of one clock, computed or not: one step is that edge.
+        for l in &nl.liveness {
+            if on_computed(l.clock) {
+                others.push(l.clock);
+            } else {
+                uses.push((l.clock, l.label.clone().unwrap_or_else(|| "a liveness property".into())));
+            }
+        }
+        for v in &nl.values {
+            if let ValueKind::ClockEdge(k) = v.kind {
+                if on_computed(k) {
+                    others.push(k);
+                } else {
+                    uses.push((k, "a multi-clock property".into()));
+                }
+            }
+        }
+        // Everything on one edge (not `AnyEdge`) of one non-computed clock: one step is that edge.
         let all: Vec<ClockSpec> = uses
             .iter()
             .map(|(c, _)| *c)
             .chain(computed.iter().map(|&i| nl.states[i].clock.expect("a computed clock")))
             .chain(others.iter().copied())
             .collect();
-        if all.iter().all(|c| *c == all[0]) {
+        let single_edge = all.is_empty()
+            || (computed.is_empty()
+                && others.is_empty()
+                && all.iter().all(|c| c.signal == all[0].signal && c.edge == all[0].edge && c.edge != Edge::AnyEdge));
+        if single_edge {
             return Ok((Vec::new(), Vec::new(), false));
         }
         let reads_clocks = !computed.is_empty() || !others.is_empty();
@@ -166,6 +189,11 @@ impl Writer<'_> {
                 None if one_clock && self.opts.both_edges => (1, 0),
                 None if one_clock => {
                     let other = uses.iter().find(|(k, _)| k.edge != c0.edge).map_or("", |(_, n)| n.as_str());
+                    if other.is_empty() {
+                        return rejected(format!(
+                            "{n0} is clocked on both edges (`edge`); every register steps on each model step"
+                        ));
+                    }
                     return rejected(format!(
                         "blocks clocked on different edges ({n0}, {other}); every register steps on each model step"
                     ));
@@ -199,8 +227,8 @@ impl Writer<'_> {
     }
 
     /// Emits a 1-bit Btor2 node that is true when computed clock `clock` had its active edge
-    /// between the previous step and this step. A state (`<prefix>_clk_<n>`) holds the
-    /// previous step's clock level; no edge fires in step 0.
+    /// between the previous step and this step (including `AnyEdge` and optional `iff` gating).
+    /// A state (`<prefix>_clk_<n>`) holds the previous step's clock level; no edge fires in step 0.
     pub(crate) fn computed_edge(&mut self, clock: ClockSpec) -> Result<u32, Fail> {
         // The clock's logic first, operands before users (it may be reached before it is
         // written).
@@ -209,28 +237,55 @@ impl Writer<'_> {
         }
         let now = self.value(clock.signal)?;
         let now = self.bool(now);
-        let rising = clock.edge == Edge::Posedge;
-        let was = match self.clock_before.get(&(now, rising)) {
-            Some(&s) => s,
-            None => {
-                let k = self.clock_before.len();
-                // An initial value is declared before its state, as the format asks.
-                let quiet = self.konst(if rising { "1" } else { "0" }.into());
-                let s = self.state(1, &format!("{}_clk_{k}", self.opts.name_prefix));
-                let srt = self.sort(1);
-                self.line(format!("init {srt} {s} {quiet}"));
-                self.pending.push((srt, s, now));
-                self.clock_before.insert((now, rising), s);
-                s
+        let get_was = |this: &mut Self, rising: bool| -> u32 {
+            match this.clock_before.get(&(now, rising)) {
+                Some(&s) => s,
+                None => {
+                    let k = this.clock_before.len();
+                    // An initial value is declared before its state, as the format asks.
+                    let quiet = this.konst(if rising { "1" } else { "0" }.into());
+                    let s = this.state(1, &format!("{}_clk_{k}", this.opts.name_prefix));
+                    let srt = this.sort(1);
+                    this.line(format!("init {srt} {s} {quiet}"));
+                    this.pending.push((srt, s, now));
+                    this.clock_before.insert((now, rising), s);
+                    s
+                }
             }
         };
-        Ok(if rising {
-            let low = self.un("not", was);
-            self.bin("and", low, now)
-        } else {
-            let low = self.un("not", now);
-            self.bin("and", was, low)
-        })
+        let mut edge = match clock.edge {
+            Edge::Posedge => {
+                let was = get_was(self, true);
+                let low = self.un("not", was);
+                self.bin("and", low, now)
+            }
+            Edge::Negedge => {
+                let was = get_was(self, false);
+                let low = self.un("not", now);
+                self.bin("and", was, low)
+            }
+            Edge::AnyEdge => {
+                // Step 0: `was_r = 1, was_f = 0` -> `(!1 & now) | (0 & !now) = 0`.
+                // Step t >= 1: `was_r = was_f = prev` -> `(!prev & now) | (prev & !now) = prev ^ now`.
+                let was_r = get_was(self, true);
+                let was_f = get_was(self, false);
+                let low_was = self.un("not", was_r);
+                let rise = self.bin("and", low_was, now);
+                let low_now = self.un("not", now);
+                let fall = self.bin("and", was_f, low_now);
+                self.bin("or", rise, fall)
+            }
+        };
+        if let Some(iff_id) = clock.iff {
+            for v in self.cone(iff_id) {
+                self.value(v)?;
+            }
+            let iff_n = self.value(iff_id)?;
+            let iff_b = self.bool(iff_n);
+            let iff_was = self.value_before(iff_b, false);
+            edge = self.bin("and", edge, iff_was);
+        }
+        Ok(edge)
     }
 
     /// Returns a state holding node `v`'s value from the previous model step
@@ -252,7 +307,9 @@ impl Writer<'_> {
     }
 
     /// Lowers `$past(v, depth)` on a computed clock with edge `edge` and optional `gate`.
-    pub(crate) fn past_computed(&mut self, v: u32, gate: Option<u32>, depth: u32, edge: u32) -> u32 {
+    /// Initializes history states to `0` iff `zero_init` is `true` (IEEE 1800-2023 §16.9.3
+    /// 2-state default or [`crate::Options::zero_init`]).
+    pub(crate) fn past_computed(&mut self, v: u32, gate: Option<u32>, depth: u32, edge: u32, zero_init: bool) -> u32 {
         let mut shift = edge;
         if let Some(g) = gate {
             let was = self.value_before(g, false);
@@ -261,15 +318,19 @@ impl Writer<'_> {
         let mut below = self.value_before(v, false);
         let mut value = v;
         for d in 1..=depth {
-            let key = (v, gate, edge, d);
+            let key = (v, gate, edge, d, zero_init);
             let (state, shown) = match self.history_computed.get(&key) {
                 Some(&made) => made,
                 None => {
                     let w = self.w(v);
                     let k = self.history.len() + self.history_computed.len();
+                    let z = zero_init.then(|| self.num(w, 0));
                     let state = self.state(w, &format!("{}_past_{k}", self.opts.name_prefix));
-                    let shown = self.ite(shift, below, state);
                     let srt = self.sort(w);
+                    if let Some(z) = z {
+                        self.line(format!("init {srt} {state} {z}"));
+                    }
+                    let shown = self.ite(shift, below, state);
                     self.pending.push((srt, state, shown));
                     self.history_computed.insert(key, (state, shown));
                     (state, shown)
@@ -282,7 +343,8 @@ impl Writer<'_> {
     }
 
     /// Lowers register `sidx` driven by a clock computed in the design, pairing a held-value
-    /// state (`<prefix>_reg_<n>`) with a previous-step data state (`<prefix>_data_<n>`).
+    /// state preserving the RTL state symbol name with a previous-step pipeline helper state
+    /// (`<prefix>_clkdata_<n>`).
     pub(crate) fn computed_register(&mut self, sidx: usize) -> Result<u32, Fail> {
         let st = &self.nl.states[sidx];
         let (w, name) = (st.width, st.name.clone());
@@ -291,15 +353,9 @@ impl Writer<'_> {
             return rejected(format!("register {name}: its clock is computed from its own value within a step"));
         }
         let n = self.computed_regs.len();
-        let (before, before_sym) = self.state_named(w, &format!("{}_reg_{n}", self.opts.name_prefix));
-        if let Some(init) = self.init_bits(st) {
-            let c = self.konst(init);
-            let srt = self.sort(w);
-            self.line(format!("init {srt} {before} {c}"));
-        } else {
-            self.x_sources.uninit_states.push(Btor2XSource { node: before, symbol: before_sym, width: w });
-        }
-        let data = self.state(w, &format!("{}_data_{n}", self.opts.name_prefix));
+        let (before, before_sym) = self.state_named(w, &name);
+        self.emit_state_init(sidx, before, before_sym);
+        let data = self.state(w, &format!("{}_clkdata_{n}", self.opts.name_prefix));
         let edge = self.computed_edge(clock)?;
         let value = self.ite(edge, data, before);
         self.computed_regs.push((sidx, before, data, value));
@@ -368,23 +424,54 @@ impl Writer<'_> {
         });
     }
 
-    /// Returns the Btor2 node that is true in model steps ending in `clock`'s active edge,
-    /// or `None` when every step is an active edge (single-clock single-edge design).
-    pub(crate) fn fire(&mut self, clock: Option<ClockSpec>) -> Option<u32> {
-        let c = clock?;
-        let w = self.waves.iter().find(|w| w.signal == c.signal)?;
-        Some(match c.edge {
-            Edge::Posedge => w.rise,
-            Edge::Negedge => w.fall,
-        })
+    /// Returns the Btor2 node that is true in model steps ending in `clock`'s active edge
+    /// (including `AnyEdge` and optional `iff` gating), or `None` when every step is an active
+    /// ungated edge (single-clock single-edge design).
+    pub(crate) fn fire(&mut self, clock: Option<ClockSpec>) -> Result<Option<u32>, Fail> {
+        let Some(c) = clock else { return Ok(None) };
+        let base = if let Some(w) = self.waves.iter().find(|w| w.signal == c.signal) {
+            let (rise, fall) = (w.rise, w.fall);
+            Some(match c.edge {
+                Edge::Posedge => rise,
+                Edge::Negedge => fall,
+                Edge::AnyEdge => self.bin("or", rise, fall),
+            })
+        } else {
+            None
+        };
+        let Some(iff_id) = c.iff else {
+            return Ok(base);
+        };
+        for v in self.cone(iff_id) {
+            self.value(v)?;
+        }
+        let iff_n = self.value(iff_id)?;
+        let iff_b = self.bool(iff_n);
+        Ok(Some(match base {
+            Some(b) => self.bin("and", b, iff_b),
+            None => iff_b,
+        }))
+    }
+
+    /// Emits a 1-bit Btor2 node evaluating to `1` on model steps where `clock` fires
+    /// (supporting primary wave clocks, `AnyEdge`, and `iff` gating).
+    /// Fails closed for computed clocks to prevent 1-step phase skew against primary `Wave` edges.
+    pub(crate) fn clock_edge_node(&mut self, clock: ClockSpec) -> Result<u32, Fail> {
+        if self.is_computed(Some(clock)) {
+            return unsupported("multi-clock property referencing a computed clock is not yet supported in Btor2");
+        }
+        match self.fire(Some(clock))? {
+            Some(f) => Ok(f),
+            None => Ok(self.num(1, 1)),
+        }
     }
 
     /// Gates `v` to the steps in which `clock` fires.
-    pub(crate) fn on_edge(&mut self, clock: Option<ClockSpec>, v: u32) -> u32 {
-        match self.fire(clock) {
+    pub(crate) fn on_edge(&mut self, clock: Option<ClockSpec>, v: u32) -> Result<u32, Fail> {
+        Ok(match self.fire(clock)? {
             Some(f) => self.bin("and", f, v),
             None => v,
-        }
+        })
     }
 }
 

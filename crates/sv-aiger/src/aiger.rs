@@ -7,8 +7,8 @@
 //!   and AND gates (delta-encoded varints in binary mode, explicit triples in
 //!   ASCII mode).
 //! - Bad-state (`B`), invariant constraint (`C`), justice liveness (`J`), and
-//!   fairness (`F`) sections. When a file has no `B` section, outputs (`O`) are
-//!   treated as bad states (AIGER 1.0 compatibility).
+//!   fairness (`F`) sections. When a file has neither a `B` nor a `J` section,
+//!   outputs (`O`) are treated as bad states (AIGER 1.0 compatibility).
 //! - Symbol tables (`i<k>`, `l<k>`, `b<k>`, `j<k>`) up to an optional comment
 //!   section (`c`).
 //!
@@ -186,7 +186,7 @@ pub fn read(bytes: &[u8]) -> Result<Aig> {
             }
         }
     }
-    g.bads = if bads.is_empty() { outs } else { bads };
+    g.bads = if bads.is_empty() && justice.is_empty() { outs } else { bads };
     g.bad_names = vec![String::new(); g.bads.len()];
     for (k, n) in bad_names {
         if let Some(slot) = g.bad_names.get_mut(k) {
@@ -331,9 +331,56 @@ fn symbols(g: &Aig) -> String {
     s
 }
 
-/// Serializes `g` to ASCII AIGER 1.9 text (`.aag`). Latches with an [`Init::Expr`]
-/// reset are written as uninitialized (AIGER cannot express them).
+/// Lowers all [`Init::Expr`] latch initializers into AIGER 1.9-compatible [`Init::Free`] latches
+/// constrained in frame 0 via a 1-bit `$aiger_init_step` latch (`init = 1, next = 0`) and
+/// frame-0 equivalence constraints (`init_step -> (latch <=> expr)`).
+///
+/// Constant expressions (`FALSE`/`TRUE`) are folded directly into [`Init::Zero`]/[`Init::One`].
+/// If `g` has no [`Init::Expr`] latches, returns a clone of `g` unchanged.
+pub fn lower_expr_inits(g: &Aig) -> Aig {
+    let mut out = g.clone();
+    if !out.latches.iter().any(|l| matches!(l.init, Init::Expr(_))) {
+        return out;
+    }
+    let mut expr_latches: Vec<(usize, Lit, Lit)> = Vec::new();
+    for (idx, l) in out.latches.iter_mut().enumerate() {
+        if let Init::Expr(e) = l.init {
+            if e == crate::FALSE {
+                l.init = Init::Zero;
+            } else if e == crate::TRUE {
+                l.init = Init::One;
+            } else {
+                expr_latches.push((idx, l.lit, e));
+            }
+        }
+    }
+    if expr_latches.is_empty() {
+        return out;
+    }
+    let init_step = out.latch(Init::One);
+    out.set_next(init_step, crate::FALSE);
+    out.names.insert(crate::var(init_step), "$aiger_init_step".to_string());
+    for (idx, l_lit, expr_lit) in expr_latches {
+        out.latches[idx].init = Init::Free;
+        let diff = out.xor(l_lit, expr_lit);
+        let eq = crate::neg(diff);
+        let cond = out.or(crate::neg(init_step), eq);
+        out.constraints.push(cond);
+    }
+    out
+}
+
+/// Serializes `g` to ASCII AIGER 1.9 text (`.aag`). Any latch with an [`Init::Expr`]
+/// initializer is lowered via [`lower_expr_inits`] so frame-0 constraints are preserved
+/// without weakening to [`Init::Free`].
 pub fn write_ascii(g: &Aig) -> String {
+    let lowered;
+    let g = if g.latches.iter().any(|l| matches!(l.init, Init::Expr(_))) {
+        lowered = lower_expr_inits(g);
+        &lowered
+    } else {
+        g
+    };
     let (map, max_var) = renumber(g);
     let m = |l: Lit| 2 * map[(l >> 1) as usize] + (l & 1);
     let mut s = format_header("aag", max_var, g);
@@ -344,7 +391,8 @@ pub fn write_ascii(g: &Aig) -> String {
         let r = match l.init {
             Init::Zero => "0".to_string(),
             Init::One => "1".to_string(),
-            Init::Free | Init::Expr(_) => m(l.lit).to_string(),
+            Init::Free => m(l.lit).to_string(),
+            Init::Expr(_) => unreachable!("lower_expr_inits eliminates all Init::Expr latches"),
         };
         s += &format!("{} {} {}\n", m(l.lit), m(l.next), r);
     }
@@ -366,9 +414,17 @@ pub fn write_ascii(g: &Aig) -> String {
     s
 }
 
-/// Serializes `g` to binary AIGER 1.9 bytes (`.aig`). Latches with an [`Init::Expr`]
-/// reset are written as uninitialized.
+/// Serializes `g` to binary AIGER 1.9 bytes (`.aig`). Any latch with an [`Init::Expr`]
+/// initializer is lowered via [`lower_expr_inits`] so frame-0 constraints are preserved
+/// without weakening to [`Init::Free`].
 pub fn write_binary(g: &Aig) -> Vec<u8> {
+    let lowered;
+    let g = if g.latches.iter().any(|l| matches!(l.init, Init::Expr(_))) {
+        lowered = lower_expr_inits(g);
+        &lowered
+    } else {
+        g
+    };
     let (map, max_var) = renumber(g);
     let m = |l: Lit| 2 * map[(l >> 1) as usize] + (l & 1);
     let mut out = format_header("aig", max_var, g).into_bytes();
@@ -376,7 +432,8 @@ pub fn write_binary(g: &Aig) -> Vec<u8> {
         let r = match l.init {
             Init::Zero => String::new(),
             Init::One => " 1".into(),
-            Init::Free | Init::Expr(_) => format!(" {}", m(l.lit)),
+            Init::Free => format!(" {}", m(l.lit)),
+            Init::Expr(_) => unreachable!("lower_expr_inits eliminates all Init::Expr latches"),
         };
         out.extend(format!("{}{}\n", m(l.next), r).bytes());
     }
@@ -458,5 +515,81 @@ mod tests {
         let utf8_sym = "aag 1 1 0 0 0\n2\n\u{00e9}0 name\n name\n";
         let g = read(utf8_sym.as_bytes()).unwrap();
         assert_eq!(g.inputs.len(), 1);
+    }
+
+    #[test]
+    fn justice_aiger_with_outputs_does_not_promote_outputs_to_bads() {
+        // AIGER 1.9: M=1 I=1 L=0 O=1 A=0 B=0 C=0 J=1 F=0.
+        let aag_justice = "aag 1 1 0 1 0 0 0 1 0\n2\n2\n1\n2\n";
+        let g = read(aag_justice.as_bytes()).unwrap();
+        assert!(g.bads.is_empty(), "outputs must not become bads when justice is present: {:?}", g.bads);
+        assert_eq!(g.justice, vec![vec![2]]);
+
+        // AIGER 1.0 compatibility: M=1 I=1 L=0 O=1 A=0 (no B, no J) still maps O -> bads.
+        let aag_v10 = "aag 1 1 0 1 0\n2\n2\n";
+        let g10 = read(aag_v10.as_bytes()).unwrap();
+        assert_eq!(g10.bads, vec![2]);
+    }
+
+    #[test]
+    fn lower_expr_inits_and_writers_preserve_frame0_semantics() {
+        let mut g = Aig::new();
+        let inp = g.input();
+        g.names.insert(inp >> 1, "a".into());
+        let l_expr = g.latch(Init::Expr(inp));
+        g.names.insert(l_expr >> 1, "q_expr".into());
+        g.set_next(l_expr, neg(l_expr));
+        let l_zero = g.latch(Init::Expr(crate::FALSE));
+        g.set_next(l_zero, l_zero);
+        let l_one = g.latch(Init::Expr(crate::TRUE));
+        g.set_next(l_one, l_one);
+
+        let lowered = lower_expr_inits(&g);
+        assert!(lowered.latches.iter().all(|l| !matches!(l.init, Init::Expr(_))));
+        assert_eq!(lowered.latches[0].init, Init::Free);
+        assert_eq!(lowered.latches[1].init, Init::Zero);
+        assert_eq!(lowered.latches[2].init, Init::One);
+        assert_eq!(lowered.constraints.len(), 1);
+
+        // Both ASCII and binary writers automatically lower `Init::Expr` without weakening to Free.
+        for back in [read(write_ascii(&g).as_bytes()).unwrap(), read(&write_binary(&g)).unwrap()] {
+            assert_eq!(back.constraints.len(), 1);
+            let step_latch = back
+                .latches
+                .iter()
+                .find(|l| back.names.get(&(l.lit >> 1)).is_some_and(|n| n == "$aiger_init_step"))
+                .unwrap();
+            assert_eq!(step_latch.init, Init::One);
+            assert_eq!(step_latch.next, crate::FALSE);
+            let q_latch =
+                back.latches.iter().find(|l| back.names.get(&(l.lit >> 1)).is_some_and(|n| n == "q_expr")).unwrap();
+            let a_in = back.inputs[0];
+            // At frame 0 (step_latch == true), constraint holds iff q_expr == a.
+            for (a_val, q_val) in [(false, false), (false, true), (true, false), (true, true)] {
+                let vals = back.eval(|lit| {
+                    if lit == a_in {
+                        a_val
+                    } else if lit == q_latch.lit {
+                        q_val
+                    } else {
+                        lit == step_latch.lit
+                    }
+                });
+                assert_eq!(lit_val(&vals, back.constraints[0]), a_val == q_val);
+            }
+            // At frame >= 1 (step_latch == false), constraint is unconditionally true.
+            for (a_val, q_val) in [(false, true), (true, false)] {
+                let vals = back.eval(|lit| {
+                    if lit == a_in {
+                        a_val
+                    } else if lit == q_latch.lit {
+                        q_val
+                    } else {
+                        false
+                    }
+                });
+                assert!(lit_val(&vals, back.constraints[0]));
+            }
+        }
     }
 }

@@ -18,7 +18,7 @@ use super::MAX_CONSEQUENT_NFA_STATES;
 /// Internal sequence AST enriched with negated boolean leaves, negated `throughout` guards,
 /// and embedded complement DFAs (`NotWeak`) produced by property negation normal form.
 #[derive(Clone, Debug)]
-pub(super) enum NfaSeq {
+pub(crate) enum NfaSeq {
     Bool(ExprId),
     NotBool(ExprId),
     Delay { range: CycleRange, lhs: Option<Box<NfaSeq>>, rhs: Box<NfaSeq> },
@@ -36,7 +36,7 @@ pub(super) enum NfaSeq {
 }
 
 impl NfaSeq {
-    pub(super) fn from_seq(s: &SeqExpr) -> Self {
+    pub(crate) fn from_seq(s: &SeqExpr) -> Self {
         match s {
             SeqExpr::Bool(e) => Self::Bool(*e),
             SeqExpr::Delay { range, lhs, rhs } => Self::Delay {
@@ -61,7 +61,7 @@ impl NfaSeq {
         }
     }
 
-    pub(super) fn has_unbounded_wait(&self) -> bool {
+    pub(crate) fn has_unbounded_wait(&self) -> bool {
         match self {
             Self::Bool(_) | Self::NotBool(_) | Self::Clocked | Self::UnsupportedLocal => false,
             Self::Delay { range, lhs, rhs } => {
@@ -84,7 +84,7 @@ impl NfaSeq {
 
 /// 2-state boolean formula over property leaf expressions (used by `until` and its negations).
 #[derive(Clone, Debug)]
-pub(super) enum BoolFormula {
+pub(crate) enum BoolFormula {
     Const(bool),
     Leaf(ExprId),
     Not(Box<BoolFormula>),
@@ -93,29 +93,29 @@ pub(super) enum BoolFormula {
 
 /// Enclosing abort specification (`accept_on` / `sync_accept_on` vs `reject_on` / `sync_reject_on`).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct AbortSpec {
+pub(crate) struct AbortSpec {
     pub(crate) reject: bool,
     pub(crate) cond: ExprId,
 }
 
 /// Compiled sequence NFA fragment.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Frag {
+pub(crate) struct Frag {
     /// Whether the sequence admits the empty match (`start == end`).
-    pub(super) accepts_empty: bool,
+    pub(crate) accepts_empty: bool,
     /// Combinational signal true on the last tick of any non-empty match.
-    pub(super) end_now: Guard,
+    pub(crate) end_now: Guard,
     /// Shortest non-empty match length in clock ticks (`None` if no non-empty match exists).
-    pub(super) min_nonempty_len: Option<u32>,
+    pub(crate) min_nonempty_len: Option<u32>,
 }
 
-pub(super) struct SeqNfaBuilder<'a> {
+pub(crate) struct SeqNfaBuilder<'a> {
     nl: &'a Netlist,
     leaves: &'a [Option<ValueId>],
-    pub(super) pool: GuardPool,
-    pub(super) leaf_tab: LeafTable,
+    pub(crate) pool: GuardPool,
+    pub(crate) leaf_tab: LeafTable,
     /// Next-state formula for each allocated NFA flip-flop.
-    pub(super) state_next: Vec<Guard>,
+    pub(crate) state_next: Vec<Guard>,
     /// Stack of active `throughout` boolean guards.
     throughout_stack: Vec<Guard>,
     /// Maximum allowed NFA states.
@@ -125,7 +125,7 @@ pub(super) struct SeqNfaBuilder<'a> {
 }
 
 impl<'a> SeqNfaBuilder<'a> {
-    pub(super) fn new(nl: &'a Netlist, leaves: &'a [Option<ValueId>], max_states: usize) -> Self {
+    pub(crate) fn new(nl: &'a Netlist, leaves: &'a [Option<ValueId>], max_states: usize) -> Self {
         Self {
             nl,
             leaves,
@@ -266,7 +266,7 @@ impl<'a> SeqNfaBuilder<'a> {
         }
     }
 
-    pub(super) fn build(
+    pub(crate) fn build(
         &mut self,
         s: &NfaSeq,
         inject: Guard,
@@ -349,14 +349,16 @@ impl<'a> SeqNfaBuilder<'a> {
                 };
                 // `empty ##0 s` and `s ##0 empty` never match: `b` starts on the shared last tick `la - 1` of `a`,
                 // and only `b`'s non-empty matches (`end_now`) count!
-                let fb = self.build(b, fa.end_now, min_off.saturating_add(la.saturating_sub(1)), allow_first_match)?;
+                let rhs_allow_fm = allow_first_match && seq_has_single_fixed_latency(a);
+                let fb = self.build(b, fa.end_now, min_off.saturating_add(la.saturating_sub(1)), rhs_allow_fm)?;
                 let min_len = fb.min_nonempty_len.map(|lb| la.saturating_add(lb).saturating_sub(1));
                 Ok(Frag { accepts_empty: false, end_now: fb.end_now, min_nonempty_len: min_len })
             }
             NfaSeq::Delay { range, lhs: None, rhs } => {
                 bounds_checked(range, "the delay")?;
                 let delayed_inj = self.delay_signal(inject, range.min, range.max)?;
-                let fr = self.build(rhs, delayed_inj, min_off.saturating_add(range.min), allow_first_match)?;
+                let rhs_allow_fm = allow_first_match && range.max == CycleBound::Const(range.min);
+                let fr = self.build(rhs, delayed_inj, min_off.saturating_add(range.min), rhs_allow_fm)?;
                 let accepts_empty = range.min == 0 && fr.accepts_empty;
                 // If `rhs` accepts empty and `range` includes `n >= 1`, `##n empty` ends on tick `from + n - 1`!
                 let mut end_now = fr.end_now;
@@ -388,10 +390,12 @@ impl<'a> SeqNfaBuilder<'a> {
                 let mut min_len: Option<u32> = None;
 
                 // 1. `n == 0` fusion arm (`lhs ##0 rhs`), when `range.min == 0`.
+                let lhs_fixed_latency = seq_has_single_fixed_latency(lhs);
                 if range.min == 0 && fl.min_nonempty_len.is_some() {
                     let la = fl.min_nonempty_len.unwrap_or(1);
+                    let rhs0_allow_fm = allow_first_match && lhs_fixed_latency;
                     let fb0 =
-                        self.build(rhs, fl.end_now, min_off.saturating_add(la.saturating_sub(1)), allow_first_match)?;
+                        self.build(rhs, fl.end_now, min_off.saturating_add(la.saturating_sub(1)), rhs0_allow_fm)?;
                     end_now = self.pool.or(end_now, fb0.end_now)?;
                     if let Some(lb) = fb0.min_nonempty_len {
                         let l0 = la.saturating_add(lb).saturating_sub(1);
@@ -422,7 +426,9 @@ impl<'a> SeqNfaBuilder<'a> {
                     let start_r = self.delay_signal(e_pulse, lo_n - 1, shift_max)?;
                     let base_l = if fl.accepts_empty { 0 } else { fl.min_nonempty_len.unwrap_or(1) };
                     let rhs_off = min_off.saturating_add(base_l).saturating_add(lo_n - 1);
-                    let fr = self.build(rhs, start_r, rhs_off, allow_first_match)?;
+                    let rhs_allow_fm =
+                        allow_first_match && lhs_fixed_latency && shift_max == CycleBound::Const(lo_n - 1);
+                    let fr = self.build(rhs, start_r, rhs_off, rhs_allow_fm)?;
                     end_now = self.pool.or(end_now, fr.end_now)?;
                     if let Some(lr) = fr.min_nonempty_len {
                         if fl.accepts_empty || fl.min_nonempty_len.is_some() {
@@ -702,7 +708,7 @@ impl<'a> SeqNfaBuilder<'a> {
             }
             NfaSeq::FirstMatch(inner) => {
                 if !allow_first_match || self.in_loop {
-                    return Err("`first_match` over an unbounded antecedent or loop".into());
+                    return Err("`first_match` over a variable-latency prefix, unbounded antecedent, or loop".into());
                 }
                 let start_idx = self.state_next.len();
                 let f = self.build(inner, inject, min_off, true)?;
@@ -754,5 +760,31 @@ impl<'a> SeqNfaBuilder<'a> {
                 return Err("unbounded local-variable reassignment or assumption".into());
             }
         })
+    }
+}
+
+/// Returns `true` only for deterministic constant-length sequences (single fixed
+/// non-empty match latency, with no `Or`, variable `Repeat`, or variable `Delay` range).
+fn seq_has_single_fixed_latency(s: &NfaSeq) -> bool {
+    match s {
+        NfaSeq::Bool(_) | NfaSeq::NotBool(_) => true,
+        NfaSeq::Delay { range, lhs, rhs } => {
+            range.max == CycleBound::Const(range.min)
+                && lhs.as_deref().is_none_or(seq_has_single_fixed_latency)
+                && seq_has_single_fixed_latency(rhs)
+        }
+        NfaSeq::Fusion(a, b) => seq_has_single_fixed_latency(a) && seq_has_single_fixed_latency(b),
+        NfaSeq::Repeat { kind: RepeatKind::Consecutive, range, seq } => {
+            range.min >= 1 && range.max == CycleBound::Const(range.min) && seq_has_single_fixed_latency(seq)
+        }
+        NfaSeq::Throughout { seq, .. } | NfaSeq::FirstMatch(seq) => seq_has_single_fixed_latency(seq),
+        NfaSeq::Repeat { kind: RepeatKind::Goto | RepeatKind::NonConsecutive, .. }
+        | NfaSeq::Or(..)
+        | NfaSeq::NotWeak(_)
+        | NfaSeq::And(..)
+        | NfaSeq::Intersect(..)
+        | NfaSeq::Within(..)
+        | NfaSeq::Clocked
+        | NfaSeq::UnsupportedLocal => false,
     }
 }

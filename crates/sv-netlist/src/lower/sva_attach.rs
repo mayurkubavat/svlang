@@ -3,8 +3,8 @@
 
 use sv_semantic::fx::{FxMap, FxSet};
 use sv_semantic::{
-    BoundProperty, CVal, ElaboratedDesign, ExprArena, ExprId, InstanceId, Loc, LocalId, PropExpr, RtlType, SeqExpr,
-    SvaBinder, SvaClock, SvaEdge, SymbolId, SymbolKind,
+    BoundProperty, CVal, ElaboratedDesign, ExprArena, ExprId, ExprKind, InsideItem, InstanceId, Loc, LocalId, PropExpr,
+    RtlType, SeqExpr, SvaBinder, SvaClock, SvaEdge, SymbolId, SymbolKind,
 };
 use sv_syntax::{NodeId, Tree};
 
@@ -17,6 +17,11 @@ use crate::ir::{
 };
 
 use super::DesignLowerer;
+
+/// Clock-qualified lowered SVA expression entry `(expr, clock, value)`.
+pub(crate) type ClockedPropValue = (ExprId, Option<ClockSpec>, ValueId);
+/// Plain and clock-qualified lowered expression values for an external property.
+pub(crate) type ExternalPropValues = (Vec<(ExprId, ValueId)>, Vec<ClockedPropValue>);
 
 impl<'a> DesignLowerer<'a> {
     pub(super) fn collect_sva_recursive(
@@ -84,8 +89,10 @@ impl<'a> DesignLowerer<'a> {
         sva_arena: &ExprArena,
         properties: &[BoundProperty],
         prop_locals: &[Option<FxMap<LocalId, ObjVal>>],
-    ) -> Vec<Option<ValueId>> {
+    ) -> (Vec<Option<ValueId>>, Vec<ClockedPropValue>) {
         let mut out = vec![None; sva_arena.exprs.len()];
+        let mut out_clocked: FxMap<(ExprId, Option<ClockSpec>), ValueId> = FxMap::default();
+        let mut out_clocked_order: Vec<(ExprId, Option<ClockSpec>)> = Vec::new();
         let empty_syms = FxMap::default();
         let empty_locals = FxMap::default();
         let sym_slots = std::rc::Rc::clone(&self.sym_slots);
@@ -106,11 +113,111 @@ impl<'a> DesignLowerer<'a> {
                 self,
                 &mut builder,
                 &mut out,
+                &mut out_clocked,
+                &mut out_clocked_order,
             );
         }
 
         self.builder = builder;
-        out
+        let clocked_vec = out_clocked_order.into_iter().map(|(e, c)| (e, c, out_clocked[&(e, c)])).collect();
+        (out, clocked_vec)
+    }
+}
+
+/// Returns `true` if `id` is a compile-time constant with no `X`/`Z` bits (unwrapping
+/// coercion wrappers emitted by `bind_case_eq`).
+fn expr_is_known_const(arena: &ExprArena, id: ExprId) -> bool {
+    let e = arena.get(id);
+    if let Some(c) = &e.cval {
+        return c.known();
+    }
+    match &e.kind {
+        ExprKind::Const(c) => c.known(),
+        ExprKind::UnbasedUnsized(sv_semantic::BitState::Zero | sv_semantic::BitState::One) => true,
+        ExprKind::Resize { arg, .. } | ExprKind::CastSign { arg, .. } | ExprKind::CastFourState { arg, .. } => {
+            expr_is_known_const(arena, *arg)
+        }
+        _ => false,
+    }
+}
+
+/// Pure read-only predicate checking whether `eid` is a synthesized SVA property `case`
+/// condition (`CaseEq` with a known-constant RHS, or `LogOr` of such items).
+fn is_sva_case_cond_2state(arena: &ExprArena, eid: ExprId) -> bool {
+    match &arena.get(eid).kind {
+        ExprKind::Binary { op: sv_semantic::BinaryOp::CaseEq, rhs, .. } => expr_is_known_const(arena, *rhs),
+        ExprKind::Binary { op: sv_semantic::BinaryOp::LogOr, lhs, rhs } => {
+            is_sva_case_cond_2state(arena, *lhs) && is_sva_case_cond_2state(arena, *rhs)
+        }
+        _ => false,
+    }
+}
+
+/// Lowers a verified SVA property `case` condition (`is_sva_case_cond_2state == true`) to
+/// 2-state `NetOp::Eq` when `!config.allow_four_state_ops`, matching procedural `case`
+/// lowering (`proc/stmt.rs`). Preserves `NetOp::CaseEq` whenever `allow_four_state_ops` is
+/// enabled or any item contains `X`/`Z` bits (IEEE 1800-2023 §16.12.16).
+fn lower_sva_case_cond_2state<I: FuncInliner>(
+    arena: &ExprArena,
+    eid: ExprId,
+    lowerer: &mut ExprLowerer<'_, I>,
+    builder: &mut NetBuilder,
+) -> Option<ValueId> {
+    let loc = arena.get(eid).loc;
+    match &arena.get(eid).kind {
+        ExprKind::Binary { op: sv_semantic::BinaryOp::CaseEq, lhs, rhs } => {
+            let lv = lowerer.lower_packed(builder, *lhs)?;
+            let rv = lowerer.lower_packed(builder, *rhs)?;
+            Some(builder.alloc_op(crate::ir::NetOp::Eq, vec![lv, rv], 1, false, false, loc))
+        }
+        ExprKind::Binary { op: sv_semantic::BinaryOp::LogOr, lhs, rhs } => {
+            let lv = lower_sva_case_cond_2state(arena, *lhs, lowerer, builder)?;
+            let rv = lower_sva_case_cond_2state(arena, *rhs, lowerer, builder)?;
+            Some(builder.alloc_or1(lv, rv, loc))
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` if `id` contains any sampled-value system call (`$past`, `$rose`, `$fell`,
+/// `$stable`, `$changed`, `$sampled`) whose sampling clock may depend on enclosing clock flow.
+fn expr_has_sampled_call(arena: &ExprArena, id: ExprId) -> bool {
+    match &arena.get(id).kind {
+        ExprKind::Sampled { .. } => true,
+        ExprKind::SysCall { args, .. } | ExprKind::FuncCall { args, .. } | ExprKind::Concat(args) => {
+            args.iter().any(|&a| expr_has_sampled_call(arena, a))
+        }
+        ExprKind::Unary { arg, .. }
+        | ExprKind::Replicate { expr: arg, .. }
+        | ExprKind::Member { base: arg, .. }
+        | ExprKind::PartSelect { base: arg, .. }
+        | ExprKind::Resize { arg, .. }
+        | ExprKind::CastSign { arg, .. }
+        | ExprKind::CastFourState { arg, .. } => expr_has_sampled_call(arena, *arg),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::BitSelect { base: lhs, index: rhs, .. }
+        | ExprKind::IndexedPartSelect { base: lhs, base_idx: rhs, .. }
+        | ExprKind::ArrayIndex { base: lhs, index: rhs, .. } => {
+            expr_has_sampled_call(arena, *lhs) || expr_has_sampled_call(arena, *rhs)
+        }
+        ExprKind::Cond { cond, then_val, else_val } => {
+            expr_has_sampled_call(arena, *cond)
+                || expr_has_sampled_call(arena, *then_val)
+                || expr_has_sampled_call(arena, *else_val)
+        }
+        ExprKind::Inside { expr: target, items } => {
+            expr_has_sampled_call(arena, *target)
+                || items.iter().any(|item| match item {
+                    InsideItem::Single(ie) => expr_has_sampled_call(arena, *ie),
+                    InsideItem::Range(lo, hi) => expr_has_sampled_call(arena, *lo) || expr_has_sampled_call(arena, *hi),
+                })
+        }
+        ExprKind::AssignPattern(entries) => entries.iter().any(|(_, ae)| expr_has_sampled_call(arena, *ae)),
+        ExprKind::Tagged { value, .. } => value.is_some_and(|v| expr_has_sampled_call(arena, v)),
+        ExprKind::Matches { expr, guard, .. } => {
+            expr_has_sampled_call(arena, *expr) || guard.is_some_and(|g| expr_has_sampled_call(arena, g))
+        }
+        ExprKind::Symbol(_) | ExprKind::Local(_) | ExprKind::Const(_) | ExprKind::UnbasedUnsized(_) => false,
     }
 }
 
@@ -126,101 +233,135 @@ fn lower_bound_property_exprs<I: FuncInliner>(
     inliner: &mut I,
     builder: &mut NetBuilder,
     out: &mut [Option<ValueId>],
+    out_clocked: &mut FxMap<(ExprId, Option<ClockSpec>), ValueId>,
+    out_clocked_order: &mut Vec<(ExprId, Option<ClockSpec>)>,
 ) {
-    let mut lower_one =
-        |eid: ExprId, is_clk_sig: bool, active_clock: Option<ClockSpec>, builder: &mut NetBuilder| -> Option<ValueId> {
-            let idx = eid.0 as usize;
-            if let Some(existing) = out.get(idx).and_then(|v| *v) {
+    let mut lower_one_or_case2 = |eid: ExprId,
+                                  is_clk_sig: bool,
+                                  active_clock: Option<ClockSpec>,
+                                  builder: &mut NetBuilder,
+                                  is_if_cond: bool|
+     -> Option<ValueId> {
+        let idx = eid.0 as usize;
+        let has_sampled = !is_clk_sig && expr_has_sampled_call(arena, eid);
+        if has_sampled {
+            if let Some(&existing) = out_clocked.get(&(eid, active_clock)) {
                 return Some(existing);
             }
-            let loc = arena.get(eid).loc;
-            let mut lowerer = ExprLowerer {
-                arena,
-                config,
-                active_clock,
-                sym_slots,
-                slot_placeholders: placeholders,
-                cur_syms: empty_syms,
-                cur_locals: empty_locals,
-                inliner,
-            };
-            let raw = lowerer.lower_packed(builder, eid)?;
-            let val = if is_clk_sig { extract_lsb_bit0(builder, raw, loc) } else { raw };
-            if let Some(slot) = out.get_mut(idx) {
-                *slot = Some(val);
-            }
-            Some(val)
+        } else if let Some(existing) = out.get(idx).and_then(|v| *v) {
+            return Some(existing);
+        }
+        let loc = arena.get(eid).loc;
+        let mut lowerer = ExprLowerer {
+            arena,
+            config,
+            active_clock,
+            sym_slots,
+            slot_placeholders: placeholders,
+            cur_syms: empty_syms,
+            cur_locals: empty_locals,
+            inliner,
         };
+        let raw = if is_if_cond && !config.allow_four_state_ops && is_sva_case_cond_2state(arena, eid) {
+            lower_sva_case_cond_2state(arena, eid, &mut lowerer, builder)?
+        } else {
+            lowerer.lower_packed(builder, eid)?
+        };
+        let val = if is_clk_sig { extract_lsb_bit0(builder, raw, loc) } else { raw };
+        if has_sampled {
+            if out_clocked.insert((eid, active_clock), val).is_none() {
+                out_clocked_order.push((eid, active_clock));
+            }
+            if let Some(slot) = out.get_mut(idx) {
+                if slot.is_none() {
+                    *slot = Some(val);
+                }
+            }
+        } else if let Some(slot) = out.get_mut(idx) {
+            *slot = Some(val);
+        }
+        Some(val)
+    };
 
     fn resolve_sva_clock<F>(clock: &SvaClock, lower_one: &mut F, builder: &mut NetBuilder) -> Option<ClockSpec>
     where
-        F: FnMut(ExprId, bool, Option<ClockSpec>, &mut NetBuilder) -> Option<ValueId>,
+        F: FnMut(ExprId, bool, Option<ClockSpec>, &mut NetBuilder, bool) -> Option<ValueId>,
     {
-        let sig_val = lower_one(clock.signal, true, None, builder);
-        let clk_spec = sig_val.and_then(|signal| match clock.edge {
-            SvaEdge::Posedge => Some(ClockSpec { signal, edge: Edge::Posedge }),
-            SvaEdge::Negedge => Some(ClockSpec { signal, edge: Edge::Negedge }),
-            SvaEdge::AnyEdge => None,
-        });
-        if let Some(iff_e) = clock.iff {
-            let _ = lower_one(iff_e, false, clk_spec, builder);
-        }
-        clk_spec
+        let sig_val = lower_one(clock.signal, true, None, builder, false)?;
+        let edge = match clock.edge {
+            SvaEdge::Posedge => Edge::Posedge,
+            SvaEdge::Negedge => Edge::Negedge,
+            SvaEdge::AnyEdge => Edge::AnyEdge,
+        };
+        let base_clk = ClockSpec::simple(sig_val, edge);
+        let iff = clock.iff.and_then(|iff_e| lower_one(iff_e, false, Some(base_clk), builder, false));
+        Some(ClockSpec { signal: sig_val, edge, iff })
     }
 
-    fn walk_seq<F>(seq: &SeqExpr, clk: Option<ClockSpec>, lower_one: &mut F, builder: &mut NetBuilder)
+    /// Walks `seq` lowering all leaf expressions under the flowing clock per IEEE 1800-2023 §16.13.3,
+    /// returning the trailing clock at the end of `seq`.
+    fn walk_seq<F>(
+        seq: &SeqExpr,
+        clk: Option<ClockSpec>,
+        lower_one: &mut F,
+        builder: &mut NetBuilder,
+    ) -> Option<ClockSpec>
     where
-        F: FnMut(ExprId, bool, Option<ClockSpec>, &mut NetBuilder) -> Option<ValueId>,
+        F: FnMut(ExprId, bool, Option<ClockSpec>, &mut NetBuilder, bool) -> Option<ValueId>,
     {
         match seq {
             SeqExpr::Bool(e) => {
-                let _ = lower_one(*e, false, clk, builder);
+                let _ = lower_one(*e, false, clk, builder, false);
+                clk
             }
             SeqExpr::Delay { lhs, rhs, .. } => {
-                if let Some(l) = lhs {
-                    walk_seq(l, clk, lower_one, builder);
-                }
-                walk_seq(rhs, clk, lower_one, builder);
+                let rhs_clk = match lhs {
+                    Some(l) => walk_seq(l, clk, lower_one, builder),
+                    None => clk,
+                };
+                walk_seq(rhs, rhs_clk, lower_one, builder)
             }
-            SeqExpr::Fusion(a, b)
-            | SeqExpr::And(a, b)
-            | SeqExpr::Or(a, b)
-            | SeqExpr::Intersect(a, b)
-            | SeqExpr::Within(a, b) => {
-                walk_seq(a, clk, lower_one, builder);
-                walk_seq(b, clk, lower_one, builder);
+            SeqExpr::Fusion(a, b) => {
+                let b_clk = walk_seq(a, clk, lower_one, builder);
+                walk_seq(b, b_clk, lower_one, builder)
             }
-            SeqExpr::Repeat { seq: inner, .. } | SeqExpr::FirstMatch(inner) => {
-                walk_seq(inner, clk, lower_one, builder);
+            SeqExpr::And(a, b) | SeqExpr::Or(a, b) | SeqExpr::Intersect(a, b) | SeqExpr::Within(a, b) => {
+                let _ = walk_seq(a, clk, lower_one, builder);
+                let _ = walk_seq(b, clk, lower_one, builder);
+                clk
             }
+            SeqExpr::Repeat { seq: inner, .. } | SeqExpr::FirstMatch(inner) => walk_seq(inner, clk, lower_one, builder),
             SeqExpr::MatchItems { seq: inner, assigns, calls } => {
-                walk_seq(inner, clk, lower_one, builder);
+                let end_clk = walk_seq(inner, clk, lower_one, builder);
                 for (_, rhs) in assigns {
-                    let _ = lower_one(*rhs, false, clk, builder);
+                    let _ = lower_one(*rhs, false, end_clk, builder, false);
                 }
                 for call in calls {
                     for &arg in &call.args {
-                        let _ = lower_one(arg, false, clk, builder);
+                        let _ = lower_one(arg, false, end_clk, builder, false);
                     }
                 }
+                end_clk
             }
             SeqExpr::Throughout { cond, seq: inner } => {
-                let _ = lower_one(*cond, false, clk, builder);
-                walk_seq(inner, clk, lower_one, builder);
+                let _ = lower_one(*cond, false, clk, builder, false);
+                walk_seq(inner, clk, lower_one, builder)
             }
             SeqExpr::Clocked { clock, seq: inner } => {
                 let inner_clk = resolve_sva_clock(clock, lower_one, builder).or(clk);
-                walk_seq(inner, inner_clk, lower_one, builder);
+                walk_seq(inner, inner_clk, lower_one, builder)
             }
         }
     }
 
     fn walk_prop<F>(p: &PropExpr, clk: Option<ClockSpec>, lower_one: &mut F, builder: &mut NetBuilder)
     where
-        F: FnMut(ExprId, bool, Option<ClockSpec>, &mut NetBuilder) -> Option<ValueId>,
+        F: FnMut(ExprId, bool, Option<ClockSpec>, &mut NetBuilder, bool) -> Option<ValueId>,
     {
         match p {
-            PropExpr::Seq(s) | PropExpr::Strong(s) | PropExpr::Weak(s) => walk_seq(s, clk, lower_one, builder),
+            PropExpr::Seq(s) | PropExpr::Strong(s) | PropExpr::Weak(s) => {
+                let _ = walk_seq(s, clk, lower_one, builder);
+            }
             PropExpr::Not(inner)
             | PropExpr::Nexttime { prop: inner, .. }
             | PropExpr::Always { prop: inner, .. }
@@ -236,18 +377,18 @@ fn lower_bound_property_exprs<I: FuncInliner>(
             PropExpr::OverlappedImplication { lhs, rhs }
             | PropExpr::NonOverlappedImplication { lhs, rhs }
             | PropExpr::FollowedBy { lhs, rhs, .. } => {
-                walk_seq(lhs, clk, lower_one, builder);
-                walk_prop(rhs, clk, lower_one, builder);
+                let trailing_clk = walk_seq(lhs, clk, lower_one, builder);
+                walk_prop(rhs, trailing_clk, lower_one, builder);
             }
             PropExpr::IfElse { cond, then_prop, else_prop } => {
-                let _ = lower_one(*cond, false, clk, builder);
+                let _ = lower_one(*cond, false, clk, builder, true);
                 walk_prop(then_prop, clk, lower_one, builder);
                 if let Some(ep) = else_prop {
                     walk_prop(ep, clk, lower_one, builder);
                 }
             }
             PropExpr::AcceptOn { cond, prop: inner, .. } => {
-                let _ = lower_one(*cond, false, clk, builder);
+                let _ = lower_one(*cond, false, clk, builder, false);
                 walk_prop(inner, clk, lower_one, builder);
             }
             PropExpr::Clocked { clock, prop: inner } => {
@@ -257,11 +398,11 @@ fn lower_bound_property_exprs<I: FuncInliner>(
         }
     }
 
-    let top_clk = prop.clock.as_ref().and_then(|c| resolve_sva_clock(c, &mut lower_one, builder));
+    let top_clk = prop.clock.as_ref().and_then(|c| resolve_sva_clock(c, &mut lower_one_or_case2, builder));
     if let Some(dis) = prop.disable_iff {
-        let _ = lower_one(dis, false, top_clk, builder);
+        let _ = lower_one_or_case2(dis, false, top_clk, builder, false);
     }
-    walk_prop(&prop.expr, top_clk, &mut lower_one, builder);
+    walk_prop(&prop.expr, top_clk, &mut lower_one_or_case2, builder);
 }
 
 struct ExternalPropInliner;
@@ -348,6 +489,18 @@ pub(crate) fn lower_external_property_on_netlist(
     prop: &BoundProperty,
     allow_four_state_ops: bool,
 ) -> Result<Vec<(ExprId, ValueId)>, Vec<NetlistDiag>> {
+    let (pairs, _) = lower_external_property_with_clocked(nl, trees, design, arena, prop, allow_four_state_ops)?;
+    Ok(pairs)
+}
+
+pub(crate) fn lower_external_property_with_clocked(
+    nl: &mut Netlist,
+    trees: &[Tree],
+    design: &ElaboratedDesign,
+    arena: &ExprArena,
+    prop: &BoundProperty,
+    allow_four_state_ops: bool,
+) -> Result<ExternalPropValues, Vec<NetlistDiag>> {
     let mut builder = NetBuilder::from_netlist(nl);
     builder.preserve_four_state_mux = allow_four_state_ops;
     let max_file = arena
@@ -457,6 +610,8 @@ pub(crate) fn lower_external_property_on_netlist(
         (arena, prop)
     };
     let mut lowered_map: Vec<Option<ValueId>> = vec![None; arena_ref.exprs.len()];
+    let mut lowered_clocked: FxMap<(ExprId, Option<ClockSpec>), ValueId> = FxMap::default();
+    let mut lowered_clocked_order: Vec<(ExprId, Option<ClockSpec>)> = Vec::new();
 
     if trees.is_empty() {
         let mut inliner = ExternalPropInliner;
@@ -471,6 +626,8 @@ pub(crate) fn lower_external_property_on_netlist(
             &mut inliner,
             &mut builder,
             &mut lowered_map,
+            &mut lowered_clocked,
+            &mut lowered_clocked_order,
         );
     } else {
         let slots: Vec<SignalSlot> = placeholders
@@ -530,6 +687,8 @@ pub(crate) fn lower_external_property_on_netlist(
             &mut lowerer,
             &mut builder,
             &mut lowered_map,
+            &mut lowered_clocked,
+            &mut lowered_clocked_order,
         );
     }
 
@@ -541,10 +700,12 @@ pub(crate) fn lower_external_property_on_netlist(
         if let Some(clk) = &prop_ref.clock {
             let edge = match clk.edge {
                 sv_semantic::sva_ir::SvaEdge::Negedge => Edge::Negedge,
-                _ => Edge::Posedge,
+                sv_semantic::sva_ir::SvaEdge::AnyEdge => Edge::AnyEdge,
+                sv_semantic::sva_ir::SvaEdge::Posedge => Edge::Posedge,
             };
             if let Some(sig) = lowered_map.get(clk.signal.0 as usize).copied().flatten() {
-                let cspec = ClockSpec { signal: sig, edge };
+                let iff = clk.iff.and_then(|e| lowered_map.get(e.0 as usize).copied().flatten());
+                let cspec = ClockSpec { signal: sig, edge, iff };
                 for sid in ext_prophecy_sids {
                     builder.states[sid.0 as usize].clock = Some(cspec);
                 }
@@ -554,6 +715,8 @@ pub(crate) fn lower_external_property_on_netlist(
 
     let mut pairs: Vec<(ExprId, ValueId)> =
         lowered_map.into_iter().enumerate().filter_map(|(i, opt)| opt.map(|vid| (ExprId(i as u32), vid))).collect();
+    let mut clocked_pairs: Vec<(ExprId, Option<ClockSpec>, ValueId)> =
+        lowered_clocked_order.into_iter().map(|(e, c)| (e, c, lowered_clocked[&(e, c)])).collect();
 
     let old_val_len = nl.values.len();
     let old_samp_len = nl.sampled.len();
@@ -581,6 +744,11 @@ pub(crate) fn lower_external_property_on_netlist(
                 BuildKind::MemRead { mem, addr } => ValueKind::MemRead { mem: *mem, addr: resolve_alias(*addr) },
                 BuildKind::Sampled(si) => ValueKind::Sampled(*si),
                 BuildKind::Undriven(ui) => ValueKind::Undriven(*ui),
+                BuildKind::ClockEdge(clk) => ValueKind::ClockEdge(ClockSpec {
+                    signal: resolve_alias(clk.signal),
+                    edge: clk.edge,
+                    iff: clk.iff.map(&resolve_alias),
+                }),
             };
             nl.values.push(ValueNode {
                 id: ValueId(i as u32),
@@ -597,6 +765,9 @@ pub(crate) fn lower_external_property_on_netlist(
             sn.expr = resolve_alias(sn.expr);
             if let Some(clk) = &mut sn.clock {
                 clk.signal = resolve_alias(clk.signal);
+                if let Some(iff) = &mut clk.iff {
+                    *iff = resolve_alias(*iff);
+                }
             }
             if let Some(g) = &mut sn.gate {
                 *g = resolve_alias(*g);
@@ -609,6 +780,9 @@ pub(crate) fn lower_external_property_on_netlist(
             st.out = resolve_alias(st.out);
             if let Some(clk) = &mut st.clock {
                 clk.signal = resolve_alias(clk.signal);
+                if let Some(iff) = &mut clk.iff {
+                    *iff = resolve_alias(*iff);
+                }
             }
             if let Some(le) = &mut st.latch_enable {
                 *le = resolve_alias(*le);
@@ -618,19 +792,36 @@ pub(crate) fn lower_external_property_on_netlist(
         for (_, vid) in &mut pairs {
             *vid = resolve_alias(*vid);
         }
+        for (_, clk_opt, vid) in &mut clocked_pairs {
+            if let Some(clk) = clk_opt {
+                clk.signal = resolve_alias(clk.signal);
+                if let Some(iff) = &mut clk.iff {
+                    *iff = resolve_alias(*iff);
+                }
+            }
+            *vid = resolve_alias(*vid);
+        }
 
         let orig_prop_len = nl.prop_expr_values.len();
+        let orig_clk_len = nl.prop_expr_values_clocked.len();
         for &(_, vid) in &pairs {
             nl.prop_expr_values.push(Some(vid));
         }
+        nl.prop_expr_values_clocked.extend(clocked_pairs.iter().copied());
         nl.toposort();
         for (idx, (_, vid)) in pairs.iter_mut().enumerate() {
             if let Some(Some(remapped)) = nl.prop_expr_values.get(orig_prop_len + idx) {
                 *vid = *remapped;
             }
         }
+        for (idx, item) in clocked_pairs.iter_mut().enumerate() {
+            if let Some(&remapped) = nl.prop_expr_values_clocked.get(orig_clk_len + idx) {
+                *item = remapped;
+            }
+        }
         nl.prop_expr_values.truncate(orig_prop_len);
+        nl.prop_expr_values_clocked.truncate(orig_clk_len);
     }
 
-    Ok(pairs)
+    Ok((pairs, clocked_pairs))
 }

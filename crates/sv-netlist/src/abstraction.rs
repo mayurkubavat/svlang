@@ -266,10 +266,18 @@ impl Netlist {
         self.memories = kept;
 
         // Build tracked `(valid, addr, data)` state slots when ConsistentReadWrite is requested
-        // and the memory has at least one clocked write port.
+        // and all write ports share a single clock. Memories with multiple write clocks,
+        // unclocked writes, or no writes fall back to `UnconstrainedRead` so the abstraction
+        // remains a sound over-approximation.
         let mut tracked: Vec<(ValueId, ValueId, ValueId, u32)> = Vec::new();
+        let mut effective_mode = mode;
         if let MemoryAbstractMode::ConsistentReadWrite { tracked_slots } = mode {
-            if let Some(clk) = target_mem.writes.iter().find_map(|wp| wp.clock) {
+            let single_clk = target_mem
+                .writes
+                .first()
+                .and_then(|wp| wp.clock)
+                .filter(|&clk| target_mem.writes.iter().all(|wp| wp.clock == Some(clk)));
+            if let Some(clk) = single_clk {
                 let req_addr_w = crate::expr_lower::addr_bits(target_mem.depth)
                     .max(target_mem.writes.iter().map(|wp| self.value(wp.addr).width).max().unwrap_or(1));
                 let mut slot_ids = Vec::with_capacity(tracked_slots);
@@ -313,9 +321,7 @@ impl Netlist {
                 let one_1b = self.push_const(CVal::new(1, false, 1), false, target_mem.loc);
 
                 for wp in &target_mem.writes {
-                    if wp.clock != Some(clk) {
-                        continue;
-                    }
+                    debug_assert_eq!(wp.clock, Some(clk));
                     let wp_addr_w = self.value(wp.addr).width;
                     let wp_addr = if wp_addr_w < req_addr_w {
                         self.push_op(
@@ -381,6 +387,8 @@ impl Netlist {
                     self.states[slot_ids[s].1 .0 .0 as usize].next = cur_a[s];
                     self.states[slot_ids[s].2 .0 .0 as usize].next = cur_d[s];
                 }
+            } else {
+                effective_mode = MemoryAbstractMode::UnconstrainedRead;
             }
         }
 
@@ -495,7 +503,7 @@ impl Netlist {
         }
 
         self.abstractions.entries.push(AbstractionEntry {
-            kind: AbstractionKind::MemoryAbstract(mode),
+            kind: AbstractionKind::MemoryAbstract(effective_mode),
             target: target_mem.name,
             width: target_mem.width,
             cut_values,
@@ -537,6 +545,7 @@ impl Netlist {
             clock: spec.clock,
             async_reset: None,
             latch_enable: None,
+            model_step: false,
             init: spec.init,
             next: out_val,
             out: out_val,

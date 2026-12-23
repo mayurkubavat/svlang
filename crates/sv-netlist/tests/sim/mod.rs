@@ -150,6 +150,22 @@ impl<'a> NetlistSim<'a> {
                         }
                     }
                     ValueKind::Sampled(si) => self.eval_sampled_val(*si, node.width, node.signed),
+                    ValueKind::ClockEdge(clk) => {
+                        let p = &self.prev_vals[clk.signal.0 as usize];
+                        let c = &self.vals[clk.signal.0 as usize];
+                        let mut fired = p.known()
+                            && c.known()
+                            && match clk.edge {
+                                Edge::Posedge => !p.is_true() && c.is_true(),
+                                Edge::Negedge => p.is_true() && !c.is_true(),
+                                Edge::AnyEdge => p.is_true() != c.is_true(),
+                            };
+                        if let Some(iff) = clk.iff {
+                            let iv = &self.vals[iff.0 as usize];
+                            fired &= iv.known() && iv.is_true();
+                        }
+                        CVal::new(1, false, i128::from(fired))
+                    }
                     ValueKind::Op { op, args } => eval_net_op(op, args, &self.vals, node.width, node.signed),
                 };
                 if !node.four_state {
@@ -215,10 +231,16 @@ impl<'a> NetlistSim<'a> {
                 if !p.known() || !c.known() {
                     return false;
                 }
-                match clk.edge {
+                let mut hit = match clk.edge {
                     Edge::Posedge => !p.is_true() && c.is_true(),
                     Edge::Negedge => p.is_true() && !c.is_true(),
+                    Edge::AnyEdge => p.is_true() != c.is_true(),
+                };
+                if let Some(iff) = clk.iff {
+                    let iv = &prev[iff.0 as usize];
+                    hit &= iv.known() && iv.is_true();
                 }
+                hit
             };
 
             // Evaluate checks on active clock edges (using pre-update values!).

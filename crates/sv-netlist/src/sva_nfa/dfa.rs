@@ -43,7 +43,7 @@ pub(super) enum AntecedentPlan {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DfaMode {
+pub(crate) enum DfaMode {
     Pos { strong: bool },
     NegWeak,
     NegStrong,
@@ -52,7 +52,7 @@ pub(super) enum DfaMode {
 
 /// Deterministic subset automaton compiled for a consequent (or abort-guarded antecedent).
 #[derive(Clone)]
-pub(super) struct ConsequentDfa {
+pub(crate) struct ConsequentDfa {
     pub(crate) pool: GuardPool,
     pub(crate) leaf_tab: LeafTable,
     pub(crate) num_states: usize,
@@ -202,7 +202,7 @@ fn dfa_has_cycle(init_to: &[Guard], state_to: &[Vec<Guard>]) -> bool {
     false
 }
 
-pub(super) fn compile_consequent_dfa(
+pub(crate) fn compile_consequent_dfa(
     nl: &Netlist,
     leaves: &[Option<ValueId>],
     rhs_seq: &NfaSeq,
@@ -468,7 +468,7 @@ pub(super) fn compile_consequent_dfa(
     ))
 }
 
-pub(super) fn compute_warm_start(nl: &Netlist, tab: &LeafTable, skip: u32, memo: &mut Lookback) -> u32 {
+pub(crate) fn compute_warm_start(nl: &Netlist, tab: &LeafTable, skip: u32, memo: &mut Lookback) -> u32 {
     let mut warm = skip;
     for (&(val, _), &min_off) in tab.exprs.iter().zip(&tab.min_offset) {
         let lb = nl.lookback(val, memo);

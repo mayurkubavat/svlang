@@ -97,6 +97,7 @@ pub mod sec_miter;
 /// Concurrent SVA property compilation into safety checks and liveness obligations.
 pub mod sva;
 mod sva_locals;
+mod sva_multiclk;
 mod sva_nfa;
 /// Semantic RTL metadata (`svmeta/v1`) extraction for formal solver hints.
 pub mod svmeta;

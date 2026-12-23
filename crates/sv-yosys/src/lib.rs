@@ -534,6 +534,11 @@ impl<'n> Writer<'n> {
                 ));
             }
             ValueKind::Sampled(i) => self.sampled(*i)?,
+            ValueKind::ClockEdge(_) => {
+                return unsupported(
+                    "clock-edge indicator (`ValueKind::ClockEdge`) is not supported by the Yosys backend",
+                );
+            }
             ValueKind::Op { op, args } => {
                 let bits = self.netop(op, args, w, v.loc)?;
                 debug_assert_eq!(bits.len(), w as usize, "{op:?}");
@@ -552,6 +557,9 @@ impl<'n> Writer<'n> {
         for st in &nl.states {
             if self.cut(&st.name) {
                 continue;
+            }
+            if st.model_step {
+                return unsupported(format!("model-step state {} is not supported by the Yosys backend", st.name));
             }
             let (q, d, w) = (self.get(st.out), self.get(st.next), st.width);
             let mut params = vec![("WIDTH", Param::Int(w))];

@@ -58,6 +58,7 @@ mod model;
 mod parse;
 mod words;
 
+pub use aiger::lower_expr_inits;
 pub use err::Error;
 
 use sv_netlist::Netlist;

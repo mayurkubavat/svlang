@@ -27,7 +27,7 @@ impl Netlist {
     pub fn refresh_x_sources(&mut self) {
         let mut manifest = XSourceManifest::default();
         for st in &self.states {
-            if st.init.as_ref().is_none_or(|c| !c.known()) {
+            if st.four_state && st.init.as_ref().is_none_or(|c| !c.known()) {
                 manifest.uninit_states.push(UninitStateSource {
                     state: st.id,
                     name: st.name.clone(),
@@ -121,8 +121,18 @@ impl Netlist {
     pub fn blast_memories(&mut self, max_depth: usize) {
         enum BlastedMem {
             Kept(MemId),
-            Rom { width: u32, depth: u32, signed: bool, four_state: bool, init: Vec<(u32, CVal)> },
-            Regs { depth: u32, outs: Vec<ValueId> },
+            Rom {
+                width: u32,
+                depth: u32,
+                signed: bool,
+                four_state: bool,
+                init: Vec<(u32, CVal)>,
+                default_init: Option<CVal>,
+            },
+            Regs {
+                depth: u32,
+                outs: Vec<ValueId>,
+            },
         }
 
         let can_blast = |m: &Memory| -> bool {
@@ -162,13 +172,19 @@ impl Netlist {
                 // after lowering can still read `mem[i]` (kept apart from the traces: a
                 // table of constants is not a waveform).
                 for w_idx in 0..mem.depth {
-                    let cv = mem.init.iter().find(|(i, _)| *i == w_idx).map(|(_, c)| c.clone()).unwrap_or_else(|| {
-                        if mem.four_state {
-                            CVal::all_x(mem.width, mem.signed)
-                        } else {
-                            CVal::new(mem.width, mem.signed, 0)
-                        }
-                    });
+                    let cv = mem
+                        .init
+                        .iter()
+                        .find(|(i, _)| *i == w_idx)
+                        .map(|(_, c)| c.clone())
+                        .or_else(|| mem.default_init.clone())
+                        .unwrap_or_else(|| {
+                            if mem.four_state {
+                                CVal::all_x(mem.width, mem.signed)
+                            } else {
+                                CVal::new(mem.width, mem.signed, 0)
+                            }
+                        });
                     let value = self.push_const(cv, mem.four_state, mem.loc);
                     self.table_words.push(TraceSignal {
                         name: format!("{}[{}]", mem.name, mem.lo_idx + i128::from(w_idx)),
@@ -185,6 +201,7 @@ impl Netlist {
                     signed: mem.signed,
                     four_state: mem.four_state,
                     init: mem.init,
+                    default_init: mem.default_init,
                 });
                 continue;
             }
@@ -221,10 +238,21 @@ impl Netlist {
                     let eq_val = self.push_op(NetOp::Eq, vec![addr_cmp, idx_const], 1, false, addr_four, wp.loc);
                     let en_four = self.value(wp.enable).four_state;
                     let hit_four = en_four || addr_four;
-                    let hit = self.push_op(NetOp::And, vec![wp.enable, eq_val], 1, false, hit_four, wp.loc);
+                    let hit_raw = self.push_op(NetOp::And, vec![wp.enable, eq_val], 1, false, hit_four, wp.loc);
+                    // IEEE 1800-2023 §7.4.6: writing with an X/Z address or write-enable is a no-op.
+                    // Coerce `hit` to 2-state (`v & !u`, `u = 0`) so unknown addresses/enables never
+                    // trigger 4-state T-merge/X-merge corruption on untouched words under `lower_dual_rail`.
+                    let hit = self.push_op(
+                        NetOp::CastFourState { four_state: false },
+                        vec![hit_raw],
+                        1,
+                        false,
+                        false,
+                        wp.loc,
+                    );
                     let data_four = self.value(wp.data).four_state;
                     let cur_four = self.value(cur).four_state;
-                    let mux_four = mem.four_state || hit_four || data_four || cur_four;
+                    let mux_four = mem.four_state || data_four || cur_four;
                     cur = self.push_op(NetOp::Mux, vec![hit, wp.data, cur], mem.width, mem.signed, mux_four, wp.loc);
                 }
                 if !mem.four_state && self.value(cur).four_state {
@@ -238,7 +266,12 @@ impl Netlist {
                     );
                 }
 
-                let init_cv = mem.init.iter().find(|(i, _)| *i == w_idx).map(|(_, c)| c.clone());
+                let init_cv = mem
+                    .init
+                    .iter()
+                    .find(|(i, _)| *i == w_idx)
+                    .map(|(_, c)| c.clone())
+                    .or_else(|| mem.default_init.clone());
                 // Named like an element of the array, so that a property bound after
                 // lowering can still read `mem[i]`.
                 self.traces.push(TraceSignal {
@@ -258,6 +291,7 @@ impl Netlist {
                     clock: clk,
                     async_reset: None,
                     latch_enable: None,
+                    model_step: false,
                     init: init_cv,
                     next: cur,
                     out: out_val,
@@ -288,15 +322,17 @@ impl Netlist {
                 BlastedMem::Kept(new_mid) => {
                     self.values[vi].kind = ValueKind::MemRead { mem: *new_mid, addr: addr_val };
                 }
-                BlastedMem::Rom { width, depth, signed, four_state, init } => {
+                BlastedMem::Rom { width, depth, signed, four_state, init, default_init } => {
                     let (mw, md, ms, m4) = (*width, *depth, *signed, *four_state);
                     let init_clone = init.clone();
+                    let def_clone = default_init.clone();
                     let mut word_vals = Vec::with_capacity(md as usize);
                     for k in 0..md {
                         let cv = init_clone
                             .iter()
                             .find(|(idx, _)| *idx == k)
                             .map(|(_, c)| c.clone())
+                            .or_else(|| def_clone.clone())
                             .unwrap_or_else(|| if m4 { CVal::all_x(mw, ms) } else { CVal::new(mw, ms, 0) });
                         word_vals.push(self.push_const(cv, m4, vloc));
                     }
@@ -454,7 +490,7 @@ impl Netlist {
             .iter()
             .find_map(|s| s.clock)
             .or_else(|| self.checks.iter().find_map(|c| c.clock))
-            .or_else(|| self.inputs.first().map(|p| ClockSpec { signal: p.value, edge: Edge::Posedge }));
+            .or_else(|| self.inputs.first().map(|p| ClockSpec::simple(p.value, Edge::Posedge)));
         let Some(clock) = clk else {
             return gate;
         };
@@ -480,6 +516,7 @@ impl Netlist {
                 clock: Some(clock),
                 async_reset: None,
                 latch_enable: None,
+                model_step: false,
                 init: Some(CVal::new(1, false, 0)),
                 next: gate,
                 out: out_val,
@@ -805,6 +842,12 @@ impl Netlist {
                     }
                 }
                 ValueKind::MemRead { addr, .. } => f(addr),
+                ValueKind::ClockEdge(clk) => {
+                    f(&mut clk.signal);
+                    if let Some(iff) = &mut clk.iff {
+                        f(iff);
+                    }
+                }
                 ValueKind::Input(_)
                 | ValueKind::Const(_)
                 | ValueKind::StateOut(_)
@@ -823,6 +866,9 @@ impl Netlist {
         for s in &mut self.states {
             if let Some(clk) = &mut s.clock {
                 f(&mut clk.signal);
+                if let Some(iff) = &mut clk.iff {
+                    f(iff);
+                }
             }
             if let Some(ar) = &mut s.async_reset {
                 f(&mut ar.signal);
@@ -840,6 +886,9 @@ impl Netlist {
             for wp in &mut m.writes {
                 if let Some(clk) = &mut wp.clock {
                     f(&mut clk.signal);
+                    if let Some(iff) = &mut clk.iff {
+                        f(iff);
+                    }
                 }
                 f(&mut wp.addr);
                 f(&mut wp.data);
@@ -850,6 +899,9 @@ impl Netlist {
             f(&mut sn.expr);
             if let Some(clk) = &mut sn.clock {
                 f(&mut clk.signal);
+                if let Some(iff) = &mut clk.iff {
+                    f(iff);
+                }
             }
             if let Some(g) = &mut sn.gate {
                 f(g);
@@ -863,6 +915,9 @@ impl Netlist {
             f(&mut c.expr);
             if let Some(clk) = &mut c.clock {
                 f(&mut clk.signal);
+                if let Some(iff) = &mut clk.iff {
+                    f(iff);
+                }
             }
         }
         if include_defs {
@@ -876,12 +931,24 @@ impl Netlist {
         for pv in self.prop_expr_values.iter_mut().flatten() {
             f(pv);
         }
+        for (_, clk_opt, pv) in &mut self.prop_expr_values_clocked {
+            if let Some(clk) = clk_opt {
+                f(&mut clk.signal);
+                if let Some(iff) = &mut clk.iff {
+                    f(iff);
+                }
+            }
+            f(pv);
+        }
         for pv in self.property_enables.iter_mut().flatten() {
             f(pv);
         }
         for l in &mut self.liveness {
             f(&mut l.signal);
             f(&mut l.clock.signal);
+            if let Some(iff) = &mut l.clock.iff {
+                f(iff);
+            }
         }
         for (_, sv) in &mut self.symbol_values {
             f(sv);
@@ -971,6 +1038,18 @@ impl Netlist {
                             }
                         }
                     }
+                    ValueKind::ClockEdge(clk) => {
+                        if let Some(iff) = clk.iff {
+                            let ii = iff.0 as usize;
+                            if state[ii] == 0 {
+                                stack.push((ii, false));
+                            }
+                        }
+                        let si = clk.signal.0 as usize;
+                        if state[si] == 0 {
+                            stack.push((si, false));
+                        }
+                    }
                 }
             }
         };
@@ -1030,6 +1109,17 @@ impl Netlist {
                     &mut stack,
                     &mut order,
                 );
+                if let Some(iff) = clk.iff {
+                    visit_root(
+                        iff.0 as usize,
+                        &self.values,
+                        &self.memories,
+                        &self.sampled,
+                        &mut state,
+                        &mut stack,
+                        &mut order,
+                    );
+                }
             }
             if let Some(ar) = s.async_reset {
                 visit_root(
@@ -1084,6 +1174,17 @@ impl Netlist {
                         &mut stack,
                         &mut order,
                     );
+                    if let Some(iff) = clk.iff {
+                        visit_root(
+                            iff.0 as usize,
+                            &self.values,
+                            &self.memories,
+                            &self.sampled,
+                            &mut state,
+                            &mut stack,
+                            &mut order,
+                        );
+                    }
                 }
                 visit_root(
                     wp.addr.0 as usize,
@@ -1143,6 +1244,17 @@ impl Netlist {
                     &mut stack,
                     &mut order,
                 );
+                if let Some(iff) = clk.iff {
+                    visit_root(
+                        iff.0 as usize,
+                        &self.values,
+                        &self.memories,
+                        &self.sampled,
+                        &mut state,
+                        &mut stack,
+                        &mut order,
+                    );
+                }
             }
             if let Some(g) = sn.gate {
                 visit_root(
@@ -1185,9 +1297,45 @@ impl Netlist {
                     &mut stack,
                     &mut order,
                 );
+                if let Some(iff) = clk.iff {
+                    visit_root(
+                        iff.0 as usize,
+                        &self.values,
+                        &self.memories,
+                        &self.sampled,
+                        &mut state,
+                        &mut stack,
+                        &mut order,
+                    );
+                }
             }
         }
         for v in self.prop_expr_values.iter().flatten() {
+            visit_root(v.0 as usize, &self.values, &self.memories, &self.sampled, &mut state, &mut stack, &mut order);
+        }
+        for &(_, clk_opt, v) in &self.prop_expr_values_clocked {
+            if let Some(clk) = clk_opt {
+                visit_root(
+                    clk.signal.0 as usize,
+                    &self.values,
+                    &self.memories,
+                    &self.sampled,
+                    &mut state,
+                    &mut stack,
+                    &mut order,
+                );
+                if let Some(iff) = clk.iff {
+                    visit_root(
+                        iff.0 as usize,
+                        &self.values,
+                        &self.memories,
+                        &self.sampled,
+                        &mut state,
+                        &mut stack,
+                        &mut order,
+                    );
+                }
+            }
             visit_root(v.0 as usize, &self.values, &self.memories, &self.sampled, &mut state, &mut stack, &mut order);
         }
         for &(_, v) in &self.symbol_values {
@@ -1197,7 +1345,7 @@ impl Netlist {
             visit_root(v.0 as usize, &self.values, &self.memories, &self.sampled, &mut state, &mut stack, &mut order);
         }
         for l in &self.liveness {
-            for v in [l.signal, l.clock.signal] {
+            for v in [l.signal, l.clock.signal].into_iter().chain(l.clock.iff) {
                 visit_root(
                     v.0 as usize,
                     &self.values,

@@ -206,6 +206,21 @@ fn classify_bool(builder: &NetBuilder, idx: usize) -> BoolNode {
     if node.width != 1 {
         return BoolNode::Leaf;
     }
+    // Under 4-state preservation (`allow_four_state_ops` or `BranchXMode::XMerge`),
+    // 2-state Boolean identities (`a ^ a == 0`, `(a & x) | (a & ~x) == a`, `x ? a : a == a`)
+    // discard X propagation; treat 4-state nodes and ops over 4-state operands as opaque leaves.
+    if builder.preserve_four_state_mux {
+        if node.four_state {
+            return BoolNode::Leaf;
+        }
+        match &node.kind {
+            BuildKind::Alias(t) if builder.nodes[t.0 as usize].four_state => return BoolNode::Leaf,
+            BuildKind::Op { args, .. } if args.iter().any(|a| builder.nodes[a.0 as usize].four_state) => {
+                return BoolNode::Leaf;
+            }
+            _ => {}
+        }
+    }
     match &node.kind {
         BuildKind::Const(cv) if cv.known() => BoolNode::Const(cv.is_true()),
         BuildKind::Alias(t) if builder.nodes[t.0 as usize].width == 1 => BoolNode::Ident(t.0 as usize),
@@ -421,6 +436,9 @@ fn known_bool(builder: &NetBuilder, v: ValueId) -> Option<bool> {
 }
 
 fn fold_bool_op(builder: &mut NetBuilder, op: NetOp, args: Vec<ValueId>, four: bool, loc: Loc) -> ValueId {
+    if builder.preserve_four_state_mux && (four || args.iter().any(|a| builder.nodes[a.0 as usize].four_state)) {
+        return builder.alloc_raw(1, false, four, BuildKind::Op { op, args }, None, loc);
+    }
     let mk_const = |b: &mut NetBuilder, val: bool| b.alloc_const(CVal::new(1, false, i128::from(val)), false, loc);
     match (&op, args.as_slice()) {
         (NetOp::Not | NetOp::LogNot, &[a]) => {
@@ -607,7 +625,11 @@ impl NetBuilder {
             let mut candidates: Vec<usize> = scc
                 .iter()
                 .copied()
-                .filter(|&i| self.nodes[i].width == 1 && matches!(self.nodes[i].kind, BuildKind::Op { .. }))
+                .filter(|&i| {
+                    self.nodes[i].width == 1
+                        && matches!(self.nodes[i].kind, BuildKind::Op { .. })
+                        && !(self.preserve_four_state_mux && self.nodes[i].four_state)
+                })
                 .collect();
             candidates.sort_unstable();
 

@@ -491,6 +491,12 @@ pub fn extract_svmeta(nl: &Netlist) -> SvMeta {
                     }
                 }
             }
+            ValueKind::ClockEdge(clk) => {
+                fanout.entry(clk.signal.0).or_default().push(v.id.0);
+                if let Some(iff) = clk.iff {
+                    fanout.entry(iff.0).or_default().push(v.id.0);
+                }
+            }
             ValueKind::Input(_) | ValueKind::Const(_) | ValueKind::StateOut(_) | ValueKind::Undriven(_) => {}
         }
     }

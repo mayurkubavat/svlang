@@ -51,6 +51,8 @@ pub enum Edge {
     Posedge,
     /// Falling edge (`1` to `0` transition on the 1-bit clock signal).
     Negedge,
+    /// Either rising or falling edge (`@(edge clk)`).
+    AnyEdge,
 }
 
 /// IEEE 1800-2023 §12.4.2 / §12.5.3 decision modifier on an `if` or `case` statement.
@@ -108,6 +110,17 @@ pub enum BranchXMode {
     TMerge,
     /// Conservative X-merge: any unknown selector produces all-`X` on the target bits.
     XMerge,
+}
+
+/// Initialization policy for uninitialized 2-state variables (`bit`, `byte`, `int`, etc.).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TwoStateInitPolicy {
+    /// IEEE 1800-2023 §6.8 Table 6-7 default: uninitialized 2-state variables start at `0`.
+    #[default]
+    IeeeZero,
+    /// Hardware power-on model: uninitialized 2-state registers start with an unconstrained
+    /// 2-state value (`init == None`), while never holding `X`.
+    HardwareFree,
 }
 
 /// Metadata distinguishing a procedural branch [`NetOp::Mux`] (`if` / `case`) from a
@@ -193,22 +206,32 @@ impl XSourceManifest {
 }
 
 impl Edge {
-    /// Returns the SystemVerilog keyword (`"posedge"` or `"negedge"`).
+    /// Returns the SystemVerilog keyword (`"posedge"`, `"negedge"`, or `"edge"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Edge::Posedge => "posedge",
             Edge::Negedge => "negedge",
+            Edge::AnyEdge => "edge",
         }
     }
 }
 
-/// Clock signal and active edge governing a sequential element or sampled check.
+/// Clock signal, active edge, and optional `iff` gating governing a sequential element or sampled check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClockSpec {
     /// 1-bit clock value in [`Netlist::values`]. Multi-bit edge expressions extract LSB bit `0`.
     pub signal: ValueId,
     /// Active clock edge polarity.
     pub edge: Edge,
+    /// Optional 1-bit gating condition (`@(posedge clk iff en)`).
+    pub iff: Option<ValueId>,
+}
+
+impl ClockSpec {
+    /// Constructs an ungated [`ClockSpec`] (`iff: None`).
+    pub const fn simple(signal: ValueId, edge: Edge) -> Self {
+        Self { signal, edge, iff: None }
+    }
 }
 
 /// Asynchronous reset specification on a flip-flop [`State`] element.
@@ -426,6 +449,9 @@ pub enum ValueKind {
     Sampled(usize),
     /// Undriven bit-slice free value (indexes [`Netlist::undriven`]).
     Undriven(usize),
+    /// 1-bit 2-state indicator evaluating to `1` on model steps where the given [`ClockSpec`]
+    /// fires (including [`Edge::AnyEdge`] and optional [`ClockSpec::iff`] gating).
+    ClockEdge(ClockSpec),
 }
 
 /// One typed word-level value in [`Netlist::values`].
@@ -481,18 +507,19 @@ pub struct PortOutput {
     pub loc: Loc,
 }
 
-/// Sequential edge-triggered flip-flop or level-sensitive latch in [`Netlist::states`].
+/// Sequential edge-triggered flip-flop, level-sensitive latch, or model-step register in [`Netlist::states`].
 ///
-/// Exactly one of the two storage modes holds:
-/// - **Edge-triggered flip-flop**: `clock` is `Some(_)`, `latch_enable` is `None`. On each
-///   active `clock` edge (when `async_reset` is not asserted), the state updates to `next`
+/// Exactly one of the three storage modes holds:
+/// - **Edge-triggered flip-flop**: `clock` is `Some(_)`, `latch_enable` is `None`, `model_step` is `false`.
+///   On each active `clock` edge (when `async_reset` is not asserted), the state updates to `next`
 ///   sampled immediately before the clock edge. If `async_reset` is `Some(ar)` and
 ///   `ar.signal == ar.active_high`, the state asynchronously takes `ar.value`; `next`
 ///   contains only the synchronous branch without duplicating the asynchronous reset mux.
-/// - **Level-sensitive latch**: `clock` is `None`, `async_reset` is `None`, and
-///   `latch_enable` is `Some(en)`. While `en` is `1`, the latch is transparent and
-///   tracks `next`; while `en` is `0`, it holds `out` (`next` also muxes `out` on the
-///   disabled paths).
+/// - **Level-sensitive latch**: `clock` is `None`, `latch_enable` is `Some(en)`, `model_step` is `false`.
+///   While `en` is `1`, the latch is transparent and tracks `next`; while `en` is `0`, it holds `out`
+///   (`next` also muxes `out` on the disabled paths).
+/// - **Fine-grained model-step register**: `model_step` is `true`, `clock` is `None`, `latch_enable` is `None`.
+///   Updates directly to `next` on every fine-grained model step (with optional `async_reset`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
     /// Dense state ID (`states[id.0 as usize]`).
@@ -505,12 +532,14 @@ pub struct State {
     pub signed: bool,
     /// Four-state flag.
     pub four_state: bool,
-    /// Governing clock and active edge (`Some` for flip-flops, `None` for latches).
+    /// Governing clock and active edge (`Some` for flip-flops, `None` for latches and `model_step` states).
     pub clock: Option<ClockSpec>,
     /// Optional asynchronous reset specification (`None` for purely synchronous flip-flops and latches).
     pub async_reset: Option<AsyncReset>,
-    /// Transparent enable (`Some(en)` for `always_latch`, `None` for flip-flops).
+    /// Transparent enable (`Some(en)` for `always_latch`, `None` for flip-flops and `model_step` states).
     pub latch_enable: Option<ValueId>,
+    /// When `true`, updates directly to `next` on every fine-grained model step (`clock == None`, `latch_enable == None`).
+    pub model_step: bool,
     /// Optional declaration or `initial`-block constant value.
     pub init: Option<CVal>,
     /// Synchronous next-state (or latched data) value in [`Netlist::values`] of width `width`.
@@ -568,6 +597,8 @@ pub struct Memory {
     pub four_state: bool,
     /// Constant initial word values `(zero_based_word_offset, value)` from declaration or `initial` blocks.
     pub init: Vec<(u32, CVal)>,
+    /// Optional uniform default initial value applied to all words not overridden in [`Self::init`].
+    pub default_init: Option<CVal>,
     /// Ordered write ports (last enabled port targeting the same address wins).
     pub writes: Vec<MemWritePort>,
     /// Declaration source location.
@@ -672,6 +703,9 @@ pub struct Liveness {
     pub signal: ValueId,
     /// The property's clock.
     pub clock: ClockSpec,
+    /// When `true`, `signal` is already evaluated on every fine-grained model step (e.g.
+    /// cross-clock SVA liveness monitors) and is emitted without extra clock-edge gating.
+    pub raw_step: bool,
     /// Source location.
     pub loc: Loc,
 }
@@ -802,6 +836,10 @@ pub struct Netlist {
     pub properties: Vec<BoundProperty>,
     /// Lowered [`ValueId`] for each boolean, clock, or reset [`ExprId`] in [`Self::sva_arena`] referenced by [`Self::properties`].
     pub prop_expr_values: Vec<Option<ValueId>>,
+    /// Clock-qualified lowered [`ValueId`] overrides for [`Self::sva_arena`] expressions
+    /// containing sampled-value calls (`$past`, `$rose`, `$fell`, `$stable`, `$changed`)
+    /// evaluated under a specific [`ClockSpec`].
+    pub prop_expr_values_clocked: Vec<(ExprId, Option<ClockSpec>, ValueId)>,
     /// For each property of [`Self::properties`] that stands in procedural code under a
     /// condition (`always @(posedge clk) if (en) assert property (...)`), the 1-bit path
     /// condition that reaches it: an attempt starts only at a clock tick where it is true
@@ -894,6 +932,9 @@ pub struct LowerConfig {
     /// How procedural `if` / `case` branch merges handle unknown (`X`/`Z`) selectors
     /// (default: [`BranchXMode::IeeeOptimistic`]).
     pub branch_x_mode: BranchXMode,
+    /// Initialization policy for uninitialized 2-state variables
+    /// (default: [`TwoStateInitPolicy::IeeeZero`], matching IEEE 1800-2023 §6.8 Table 6-7).
+    pub two_state_init: TwoStateInitPolicy,
 }
 
 impl Default for LowerConfig {
@@ -913,6 +954,7 @@ impl Default for LowerConfig {
             tristate_contention_checks: false,
             tristate_floating_checks: false,
             branch_x_mode: BranchXMode::IeeeOptimistic,
+            two_state_init: TwoStateInitPolicy::IeeeZero,
         }
     }
 }
@@ -990,6 +1032,17 @@ impl Netlist {
     #[inline]
     pub fn prop_expr_value(&self, id: ExprId) -> Option<ValueId> {
         self.prop_expr_values.get(id.0 as usize).copied().flatten()
+    }
+
+    /// Returns the lowered [`ValueId`] corresponding to `id` under `clock`, checking
+    /// [`Self::prop_expr_values_clocked`] before falling back to [`Self::prop_expr_values`].
+    #[inline]
+    pub fn prop_expr_value_for_clock(&self, id: ExprId, clock: Option<ClockSpec>) -> Option<ValueId> {
+        self.prop_expr_values_clocked
+            .iter()
+            .find(|(e, c, _)| *e == id && *c == clock)
+            .map(|(_, _, v)| *v)
+            .or_else(|| self.prop_expr_value(id))
     }
 
     /// Looks up the lowered [`ValueId`] of an elaborated packed or scalar [`SymbolId`] via binary search.

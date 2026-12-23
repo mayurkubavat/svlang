@@ -22,7 +22,7 @@ mod ports_and_assigns;
 mod sva_attach;
 mod tristate;
 
-pub(crate) use sva_attach::lower_external_property_on_netlist;
+pub(crate) use sva_attach::{lower_external_property_on_netlist, lower_external_property_with_clocked};
 
 use sv_semantic::expr::resolve_interface_port;
 use sv_semantic::fx::{FxMap, FxSet};
@@ -39,7 +39,7 @@ use crate::expr_lower::{
 };
 use crate::ir::{
     Check, ClockSpec, Edge, FreeKind, LowerConfig, LowerOutcome, MemId, Memory, NetOp, NetlistDiag, PortInput,
-    PortOutput, StateId, TraceSignal, UndrivenSlice, ValueId,
+    PortOutput, StateId, TraceSignal, TwoStateInitPolicy, UndrivenSlice, ValueId,
 };
 
 use mem_prescan::prescan_eligible_memories;
@@ -304,15 +304,18 @@ pub fn lower_design(trees: &[Tree], design: &ElaboratedDesign, config: &LowerCon
             }
         }
     }
-    let prop_expr_values = lowerer.lower_sva_properties(&sva_arena, &properties, &prop_locals);
+    let (prop_expr_values, prop_expr_values_clocked) =
+        lowerer.lower_sva_properties(&sva_arena, &properties, &prop_locals);
     for (pidx, sids) in pending_prophecy_clocks {
         if let Some(clk) = &properties[pidx].clock {
             let edge = match clk.edge {
                 sv_semantic::sva_ir::SvaEdge::Negedge => Edge::Negedge,
-                _ => Edge::Posedge,
+                sv_semantic::sva_ir::SvaEdge::AnyEdge => Edge::AnyEdge,
+                sv_semantic::sva_ir::SvaEdge::Posedge => Edge::Posedge,
             };
             if let Some(sig) = prop_expr_values.get(clk.signal.0 as usize).copied().flatten() {
-                let cspec = ClockSpec { signal: sig, edge };
+                let iff = clk.iff.and_then(|e| prop_expr_values.get(e.0 as usize).copied().flatten());
+                let cspec = ClockSpec { signal: sig, edge, iff };
                 for sid in sids {
                     lowerer.builder.states[sid.0 as usize].clock = Some(cspec);
                 }
@@ -341,6 +344,7 @@ pub fn lower_design(trees: &[Tree], design: &ElaboratedDesign, config: &LowerCon
         })
         .collect();
     let mut read_by_properties = prop_expr_values.clone();
+    read_by_properties.extend(prop_expr_values_clocked.iter().map(|&(_, _, v)| Some(v)));
     read_by_properties.extend(property_enables.iter().copied());
     resolve_all_signals(&lowerer.slots, &lowerer.net_equivs, &mut lowerer.builder, &read_by_properties);
     if !lowerer.builder.diags.is_empty() {
@@ -365,7 +369,14 @@ pub fn lower_design(trees: &[Tree], design: &ElaboratedDesign, config: &LowerCon
     );
 
     // Pass 6: Tarjan SCC combinational loop check, alias resolution, and topological compaction.
-    match lowerer.builder.finalize(sva_arena, properties, prop_expr_values, property_enables, symbol_values) {
+    match lowerer.builder.finalize(
+        sva_arena,
+        properties,
+        prop_expr_values,
+        prop_expr_values_clocked,
+        property_enables,
+        symbol_values,
+    ) {
         Ok(mut netlist) => {
             netlist.property_names = property_names;
             // Record cut points and black-box abstractions configured in `LowerConfig`.
@@ -1008,6 +1019,7 @@ impl<'a> DesignLowerer<'a> {
                             signed: s,
                             four_state: four,
                             init: Vec::new(),
+                            default_init: None,
                             writes: Vec::new(),
                             loc,
                         });
@@ -1075,7 +1087,8 @@ impl<'a> DesignLowerer<'a> {
                 }
             }
             let Some((init_tree, init_node)) = sym.init_node else {
-                // Propagate unpacked struct member defaults to uninitialized variable declarations (IEEE §7.2.2).
+                // Propagate unpacked struct member defaults to uninitialized variable declarations (IEEE §7.2.2)
+                // and apply IEEE 1800-2023 §6.8 Table 6-7 zero defaults to uninitialized 2-state variables.
                 if matches!(
                     sym.kind,
                     SymbolKind::Var | SymbolKind::Port { dir: PortDir::Output | PortDir::Inout, is_net: false }
@@ -1084,6 +1097,9 @@ impl<'a> DesignLowerer<'a> {
                         let ty = sym.ty.clone();
                         let scope_prefix = sym.init_scope_prefix.clone();
                         self.apply_type_defaults_to_slot(inst_id, &slot, &ty, &scope_prefix);
+                        if self.config.two_state_init == TwoStateInitPolicy::IeeeZero {
+                            self.apply_two_state_zero_defaults(&slot);
+                        }
                     }
                 }
                 continue;
@@ -1130,6 +1146,34 @@ impl<'a> DesignLowerer<'a> {
             let w = self.slots[*sidx].width;
             let s = self.slots[*sidx].signed;
             self.slots[*sidx].init = Some(cv.cast(w, s));
+        }
+    }
+
+    fn apply_two_state_zero_defaults(&mut self, slot: &ObjSlot) {
+        match slot {
+            ObjSlot::Packed(sidx) => {
+                let s = &mut self.slots[*sidx];
+                if !s.is_net && !s.four_state && s.free == FreeKind::Undriven && s.init.is_none() {
+                    s.init = Some(CVal::new(s.width, s.signed, 0));
+                }
+            }
+            ObjSlot::Struct(fields) => {
+                for (_, fslot) in fields {
+                    self.apply_two_state_zero_defaults(fslot);
+                }
+            }
+            ObjSlot::Elems { elems, .. } => {
+                for eslot in elems {
+                    self.apply_two_state_zero_defaults(eslot);
+                }
+            }
+            ObjSlot::Memory(mid) => {
+                let m = &mut self.builder.memories[mid.0 as usize];
+                if !m.four_state && m.default_init.is_none() {
+                    m.default_init = Some(CVal::new(m.width, m.signed, 0));
+                }
+            }
+            ObjSlot::Const(..) => {}
         }
     }
 

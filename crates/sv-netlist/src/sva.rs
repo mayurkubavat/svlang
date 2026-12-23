@@ -103,8 +103,8 @@ use sv_semantic::{
 };
 
 use crate::ir::{
-    Check, CheckKind, ClockSpec, Edge, FreeKind, Liveness, NetOp, Netlist, SampledNode, State, StateId, UndrivenSlice,
-    ValueId, ValueKind, ValueNode,
+    AsyncReset, Check, CheckKind, ClockSpec, Edge, FreeKind, Liveness, NetOp, Netlist, SampledNode, State, StateId,
+    UndrivenSlice, ValueId, ValueKind, ValueNode,
 };
 
 /// Longest property, in clock ticks from its first boolean to its last, that is compiled.
@@ -163,10 +163,14 @@ pub struct ExternalProperty<'a> {
 /// What [`Netlist::compile_properties`] did with one property of [`Netlist::properties`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PropertyOutcome {
-    /// Compiled: `Netlist::checks[check]` decides it.
+    /// Compiled: `Netlist::checks[check]` decides the safety part, and when `liveness` is
+    /// `Some(idx)` (e.g. `s_until`, `s_eventually [m:n]`, `strong(seq)`), `Netlist::liveness[idx]`
+    /// decides the accompanying liveness obligation.
     Compiled {
         /// Index into [`Netlist::checks`].
         check: usize,
+        /// Optional accompanying index into [`Netlist::liveness`].
+        liveness: Option<usize>,
     },
     /// Compiled to a liveness obligation: `Netlist::liveness[index]`.
     Liveness {
@@ -930,9 +934,9 @@ type TickCounter = (ClockSpec, u32, Option<(ValueId, u32)>);
 /// Working state of [`Netlist::lookback`], kept across calls.
 pub(crate) struct Lookback {
     /// The answer for each value already visited.
-    memo: Vec<Option<u32>>,
+    pub(crate) memo: Vec<Option<u32>>,
     /// Values whose operands are on the stack.
-    open: Vec<bool>,
+    pub(crate) open: Vec<bool>,
 }
 
 /// The cover of an attempt of assertion `p` that is checked (`witness == false`), or of one
@@ -1018,6 +1022,10 @@ impl Netlist {
                     deps.push(s.expr.0 as usize);
                     deps.extend(s.gate.map(|g| g.0 as usize));
                 }
+                ValueKind::ClockEdge(clk) => {
+                    deps.push(clk.signal.0 as usize);
+                    deps.extend(clk.iff.map(|i| i.0 as usize));
+                }
                 ValueKind::Input(_) | ValueKind::Const(_) | ValueKind::StateOut(_) | ValueKind::Undriven(_) => {}
             }
             if !open[i] {
@@ -1058,7 +1066,7 @@ impl Netlist {
         let not_lowered = || "an expression that was not lowered".to_string();
         let leaf = |e: ExprId| leaves.get(e.0 as usize).copied().flatten();
         let signal = leaf(clock.signal).ok_or_else(not_lowered)?;
-        let clock_spec = ClockSpec { signal, edge };
+        let clock_spec = ClockSpec::simple(signal, edge);
         let disable = match prop.disable_iff {
             Some(d) => Some(leaf(d).ok_or_else(not_lowered)?),
             None => None,
@@ -1130,12 +1138,12 @@ impl Netlist {
         if let Some(d) = disable {
             history = history.max(span.saturating_add(self.lookback(d, memo)));
         }
-        let skip = self.skip_for(ClockSpec { signal, edge }, opts);
+        let skip = self.skip_for(ClockSpec::simple(signal, edge), opts);
         let warm = skip.saturating_add(span).max(history);
         Ok(Plan {
             kind: prop.kind,
             loc: prop.loc,
-            clock: ClockSpec { signal, edge },
+            clock: ClockSpec::simple(signal, edge),
             terms: terms.nodes,
             live,
             two_state: terms.negated,
@@ -1440,8 +1448,13 @@ impl Netlist {
     fn sva_until(&mut self, p: &Plan, u: &Until, ticks: Option<(ValueId, u32)>, nth: usize) -> Monitor {
         let loc = p.loc;
         let off_now = p.disable.map(|d| {
-            let d = self.sva_bool(d, loc);
-            (d, self.sva_op(NetOp::LogNot, vec![d], 1, loc))
+            let db = self.sva_bool(d, loc);
+            let d2 = self.sva_two_state(db, loc);
+            (d2, self.sva_op(NetOp::LogNot, vec![d2], 1, loc))
+        });
+        let dis_rst = off_now.map(|(d2, _)| {
+            let zero = self.sva_const(1, 0, loc);
+            AsyncReset { signal: d2, active_high: true, value: zero }
         });
         // Where it starts now: an antecedent that ends here, checked like any attempt.
         let mut start = None;
@@ -1484,8 +1497,9 @@ impl Netlist {
                 signed: false,
                 four_state: false,
                 clock: Some(p.clock),
-                async_reset: None,
+                async_reset: dis_rst,
                 latch_enable: None,
+                model_step: false,
                 init: Some(CVal::new(1, false, 0)),
                 next: aactive,
                 out: aprev,
@@ -1519,8 +1533,9 @@ impl Netlist {
             signed: false,
             four_state: false,
             clock: Some(p.clock),
-            async_reset: None,
+            async_reset: dis_rst,
             latch_enable: None,
+            model_step: false,
             init: Some(CVal::new(1, false, 0)),
             next,
             out: pending,
@@ -1578,7 +1593,13 @@ impl Netlist {
             loc,
             free: FreeKind::AnySeq,
         });
-        let state = |nl: &mut Netlist, name: String| {
+        let dis_rst = p.disable.map(|d| {
+            let db = self.sva_bool(d, loc);
+            let d2 = self.sva_two_state(db, loc);
+            let zero = self.sva_const(1, 0, loc);
+            AsyncReset { signal: d2, active_high: true, value: zero }
+        });
+        let state = |nl: &mut Netlist, name: String, async_reset: Option<AsyncReset>| {
             let id = StateId(nl.states.len() as u32);
             let out = nl.sva_value(1, false, ValueKind::StateOut(id), loc);
             nl.states.push(State {
@@ -1588,8 +1609,9 @@ impl Netlist {
                 signed: false,
                 four_state: false,
                 clock: Some(p.clock),
-                async_reset: None,
+                async_reset,
                 latch_enable: None,
+                model_step: false,
                 init: Some(CVal::new(1, false, 0)),
                 next: out,
                 out,
@@ -1597,8 +1619,9 @@ impl Netlist {
             });
             (id, out)
         };
-        let (used_id, used) = state(self, format!("{}._sva_picked{suffix}", self.top));
-        let (watch_id, watch) = state(self, format!("{}._sva_watch{suffix}", self.top));
+        // `_sva_picked` stays sticky across `disable iff` (`async_reset: None`).
+        let (used_id, used) = state(self, format!("{}._sva_picked{suffix}", self.top), None);
+        let (watch_id, watch) = state(self, format!("{}._sva_watch{suffix}", self.top), dis_rst);
         // Taken now: picked, an attempt waits, it is not met at this tick, and none was taken.
         let waiting = self.sva_op(NetOp::LogAnd, vec![active, ended], 1, loc);
         let fresh = self.sva_op(NetOp::LogNot, vec![used], 1, loc);
@@ -1634,6 +1657,7 @@ impl Netlist {
             clock: Some(clock),
             async_reset: None,
             latch_enable: None,
+            model_step: false,
             init: Some(CVal::new(width, false, 0)),
             next,
             out,
@@ -1659,10 +1683,11 @@ impl Netlist {
         let mut outcomes: Vec<Option<PropertyOutcome>> = vec![None; self.properties.len()];
         let mut plans = Vec::new();
         let mut planned = Vec::new();
+        let mut multiclock_compiled = false;
         let mut memo = Lookback { memo: vec![None; self.values.len()], open: vec![false; self.values.len()] };
         for (i, outcome_slot) in outcomes.iter_mut().enumerate() {
             if let Some(check) = self.property_checks[i] {
-                *outcome_slot = Some(PropertyOutcome::Compiled { check });
+                *outcome_slot = Some(PropertyOutcome::Compiled { check, liveness: self.property_liveness[i] });
                 continue;
             }
             if let Some(index) = self.property_liveness[i] {
@@ -1670,6 +1695,44 @@ impl Netlist {
                 continue;
             }
             let reached = self.property_enables.get(i).copied().flatten();
+            if crate::sva_multiclk::prop_is_multiclock(&self.properties[i]) {
+                let prop = self.properties[i].clone();
+                let name = self.property_names.get(i).cloned().or_else(|| prop.label.clone());
+                let leaves = self.prop_expr_values.clone();
+                let clocked_leaves = self.prop_expr_values_clocked.clone();
+                let req = crate::sva_multiclk::MulticlkCompileReq {
+                    prop: &prop,
+                    name,
+                    reached,
+                    leaves: &leaves,
+                    clocked_leaves: &clocked_leaves,
+                    opts,
+                };
+                match crate::sva_multiclk::compile_multiclock_property(self, &req, &mut memo) {
+                    Ok(made) => {
+                        multiclock_compiled = true;
+                        memo.memo.resize(self.values.len(), None);
+                        memo.open.resize(self.values.len(), false);
+                        *outcome_slot = Some(match made {
+                            Compiled::Check(check) => {
+                                self.property_checks[i] = Some(check);
+                                PropertyOutcome::Compiled { check, liveness: None }
+                            }
+                            Compiled::Liveness(index) => {
+                                self.property_liveness[i] = Some(index);
+                                PropertyOutcome::Liveness { index }
+                            }
+                            Compiled::CheckAndLiveness(check, index) => {
+                                self.property_checks[i] = Some(check);
+                                self.property_liveness[i] = Some(index);
+                                PropertyOutcome::Compiled { check, liveness: Some(index) }
+                            }
+                        });
+                    }
+                    Err(why) => *outcome_slot = Some(PropertyOutcome::Unsupported(why)),
+                }
+                continue;
+            }
             let planned_res = match self.plan(&self.properties[i], &self.prop_expr_values, reached, opts, &mut memo) {
                 Ok(p) => Ok(p),
                 Err(why) if why == "`always` with no upper bound" => {
@@ -1692,11 +1755,12 @@ impl Netlist {
         // properties, and their checks are found by name.
         let related = related_covers(&plans, opts);
         plans.extend(related);
+        let plans_empty = plans.is_empty();
         for (i, made) in planned.into_iter().zip(self.emit(&plans)) {
             outcomes[i] = Some(match made {
                 Compiled::Check(check) => {
                     self.property_checks[i] = Some(check);
-                    PropertyOutcome::Compiled { check }
+                    PropertyOutcome::Compiled { check, liveness: None }
                 }
                 Compiled::Liveness(index) => {
                     self.property_liveness[i] = Some(index);
@@ -1705,9 +1769,12 @@ impl Netlist {
                 Compiled::CheckAndLiveness(check, index) => {
                     self.property_checks[i] = Some(check);
                     self.property_liveness[i] = Some(index);
-                    PropertyOutcome::Compiled { check }
+                    PropertyOutcome::Compiled { check, liveness: Some(index) }
                 }
             });
+        }
+        if multiclock_compiled && plans_empty {
+            self.toposort();
         }
         self.emit_immediate_related_covers(opts);
         outcomes.into_iter().map(|o| o.expect("every property has an outcome")).collect()
@@ -1820,6 +1887,7 @@ impl Netlist {
         // Lowering one property's expressions may re-index the values, so the expressions
         // already lowered ride at the end of `prop_expr_values`, which is kept in step.
         let base = self.prop_expr_values.len();
+        let base_clocked = self.prop_expr_values_clocked.len();
         let mut owned_ext: Vec<Option<(ExprArena, sv_semantic::BoundProperty)>> = vec![None; properties.len()];
         for (i, x) in properties.iter().enumerate() {
             if !x.property.sva_locals.is_empty() {
@@ -1834,27 +1902,39 @@ impl Netlist {
                 owned_ext[i] = Some((a, p));
             }
         }
-        let mut lowered: Vec<Result<(usize, Vec<ExprId>), String>> = Vec::new();
+        struct LoweredExt {
+            at: usize,
+            exprs: Vec<ExprId>,
+            clk_at: usize,
+            clk_len: usize,
+        }
+        let mut lowered: Vec<Result<LoweredExt, String>> = Vec::new();
         for (i, x) in properties.iter().enumerate() {
             let (ar, pr) = match &owned_ext[i] {
                 Some((a, p)) => (a, p),
                 None => (x.arena, x.property),
             };
-            lowered.push(match self.lower_external_property_with_trees(trees, design, ar, pr, false) {
-                Ok(pairs) => {
-                    let at = self.prop_expr_values.len();
-                    self.prop_expr_values.extend(pairs.iter().map(|&(_, v)| Some(v)));
-                    Ok((at, pairs.into_iter().map(|(e, _)| e).collect()))
-                }
-                Err(diags) => Err(diags.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("; ")),
-            });
+            lowered.push(
+                match crate::lower::lower_external_property_with_clocked(self, trees, design, ar, pr, false) {
+                    Ok((pairs, clocked_pairs)) => {
+                        let at = self.prop_expr_values.len();
+                        self.prop_expr_values.extend(pairs.iter().map(|&(_, v)| Some(v)));
+                        let clk_at = self.prop_expr_values_clocked.len();
+                        let clk_len = clocked_pairs.len();
+                        self.prop_expr_values_clocked.extend(clocked_pairs);
+                        Ok(LoweredExt { at, exprs: pairs.into_iter().map(|(e, _)| e).collect(), clk_at, clk_len })
+                    }
+                    Err(diags) => Err(diags.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("; ")),
+                },
+            );
         }
         let mut memo = Lookback { memo: vec![None; self.values.len()], open: vec![false; self.values.len()] };
         let mut results: Vec<Option<Result<Compiled, String>>> = vec![None; properties.len()];
         let mut plans = Vec::new();
         let mut planned = Vec::new();
+        let mut multiclock_compiled = false;
         for (i, (x, low)) in properties.iter().zip(&lowered).enumerate() {
-            let (at, exprs) = match low {
+            let LoweredExt { at, exprs, clk_at, clk_len } = match low {
                 Ok(l) => l,
                 Err(why) => {
                     results[i] = Some(Err(why.clone()));
@@ -1868,6 +1948,25 @@ impl Netlist {
             let mut leaves = vec![None; ar.exprs.len()];
             for (k, e) in exprs.iter().enumerate() {
                 leaves[e.0 as usize] = self.prop_expr_values[at + k];
+            }
+            if crate::sva_multiclk::prop_is_multiclock(pr) {
+                let clocked_leaves = self.prop_expr_values_clocked[*clk_at..(*clk_at + *clk_len)].to_vec();
+                let req = crate::sva_multiclk::MulticlkCompileReq {
+                    prop: pr,
+                    name: Some(x.name.clone()),
+                    reached: None,
+                    leaves: &leaves,
+                    clocked_leaves: &clocked_leaves,
+                    opts,
+                };
+                let res = crate::sva_multiclk::compile_multiclock_property(self, &req, &mut memo);
+                if res.is_ok() {
+                    multiclock_compiled = true;
+                    memo.memo.resize(self.values.len(), None);
+                    memo.open.resize(self.values.len(), false);
+                }
+                results[i] = Some(res);
+                continue;
             }
             let planned_res = match self.plan(pr, &leaves, None, opts, &mut memo) {
                 Ok(p) => Ok(p),
@@ -1885,10 +1984,15 @@ impl Netlist {
             }
         }
         self.prop_expr_values.truncate(base);
+        self.prop_expr_values_clocked.truncate(base_clocked);
         let related = related_covers(&plans, opts);
         plans.extend(related);
+        let plans_empty = plans.is_empty();
         for (i, made) in planned.into_iter().zip(self.emit(&plans)) {
             results[i] = Some(Ok(made));
+        }
+        if multiclock_compiled && plans_empty {
+            self.toposort();
         }
         results.into_iter().map(|r| r.expect("every property has a result")).collect()
     }
@@ -1999,6 +2103,7 @@ impl Netlist {
                         assume: kind != PropKind::Assert,
                         signal,
                         clock: p.clock,
+                        raw_step: false,
                         loc,
                     });
                     nl.liveness.len() - 1
@@ -2051,6 +2156,7 @@ impl Netlist {
                         assume: kind != PropKind::Assert,
                         signal,
                         clock: p.clock,
+                        raw_step: false,
                         loc,
                     });
                     nl.liveness.len() - 1
@@ -2097,9 +2203,10 @@ impl Netlist {
                 guard = Some(self.sva_op(NetOp::ULe, vec![first, ticks], 1, loc));
             }
             if let Some(d) = p.disable {
-                let d = self.sva_bool(d, loc);
+                let db = self.sva_bool(d, loc);
+                let d2 = self.sva_two_state(db, loc);
                 for back in 0..=p.span {
-                    let was = self.sva_past(d, back, p.clock, loc);
+                    let was = self.sva_past(d2, back, p.clock, loc);
                     let off = self.sva_op(NetOp::LogNot, vec![was], 1, loc);
                     guard = self.sva_and(guard, off, loc);
                 }

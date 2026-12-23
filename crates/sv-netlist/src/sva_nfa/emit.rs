@@ -11,7 +11,7 @@
 use sv_semantic::{BoundProperty, CVal, ExprId, Loc, PropKind, SeqExpr, SvaEdge};
 
 use crate::ir::{
-    CheckKind, ClockSpec, Edge, FreeKind, NetOp, Netlist, State, StateId, UndrivenSlice, ValueId, ValueKind,
+    AsyncReset, CheckKind, ClockSpec, Edge, FreeKind, NetOp, Netlist, State, StateId, UndrivenSlice, ValueId, ValueKind,
 };
 use crate::sva::{Cond, Lookback, Monitor, Plan, PropertyOptions};
 
@@ -21,14 +21,20 @@ use super::nfa::{NfaSeq, SeqNfaBuilder};
 use super::norm::ValAbortSpec;
 use super::MAX_NFA_STATES;
 
-struct GuardLowerEnv<'a> {
-    inject: ValueId,
-    nfa_states: &'a [ValueId],
-    pos_leaves: &'a [ValueId],
-    neg_leaves: &'a [Option<ValueId>],
+pub(crate) struct GuardLowerEnv<'a> {
+    pub(crate) inject: ValueId,
+    pub(crate) nfa_states: &'a [ValueId],
+    pub(crate) pos_leaves: &'a [ValueId],
+    pub(crate) neg_leaves: &'a [Option<ValueId>],
 }
 
-fn emit_guard(nl: &mut Netlist, pool: &GuardPool, root: Guard, env: &GuardLowerEnv<'_>, loc: Loc) -> ValueId {
+pub(crate) fn emit_guard(
+    nl: &mut Netlist,
+    pool: &GuardPool,
+    root: Guard,
+    env: &GuardLowerEnv<'_>,
+    loc: Loc,
+) -> ValueId {
     match root {
         Guard::False => nl.sva_const(1, 0, loc),
         Guard::True => nl.sva_const(1, 1, loc),
@@ -88,7 +94,7 @@ fn emit_guard(nl: &mut Netlist, pool: &GuardPool, root: Guard, env: &GuardLowerE
     }
 }
 
-fn prepare_leaves(nl: &mut Netlist, tab: &LeafTable, loc: Loc) -> (Vec<ValueId>, Vec<Option<ValueId>>) {
+pub(crate) fn prepare_leaves(nl: &mut Netlist, tab: &LeafTable, loc: Loc) -> (Vec<ValueId>, Vec<Option<ValueId>>) {
     let mut pos = Vec::with_capacity(tab.exprs.len());
     let mut neg = Vec::with_capacity(tab.exprs.len());
     for &(v, needs_four_neg) in &tab.exprs {
@@ -104,7 +110,13 @@ fn prepare_leaves(nl: &mut Netlist, tab: &LeafTable, loc: Loc) -> (Vec<ValueId>,
     (pos, neg)
 }
 
-fn alloc_sva_bit_state(nl: &mut Netlist, name: String, clock: ClockSpec, loc: Loc) -> (StateId, ValueId) {
+fn alloc_sva_bit_state(
+    nl: &mut Netlist,
+    name: String,
+    clock: ClockSpec,
+    async_reset: Option<AsyncReset>,
+    loc: Loc,
+) -> (StateId, ValueId) {
     let id = StateId(nl.states.len() as u32);
     let out = nl.sva_value(1, false, ValueKind::StateOut(id), loc);
     nl.states.push(State {
@@ -114,14 +126,22 @@ fn alloc_sva_bit_state(nl: &mut Netlist, name: String, clock: ClockSpec, loc: Lo
         signed: false,
         four_state: false,
         clock: Some(clock),
-        async_reset: None,
+        async_reset,
         latch_enable: None,
+        model_step: false,
         init: Some(CVal::new(1, false, 0)),
         next: out,
         out,
         loc,
     });
     (id, out)
+}
+
+fn disable_async_reset(nl: &mut Netlist, off_now: Option<(ValueId, ValueId)>, loc: Loc) -> Option<AsyncReset> {
+    off_now.map(|(d2, _)| {
+        let zero = nl.sva_const(1, 0, loc);
+        AsyncReset { signal: d2, active_high: true, value: zero }
+    })
 }
 
 fn warm_gate(nl: &mut Netlist, warm: u32, ticks: Option<(ValueId, u32)>, loc: Loc) -> Option<ValueId> {
@@ -193,7 +213,8 @@ fn emit_antecedent_start(
             }
             let raw = start.unwrap_or_else(|| nl.sva_const(1, 0, loc));
             if *non_overlapped {
-                let (sid, sq) = alloc_sva_bit_state(nl, format!("{prefix}_ant_pipe"), p.clock, loc);
+                let dis_rst = disable_async_reset(nl, off_now, loc);
+                let (sid, sq) = alloc_sva_bit_state(nl, format!("{prefix}_ant_pipe"), p.clock, dis_rst, loc);
                 nl.states[sid.0 as usize].next = raw;
                 match off_now {
                     Some((_, off)) => nl.sva_op(NetOp::LogAnd, vec![sq, off], 1, loc),
@@ -225,10 +246,11 @@ fn emit_antecedent_start(
             }
             let inject = inj_opt.unwrap_or_else(|| nl.sva_const(1, 1, loc));
             let (pos_leaves, neg_leaves) = prepare_leaves(nl, leaf_tab, loc);
+            let dis_rst = disable_async_reset(nl, off_now, loc);
             let mut state_ids = Vec::with_capacity(state_next.len());
             let mut state_outs = Vec::with_capacity(state_next.len());
             for si in 0..state_next.len() {
-                let (sid, sq) = alloc_sva_bit_state(nl, format!("{prefix}_ant_{si}"), p.clock, loc);
+                let (sid, sq) = alloc_sva_bit_state(nl, format!("{prefix}_ant_{si}"), p.clock, dis_rst, loc);
                 state_ids.push(sid);
                 state_outs.push(sq);
             }
@@ -246,7 +268,7 @@ fn emit_antecedent_start(
                 hit = nl.sva_op(NetOp::LogAnd, vec![hit, off], 1, loc);
             }
             if *non_overlapped {
-                let (sid, sq) = alloc_sva_bit_state(nl, format!("{prefix}_ant_pipe"), p.clock, loc);
+                let (sid, sq) = alloc_sva_bit_state(nl, format!("{prefix}_ant_pipe"), p.clock, dis_rst, loc);
                 nl.states[sid.0 as usize].next = hit;
                 let mut delayed = match off_now {
                     Some((_, off)) => nl.sva_op(NetOp::LogAnd, vec![sq, off], 1, loc),
@@ -290,10 +312,11 @@ fn emit_dfa_safety(
     let dummy = nl.sva_const(1, 0, loc);
     let env = GuardLowerEnv { inject: dummy, nfa_states: &[], pos_leaves: &pos_leaves, neg_leaves: &neg_leaves };
 
+    let dis_rst = disable_async_reset(nl, off_now, loc);
     let mut dfa_ids = Vec::with_capacity(dfa.num_states);
     let mut dfa_outs = Vec::with_capacity(dfa.num_states);
     for d in 0..dfa.num_states {
-        let (sid, sq) = alloc_sva_bit_state(nl, format!("{state_prefix}_{d}"), p.clock, loc);
+        let (sid, sq) = alloc_sva_bit_state(nl, format!("{state_prefix}_{d}"), p.clock, dis_rst, loc);
         dfa_ids.push(sid);
         dfa_outs.push(sq);
     }
@@ -412,10 +435,11 @@ pub(crate) fn emit_automaton(
             }
             let inject = inj_opt.unwrap_or_else(|| nl.sva_const(1, 1, loc));
             let (pos_leaves, neg_leaves) = prepare_leaves(nl, leaf_tab, loc);
+            let dis_rst = disable_async_reset(nl, off_now, loc);
             let mut state_ids = Vec::with_capacity(state_next.len());
             let mut state_outs = Vec::with_capacity(state_next.len());
             for si in 0..state_next.len() {
-                let (sid, sq) = alloc_sva_bit_state(nl, format!("{prefix}_cov_{si}"), p.clock, loc);
+                let (sid, sq) = alloc_sva_bit_state(nl, format!("{prefix}_cov_{si}"), p.clock, dis_rst, loc);
                 state_ids.push(sid);
                 state_outs.push(sq);
             }
@@ -441,10 +465,11 @@ pub(crate) fn emit_automaton(
             let dummy = nl.sva_const(1, 0, loc);
             let env =
                 GuardLowerEnv { inject: dummy, nfa_states: &[], pos_leaves: &pos_leaves, neg_leaves: &neg_leaves };
+            let dis_rst = disable_async_reset(nl, off_now, loc);
             let mut dfa_ids = Vec::with_capacity(dfa.num_states);
             let mut dfa_outs = Vec::with_capacity(dfa.num_states);
             for d in 0..dfa.num_states {
-                let (sid, sq) = alloc_sva_bit_state(nl, format!("{prefix}_cov_dfa_{d}"), p.clock, loc);
+                let (sid, sq) = alloc_sva_bit_state(nl, format!("{prefix}_cov_dfa_{d}"), p.clock, dis_rst, loc);
                 dfa_ids.push(sid);
                 dfa_outs.push(sq);
             }
@@ -496,7 +521,8 @@ pub(crate) fn emit_automaton(
         }
         ConsequentPlan::Until { hold, release, aborts, with, strong } => {
             let start = emit_antecedent_start(nl, p, &auto.antecedent, off_now, ticks, &prefix);
-            let (pending_id, pending) = alloc_sva_bit_state(nl, format!("{prefix}_until"), p.clock, loc);
+            let dis_rst = disable_async_reset(nl, off_now, loc);
+            let (pending_id, pending) = alloc_sva_bit_state(nl, format!("{prefix}_until"), p.clock, dis_rst, loc);
             let mut active = nl.sva_op(NetOp::LogOr, vec![start, pending], 1, loc);
             if let Some((_, off)) = off_now {
                 active = nl.sva_op(NetOp::LogAnd, vec![active, off], 1, loc);
@@ -570,17 +596,8 @@ pub(crate) fn emit_automaton(
             if !dfa.strong {
                 (Monitor::Check(any_active, ok_expr), ck)
             } else {
-                let live_sig = emit_dfa_liveness(
-                    nl,
-                    p,
-                    dfa,
-                    start,
-                    &init_to_v,
-                    &state_to_v,
-                    &dfa_ids,
-                    off_now.map(|(_, o)| o),
-                    &prefix,
-                );
+                let live_sig =
+                    emit_dfa_liveness(nl, p, dfa, start, &init_to_v, &state_to_v, &dfa_ids, off_now, &prefix);
                 if dfa.has_dead {
                     (Monitor::Both(any_active, ok_expr, live_sig), ck)
                 } else {
@@ -634,10 +651,12 @@ fn emit_dfa_liveness(
     init_to_v: &[ValueId],
     state_to_v: &[Vec<ValueId>],
     dfa_ids: &[StateId],
-    off: Option<ValueId>,
+    off_now: Option<(ValueId, ValueId)>,
     prefix: &str,
 ) -> ValueId {
     let loc = p.loc;
+    let off = off_now.map(|(_, o)| o);
+    let dis_rst = disable_async_reset(nl, off_now, loc);
     if dfa.num_states == 0 {
         return nl.sva_const(1, 0, loc);
     }
@@ -653,11 +672,12 @@ fn emit_dfa_liveness(
             loc,
             free: FreeKind::AnySeq,
         });
-        let (used_id, used) = alloc_sva_bit_state(nl, format!("{prefix}_picked"), p.clock, loc);
+        // `_picked` stays sticky across `disable iff` (`async_reset: None`).
+        let (used_id, used) = alloc_sva_bit_state(nl, format!("{prefix}_picked"), p.clock, None, loc);
         let mut watch_ids = Vec::with_capacity(dfa.num_states);
         let mut watch_outs = Vec::with_capacity(dfa.num_states);
         for d in 0..dfa.num_states {
-            let (wid, wq) = alloc_sva_bit_state(nl, format!("{prefix}_watch_{d}"), p.clock, loc);
+            let (wid, wq) = alloc_sva_bit_state(nl, format!("{prefix}_watch_{d}"), p.clock, dis_rst, loc);
             watch_ids.push(wid);
             watch_outs.push(wq);
         }
@@ -698,7 +718,7 @@ fn emit_dfa_liveness(
         let mut brk_ids = Vec::with_capacity(dfa.num_states);
         let mut brk_outs = Vec::with_capacity(dfa.num_states);
         for d in 0..dfa.num_states {
-            let (bid, bq) = alloc_sva_bit_state(nl, format!("{prefix}_brk_{d}"), p.clock, loc);
+            let (bid, bq) = alloc_sva_bit_state(nl, format!("{prefix}_brk_{d}"), p.clock, dis_rst, loc);
             brk_ids.push(bid);
             brk_outs.push(bq);
         }
@@ -751,7 +771,7 @@ pub(crate) fn emit_sticky_always_trigger(
     let not_lowered = || "an expression that was not lowered".to_string();
     let leaf = |e: ExprId| leaves.get(e.0 as usize).copied().flatten();
     let signal = leaf(clock_node.signal).ok_or_else(not_lowered)?;
-    let clock = ClockSpec { signal, edge };
+    let clock = ClockSpec::simple(signal, edge);
     let disable = match prop.disable_iff {
         Some(d) => Some(leaf(d).ok_or_else(not_lowered)?),
         None => None,
@@ -760,10 +780,13 @@ pub(crate) fn emit_sticky_always_trigger(
     let skip = nl.skip_for(clock, opts);
     let disable_lb = disable.map_or(0, |d| nl.lookback(d, memo));
     let eff_skip = skip.max(disable_lb);
-    let off_val = disable.map(|d| {
+    let off_now = disable.map(|d| {
         let b = nl.sva_bool(d, loc);
-        nl.sva_op(NetOp::LogNot, vec![b], 1, loc)
+        let d2 = nl.sva_two_state(b, loc);
+        (d2, nl.sva_op(NetOp::LogNot, vec![d2], 1, loc))
     });
+    let off_val = off_now.map(|(_, o)| o);
+    let dis_rst = disable_async_reset(nl, off_now, loc);
 
     let tag = nl.states.iter().filter(|s| s.name.contains("._sva_sticky")).count();
     let prefix = format!("{}._sva_sticky_{tag}", nl.top);
@@ -788,6 +811,7 @@ pub(crate) fn emit_sticky_always_trigger(
             clock: Some(clock),
             async_reset: None,
             latch_enable: None,
+            model_step: false,
             init: Some(CVal::new(width, false, 0)),
             next,
             out,
@@ -835,7 +859,7 @@ pub(crate) fn emit_sticky_always_trigger(
             let mut nfa_ids = Vec::with_capacity(state_next.len());
             let mut nfa_outs = Vec::with_capacity(state_next.len());
             for k in 0..state_next.len() {
-                let (sid, out) = alloc_sva_bit_state(nl, format!("{prefix}_ant_{k}"), clock, loc);
+                let (sid, out) = alloc_sva_bit_state(nl, format!("{prefix}_ant_{k}"), clock, dis_rst, loc);
                 nfa_ids.push(sid);
                 nfa_outs.push(out);
             }
@@ -876,7 +900,7 @@ pub(crate) fn emit_sticky_always_trigger(
     };
 
     for step in 0..total_shift {
-        let (sid, sq) = alloc_sva_bit_state(nl, format!("{prefix}_d_{step}"), clock, loc);
+        let (sid, sq) = alloc_sva_bit_state(nl, format!("{prefix}_d_{step}"), clock, dis_rst, loc);
         let mut nxt = step_trig;
         if let Some(off) = off_val {
             nxt = nl.sva_op(NetOp::LogAnd, vec![nxt, off], 1, loc);
@@ -885,7 +909,7 @@ pub(crate) fn emit_sticky_always_trigger(
         step_trig = if let Some(off) = off_val { nl.sva_op(NetOp::LogAnd, vec![sq, off], 1, loc) } else { sq };
     }
 
-    let (sticky_id, sticky_q) = alloc_sva_bit_state(nl, format!("{prefix}_on"), clock, loc);
+    let (sticky_id, sticky_q) = alloc_sva_bit_state(nl, format!("{prefix}_on"), clock, dis_rst, loc);
     let raw_active = nl.sva_op(NetOp::LogOr, vec![step_trig, sticky_q], 1, loc);
     let active =
         if let Some(off) = off_val { nl.sva_op(NetOp::LogAnd, vec![raw_active, off], 1, loc) } else { raw_active };

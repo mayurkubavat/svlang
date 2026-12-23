@@ -61,6 +61,7 @@ pub(crate) fn alloc_prophecy_states(
             init: None,
             next: out_val,
             latch_enable: None,
+            model_step: false,
             out: out_val,
             loc,
         });
@@ -98,7 +99,7 @@ fn try_desugar_bounded_locals(arena: &mut ExprArena, prop: &mut BoundProperty, s
         }
     }
     let mut candidate = prop.expr.clone();
-    if !rewrite_bounded_prop(arena, &mut candidate, &env0, sva_ids, prop.loc) {
+    if !rewrite_bounded_prop(arena, &mut candidate, prop.kind, &env0, sva_ids, prop.loc) {
         return false;
     }
     prop.expr = candidate;
@@ -108,27 +109,28 @@ fn try_desugar_bounded_locals(arena: &mut ExprArena, prop: &mut BoundProperty, s
 fn rewrite_bounded_prop(
     arena: &mut ExprArena,
     prop: &mut PropExpr,
+    kind: PropKind,
     env0: &HashMap<LocalId, ExprId>,
     sva_ids: &HashSet<LocalId>,
     loc: Loc,
 ) -> bool {
     match prop {
         PropExpr::Clocked { prop: inner, .. } | PropExpr::AcceptOn { prop: inner, .. } => {
-            rewrite_bounded_prop(arena, inner, env0, sva_ids, loc)
+            rewrite_bounded_prop(arena, inner, kind, env0, sva_ids, loc)
         }
         PropExpr::Always { range, prop: inner, .. } => {
             // Even under unbounded `always (ant |-> cons)`, a bounded inner implication
             // desugars locally per attempt!
             let _ = range;
-            rewrite_bounded_prop(arena, inner, env0, sva_ids, loc)
+            rewrite_bounded_prop(arena, inner, kind, env0, sva_ids, loc)
         }
         PropExpr::OverlappedImplication { lhs, rhs } => {
             let (l, r) = (lhs.clone(), (**rhs).clone());
-            desugar_implication(arena, prop, l, r, 0, env0, sva_ids, loc)
+            desugar_implication(arena, prop, kind, l, r, 0, env0, sva_ids, loc)
         }
         PropExpr::NonOverlappedImplication { lhs, rhs } => {
             let (l, r) = (lhs.clone(), (**rhs).clone());
-            desugar_implication(arena, prop, l, r, 1, env0, sva_ids, loc)
+            desugar_implication(arena, prop, kind, l, r, 1, env0, sva_ids, loc)
         }
         PropExpr::Seq(s) | PropExpr::Strong(s) | PropExpr::Weak(s) => {
             let s_cloned = s.clone();
@@ -161,21 +163,23 @@ fn rewrite_bounded_prop(
             true
         }
         PropExpr::And(a, b) => {
-            rewrite_bounded_prop(arena, a, env0, sva_ids, loc) && rewrite_bounded_prop(arena, b, env0, sva_ids, loc)
+            rewrite_bounded_prop(arena, a, kind, env0, sva_ids, loc)
+                && rewrite_bounded_prop(arena, b, kind, env0, sva_ids, loc)
         }
         PropExpr::Or(a, b) => {
-            rewrite_bounded_prop(arena, a, env0, sva_ids, loc) && rewrite_bounded_prop(arena, b, env0, sva_ids, loc)
+            rewrite_bounded_prop(arena, a, kind, env0, sva_ids, loc)
+                && rewrite_bounded_prop(arena, b, kind, env0, sva_ids, loc)
         }
         PropExpr::IfElse { cond, then_prop, else_prop } => {
             let Some(c_sub) = subst_expr(arena, *cond, env0, sva_ids, 0) else {
                 return false;
             };
             *cond = c_sub;
-            if !rewrite_bounded_prop(arena, then_prop, env0, sva_ids, loc) {
+            if !rewrite_bounded_prop(arena, then_prop, kind, env0, sva_ids, loc) {
                 return false;
             }
             if let Some(ep) = else_prop {
-                if !rewrite_bounded_prop(arena, ep, env0, sva_ids, loc) {
+                if !rewrite_bounded_prop(arena, ep, kind, env0, sva_ids, loc) {
                     return false;
                 }
             }
@@ -189,6 +193,7 @@ fn rewrite_bounded_prop(
 fn desugar_implication(
     arena: &mut ExprArena,
     out_prop: &mut PropExpr,
+    kind: PropKind,
     lhs: SeqExpr,
     rhs: PropExpr,
     rhs_offset: u32,
@@ -204,23 +209,34 @@ fn desugar_implication(
     if threads.is_empty() {
         return false;
     }
-    let mut conj: Option<PropExpr> = None;
+    let is_cover = kind == PropKind::Cover;
+    let mut combined: Option<PropExpr> = None;
     for th in threads {
-        let Some(rhs_sub) = subst_consequent_prop(arena, &rhs, &th.env, sva_ids, rhs_offset, loc) else {
+        let Some(rhs_sub) = subst_consequent_prop(arena, &rhs, kind, &th.env, sva_ids, rhs_offset, loc) else {
             return false;
         };
         let ant_seq = delayed_bool_seq(th.delay, th.guard);
-        let imp = if rhs_offset == 0 {
+        let term = if is_cover {
+            // IEEE 1800-2023 §16.14.3: cover of an implication requires non-vacuous
+            // antecedent+consequent satisfaction (`#-#` for `|->`, `#=#` for `|=>`).
+            PropExpr::FollowedBy { overlapped: rhs_offset == 0, lhs: ant_seq, rhs: Box::new(rhs_sub) }
+        } else if rhs_offset == 0 {
             PropExpr::OverlappedImplication { lhs: ant_seq, rhs: Box::new(rhs_sub) }
         } else {
             PropExpr::NonOverlappedImplication { lhs: ant_seq, rhs: Box::new(rhs_sub) }
         };
-        conj = Some(match conj {
-            None => imp,
-            Some(prev) => PropExpr::And(Box::new(prev), Box::new(imp)),
+        combined = Some(match combined {
+            None => term,
+            Some(prev) => {
+                if is_cover {
+                    PropExpr::Or(Box::new(prev), Box::new(term))
+                } else {
+                    PropExpr::And(Box::new(prev), Box::new(term))
+                }
+            }
         });
     }
-    *out_prop = conj.unwrap();
+    *out_prop = combined.unwrap();
     true
 }
 
@@ -232,9 +248,11 @@ fn delayed_bool_seq(delay: u32, guard: ExprId) -> SeqExpr {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn subst_consequent_prop(
     arena: &mut ExprArena,
     prop: &PropExpr,
+    kind: PropKind,
     env: &HashMap<LocalId, ExprId>,
     sva_ids: &HashSet<LocalId>,
     offset: u32,
@@ -248,34 +266,35 @@ fn subst_consequent_prop(
         PropExpr::Strong(s) => Some(PropExpr::Strong(subst_consequent_seq(arena, s, env, sva_ids, offset, loc)?)),
         PropExpr::Weak(s) => Some(PropExpr::Weak(subst_consequent_seq(arena, s, env, sva_ids, offset, loc)?)),
         PropExpr::Not(inner) => {
-            Some(PropExpr::Not(Box::new(subst_consequent_prop(arena, inner, env, sva_ids, offset, loc)?)))
+            let inner_kind = if kind == PropKind::Cover { PropKind::Assert } else { kind };
+            Some(PropExpr::Not(Box::new(subst_consequent_prop(arena, inner, inner_kind, env, sva_ids, offset, loc)?)))
         }
         PropExpr::And(a, b) => Some(PropExpr::And(
-            Box::new(subst_consequent_prop(arena, a, env, sva_ids, offset, loc)?),
-            Box::new(subst_consequent_prop(arena, b, env, sva_ids, offset, loc)?),
+            Box::new(subst_consequent_prop(arena, a, kind, env, sva_ids, offset, loc)?),
+            Box::new(subst_consequent_prop(arena, b, kind, env, sva_ids, offset, loc)?),
         )),
         PropExpr::Or(a, b) => Some(PropExpr::Or(
-            Box::new(subst_consequent_prop(arena, a, env, sva_ids, offset, loc)?),
-            Box::new(subst_consequent_prop(arena, b, env, sva_ids, offset, loc)?),
+            Box::new(subst_consequent_prop(arena, a, kind, env, sva_ids, offset, loc)?),
+            Box::new(subst_consequent_prop(arena, b, kind, env, sva_ids, offset, loc)?),
         )),
         PropExpr::Implies(a, b) => Some(PropExpr::Implies(
-            Box::new(subst_consequent_prop(arena, a, env, sva_ids, offset, loc)?),
-            Box::new(subst_consequent_prop(arena, b, env, sva_ids, offset, loc)?),
+            Box::new(subst_consequent_prop(arena, a, kind, env, sva_ids, offset, loc)?),
+            Box::new(subst_consequent_prop(arena, b, kind, env, sva_ids, offset, loc)?),
         )),
         PropExpr::Iff(a, b) => Some(PropExpr::Iff(
-            Box::new(subst_consequent_prop(arena, a, env, sva_ids, offset, loc)?),
-            Box::new(subst_consequent_prop(arena, b, env, sva_ids, offset, loc)?),
+            Box::new(subst_consequent_prop(arena, a, kind, env, sva_ids, offset, loc)?),
+            Box::new(subst_consequent_prop(arena, b, kind, env, sva_ids, offset, loc)?),
         )),
         PropExpr::Nexttime { strong, cycles, prop: inner } => Some(PropExpr::Nexttime {
             strong: *strong,
             cycles: *cycles,
-            prop: Box::new(subst_consequent_prop(arena, inner, env, sva_ids, offset.checked_add(*cycles)?, loc)?),
+            prop: Box::new(subst_consequent_prop(arena, inner, kind, env, sva_ids, offset.checked_add(*cycles)?, loc)?),
         }),
         PropExpr::IfElse { cond, then_prop, else_prop } => {
             let c_sub = subst_expr(arena, *cond, env, sva_ids, offset)?;
-            let tp = subst_consequent_prop(arena, then_prop, env, sva_ids, offset, loc)?;
+            let tp = subst_consequent_prop(arena, then_prop, kind, env, sva_ids, offset, loc)?;
             let ep = match else_prop {
-                Some(e) => Some(Box::new(subst_consequent_prop(arena, e, env, sva_ids, offset, loc)?)),
+                Some(e) => Some(Box::new(subst_consequent_prop(arena, e, kind, env, sva_ids, offset, loc)?)),
                 None => None,
             };
             Some(PropExpr::IfElse { cond: c_sub, then_prop: Box::new(tp), else_prop: ep })
@@ -284,7 +303,7 @@ fn subst_consequent_prop(
             // Nested bounded implication inside consequent (`##[1:4] (rsp && id == tag) |-> (data == d)`).
             let shifted_env = shift_env(arena, env, offset, loc);
             let mut tmp = prop.clone();
-            if desugar_implication(arena, &mut tmp, lhs.clone(), (**rhs).clone(), 0, &shifted_env, sva_ids, loc) {
+            if desugar_implication(arena, &mut tmp, kind, lhs.clone(), (**rhs).clone(), 0, &shifted_env, sva_ids, loc) {
                 Some(tmp)
             } else {
                 None
@@ -293,7 +312,7 @@ fn subst_consequent_prop(
         PropExpr::NonOverlappedImplication { lhs, rhs } => {
             let shifted_env = shift_env(arena, env, offset, loc);
             let mut tmp = prop.clone();
-            if desugar_implication(arena, &mut tmp, lhs.clone(), (**rhs).clone(), 1, &shifted_env, sva_ids, loc) {
+            if desugar_implication(arena, &mut tmp, kind, lhs.clone(), (**rhs).clone(), 1, &shifted_env, sva_ids, loc) {
                 Some(tmp)
             } else {
                 None
@@ -916,7 +935,16 @@ fn rewrite_seq_prophecy(
             }
             rewrite_seq_prophecy(arena, inner, ty_by_id, writes, loc)
         }
-        SeqExpr::FirstMatch(inner) | SeqExpr::Throughout { seq: inner, .. } | SeqExpr::Clocked { seq: inner, .. } => {
+        SeqExpr::FirstMatch(inner) => {
+            // `first_match` is non-monotonic: prophecy equality constraints inside it
+            // can suppress an earlier match and shift selection to a later match.
+            let sva_ids: HashSet<LocalId> = ty_by_id.keys().copied().collect();
+            if seq_has_match_items(inner) || seq_mentions_locals(arena, inner, &sva_ids) {
+                return false;
+            }
+            rewrite_seq_prophecy(arena, inner, ty_by_id, writes, loc)
+        }
+        SeqExpr::Throughout { seq: inner, .. } | SeqExpr::Clocked { seq: inner, .. } => {
             rewrite_seq_prophecy(arena, inner, ty_by_id, writes, loc)
         }
     }

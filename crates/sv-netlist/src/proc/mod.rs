@@ -396,51 +396,65 @@ impl<'a> DesignLowerer<'a> {
                     continue;
                 }
                 if kind == ProcKind::AlwaysLatch || (kind == ProcKind::LegacyComb && any_incomplete) {
-                    // Create a transparent latch `State` (`clock: None`, `latch_enable: Some(en)`).
-                    let mut en = sw.write_cond[lo as usize];
-                    for b in (lo + 1)..=hi {
-                        en = self.builder.alloc_or1(en, sw.write_cond[b as usize], sw.first_loc);
+                    // Split by distinct per-bit `write_cond` so each transparent latch `State`
+                    // has one exact enable without introducing a merged-enable `Q -> D` loop.
+                    for (sub_lo, sub_hi, en) in split_runs_by_write_cond(lo, hi, &sw.write_cond) {
+                        let sub_w = (sub_hi - sub_lo) + 1;
+                        let sub_incomplete = (sub_lo..=sub_hi).any(|b| !sw.def_written[b as usize]);
+                        let s_signed = sub_lo == 0 && sub_w == self.slots[sidx].width && self.slots[sidx].signed;
+                        let s_four = self.slots[sidx].four_state;
+                        if kind == ProcKind::LegacyComb && !sub_incomplete {
+                            let val = self.builder.alloc_op(
+                                NetOp::Slice { hi: sub_hi, lo: sub_lo },
+                                vec![sw.next_val],
+                                sub_w,
+                                s_signed,
+                                s_four,
+                                sw.first_loc,
+                            );
+                            self.slots[sidx].add_driver(sub_lo, sub_hi, val, DriverKind::AlwaysComb, sw.first_loc);
+                            continue;
+                        }
+                        let state_id = StateId(self.builder.states.len() as u32);
+                        let state_name = if sub_lo == 0 && sub_w == self.slots[sidx].width {
+                            self.slots[sidx].name.clone()
+                        } else {
+                            format!("{}[{sub_hi}:{sub_lo}]", self.slots[sidx].name)
+                        };
+                        let out_val = self.builder.alloc_raw(
+                            sub_w,
+                            s_signed,
+                            s_four,
+                            BuildKind::StateOut(state_id),
+                            Some(state_name.clone()),
+                            sw.first_loc,
+                        );
+                        let data_slice = self.builder.alloc_op(
+                            NetOp::Slice { hi: sub_hi, lo: sub_lo },
+                            vec![sw.next_val],
+                            sub_w,
+                            s_signed,
+                            s_four,
+                            sw.first_loc,
+                        );
+                        let init_cv = self.slots[sidx].init.as_ref().map(|c| c.slice(sub_lo, sub_w, s_signed));
+                        self.builder.states.push(State {
+                            id: state_id,
+                            name: state_name,
+                            width: sub_w,
+                            signed: s_signed,
+                            four_state: s_four,
+                            clock: None,
+                            async_reset: None,
+                            latch_enable: Some(en),
+                            model_step: false,
+                            init: init_cv,
+                            next: data_slice,
+                            out: out_val,
+                            loc: sw.first_loc,
+                        });
+                        self.slots[sidx].add_driver(sub_lo, sub_hi, out_val, DriverKind::AlwaysLatch, sw.first_loc);
                     }
-                    let state_id = StateId(self.builder.states.len() as u32);
-                    let s_signed = lo == 0 && slice_w == self.slots[sidx].width && self.slots[sidx].signed;
-                    let s_four = self.slots[sidx].four_state;
-                    let state_name = if lo == 0 && slice_w == self.slots[sidx].width {
-                        self.slots[sidx].name.clone()
-                    } else {
-                        format!("{}[{hi}:{lo}]", self.slots[sidx].name)
-                    };
-                    let out_val = self.builder.alloc_raw(
-                        slice_w,
-                        s_signed,
-                        s_four,
-                        BuildKind::StateOut(state_id),
-                        Some(state_name.clone()),
-                        sw.first_loc,
-                    );
-                    let data_slice = self.builder.alloc_op(
-                        NetOp::Slice { hi, lo },
-                        vec![sw.next_val],
-                        slice_w,
-                        s_signed,
-                        s_four,
-                        sw.first_loc,
-                    );
-                    let init_cv = self.slots[sidx].init.as_ref().map(|c| c.slice(lo, slice_w, s_signed));
-                    self.builder.states.push(State {
-                        id: state_id,
-                        name: state_name,
-                        width: slice_w,
-                        signed: s_signed,
-                        four_state: s_four,
-                        clock: None,
-                        async_reset: None,
-                        latch_enable: Some(en),
-                        init: init_cv,
-                        next: data_slice,
-                        out: out_val,
-                        loc: sw.first_loc,
-                    });
-                    self.slots[sidx].add_driver(lo, hi, out_val, DriverKind::AlwaysLatch, sw.first_loc);
                 } else {
                     let s_signed = lo == 0 && slice_w == self.slots[sidx].width && self.slots[sidx].signed;
                     let s_four = self.slots[sidx].four_state;
@@ -496,7 +510,7 @@ impl<'a> DesignLowerer<'a> {
                 };
                 if let Some(sig_val) = self.eval_comb_expr(&arena, sva_clk.signal).and_then(|o| o.as_packed()) {
                     let lsb_sig = extract_lsb_bit0(&mut self.builder, sig_val, item.loc);
-                    let clk = ClockSpec { signal: lsb_sig, edge };
+                    let clk = ClockSpec::simple(lsb_sig, edge);
                     let mut ctx = ProcCtx::new(
                         &mut self.builder,
                         inst_id,
@@ -591,7 +605,7 @@ impl<'a> DesignLowerer<'a> {
         // Single-event synchronous block: `@(posedge clk)` / `@(negedge clk)`.
         if parsed_events.len() == 1 {
             let (edge, clk_sig, _, _) = parsed_events[0];
-            let clk = ClockSpec { signal: clk_sig, edge };
+            let clk = ClockSpec::simple(clk_sig, edge);
             let mut ctx = ProcCtx::new(
                 &mut self.builder,
                 inst_id,
@@ -649,7 +663,7 @@ impl<'a> DesignLowerer<'a> {
         let clk_idx = 1 - rst_idx;
         let (clk_edge, clk_sig, _, _) = parsed_events[clk_idx];
         let (_, rst_sig, _, _) = parsed_events[rst_idx];
-        let clk = ClockSpec { signal: clk_sig, edge: clk_edge };
+        let clk = ClockSpec::simple(clk_sig, clk_edge);
 
         let rst_asserted = if active_high { rst_sig } else { self.builder.alloc_not1(rst_sig, cond_loc) };
         let rst_deasserted = self.builder.alloc_not1(rst_asserted, cond_loc);
@@ -951,6 +965,7 @@ impl<'a> DesignLowerer<'a> {
                     clock: Some(clk),
                     async_reset: ar_spec,
                     latch_enable: None,
+                    model_step: false,
                     init: init_cv,
                     next: final_next,
                     out: out_val,
@@ -1137,6 +1152,22 @@ pub(super) fn contiguous_runs(mask: &[bool]) -> Vec<(u32, u32)> {
         }
         out.push((start as u32, i as u32));
         i += 1;
+    }
+    out
+}
+
+/// Splits `[lo..=hi]` into maximal contiguous bit runs sharing the same `write_cond` node.
+fn split_runs_by_write_cond(lo: u32, hi: u32, write_cond: &[ValueId]) -> Vec<(u32, u32, ValueId)> {
+    let mut out = Vec::new();
+    let mut b = lo;
+    while b <= hi {
+        let start = b;
+        let en = write_cond[b as usize];
+        while b < hi && write_cond[(b + 1) as usize] == en {
+            b += 1;
+        }
+        out.push((start, b, en));
+        b += 1;
     }
     out
 }

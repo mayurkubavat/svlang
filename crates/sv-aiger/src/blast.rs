@@ -125,6 +125,9 @@ pub(crate) fn from_btor2(m: &Model) -> Result<Aig> {
     };
     for b in missing {
         let i = g.input();
+        if let Some(latch_name) = g.names.get(&(b >> 1)).cloned() {
+            g.names.insert(i >> 1, format!("{latch_name}$next_free"));
+        }
         g.set_next(b, i);
     }
     Ok(g)
@@ -583,5 +586,21 @@ mod tests {
             let m = crate::parse::parse(bad).unwrap_or_else(|e| panic!("unexpected parse error on {bad}: {e}"));
             assert!(from_btor2(&m).is_err(), "expected blast error for:\n{bad}");
         }
+    }
+
+    #[test]
+    fn nextless_states_register_deterministic_synthetic_input_names() {
+        let btor = "\
+1 sort bitvec 1
+2 sort bitvec 3
+3 state 1 foo
+4 state 2 bar
+5 state 1 held
+6 next 1 5 5
+";
+        let m = crate::parse::parse(btor).unwrap();
+        let g = from_btor2(&m).unwrap();
+        let names: Vec<&str> = g.inputs.iter().filter_map(|&i| g.names.get(&(i >> 1)).map(String::as_str)).collect();
+        assert_eq!(names, vec!["foo$next_free", "bar[0]$next_free", "bar[1]$next_free", "bar[2]$next_free"]);
     }
 }

@@ -217,8 +217,9 @@ fn kinds_names_and_unsupported_operators() {
          a_iff: assert property (a iff b);\n\
          a_ifelse: assert property (if (a) (b |-> ##1 c) else c);\n\
          a_snext: assert property (s_nexttime [2] (a |-> ##1 b));\n\
+         a_anyedge: assert property (@(clk) a);\n\
+         a_clk_iff: assert property (@(posedge clk iff b) a);\n\
          u1: assert property ((a [*1:$]) intersect (b [*1:$]) |-> c);\n\
-         u4: assert property (@(clk) a);\n\
          u5: assert property ((a ##1 b) [->1] |-> c);\n\
          u7: assert property ((a ##1 b) [=1] |-> c);\n\
          u8: assert property ((a [*1:$]) within (b [*1:$]) |-> c);\n\
@@ -237,7 +238,6 @@ fn kinds_names_and_unsupported_operators() {
         other => panic!("{name}: {other:?}"),
     };
     assert_eq!(why("m.u1"), "sequence `intersect` with an unbounded operand");
-    assert_eq!(why("m.u4"), "a clocking event on both edges");
     assert_eq!(why("m.u5"), "goto repetition [->] on a multi-cycle sequence");
     assert_eq!(why("m.u7"), "non-consecutive repetition [=] on a multi-cycle sequence");
     assert_eq!(why("m.u8"), "sequence `within` with an unbounded operand");
@@ -267,6 +267,8 @@ fn kinds_names_and_unsupported_operators() {
     assert_eq!(check("m.a_iff"), CheckKind::Assert);
     assert_eq!(check("m.a_ifelse"), CheckKind::Assert);
     assert_eq!(check("m.a_snext"), CheckKind::Assert);
+    assert_eq!(check("m.a_anyedge"), CheckKind::Assert);
+    assert_eq!(check("m.a_clk_iff"), CheckKind::Assert);
     assert_eq!(check("m.a_nonconsec"), CheckKind::Assert);
     assert_eq!(check("m.a_not"), CheckKind::Assert);
     assert_eq!(check("m.a_fby"), CheckKind::Assert);
@@ -1660,6 +1662,16 @@ fn random_not_followed_by_and_abort_properties_agree_with_annex_f() {
         );
         let mut nl = lower_src(&src).unwrap_netlist();
         let outcomes = nl.compile_properties(&PropertyOptions::default());
+        // SVL-C6 intentionally fails closed on `followed-by` with unbounded LHS and weak unbounded RHS.
+        if mode == 2
+            && matches!(
+                &outcomes[0],
+                PropertyOutcome::Unsupported(w) if w.contains("unbounded antecedent and weak unbounded consequent")
+            )
+        {
+            assert!(matches!(outcomes[1], PropertyOutcome::Compiled { .. }), "{text}: {outcomes:?}");
+            continue;
+        }
         assert!(
             matches!(outcomes[0], PropertyOutcome::Compiled { .. } | PropertyOutcome::Liveness { .. })
                 && matches!(outcomes[1], PropertyOutcome::Compiled { .. }),

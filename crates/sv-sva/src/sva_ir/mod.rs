@@ -547,16 +547,37 @@ impl<'a> SvaBinder<'a> {
         let sva_locals = std::mem::take(&mut self.cur_sva_locals);
         self.active_sva_local_ids.clear();
 
-        // Lift leading `PropExpr::Clocked` if written inside parentheses `@(posedge clk) ...`.
-        let inner_clk = match &expr {
-            PropExpr::Clocked { clock, .. } if explicit_clk.is_none() => Some(clock.clone()),
-            _ => None,
-        };
-        if inner_clk.is_some() {
-            if let PropExpr::Clocked { prop, .. } = expr {
-                expr = *prop;
+        // Lift leading `PropExpr::Clocked` (or clocked antecedent sequence on
+        // implication / followed-by) if written inside parentheses `@(posedge clk) ...`.
+        let inner_clk = if explicit_clk.is_none() {
+            match expr {
+                PropExpr::Clocked { clock, prop } => {
+                    expr = *prop;
+                    Some(clock)
+                }
+                PropExpr::OverlappedImplication { lhs: SeqExpr::Clocked { clock, seq }, rhs } => {
+                    expr = PropExpr::OverlappedImplication { lhs: *seq, rhs };
+                    Some(clock)
+                }
+                PropExpr::NonOverlappedImplication { lhs: SeqExpr::Clocked { clock, seq }, rhs } => {
+                    expr = PropExpr::NonOverlappedImplication { lhs: *seq, rhs };
+                    Some(clock)
+                }
+                PropExpr::FollowedBy { overlapped, lhs: SeqExpr::Clocked { clock, seq }, rhs } => {
+                    expr = PropExpr::FollowedBy { overlapped, lhs: *seq, rhs };
+                    Some(clock)
+                }
+                PropExpr::OverlappedImplication { ref lhs, .. }
+                | PropExpr::NonOverlappedImplication { ref lhs, .. }
+                | PropExpr::FollowedBy { ref lhs, .. } => self.seq_leading_clock(lhs).cloned(),
+                PropExpr::Seq(ref s) | PropExpr::Weak(ref s) | PropExpr::Strong(ref s) => {
+                    self.seq_leading_clock(s).cloned()
+                }
+                _ => None,
             }
-        }
+        } else {
+            None
+        };
 
         let clock = explicit_clk
             .or(inner_clk)

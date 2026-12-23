@@ -190,6 +190,12 @@ fn collect_fanin_states(nl: &Netlist, root: ValueId) -> Vec<StateId> {
                     stack.push(g);
                 }
             }
+            ValueKind::ClockEdge(clk) => {
+                stack.push(clk.signal);
+                if let Some(iff) = clk.iff {
+                    stack.push(iff);
+                }
+            }
             ValueKind::Input(_) | ValueKind::Const(_) | ValueKind::Undriven(_) => {}
         }
     }

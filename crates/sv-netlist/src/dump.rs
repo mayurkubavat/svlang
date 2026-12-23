@@ -76,6 +76,9 @@ impl Netlist {
                 let parts: Vec<String> = m.init.iter().map(|(i, c)| format!("{i}={}", fmt_cval(c))).collect();
                 let _ = write!(out, " init={{{}}}", parts.join(", "));
             }
+            if let Some(di) = &m.default_init {
+                let _ = write!(out, " default_init={}", fmt_cval(di));
+            }
             let _ = writeln!(out);
             for (wi, wp) in m.writes.iter().enumerate() {
                 let clk_s = wp.clock.map_or_else(|| "comb".to_string(), fmt_clock);
@@ -99,6 +102,7 @@ impl Netlist {
                     format!("undriven({}[{}:{}])", u.signal, u.hi, u.lo)
                 }
                 ValueKind::Op { op, args } => fmt_op(op, args),
+                ValueKind::ClockEdge(clk) => format!("clock_edge({})", fmt_clock(*clk)),
             };
             let name_tag = match &v.name {
                 Some(nm) => format!(" ; {nm}"),
@@ -126,6 +130,9 @@ impl Netlist {
             }
             if let Some(le) = s.latch_enable {
                 let _ = write!(out, " latch_en=v{}", le.0);
+            }
+            if s.model_step {
+                let _ = write!(out, " model_step");
             }
             if let Some(iv) = &s.init {
                 let _ = write!(out, " init={}", fmt_cval(iv));
@@ -183,7 +190,10 @@ fn fmt_shape(width: u32, signed: bool, four_state: bool) -> String {
 }
 
 fn fmt_clock(clk: ClockSpec) -> String {
-    format!("({} v{})", clk.edge.as_str(), clk.signal.0)
+    match clk.iff {
+        Some(iff) => format!("({} v{} iff v{})", clk.edge.as_str(), clk.signal.0, iff.0),
+        None => format!("({} v{})", clk.edge.as_str(), clk.signal.0),
+    }
 }
 
 fn fmt_cval(cv: &CVal) -> String {

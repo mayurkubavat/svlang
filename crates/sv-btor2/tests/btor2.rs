@@ -239,23 +239,28 @@ fn compiled_properties_are_bad_lines_and_constraints() {
 fn a_property_outside_the_subset_is_left_out_and_named() {
     let mut nl = netlist(
         "module un(input logic clk, a, b);\n\
-           a_unsup: assert property (@(posedge clk iff a) b);\n\
+           a_unsup: assert property (@(posedge clk) ((a [*1:$]) intersect (b [*1:$])) |-> b);\n\
            a_ok: assert property (@(posedge clk) a |-> b);\n\
            a_win: assert property (@(posedge clk) a |-> ##[1:3] b);\n\
            a_goto: assert property (@(posedge clk) a |-> b [->1] ##1 a);\n\
+           a_iff: assert property (@(posedge clk iff a) b);\n\
          endmodule\n",
     );
     let out = nl.compile_properties(&Default::default());
-    assert!(matches!(&out[0], sv_netlist::PropertyOutcome::Unsupported(w) if w.contains("iff")), "{out:?}");
+    assert!(matches!(&out[0], sv_netlist::PropertyOutcome::Unsupported(w) if w.contains("intersect")), "{out:?}");
     assert!(matches!(out[1], sv_netlist::PropertyOutcome::Compiled { .. }), "{out:?}");
     assert!(matches!(out[2], sv_netlist::PropertyOutcome::Compiled { .. }), "{out:?}");
     assert!(matches!(out[3], sv_netlist::PropertyOutcome::Compiled { .. }), "{out:?}");
+    assert!(matches!(out[4], sv_netlist::PropertyOutcome::Compiled { .. }), "{out:?}");
     let m = write(&nl, &Options::default()).unwrap();
     well_formed(&m.btor2);
     let bads = lines(&m.btor2, "bad");
-    assert_eq!(bads.len(), 3, "{bads:?}");
+    assert_eq!(bads.len(), 4, "{bads:?}");
     assert!(
-        bads[0].ends_with(" un.a_ok") && bads[1].ends_with(" un.a_win") && bads[2].ends_with(" un.a_goto"),
+        bads.iter().any(|l| l.ends_with(" un.a_ok"))
+            && bads.iter().any(|l| l.ends_with(" un.a_win"))
+            && bads.iter().any(|l| l.ends_with(" un.a_goto"))
+            && bads.iter().any(|l| l.ends_with(" un.a_iff")),
         "{bads:?}"
     );
     assert!(m.notes.iter().any(|n| n.starts_with("1 concurrent")), "{:?}", m.notes);
@@ -323,7 +328,7 @@ fn a_latch_is_its_data_over_a_held_state() {
     well_formed(&m.btor2);
     let held: Vec<&str> = lines(&m.btor2, "state");
     assert_eq!(held.len(), 1, "{}", m.btor2);
-    assert!(held[0].ends_with(" svlang_latch_0"), "{}", m.btor2);
+    assert!(held[0].ends_with(" lat.q"), "{}", m.btor2);
     // The value is a mux of the data and the held state, and the held state follows it.
     let id = held[0].split_whitespace().next().unwrap();
     let ite = lines(&m.btor2, "ite");
@@ -401,11 +406,11 @@ fn a_clock_computed_in_the_design_needs_a_declared_clock() {
     assert_eq!(m.steps_per_cycle, 2);
     assert!(m.notes.iter().any(|n| n.contains("1 register(s) are on clocks computed in the design")), "{:?}", m.notes);
     // The register's value is a choice between its data and its value of the step before,
-    // by whether its clock rose since then: three states, the clock one starting high.
-    for name in ["svlang_reg_0", "svlang_data_0", "svlang_clk_0"] {
+    // by whether its clock rose since then: three states, preserving the real RTL name `dv.q`.
+    for name in ["dv.q", "svlang_clkdata_0", "svlang_clk_0"] {
         assert!(lines(&m.btor2, "state").iter().any(|l| l.ends_with(&format!(" {name}"))), "{name}");
     }
-    assert!(!lines(&m.btor2, "state").iter().any(|l| l.ends_with(" dv.q")), "{}", m.btor2);
+    assert!(!lines(&m.btor2, "state").iter().any(|l| l.ends_with(" svlang_reg_0")), "{}", m.btor2);
 }
 
 #[test]

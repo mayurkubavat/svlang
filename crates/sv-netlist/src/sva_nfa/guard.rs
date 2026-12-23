@@ -15,7 +15,7 @@ use crate::sva::too_large;
 
 /// Symbolic variable in [`GuardPool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum GVar {
+pub(crate) enum GVar {
     /// Start/injection signal into the sequence automaton at the current tick.
     Inject,
     /// Current-tick output of NFA state flip-flop `i`.
@@ -28,14 +28,14 @@ pub(super) enum GVar {
 
 /// Hash-consed boolean formula node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Guard {
+pub(crate) enum Guard {
     False,
     True,
     Node(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum GNode {
+pub(crate) enum GNode {
     Var(GVar),
     Not(u32),
     And(Guard, Guard),
@@ -43,8 +43,8 @@ pub(super) enum GNode {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct GuardPool {
-    pub(super) nodes: Vec<GNode>,
+pub(crate) struct GuardPool {
+    pub(crate) nodes: Vec<GNode>,
     intern: HashMap<GNode, u32>,
     work: u32,
 }
@@ -72,7 +72,7 @@ impl GuardPool {
         Ok(Guard::Node(id))
     }
 
-    pub(super) fn var(&mut self, v: GVar) -> Result<Guard, String> {
+    pub(crate) fn var(&mut self, v: GVar) -> Result<Guard, String> {
         self.mk(GNode::Var(v))
     }
 
@@ -168,7 +168,7 @@ impl GuardPool {
 
 /// Leaf table mapping `ExprId` (`ValueId`) to compact leaf indices.
 #[derive(Clone, Default)]
-pub(super) struct LeafTable {
+pub(crate) struct LeafTable {
     pub(crate) exprs: Vec<(ValueId, bool)>,
     by_val: HashMap<ValueId, u16>,
     /// Minimum tick offset from attempt start at which each leaf index can be evaluated.

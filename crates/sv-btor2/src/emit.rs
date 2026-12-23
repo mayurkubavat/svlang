@@ -241,9 +241,10 @@ impl Writer<'_> {
                     // Chosen once, then held: a state with no init whose
                     // next value is itself.
                     FreeKind::AnyConst => {
-                        let s = self.state(w, &base);
+                        let (s, sym) = self.state_named(w, &base);
                         let srt = self.sort(w);
                         self.pending.push((srt, s, s));
+                        self.anyconst_states.push(Btor2XSource { node: s, symbol: sym, width: w });
                         s
                     }
                     // A cut point: free on every step, under the signal's own name.
@@ -283,6 +284,7 @@ impl Writer<'_> {
                 self.op("read", w, &[m, a], "")
             }
             ValueKind::Sampled(i) => self.sampled(*i)?,
+            ValueKind::ClockEdge(c) => self.clock_edge_node(*c)?,
             ValueKind::Op { op, args } => {
                 let mut a = Vec::with_capacity(args.len());
                 for x in args {
@@ -470,22 +472,26 @@ impl Writer<'_> {
     // ---- history
 
     /// `$past(v, depth)` gated by `gate`: a chain of `depth` registers that
-    /// shift on every step the gate is on.
-    fn past(&mut self, v: u32, gate: Option<u32>, depth: u32) -> u32 {
+    /// shift on every step the gate is on. Initializes to `0` iff `zero_init` is `true`.
+    fn past(&mut self, v: u32, gate: Option<u32>, depth: u32, zero_init: bool) -> u32 {
         let mut cur = v;
         for d in 1..=depth {
-            let key = (v, gate, d);
+            let key = (v, gate, d, zero_init);
             let s = match self.history.get(&key) {
                 Some(&s) => s,
                 None => {
                     let w = self.w(v);
-                    let k = self.history.len();
+                    let k = self.history.len() + self.history_computed.len();
+                    let z = zero_init.then(|| self.num(w, 0));
                     let s = self.state(w, &format!("{}_past_{k}", self.opts.name_prefix));
+                    let srt = self.sort(w);
+                    if let Some(z) = z {
+                        self.line(format!("init {srt} {s} {z}"));
+                    }
                     let nxt = match gate {
                         Some(g) => self.ite(g, cur, s),
                         None => cur,
                     };
-                    let srt = self.sort(w);
                     self.pending.push((srt, s, nxt));
                     self.history.insert(key, s);
                     s
@@ -500,6 +506,7 @@ impl Writer<'_> {
     fn sampled(&mut self, i: usize) -> Result<u32, Fail> {
         let s = &self.nl.sampled[i];
         let (kind, depth, gate_id, expr, clock) = (s.kind, s.depth, s.gate, s.expr, s.clock);
+        let zero_init = !self.nl.value(expr).four_state || self.opts.zero_init;
         let v = self.value(expr)?;
         let gate = match gate_id {
             Some(g) => {
@@ -512,39 +519,39 @@ impl Writer<'_> {
             let edge = self.computed_edge(clock.expect("a computed clock"))?;
             return Ok(match kind {
                 SampledKind::Sampled => v,
-                SampledKind::Past => self.past_computed(v, gate, depth.max(1), edge),
+                SampledKind::Past => self.past_computed(v, gate, depth.max(1), edge, zero_init),
                 SampledKind::Rose | SampledKind::Fell => {
                     let b = self.slice_lsb(v);
-                    let p = self.past_computed(b, gate, 1, edge);
+                    let p = self.past_computed(b, gate, 1, edge, zero_init);
                     let (now, before) =
                         if kind == SampledKind::Rose { (b, self.un("not", p)) } else { (self.un("not", b), p) };
                     self.bin("and", now, before)
                 }
                 SampledKind::Stable | SampledKind::Changed => {
-                    let p = self.past_computed(v, gate, 1, edge);
+                    let p = self.past_computed(v, gate, 1, edge, zero_init);
                     let name = if kind == SampledKind::Stable { "eq" } else { "neq" };
                     self.cmp(name, v, p)
                 }
             });
         }
         // On both edges, history moves only at this function's own clock edge.
-        let gate = match (self.fire(clock), gate) {
+        let gate = match (self.fire(clock)?, gate) {
             (Some(f), Some(g)) => Some(self.bin("and", f, g)),
             (Some(f), None) => Some(f),
             (None, g) => g,
         };
         Ok(match kind {
             SampledKind::Sampled => v,
-            SampledKind::Past => self.past(v, gate, depth.max(1)),
+            SampledKind::Past => self.past(v, gate, depth.max(1), zero_init),
             SampledKind::Rose | SampledKind::Fell => {
                 let b = self.slice_lsb(v);
-                let p = self.past(b, gate, 1);
+                let p = self.past(b, gate, 1, zero_init);
                 let (now, before) =
                     if kind == SampledKind::Rose { (b, self.un("not", p)) } else { (self.un("not", b), p) };
                 self.bin("and", now, before)
             }
             SampledKind::Stable | SampledKind::Changed => {
-                let p = self.past(v, gate, 1);
+                let p = self.past(v, gate, 1, zero_init);
                 let name = if kind == SampledKind::Stable { "eq" } else { "neq" };
                 self.cmp(name, v, p)
             }
@@ -598,16 +605,54 @@ impl Writer<'_> {
             return Ok(entry);
         }
         let mem = &self.nl.memories[id.0 as usize];
-        if !mem.init.is_empty() {
-            return unsupported(format!(
-                "initial values of memory {} kept as an array (raise the blast limit)",
-                mem.name
-            ));
-        }
+        let mem_name = mem.name.clone();
+        let mem_width = mem.width;
+        let mem_default = mem.default_init.clone();
+        let mem_init = mem.init.clone();
         let iw = self.mem_index_width(id);
-        let s = self.array_sort(iw, mem.width);
-        let name = self.unique(&mem.name);
-        let m = self.line(format!("state {s} {name}"));
+        let s = self.array_sort(iw, mem_width);
+        let m = match mem_default {
+            Some(ref def_c) if def_c.known() || self.opts.zero_init => {
+                let c_id = self.konst(bits(def_c, mem_width));
+                if mem_init.is_empty() {
+                    let name = self.unique(&mem_name);
+                    let m = self.line(format!("state {s} {name}"));
+                    self.line(format!("init {s} {m} {c_id}"));
+                    m
+                } else {
+                    if !self.opts.zero_init && mem_init.iter().any(|(_, cv)| !cv.known()) {
+                        return unsupported(format!(
+                            "unknown initial word values of memory {} kept as an array (raise the blast limit)",
+                            mem_name
+                        ));
+                    }
+                    let base_name = self.unique(&format!("{}_meminit_{}", self.opts.name_prefix, id.0));
+                    let base = self.line(format!("state {s} {base_name}"));
+                    self.line(format!("init {s} {base} {c_id}"));
+                    self.pending.push((s, base, base));
+                    let mut cur = base;
+                    for (idx, cv) in &mem_init {
+                        let idx_n = self.num(iw, u64::from(*idx));
+                        let val_n = self.konst(bits(cv, mem_width));
+                        cur = self.line(format!("write {s} {cur} {idx_n} {val_n}"));
+                    }
+                    let name = self.unique(&mem_name);
+                    let m = self.line(format!("state {s} {name}"));
+                    self.line(format!("init {s} {m} {cur}"));
+                    m
+                }
+            }
+            _ => {
+                if !mem_init.is_empty() {
+                    return unsupported(format!(
+                        "initial values of memory {} kept as an array (raise the blast limit)",
+                        mem_name
+                    ));
+                }
+                let name = self.unique(&mem_name);
+                self.line(format!("state {s} {name}"))
+            }
+        };
         let entry = (m, s, iw);
         self.mems.insert(id.0, entry);
         Ok(entry)
@@ -622,13 +667,70 @@ impl Writer<'_> {
         self.line(body);
     }
 
-    /// Returns the bit string of a register's initial value: its own when known, else all-0
-    /// under [`crate::Options::zero_init`], else `None` (uninitialized/free).
+    /// Returns the bit string of a register's initial value: its own when known, known `1` bits
+    /// preserved with unknown bits zeroed under [`crate::Options::zero_init`], all-0 when
+    /// `init` is `None` under [`crate::Options::zero_init`], else `None` (free).
     pub(crate) fn init_bits(&self, st: &sv_netlist::State) -> Option<String> {
-        match st.init.as_ref().filter(|c| c.known()) {
-            Some(init) => Some(bits(init, st.width)),
+        match st.init.as_ref() {
+            Some(init) if init.known() || self.opts.zero_init => Some(bits(init, st.width)),
             None if self.opts.zero_init => Some("0".repeat(st.width as usize)),
-            None => None,
+            _ => None,
+        }
+    }
+
+    /// Lazily allocates a 1-bit `<prefix>_init_step` state (`init 1`, `next 0`) that is `1`
+    /// only in cycle 0 and `0` in all subsequent cycles.
+    pub(crate) fn init_step(&mut self) -> u32 {
+        if let Some(s) = self.init_step {
+            return s;
+        }
+        let one = self.num(1, 1);
+        let zero = self.num(1, 0);
+        let s = self.state(1, &format!("{}_init_step", self.opts.name_prefix));
+        let srt = self.sort(1);
+        self.line(format!("init {srt} {s} {one}"));
+        self.pending.push((srt, s, zero));
+        self.init_step = Some(s);
+        s
+    }
+
+    /// Emits initialization metadata for state `sidx` (`node`, symbol `sym`):
+    /// - Known initial value (or `zero_init`): emits `init <sort> <node> <const>`.
+    /// - Partial-X initial value with `!zero_init`: leaves `node` uninitialized (`Init::Free`)
+    ///   and constrains its known bits at cycle 0 via `implies(init_step, eq(and(node, mask), vals))`.
+    /// - Records genuinely 4-state uninitialized/partial-X states in `x_sources.uninit_states`
+    ///   (never recording 2-state `four_state == false` states).
+    pub(crate) fn emit_state_init(&mut self, sidx: usize, node: u32, sym: String) {
+        let st = &self.nl.states[sidx];
+        let w = st.width;
+        let four_state = st.four_state;
+        if let Some(init) = self.init_bits(st) {
+            let c = self.konst(init);
+            let srt = self.sort(w);
+            self.line(format!("init {srt} {node} {c}"));
+            return;
+        }
+        if four_state {
+            self.x_sources.uninit_states.push(Btor2XSource { node, symbol: sym, width: w });
+        }
+        if let Some(c) = st.init.clone() {
+            let known_mask: String = (0..w)
+                .rev()
+                .map(|i| match c.bit_state(i) {
+                    BitState::Zero | BitState::One => '1',
+                    BitState::X | BitState::Z => '0',
+                })
+                .collect();
+            if known_mask.contains('1') && known_mask.contains('0') {
+                let mask_n = self.konst(known_mask);
+                let vals_n = self.konst(bits(&c, w));
+                let masked = self.bin("and", node, mask_n);
+                let eq = self.cmp("eq", masked, vals_n);
+                let step0 = self.init_step();
+                let imp = self.bin("implies", step0, eq);
+                let cname = format!("{}_partial_init", self.opts.name_prefix);
+                self.constraint(imp, Some(&cname));
+            }
         }
     }
 
@@ -698,18 +800,13 @@ impl Writer<'_> {
                 continue;
             }
             let s = self.value(st.out)?;
-            // An initial value with X or Z bits: no init (any value).
-            if let Some(init) = self.init_bits(st) {
-                let c = self.konst(init);
-                let srt = self.sort(st.width);
-                self.line(format!("init {srt} {s} {c}"));
-            } else {
-                let sym = self.node_symbols.get(&s).cloned().unwrap_or_else(|| symbol(&st.name));
-                self.x_sources.uninit_states.push(Btor2XSource { node: s, symbol: sym, width: st.width });
-            }
+            let sym = self.node_symbols.get(&s).cloned().unwrap_or_else(|| symbol(&st.name));
+            self.emit_state_init(st.id.0 as usize, s, sym);
             let mut n = self.value(st.next)?;
-            if let Some(f) = self.fire(st.clock) {
-                n = self.ite(f, n, s);
+            if !st.model_step {
+                if let Some(f) = self.fire(st.clock)? {
+                    n = self.ite(f, n, s);
+                }
             }
             if let Some(r) = st.async_reset {
                 let sig = self.value(r.signal)?;
@@ -754,7 +851,7 @@ impl Writer<'_> {
                 let d = self.value(p.data)?;
                 let e = self.value(p.enable)?;
                 let e = self.bool(e);
-                let e = self.on_edge(p.clock, e);
+                let e = self.on_edge(p.clock, e)?;
                 let wr = self.line(format!("write {srt} {cur} {a} {d}"));
                 let pick = self.line(format!("ite {srt} {e} {wr} {cur}"));
                 cur = pick;
@@ -792,7 +889,7 @@ impl Writer<'_> {
                 continue;
             }
             // On both edges, a clocked check is looked at only at its own clock edge.
-            let en = self.on_edge(c.clock, en);
+            let en = self.on_edge(c.clock, en)?;
             match c.kind {
                 CheckKind::Assert => {
                     let nex = self.un("not", ex);
@@ -840,8 +937,17 @@ impl Writer<'_> {
         // a `fair` line that every such trace has to hit infinitely often.
         for l in &nl.liveness {
             let v = self.value(l.signal)?;
-            let v = self.bool(v);
+            let mut v = self.bool(v);
             if l.assume {
+                if !l.raw_step {
+                    if self.is_computed(Some(l.clock)) {
+                        let edge = self.computed_edge(l.clock)?;
+                        let was = self.value_before(v, false);
+                        v = self.bin("and", edge, was);
+                    } else if let Some(f) = self.fire(Some(l.clock))? {
+                        v = self.bin("and", f, v);
+                    }
+                }
                 let mut body = format!("fair {v}");
                 if let Some(name) = &l.label {
                     write!(body, " {}", symbol(name)).unwrap();

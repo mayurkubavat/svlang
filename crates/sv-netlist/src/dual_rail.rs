@@ -64,6 +64,13 @@ pub fn lower_dual_rail(nl: &Netlist, cfg: &DualRailConfig) -> Netlist {
     ctx.run()
 }
 
+/// Pre-allocated `SampledKind::Past` (depth > 0) work item wired in Pass 2.
+struct DeferredPast {
+    orig_si: usize,
+    sv_idx: usize,
+    su: Option<(usize, bool)>,
+}
+
 struct Lowerer<'a> {
     src: &'a Netlist,
     cfg: DualRailConfig,
@@ -74,8 +81,8 @@ struct Lowerer<'a> {
     state_map: Vec<(StateId, Option<StateId>)>,
     /// Map from original `MemId.0` to `(mem_v, Option<mem_u>)`.
     mem_map: Vec<(MemId, Option<MemId>)>,
-    /// Pre-allocated `SampledKind::Past` (depth > 0) entries: `(orig_sampled_idx, out_v_idx, Option<out_u_idx>)`.
-    deferred_past: Vec<(usize, usize, Option<usize>)>,
+    /// Pre-allocated `SampledKind::Past` (depth > 0) entries wired in Pass 2.
+    deferred_past: Vec<DeferredPast>,
     /// Fast lookup of procedural [`BranchMux`] metadata by original `ValueId`.
     branch_map: FxMap<u32, BranchMux>,
     /// Cached zero constants by `(width, signed)`.
@@ -106,6 +113,7 @@ impl<'a> Lowerer<'a> {
             sva_arena: src.sva_arena.clone(),
             properties: src.properties.clone(),
             prop_expr_values: vec![None; src.prop_expr_values.len()],
+            prop_expr_values_clocked: Vec::with_capacity(src.prop_expr_values_clocked.len()),
             property_enables: vec![None; src.property_enables.len()],
             table_words: Vec::new(),
             property_names: src.property_names.clone(),
@@ -380,6 +388,12 @@ impl<'a> Lowerer<'a> {
         self.bool4(r, loc).v
     }
 
+    fn map_clock(&mut self, c: ClockSpec, loc: Loc) -> ClockSpec {
+        let sig = self.rail(c.signal).v;
+        let iff = c.iff.map(|i| self.known_true_1b(self.rail(i), loc));
+        ClockSpec { signal: sig, edge: c.edge, iff }
+    }
+
     // ---- Pass 0: pre-allocation
 
     fn prealloc_states(&mut self) {
@@ -390,7 +404,7 @@ impl<'a> Lowerer<'a> {
             let sv_id = StateId(self.out.states.len() as u32);
             let v_name = if dual { format!("{}$v", st.name) } else { st.name.clone() };
             let out_v = self.push_value(w, st.signed, ValueKind::StateOut(sv_id), Some(v_name.clone()), st.loc);
-            let init_v = match (&st.init, dual) {
+            let init_v = match (&st.init, st.four_state && dual) {
                 (Some(cv), _) => Some(CVal::new(w, st.signed, cv.bits_v())),
                 (None, true) => Some(CVal::new(w, st.signed, 0)),
                 (None, false) => None,
@@ -404,6 +418,7 @@ impl<'a> Lowerer<'a> {
                 clock: None,
                 async_reset: None,
                 latch_enable: None,
+                model_step: st.model_step,
                 init: init_v,
                 next: dummy,
                 out: out_v,
@@ -415,7 +430,8 @@ impl<'a> Lowerer<'a> {
                 let out_u = self.push_value(w, false, ValueKind::StateOut(su_id), Some(u_name.clone()), st.loc);
                 let init_u = match &st.init {
                     Some(cv) => Some(CVal::new(w, false, cv.u.trunc(w, false))),
-                    None => Some(CVal::new(w, false, Int::from(-1))),
+                    None if st.four_state => Some(CVal::new(w, false, Int::from(-1))),
+                    None => Some(CVal::new(w, false, 0)),
                 };
                 self.out.states.push(State {
                     id: su_id,
@@ -426,6 +442,7 @@ impl<'a> Lowerer<'a> {
                     clock: None,
                     async_reset: None,
                     latch_enable: None,
+                    model_step: st.model_step,
                     init: init_u,
                     next: dummy,
                     out: out_u,
@@ -446,6 +463,11 @@ impl<'a> Lowerer<'a> {
             let mv_id = MemId(self.out.memories.len() as u32);
             let v_name = if dual { format!("{}$v", mem.name) } else { mem.name.clone() };
             let init_v = mem.init.iter().map(|(i, c)| (*i, CVal::new(mem.width, mem.signed, c.bits_v()))).collect();
+            let default_init_v = match (&mem.default_init, mem.four_state && dual) {
+                (Some(cv), _) => Some(CVal::new(mem.width, mem.signed, cv.bits_v())),
+                (None, true) => Some(CVal::new(mem.width, mem.signed, 0)),
+                (None, false) => None,
+            };
             self.out.memories.push(Memory {
                 id: mv_id,
                 name: v_name,
@@ -456,6 +478,7 @@ impl<'a> Lowerer<'a> {
                 signed: mem.signed,
                 four_state: false,
                 init: init_v,
+                default_init: default_init_v,
                 writes: Vec::new(),
                 loc: mem.loc,
             });
@@ -467,6 +490,11 @@ impl<'a> Lowerer<'a> {
                     .iter()
                     .map(|(i, c)| (*i, CVal::new(mem.width, false, c.u.trunc(mem.width, false))))
                     .collect();
+                let default_init_u = match &mem.default_init {
+                    Some(cv) => Some(CVal::new(mem.width, false, cv.u.trunc(mem.width, false))),
+                    None if mem.four_state => Some(CVal::new(mem.width, false, Int::from(-1))),
+                    None => Some(CVal::new(mem.width, false, 0)),
+                };
                 self.out.memories.push(Memory {
                     id: mu_id,
                     name: u_name,
@@ -477,6 +505,7 @@ impl<'a> Lowerer<'a> {
                     signed: false,
                     four_state: false,
                     init: init_u,
+                    default_init: default_init_u,
                     writes: Vec::new(),
                     loc: mem.loc,
                 });
@@ -495,7 +524,8 @@ impl<'a> Lowerer<'a> {
             }
             let vn = self.src.value(sn.out);
             let w = vn.width;
-            let dual = self.needs_dual(vn.four_state);
+            let four = vn.four_state;
+            let dual = self.needs_dual(four);
             let dummy = ValueId(0);
 
             let sv_idx = self.out.sampled.len();
@@ -513,21 +543,37 @@ impl<'a> Lowerer<'a> {
             let (su_opt, out_u_opt) = if dual {
                 let su_idx = self.out.sampled.len();
                 let u_name = vn.name.as_ref().map(|n| format!("{n}$u"));
-                let out_u = self.push_value(w, false, ValueKind::Sampled(su_idx), u_name, sn.loc);
+                let raw_u = self.push_value(
+                    w,
+                    false,
+                    ValueKind::Sampled(su_idx),
+                    if four { None } else { u_name.clone() },
+                    sn.loc,
+                );
                 self.out.sampled.push(SampledNode {
                     kind: SampledKind::Past,
                     expr: dummy,
                     depth: sn.depth,
                     clock: None,
                     gate: None,
-                    out: out_u,
+                    out: raw_u,
                     loc: sn.loc,
                 });
-                (Some(su_idx), Some(out_u))
+                // For 4-state `$past`, IEEE 1800-2023 §16.9.3 initializes history to `'x` (`v=0, u=all_1`).
+                // Since 2-state `SampledKind::Past` initializes to `0`, invert the `$u` rail across the
+                // shift register (`~past(~u)`) so pre-history reads `~0 = all_1` and post-history reads `u`.
+                let out_u = if four {
+                    let inv = self.not(raw_u, sn.loc);
+                    self.out.values[inv.0 as usize].name = u_name;
+                    inv
+                } else {
+                    raw_u
+                };
+                (Some((su_idx, four)), Some(out_u))
             } else {
                 (None, None)
             };
-            self.deferred_past.push((si, sv_idx, su_opt));
+            self.deferred_past.push(DeferredPast { orig_si: si, sv_idx, su: su_opt });
             self.rails[sn.out.0 as usize] = Some(Rail { v: out_v, u: out_u_opt });
         }
     }
@@ -631,6 +677,11 @@ impl<'a> Lowerer<'a> {
                 }
             }
             ValueKind::Sampled(si) => self.lower_sampled(*si, orig_id),
+            ValueKind::ClockEdge(clk) => {
+                let mapped = self.map_clock(*clk, loc);
+                let v = self.push_value(1, false, ValueKind::ClockEdge(mapped), vn.name.clone(), loc);
+                Rail { v, u: None }
+            }
             ValueKind::Op { op, args } => self.lower_op(orig_id, op, args, (w, s, four), loc),
         }
     }
@@ -638,10 +689,11 @@ impl<'a> Lowerer<'a> {
     fn lower_sampled(&mut self, si: usize, _orig_id: ValueId) -> Rail {
         let sn = &self.src.sampled[si];
         let er = self.rail(sn.expr);
-        let clk = sn.clock.map(|c| ClockSpec { signal: self.rail(c.signal).v, edge: c.edge });
+        let clk = sn.clock.map(|c| self.map_clock(c, sn.loc));
         let gate = sn.gate.map(|g| self.known_true_1b(self.rail(g), sn.loc));
         let loc = sn.loc;
         let ew = self.val_width(er.v);
+        let expr_four = self.src.value(sn.expr).four_state;
         match sn.kind {
             SampledKind::Sampled => er,
             SampledKind::Past => {
@@ -649,7 +701,7 @@ impl<'a> Lowerer<'a> {
                 er
             }
             SampledKind::Rose | SampledKind::Fell => {
-                if er.u.is_none() {
+                if er.u.is_none() && !expr_four {
                     let idx = self.out.sampled.len();
                     let out = self.push_value(1, false, ValueKind::Sampled(idx), None, loc);
                     self.out.sampled.push(SampledNode {
@@ -663,7 +715,7 @@ impl<'a> Lowerer<'a> {
                     });
                     return Rail { v: out, u: None };
                 }
-                let eu = er.u.expect("checked Some");
+                let eu = self.u_val(er, ew, loc);
                 let lsb_v = self.slice2(er.v, 0, 0, false, loc);
                 let lsb_u = self.slice2(eu, 0, 0, false, loc);
                 let pv_idx = self.out.sampled.len();
@@ -677,17 +729,19 @@ impl<'a> Lowerer<'a> {
                     out: pv,
                     loc,
                 });
+                let pu_in = if expr_four { self.not(lsb_u, loc) } else { lsb_u };
                 let pu_idx = self.out.sampled.len();
-                let pu = self.push_value(1, false, ValueKind::Sampled(pu_idx), None, loc);
+                let raw_pu = self.push_value(1, false, ValueKind::Sampled(pu_idx), None, loc);
                 self.out.sampled.push(SampledNode {
                     kind: SampledKind::Past,
-                    expr: lsb_u,
+                    expr: pu_in,
                     depth: 1,
                     clock: clk,
                     gate,
-                    out: pu,
+                    out: raw_pu,
                     loc,
                 });
+                let pu = if expr_four { self.not(raw_pu, loc) } else { raw_pu };
                 let not_lu = self.not(lsb_u, loc);
                 let not_pu = self.not(pu, loc);
                 let res = if sn.kind == SampledKind::Rose {
@@ -706,7 +760,7 @@ impl<'a> Lowerer<'a> {
                 Rail { v: res, u: None }
             }
             SampledKind::Stable | SampledKind::Changed => {
-                if er.u.is_none() {
+                if er.u.is_none() && !expr_four {
                     let idx = self.out.sampled.len();
                     let out = self.push_value(1, false, ValueKind::Sampled(idx), None, loc);
                     self.out.sampled.push(SampledNode {
@@ -720,7 +774,7 @@ impl<'a> Lowerer<'a> {
                     });
                     return Rail { v: out, u: None };
                 }
-                let eu = er.u.expect("checked Some");
+                let eu = self.u_val(er, ew, loc);
                 let pv_idx = self.out.sampled.len();
                 let pv = self.push_value(ew, false, ValueKind::Sampled(pv_idx), None, loc);
                 self.out.sampled.push(SampledNode {
@@ -732,17 +786,19 @@ impl<'a> Lowerer<'a> {
                     out: pv,
                     loc,
                 });
+                let pu_in = if expr_four { self.not(eu, loc) } else { eu };
                 let pu_idx = self.out.sampled.len();
-                let pu = self.push_value(ew, false, ValueKind::Sampled(pu_idx), None, loc);
+                let raw_pu = self.push_value(ew, false, ValueKind::Sampled(pu_idx), None, loc);
                 self.out.sampled.push(SampledNode {
                     kind: SampledKind::Past,
-                    expr: eu,
+                    expr: pu_in,
                     depth: 1,
                     clock: clk,
                     gate,
-                    out: pu,
+                    out: raw_pu,
                     loc,
                 });
+                let pu = if expr_four { self.not(raw_pu, loc) } else { raw_pu };
                 let eq_v = self.eq2(er.v, pv, loc);
                 let eq_u = self.eq2(eu, pu, loc);
                 let stable = self.and(eq_v, eq_u, loc);
@@ -1300,7 +1356,7 @@ impl<'a> Lowerer<'a> {
     fn finish_states(&mut self) {
         for (idx, st) in self.src.states.iter().enumerate() {
             let (sv_id, su_opt) = self.state_map[idx];
-            let clk = st.clock.map(|c| ClockSpec { signal: self.rail(c.signal).v, edge: c.edge });
+            let clk = st.clock.map(|c| self.map_clock(c, st.loc));
             let le = st.latch_enable.map(|e| self.known_true_1b(self.rail(e), st.loc));
             let next_r = self.rail(st.next);
             let next_u = self.u_val(next_r, st.width, st.loc);
@@ -1368,7 +1424,7 @@ impl<'a> Lowerer<'a> {
             let mut v_writes = Vec::with_capacity(mem.writes.len());
             let mut u_writes = Vec::with_capacity(mem.writes.len());
             for wp in &mem.writes {
-                let clk = wp.clock.map(|c| ClockSpec { signal: self.rail(c.signal).v, edge: c.edge });
+                let clk = wp.clock.map(|c| self.map_clock(c, wp.loc));
                 let ar = self.rail(wp.addr);
                 let dr = self.rail(wp.data);
                 let en_known = self.known_true_1b(self.rail(wp.enable), wp.loc);
@@ -1395,18 +1451,18 @@ impl<'a> Lowerer<'a> {
 
     fn finish_past_sampled(&mut self) {
         let items = std::mem::take(&mut self.deferred_past);
-        for (orig_si, sv_idx, su_opt) in items {
+        for DeferredPast { orig_si, sv_idx, su: su_opt } in items {
             let sn = &self.src.sampled[orig_si];
             let er = self.rail(sn.expr);
             let ew = self.val_width(er.v);
-            let clk = sn.clock.map(|c| ClockSpec { signal: self.rail(c.signal).v, edge: c.edge });
+            let clk = sn.clock.map(|c| self.map_clock(c, sn.loc));
             let gate = sn.gate.map(|g| self.known_true_1b(self.rail(g), sn.loc));
             self.out.sampled[sv_idx].expr = if su_opt.is_none() { self.coerce_two_state(er, sn.loc) } else { er.v };
             self.out.sampled[sv_idx].clock = clk;
             self.out.sampled[sv_idx].gate = gate;
-            if let Some(su_idx) = su_opt {
+            if let Some((su_idx, invert_u)) = su_opt {
                 let eu = self.u_val(er, ew, sn.loc);
-                self.out.sampled[su_idx].expr = eu;
+                self.out.sampled[su_idx].expr = if invert_u { self.not(eu, sn.loc) } else { eu };
                 self.out.sampled[su_idx].clock = clk;
                 self.out.sampled[su_idx].gate = gate;
             }
@@ -1454,7 +1510,7 @@ impl<'a> Lowerer<'a> {
         for c in &self.src.checks {
             let en = self.known_true_1b(self.rail(c.enable), c.loc);
             let ex = self.known_true_1b(self.rail(c.expr), c.loc);
-            let clk = c.clock.map(|k| ClockSpec { signal: self.rail(k.signal).v, edge: k.edge });
+            let clk = c.clock.map(|k| self.map_clock(k, c.loc));
             self.out.checks.push(Check {
                 kind: c.kind,
                 label: c.label.clone(),
@@ -1470,12 +1526,13 @@ impl<'a> Lowerer<'a> {
     fn lower_liveness(&mut self) {
         for l in &self.src.liveness {
             let sig = self.known_true_1b(self.rail(l.signal), l.loc);
-            let clk = ClockSpec { signal: self.rail(l.clock.signal).v, edge: l.clock.edge };
+            let clk = self.map_clock(l.clock, l.loc);
             self.out.liveness.push(Liveness {
                 label: l.label.clone(),
                 assume: l.assume,
                 signal: sig,
                 clock: clk,
+                raw_step: l.raw_step,
                 loc: l.loc,
             });
         }
@@ -1524,27 +1581,47 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_tristates(&mut self) {
-        for tb in &self.src.tristate_buses {
+        for i in 0..self.src.tristate_buses.len() {
+            let tb = &self.src.tristate_buses[i];
+            let signal = tb.signal.clone();
+            let (full_width, hi, lo, has_pull, is_top_inout, loc) =
+                (tb.full_width, tb.hi, tb.lo, tb.has_pull, tb.is_top_inout, tb.loc);
+            let any_en_r = self.rail(tb.any_enable);
+            let conf_r = tb.conflict.map(|c| self.rail(c));
+            let any_enable = self.coerce_two_state(any_en_r, loc);
+            let conflict = conf_r.map(|r| self.coerce_two_state(r, loc));
             self.out.tristate_buses.push(TristateBus {
-                signal: tb.signal.clone(),
-                full_width: tb.full_width,
-                hi: tb.hi,
-                lo: tb.lo,
-                any_enable: self.rail(tb.any_enable).v,
-                conflict: tb.conflict.map(|c| self.rail(c).v),
-                has_pull: tb.has_pull,
-                is_top_inout: tb.is_top_inout,
-                loc: tb.loc,
+                signal,
+                full_width,
+                hi,
+                lo,
+                any_enable,
+                conflict,
+                has_pull,
+                is_top_inout,
+                loc,
             });
         }
     }
 
     fn lower_sva_and_symbols(&mut self) {
-        for (i, pv) in self.src.prop_expr_values.iter().enumerate() {
-            self.out.prop_expr_values[i] = pv.map(|v| self.rail(v).v);
+        for i in 0..self.src.prop_expr_values.len() {
+            self.out.prop_expr_values[i] = self.src.prop_expr_values[i].map(|v| {
+                let r = self.rail(v);
+                self.coerce_two_state(r, Loc::default())
+            });
         }
-        for (i, pe) in self.src.property_enables.iter().enumerate() {
-            self.out.property_enables[i] = pe.map(|v| self.known_true_1b(self.rail(v), Loc::default()));
+        for &(eid, clk_opt, v) in &self.src.prop_expr_values_clocked {
+            let clk_m = clk_opt.map(|c| self.map_clock(c, Loc::default()));
+            let r = self.rail(v);
+            let vm = self.coerce_two_state(r, Loc::default());
+            self.out.prop_expr_values_clocked.push((eid, clk_m, vm));
+        }
+        for i in 0..self.src.property_enables.len() {
+            self.out.property_enables[i] = self.src.property_enables[i].map(|v| {
+                let r = self.rail(v);
+                self.known_true_1b(r, Loc::default())
+            });
         }
         for &(sym, val) in &self.src.symbol_values {
             self.out.symbol_values.push((sym, self.rail(val).v));

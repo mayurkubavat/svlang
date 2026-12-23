@@ -366,7 +366,12 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
                             let is_s = self.arena.get(*ie).ty.is_signed();
                             if let Some(pat) = self.arena.get(*ie).cval.clone() {
                                 if !pat.known() {
-                                    builder.alloc_op(NetOp::WildEq { rhs: pat }, vec![tv], 1, false, true, loc)
+                                    let (tw, _, _) = builder.node_shape(tv);
+                                    let cw = tw.max(pat.w);
+                                    let cs = target_signed && is_s;
+                                    let lt = builder.resize_val(tv, cw, cs, cs, loc);
+                                    let ext_pat = pat.cast(pat.w, cs).cast(cw, cs);
+                                    builder.alloc_op(NetOp::WildEq { rhs: ext_pat }, vec![lt], 1, false, true, loc)
                                 } else {
                                     let iv = self.lower_packed(builder, *ie)?;
                                     let (tw, _, tf) = builder.node_shape(tv);
@@ -676,7 +681,7 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
                         let rc = self.lower_packed(builder, *c)?;
                         let csig = extract_lsb_bit0(builder, rc, loc);
                         let edge = if *clock_posedge == Some(false) { Edge::Negedge } else { Edge::Posedge };
-                        Some(ClockSpec { signal: csig, edge })
+                        Some(ClockSpec::simple(csig, edge))
                     }
                     None => self.active_clock,
                 };

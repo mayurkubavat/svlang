@@ -18,7 +18,7 @@
 use sv_semantic::{BoundProperty, CVal, ExprArena, Loc, SampledKind};
 
 use crate::ir::{
-    BranchMux, BranchOrigin, Check, DecisionModifier, MemId, Memory, NetOp, Netlist, NetlistDiag, PortInput,
+    BranchMux, BranchOrigin, Check, ClockSpec, DecisionModifier, MemId, Memory, NetOp, Netlist, NetlistDiag, PortInput,
     PortOutput, SampledNode, State, StateId, TraceSignal, TristateBus, UndrivenSlice, ValueId, ValueKind, ValueNode,
     XSourceManifest,
 };
@@ -34,6 +34,7 @@ pub(crate) enum BuildKind {
     MemRead { mem: MemId, addr: ValueId },
     Sampled(usize),
     Undriven(usize),
+    ClockEdge(ClockSpec),
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +105,7 @@ impl NetBuilder {
                     ValueKind::MemRead { mem, addr } => BuildKind::MemRead { mem: *mem, addr: *addr },
                     ValueKind::Sampled(si) => BuildKind::Sampled(*si),
                     ValueKind::Undriven(ui) => BuildKind::Undriven(*ui),
+                    ValueKind::ClockEdge(clk) => BuildKind::ClockEdge(*clk),
                 };
                 BuildNode {
                     width: vn.width,
@@ -520,6 +522,7 @@ impl NetBuilder {
         sva_arena: ExprArena,
         properties: Vec<BoundProperty>,
         prop_expr_values: Vec<Option<ValueId>>,
+        prop_expr_values_clocked: Vec<(sv_semantic::ExprId, Option<ClockSpec>, ValueId)>,
         property_enables: Vec<Option<ValueId>>,
         symbol_values: Vec<(sv_semantic::SymbolId, ValueId)>,
     ) -> Result<Netlist, Vec<NetlistDiag>> {
@@ -618,6 +621,7 @@ impl NetBuilder {
                 BuildKind::MemRead { mem, addr } => ValueKind::MemRead { mem: *mem, addr: *addr },
                 BuildKind::Sampled(si) => ValueKind::Sampled(*si),
                 BuildKind::Undriven(ui) => ValueKind::Undriven(*ui),
+                BuildKind::ClockEdge(clk) => ValueKind::ClockEdge(*clk),
             };
             values.push(ValueNode {
                 id: ValueId(i as u32),
@@ -652,6 +656,7 @@ impl NetBuilder {
             property_liveness: vec![None; properties.len()],
             properties,
             prop_expr_values,
+            prop_expr_values_clocked,
             symbol_values,
             branch_muxes: self.branch_muxes,
             x_sources: XSourceManifest::default(),
@@ -691,6 +696,12 @@ impl NetBuilder {
                 // `$past(e, n)` with `n >= 1` reads previous clock cycles, breaking combinational loops.
                 if sn.kind != SampledKind::Past || sn.depth == 0 {
                     out.push(sn.expr.0 as usize);
+                }
+            }
+            BuildKind::ClockEdge(clk) => {
+                out.push(clk.signal.0 as usize);
+                if let Some(iff) = clk.iff {
+                    out.push(iff.0 as usize);
                 }
             }
         }

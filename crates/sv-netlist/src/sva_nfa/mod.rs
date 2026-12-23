@@ -15,11 +15,11 @@
 //!
 //! Bounded SVA properties without `[->]`/`[=]`/`$` are compiled by `Matcher` in [`crate::sva`].
 
-mod dfa;
-mod emit;
-mod guard;
-mod nfa;
-mod norm;
+pub(crate) mod dfa;
+pub(crate) mod emit;
+pub(crate) mod guard;
+pub(crate) mod nfa;
+pub(crate) mod norm;
 
 pub(crate) use dfa::{plan_automaton, related_automaton_cover, AutomatonPlan};
 pub(crate) use emit::{emit_automaton, emit_sticky_always_trigger};
@@ -30,7 +30,7 @@ use crate::sva::as_seq;
 use norm::as_bool_formula;
 
 /// Maximum NFA state flip-flops for an existential monitor (antecedent or `cover`).
-pub(super) const MAX_NFA_STATES: usize = 256;
+pub(crate) const MAX_NFA_STATES: usize = 256;
 
 /// Maximum NFA states in a universal consequent before subset construction (`u64` mask).
 pub(super) const MAX_CONSEQUENT_NFA_STATES: usize = 64;

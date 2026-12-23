@@ -2,12 +2,12 @@
 //!
 //! # Architecture & Invariants
 //!
-//! - Each level-sensitive latch is modelled as a held state (`<prefix>_latch_<n>`)
-//!   combined with its combinational data expression: pass-through paths that
-//!   preserve the latch's own output (`Mux` data arms, `Slice`, `Concat`,
-//!   `CastFourState`) read the held state from the previous step, while any
-//!   other self-reference triggers a combinational-loop rejection via
-//!   `Writer::latch_open`.
+//! - Each level-sensitive latch is modelled as a held state preserving its RTL
+//!   state symbol name, combined with its combinational data expression:
+//!   pass-through paths that preserve the latch's own output (`Mux` data arms,
+//!   `Slice`, `Concat`, `CastFourState`) read the held state from the previous
+//!   step, while any other self-reference triggers a combinational-loop
+//!   rejection via `Writer::latch_open`.
 //! - If a latch declares [`sv_netlist::State::async_reset`], an overriding
 //!   priority mux (`reset ? val : latch_q`) is applied to both the transparent
 //!   output and the held next-state so reset dominates latch enable/hold.
@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 use sv_netlist::{NetOp, ValueId, ValueKind};
 
-use crate::{rejected, Btor2XSource, Fail, Writer};
+use crate::{rejected, Fail, Writer};
 
 impl Writer<'_> {
     /// Lowers transparent latch `sidx` (whose netlist output is `out`), substituting
@@ -32,15 +32,8 @@ impl Writer<'_> {
                 "latch {name}: its value depends on itself within a step (a loop through the open latch, or latches that feed each other)"
             ));
         }
-        let (held, held_sym) = self.state_named(w, &format!("{}_latch_{}", self.opts.name_prefix, self.latches));
-        self.latches += 1;
-        if let Some(init) = self.init_bits(st) {
-            let c = self.konst(init);
-            let srt = self.sort(w);
-            self.line(format!("init {srt} {held} {c}"));
-        } else {
-            self.x_sources.uninit_states.push(Btor2XSource { node: held, symbol: held_sym, width: w });
-        }
+        let (held, held_sym) = self.state_named(w, &name);
+        self.emit_state_init(sidx, held, held_sym);
         let mut keeps = HashMap::new();
         // The data's logic first, operands before users, so that writing it does not recurse
         // as deep as the logic is (values are normally written in netlist order, but a
@@ -93,6 +86,12 @@ impl Writer<'_> {
                     let s = &nl.sampled[*i];
                     stack.push((s.expr, false));
                     stack.extend(s.gate.map(|g| (g, false)));
+                }
+                ValueKind::ClockEdge(c) => {
+                    stack.push((c.signal, false));
+                    if let Some(iff) = c.iff {
+                        stack.push((iff, false));
+                    }
                 }
                 ValueKind::Input(_) | ValueKind::Const(_) | ValueKind::StateOut(_) | ValueKind::Undriven(_) => {}
             }

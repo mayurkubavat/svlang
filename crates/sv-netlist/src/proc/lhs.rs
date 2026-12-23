@@ -936,10 +936,12 @@ impl<'a> DesignLowerer<'a> {
                 let addr_w = proc_addr_bits(elems.len() as u32);
                 let (in_b, addr) =
                     proc_unpacked_bounds(&mut self.builder, *idx_val, *idx_signed, min_b, max_b, addr_w, loc);
+                let (_, _, idx_four) = self.builder.node_shape(addr);
                 for (k, el) in elems.iter_mut().enumerate() {
                     let kc = self.builder.alloc_const(CVal::new(addr_w, false, k as i128), false, loc);
-                    let eq = self.builder.alloc_op(NetOp::Eq, vec![addr, kc], 1, false, false, loc);
-                    let hit = self.builder.alloc_and1(in_b, eq, loc);
+                    let eq = self.builder.alloc_op(NetOp::Eq, vec![addr, kc], 1, false, idx_four, loc);
+                    let raw_hit = self.builder.alloc_and1(in_b, eq, loc);
+                    let hit = coerce_two_state_en(&mut self.builder, raw_hit, loc);
                     let elem_reach = self.builder.alloc_and1(reach, hit, loc);
                     let prev = el.clone();
                     *el = self.apply_steps_to_obj_val(prev, &steps[1..], rhs_val.clone(), elem_reach, &sub_ty, loc);
@@ -996,18 +998,70 @@ impl<'a> DesignLowerer<'a> {
                 ObjVal::Packed(self.builder.alloc_op(NetOp::Mux, vec![reach, replaced, old_v], tw, ts, tf, loc))
             }
             (ObjVal::Packed(old_v), LhsStep::PackedDynSlice { in_bounds, bit_lo, slice_w }) => {
-                let Some(rv) = rhs_val.as_packed() else { return ObjVal::Packed(old_v) };
+                let (total_w, _, tf) = self.builder.node_shape(old_v);
+                let write_slice_val = if steps.len() > 1 {
+                    let (_, _, bf) = self.builder.node_shape(*bit_lo);
+                    let shifted =
+                        self.builder.alloc_op(NetOp::LShr, vec![old_v, *bit_lo], total_w, false, tf || bf, loc);
+                    let old_sub = self.builder.resize_val(shifted, *slice_w, false, false, loc);
+                    let sub_ty = RtlType::Integral { width: *slice_w, signed: false, four_state: tf };
+                    let one = self.builder.alloc_const(CVal::new(1, false, 1), false, loc);
+                    let Some(updated) = self
+                        .apply_steps_to_obj_val(ObjVal::Packed(old_sub), &steps[1..], rhs_val, one, &sub_ty, loc)
+                        .as_packed()
+                    else {
+                        return ObjVal::Packed(old_v);
+                    };
+                    updated
+                } else {
+                    let Some(rv) = rhs_val.as_packed() else { return ObjVal::Packed(old_v) };
+                    rv
+                };
                 let write_en = self.builder.alloc_and1(reach, *in_bounds, loc);
-                ObjVal::Packed(rmw_dynamic_packed_slice(&mut self.builder, old_v, rv, *bit_lo, *slice_w, write_en, loc))
+                ObjVal::Packed(rmw_dynamic_packed_slice(
+                    &mut self.builder,
+                    old_v,
+                    write_slice_val,
+                    *bit_lo,
+                    *slice_w,
+                    write_en,
+                    loc,
+                ))
             }
             (
                 ObjVal::Packed(old_v),
                 LhsStep::PackedIndexedSlice { idx_val, idx_signed, bounds, elem_w, count, ascending },
             ) => {
-                let Some(rv) = rhs_val.as_packed() else { return ObjVal::Packed(old_v) };
-                let (total_w, _, _) = self.builder.node_shape(old_v);
+                let (total_w, _, tf) = self.builder.node_shape(old_v);
                 let slice_total_w = (*count) * (*elem_w);
-                let rhs_sized = self.builder.resize_val(rv, slice_total_w, false, false, loc);
+                let write_slice_val = if steps.len() > 1 {
+                    let old_sub = lower_dynamic_packed_slice(
+                        &mut self.builder,
+                        old_v,
+                        *idx_val,
+                        *idx_signed,
+                        *bounds,
+                        *elem_w,
+                        *count,
+                        *ascending,
+                        false,
+                        tf,
+                        loc,
+                    );
+                    let sub_ty = RtlType::Integral { width: slice_total_w, signed: false, four_state: tf };
+                    let one = self.builder.alloc_const(CVal::new(1, false, 1), false, loc);
+                    let Some(updated) = self
+                        .apply_steps_to_obj_val(ObjVal::Packed(old_sub), &steps[1..], rhs_val, one, &sub_ty, loc)
+                        .as_packed()
+                    else {
+                        return ObjVal::Packed(old_v);
+                    };
+                    updated
+                } else {
+                    let Some(rv) = rhs_val.as_packed() else { return ObjVal::Packed(old_v) };
+                    rv
+                };
+                let rhs_sized = self.builder.resize_val(write_slice_val, slice_total_w, false, false, loc);
                 let (_, _, rf) = self.builder.node_shape(rhs_sized);
                 let (iw, _, if4) = self.builder.node_shape(*idx_val);
                 let calc_w = iw.max(32).max(proc_addr_bits(total_w)) + 2;

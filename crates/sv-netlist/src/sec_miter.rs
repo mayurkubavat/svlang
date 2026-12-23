@@ -169,6 +169,7 @@ pub fn build_sec_miter(spec: &Netlist, impl_nl: &Netlist, cfg: &SecMiterConfig) 
         sva_arena: ExprArena::new(),
         properties: Vec::new(),
         prop_expr_values: Vec::new(),
+        prop_expr_values_clocked: Vec::new(),
         property_enables: Vec::new(),
         table_words: Vec::new(),
         property_names: Vec::new(),
@@ -375,8 +376,6 @@ pub fn build_sec_miter(spec: &Netlist, impl_nl: &Netlist, cfg: &SecMiterConfig) 
         loc: Loc::default(),
     });
 
-    miter.toposort();
-
     // Build retiming state-correspondence table from explicit mappings + auto-matched same-relative-name states.
     let mut state_map = cfg.state_correspondence.clone();
     let default_offset = (cfg.impl_latency_offset as i32) - (cfg.spec_latency_offset as i32);
@@ -398,6 +397,112 @@ pub fn build_sec_miter(spec: &Netlist, impl_nl: &Netlist, cfg: &SecMiterConfig) 
         }
     }
 
+    // In `TwoState` mode, equate matched uninitialized (`init == None`) or identically
+    // partial-X-initialized (`init == Some(c)` with `!c.known()`) spec/impl state pairs at
+    // cycle 0 when `latency_offset == 0` and `s_st.clock == i_st.clock`. Group pairs by
+    // `(pair_clk, s_rst_key, i_rst_key)` and attach a matching `AsyncReset` clearing
+    // `first_step` to `0` whenever either side's async reset is active, so each pair's
+    // cycle-0 assumption deasserts immediately on its own clock edge or async reset
+    // (avoiding vacuous multi-clock or async-reset assumptions while preserving
+    // `"sec._first_step"` when there is a single group).
+    if cfg.mode == SecComparisonMode::TwoState {
+        type RstKey = Option<(ValueId, bool)>;
+        type GroupKey = (ClockSpec, RstKey, RstKey);
+        type UninitPair = (ValueId, ValueId, String);
+        let mut groups: Vec<(GroupKey, Vec<UninitPair>)> = Vec::new();
+        for entry in &state_map {
+            if entry.latency_offset != 0 {
+                continue;
+            }
+            let spec_name = format!("spec.{}", entry.spec_state);
+            let impl_name = format!("impl.{}", entry.impl_state);
+            let Some(s_st) = miter.states.iter().find(|s| s.name == spec_name) else {
+                continue;
+            };
+            let Some(i_st) = miter.states.iter().find(|s| s.name == impl_name) else {
+                continue;
+            };
+            let Some(pair_clk) = s_st.clock else {
+                continue;
+            };
+            if i_st.clock != Some(pair_clk) || s_st.width != i_st.width {
+                continue;
+            }
+            let same_uninit_or_partial_x = match (&s_st.init, &i_st.init) {
+                (None, None) => true,
+                (Some(sc), Some(ic)) => sc == ic && !sc.known(),
+                _ => false,
+            };
+            if same_uninit_or_partial_x {
+                let s_rst_key = s_st.async_reset.map(|r| (r.signal, r.active_high));
+                let i_rst_key = i_st.async_reset.map(|r| (r.signal, r.active_high));
+                let gkey = (pair_clk, s_rst_key, i_rst_key);
+                let rel = strip_top(&spec.top, &entry.spec_state);
+                if let Some((_, pairs)) = groups.iter_mut().find(|(k, _)| *k == gkey) {
+                    pairs.push((s_st.out, i_st.out, rel));
+                } else {
+                    groups.push((gkey, vec![(s_st.out, i_st.out, rel)]));
+                }
+            }
+        }
+        if !groups.is_empty() {
+            let single_group = groups.len() == 1;
+            let zero = miter.push_const(CVal::new(1, false, 0), false, Loc::default());
+            for (gidx, ((pair_clk, s_rst_key, i_rst_key), pairs)) in groups.into_iter().enumerate() {
+                let latch_name =
+                    if single_group { "sec._first_step".into() } else { format!("sec._first_step_{gidx}") };
+                let (sid, first_step) = miter.alloc_state_out(crate::abstraction::StateSpec {
+                    name: latch_name,
+                    width: 1,
+                    signed: false,
+                    four_state: false,
+                    clock: Some(pair_clk),
+                    init: Some(CVal::new(1, false, 1)),
+                    loc: Loc::default(),
+                });
+                let first_step_arst = match (s_rst_key, i_rst_key) {
+                    (None, None) => None,
+                    (Some((sig, ah)), None) | (None, Some((sig, ah))) => {
+                        Some(AsyncReset { signal: sig, active_high: ah, value: zero })
+                    }
+                    (Some((s_sig, s_ah)), Some((i_sig, i_ah))) if s_sig == i_sig && s_ah == i_ah => {
+                        Some(AsyncReset { signal: s_sig, active_high: s_ah, value: zero })
+                    }
+                    (Some((s_sig, s_ah)), Some((i_sig, i_ah))) => {
+                        let s_hi = if s_ah {
+                            s_sig
+                        } else {
+                            miter.push_op(NetOp::LogNot, vec![s_sig], 1, false, false, Loc::default())
+                        };
+                        let i_hi = if i_ah {
+                            i_sig
+                        } else {
+                            miter.push_op(NetOp::LogNot, vec![i_sig], 1, false, false, Loc::default())
+                        };
+                        let both_hi = miter.push_op(NetOp::LogOr, vec![s_hi, i_hi], 1, false, false, Loc::default());
+                        Some(AsyncReset { signal: both_hi, active_high: true, value: zero })
+                    }
+                };
+                miter.states[sid.0 as usize].next = zero;
+                miter.states[sid.0 as usize].async_reset = first_step_arst;
+                for (spec_out, impl_out, rel) in pairs {
+                    let eq = miter.push_op(NetOp::Eq, vec![spec_out, impl_out], 1, false, false, Loc::default());
+                    miter.checks.push(Check {
+                        kind: CheckKind::Assume,
+                        label: Some(format!("sec.init_eq_{rel}")),
+                        immediate: true,
+                        enable: first_step,
+                        expr: eq,
+                        clock: None,
+                        loc: Loc::default(),
+                    });
+                }
+            }
+        }
+    }
+
+    miter.toposort();
+
     Ok(SecMiterResult { miter, mode: cfg.mode, compared_outputs: target_outputs, state_map, warmup_cycles })
 }
 
@@ -408,7 +513,7 @@ fn resolve_miter_clock(
 ) -> Option<ClockSpec> {
     if let Some(ref clk_name) = cfg.clock_input {
         if let Some(&v) = input_map.get(clk_name).or_else(|| input_map.get(&format!("{clk_name}$v"))) {
-            return Some(ClockSpec { signal: v, edge: Edge::Posedge });
+            return Some(ClockSpec::simple(v, Edge::Posedge));
         }
     }
     miter.states.iter().find_map(|s| s.clock)
@@ -448,6 +553,7 @@ fn embed_netlist(
             clock: None,
             async_reset: None,
             latch_enable: None,
+            model_step: st.model_step,
             init: st.init.clone(),
             next: out_vid,
             out: out_vid,
@@ -469,6 +575,7 @@ fn embed_netlist(
             signed: mem.signed,
             four_state: false,
             init: mem.init.clone(),
+            default_init: mem.default_init.clone(),
             writes: Vec::new(),
             loc: Loc::default(),
         });
@@ -571,6 +678,24 @@ fn embed_netlist(
                 });
                 id
             }
+            ValueKind::ClockEdge(clk) => {
+                let mapped_clk = ClockSpec {
+                    signal: val_map[clk.signal.0 as usize],
+                    edge: clk.edge,
+                    iff: clk.iff.map(|i| val_map[i.0 as usize]),
+                };
+                let id = ValueId(dst.values.len() as u32);
+                dst.values.push(ValueNode {
+                    id,
+                    width: 1,
+                    signed: false,
+                    four_state: false,
+                    kind: ValueKind::ClockEdge(mapped_clk),
+                    name: vn.name.as_ref().map(|n| format!("{prefix}.{n}")),
+                    loc: Loc::default(),
+                });
+                id
+            }
         };
         val_map[idx] = mapped;
     }
@@ -579,7 +704,11 @@ fn embed_netlist(
     for (idx, st) in src.states.iter().enumerate() {
         let sid = state_map[idx];
         let dst_st = &mut dst.states[sid.0 as usize];
-        dst_st.clock = st.clock.map(|c| ClockSpec { signal: val_map[c.signal.0 as usize], edge: c.edge });
+        dst_st.clock = st.clock.map(|c| ClockSpec {
+            signal: val_map[c.signal.0 as usize],
+            edge: c.edge,
+            iff: c.iff.map(|i| val_map[i.0 as usize]),
+        });
         dst_st.async_reset = st.async_reset.map(|ar| AsyncReset {
             signal: val_map[ar.signal.0 as usize],
             active_high: ar.active_high,
@@ -595,7 +724,11 @@ fn embed_netlist(
             .writes
             .iter()
             .map(|wp| MemWritePort {
-                clock: wp.clock.map(|c| ClockSpec { signal: val_map[c.signal.0 as usize], edge: c.edge }),
+                clock: wp.clock.map(|c| ClockSpec {
+                    signal: val_map[c.signal.0 as usize],
+                    edge: c.edge,
+                    iff: c.iff.map(|i| val_map[i.0 as usize]),
+                }),
                 addr: val_map[wp.addr.0 as usize],
                 data: val_map[wp.data.0 as usize],
                 enable: val_map[wp.enable.0 as usize],
@@ -607,7 +740,11 @@ fn embed_netlist(
     for (idx, sn) in src.sampled.iter().enumerate() {
         let new_si = sampled_map[idx];
         dst.sampled[new_si].expr = val_map[sn.expr.0 as usize];
-        dst.sampled[new_si].clock = sn.clock.map(|c| ClockSpec { signal: val_map[c.signal.0 as usize], edge: c.edge });
+        dst.sampled[new_si].clock = sn.clock.map(|c| ClockSpec {
+            signal: val_map[c.signal.0 as usize],
+            edge: c.edge,
+            iff: c.iff.map(|i| val_map[i.0 as usize]),
+        });
         dst.sampled[new_si].gate = sn.gate.map(|g| val_map[g.0 as usize]);
     }
 
