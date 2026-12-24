@@ -610,6 +610,93 @@ endmodule
   EXPECT_TRUE(run_sfcu(42) == std::optional<uint64_t>(42u));
 }
 
+void TestUnconnectedPortsAndGenerateAliasGenCtx() {
+  const std::string src = R"sv(
+    `default_nettype none
+    module leaf #(parameter int P = 7) (
+      input  logic a,
+      output logic b,
+      inout  wire  io
+    );
+      assign b = a;
+    endmodule
+
+    module top;
+      logic a, b;
+      wire  io;
+      // Comma-separated instances with empty `.P()` param override and `.port()` + `.*`.
+      leaf #(.P()) u0 (.io(), .*), u1 (.*, .io());
+      // Explicit unconnected `.port()` on signal with no parent match must not act as `.a`.
+      leaf u2 (.a(), .b(), .io());
+
+      // Module-scope `alias` (`AliasGenCtxs()[0] == nullptr`) + generate-loop `alias`
+      // (`AliasGenCtxs()[1..4]` carry `(r, c)` genvars).
+      wire [7:0] mod_w0, mod_w1;
+      alias mod_w0 = mod_w1;
+      wire [7:0] arr_a [2][2];
+      wire [7:0] arr_b [2][2];
+      for (genvar r = 0; r < 2; ++r) begin : g_row
+        for (genvar c = 0; c < 2; ++c) begin : g_col
+          alias arr_a[r][c] = arr_b[r][c];
+        end
+      end
+    endmodule
+    `default_nettype wire
+  )sv";
+
+  sv::syntax::SourceManager sm;
+  auto cu = sv::syntax::ParseSourceString(sm, "unconn_alias_gen.sv", src);
+  EXPECT_TRUE(cu.has_value());
+  if (!cu.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top";
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  const auto* u0 = FindInst(*elab, "top.u0");
+  const auto* u1 = FindInst(*elab, "top.u1");
+  const auto* u2 = FindInst(*elab, "top.u2");
+  EXPECT_TRUE(u0 != nullptr && u1 != nullptr && u2 != nullptr);
+  if (u0 != nullptr && u1 != nullptr && u2 != nullptr) {
+    ExpectParamU64(u0, "P", 7u);
+    ExpectParamU64(u1, "P", 7u);
+    EXPECT_TRUE(u1->inst_ast != nullptr && u1->inst_ast->param_overrides.size() == 1u &&
+                u1->inst_ast->param_overrides[0].is_unconnected);
+    // `io` must be omitted from port_bindings on u0, u1, u2; u2 has zero bindings.
+    auto has_binding = [](const sv::sema::ElaboratedInstance* inst, std::string_view p) {
+      for (const auto& pb : inst->port_bindings) {
+        if (pb.port_name == p) {
+          return true;
+        }
+      }
+      return false;
+    };
+    EXPECT_TRUE(!has_binding(u0, "io") && has_binding(u0, "a") && has_binding(u0, "b"));
+    EXPECT_TRUE(!has_binding(u1, "io") && has_binding(u1, "a") && has_binding(u1, "b"));
+    EXPECT_TRUE(u2->port_bindings.empty());
+  }
+
+  const auto* top_i = FindInst(*elab, "top");
+  EXPECT_TRUE(top_i != nullptr);
+  if (top_i != nullptr) {
+    EXPECT_TRUE(top_i->Aliases().size() == 5u);
+    EXPECT_TRUE(top_i->AliasGenCtxs().size() == 5u);
+    EXPECT_TRUE(top_i->AliasGenCtxs()[0] == nullptr);
+    for (size_t i = 1; i < top_i->AliasGenCtxs().size(); ++i) {
+      EXPECT_TRUE(top_i->AliasGenCtxs()[i] != nullptr);
+      if (top_i->AliasGenCtxs()[i] != nullptr) {
+        EXPECT_TRUE(top_i->AliasGenCtxs()[i]->params.contains("r"));
+        EXPECT_TRUE(top_i->AliasGenCtxs()[i]->params.contains("c"));
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -618,6 +705,7 @@ int main() {
   TestBitsOnMultiDimPackedAndStructArrays();
   TestMaxMacroDepthDefaultAndLimit();
   TestShadowingNestedGenBindConstAssocAndSfcuCache();
+  TestUnconnectedPortsAndGenerateAliasGenCtx();
   if (g_failures != 0) {
     std::fprintf(stderr, "elab_scale_bits_macro_test: %d failure(s)\n", g_failures);
     return 1;

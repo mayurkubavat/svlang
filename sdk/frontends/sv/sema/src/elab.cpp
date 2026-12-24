@@ -1729,6 +1729,7 @@ class Elaborator {
               return OkStatus();
             } else if constexpr (std::is_same_v<T, AliasDecl>) {
               out.aliases.push_back(&node);
+              out.alias_gen_ctxs.push_back(gen_ctx);
               return OkStatus();
             } else if constexpr (std::is_same_v<T, DefaultDisableIffDecl>) {
               out.default_disable_iff = &node;
@@ -3845,8 +3846,8 @@ class Elaborator {
       ElaboratedPortBinding binding;
       binding.port_name = port.name;
       binding.port_dir = port.port_dir;
-      const bool is_implicit_named =
-          !matched->is_wildcard && !matched->port_name.empty() && matched->expr == nullptr;
+      const bool is_implicit_named = !matched->is_wildcard && !matched->port_name.empty() &&
+                                     !matched->is_unconnected && matched->expr == nullptr;
       binding.is_implicit = matched->is_wildcard || is_implicit_named;
 
       const ElaboratedSignal* psig = nullptr;

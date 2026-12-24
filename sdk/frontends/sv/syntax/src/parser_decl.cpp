@@ -493,6 +493,7 @@ Status Parser::ParseModuleInstDecl(std::vector<ModuleItem>& items) {
     for (const NamedConn& ov : param_overrides) {
       inst.param_overrides.push_back(NamedConn{
           .is_wildcard = ov.is_wildcard,
+          .is_unconnected = ov.is_unconnected,
           .port_name = ov.port_name,
           .expr = CloneExprSimple(ov.expr.get()),
       });

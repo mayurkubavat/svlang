@@ -481,6 +481,8 @@ struct CanonicalInstanceBody {
   std::vector<std::shared_ptr<const GenerateContext>> assign_gen_ctxs;
   /// Aliases.
   std::vector<const AliasDecl*> aliases;
+  /// Alias gen ctxs.
+  std::vector<std::shared_ptr<const GenerateContext>> alias_gen_ctxs;
   /// Default disable iff.
   const DefaultDisableIffDecl* default_disable_iff = nullptr;
   /// Processes.
@@ -847,6 +849,11 @@ struct ElaboratedInstance {
   /// Net alias declarations on the shared canonical body.
   [[nodiscard]] const std::vector<const AliasDecl*>& Aliases() const noexcept {
     return Body().aliases;
+  }
+  /// Generate contexts aligned with `Aliases()`.
+  [[nodiscard]] const std::vector<std::shared_ptr<const GenerateContext>>& AliasGenCtxs()
+      const noexcept {
+    return Body().alias_gen_ctxs;
   }
   /// Default `disable iff` declaration on the shared canonical body.
   [[nodiscard]] const DefaultDisableIffDecl* DefaultDisableIff() const noexcept {

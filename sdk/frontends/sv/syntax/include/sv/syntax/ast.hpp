@@ -1212,7 +1212,7 @@ struct GateInstDecl {
 /// Represents `NamedConn` (named conn).
 struct NamedConn {
   bool is_wildcard = false;     ///< `.*`
-  bool is_unconnected = false;  ///< Explicit empty connection `.port()`.
+  bool is_unconnected = false;  ///< Explicit empty connection `.port()` or empty positional slot.
   std::string port_name;        ///< Empty for positional connections.
   ExprPtr expr;                 ///< Null for `.name` implicit connection, `.port()`, or `.*`.
 };

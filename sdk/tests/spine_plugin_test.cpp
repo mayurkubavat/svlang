@@ -607,6 +607,67 @@ create_power_domain PD_SUB -elements {u_sub}
   }
 }
 
+void TestDesignGraphUnconnectedAndPositionalPorts() {
+  const std::string src = R"sv(
+    module leaf(input logic a, input logic b, output logic y);
+      assign y = a ^ b;
+    endmodule
+    module top(input logic a, input logic b, input logic alt_a, output logic y0, output logic y1);
+      logic y;
+      // Wildcard with explicit unconnected `.a()` and explicit override `.y(y0)`
+      leaf u_wild (.a(), .*, .y(y0));
+      // Positional with leading empty slot `(, b, y1)` must bind `b -> b`, `y1 -> y`, leaving `a` unconnected
+      leaf u_pos (, b, y1);
+      assign y = alt_a;
+    endmodule
+  )sv";
+
+  sv::syntax::SourceManager sm;
+  auto cu = sv::syntax::ParseSourceString(sm, "dg_unconn.sv", src);
+  TEST_CHECK(cu.has_value());
+  if (!cu.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top";
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  TEST_CHECK(elab.has_value());
+  if (!elab.has_value()) {
+    return;
+  }
+  auto graph_res = sv::spine::DesignGraph::Build(&*elab, nullptr, nullptr);
+  TEST_CHECK(graph_res.has_value());
+  if (!graph_res.has_value()) {
+    return;
+  }
+  const sv::spine::DesignGraph& g = *graph_res;
+  const auto has_drives_edge = [&](std::string_view src_path, std::string_view dst_path) -> bool {
+    const auto s = g.FindByPath(src_path);
+    const auto d = g.FindByPath(dst_path);
+    if (!s.has_value() || !d.has_value()) {
+      return false;
+    }
+    auto cone = g.FanoutCone(*s, /*max_depth=*/1, /*max_nodes=*/64);
+    if (!cone.has_value()) {
+      return false;
+    }
+    return std::ranges::find(cone->nodes, *d) != cone->nodes.end();
+  };
+
+  // u_wild: `.a()` must NOT be wired from top.a; `.*` wires top.b -> u_wild.b; `.y(y0)` wires
+  // u_wild.y -> top.y0 (NOT top.y)
+  TEST_CHECK(!has_drives_edge("/top/a", "/top/u_wild/a"));
+  TEST_CHECK(has_drives_edge("/top/b", "/top/u_wild/b"));
+  TEST_CHECK(has_drives_edge("/top/u_wild/y", "/top/y0"));
+  TEST_CHECK(!has_drives_edge("/top/u_wild/y", "/top/y"));
+
+  // u_pos: leading empty slot leaves `u_pos.a` unconnected; second slot connects `top.b ->
+  // u_pos.b`; third connects `u_pos.y -> top.y1`
+  TEST_CHECK(!has_drives_edge("/top/b", "/top/u_pos/a"));
+  TEST_CHECK(has_drives_edge("/top/b", "/top/u_pos/b"));
+  TEST_CHECK(has_drives_edge("/top/u_pos/y", "/top/y1"));
+}
+
 }  // namespace
 
 int main() {
@@ -615,6 +676,7 @@ int main() {
   TestDesignGraphBuildAndPowerCrossings();
   TestConesCancellationAndJsonBudget();
   TestPluginRegistryAndSystemCMock();
+  TestDesignGraphUnconnectedAndPositionalPorts();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_spine_plugin_test: %d failure(s)\n", g_failures);

@@ -606,12 +606,15 @@ Status ValidateDefaultNettypeNoneInstance(const ElaboratedInstance& inst,
         (i < inst.AssignGenCtxs().size()) ? inst.AssignGenCtxs()[i].get() : nullptr;
     SV_RETURN_IF_ERROR(check_net_expr(ca->lhs.get(), gctx, ca->loc, check_net_expr));
   }
-  for (const AliasDecl* al : inst.Aliases()) {
+  for (size_t i = 0; i < inst.Aliases().size(); ++i) {
+    const AliasDecl* al = inst.Aliases()[i];
     if (al == nullptr) {
       continue;
     }
+    const GenerateContext* gctx =
+        (i < inst.AliasGenCtxs().size()) ? inst.AliasGenCtxs()[i].get() : nullptr;
     for (const ExprPtr& net : al->nets) {
-      SV_RETURN_IF_ERROR(check_net_expr(net.get(), nullptr, al->loc, check_net_expr));
+      SV_RETURN_IF_ERROR(check_net_expr(net.get(), gctx, al->loc, check_net_expr));
     }
   }
   for (size_t i = 0; i < inst.Gates().size(); ++i) {

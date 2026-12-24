@@ -446,41 +446,31 @@ Status DesignGraph::MergeDesign(const sema::ElaboratedDesign* elab, const ir_rtl
         if (child.inst_ast != nullptr) {
           const auto& child_sigs = inst_signals[&child];
           size_t pos_idx = 0;
+          bool has_wildcard = false;
+          std::set<std::string> explicit_ports;
           for (const syntax::NamedConn& conn : child.inst_ast->port_conns) {
-            if (conn.is_unconnected) {
-              continue;
-            }
             if (conn.is_wildcard) {
-              for (const sema::ElaboratedSignal& cp : child.Ports()) {
-                const auto cit = child_sigs.find(cp.name);
-                const auto pit = parent_sigs.find(cp.name);
-                if (cit == child_sigs.end() || pit == parent_sigs.end()) {
-                  continue;
-                }
-                if (cp.port_dir == syntax::PortDir::kInput) {
-                  AddEdge(pit->second, cit->second, "drives");
-                } else if (cp.port_dir == syntax::PortDir::kOutput) {
-                  AddEdge(cit->second, pit->second, "drives");
-                } else {
-                  AddEdge(pit->second, cit->second, "drives");
-                  AddEdge(cit->second, pit->second, "drives");
-                }
-              }
+              has_wildcard = true;
               continue;
             }
 
             const sema::ElaboratedSignal* target_port = nullptr;
             if (!conn.port_name.empty()) {
+              explicit_ports.insert(conn.port_name);
               for (const sema::ElaboratedSignal& cp : child.Ports()) {
                 if (cp.name == conn.port_name) {
                   target_port = &cp;
                   break;
                 }
               }
-            } else if (pos_idx < child.Ports().size()) {
-              target_port = &child.Ports()[pos_idx++];
+            } else {
+              if (pos_idx < child.Ports().size()) {
+                target_port = &child.Ports()[pos_idx];
+                explicit_ports.insert(target_port->name);
+              }
+              ++pos_idx;
             }
-            if (target_port == nullptr) {
+            if (conn.is_unconnected || target_port == nullptr) {
               continue;
             }
             const auto cit = child_sigs.find(target_port->name);
@@ -503,6 +493,26 @@ Status DesignGraph::MergeDesign(const sema::ElaboratedDesign* elab, const ir_rtl
               if (target_port->port_dir == syntax::PortDir::kInput) {
                 AddEdge(pit->second, cit->second, "drives");
               } else if (target_port->port_dir == syntax::PortDir::kOutput) {
+                AddEdge(cit->second, pit->second, "drives");
+              } else {
+                AddEdge(pit->second, cit->second, "drives");
+                AddEdge(cit->second, pit->second, "drives");
+              }
+            }
+          }
+          if (has_wildcard) {
+            for (const sema::ElaboratedSignal& cp : child.Ports()) {
+              if (explicit_ports.contains(cp.name)) {
+                continue;
+              }
+              const auto cit = child_sigs.find(cp.name);
+              const auto pit = parent_sigs.find(cp.name);
+              if (cit == child_sigs.end() || pit == parent_sigs.end()) {
+                continue;
+              }
+              if (cp.port_dir == syntax::PortDir::kInput) {
+                AddEdge(pit->second, cit->second, "drives");
+              } else if (cp.port_dir == syntax::PortDir::kOutput) {
                 AddEdge(cit->second, pit->second, "drives");
               } else {
                 AddEdge(pit->second, cit->second, "drives");
