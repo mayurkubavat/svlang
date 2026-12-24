@@ -152,6 +152,7 @@ struct PackedSliceRef {
 [[nodiscard]] Logic4 FillConstBits(uint32_t width, Bit4 bit, bool is_signed = false);
 [[nodiscard]] Logic4 Bit1Const(Bit4 b);
 [[nodiscard]] Logic4 PackStringLiteralToLogic4Elab(std::string_view s);
+[[nodiscard]] std::string UnpackLogic4ToStringElab(const Logic4& lv);
 [[nodiscard]] std::optional<double> ConstValueToDoubleElab(const ConstValue& cv) noexcept;
 [[nodiscard]] ConstTypeInfo InferConstType(
     const Expr& e, const ElabScopeEnv& env,

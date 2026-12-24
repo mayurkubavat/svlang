@@ -1827,6 +1827,199 @@ endmodule
   }
 }
 
+void TestWireEnumAndPackedStructNetKind() {
+  const char* src = R"sv(
+module top_wire_net_inits;
+  wire enum logic [1:0] { A = 2'd0, B = 2'd1 } we = B;
+  wire (strong1, pull0) struct packed {
+    logic [3:0] hi;
+    logic [3:0] lo;
+  } ws = '{4'hA, 4'h5};
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "wire_net_inits.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_wire_net_inits";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  const auto* top = FindInst(*elab, "top_wire_net_inits");
+  EXPECT_TRUE(top != nullptr);
+  if (top == nullptr) {
+    return;
+  }
+
+  const sv::sema::ElaboratedSignal* we = nullptr;
+  const sv::sema::ElaboratedSignal* ws = nullptr;
+  for (const auto& esig : top->Signals()) {
+    if (esig.name == "we") {
+      we = &esig;
+    } else if (esig.name == "ws") {
+      ws = &esig;
+    }
+  }
+  EXPECT_TRUE(we != nullptr);
+  EXPECT_TRUE(ws != nullptr);
+  if (we != nullptr) {
+    EXPECT_TRUE(we->type.kind == sv::syntax::BaseTypeKind::kEnum);
+    EXPECT_TRUE(we->type.net_kind == sv::syntax::NetKind::kWire);
+    EXPECT_TRUE(we->type.width == 2u);
+    EXPECT_TRUE(we->init_expr != nullptr);
+  }
+  if (ws != nullptr) {
+    EXPECT_TRUE(ws->type.kind == sv::syntax::BaseTypeKind::kStructPacked);
+    EXPECT_TRUE(ws->type.net_kind == sv::syntax::NetKind::kWire);
+    EXPECT_TRUE(ws->type.width == 8u);
+    EXPECT_TRUE(!ws->type.drive_strength.Empty());
+    EXPECT_TRUE(ws->type.drive_strength.strength1 == sv::syntax::DriveStrength::kStrong1);
+    EXPECT_TRUE(ws->type.drive_strength.strength0 == sv::syntax::DriveStrength::kPull0);
+    EXPECT_TRUE(ws->init_expr != nullptr);
+  }
+}
+
+void TestLocalparamStringConcatFormatAndMethods() {
+  const char* src = R"sv(
+package str_elab_pkg;
+  typedef string str_t;
+  localparam string BASE = "alpha";
+  localparam string EMPTY = "";
+  localparam string JOINED = {BASE, "_", "beta"};
+  localparam string LIT_CAT = {"foo", "_", "bar"};
+  localparam string REP_LIT = {2{"ab"}};
+  localparam string REP_STR = {2{BASE}};
+  localparam string REP_EMPTY = {32'h7fffffff{EMPTY}};
+  localparam str_t TD_STR = {BASE, "!"};
+  localparam str_t TD_NEG = -1;
+  localparam string DIRECT_NEG = -1;
+  localparam string UNPACK_NON8 = 7'h41;
+  localparam string UNPACK_ZERO = 24'h410042;
+  localparam string UNPACK_XZ = 16'b0100_0001_xxxx_zzzz;
+  localparam string FMT = $sformatf("%s_%0d_%4x_%0b_%c", BASE, 7, 8'h0a, 5, 128'h1_0000_0000_0000_0041);
+  localparam string FMT_WIDE = $sformatf("%0x_%0d", 128'h1_0000_0000_0000_0041, 72'h1_0000_0000_0000_0000);
+  localparam string UP = BASE.toupper();
+  localparam string LO = UP.tolower();
+  localparam string SUB = JOINED.substr(0, 4);
+  localparam string SUB_OOB = JOINED.substr(4, 2);
+  localparam int J_LEN = JOINED.len();
+  localparam int S_LEN = SUB.len();
+  localparam int TD_NEG_LEN = TD_NEG.len();
+  localparam int DIRECT_NEG_LEN = DIRECT_NEG.len();
+endpackage
+
+module str_child #(parameter string P = "def") ();
+  localparam string CHILD_P = P;
+endmodule
+
+module top_str_elab #(parameter string TAG = {"A", "B"}) ();
+  import str_elab_pkg::*;
+  str_child #(.P({"X", "Y"})) u_child ();
+  localparam string M_JOIN = JOINED;
+  localparam string M_LIT_CAT = LIT_CAT;
+  localparam string M_REP_LIT = REP_LIT;
+  localparam string M_REP_STR = REP_STR;
+  localparam string M_REP_EMPTY = REP_EMPTY;
+  localparam string M_TD = TD_STR;
+  localparam string M_UNPACK_NON8 = UNPACK_NON8;
+  localparam string M_UNPACK_ZERO = UNPACK_ZERO;
+  localparam string M_UNPACK_XZ = UNPACK_XZ;
+  localparam string M_FMT = FMT;
+  localparam string M_FMT_WIDE = FMT_WIDE;
+  localparam string M_UP = UP;
+  localparam string M_LO = LO;
+  localparam string M_SUB = SUB;
+  localparam string M_SUB_OOB = SUB_OOB;
+  localparam int M_JLEN = J_LEN;
+  localparam int M_SLEN = S_LEN;
+  localparam int M_TD_NEG_LEN = TD_NEG_LEN;
+  localparam int M_DIRECT_NEG_LEN = DIRECT_NEG_LEN;
+  localparam string M_TAG = TAG;
+  localparam logic [15:0] PACKED_LIT = {"A", "B"};
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "localparam_str.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_str_elab";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  const auto* top = FindInst(*elab, "top_str_elab");
+  EXPECT_TRUE(top != nullptr);
+  if (top == nullptr) {
+    return;
+  }
+  auto check_str_on = [&](const sv::sema::ElaboratedInstance* inst, std::string_view name,
+                          std::string_view expected) {
+    EXPECT_TRUE(inst != nullptr);
+    if (inst == nullptr) {
+      return;
+    }
+    const auto it = inst->Params().find(std::string(name));
+    EXPECT_TRUE(it != inst->Params().end());
+    if (it != inst->Params().end()) {
+      const auto* sv = std::get_if<std::string>(&it->second);
+      EXPECT_TRUE(sv != nullptr);
+      if (sv != nullptr && *sv != expected) {
+        std::fprintf(stderr, "FAIL str param '%.*s': expected '%.*s', got '%s'\n",
+                     static_cast<int>(name.size()), name.data(), static_cast<int>(expected.size()),
+                     expected.data(), sv->c_str());
+        ++g_failures;
+      }
+    }
+  };
+  check_str_on(top, "M_JOIN", "alpha_beta");
+  check_str_on(top, "M_LIT_CAT", "foo_bar");
+  check_str_on(top, "M_REP_LIT", "abab");
+  check_str_on(top, "M_REP_STR", "alphaalpha");
+  check_str_on(top, "M_REP_EMPTY", "");
+  check_str_on(top, "M_TD", "alpha!");
+  check_str_on(top, "M_UNPACK_NON8", "A");
+  check_str_on(top, "M_UNPACK_ZERO", "AB");
+  check_str_on(top, "M_UNPACK_XZ", "A");
+  check_str_on(top, "M_FMT", "alpha_7_000a_101_A");
+  check_str_on(top, "M_FMT_WIDE", "10000000000000041_18446744073709551616");
+  check_str_on(top, "M_UP", "ALPHA");
+  check_str_on(top, "M_LO", "alpha");
+  check_str_on(top, "M_SUB", "alpha");
+  check_str_on(top, "M_SUB_OOB", "");
+  check_str_on(top, "M_TAG", "AB");
+  check_str_on(FindInst(*elab, "top_str_elab.u_child"), "CHILD_P", "XY");
+  ExpectParamI64(top, "M_JLEN", 10);
+  ExpectParamI64(top, "M_SLEN", 5);
+  ExpectParamI64(top, "M_TD_NEG_LEN", 4);
+  ExpectParamI64(top, "M_DIRECT_NEG_LEN", 4);
+  ExpectParamI64(top, "PACKED_LIT", 0x4142);
+}
+
 }  // namespace
 
 int main() {
@@ -1836,6 +2029,8 @@ int main() {
   TestTimeLiteralElabConst();
   TestPackedStructAndArrayAssignPatternFills();
   TestMultiDimPackedSliceWidth();
+  TestWireEnumAndPackedStructNetKind();
+  TestLocalparamStringConcatFormatAndMethods();
   if (g_failures != 0) {
     std::fprintf(stderr, "elab_nonansi_query_inside_test: %d failure(s)\n", g_failures);
     return 1;

@@ -2374,6 +2374,9 @@ class Elaborator {
         if (dt.enum_base != nullptr) {
           SV_ASSIGN_OR_RETURN(rt, ResolveType(*dt.enum_base, env));
           rt.kind = BaseTypeKind::kEnum;
+          rt.net_kind = dt.net_kind;
+          rt.drive_strength = dt.drive_strength;
+          rt.charge_strength = dt.charge_strength;
         } else {
           rt.width = 32;
           rt.msb = 31;
@@ -2389,6 +2392,9 @@ class Elaborator {
         SV_ASSIGN_OR_RETURN(rt, detail::ResolveStructOrUnionElab(
                                     dt, [&](const DataType& fdt) { return ResolveType(fdt, env); },
                                     [&](const Expr& ex) { return EvalConstI64(ex, env); }));
+        rt.net_kind = dt.net_kind;
+        rt.drive_strength = dt.drive_strength;
+        rt.charge_strength = dt.charge_strength;
         break;
       }
       case BaseTypeKind::kNamed: {
@@ -4018,6 +4024,9 @@ class Elaborator {
     }
 
     if (param.type.kind == BaseTypeKind::kString) {
+      if (const auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+        return ConstValue{detail::UnpackLogic4ToStringElab(*lv)};
+      }
       return cv;
     }
 
@@ -4050,6 +4059,9 @@ class Elaborator {
 
     if (auto rt = ResolveType(param.type, env); rt.has_value()) {
       if (rt->kind == BaseTypeKind::kString) {
+        if (const auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+          return ConstValue{detail::UnpackLogic4ToStringElab(*lv)};
+        }
         return cv;
       }
       if (rt->kind == BaseTypeKind::kReal) {

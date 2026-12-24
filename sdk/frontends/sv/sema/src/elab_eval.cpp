@@ -8,6 +8,9 @@
 #include "elab_eval.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -192,6 +195,42 @@ Result<AggregateConstValue> EvalAggregateMethodCall(
         Error::Make(ErrorCode::kElaboration, "null receiver in constant method call", loc));
   }
   const std::string& m = callee_mem.member;
+
+  // IEEE 1800-2023 §6.16: pure string methods in constant expressions.
+  if ((m == "toupper" || m == "tolower" || m == "len") && call.args.empty()) {
+    if (auto recv =
+            EvalElabConst(*callee_mem.base, env, pkg_envs, std::nullopt, std::nullopt, mut_env);
+        recv.has_value()) {
+      if (const auto* s = std::get_if<std::string>(&*recv); s != nullptr) {
+        if (m == "len") {
+          return AggregateConstValue::MakeLogic(
+              Logic4::FromU64(32u, static_cast<uint64_t>(s->size()), true));
+        }
+        std::string out = *s;
+        for (char& ch : out) {
+          ch = static_cast<char>((m == "toupper") ? std::toupper(static_cast<unsigned char>(ch))
+                                                  : std::tolower(static_cast<unsigned char>(ch)));
+        }
+        return AggregateConstValue::MakeString(std::move(out));
+      }
+    }
+  }
+  if (m == "substr" && call.args.size() == 2 && call.args[0] != nullptr &&
+      call.args[1] != nullptr) {
+    if (auto recv =
+            EvalElabConst(*callee_mem.base, env, pkg_envs, std::nullopt, std::nullopt, mut_env);
+        recv.has_value()) {
+      if (const auto* s = std::get_if<std::string>(&*recv); s != nullptr) {
+        SV_ASSIGN_OR_RETURN(const int64_t i, EvalElabConstI64(*call.args[0], env, pkg_envs));
+        SV_ASSIGN_OR_RETURN(const int64_t j, EvalElabConstI64(*call.args[1], env, pkg_envs));
+        if (i < 0 || j < i || std::cmp_greater_equal(j, s->size())) {
+          return AggregateConstValue::MakeString(std::string{});
+        }
+        return AggregateConstValue::MakeString(s->substr(
+            static_cast<size_t>(i), static_cast<size_t>(j) - static_cast<size_t>(i) + 1u));
+      }
+    }
+  }
 
   // Associative-array iterator methods (`.first/.last/.next/.prev`) read the receiver read-only
   // and mutate only the key variable argument.
@@ -918,6 +957,29 @@ Logic4 PackStringLiteralToLogic4Elab(std::string_view s) {
   return out;
 }
 
+std::string UnpackLogic4ToStringElab(const Logic4& lv) {
+  // IEEE 1800-2023 §6.16: integral-to-string conversion zero-extends to a multiple of 8 bits
+  // and extracts MSB-first bytes while dropping 0x00 bytes (unknown bits map to 0).
+  const uint32_t width = lv.Width();
+  const uint32_t num_bytes = (width + 7u) / 8u;
+  std::string out;
+  out.reserve(num_bytes);
+  for (uint32_t idx = num_bytes; idx > 0u; --idx) {
+    const uint32_t byte_lsb = (idx - 1u) * 8u;
+    uint8_t ch = 0u;
+    for (uint32_t b = 0u; b < 8u; ++b) {
+      const uint32_t bit_pos = byte_lsb + b;
+      if (bit_pos < width && lv.Bit(bit_pos) == Bit4::kOne) {
+        ch |= static_cast<uint8_t>(1u << b);
+      }
+    }
+    if (ch != 0u) {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  return out;
+}
+
 std::optional<double> ConstValueToDoubleElab(const ConstValue& cv) noexcept {
   if (const auto* dv = std::get_if<double>(&cv); dv != nullptr) {
     return *dv;
@@ -1273,12 +1335,21 @@ Result<ConstValue> EvalTypedParamElab(
   if (has_explicit_type && param.type.kind != BaseTypeKind::kString &&
       param.type.kind != BaseTypeKind::kReal) {
     if (auto rt = resolve_type(param.type); rt.has_value()) {
-      ctx_w = rt->width;
+      if (rt->kind != BaseTypeKind::kString && rt->kind != BaseTypeKind::kReal) {
+        ctx_w = rt->width;
+      }
       target_rt = std::move(*rt);
     }
   }
   SV_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*param.default_value, env, pkg_envs, ctx_w));
   if (std::holds_alternative<UnboundedConst>(cv)) {
+    return cv;
+  }
+  if (param.type.kind == BaseTypeKind::kString ||
+      (target_rt.has_value() && target_rt->kind == BaseTypeKind::kString)) {
+    if (const auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+      return ConstValue{UnpackLogic4ToStringElab(*lv)};
+    }
     return cv;
   }
   if (param.type.kind == BaseTypeKind::kReal ||
@@ -1700,8 +1771,8 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           }
           return ConstValue{std::move(out)};
         } else if constexpr (std::is_same_v<T, ConcatExpr>) {
-          std::vector<Logic4> parts;
-          uint32_t total_w = 0;
+          std::vector<std::pair<const Expr*, ConstValue>> evals;
+          evals.reserve(node.elements.size());
           for (const ExprPtr& el : node.elements) {
             if (const auto* rep = std::get_if<ReplicateExpr>(&el->node); rep != nullptr) {
               if (rep->count == nullptr) {
@@ -1721,8 +1792,37 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                 continue;
               }
             }
+            SV_ASSIGN_OR_RETURN(ConstValue ev, EvalElabConst(*el, env, pkg_envs, std::nullopt,
+                                                             std::nullopt, mut_env));
+            evals.emplace_back(el.get(), std::move(ev));
+          }
+          // IEEE 1800-2023 §6.16 Table 6-9: string concatenation when all operands evaluate to
+          // strings and at least one is a non-literal `string` expression.
+          bool all_strings = !evals.empty();
+          bool has_non_literal_string = false;
+          for (const auto& [el_ptr, cv] : evals) {
+            if (std::holds_alternative<std::string>(cv)) {
+              if (!std::holds_alternative<StringLiteralExpr>(el_ptr->node)) {
+                has_non_literal_string = true;
+              }
+            } else {
+              all_strings = false;
+              break;
+            }
+          }
+          if (all_strings && has_non_literal_string) {
+            std::string joined;
+            for (const auto& [_, cv] : evals) {
+              joined += std::get<std::string>(cv);
+            }
+            return ConstValue{std::move(joined)};
+          }
+          std::vector<Logic4> parts;
+          parts.reserve(evals.size());
+          uint32_t total_w = 0;
+          for (auto& [el_ptr, cv] : evals) {
             SV_ASSIGN_OR_RETURN(Logic4 pv,
-                                ExpectLogicConst(EvalElabConst(*el, env, pkg_envs), el->loc));
+                                ExpectLogicConst(Result<ConstValue>{std::move(cv)}, el_ptr->loc));
             total_w += pv.Width();
             parts.push_back(std::move(pv));
           }
@@ -1750,14 +1850,57 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                 e.loc));
           }
           constexpr uint64_t kMaxReplicateBits = 1u << 20u;
-          std::vector<Logic4> parts;
-          uint64_t unit_w = 0;
+          std::vector<std::pair<const Expr*, ConstValue>> evals;
+          evals.reserve(node.elements.size());
           for (const ExprPtr& el : node.elements) {
             if (el == nullptr) {
               continue;
             }
+            SV_ASSIGN_OR_RETURN(ConstValue ev, EvalElabConst(*el, env, pkg_envs, std::nullopt,
+                                                             std::nullopt, mut_env));
+            evals.emplace_back(el.get(), std::move(ev));
+          }
+          bool all_strings = !evals.empty();
+          bool has_non_literal_string = false;
+          for (const auto& [el_ptr, cv] : evals) {
+            if (std::holds_alternative<std::string>(cv)) {
+              if (!std::holds_alternative<StringLiteralExpr>(el_ptr->node)) {
+                has_non_literal_string = true;
+              }
+            } else {
+              all_strings = false;
+              break;
+            }
+          }
+          const auto n = static_cast<uint64_t>(cnt);
+          if (all_strings && has_non_literal_string) {
+            std::string unit_str;
+            for (const auto& [_, cv] : evals) {
+              unit_str += std::get<std::string>(cv);
+            }
+            if (n == 0u || unit_str.empty()) {
+              return ConstValue{std::string{}};
+            }
+            if (n > (kMaxReplicateBits / 8u) / unit_str.size()) {
+              return std::unexpected(Error::Make(
+                  ErrorCode::kInvalidWidth,
+                  sv::Format("constant string replication length ({} * {}) exceeds maximum", n,
+                             unit_str.size()),
+                  e.loc));
+            }
+            std::string out_str;
+            out_str.reserve(unit_str.size() * static_cast<size_t>(n));
+            for (uint64_t rep = 0; rep < n; ++rep) {
+              out_str += unit_str;
+            }
+            return ConstValue{std::move(out_str)};
+          }
+          std::vector<Logic4> parts;
+          parts.reserve(evals.size());
+          uint64_t unit_w = 0;
+          for (auto& [el_ptr, cv] : evals) {
             SV_ASSIGN_OR_RETURN(Logic4 pv,
-                                ExpectLogicConst(EvalElabConst(*el, env, pkg_envs), el->loc));
+                                ExpectLogicConst(Result<ConstValue>{std::move(cv)}, el_ptr->loc));
             unit_w += pv.Width();
             if (unit_w > kMaxReplicateBits) {
               return std::unexpected(Error::Make(ErrorCode::kInvalidWidth,
@@ -1766,7 +1909,6 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
             }
             parts.push_back(std::move(pv));
           }
-          const auto n = static_cast<uint64_t>(cnt);
           if (unit_w > 0u && n > kMaxReplicateBits / unit_w) {
             return std::unexpected(Error::Make(
                 ErrorCode::kInvalidWidth,
@@ -2149,6 +2291,242 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                 }
               }
               return ConstValue{Logic4::FromU64(32, total_bits, true)};
+            }
+            if (id->name == "$sformatf" && !node.args.empty() && node.args[0] != nullptr) {
+              constexpr size_t kMaxSformatfLen = 1u << 17u;
+              SV_ASSIGN_OR_RETURN(
+                  ConstValue fcv,
+                  EvalElabConst(*node.args[0], env, pkg_envs, std::nullopt, std::nullopt, mut_env));
+              std::string fmt_storage;
+              if (const auto* s = std::get_if<std::string>(&fcv); s != nullptr) {
+                fmt_storage = *s;
+              } else if (const auto* lv = std::get_if<Logic4>(&fcv); lv != nullptr) {
+                fmt_storage = UnpackLogic4ToStringElab(*lv);
+              } else {
+                return std::unexpected(
+                    Error::Make(ErrorCode::kElaboration,
+                                "$sformatf format argument must be a constant string", e.loc));
+              }
+              const std::string& fstr = fmt_storage;
+              std::string out;
+              size_t ai = 1u;
+              for (size_t i = 0u; i < fstr.size(); ++i) {
+                if (fstr[i] != '%' || i + 1u >= fstr.size()) {
+                  out.push_back(fstr[i]);
+                  if (out.size() > kMaxSformatfLen) {
+                    return std::unexpected(
+                        Error::Make(ErrorCode::kInvalidWidth,
+                                    "constant $sformatf output exceeds maximum size", e.loc));
+                  }
+                  continue;
+                }
+                if (fstr[i + 1u] == '%') {
+                  out.push_back('%');
+                  ++i;
+                  continue;
+                }
+                ++i;
+                bool has_width = false;
+                bool zero_pad = false;
+                size_t min_width = 0u;
+                while (i < fstr.size() && (fstr[i] == '-' || fstr[i] == '+')) {
+                  ++i;
+                }
+                if (i < fstr.size() && fstr[i] == '0') {
+                  has_width = true;
+                  zero_pad = true;
+                  ++i;
+                }
+                while (i < fstr.size() && fstr[i] >= '0' && fstr[i] <= '9') {
+                  has_width = true;
+                  const auto digit = static_cast<size_t>(fstr[i] - '0');
+                  if (min_width > (kMaxSformatfLen - digit) / 10u) {
+                    return std::unexpected(
+                        Error::Make(ErrorCode::kInvalidWidth,
+                                    "constant $sformatf field width exceeds maximum size", e.loc));
+                  }
+                  min_width = min_width * 10u + digit;
+                  ++i;
+                }
+                if (i < fstr.size() && fstr[i] == '.') {
+                  ++i;
+                  while (i < fstr.size() && fstr[i] >= '0' && fstr[i] <= '9') {
+                    ++i;
+                  }
+                }
+                if (i >= fstr.size() || ai >= node.args.size() || node.args[ai] == nullptr) {
+                  return std::unexpected(
+                      Error::Make(ErrorCode::kElaboration,
+                                  "invalid $sformatf specifier in constant expression", e.loc));
+                }
+                const char sp =
+                    static_cast<char>(std::tolower(static_cast<unsigned char>(fstr[i])));
+                SV_ASSIGN_OR_RETURN(ConstValue acv,
+                                    EvalElabConst(*node.args[ai++], env, pkg_envs, std::nullopt,
+                                                  std::nullopt, mut_env));
+                auto fmt_logic_radix = [&](const Logic4& lv, uint32_t group_bits) -> std::string {
+                  static constexpr char kHex[] = "0123456789abcdef";
+                  const uint32_t width = std::max<uint32_t>(1u, lv.Width());
+                  const uint32_t num_digits = (width + group_bits - 1u) / group_bits;
+                  std::string s;
+                  s.reserve(num_digits);
+                  for (uint32_t d = num_digits; d > 0u; --d) {
+                    const uint32_t lsb = (d - 1u) * group_bits;
+                    uint32_t val = 0u;
+                    bool all_x = true;
+                    bool all_z = true;
+                    bool any_x = false;
+                    bool any_z = false;
+                    for (uint32_t b = 0u; b < group_bits; ++b) {
+                      const Bit4 bit = (lsb + b < lv.Width()) ? lv.Bit(lsb + b) : Bit4::kZero;
+                      if (bit == Bit4::kOne) {
+                        val |= (1u << b);
+                        all_x = false;
+                        all_z = false;
+                      } else if (bit == Bit4::kZero) {
+                        all_x = false;
+                        all_z = false;
+                      } else if (bit == Bit4::kX) {
+                        any_x = true;
+                        all_z = false;
+                      } else {
+                        any_z = true;
+                        all_x = false;
+                      }
+                    }
+                    if (all_x) {
+                      s.push_back('x');
+                    } else if (any_x) {
+                      s.push_back('X');
+                    } else if (all_z) {
+                      s.push_back('z');
+                    } else if (any_z) {
+                      s.push_back('Z');
+                    } else {
+                      s.push_back(kHex[val]);
+                    }
+                  }
+                  if (has_width) {
+                    size_t first_nz = 0u;
+                    while (first_nz + 1u < s.size() && s[first_nz] == '0') {
+                      ++first_nz;
+                    }
+                    s.erase(0u, first_nz);
+                    if (min_width > s.size()) {
+                      s.insert(0u, min_width - s.size(), '0');
+                    }
+                  }
+                  return s;
+                };
+                auto fmt_logic_dec = [&](const Logic4& lv) -> std::string {
+                  if (!lv.IsKnown()) {
+                    bool all_x = true;
+                    bool all_z = true;
+                    for (uint32_t b = 0u; b < lv.Width(); ++b) {
+                      const Bit4 bit = lv.Bit(b);
+                      if (bit != Bit4::kX)
+                        all_x = false;
+                      if (bit != Bit4::kZ)
+                        all_z = false;
+                    }
+                    return all_x ? "x" : (all_z ? "z" : "X");
+                  }
+                  const bool neg =
+                      lv.IsSigned() && lv.Width() > 0u && lv.Bit(lv.Width() - 1u) == Bit4::kOne;
+                  const Logic4 mag = neg ? Logic4::Zero(lv.Width(), false).Sub(lv) : lv;
+                  const uint32_t nw = (mag.Width() + 31u) / 32u;
+                  std::vector<uint32_t> limbs(nw, 0u);
+                  for (uint32_t b = 0u; b < mag.Width(); ++b) {
+                    if (mag.Bit(b) == Bit4::kOne) {
+                      limbs[b / 32u] |= (1u << (b % 32u));
+                    }
+                  }
+                  while (!limbs.empty() && limbs.back() == 0u) {
+                    limbs.pop_back();
+                  }
+                  std::string s;
+                  if (limbs.empty()) {
+                    s = "0";
+                  } else {
+                    while (!limbs.empty()) {
+                      uint64_t rem = 0u;
+                      for (size_t k = limbs.size(); k > 0u; --k) {
+                        const uint64_t cur = (rem << 32u) | limbs[k - 1u];
+                        limbs[k - 1u] = static_cast<uint32_t>(cur / 10u);
+                        rem = cur % 10u;
+                      }
+                      s.push_back(static_cast<char>('0' + rem));
+                      while (!limbs.empty() && limbs.back() == 0u) {
+                        limbs.pop_back();
+                      }
+                    }
+                    std::reverse(s.begin(), s.end());
+                  }
+                  if (neg) {
+                    s.insert(0u, 1u, '-');
+                  }
+                  if (min_width > s.size()) {
+                    if (zero_pad && !s.empty() && s[0] == '-') {
+                      s.insert(1u, min_width - s.size(), '0');
+                    } else {
+                      s.insert(0u, min_width - s.size(), zero_pad ? '0' : ' ');
+                    }
+                  }
+                  return s;
+                };
+                if (sp == 's') {
+                  if (const auto* s = std::get_if<std::string>(&acv)) {
+                    out += *s;
+                  } else if (const auto* lv = std::get_if<Logic4>(&acv)) {
+                    out += UnpackLogic4ToStringElab(*lv);
+                  } else {
+                    return std::unexpected(
+                        Error::Make(ErrorCode::kElaboration,
+                                    "non-string argument for %s in constant $sformatf", e.loc));
+                  }
+                } else if (sp == 'c') {
+                  SV_ASSIGN_OR_RETURN(Logic4 lv, ExpectLogicConst(std::move(acv), e.loc));
+                  uint8_t ch = 0u;
+                  for (uint32_t b = 0u; b < 8u && b < lv.Width(); ++b) {
+                    if (lv.Bit(b) == Bit4::kOne) {
+                      ch |= static_cast<uint8_t>(1u << b);
+                    }
+                  }
+                  if (ch != 0u) {
+                    out.push_back(static_cast<char>(ch));
+                  }
+                } else if (sp == 'd') {
+                  SV_ASSIGN_OR_RETURN(Logic4 lv, ExpectLogicConst(std::move(acv), e.loc));
+                  out += fmt_logic_dec(lv);
+                } else if (sp == 'h' || sp == 'x') {
+                  SV_ASSIGN_OR_RETURN(Logic4 lv, ExpectLogicConst(std::move(acv), e.loc));
+                  out += fmt_logic_radix(lv, 4u);
+                } else if (sp == 'o') {
+                  SV_ASSIGN_OR_RETURN(Logic4 lv, ExpectLogicConst(std::move(acv), e.loc));
+                  out += fmt_logic_radix(lv, 3u);
+                } else if (sp == 'b') {
+                  SV_ASSIGN_OR_RETURN(Logic4 lv, ExpectLogicConst(std::move(acv), e.loc));
+                  out += fmt_logic_radix(lv, 1u);
+                } else if (sp == 'f' || sp == 'g') {
+                  const auto dv = ConstValueToDoubleElab(acv);
+                  if (!dv.has_value()) {
+                    return std::unexpected(
+                        Error::Make(ErrorCode::kElaboration,
+                                    "invalid numeric argument in constant $sformatf", e.loc));
+                  }
+                  out += sv::Format("{}", *dv);
+                } else {
+                  return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                                     "unsupported specifier in constant $sformatf",
+                                                     e.loc));
+                }
+                if (out.size() > kMaxSformatfLen) {
+                  return std::unexpected(
+                      Error::Make(ErrorCode::kInvalidWidth,
+                                  "constant $sformatf output exceeds maximum size", e.loc));
+                }
+              }
+              return ConstValue{std::move(out)};
             }
             return EvalElabConstFuncCall(node, *id, env, pkg_envs, e.loc);
           }
@@ -2574,6 +2952,9 @@ Result<ResolvedType> ResolveDataTypeElab(
       if (dt.enum_base != nullptr) {
         SV_ASSIGN_OR_RETURN(rt, ResolveDataTypeElab(*dt.enum_base, env, pkg_envs));
         rt.kind = BaseTypeKind::kEnum;
+        rt.net_kind = dt.net_kind;
+        rt.drive_strength = dt.drive_strength;
+        rt.charge_strength = dt.charge_strength;
       } else {
         rt.width = 32;
         rt.msb = 31;
