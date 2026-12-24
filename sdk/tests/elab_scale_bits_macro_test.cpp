@@ -697,6 +697,87 @@ void TestUnconnectedPortsAndGenerateAliasGenCtx() {
   }
 }
 
+void TestLocalImportsAndLocalparamAst() {
+  const char* src = R"sv(
+package p_ast;
+  localparam int K = 4;
+endpackage
+module m_ast;
+  function automatic int f(input int x);
+    import p_ast::*;
+    import p_ast::K;
+    localparam int LP = 8;
+    int v = x;
+    begin
+      import p_ast::*;
+      localparam int BLP = 2;
+      int bv = v;
+      v = bv + BLP;
+    end
+    return v + LP;
+  endfunction
+  task automatic t();
+    fork
+      import p_ast::*;
+      localparam int FLP = 3;
+      int fv = FLP;
+      begin
+        fv = fv + 1;
+      end
+    join
+  endtask
+endmodule
+)sv";
+  sv::syntax::SourceManager sm;
+  auto cu = sv::syntax::ParseSourceString(sm, "local_imports_lp.sv", src);
+  EXPECT_TRUE(cu.has_value());
+  if (!cu.has_value() || cu->modules.empty()) {
+    return;
+  }
+  bool checked_fn = false;
+  bool checked_task = false;
+  for (const auto& item : cu->modules[0].items) {
+    const auto* sub = std::get_if<sv::syntax::SubprogramDecl>(&item.node);
+    if (sub == nullptr) {
+      continue;
+    }
+    if (sub->name == "f") {
+      checked_fn = true;
+      EXPECT_TRUE(sub->local_imports.size() == 2u);
+      EXPECT_TRUE(sub->local_imports[0].package_name == "p_ast" &&
+                  sub->local_imports[0].symbol_name == "*");
+      EXPECT_TRUE(sub->local_imports[1].package_name == "p_ast" &&
+                  sub->local_imports[1].symbol_name == "K");
+      EXPECT_TRUE(sub->local_vars.size() == 2u);
+      EXPECT_TRUE(sub->local_vars[0].name == "LP" && sub->local_vars[0].is_localparam);
+      EXPECT_TRUE(sub->local_vars[1].name == "v" && !sub->local_vars[1].is_localparam);
+      const auto* blk =
+          !sub->body.empty() ? std::get_if<sv::syntax::BlockStmt>(&sub->body[0]->node) : nullptr;
+      EXPECT_TRUE(blk != nullptr);
+      if (blk != nullptr) {
+        EXPECT_TRUE(blk->local_imports.size() == 1u &&
+                    blk->local_imports[0].package_name == "p_ast" &&
+                    blk->local_imports[0].symbol_name == "*");
+        EXPECT_TRUE(blk->local_vars.size() == 2u && blk->local_vars[0].is_localparam &&
+                    !blk->local_vars[1].is_localparam);
+      }
+    } else if (sub->name == "t") {
+      checked_task = true;
+      const auto* fk =
+          !sub->body.empty() ? std::get_if<sv::syntax::ForkStmt>(&sub->body[0]->node) : nullptr;
+      EXPECT_TRUE(fk != nullptr);
+      if (fk != nullptr) {
+        EXPECT_TRUE(fk->local_imports.size() == 1u &&
+                    fk->local_imports[0].package_name == "p_ast" &&
+                    fk->local_imports[0].symbol_name == "*");
+        EXPECT_TRUE(fk->locals.size() == 2u && fk->locals[0].is_localparam &&
+                    !fk->locals[1].is_localparam);
+      }
+    }
+  }
+  EXPECT_TRUE(checked_fn && checked_task);
+}
+
 }  // namespace
 
 int main() {
@@ -706,6 +787,7 @@ int main() {
   TestMaxMacroDepthDefaultAndLimit();
   TestShadowingNestedGenBindConstAssocAndSfcuCache();
   TestUnconnectedPortsAndGenerateAliasGenCtx();
+  TestLocalImportsAndLocalparamAst();
   if (g_failures != 0) {
     std::fprintf(stderr, "elab_scale_bits_macro_test: %d failure(s)\n", g_failures);
     return 1;

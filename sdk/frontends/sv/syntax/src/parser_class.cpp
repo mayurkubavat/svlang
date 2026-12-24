@@ -193,6 +193,7 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
                   .init = std::move(pd->default_value),
                   .is_static = true,
                   .is_const = true,
+                  .is_localparam = true,
                   .loc = pd->loc,
                   .span = SourceSpan{.start = pd->loc, .end = pd->loc},
               });
@@ -210,6 +211,12 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
         }
         RecordError(ist.error());
         Synchronize(SyncScope::kSubprogram);
+      } else {
+        for (ModuleItem& mi : tmp_items) {
+          if (auto* imp = std::get_if<ImportDecl>(&mi.node); imp != nullptr) {
+            sub.local_imports.push_back(std::move(*imp));
+          }
+        }
       }
       continue;
     }

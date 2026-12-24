@@ -216,10 +216,12 @@ struct DataType {
   bool is_signed = false;
   /// Explicit unsigned.
   bool explicit_unsigned = false;
-  bool is_shortreal = false;   ///< True for 32-bit IEEE-754 `shortreal`.
-  bool is_realtime = false;    ///< True for `realtime` (disallowed as DPI return type, §35.5.5).
-  bool is_vectored = false;    ///< Packed net must be used as a whole (§6.9.2).
-  bool is_type_op = false;     ///< True when parsed from `type(expr_or_type)` (§6.23).
+  bool is_shortreal = false;  ///< True for 32-bit IEEE-754 `shortreal`.
+  bool is_realtime = false;   ///< True for `realtime` (disallowed as DPI return type, §35.5.5).
+  bool is_vectored = false;   ///< Packed net must be used as a whole (§6.9.2).
+  bool is_type_op = false;    ///< True when parsed from `type(expr_or_type)` (§6.23).
+  /// Source location in the compilation unit.
+  SourceLoc loc = SourceLoc::Unknown();
   CompactString type_name;     ///< For `kNamed` or `kVirtualInterface` (interface name).
   CompactString modport_name;  ///< Optional `.modport` on `virtual interface` or interface port.
   CompactString package_name;  ///< Optional `pkg::type_name`.
@@ -232,8 +234,6 @@ struct DataType {
   CompactVector<EnumMemberDecl> enum_members;
   std::unique_ptr<DataType> enum_base;  ///< Optional base type for `enum logic [1:0] { ... }`.
   ExprPtr type_op_expr;                 ///< Expression operand for `type(expr)` (§6.23).
-  /// Source location in the compilation unit.
-  SourceLoc loc = SourceLoc::Unknown();
 };
 
 // =============================================================================
@@ -612,6 +612,8 @@ struct VarDecl {
   bool is_local = false;
   /// True when declared `protected`.
   bool is_protected = false;
+  /// True when lowered from a subprogram/block-local `parameter` or `localparam` declaration.
+  bool is_localparam = false;
   /// Source location in the compilation unit.
   SourceLoc loc = SourceLoc::Unknown();
   /// Source byte and line/column span.
@@ -655,10 +657,21 @@ struct EmptyStmt {};
 
 struct TypedefDecl;
 
+/// Represents `ImportDecl` (import decl).
+struct ImportDecl {
+  /// Package name.
+  std::string package_name;
+  std::string symbol_name;  ///< `"*"` for wildcard `import pkg::*;`.
+  /// Source location in the compilation unit.
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
 /// Represents `BlockStmt` (block stmt).
 struct BlockStmt {
   /// Optional statement or block label.
   CompactString label;
+  /// Block-local `import pkg::*;` / `import pkg::sym;` declarations.
+  CompactVector<ImportDecl> local_imports;
   /// Local typedefs.
   CompactVector<std::unique_ptr<TypedefDecl>> local_typedefs;
   /// Block-local variable declarations.
@@ -671,6 +684,8 @@ struct BlockStmt {
 struct ForkStmt {
   /// Optional statement or block label.
   CompactString label;
+  /// Fork-block-local `import pkg::*;` / `import pkg::sym;` declarations.
+  CompactVector<ImportDecl> local_imports;
   /// Locals.
   CompactVector<VarDecl> locals;
   /// Concurrent fork branch statements.
@@ -990,15 +1005,6 @@ struct TypedefDecl {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
-/// Represents `ImportDecl` (import decl).
-struct ImportDecl {
-  /// Package name.
-  std::string package_name;
-  std::string symbol_name;  ///< `"*"` for wildcard `import pkg::*;`.
-  /// Source location in the compilation unit.
-  SourceLoc loc = SourceLoc::Unknown();
-};
-
 /// IEEE 1800-2023 §26.6 package export declaration (`export pkg::sym;`, `export pkg::*;`,
 /// `export *::*;`).
 struct PackageExportDecl {
@@ -1103,6 +1109,8 @@ struct SubprogramDecl {
   std::string name;
   /// Argument list.
   CompactVector<SubprogramArg> args;
+  /// Subprogram-local `import pkg::*;` / `import pkg::sym;` declarations.
+  CompactVector<ImportDecl> local_imports;
   /// Local typedefs.
   CompactVector<TypedefDecl> local_typedefs;
   /// Block-local variable declarations.

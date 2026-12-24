@@ -134,6 +134,7 @@ Result<StmtPtr> Parser::ParseStmt() {
                     .init = std::move(pd->default_value),
                     .is_static = true,
                     .is_const = true,
+                    .is_localparam = true,
                     .loc = pd->loc,
                     .span = SourceSpan{.start = pd->loc, .end = pd->loc},
                 });
@@ -151,6 +152,12 @@ Result<StmtPtr> Parser::ParseStmt() {
           }
           RecordError(ist.error());
           Synchronize(SyncScope::kStmtBlock);
+        } else {
+          for (ModuleItem& mi : tmp_items) {
+            if (auto* imp = std::get_if<ImportDecl>(&mi.node); imp != nullptr) {
+              blk.local_imports.push_back(std::move(*imp));
+            }
+          }
         }
         continue;
       }
@@ -223,6 +230,7 @@ Result<StmtPtr> Parser::ParseStmt() {
                 .init = std::move(pd->default_value),
                 .is_static = true,
                 .is_const = true,
+                .is_localparam = true,
                 .loc = pd->loc,
                 .span = SourceSpan{.start = pd->loc, .end = pd->loc},
             });
@@ -233,6 +241,11 @@ Result<StmtPtr> Parser::ParseStmt() {
       if (Check(TokenKind::kKwImport)) {
         std::vector<ModuleItem> tmp_items;
         SV_RETURN_IF_ERROR(ParseImportDecl(tmp_items));
+        for (ModuleItem& mi : tmp_items) {
+          if (auto* imp = std::get_if<ImportDecl>(&mi.node); imp != nullptr) {
+            fk.local_imports.push_back(std::move(*imp));
+          }
+        }
         continue;
       }
       if (Check(TokenKind::kKwTypedef)) {

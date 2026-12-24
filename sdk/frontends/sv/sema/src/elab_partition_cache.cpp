@@ -443,6 +443,12 @@ struct AstHasher {
           using T = std::decay_t<decltype(n)>;
           if constexpr (std::is_same_v<T, BlockStmt>) {
             MixStr(seed, n.label);
+            MixU64(seed, n.local_imports.size());
+            for (const ImportDecl& imp : n.local_imports) {
+              MixStr(seed, imp.package_name);
+              MixStr(seed, imp.symbol_name);
+              NotePackage(imp.package_name);
+            }
             MixU64(seed, n.local_vars.size());
             for (const VarDecl& v : n.local_vars) {
               HashVarDecl(v);
@@ -503,6 +509,15 @@ struct AstHasher {
             HashStmt(n.body.get());
           } else if constexpr (std::is_same_v<T, ForkStmt>) {
             MixU64(seed, static_cast<uint64_t>(n.join_kind));
+            MixU64(seed, n.local_imports.size());
+            for (const ImportDecl& imp : n.local_imports) {
+              MixStr(seed, imp.package_name);
+              MixStr(seed, imp.symbol_name);
+              NotePackage(imp.package_name);
+            }
+            for (const VarDecl& v : n.locals) {
+              HashVarDecl(v);
+            }
             for (const StmtPtr& b : n.branches) {
               HashStmt(b.get());
             }
@@ -572,6 +587,7 @@ struct AstHasher {
     MixBool(seed, v.is_automatic);
     MixBool(seed, v.is_local);
     MixBool(seed, v.is_protected);
+    MixBool(seed, v.is_localparam);
     MixU64(seed, static_cast<uint64_t>(v.rand_qual));
     HashDataType(v.type);
     MixU64(seed, v.unpacked_dims.size());
@@ -597,6 +613,12 @@ struct AstHasher {
       MixStr(seed, a.name);
       HashDataType(a.type);
       HashExpr(a.default_value.get());
+    }
+    MixU64(seed, sub.local_imports.size());
+    for (const ImportDecl& imp : sub.local_imports) {
+      MixStr(seed, imp.package_name);
+      MixStr(seed, imp.symbol_name);
+      NotePackage(imp.package_name);
     }
     for (const VarDecl& lv : sub.local_vars) {
       HashVarDecl(lv);

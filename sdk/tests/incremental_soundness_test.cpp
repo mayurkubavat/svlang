@@ -487,6 +487,7 @@ using namespace sv::syntax;
       .is_const = v.is_const,
       .is_local = v.is_local,
       .is_protected = v.is_protected,
+      .is_localparam = v.is_localparam,
       .loc = v.loc,
       .span = v.span,
   };
@@ -560,6 +561,7 @@ using namespace sv::syntax;
   for (const SubprogramArg& a : sub.args) {
     out.args.push_back(CloneSubprogramArg(a));
   }
+  out.local_imports = sub.local_imports;
   out.local_typedefs.reserve(sub.local_typedefs.size());
   for (const TypedefDecl& td : sub.local_typedefs) {
     out.local_typedefs.push_back(CloneTypedefDecl(td));
@@ -590,6 +592,7 @@ using namespace sv::syntax;
         } else if constexpr (std::is_same_v<T, BlockStmt>) {
           BlockStmt out;
           out.label = n.label;
+          out.local_imports = n.local_imports;
           out.local_typedefs.reserve(n.local_typedefs.size());
           for (const auto& td : n.local_typedefs) {
             out.local_typedefs.push_back(
@@ -607,6 +610,7 @@ using namespace sv::syntax;
         } else if constexpr (std::is_same_v<T, ForkStmt>) {
           ForkStmt out;
           out.label = n.label;
+          out.local_imports = n.local_imports;
           out.join_kind = n.join_kind;
           out.locals.reserve(n.locals.size());
           for (const VarDecl& v : n.locals) {
