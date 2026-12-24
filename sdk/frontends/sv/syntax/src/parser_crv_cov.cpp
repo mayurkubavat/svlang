@@ -61,7 +61,12 @@ Status Parser::ParseConstraintBlockItems(std::vector<AstConstraintItem>& out) {
 }
 
 Result<std::string> Parser::ParseSolveVarRef() {
-  SV_ASSIGN_OR_RETURN(std::string ref, ExpectIdent("variable name in 'solve ... before'"));
+  std::string ref;
+  if ((Check(TokenKind::kKwThis) || Check(TokenKind::kKwSuper)) && Peek(1).Is(TokenKind::kDot)) {
+    ref = Advance().text;
+  } else {
+    SV_ASSIGN_OR_RETURN(ref, ExpectIdent("variable name in 'solve ... before'"));
+  }
   while (!AtEof()) {
     if (Match(TokenKind::kDot)) {
       SV_ASSIGN_OR_RETURN(std::string mem, ExpectMemberName());
@@ -73,8 +78,15 @@ Result<std::string> Parser::ParseSolveVarRef() {
       }
     } else if (Match(TokenKind::kLBracket)) {
       ref += '[';
-      SV_ASSIGN_OR_RETURN(ExprPtr idx, ParseExpr());
-      (void)idx;
+      do {
+        SV_ASSIGN_OR_RETURN(ExprPtr idx, ParseExpr());
+        (void)idx;
+        if (Match(TokenKind::kColon) || Match(TokenKind::kPlusColon) ||
+            Match(TokenKind::kMinusColon)) {
+          SV_ASSIGN_OR_RETURN(ExprPtr rhs, ParseExpr());
+          (void)rhs;
+        }
+      } while (Match(TokenKind::kComma));
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
       ref += ']';
     } else if (Match(TokenKind::kLParen)) {

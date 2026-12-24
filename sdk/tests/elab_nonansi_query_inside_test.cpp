@@ -2020,6 +2020,237 @@ endmodule
   ExpectParamI64(top, "PACKED_LIT", 0x4142);
 }
 
+void TestClassSpecManglingAndDiscovery() {
+  const char* src = R"sv(
+interface bus_if #(parameter int DATA_W = 8) ();
+  logic [DATA_W-1:0] data;
+endinterface
+
+package uvm_style_pkg;
+  class rsrc_box #(type T = int);
+    T val;
+  endclass
+
+  class cfg_db #(type T = int);
+    extern static function void set(T v);
+  endclass
+
+  function void cfg_db::set(T v);
+    rsrc_box #(T) box;
+    box = new();
+    box.val = v;
+  endfunction
+
+  class param_owner #(int W = 12);
+    cfg_db #(logic [W-1:0]) db_w;
+  endclass
+endpackage
+
+module top_class_specs #(parameter int MOD_W = 24) ();
+  import uvm_style_pkg::*;
+
+  bus_if #(32) u_if32 ();
+  bus_if #(MOD_W) u_ifw ();
+  param_owner #(12) u_owner;
+
+  initial begin
+    cfg_db #(struct packed { logic [7:0] a; logic [3:0] b; })::set('0);
+    cfg_db #(union soft packed { logic [15:0] hi; logic [7:0] lo; })::set('0);
+    cfg_db #(union tagged { void Invalid; logic [7:0] Valid; })::set('0);
+    cfg_db #(logic [3:0][7:0])::set('0);
+    cfg_db #(logic [MOD_W-1:0])::set('0);
+    cfg_db #(virtual bus_if #(32))::set(null);
+  end
+
+  generate
+    if (1) begin : g_if
+      initial cfg_db #(logic [19:0])::set('0);
+    end else begin : g_else
+      initial cfg_db #(logic [27:0])::set('0);
+    end
+    for (genvar gi = 0; gi < 2; gi = gi + 1) begin : g_for
+      initial cfg_db #(virtual bus_if #(MOD_W))::set(null);
+    end
+  endgenerate
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "class_spec_mangling.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_class_specs";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  if (!elab.has_value()) {
+    std::fprintf(stderr, "TestClassSpecManglingAndDiscovery failed: %s\n",
+                 elab.error().message.c_str());
+  }
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  auto has_type_spec = [&](std::string_view base, sv::syntax::BaseTypeKind kind, uint32_t width,
+                           std::string_view type_name = {}) -> bool {
+    for (const auto& [mangled, spec] : elab->class_specializations) {
+      (void)mangled;
+      if (spec.base_class_name != base || spec.args.size() != 1u || !spec.args[0].is_type) {
+        continue;
+      }
+      const auto& tv = spec.args[0].type_val;
+      if (tv.kind == kind && tv.width == width &&
+          (type_name.empty() || tv.type_name == type_name)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Inline struct packed (12 bits, NOT 1), union packed (16 bits), union tagged (1+8=9 bits).
+  EXPECT_TRUE(has_type_spec("cfg_db", sv::syntax::BaseTypeKind::kStructPacked, 12u));
+  EXPECT_TRUE(has_type_spec("rsrc_box", sv::syntax::BaseTypeKind::kStructPacked, 12u));
+  EXPECT_TRUE(!has_type_spec("cfg_db", sv::syntax::BaseTypeKind::kStructPacked, 1u));
+  EXPECT_TRUE(has_type_spec("cfg_db", sv::syntax::BaseTypeKind::kUnionPacked, 16u));
+  EXPECT_TRUE(has_type_spec("rsrc_box", sv::syntax::BaseTypeKind::kUnionPacked, 16u));
+  EXPECT_TRUE(has_type_spec("cfg_db", sv::syntax::BaseTypeKind::kUnionTagged, 9u));
+  EXPECT_TRUE(has_type_spec("rsrc_box", sv::syntax::BaseTypeKind::kUnionTagged, 9u));
+
+  // Multi-dim packed vector `logic [3:0][7:0]` -> 32 bits (NOT 4).
+  EXPECT_TRUE(has_type_spec("cfg_db", sv::syntax::BaseTypeKind::kLogic, 32u));
+  EXPECT_TRUE(has_type_spec("rsrc_box", sv::syntax::BaseTypeKind::kLogic, 32u));
+  EXPECT_TRUE(!has_type_spec("cfg_db", sv::syntax::BaseTypeKind::kLogic, 4u));
+
+  // Parameterized `logic [MOD_W-1:0]` (24 bits) and class param `logic [W-1:0]` (12 bits).
+  EXPECT_TRUE(has_type_spec("cfg_db", sv::syntax::BaseTypeKind::kLogic, 24u));
+  EXPECT_TRUE(has_type_spec("rsrc_box", sv::syntax::BaseTypeKind::kLogic, 24u));
+  EXPECT_TRUE(has_type_spec("cfg_db", sv::syntax::BaseTypeKind::kLogic, 12u));
+  EXPECT_TRUE(has_type_spec("rsrc_box", sv::syntax::BaseTypeKind::kLogic, 12u));
+  EXPECT_TRUE(!has_type_spec("cfg_db", sv::syntax::BaseTypeKind::kLogic, 1u));
+
+  // Generate if/else and generate for discovery (+ out-of-block method transitive `rsrc_box`).
+  EXPECT_TRUE(has_type_spec("cfg_db", sv::syntax::BaseTypeKind::kLogic, 20u));
+  EXPECT_TRUE(has_type_spec("rsrc_box", sv::syntax::BaseTypeKind::kLogic, 20u));
+  EXPECT_TRUE(has_type_spec("cfg_db", sv::syntax::BaseTypeKind::kLogic, 28u));
+  EXPECT_TRUE(has_type_spec("rsrc_box", sv::syntax::BaseTypeKind::kLogic, 28u));
+
+  // Parameterized virtual interface canonical names match `FormatVirtualInterfaceTypeName`.
+  EXPECT_TRUE(has_type_spec("cfg_db", sv::syntax::BaseTypeKind::kVirtualInterface, 64u,
+                            "bus_if#(.DATA_W=32)"));
+  EXPECT_TRUE(has_type_spec("rsrc_box", sv::syntax::BaseTypeKind::kVirtualInterface, 64u,
+                            "bus_if#(.DATA_W=32)"));
+  EXPECT_TRUE(has_type_spec("cfg_db", sv::syntax::BaseTypeKind::kVirtualInterface, 64u,
+                            "bus_if#(.DATA_W=24)"));
+  EXPECT_TRUE(has_type_spec("rsrc_box", sv::syntax::BaseTypeKind::kVirtualInterface, 64u,
+                            "bus_if#(.DATA_W=24)"));
+}
+
+void TestSolveBeforeThisSuperAndIndexedSelects() {
+  const char* src = R"sv(
+class base_item;
+  rand bit [7:0] x;
+endclass
+
+class sub_item extends base_item;
+  rand bit [7:0]  a [4];
+  rand bit [7:0]  b [4];
+  rand bit [7:0]  y;
+  rand bit [15:0] arr [2][4];
+  rand bit [3:0]  mat [2][2];
+  rand bit [15:0] vec;
+
+  constraint c_order {
+    foreach (arr[i, j]) {
+      solve this.a[j] before this.b[j];
+      solve super.x before this.y;
+    }
+    solve mat[0, 1] before vec[7:0], vec[0 +: 4], vec[15 -: 4];
+  }
+endclass
+
+module top_solve_refs;
+  sub_item item;
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  const sv::syntax::FeatureFlags flags{.enable_crv = true};
+  auto cu = sv::syntax::ParseSourceString(sm, "solve_this_super.sv", src, {}, flags, &diags);
+  if (!cu.has_value()) {
+    std::fprintf(stderr, "TestSolveBeforeThisSuperAndIndexedSelects parse error: %s\n",
+                 cu.error().message.c_str());
+  }
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  const sv::syntax::ClassDecl* sub_cls = nullptr;
+  for (const auto& item : cu->unit_items) {
+    if (const auto* cls = std::get_if<sv::syntax::ClassDecl>(&item.node);
+        cls != nullptr && cls->name == "sub_item") {
+      sub_cls = cls;
+      break;
+    }
+  }
+  EXPECT_TRUE(sub_cls != nullptr);
+  if (sub_cls != nullptr) {
+    EXPECT_TRUE(sub_cls->constraints.size() == 1u);
+    if (!sub_cls->constraints.empty()) {
+      const auto& citems = sub_cls->constraints[0].items;
+      EXPECT_TRUE(citems.size() == 2u);
+      if (citems.size() == 2u) {
+        const auto* fe = std::get_if<sv::syntax::AstForeachConstraint>(&citems[0].node);
+        EXPECT_TRUE(fe != nullptr);
+        if (fe != nullptr) {
+          EXPECT_TRUE(fe->iter_vars.size() == 2u);
+          EXPECT_TRUE(fe->body.size() == 2u);
+          if (fe->body.size() == 2u) {
+            const auto* s0 = std::get_if<sv::syntax::AstSolveOrder>(&fe->body[0].node);
+            const auto* s1 = std::get_if<sv::syntax::AstSolveOrder>(&fe->body[1].node);
+            EXPECT_TRUE(s0 != nullptr && s0->before.size() == 1u && s0->after.size() == 1u);
+            if (s0 != nullptr && s0->before.size() == 1u && s0->after.size() == 1u) {
+              EXPECT_TRUE(s0->before[0] == "this.a[]");
+              EXPECT_TRUE(s0->after[0] == "this.b[]");
+            }
+            EXPECT_TRUE(s1 != nullptr && s1->before.size() == 1u && s1->after.size() == 1u);
+            if (s1 != nullptr && s1->before.size() == 1u && s1->after.size() == 1u) {
+              EXPECT_TRUE(s1->before[0] == "super.x");
+              EXPECT_TRUE(s1->after[0] == "this.y");
+            }
+          }
+        }
+        const auto* s2 = std::get_if<sv::syntax::AstSolveOrder>(&citems[1].node);
+        EXPECT_TRUE(s2 != nullptr && s2->before.size() == 1u && s2->after.size() == 3u);
+        if (s2 != nullptr && s2->before.size() == 1u && s2->after.size() == 3u) {
+          EXPECT_TRUE(s2->before[0] == "mat[]");
+          EXPECT_TRUE(s2->after[0] == "vec[]");
+          EXPECT_TRUE(s2->after[1] == "vec[]");
+          EXPECT_TRUE(s2->after[2] == "vec[]");
+        }
+      }
+    }
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_solve_refs";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+}
+
 }  // namespace
 
 int main() {
@@ -2031,6 +2262,8 @@ int main() {
   TestMultiDimPackedSliceWidth();
   TestWireEnumAndPackedStructNetKind();
   TestLocalparamStringConcatFormatAndMethods();
+  TestClassSpecManglingAndDiscovery();
+  TestSolveBeforeThisSuperAndIndexedSelects();
   if (g_failures != 0) {
     std::fprintf(stderr, "elab_nonansi_query_inside_test: %d failure(s)\n", g_failures);
     return 1;
