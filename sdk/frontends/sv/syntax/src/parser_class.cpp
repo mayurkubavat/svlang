@@ -761,14 +761,14 @@ Status Parser::ParseClassParamArgs(std::vector<ClassParamArg>& out) {
   };
   auto parse_arg_value = [&](ClassParamArg& arg) -> Status {
     if (IsBuiltinTypeStart(Peek().kind) || Check(TokenKind::kKwVirtual) || is_scoped_param_type()) {
-      const size_t saved = pos_;
+      SpeculativeCheckpoint cp(*this);
       if (auto tv = ParseDataType();
           tv.has_value() && (Check(TokenKind::kComma) || Check(TokenKind::kRParen))) {
+        cp.Commit();
         arg.is_type = true;
         arg.type_val = std::make_unique<DataType>(std::move(*tv));
         return OkStatus();
       }
-      pos_ = saved;
     }
     SV_ASSIGN_OR_RETURN(arg.expr_val, ParseExpr());
     return OkStatus();

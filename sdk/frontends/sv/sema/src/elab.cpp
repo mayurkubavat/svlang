@@ -34,6 +34,26 @@ namespace {
 
 using ScopeEnv = detail::ElabScopeEnv;
 
+constexpr uint32_t kMaxNestedClassDepth = 32u;
+
+[[nodiscard]] std::optional<int64_t> RoundDoubleToI64Elab(double d) noexcept {
+  if (!std::isfinite(d)) {
+    return std::nullopt;
+  }
+  const double r = std::round(d);
+  constexpr double kMinI64 = -9223372036854775808.0;
+  constexpr double kMaxI64Exclusive = 9223372036854775808.0;
+  if (r < kMinI64 || r >= kMaxI64Exclusive) {
+    return std::nullopt;
+  }
+  return static_cast<int64_t>(std::llround(r));
+}
+
+[[nodiscard]] bool HasExplicitClassParamType(const DataType& dt) noexcept {
+  return !(dt.kind == BaseTypeKind::kLogic && dt.packed_dims.empty() && !dt.is_signed &&
+           !dt.explicit_unsigned);
+}
+
 [[nodiscard]] std::string UnquoteCliParamString(std::string_view raw) {
   if (raw.size() >= 2u && raw.front() == '"' && raw.back() == '"') {
     const std::string_view inner = raw.substr(1u, raw.size() - 2u);
@@ -131,7 +151,20 @@ class Elaborator {
     const size_t errs_before =
         (opts_.diagnostics != nullptr) ? opts_.diagnostics->ErrorCount() : 0u;
 
-    // 1. Seed built-in IEEE 1800 `std` and IEEE 1801 `UPF` packages, then index user packages,
+    // 1. Pre-index all class declarations (including nested classes and isolated `-sfcu` units)
+    //    so `ResolveType` inside packages, `$unit`, and modules can inspect class parameter lists.
+    CollectAllClasses(unit_.unit_items);
+    for (const std::vector<ModuleItem>& file_items : unit_.isolated_unit_items) {
+      CollectAllClasses(file_items);
+    }
+    for (const PackageDecl& pkg : unit_.packages) {
+      CollectAllClasses(pkg.items);
+    }
+    for (const ModuleDecl& mod : unit_.modules) {
+      CollectAllClasses(mod.items);
+    }
+
+    // 1a. Seed built-in IEEE 1800 `std` and IEEE 1801 `UPF` packages, then index user packages,
     // modules, and $unit.
     pkg_envs_.emplace("std", ScopeEnv{});
     const bool has_user_upf_pkg =
@@ -141,11 +174,8 @@ class Elaborator {
       packages_.emplace(upf_pkg.name, &upf_pkg);
       design.packages.emplace(upf_pkg.name, &upf_pkg);
       if (auto st = CollectPackageSymbols(upf_pkg); st.has_value()) {
-        if (const auto pit = pkg_envs_.find(upf_pkg.name); pit != pkg_envs_.end()) {
-          design.package_params.insert_or_assign(upf_pkg.name, pit->second.params);
-          design.package_param_types.insert_or_assign(upf_pkg.name, pit->second.param_types);
-          design.package_enums.insert_or_assign(upf_pkg.name, pit->second.enums);
-          design.package_typedefs.insert_or_assign(upf_pkg.name, pit->second.typedefs);
+        if (pkg_envs_.contains(upf_pkg.name)) {
+          exported_packages_.insert_or_assign(upf_pkg.name, false);
         }
       }
     }
@@ -157,17 +187,11 @@ class Elaborator {
           return std::unexpected(std::move(st).error());
         }
         RecordElabError(DiagnosticCode::kElabGeneral, st.error());
-      } else if (const auto pit = pkg_envs_.find(pkg.name); pit != pkg_envs_.end()) {
-        design.package_params.insert_or_assign(pkg.name, pit->second.params);
-        design.package_param_types.insert_or_assign(pkg.name, pit->second.param_types);
-        std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> pkg_aggs;
-        pkg_aggs.reserve(pit->second.aggregate_params.size());
-        for (const auto& [k, v] : pit->second.aggregate_params) {
-          pkg_aggs.emplace(k, std::make_shared<const AggregateConstValue>(v));
+      } else if (pkg_envs_.contains(pkg.name)) {
+        if (const auto iit = pkg_internal_envs_.find(pkg.name); iit != pkg_internal_envs_.end()) {
+          RecordClassOwnerEnvs(pkg.items, &iit->second);
         }
-        design.package_aggregate_params.insert_or_assign(pkg.name, std::move(pkg_aggs));
-        design.package_enums.insert_or_assign(pkg.name, pit->second.enums);
-        design.package_typedefs.insert_or_assign(pkg.name, pit->second.typedefs);
+        exported_packages_.insert_or_assign(pkg.name, true);
       }
     }
 
@@ -195,11 +219,11 @@ class Elaborator {
           }
           if (td->type.kind == BaseTypeKind::kEnum) {
             for (const auto& [ename, eval] : rt->enum_members) {
-              unit_scope_.enums.insert_or_assign(ename, eval);
+              unit_scope_.Enums().insert_or_assign(ename, eval);
               design.unit_enums.insert_or_assign(ename, eval);
             }
           }
-          unit_scope_.typedefs.insert_or_assign(td->name, std::move(*rt));
+          unit_scope_.Typedefs().insert_or_assign(td->name, std::move(*rt));
         }
       } else if (const auto* p = std::get_if<ParamDecl>(&item.node); p != nullptr) {
         if (p->default_value != nullptr || p->is_type_param) {
@@ -223,11 +247,7 @@ class Elaborator {
                           static_cast<uint32_t>(imp->package_name.size()));
         }
       } else if (const auto* cls = std::get_if<ClassDecl>(&item.node); cls != nullptr) {
-        design.unit_classes.emplace(cls->name, cls);
-        for (const CovergroupDecl& cg : cls->covergroups) {
-          SV_RETURN_IF_ERROR(
-              BindCovergroupTransitionBins(cg, unit_scope_, design.unit_bound_transition_bins));
-        }
+        SV_RETURN_IF_ERROR(RegisterUnitClassRec(*cls, "", unit_scope_, design));
       } else if (const auto* constr_decl = std::get_if<ConstraintDecl>(&item.node);
                  constr_decl != nullptr) {
         design.unit_constraints.push_back(constr_decl);
@@ -238,7 +258,7 @@ class Elaborator {
       } else if (const auto* sub = std::get_if<SubprogramDecl>(&item.node); sub != nullptr) {
         design.unit_subprograms.emplace(sub->name, sub);
         if (!sub->is_task) {
-          unit_scope_.functions.insert_or_assign(sub->name, sub);
+          unit_scope_.Functions().insert_or_assign(sub->name, sub);
         }
       } else if (const auto* dpi = std::get_if<DpiImportDecl>(&item.node); dpi != nullptr) {
         design.unit_dpi_decls.emplace(dpi->sv_name, dpi);
@@ -266,10 +286,10 @@ class Elaborator {
             }
             if (td->type.kind == BaseTypeKind::kEnum) {
               for (const auto& [ename, eval] : rt->enum_members) {
-                iso_env.enums.insert_or_assign(ename, eval);
+                iso_env.Enums().insert_or_assign(ename, eval);
               }
             }
-            iso_env.typedefs.insert_or_assign(td->name, std::move(*rt));
+            iso_env.Typedefs().insert_or_assign(td->name, std::move(*rt));
           }
         } else if (const auto* p = std::get_if<ParamDecl>(&item.node); p != nullptr) {
           if (p->default_value != nullptr || p->is_type_param) {
@@ -279,26 +299,45 @@ class Elaborator {
           }
         } else if (const auto* imp = std::get_if<ImportDecl>(&item.node); imp != nullptr) {
           (void)ApplyImport(*imp, iso_env);
+        } else if (const auto* cls = std::get_if<ClassDecl>(&item.node); cls != nullptr) {
+          SV_RETURN_IF_ERROR(RegisterUnitClassRec(*cls, "", iso_env, design));
         } else if (const auto* sub = std::get_if<SubprogramDecl>(&item.node); sub != nullptr) {
           if (!sub->is_task) {
-            iso_env.functions.insert_or_assign(sub->name, sub);
+            iso_env.Functions().insert_or_assign(sub->name, sub);
           }
         }
       }
       isolated_unit_scopes_.push_back(std::move(iso_env));
     }
+    for (size_t idx = 0; idx < unit_.isolated_unit_items.size(); ++idx) {
+      if (idx < isolated_unit_scopes_.size()) {
+        RecordClassOwnerEnvs(unit_.isolated_unit_items[idx], &isolated_unit_scopes_[idx]);
+      }
+    }
 
     auto make_unit_tables = [](const ScopeEnv& src) -> std::shared_ptr<const UnitScopeTables> {
       auto tbl = std::make_shared<UnitScopeTables>();
       tbl->params = src.params;
-      tbl->array_params = src.array_params;
-      tbl->aggregate_params.reserve(src.aggregate_params.size());
-      for (const auto& [k, v] : src.aggregate_params) {
-        tbl->aggregate_params.emplace(k, std::make_shared<const AggregateConstValue>(v));
+      if (const auto* r = src.RareOrNull(); r != nullptr) {
+        if (!r->array_params.empty()) {
+          tbl->array_params = r->array_params;
+        }
+        if (!r->aggregate_params.empty()) {
+          tbl->aggregate_params.reserve(r->aggregate_params.size());
+          for (const auto& [k, v] : r->aggregate_params) {
+            tbl->aggregate_params.emplace(k, std::make_shared<const AggregateConstValue>(v));
+          }
+        }
+        if (!r->param_types.empty()) {
+          tbl->param_types = r->param_types;
+        }
+        if (!r->typedefs.empty()) {
+          tbl->typedefs = r->typedefs;
+        }
+        if (!r->enums.empty()) {
+          tbl->enum_constants = r->enums;
+        }
       }
-      tbl->param_types = src.param_types;
-      tbl->typedefs = src.typedefs;
-      tbl->enum_constants = src.enums;
       return tbl;
     };
     unit_scope_tables_ = make_unit_tables(unit_scope_);
@@ -324,25 +363,20 @@ class Elaborator {
     }
     design.module_decls = modules_;
 
-    // Index all class declarations for IEEE 1800-2023 §6.20.3 restricted type parameter checks.
-    CollectAllClasses(unit_.unit_items);
+    // Bind package covergroups (classes were pre-indexed above).
     for (const PackageDecl& pkg : unit_.packages) {
-      CollectAllClasses(pkg.items);
-      const ScopeEnv& penv = pkg_envs_.contains(pkg.name) ? pkg_envs_.at(pkg.name) : unit_scope_;
+      const ScopeEnv& penv =
+          pkg_internal_envs_.contains(pkg.name)
+              ? pkg_internal_envs_.at(pkg.name)
+              : (pkg_envs_.contains(pkg.name) ? pkg_envs_.at(pkg.name) : unit_scope_);
       for (const ModuleItem& item : pkg.items) {
         if (const auto* cg = std::get_if<CovergroupDecl>(&item.node); cg != nullptr) {
           SV_RETURN_IF_ERROR(
               BindCovergroupTransitionBins(*cg, penv, design.unit_bound_transition_bins));
         } else if (const auto* cls = std::get_if<ClassDecl>(&item.node); cls != nullptr) {
-          for (const CovergroupDecl& cg_in_cls : cls->covergroups) {
-            SV_RETURN_IF_ERROR(
-                BindCovergroupTransitionBins(cg_in_cls, penv, design.unit_bound_transition_bins));
-          }
+          SV_RETURN_IF_ERROR(BindClassCovergroupsRec(*cls, penv, design));
         }
       }
-    }
-    for (const ModuleDecl& mod : unit_.modules) {
-      CollectAllClasses(mod.items);
     }
 
     const auto emit_conformance_err = [this](std::string msg, SourceLoc loc) -> Status {
@@ -370,9 +404,10 @@ class Elaborator {
 
     if (unit_.modules.empty()) {
       if (opts_.allow_no_modules && explicit_tops.empty()) {
-        detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, unit_scope_,
-                                                class_specializations_);
+        detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, pkg_internal_envs_, unit_scope_,
+                                                isolated_unit_scopes_, class_specializations_);
         design.class_specializations = std::move(class_specializations_);
+        ExportPackageSymbolsToDesign(design);
         if (opts_.diagnostics != nullptr && opts_.diagnostics->ErrorCount() > errs_before) {
           return std::unexpected(opts_.diagnostics->FirstError());
         }
@@ -673,8 +708,10 @@ class Elaborator {
 
     detail::DiscoverParameterizedVifClassSpecs(unit_, modules_, unit_scope_, pkg_envs_,
                                                class_specializations_);
-    detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, unit_scope_, class_specializations_);
+    detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, pkg_internal_envs_, unit_scope_,
+                                            isolated_unit_scopes_, class_specializations_);
     design.class_specializations = std::move(class_specializations_);
+    ExportPackageSymbolsToDesign(design);
     design.canonical_body_hits = body_cache_.Hits();
     design.canonical_body_misses = body_cache_.Misses();
     design.partition_cache_hits = partition_hits_;
@@ -749,8 +786,8 @@ class Elaborator {
     for (const ModuleItem& item : pkg.items) {
       if (const auto* sub = std::get_if<SubprogramDecl>(&item.node);
           sub != nullptr && !sub->is_task) {
-        internal_env.functions.insert_or_assign(sub->name, sub);
-        export_env.functions.insert_or_assign(sub->name, sub);
+        internal_env.Functions().insert_or_assign(sub->name, sub);
+        export_env.Functions().insert_or_assign(sub->name, sub);
       }
     }
     for (const ModuleItem& item : pkg.items) {
@@ -778,22 +815,21 @@ class Elaborator {
         if (const auto pit = internal_env.params.find(p->name); pit != internal_env.params.end()) {
           export_env.params.insert_or_assign(pit->first, pit->second);
         }
-        if (const auto ait = internal_env.array_params.find(p->name);
-            ait != internal_env.array_params.end()) {
-          export_env.array_params.insert_or_assign(ait->first, ait->second);
-        }
-        if (const auto agit = internal_env.aggregate_params.find(p->name);
-            agit != internal_env.aggregate_params.end()) {
-          export_env.aggregate_params.insert_or_assign(agit->first, agit->second);
-        }
-        if (const auto ptit = internal_env.param_types.find(p->name);
-            ptit != internal_env.param_types.end()) {
-          export_env.param_types.insert_or_assign(ptit->first, ptit->second);
-        }
-        if (p->is_type_param) {
-          if (const auto tit = internal_env.typedefs.find(p->name);
-              tit != internal_env.typedefs.end()) {
-            export_env.typedefs.insert_or_assign(tit->first, tit->second);
+        if (const auto* ir = internal_env.RareOrNull(); ir != nullptr) {
+          if (const auto ait = ir->array_params.find(p->name); ait != ir->array_params.end()) {
+            export_env.ArrayParams().insert_or_assign(ait->first, ait->second);
+          }
+          if (const auto agit = ir->aggregate_params.find(p->name);
+              agit != ir->aggregate_params.end()) {
+            export_env.AggregateParams().insert_or_assign(agit->first, agit->second);
+          }
+          if (const auto ptit = ir->param_types.find(p->name); ptit != ir->param_types.end()) {
+            export_env.ParamTypes().insert_or_assign(ptit->first, ptit->second);
+          }
+          if (p->is_type_param) {
+            if (const auto tit = ir->typedefs.find(p->name); tit != ir->typedefs.end()) {
+              export_env.Typedefs().insert_or_assign(tit->first, tit->second);
+            }
           }
         }
       } else if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {
@@ -809,16 +845,59 @@ class Elaborator {
         }
         if (td->type.kind == BaseTypeKind::kEnum) {
           for (const auto& [ename, eval] : rt.enum_members) {
-            internal_env.enums.insert_or_assign(ename, eval);
-            export_env.enums.insert_or_assign(ename, eval);
+            internal_env.Enums().insert_or_assign(ename, eval);
+            export_env.Enums().insert_or_assign(ename, eval);
           }
         }
-        internal_env.typedefs.insert_or_assign(td->name, rt);
-        export_env.typedefs.insert_or_assign(td->name, std::move(rt));
+        internal_env.Typedefs().insert_or_assign(td->name, rt);
+        export_env.Typedefs().insert_or_assign(td->name, std::move(rt));
       }
     }
+    pkg_internal_envs_.insert_or_assign(pkg.name, std::move(internal_env));
     pkg_envs_.insert_or_assign(pkg.name, std::move(export_env));
     return OkStatus();
+  }
+
+  void ExportPackageSymbolsToDesign(ElaboratedDesign& design) {
+    for (const auto& [pkg_name, export_aggregates] : exported_packages_) {
+      const auto pit = pkg_envs_.find(pkg_name);
+      if (pit == pkg_envs_.end()) {
+        continue;
+      }
+      ScopeEnv& penv = pit->second;
+      design.package_params.insert_or_assign(pkg_name, std::move(penv.params));
+
+      if (auto* pr = penv.MutableRareOrNull(); pr != nullptr) {
+        design.package_param_types.insert_or_assign(pkg_name, std::move(pr->param_types));
+        if (export_aggregates) {
+          std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> moved_aggs;
+          if (!pr->aggregate_params.empty()) {
+            moved_aggs.reserve(pr->aggregate_params.size());
+            while (!pr->aggregate_params.empty()) {
+              auto nh = pr->aggregate_params.extract(pr->aggregate_params.begin());
+              moved_aggs.emplace(std::move(nh.key()), std::make_shared<const AggregateConstValue>(
+                                                          std::move(nh.mapped())));
+            }
+          }
+          design.package_aggregate_params.insert_or_assign(pkg_name, std::move(moved_aggs));
+        }
+        design.package_enums.insert_or_assign(pkg_name, std::move(pr->enums));
+        design.package_typedefs.insert_or_assign(pkg_name, std::move(pr->typedefs));
+      } else {
+        design.package_param_types.insert_or_assign(
+            pkg_name, std::unordered_map<std::string, ResolvedType>{});
+        if (export_aggregates) {
+          design.package_aggregate_params.insert_or_assign(
+              pkg_name,
+              std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>{});
+        }
+        design.package_enums.insert_or_assign(pkg_name, std::unordered_map<std::string, Logic4>{});
+        design.package_typedefs.insert_or_assign(pkg_name,
+                                                 std::unordered_map<std::string, ResolvedType>{});
+      }
+      pkg_envs_.erase(pit);
+    }
+    exported_packages_.clear();
   }
 
   Status ApplyImport(const ImportDecl& imp, ScopeEnv& env) {
@@ -835,37 +914,58 @@ class Elaborator {
                                  .WithSuggestions(DidYouMean(imp.package_name, pkg_names)));
     }
     const ScopeEnv& src = it->second;
+    const auto* sr = src.RareOrNull();
     if (imp.symbol_name == "*") {
       for (const auto& [k, v] : src.params)
         env.params.insert_or_assign(k, v);
-      for (const auto& [k, v] : src.array_params)
-        env.array_params.insert_or_assign(k, v);
-      for (const auto& [k, v] : src.aggregate_params)
-        env.aggregate_params.insert_or_assign(k, v);
-      for (const auto& [k, v] : src.param_types)
-        env.param_types.insert_or_assign(k, v);
-      for (const auto& [k, v] : src.typedefs)
-        env.typedefs.insert_or_assign(k, v);
-      for (const auto& [k, v] : src.enums)
-        env.enums.insert_or_assign(k, v);
-      for (const auto& [k, v] : src.functions)
-        env.functions.insert_or_assign(k, v);
+      if (sr != nullptr) {
+        for (const auto& [k, v] : sr->array_params)
+          env.ArrayParams().insert_or_assign(k, v);
+        for (const auto& [k, v] : sr->aggregate_params)
+          env.AggregateParams().insert_or_assign(k, v);
+        for (const auto& [k, v] : sr->param_types)
+          env.ParamTypes().insert_or_assign(k, v);
+        for (const auto& [k, v] : sr->typedefs)
+          env.Typedefs().insert_or_assign(k, v);
+        for (const auto& [k, v] : sr->enums)
+          env.Enums().insert_or_assign(k, v);
+        for (const auto& [k, v] : sr->functions)
+          env.Functions().insert_or_assign(k, v);
+      }
     } else {
-      if (const auto pit = src.params.find(imp.symbol_name); pit != src.params.end())
-        env.params.insert_or_assign(pit->first, pit->second);
-      if (const auto ait = src.array_params.find(imp.symbol_name); ait != src.array_params.end())
-        env.array_params.insert_or_assign(ait->first, ait->second);
-      if (const auto agit = src.aggregate_params.find(imp.symbol_name);
-          agit != src.aggregate_params.end())
-        env.aggregate_params.insert_or_assign(agit->first, agit->second);
-      if (const auto ptit = src.param_types.find(imp.symbol_name); ptit != src.param_types.end())
-        env.param_types.insert_or_assign(ptit->first, ptit->second);
-      if (const auto tit = src.typedefs.find(imp.symbol_name); tit != src.typedefs.end())
-        env.typedefs.insert_or_assign(tit->first, tit->second);
-      if (const auto eit = src.enums.find(imp.symbol_name); eit != src.enums.end())
-        env.enums.insert_or_assign(eit->first, eit->second);
-      if (const auto fit = src.functions.find(imp.symbol_name); fit != src.functions.end())
-        env.functions.insert_or_assign(fit->first, fit->second);
+      if (!src.params.empty()) {
+        if (const auto pit = src.params.find(imp.symbol_name); pit != src.params.end())
+          env.params.insert_or_assign(pit->first, pit->second);
+      }
+      if (sr != nullptr) {
+        if (!sr->array_params.empty()) {
+          if (const auto ait = sr->array_params.find(imp.symbol_name);
+              ait != sr->array_params.end())
+            env.ArrayParams().insert_or_assign(ait->first, ait->second);
+        }
+        if (!sr->aggregate_params.empty()) {
+          if (const auto agit = sr->aggregate_params.find(imp.symbol_name);
+              agit != sr->aggregate_params.end())
+            env.AggregateParams().insert_or_assign(agit->first, agit->second);
+        }
+        if (!sr->param_types.empty()) {
+          if (const auto ptit = sr->param_types.find(imp.symbol_name);
+              ptit != sr->param_types.end())
+            env.ParamTypes().insert_or_assign(ptit->first, ptit->second);
+        }
+        if (!sr->typedefs.empty()) {
+          if (const auto tit = sr->typedefs.find(imp.symbol_name); tit != sr->typedefs.end())
+            env.Typedefs().insert_or_assign(tit->first, tit->second);
+        }
+        if (!sr->enums.empty()) {
+          if (const auto eit = sr->enums.find(imp.symbol_name); eit != sr->enums.end())
+            env.Enums().insert_or_assign(eit->first, eit->second);
+        }
+        if (!sr->functions.empty()) {
+          if (const auto fit = sr->functions.find(imp.symbol_name); fit != sr->functions.end())
+            env.Functions().insert_or_assign(fit->first, fit->second);
+        }
+      }
     }
     return OkStatus();
   }
@@ -1140,7 +1240,7 @@ class Elaborator {
         }
       } else if (const auto* sub = std::get_if<SubprogramDecl>(&item.node);
                  sub != nullptr && !sub->is_task) {
-        env.functions.insert_or_assign(sub->name, sub);
+        env.Functions().insert_or_assign(sub->name, sub);
       }
     }
 
@@ -1155,7 +1255,7 @@ class Elaborator {
               }
               RecordElabError(DiagnosticCode::kElabGeneral, vst.error());
             }
-            env.typedefs.insert_or_assign(p.name, tit->second);
+            env.Typedefs().insert_or_assign(p.name, tit->second);
             continue;
           }
         }
@@ -1168,7 +1268,7 @@ class Elaborator {
             RecordElabError(DiagnosticCode::kElabGeneral, vst.error());
           }
         }
-        env.typedefs.insert_or_assign(p.name, std::move(rt));
+        env.Typedefs().insert_or_assign(p.name, std::move(rt));
         continue;
       }
       if (aggregate_overrides != nullptr) {
@@ -1176,12 +1276,12 @@ class Elaborator {
             agit != aggregate_overrides->end() && agit->second != nullptr) {
           if (auto ert = ResolveType(p.type, env); ert.has_value()) {
             ert->unpacked_dims.clear();
-            env.param_types.insert_or_assign(p.name, std::move(*ert));
+            env.ParamTypes().insert_or_assign(p.name, std::move(*ert));
           }
-          env.aggregate_params.insert_or_assign(p.name, *agit->second);
+          env.AggregateParams().insert_or_assign(p.name, *agit->second);
           if (array_overrides != nullptr) {
             if (const auto aoit = array_overrides->find(p.name); aoit != array_overrides->end()) {
-              env.array_params.insert_or_assign(p.name, aoit->second);
+              env.ArrayParams().insert_or_assign(p.name, aoit->second);
             }
           }
           continue;
@@ -1191,9 +1291,9 @@ class Elaborator {
         if (const auto aoit = array_overrides->find(p.name); aoit != array_overrides->end()) {
           if (auto ert = ResolveType(p.type, env); ert.has_value()) {
             ert->unpacked_dims.clear();
-            env.param_types.insert_or_assign(p.name, std::move(*ert));
+            env.ParamTypes().insert_or_assign(p.name, std::move(*ert));
           }
-          env.array_params.insert_or_assign(p.name, aoit->second);
+          env.ArrayParams().insert_or_assign(p.name, aoit->second);
           continue;
         }
       }
@@ -1246,7 +1346,7 @@ class Elaborator {
       }
       if (port.type.kind == BaseTypeKind::kEnum) {
         for (const auto& [ename, eval] : rt->enum_members) {
-          env.enums.insert_or_assign(ename, eval);
+          env.Enums().insert_or_assign(ename, eval);
         }
       }
       std::vector<ResolvedUnpackedDim> udims;
@@ -1275,11 +1375,11 @@ class Elaborator {
           pdir = PortDir::kNone;
         }
       }
-      env.var_types.insert_or_assign(port.name, *rt);
+      env.VarTypes().insert_or_assign(port.name, *rt);
       if (!udims.empty()) {
-        env.var_unpacked_dims.insert_or_assign(port.name, udims);
-      } else {
-        env.var_unpacked_dims.erase(port.name);
+        env.VarUnpackedDims().insert_or_assign(port.name, udims);
+      } else if (auto* r = env.MutableRareOrNull(); r != nullptr && !r->var_unpacked_dims.empty()) {
+        r->var_unpacked_dims.erase(port.name);
       }
       resolved_ports[pidx] = ElaboratedSignal{
           .name = port.name,
@@ -1313,10 +1413,10 @@ class Elaborator {
               }
               if (td->type.kind == BaseTypeKind::kEnum) {
                 for (const auto& [ename, eval] : rt->enum_members) {
-                  env.enums.insert_or_assign(ename, eval);
+                  env.Enums().insert_or_assign(ename, eval);
                 }
               }
-              env.typedefs.insert_or_assign(td->name, std::move(*rt));
+              env.Typedefs().insert_or_assign(td->name, std::move(*rt));
               prebound_items.insert(&item);
             }
           }
@@ -1339,7 +1439,7 @@ class Elaborator {
                 }
                 RecordElabError(DiagnosticCode::kElabGeneral, vst.error());
               }
-              env.typedefs.insert_or_assign(bp->name, tit->second);
+              env.Typedefs().insert_or_assign(bp->name, tit->second);
               prebound_items.insert(&item);
               continue;
             }
@@ -1353,7 +1453,7 @@ class Elaborator {
                 RecordElabError(DiagnosticCode::kElabGeneral, vst.error());
               }
             }
-            env.typedefs.insert_or_assign(bp->name, std::move(*rt));
+            env.Typedefs().insert_or_assign(bp->name, std::move(*rt));
             prebound_items.insert(&item);
           }
           continue;
@@ -1363,13 +1463,13 @@ class Elaborator {
               agit != aggregate_overrides->end() && agit->second != nullptr) {
             if (auto ert = ResolveType(bp->type, env); ert.has_value()) {
               ert->unpacked_dims.clear();
-              env.param_types.insert_or_assign(bp->name, std::move(*ert));
+              env.ParamTypes().insert_or_assign(bp->name, std::move(*ert));
             }
-            env.aggregate_params.insert_or_assign(bp->name, *agit->second);
+            env.AggregateParams().insert_or_assign(bp->name, *agit->second);
             if (array_overrides != nullptr) {
               if (const auto aoit = array_overrides->find(bp->name);
                   aoit != array_overrides->end()) {
-                env.array_params.insert_or_assign(bp->name, aoit->second);
+                env.ArrayParams().insert_or_assign(bp->name, aoit->second);
               }
             }
             prebound_items.insert(&item);
@@ -1380,9 +1480,9 @@ class Elaborator {
           if (const auto aoit = array_overrides->find(bp->name); aoit != array_overrides->end()) {
             if (auto ert = ResolveType(bp->type, env); ert.has_value()) {
               ert->unpacked_dims.clear();
-              env.param_types.insert_or_assign(bp->name, std::move(*ert));
+              env.ParamTypes().insert_or_assign(bp->name, std::move(*ert));
             }
-            env.array_params.insert_or_assign(bp->name, aoit->second);
+            env.ArrayParams().insert_or_assign(bp->name, aoit->second);
             prebound_items.insert(&item);
             continue;
           }
@@ -1429,14 +1529,21 @@ class Elaborator {
     SV_RETURN_IF_ERROR(detail::NormalizeProgramAndCheckerBody(mod, out));
 
     out.params = std::move(env.params);
-    out.array_params = std::move(env.array_params);
-    out.aggregate_params.reserve(env.aggregate_params.size());
-    for (auto& [k, v] : env.aggregate_params) {
-      out.aggregate_params.emplace(k, std::make_shared<const AggregateConstValue>(std::move(v)));
+    if (auto* r = env.MutableRareOrNull(); r != nullptr) {
+      out.array_params = std::move(r->array_params);
+      if (!r->aggregate_params.empty()) {
+        out.aggregate_params.reserve(r->aggregate_params.size());
+        while (!r->aggregate_params.empty()) {
+          auto nh = r->aggregate_params.extract(r->aggregate_params.begin());
+          out.aggregate_params.emplace(
+              std::move(nh.key()),
+              std::make_shared<const AggregateConstValue>(std::move(nh.mapped())));
+        }
+      }
+      out.param_types = std::move(r->param_types);
+      out.typedefs = std::move(r->typedefs);
+      out.enum_constants = std::move(r->enums);
     }
-    out.param_types = std::move(env.param_types);
-    out.typedefs = std::move(env.typedefs);
-    out.enum_constants = std::move(env.enums);
     return out;
   }
 
@@ -1630,7 +1737,7 @@ class Elaborator {
                   if (const auto tit = body_type_overrides->find(node.name);
                       tit != body_type_overrides->end()) {
                     SV_RETURN_IF_ERROR(ValidateTypeParamRestriction(node, tit->second, node.loc));
-                    env.typedefs.insert_or_assign(node.name, tit->second);
+                    env.Typedefs().insert_or_assign(node.name, tit->second);
                     return OkStatus();
                   }
                 }
@@ -1639,13 +1746,13 @@ class Elaborator {
                       agit != body_aggregate_overrides->end() && agit->second != nullptr) {
                     if (auto ert = ResolveType(node.type, env); ert.has_value()) {
                       ert->unpacked_dims.clear();
-                      env.param_types.insert_or_assign(node.name, std::move(*ert));
+                      env.ParamTypes().insert_or_assign(node.name, std::move(*ert));
                     }
-                    env.aggregate_params.insert_or_assign(node.name, *agit->second);
+                    env.AggregateParams().insert_or_assign(node.name, *agit->second);
                     if (body_array_overrides != nullptr) {
                       if (const auto aoit = body_array_overrides->find(node.name);
                           aoit != body_array_overrides->end()) {
-                        env.array_params.insert_or_assign(node.name, aoit->second);
+                        env.ArrayParams().insert_or_assign(node.name, aoit->second);
                       }
                     }
                     return OkStatus();
@@ -1656,9 +1763,9 @@ class Elaborator {
                       aoit != body_array_overrides->end()) {
                     if (auto ert = ResolveType(node.type, env); ert.has_value()) {
                       ert->unpacked_dims.clear();
-                      env.param_types.insert_or_assign(node.name, std::move(*ert));
+                      env.ParamTypes().insert_or_assign(node.name, std::move(*ert));
                     }
-                    env.array_params.insert_or_assign(node.name, aoit->second);
+                    env.ArrayParams().insert_or_assign(node.name, aoit->second);
                     return OkStatus();
                   }
                 }
@@ -1686,16 +1793,16 @@ class Elaborator {
               }
               if (node.type.kind == BaseTypeKind::kEnum) {
                 for (const auto& [ename, eval] : rt.enum_members) {
-                  env.enums.insert_or_assign(ename, eval);
+                  env.Enums().insert_or_assign(ename, eval);
                 }
               }
-              env.typedefs.insert_or_assign(node.name, std::move(rt));
+              env.Typedefs().insert_or_assign(node.name, std::move(rt));
               return OkStatus();
             } else if constexpr (std::is_same_v<T, VarDecl>) {
               SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(node.type, env));
               if (node.type.kind == BaseTypeKind::kEnum) {
                 for (const auto& [ename, eval] : rt.enum_members) {
-                  env.enums.insert_or_assign(ename, eval);
+                  env.Enums().insert_or_assign(ename, eval);
                 }
               }
               std::vector<ResolvedUnpackedDim> udims;
@@ -1706,11 +1813,12 @@ class Elaborator {
               }
               const std::string sname =
                   gen_prefix.empty() ? node.name : (gen_prefix + "." + node.name);
-              env.var_types.insert_or_assign(node.name, rt);
+              env.VarTypes().insert_or_assign(node.name, rt);
               if (!udims.empty()) {
-                env.var_unpacked_dims.insert_or_assign(node.name, udims);
-              } else {
-                env.var_unpacked_dims.erase(node.name);
+                env.VarUnpackedDims().insert_or_assign(node.name, udims);
+              } else if (auto* r = env.MutableRareOrNull();
+                         r != nullptr && !r->var_unpacked_dims.empty()) {
+                r->var_unpacked_dims.erase(node.name);
               }
               out.signals.push_back(ElaboratedSignal{
                   .name = sname,
@@ -1775,8 +1883,10 @@ class Elaborator {
                 for (const auto& [k, v] : cur->params) {
                   ab.bind_params.try_emplace(k, v);
                 }
-                for (const auto& [k, v] : cur->param_types) {
-                  ab.bind_param_types.try_emplace(k, v);
+                if (const auto* r = cur->RareOrNull(); r != nullptr) {
+                  for (const auto& [k, v] : r->param_types) {
+                    ab.bind_param_types.try_emplace(k, v);
+                  }
                 }
               }
               out.active_binds.push_back(std::move(ab));
@@ -1837,30 +1947,20 @@ class Elaborator {
                                             ? sv::Format("genblk{}", gen_construct_num)
                                             : node.then_label;
                 const std::string sub = gen_prefix.empty() ? blk : (gen_prefix + "." + blk);
-                auto sub_ctx = std::make_shared<GenerateContext>();
-                sub_ctx->prefix = sub;
-                if (gen_ctx != nullptr) {
-                  sub_ctx->params = gen_ctx->params;
-                  sub_ctx->array_params = gen_ctx->array_params;
-                  sub_ctx->aggregate_params = gen_ctx->aggregate_params;
-                  sub_ctx->param_types = gen_ctx->param_types;
-                }
-                return ElaborateBodyItems(node.then_items, env, out, sub, sub_ctx);
+                auto sub_ctx = MakeChildGenerateContext(sub, gen_ctx);
+                ScopeEnv branch_env;
+                branch_env.parent = &env;
+                return ElaborateBodyItems(node.then_items, branch_env, out, sub, sub_ctx);
               }
               if (!node.else_items.empty()) {
                 const std::string blk = node.else_label.empty()
                                             ? sv::Format("genblk{}", gen_construct_num)
                                             : node.else_label;
                 const std::string sub = gen_prefix.empty() ? blk : (gen_prefix + "." + blk);
-                auto sub_ctx = std::make_shared<GenerateContext>();
-                sub_ctx->prefix = sub;
-                if (gen_ctx != nullptr) {
-                  sub_ctx->params = gen_ctx->params;
-                  sub_ctx->array_params = gen_ctx->array_params;
-                  sub_ctx->aggregate_params = gen_ctx->aggregate_params;
-                  sub_ctx->param_types = gen_ctx->param_types;
-                }
-                return ElaborateBodyItems(node.else_items, env, out, sub, sub_ctx);
+                auto sub_ctx = MakeChildGenerateContext(sub, gen_ctx);
+                ScopeEnv branch_env;
+                branch_env.parent = &env;
+                return ElaborateBodyItems(node.else_items, branch_env, out, sub, sub_ctx);
               }
               return OkStatus();
             } else if constexpr (std::is_same_v<T, GenerateForDecl>) {
@@ -1886,14 +1986,7 @@ class Elaborator {
                                             : sv::Format("{}[{}]", node.block_label, cur);
                 const std::string sub =
                     gen_prefix.empty() ? lbl : sv::Format("{}.{}", gen_prefix, lbl);
-                auto iter_gen_ctx = std::make_shared<GenerateContext>();
-                iter_gen_ctx->prefix = sub;
-                if (gen_ctx != nullptr) {
-                  iter_gen_ctx->params = gen_ctx->params;
-                  iter_gen_ctx->array_params = gen_ctx->array_params;
-                  iter_gen_ctx->aggregate_params = gen_ctx->aggregate_params;
-                  iter_gen_ctx->param_types = gen_ctx->param_types;
-                }
+                auto iter_gen_ctx = MakeChildGenerateContext(sub, gen_ctx, /*extra_params=*/1u);
                 iter_gen_ctx->params.insert_or_assign(node.var_name, genvar_val);
                 SV_RETURN_IF_ERROR(
                     ElaborateBodyItems(node.body_items, iter_env, out, sub, iter_gen_ctx));
@@ -2481,61 +2574,283 @@ class Elaborator {
           // interface port.
           rt.width = 64;
           rt.four_state = false;
-          if (!dt.class_param_args.empty()) {
-            ClassSpecialization spec;
-            spec.base_class_name = dt.type_name;
-            for (const ClassParamArg& arg : dt.class_param_args) {
-              ClassSpecArg sa;
-              sa.param_name = arg.param_name;
-              if (arg.is_type && arg.type_val != nullptr) {
-                sa.is_type = true;
-                SV_ASSIGN_OR_RETURN(sa.type_val, ResolveType(*arg.type_val, env));
-              } else if (arg.expr_val != nullptr) {
-                if (const auto* sl = std::get_if<StringLiteralExpr>(&arg.expr_val->node);
-                    sl != nullptr) {
-                  sa.is_string = true;
-                  sa.string_val = sl->value;
-                } else if (auto iv = EvalConstI64(*arg.expr_val, env); iv.has_value()) {
-                  sa.value_val = Logic4::FromI64(32, *iv, true);
-                } else if (const auto* id = std::get_if<IdentExpr>(&arg.expr_val->node);
-                           id != nullptr) {
-                  DataType named_dt;
-                  named_dt.kind = BaseTypeKind::kNamed;
-                  named_dt.type_name = id->name;
-                  named_dt.package_name = id->package_scope;
-                  sa.is_type = true;
-                  SV_ASSIGN_OR_RETURN(sa.type_val, ResolveType(named_dt, env));
+          auto [base_key, cls_decl] = FindClassDeclInElab(dt.type_name, dt.package_name);
+          const bool has_explicit_args = !dt.class_param_args.empty();
+          const bool has_param_class = (cls_decl != nullptr && !cls_decl->params.empty());
+          if (has_explicit_args || has_param_class) {
+            if (has_param_class) {
+              if (resolving_class_defaults_.insert(cls_decl).second) {
+                struct DefaultGuard {
+                  std::unordered_set<const ClassDecl*>& set;
+                  const ClassDecl* ptr;
+                  ~DefaultGuard() { set.erase(ptr); }
+                } dguard{resolving_class_defaults_, cls_decl};
+
+                std::vector<const ClassParamArg*> override_by_idx(cls_decl->params.size(), nullptr);
+                for (size_t i = 0; i < dt.class_param_args.size(); ++i) {
+                  const ClassParamArg& arg = dt.class_param_args[i];
+                  if (!arg.param_name.empty()) {
+                    for (size_t j = 0; j < cls_decl->params.size(); ++j) {
+                      if (cls_decl->params[j].name == arg.param_name) {
+                        if (arg.type_val != nullptr || arg.expr_val != nullptr) {
+                          override_by_idx[j] = &arg;
+                        }
+                        break;
+                      }
+                    }
+                  } else if (i < cls_decl->params.size()) {
+                    override_by_idx[i] = &arg;
+                  }
                 }
-              }
-              spec.args.push_back(std::move(sa));
-            }
-            if (const auto cit = all_classes_.find(dt.type_name); cit != all_classes_.end()) {
-              const ClassDecl* cls_decl = cit->second;
-              for (size_t ai = 0; ai < spec.args.size(); ++ai) {
-                const ClassSpecArg& sa = spec.args[ai];
-                if (!sa.is_type) {
-                  continue;
+
+                ScopeEnv cls_default_env;
+                if (const auto oit = all_class_owner_envs_.find(cls_decl);
+                    oit != all_class_owner_envs_.end() && oit->second != nullptr) {
+                  cls_default_env.parent = oit->second;
+                } else {
+                  cls_default_env.parent = &env;
                 }
-                const ParamDecl* matched_p = nullptr;
-                if (!sa.param_name.empty()) {
-                  for (const ParamDecl& cp : cls_decl->params) {
-                    if (cp.is_type_param && cp.name == sa.param_name) {
-                      matched_p = &cp;
+
+                auto eval_value_for_param =
+                    [&](const Expr& expr, const ParamDecl& pdecl, const ResolvedType& prt,
+                        const std::vector<ResolvedUnpackedDim>& pudims, const ScopeEnv& eval_env,
+                        ClassSpecArg& sa) -> bool {
+                  const bool has_explicit_type = HasExplicitClassParamType(pdecl.type);
+                  const bool is_unpacked_agg =
+                      !pudims.empty() || (!prt.is_packed && !prt.struct_fields.empty());
+
+                  if (const auto* sl = std::get_if<StringLiteralExpr>(&expr.node); sl != nullptr) {
+                    sa.is_string = true;
+                    sa.string_val = sl->value;
+                    return true;
+                  }
+                  if (is_unpacked_agg) {
+                    if (auto agg = detail::EvalElabAggregateConst(
+                            expr, eval_env, pkg_envs_, &prt, pudims.empty() ? nullptr : &pudims);
+                        agg.has_value()) {
+                      sa.is_aggregate = true;
+                      sa.aggregate_val =
+                          std::make_shared<const AggregateConstValue>(std::move(*agg));
+                      return true;
+                    }
+                    return false;
+                  }
+                  if (!has_explicit_type) {
+                    if (auto agg = detail::EvalElabAggregateConst(expr, eval_env, pkg_envs_);
+                        agg.has_value() && !agg->IsScalar()) {
+                      sa.is_aggregate = true;
+                      sa.aggregate_val =
+                          std::make_shared<const AggregateConstValue>(std::move(*agg));
+                      return true;
+                    }
+                  }
+                  Result<ConstValue> cv = [&]() -> Result<ConstValue> {
+                    if (const auto* pat = std::get_if<AssignPatternExpr>(&expr.node);
+                        pat != nullptr) {
+                      return detail::EvalElabAssignPattern(*pat, has_explicit_type ? &prt : nullptr,
+                                                           eval_env, pkg_envs_, expr.loc);
+                    }
+                    const std::optional<uint32_t> ctx_w =
+                        (has_explicit_type && prt.is_packed && prt.width > 0u)
+                            ? std::optional<uint32_t>{prt.width}
+                            : std::nullopt;
+                    return detail::EvalElabConst(expr, eval_env, pkg_envs_, ctx_w, std::nullopt);
+                  }();
+                  if (!cv.has_value()) {
+                    return false;
+                  }
+                  if (const auto* sv = std::get_if<std::string>(&(*cv)); sv != nullptr) {
+                    sa.is_string = true;
+                    sa.string_val = *sv;
+                    return true;
+                  }
+                  if (auto* lv = std::get_if<Logic4>(&(*cv)); lv != nullptr) {
+                    if (has_explicit_type && prt.is_packed && prt.width > 0u &&
+                        prt.kind != BaseTypeKind::kReal && prt.kind != BaseTypeKind::kString) {
+                      Logic4 sized =
+                          lv->Resize(prt.width, lv->IsSigned()).Resize(prt.width, prt.is_signed);
+                      if (!prt.four_state) {
+                        sized = sized.ToTwoState();
+                      }
+                      sa.value_val = std::move(sized);
+                    } else {
+                      sa.value_val = std::move(*lv);
+                    }
+                    return true;
+                  }
+                  if (const auto* dv = std::get_if<double>(&(*cv)); dv != nullptr) {
+                    if (const auto rounded = RoundDoubleToI64Elab(*dv); rounded.has_value()) {
+                      const uint32_t w = (has_explicit_type && prt.width > 0u) ? prt.width : 32u;
+                      const bool sg = has_explicit_type ? prt.is_signed : true;
+                      sa.value_val = Logic4::FromI64(w, *rounded, sg);
+                      return true;
+                    }
+                  }
+                  return false;
+                };
+
+                ClassSpecialization spec;
+                spec.base_class_name = base_key;
+                bool all_resolved = true;
+
+                for (size_t j = 0; j < cls_decl->params.size(); ++j) {
+                  const ParamDecl& pdecl = cls_decl->params[j];
+                  ClassSpecArg sa;
+                  ResolvedType prt;
+                  std::vector<ResolvedUnpackedDim> pudims;
+                  if (!pdecl.is_type_param) {
+                    if (auto r = ResolveType(pdecl.type, cls_default_env); r.has_value()) {
+                      prt = std::move(*r);
+                    } else if (auto r2 = ResolveType(pdecl.type, env); r2.has_value()) {
+                      prt = std::move(*r2);
+                    }
+                    if (!pdecl.unpacked_dims.empty()) {
+                      if (auto ur = detail::ResolveUnpackedDimsElab(pdecl.unpacked_dims,
+                                                                    cls_default_env, pkg_envs_);
+                          ur.has_value()) {
+                        pudims = std::move(*ur);
+                      }
+                    }
+                    if (!prt.unpacked_dims.empty()) {
+                      pudims.insert(pudims.end(), prt.unpacked_dims.begin(),
+                                    prt.unpacked_dims.end());
+                      prt.unpacked_dims.clear();
+                    }
+                  }
+
+                  if (const ClassParamArg* arg = override_by_idx[j]; arg != nullptr) {
+                    if (pdecl.is_type_param && arg->is_type && arg->type_val != nullptr) {
+                      sa.is_type = true;
+                      SV_ASSIGN_OR_RETURN(sa.type_val, ResolveType(*arg->type_val, env));
+                    } else if (!pdecl.is_type_param && arg->is_type) {
+                      all_resolved = false;
+                      break;
+                    } else if (arg->expr_val != nullptr) {
+                      if (pdecl.is_type_param) {
+                        if (const auto* id = std::get_if<IdentExpr>(&arg->expr_val->node);
+                            id != nullptr) {
+                          DataType named_dt;
+                          named_dt.kind = BaseTypeKind::kNamed;
+                          named_dt.type_name = id->name;
+                          named_dt.package_name = id->package_scope;
+                          sa.is_type = true;
+                          SV_ASSIGN_OR_RETURN(sa.type_val, ResolveType(named_dt, env));
+                        } else {
+                          all_resolved = false;
+                          break;
+                        }
+                      } else {
+                        // Value parameter: NEVER fall through to `sa.is_type = true`!
+                        if (!eval_value_for_param(*arg->expr_val, pdecl, prt, pudims, env, sa)) {
+                          all_resolved = false;
+                          break;
+                        }
+                      }
+                    }
+                  } else {
+                    if (pdecl.is_type_param) {
+                      if (!pdecl.has_default_type) {
+                        all_resolved = false;
+                        break;
+                      }
+                      auto def_rt = ResolveType(pdecl.type, cls_default_env);
+                      if (!def_rt.has_value()) {
+                        def_rt = ResolveType(pdecl.type, env);
+                      }
+                      if (!def_rt.has_value()) {
+                        all_resolved = false;
+                        break;
+                      }
+                      sa.is_type = true;
+                      sa.type_val = std::move(*def_rt);
+                    } else if (pdecl.default_value != nullptr) {
+                      if (!eval_value_for_param(*pdecl.default_value, pdecl, prt, pudims,
+                                                cls_default_env, sa)) {
+                        all_resolved = false;
+                        break;
+                      }
+                    } else {
+                      all_resolved = false;
                       break;
                     }
                   }
-                } else if (ai < cls_decl->params.size() && cls_decl->params[ai].is_type_param) {
-                  matched_p = &cls_decl->params[ai];
+
+                  if (pdecl.is_type_param && sa.is_type) {
+                    SV_RETURN_IF_ERROR(ValidateTypeParamRestriction(pdecl, sa.type_val, dt.loc));
+                  }
+
+                  if (pdecl.is_type_param || sa.is_type) {
+                    cls_default_env.Typedefs().insert_or_assign(pdecl.name, sa.type_val);
+                  } else if (sa.is_string) {
+                    cls_default_env.params.insert_or_assign(pdecl.name, sa.string_val);
+                  } else if (sa.is_aggregate && sa.aggregate_val != nullptr) {
+                    cls_default_env.AggregateParams().insert_or_assign(pdecl.name,
+                                                                       *sa.aggregate_val);
+                    cls_default_env.ParamTypes().insert_or_assign(pdecl.name, prt);
+                  } else {
+                    cls_default_env.params.insert_or_assign(pdecl.name, sa.value_val);
+                    if (HasExplicitClassParamType(pdecl.type)) {
+                      cls_default_env.ParamTypes().insert_or_assign(pdecl.name, prt);
+                    }
+                  }
+                  spec.args.push_back(std::move(sa));
                 }
-                if (matched_p != nullptr) {
-                  SV_RETURN_IF_ERROR(ValidateTypeParamRestriction(*matched_p, sa.type_val, dt.loc));
+
+                if (all_resolved) {
+                  const std::string mangled = FormatClassSpecMangledName(base_key, spec.args);
+                  spec.mangled_name = mangled;
+                  rt.type_name = mangled;
+                  class_specializations_.emplace(mangled, std::move(spec));
                 }
               }
+            } else if (has_explicit_args) {
+              ClassSpecialization spec;
+              spec.base_class_name = dt.type_name;
+              for (const ClassParamArg& arg : dt.class_param_args) {
+                ClassSpecArg sa;
+                sa.param_name = arg.param_name;
+                if (arg.is_type && arg.type_val != nullptr) {
+                  sa.is_type = true;
+                  SV_ASSIGN_OR_RETURN(sa.type_val, ResolveType(*arg.type_val, env));
+                } else if (arg.expr_val != nullptr) {
+                  if (const auto* sl = std::get_if<StringLiteralExpr>(&arg.expr_val->node);
+                      sl != nullptr) {
+                    sa.is_string = true;
+                    sa.string_val = sl->value;
+                  } else if (auto agg =
+                                 detail::EvalElabAggregateConst(*arg.expr_val, env, pkg_envs_);
+                             agg.has_value() && !agg->IsScalar()) {
+                    sa.is_aggregate = true;
+                    sa.aggregate_val = std::make_shared<const AggregateConstValue>(std::move(*agg));
+                  } else if (auto cv = detail::EvalElabConst(*arg.expr_val, env, pkg_envs_);
+                             cv.has_value()) {
+                    if (const auto* sv = std::get_if<std::string>(&(*cv)); sv != nullptr) {
+                      sa.is_string = true;
+                      sa.string_val = *sv;
+                    } else if (const auto* lv = std::get_if<Logic4>(&(*cv)); lv != nullptr) {
+                      sa.value_val = *lv;
+                    } else if (const auto* dv = std::get_if<double>(&(*cv)); dv != nullptr) {
+                      if (const auto rounded = RoundDoubleToI64Elab(*dv); rounded.has_value()) {
+                        sa.value_val = Logic4::FromI64(32u, *rounded, true);
+                      }
+                    }
+                  } else if (const auto* id = std::get_if<IdentExpr>(&arg.expr_val->node);
+                             id != nullptr) {
+                    DataType named_dt;
+                    named_dt.kind = BaseTypeKind::kNamed;
+                    named_dt.type_name = id->name;
+                    named_dt.package_name = id->package_scope;
+                    sa.is_type = true;
+                    SV_ASSIGN_OR_RETURN(sa.type_val, ResolveType(named_dt, env));
+                  }
+                }
+                spec.args.push_back(std::move(sa));
+              }
+              const std::string mangled = FormatClassSpecMangledName(dt.type_name, spec.args);
+              spec.mangled_name = mangled;
+              rt.type_name = mangled;
+              class_specializations_.emplace(mangled, std::move(spec));
             }
-            const std::string mangled = FormatClassSpecMangledName(dt.type_name, spec.args);
-            spec.mangled_name = mangled;
-            rt.type_name = mangled;
-            class_specializations_.emplace(mangled, std::move(spec));
           }
         }
         break;
@@ -2601,13 +2916,27 @@ class Elaborator {
         [&](const auto& node) {
           using T = std::decay_t<decltype(node)>;
           if constexpr (std::is_same_v<T, BlockStmt>) {
+            if (node.local_typedefs.empty()) {
+              for (const VarDecl& lv : node.local_vars) {
+                if (!lv.type.class_param_args.empty()) {
+                  const auto resolved = ResolveType(lv.type, env);
+                  (void)resolved;
+                }
+              }
+              for (const StmtPtr& sub : node.stmts) {
+                if (sub != nullptr) {
+                  ScanStmtClassSpecs(*sub, env);
+                }
+              }
+              return;
+            }
             ScopeEnv local_env;
             local_env.parent = &env;
             for (const std::unique_ptr<TypedefDecl>& td : node.local_typedefs) {
               if (td != nullptr) {
                 if (auto rt = ResolveType(td->type, local_env); rt.has_value()) {
                   (void)ResolveTypedefUnpackedDims(*td, local_env, *rt);
-                  local_env.typedefs.insert_or_assign(td->name, std::move(*rt));
+                  local_env.Typedefs().insert_or_assign(td->name, std::move(*rt));
                 }
               }
             }
@@ -2717,11 +3046,108 @@ class Elaborator {
     return std::unexpected(err);
   }
 
-  void CollectClassDeclRec(const ClassDecl& cls) {
-    all_classes_.insert_or_assign(cls.name, &cls);
-    for (const ClassDecl& nested : cls.nested_classes) {
-      CollectClassDeclRec(nested);
+  Status RegisterUnitClassRec(const ClassDecl& cls, std::string_view prefix,
+                              const ScopeEnv& scope_env, ElaboratedDesign& design,
+                              uint32_t depth = 0u) {
+    if (depth > kMaxNestedClassDepth) {
+      return OkStatus();
     }
+    std::string qual;
+    if (prefix.empty()) {
+      if (unit_top_level_classes_.insert(cls.name).second) {
+        design.unit_classes.insert_or_assign(cls.name, &cls);
+      }
+    } else {
+      qual = std::string(prefix) + "::" + cls.name;
+      design.unit_classes.emplace(qual, &cls);
+      design.unit_classes.try_emplace(cls.name, &cls);
+    }
+    for (const CovergroupDecl& cg : cls.covergroups) {
+      SV_RETURN_IF_ERROR(
+          BindCovergroupTransitionBins(cg, scope_env, design.unit_bound_transition_bins));
+    }
+    const std::string_view next_prefix = prefix.empty() ? std::string_view(cls.name) : qual;
+    for (const ClassDecl& nested : cls.nested_classes) {
+      SV_RETURN_IF_ERROR(RegisterUnitClassRec(nested, next_prefix, scope_env, design, depth + 1u));
+    }
+    return OkStatus();
+  }
+
+  Status BindClassCovergroupsRec(const ClassDecl& cls, const ScopeEnv& scope_env,
+                                 ElaboratedDesign& design, uint32_t depth = 0u) {
+    if (depth > kMaxNestedClassDepth) {
+      return OkStatus();
+    }
+    for (const CovergroupDecl& cg_in_cls : cls.covergroups) {
+      SV_RETURN_IF_ERROR(
+          BindCovergroupTransitionBins(cg_in_cls, scope_env, design.unit_bound_transition_bins));
+    }
+    for (const ClassDecl& nested : cls.nested_classes) {
+      SV_RETURN_IF_ERROR(BindClassCovergroupsRec(nested, scope_env, design, depth + 1u));
+    }
+    return OkStatus();
+  }
+
+  void CollectClassDeclRec(const ClassDecl& cls, std::string_view prefix = {},
+                           uint32_t depth = 0u) {
+    if (depth > kMaxNestedClassDepth) {
+      return;
+    }
+    std::string qual;
+    if (prefix.empty()) {
+      if (all_top_level_classes_.insert(cls.name).second) {
+        all_classes_.insert_or_assign(cls.name, &cls);
+      }
+    } else {
+      qual = std::string(prefix) + "::" + cls.name;
+      all_classes_.insert_or_assign(qual, &cls);
+      all_classes_.try_emplace(cls.name, &cls);
+    }
+    const std::string_view next_prefix = prefix.empty() ? std::string_view(cls.name) : qual;
+    for (const ClassDecl& nested : cls.nested_classes) {
+      CollectClassDeclRec(nested, next_prefix, depth + 1u);
+    }
+  }
+
+  void RecordClassOwnerEnvRec(const ClassDecl& cls, const ScopeEnv* owner_env,
+                              uint32_t depth = 0u) {
+    if (depth > kMaxNestedClassDepth || owner_env == nullptr) {
+      return;
+    }
+    all_class_owner_envs_.insert_or_assign(&cls, owner_env);
+    for (const ClassDecl& nested : cls.nested_classes) {
+      RecordClassOwnerEnvRec(nested, owner_env, depth + 1u);
+    }
+  }
+
+  void RecordClassOwnerEnvs(const std::vector<ModuleItem>& items, const ScopeEnv* owner_env) {
+    if (owner_env == nullptr) {
+      return;
+    }
+    for (const ModuleItem& item : items) {
+      if (const auto* cls = std::get_if<ClassDecl>(&item.node); cls != nullptr) {
+        RecordClassOwnerEnvRec(*cls, owner_env);
+      } else if (const auto* gif = std::get_if<GenerateIfDecl>(&item.node); gif != nullptr) {
+        RecordClassOwnerEnvs(gif->then_items, owner_env);
+        RecordClassOwnerEnvs(gif->else_items, owner_env);
+      } else if (const auto* gfor = std::get_if<GenerateForDecl>(&item.node); gfor != nullptr) {
+        RecordClassOwnerEnvs(gfor->body_items, owner_env);
+      }
+    }
+  }
+
+  [[nodiscard]] std::pair<std::string, const ClassDecl*> FindClassDeclInElab(
+      std::string_view name, std::string_view qualifier) const {
+    if (!qualifier.empty()) {
+      std::string qual = std::string(qualifier) + "::" + std::string(name);
+      if (const auto it = all_classes_.find(qual); it != all_classes_.end()) {
+        return {std::move(qual), it->second};
+      }
+    }
+    if (const auto it = all_classes_.find(std::string(name)); it != all_classes_.end()) {
+      return {it->first, it->second};
+    }
+    return {std::string(name), nullptr};
   }
 
   void CollectAllClasses(const std::vector<ModuleItem>& items) {
@@ -4071,7 +4497,7 @@ class Elaborator {
           !rt->struct_fields.empty() || rt->packed_elem_width > 0u ||
           rt->kind == BaseTypeKind::kEnum || rt->kind == BaseTypeKind::kNamed ||
           !rt->unpacked_dims.empty()) {
-        env.param_types.insert_or_assign(param.name, *rt);
+        env.ParamTypes().insert_or_assign(param.name, *rt);
       }
       if (rt->is_packed && rt->width > 0u) {
         if (const auto* dv = std::get_if<double>(&cv); dv != nullptr) {
@@ -4341,6 +4767,32 @@ class Elaborator {
     return detail::EvalElabConst(e, env, pkg_envs_);
   }
 
+  [[nodiscard]] static std::shared_ptr<GenerateContext> MakeChildGenerateContext(
+      std::string prefix, const std::shared_ptr<GenerateContext>& parent, size_t extra_params = 0) {
+    auto child = std::make_shared<GenerateContext>();
+    child->prefix = std::move(prefix);
+    if (parent != nullptr) {
+      if (!parent->params.empty()) {
+        child->params.reserve(parent->params.size() + extra_params);
+        child->params.insert(parent->params.begin(), parent->params.end());
+      } else if (extra_params > 0) {
+        child->params.reserve(extra_params);
+      }
+      if (!parent->array_params.empty()) {
+        child->array_params = parent->array_params;
+      }
+      if (!parent->aggregate_params.empty()) {
+        child->aggregate_params = parent->aggregate_params;
+      }
+      if (!parent->param_types.empty()) {
+        child->param_types = parent->param_types;
+      }
+    } else if (extra_params > 0) {
+      child->params.reserve(extra_params);
+    }
+    return child;
+  }
+
   const CompilationUnit& unit_;
   const ElaborateOptions& opts_;
   ScopeEnv unit_scope_;
@@ -4349,9 +4801,15 @@ class Elaborator {
   std::vector<std::shared_ptr<const UnitScopeTables>> isolated_unit_tables_;
   std::unordered_map<std::string, const PackageDecl*> packages_;
   std::unordered_map<std::string, ScopeEnv> pkg_envs_;
+  std::unordered_map<std::string, ScopeEnv> pkg_internal_envs_;
+  std::unordered_map<std::string, bool> exported_packages_;
   std::unordered_map<std::string, const ModuleDecl*> modules_;
   std::unordered_map<std::string, const ModuleDecl*> modules_by_lib_;
   std::unordered_map<std::string, const ClassDecl*> all_classes_;
+  std::unordered_set<std::string> all_top_level_classes_;
+  std::unordered_set<std::string> unit_top_level_classes_;
+  std::unordered_map<const ClassDecl*, const ScopeEnv*> all_class_owner_envs_;
+  mutable std::unordered_set<const ClassDecl*> resolving_class_defaults_;
   const ConfigDecl* active_config_ = nullptr;
   std::vector<std::string> default_liblist_;
   std::vector<std::vector<std::string>> liblist_stack_;

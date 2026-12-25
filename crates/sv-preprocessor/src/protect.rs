@@ -593,10 +593,121 @@ pub fn decode_block_payload(encoding: ProtectEncoding, raw_block: &str) -> Resul
     }
 }
 
-/// Parses key/value directives from a `` `pragma protect ... `` argument line into `state`.
+/// Active IEEE 1735-2014 `` `pragma protect `` parsing state.
+///
+/// Per-envelope metadata ([`ActiveProtectEnvelope`]) exists strictly while
+/// parsing protect directives and is unrepresentable in [`ProtectState::Outside`].
+///
+/// - [`ProtectState::SourceAttrs`]: standalone source-encryptor attributes
+///   (e.g. `key_keyowner`, `data_method`, `encoding`, `begin`..`end`) before
+///   any encrypted block or `begin_protected` marker has been opened. Always
+///   cleared on `end`, `reset`, include-pop, or EOF without emitting an
+///   unclosed-envelope diagnostic.
+/// - [`ProtectState::InEnvelope`]: an opened encrypted envelope (`begin_protected`,
+///   `key_block`, `data_block`, or `digest_block`) that requires a matching
+///   `` `pragma protect end_protected `` before EOF, include-pop, or a new
+///   `begin_protected`.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ProtectParserState {
-    pub in_envelope: bool,
+pub(crate) enum ProtectState {
+    #[default]
+    Outside,
+    SourceAttrs(Box<ActiveProtectEnvelope>),
+    InEnvelope(Box<ActiveProtectEnvelope>),
+}
+
+impl ProtectState {
+    /// Returns `true` when outside any protect state.
+    pub fn is_outside(&self) -> bool {
+        matches!(self, Self::Outside)
+    }
+
+    /// Returns the source file index that opened the current protect state, if any.
+    pub fn file(&self) -> Option<u32> {
+        self.as_ref().map(|env| env.file)
+    }
+
+    /// Enters standalone source-encryptor attribute state anchored at `(file, start_offset)`.
+    pub fn enter_source_attrs(&mut self, file: u32, start_offset: u32) -> &mut ActiveProtectEnvelope {
+        *self = Self::SourceAttrs(Box::new(ActiveProtectEnvelope::new(file, start_offset)));
+        match self {
+            Self::SourceAttrs(env) => env,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Starts a fresh encrypted envelope anchored at `(file, start_offset)`.
+    pub fn enter_envelope(&mut self, file: u32, start_offset: u32) -> &mut ActiveProtectEnvelope {
+        *self = Self::InEnvelope(Box::new(ActiveProtectEnvelope::new(file, start_offset)));
+        match self {
+            Self::InEnvelope(env) => env,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Promotes accumulated [`ProtectState::SourceAttrs`] into [`ProtectState::InEnvelope`],
+    /// or opens a fresh [`ProtectState::InEnvelope`] when currently [`ProtectState::Outside`].
+    pub fn promote_or_enter_envelope(&mut self, file: u32, start_offset: u32) -> &mut ActiveProtectEnvelope {
+        match std::mem::take(self) {
+            Self::InEnvelope(env) | Self::SourceAttrs(env) => {
+                *self = Self::InEnvelope(env);
+            }
+            Self::Outside => {
+                *self = Self::InEnvelope(Box::new(ActiveProtectEnvelope::new(file, start_offset)));
+            }
+        }
+        match self {
+            Self::InEnvelope(env) => env,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Closes standalone [`ProtectState::SourceAttrs`] on `` `pragma protect end `` without
+    /// closing an opened [`ProtectState::InEnvelope`].
+    pub fn end_source_attrs(&mut self) {
+        if matches!(self, Self::SourceAttrs(_)) {
+            *self = Self::Outside;
+        }
+    }
+
+    /// Returns a shared reference to the active envelope metadata, if any.
+    pub fn as_ref(&self) -> Option<&ActiveProtectEnvelope> {
+        match self {
+            Self::SourceAttrs(env) | Self::InEnvelope(env) => Some(env),
+            Self::Outside => None,
+        }
+    }
+
+    /// Returns a mutable reference to the active envelope metadata, if any.
+    pub fn as_mut(&mut self) -> Option<&mut ActiveProtectEnvelope> {
+        match self {
+            Self::SourceAttrs(env) | Self::InEnvelope(env) => Some(env),
+            Self::Outside => None,
+        }
+    }
+
+    /// Transitions back to [`ProtectState::Outside`], returning any active metadata.
+    pub fn take(&mut self) -> Option<Box<ActiveProtectEnvelope>> {
+        match std::mem::take(self) {
+            Self::SourceAttrs(env) | Self::InEnvelope(env) => Some(env),
+            Self::Outside => None,
+        }
+    }
+
+    /// Transitions back to [`ProtectState::Outside`], returning the envelope only if an
+    /// encrypted envelope ([`ProtectState::InEnvelope`]) was left unclosed.
+    pub fn take_unclosed_envelope(&mut self) -> Option<Box<ActiveProtectEnvelope>> {
+        match std::mem::take(self) {
+            Self::InEnvelope(env) => Some(env),
+            Self::SourceAttrs(_) | Self::Outside => None,
+        }
+    }
+}
+
+/// Per-envelope metadata accumulated between `` `pragma protect begin_protected `` and
+/// `` `pragma protect end_protected `` (or within a source-encryptor attribute block).
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveProtectEnvelope {
+    pub file: u32,
     pub start_offset: u32,
     pub key_owner: Option<String>,
     pub key_name: Option<String>,
@@ -606,9 +717,29 @@ pub(crate) struct ProtectParserState {
     pub encoding_bytes: Option<usize>,
     pub rights: ProtectRights,
     pub encrypted_key_block: Option<Vec<u8>>,
+    /// `(global_reg_id, local_out_idx)` for the envelope registered by `data_block`,
+    /// updated on `` `pragma protect end_protected ``.
+    pub active_envelope_ids: Option<(u32, usize)>,
 }
 
-impl ProtectParserState {
+impl ActiveProtectEnvelope {
+    /// Creates a fresh envelope anchored at `(file, start_offset)` with default IEEE 1735 rights.
+    pub fn new(file: u32, start_offset: u32) -> Self {
+        Self {
+            file,
+            start_offset,
+            key_owner: None,
+            key_name: None,
+            key_method: None,
+            data_method: None,
+            encoding: ProtectEncoding::default(),
+            encoding_bytes: None,
+            rights: ProtectRights::default(),
+            encrypted_key_block: None,
+            active_envelope_ids: None,
+        }
+    }
+
     /// Builds a [`ProtectEnvelopeInfo`] snapshot from the active envelope state.
     pub fn to_envelope_info(&self, file: u32, end_offset: u32, decrypted: bool) -> ProtectEnvelopeInfo {
         ProtectEnvelopeInfo {

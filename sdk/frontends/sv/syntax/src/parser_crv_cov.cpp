@@ -150,28 +150,32 @@ Result<std::optional<AstDistConstraint>> Parser::TryParseParenDist(bool is_soft)
   if (!Check(TokenKind::kLParen)) {
     return std::optional<AstDistConstraint>{};
   }
-  const size_t saved = pos_;
+  SpeculativeCheckpoint outer_cp(*this);
   Advance();  // '('
   // Handle nested `((x dist { ... }))` first; roll back inner try if it is `((a + b) dist { ...
   // })`.
   if (Check(TokenKind::kLParen)) {
+    SpeculativeCheckpoint inner_cp(*this);
     auto nested = TryParseParenDist(is_soft);
     if (!nested.has_value()) {
+      inner_cp.Commit();
+      outer_cp.Commit();
       return std::unexpected(std::move(nested).error());
     }
     if (nested->has_value() && Match(TokenKind::kRParen)) {
+      inner_cp.Commit();
+      outer_cp.Commit();
       return nested;
     }
-    pos_ = saved + 1;
   }
   auto target = ParseExprPrec(1);
   if (target.has_value() && Check(TokenKind::kIdent) && Peek().text == "dist") {
+    outer_cp.Commit();
     Advance();  // 'dist'
     SV_ASSIGN_OR_RETURN(AstDistConstraint dc, ParseDistConstraintBody(std::move(*target), is_soft));
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')' after parenthesized 'dist'"));
     return std::optional<AstDistConstraint>{std::move(dc)};
   }
-  pos_ = saved;
   return std::optional<AstDistConstraint>{};
 }
 
@@ -813,13 +817,14 @@ Result<AstCrossDecl> Parser::ParseCrossDecl(std::string label, uint32_t& anon_co
       SV_RETURN_IF_ERROR(Expect(TokenKind::kAssign, "'='"));
       // Speculatively parse `binsof(...)` select expression; fall back to general
       // `cross_set_expression` (e.g. function call `my_func(1)`, ternary, queue expr, §19.6.1.2).
-      const size_t saved_pos = pos_;
+      SpeculativeCheckpoint cp(*this);
       if (auto sel = ParseCrossSelectOr();
           sel.has_value() && (Check(TokenKind::kSemicolon) || Check(TokenKind::kKwIff) ||
                               Check(TokenKind::kKwWith) || Check(TokenKind::kKwMatches))) {
+        cp.Commit();
         cbd.select = std::move(*sel);
       } else {
-        pos_ = saved_pos;
+        cp.Rollback();
         SV_ASSIGN_OR_RETURN(cbd.select_expr, ParseExpr());
       }
       while (Check(TokenKind::kKwWith) || Check(TokenKind::kKwMatches) ||

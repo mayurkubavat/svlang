@@ -8,8 +8,10 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -20,7 +22,46 @@ namespace sv::sema::detail {
 using namespace sv::syntax;
 using sv::syntax::NetKind;
 
+/// Transparent string hasher enabling zero-allocation `std::string_view` lookups in
+/// `std::unordered_map<std::string, ...>`.
+struct TransparentStringHash {
+  using is_transparent = void;
+
+  [[nodiscard]] size_t operator()(std::string_view sv) const noexcept {
+    return std::hash<std::string_view>{}(sv);
+  }
+  [[nodiscard]] size_t operator()(const std::string& s) const noexcept {
+    return std::hash<std::string_view>{}(s);
+  }
+  [[nodiscard]] size_t operator()(const char* s) const noexcept {
+    return std::hash<std::string_view>{}(s);
+  }
+};
+
+template <typename V>
+using ScopeMap = std::unordered_map<std::string, V, TransparentStringHash, std::equal_to<>>;
+
 struct ElabScopeEnv {
+  /// Lazily allocated cold symbol maps so lightweight child scopes (generate branches/loops,
+  /// canonical-body cache hits, constant function frames) stay compact and avoid constructing
+  /// 8 empty `std::unordered_map`s per scope.
+  ///
+  /// Exported symbol tables (`params`, `array_params`, `param_types`, `typedefs`, `enums`) keep
+  /// `std::unordered_map<std::string, V>` so moving them into `CanonicalInstanceBody` and
+  /// `ElaboratedDesign` is O(1) with zero rehashing or node reallocation. Internal-only maps
+  /// (`aggregate_params`, `var_types`, `var_unpacked_dims`, `functions`) use transparent
+  /// `std::string_view` hashing (`ScopeMap<V>`).
+  struct RareMaps {
+    std::unordered_map<std::string, std::vector<ConstValue>> array_params;
+    ScopeMap<AggregateConstValue> aggregate_params;
+    std::unordered_map<std::string, ResolvedType> param_types;
+    std::unordered_map<std::string, ResolvedType> typedefs;
+    ScopeMap<ResolvedType> var_types;
+    ScopeMap<std::vector<ResolvedUnpackedDim>> var_unpacked_dims;
+    std::unordered_map<std::string, Logic4> enums;
+    ScopeMap<const SubprogramDecl*> functions;
+  };
+
   /// Optional immutable enclosing scope (e.g. `$unit` or outer module/generate scope)
   /// inherited by pointer instead of deep-copying all symbol maps.
   const ElabScopeEnv* parent = nullptr;
@@ -29,14 +70,52 @@ struct ElabScopeEnv {
   std::optional<Timescale> timescale;
 
   std::unordered_map<std::string, ConstValue> params;
-  std::unordered_map<std::string, std::vector<ConstValue>> array_params;
-  std::unordered_map<std::string, AggregateConstValue> aggregate_params;
-  std::unordered_map<std::string, ResolvedType> param_types;
-  std::unordered_map<std::string, ResolvedType> typedefs;
-  std::unordered_map<std::string, ResolvedType> var_types;
-  std::unordered_map<std::string, std::vector<ResolvedUnpackedDim>> var_unpacked_dims;
-  std::unordered_map<std::string, Logic4> enums;
-  std::unordered_map<std::string, const SubprogramDecl*> functions;
+
+  ElabScopeEnv() = default;
+  explicit ElabScopeEnv(const ElabScopeEnv* parent_in) noexcept : parent(parent_in) {}
+  ElabScopeEnv(const ElabScopeEnv& other)
+      : parent(other.parent),
+        timescale(other.timescale),
+        params(other.params),
+        rare_(other.rare_ ? std::make_unique<RareMaps>(*other.rare_) : nullptr) {}
+  ElabScopeEnv& operator=(const ElabScopeEnv& other) {
+    if (this != &other) {
+      parent = other.parent;
+      timescale = other.timescale;
+      params = other.params;
+      rare_ = other.rare_ ? std::make_unique<RareMaps>(*other.rare_) : nullptr;
+    }
+    return *this;
+  }
+  ElabScopeEnv(ElabScopeEnv&&) noexcept = default;
+  ElabScopeEnv& operator=(ElabScopeEnv&&) noexcept = default;
+  ~ElabScopeEnv() = default;
+
+  [[nodiscard]] RareMaps& Rare() {
+    if (rare_ == nullptr) {
+      rare_ = std::make_unique<RareMaps>();
+    }
+    return *rare_;
+  }
+  [[nodiscard]] const RareMaps* RareOrNull() const noexcept { return rare_.get(); }
+  [[nodiscard]] RareMaps* MutableRareOrNull() noexcept { return rare_.get(); }
+
+  [[nodiscard]] std::unordered_map<std::string, std::vector<ConstValue>>& ArrayParams() {
+    return Rare().array_params;
+  }
+  [[nodiscard]] ScopeMap<AggregateConstValue>& AggregateParams() { return Rare().aggregate_params; }
+  [[nodiscard]] std::unordered_map<std::string, ResolvedType>& ParamTypes() {
+    return Rare().param_types;
+  }
+  [[nodiscard]] std::unordered_map<std::string, ResolvedType>& Typedefs() {
+    return Rare().typedefs;
+  }
+  [[nodiscard]] ScopeMap<ResolvedType>& VarTypes() { return Rare().var_types; }
+  [[nodiscard]] ScopeMap<std::vector<ResolvedUnpackedDim>>& VarUnpackedDims() {
+    return Rare().var_unpacked_dims;
+  }
+  [[nodiscard]] std::unordered_map<std::string, Logic4>& Enums() { return Rare().enums; }
+  [[nodiscard]] ScopeMap<const SubprogramDecl*>& Functions() { return Rare().functions; }
 
   [[nodiscard]] std::optional<Timescale> FindTimescale() const noexcept {
     for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
@@ -49,6 +128,9 @@ struct ElabScopeEnv {
 
   [[nodiscard]] const ConstValue* FindParam(const std::string& name) const noexcept {
     for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (cur->params.empty()) {
+        continue;
+      }
       if (const auto it = cur->params.find(name); it != cur->params.end()) {
         return &it->second;
       }
@@ -58,16 +140,24 @@ struct ElabScopeEnv {
   [[nodiscard]] const std::vector<ConstValue>* FindArrayParam(
       const std::string& name) const noexcept {
     for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
-      if (const auto it = cur->array_params.find(name); it != cur->array_params.end()) {
+      if (cur->rare_ == nullptr || cur->rare_->array_params.empty()) {
+        continue;
+      }
+      if (const auto it = cur->rare_->array_params.find(name);
+          it != cur->rare_->array_params.end()) {
         return &it->second;
       }
     }
     return nullptr;
   }
   [[nodiscard]] const AggregateConstValue* FindAggregateParam(
-      const std::string& name) const noexcept {
+      std::string_view name) const noexcept {
     for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
-      if (const auto it = cur->aggregate_params.find(name); it != cur->aggregate_params.end()) {
+      if (cur->rare_ == nullptr || cur->rare_->aggregate_params.empty()) {
+        continue;
+      }
+      if (const auto it = cur->rare_->aggregate_params.find(name);
+          it != cur->rare_->aggregate_params.end()) {
         return &it->second;
       }
     }
@@ -75,7 +165,10 @@ struct ElabScopeEnv {
   }
   [[nodiscard]] const ResolvedType* FindParamType(const std::string& name) const noexcept {
     for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
-      if (const auto it = cur->param_types.find(name); it != cur->param_types.end()) {
+      if (cur->rare_ == nullptr || cur->rare_->param_types.empty()) {
+        continue;
+      }
+      if (const auto it = cur->rare_->param_types.find(name); it != cur->rare_->param_types.end()) {
         return &it->second;
       }
     }
@@ -83,46 +176,70 @@ struct ElabScopeEnv {
   }
   [[nodiscard]] const ResolvedType* FindTypedef(const std::string& name) const noexcept {
     for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
-      if (const auto it = cur->typedefs.find(name); it != cur->typedefs.end()) {
+      if (cur->rare_ == nullptr || cur->rare_->typedefs.empty()) {
+        continue;
+      }
+      if (const auto it = cur->rare_->typedefs.find(name); it != cur->rare_->typedefs.end()) {
         return &it->second;
       }
     }
     return nullptr;
   }
-  [[nodiscard]] const ResolvedType* FindVarType(const std::string& name) const noexcept {
+  [[nodiscard]] const ResolvedType* FindVarType(std::string_view name) const noexcept {
     for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
-      if (const auto it = cur->var_types.find(name); it != cur->var_types.end()) {
+      if (cur->rare_ == nullptr || cur->rare_->var_types.empty()) {
+        continue;
+      }
+      if (const auto it = cur->rare_->var_types.find(name); it != cur->rare_->var_types.end()) {
         return &it->second;
       }
     }
     return nullptr;
   }
   [[nodiscard]] std::pair<const ResolvedType*, const std::vector<ResolvedUnpackedDim>*>
-  FindVarTypeAndUnpackedDims(const std::string& name) const noexcept {
+  FindVarTypeAndUnpackedDims(std::string_view name) const noexcept {
     for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
-      if (const auto it = cur->var_types.find(name); it != cur->var_types.end()) {
-        const auto uit = cur->var_unpacked_dims.find(name);
-        return {&it->second, (uit != cur->var_unpacked_dims.end()) ? &uit->second : nullptr};
+      if (cur->rare_ == nullptr || cur->rare_->var_types.empty()) {
+        continue;
+      }
+      if (const auto it = cur->rare_->var_types.find(name); it != cur->rare_->var_types.end()) {
+        const auto* udims = [&]() -> const std::vector<ResolvedUnpackedDim>* {
+          if (cur->rare_->var_unpacked_dims.empty()) {
+            return nullptr;
+          }
+          const auto uit = cur->rare_->var_unpacked_dims.find(name);
+          return (uit != cur->rare_->var_unpacked_dims.end()) ? &uit->second : nullptr;
+        }();
+        return {&it->second, udims};
       }
     }
     return {nullptr, nullptr};
   }
   [[nodiscard]] const Logic4* FindEnum(const std::string& name) const noexcept {
     for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
-      if (const auto it = cur->enums.find(name); it != cur->enums.end()) {
+      if (cur->rare_ == nullptr || cur->rare_->enums.empty()) {
+        continue;
+      }
+      if (const auto it = cur->rare_->enums.find(name); it != cur->rare_->enums.end()) {
         return &it->second;
       }
     }
     return nullptr;
   }
-  [[nodiscard]] const SubprogramDecl* FindFunction(const std::string& name) const noexcept {
+  [[nodiscard]] const SubprogramDecl* FindFunction(std::string_view name) const noexcept {
     for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
-      if (const auto it = cur->functions.find(name); it != cur->functions.end()) {
+      if (cur->rare_ == nullptr || cur->rare_->functions.empty()) {
+        continue;
+      }
+      if (const auto it = cur->rare_->functions.find(name); it != cur->rare_->functions.end()) {
         return it->second;
       }
     }
     return nullptr;
   }
+
+ private:
+  std::unique_ptr<RareMaps> rare_;
 };
 
 struct ConstTypeInfo {

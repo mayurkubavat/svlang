@@ -17,6 +17,8 @@ mod stmt;
 
 pub(crate) use async_reset::unwrap_single_if_stmt;
 
+use std::rc::Rc;
+
 use sv_semantic::fx::FxMap;
 use sv_semantic::{
     CVal, ElabItem, ExprArena, ExprBinder, ExprId, InstanceId, Int, Loc, LocalBinding, LocalId, RtlType, SymbolId,
@@ -41,6 +43,239 @@ pub(crate) enum ProcKind {
     AlwaysLatch,
     LegacyComb,
     Subroutine,
+    Initial,
+}
+
+impl ProcKind {
+    #[inline]
+    pub(crate) const fn is_comb(self) -> bool {
+        matches!(self, Self::AlwaysComb | Self::LegacyComb)
+    }
+
+    #[inline]
+    pub(crate) const fn is_ff(self) -> bool {
+        matches!(self, Self::Clocked)
+    }
+
+    #[inline]
+    pub(crate) const fn is_latch(self) -> bool {
+        matches!(self, Self::AlwaysLatch)
+    }
+
+    #[inline]
+    pub(crate) const fn is_initial(self) -> bool {
+        matches!(self, Self::Initial)
+    }
+
+    /// True when per-bit runtime write-enable expressions (`write_cond`) are needed
+    /// for transparent-latch synthesis (`always_latch` and legacy `always @*` / level-sensitive `always`).
+    #[inline]
+    pub(crate) const fn tracks_write_cond(self) -> bool {
+        matches!(self, Self::AlwaysLatch | Self::LegacyComb)
+    }
+}
+
+/// Compact bitset storing up to 128 bits inline without heap allocation,
+/// spilling to a packed `Vec<u64>` for wider signals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SmallBitSet {
+    len: u32,
+    storage: BitStorage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BitStorage {
+    Inline([u64; 2]),
+    Heap(Vec<u64>),
+}
+
+impl SmallBitSet {
+    pub fn new(num_bits: usize) -> Self {
+        let storage = if num_bits <= 128 {
+            BitStorage::Inline([0u64; 2])
+        } else {
+            BitStorage::Heap(vec![0u64; num_bits.div_ceil(64)])
+        };
+        Self { len: num_bits as u32, storage }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    fn words(&self) -> &[u64] {
+        match &self.storage {
+            BitStorage::Inline(arr) => arr,
+            BitStorage::Heap(v) => v,
+        }
+    }
+
+    #[inline]
+    fn words_mut(&mut self) -> &mut [u64] {
+        match &mut self.storage {
+            BitStorage::Inline(arr) => arr,
+            BitStorage::Heap(v) => v,
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, bit: usize) -> bool {
+        debug_assert!(bit < self.len());
+        ((self.words()[bit >> 6] >> (bit & 63)) & 1) != 0
+    }
+
+    /// Sets all bits in the half-open range `[lo..hi_excl)`.
+    pub fn set_range(&mut self, lo: usize, hi_excl: usize) {
+        let hi_excl = hi_excl.min(self.len());
+        if lo >= hi_excl {
+            return;
+        }
+        let first_w = lo >> 6;
+        let last_w = (hi_excl - 1) >> 6;
+        let lo_mask = !0u64 << (lo & 63);
+        let hi_rem = hi_excl & 63;
+        let hi_mask = if hi_rem == 0 { !0u64 } else { (1u64 << hi_rem) - 1 };
+        let words = self.words_mut();
+        if first_w == last_w {
+            words[first_w] |= lo_mask & hi_mask;
+        } else {
+            words[first_w] |= lo_mask;
+            for w in &mut words[first_w + 1..last_w] {
+                *w = !0u64;
+            }
+            words[last_w] |= hi_mask;
+        }
+    }
+
+    /// Returns `true` if every bit in the inclusive range `[lo..=hi_incl]` is set.
+    pub fn all_in_range(&self, lo: usize, hi_incl: usize) -> bool {
+        if lo > hi_incl {
+            return true;
+        }
+        debug_assert!(hi_incl < self.len());
+        if hi_incl >= self.len() {
+            return false;
+        }
+        let hi_excl = hi_incl + 1;
+        let first_w = lo >> 6;
+        let last_w = hi_incl >> 6;
+        let lo_mask = !0u64 << (lo & 63);
+        let hi_rem = hi_excl & 63;
+        let hi_mask = if hi_rem == 0 { !0u64 } else { (1u64 << hi_rem) - 1 };
+        let words = self.words();
+        if first_w == last_w {
+            let mask = lo_mask & hi_mask;
+            (words[first_w] & mask) == mask
+        } else {
+            if (words[first_w] & lo_mask) != lo_mask {
+                return false;
+            }
+            if words[first_w + 1..last_w].iter().any(|&w| w != !0u64) {
+                return false;
+            }
+            (words[last_w] & hi_mask) == hi_mask
+        }
+    }
+
+    /// Returns `true` if any bit set in `self` is unset in `other` (`(self & !other) != 0`).
+    pub fn has_bit_not_in(&self, other: &Self) -> bool {
+        debug_assert_eq!(self.len, other.len);
+        self.words().iter().zip(other.words()).any(|(&a, &b)| (a & !b) != 0)
+    }
+
+    pub fn union_with(&mut self, other: &Self) {
+        debug_assert_eq!(self.len, other.len);
+        for (dst, &src) in self.words_mut().iter_mut().zip(other.words()) {
+            *dst |= src;
+        }
+    }
+
+    pub fn union(a: &Self, b: &Self) -> Self {
+        let mut out = a.clone();
+        out.union_with(b);
+        out
+    }
+
+    pub fn intersect_with(&mut self, other: &Self) {
+        debug_assert_eq!(self.len, other.len);
+        for (dst, &src) in self.words_mut().iter_mut().zip(other.words()) {
+            *dst &= src;
+        }
+    }
+
+    pub fn intersect(a: &Self, b: &Self) -> Self {
+        let mut out = a.clone();
+        out.intersect_with(b);
+        out
+    }
+
+    /// Maximal contiguous inclusive `[lo, hi]` ranges of set bits.
+    pub fn contiguous_runs(&self) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        let n = self.len();
+        let words = self.words();
+        let mut i = 0usize;
+        while i < n {
+            let w_idx = i >> 6;
+            let bit_in_w = i & 63;
+            let shifted = words[w_idx] >> bit_in_w;
+            if shifted == 0 {
+                i = (w_idx + 1) << 6;
+                continue;
+            }
+            let start = i + shifted.trailing_zeros() as usize;
+            if start >= n {
+                break;
+            }
+            let mut end = start;
+            while end < n {
+                let ew_idx = end >> 6;
+                let ebit = end & 63;
+                let eshifted = words[ew_idx] >> ebit;
+                let ones = eshifted.trailing_ones() as usize;
+                let avail = (64 - ebit).min(n - end);
+                if ones < avail {
+                    end += ones;
+                    break;
+                }
+                end += avail;
+            }
+            out.push((start as u32, (end - 1) as u32));
+            i = end;
+        }
+        out
+    }
+
+    /// Maximal contiguous inclusive `[lo, hi]` ranges of set bits sharing the same `tag` bit.
+    pub fn contiguous_runs_with_tag(&self, tag: &Self) -> Vec<(u32, u32, bool)> {
+        debug_assert_eq!(self.len, tag.len);
+        let mut out = Vec::new();
+        let n = self.len();
+        let mut i = 0usize;
+        while i < n {
+            if !self.get(i) {
+                let w_idx = i >> 6;
+                let bit_in_w = i & 63;
+                let shifted = self.words()[w_idx] >> bit_in_w;
+                if shifted == 0 {
+                    i = (w_idx + 1) << 6;
+                } else {
+                    i += shifted.trailing_zeros() as usize;
+                }
+                continue;
+            }
+            let start = i;
+            let t = tag.get(i);
+            while i + 1 < n && self.get(i + 1) && tag.get(i + 1) == t {
+                i += 1;
+            }
+            out.push((start as u32, i as u32, t));
+            i += 1;
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -50,10 +285,11 @@ pub(crate) struct SlotWriteState {
     /// Staged next-state / combinational output value for this slot.
     pub next_val: ValueId,
     /// Per-bit flag: `true` if any statement in this block ever wrote bit `b`.
-    pub ever_written: Vec<bool>,
+    pub ever_written: SmallBitSet,
     /// Per-bit syntactic definite-assignment flag (for `always_comb` latch checking).
-    pub def_written: Vec<bool>,
-    /// Per-bit runtime write-enable condition (for `always_latch` enable extraction).
+    pub def_written: SmallBitSet,
+    /// Per-bit runtime write-enable condition (for `always_latch` / legacy comb enable extraction;
+    /// empty when `!env.kind.tracks_write_cond()`).
     pub write_cond: Vec<ValueId>,
     /// Source location of the first write to this slot in the block.
     pub first_loc: Loc,
@@ -63,13 +299,24 @@ pub(crate) struct SlotWriteState {
     pub has_nba: bool,
 }
 
-#[derive(Clone)]
-pub(crate) struct ProcCtx {
+/// Per-slot procedural write map with copy-on-write sharing across branches.
+pub(crate) type SlotWriteMap = FxMap<usize, Rc<SlotWriteState>>;
+
+/// Immutable per-block metadata shared across branch clones via `Rc`.
+#[derive(Clone, Debug)]
+pub(crate) struct ProcBlockEnv {
     pub inst_id: InstanceId,
     pub scope_prefix: String,
     pub gen_consts: Vec<(String, CVal)>,
     pub kind: ProcKind,
     pub active_clock: Option<ClockSpec>,
+    pub ret_local: Option<(LocalId, RtlType)>,
+    pub mem_writes_start: Vec<usize>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProcCtx {
+    pub env: Rc<ProcBlockEnv>,
     pub path_cond: ValueId,
     pub returned_cond: ValueId,
     pub break_cond: ValueId,
@@ -79,13 +326,10 @@ pub(crate) struct ProcCtx {
     pub local_decls: FxMap<String, LocalBinding>,
     pub local_typedefs: FxMap<String, RtlType>,
     pub local_typedef_bounds: FxMap<String, (i128, i128)>,
-    pub slot_writes: FxMap<usize, SlotWriteState>,
-    pub ret_local: Option<(LocalId, RtlType)>,
+    pub slot_writes: SlotWriteMap,
     pub def_gated: bool,
     pub unconditional_lids: Vec<LocalId>,
-    pub in_initial: bool,
     pub loop_depth: u32,
-    pub mem_writes_start: Vec<usize>,
 }
 
 impl ProcCtx {
@@ -102,11 +346,15 @@ impl ProcCtx {
         let zero = builder.alloc_const(CVal::new(1, false, 0), false, loc);
         let mem_writes_start = builder.memories.iter().map(|m| m.writes.len()).collect();
         Self {
-            inst_id,
-            scope_prefix,
-            gen_consts,
-            kind,
-            active_clock,
+            env: Rc::new(ProcBlockEnv {
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                kind,
+                active_clock,
+                ret_local: None,
+                mem_writes_start,
+            }),
             path_cond: one,
             returned_cond: zero,
             break_cond: zero,
@@ -117,12 +365,9 @@ impl ProcCtx {
             local_typedefs: FxMap::default(),
             local_typedef_bounds: FxMap::default(),
             slot_writes: FxMap::default(),
-            ret_local: None,
             def_gated: false,
             unconditional_lids: Vec::new(),
-            in_initial: false,
             loop_depth: 0,
-            mem_writes_start,
         }
     }
 
@@ -378,10 +623,10 @@ impl<'a> DesignLowerer<'a> {
         sidxs.sort_unstable();
         for sidx in sidxs {
             let sw = &ctx.slot_writes[&sidx];
-            let runs = contiguous_runs(&sw.ever_written);
+            let runs = sw.ever_written.contiguous_runs();
             for (lo, hi) in runs {
                 let slice_w = (hi - lo) + 1;
-                let any_incomplete = (lo..=hi).any(|b| !sw.def_written[b as usize]);
+                let any_incomplete = !sw.def_written.all_in_range(lo as usize, hi as usize);
                 if kind == ProcKind::AlwaysComb && any_incomplete {
                     let bits = if slice_w == self.slots[sidx].width {
                         String::new()
@@ -399,12 +644,12 @@ impl<'a> DesignLowerer<'a> {
                     );
                     continue;
                 }
-                if kind == ProcKind::AlwaysLatch || (kind == ProcKind::LegacyComb && any_incomplete) {
+                if kind.is_latch() || (kind == ProcKind::LegacyComb && any_incomplete) {
                     // Split by distinct per-bit `write_cond` so each transparent latch `State`
                     // has one exact enable without introducing a merged-enable `Q -> D` loop.
                     for (sub_lo, sub_hi, en) in split_runs_by_write_cond(lo, hi, &sw.write_cond) {
                         let sub_w = (sub_hi - sub_lo) + 1;
-                        let sub_incomplete = (sub_lo..=sub_hi).any(|b| !sw.def_written[b as usize]);
+                        let sub_incomplete = !sw.def_written.all_in_range(sub_lo as usize, sub_hi as usize);
                         let s_signed = sub_lo == 0 && sub_w == self.slots[sidx].width && self.slots[sidx].signed;
                         let s_four = self.slots[sidx].four_state;
                         if kind == ProcKind::LegacyComb && !sub_incomplete {
@@ -839,14 +1084,14 @@ impl<'a> DesignLowerer<'a> {
 
     fn finalize_clocked_states(
         &mut self,
-        sync_writes: &FxMap<usize, SlotWriteState>,
-        async_rst: Option<(ValueId, bool, ValueId, &FxMap<usize, SlotWriteState>)>,
+        sync_writes: &SlotWriteMap,
+        async_rst: Option<(ValueId, bool, ValueId, &SlotWriteMap)>,
         clk: ClockSpec,
     ) {
         let mut all_sidxs: Vec<usize> = sync_writes.keys().copied().collect();
         if let Some((_, _, _, rw)) = async_rst {
             for &k in rw.keys() {
-                if !all_sidxs.contains(&k) {
+                if !sync_writes.contains_key(&k) {
                     all_sidxs.push(k);
                 }
             }
@@ -855,7 +1100,7 @@ impl<'a> DesignLowerer<'a> {
 
         for sidx in all_sidxs {
             let w = self.slots[sidx].width as usize;
-            let mut combined_ever = vec![false; w];
+            let mut combined_ever = SmallBitSet::new(w);
             let mut loc = self.slots[sidx].loc;
             let mut any_blk = false;
             let mut any_nba = false;
@@ -865,9 +1110,7 @@ impl<'a> DesignLowerer<'a> {
                 any_blk |= sw.has_blocking;
                 any_nba |= sw.has_nba;
                 already_mixed_in_single_branch |= sw.has_blocking && sw.has_nba;
-                for (i, &b) in sw.ever_written.iter().enumerate() {
-                    combined_ever[i] |= b;
-                }
+                combined_ever.union_with(&sw.ever_written);
             }
             if let Some((_, _, _, rw_map)) = async_rst {
                 if let Some(rw) = rw_map.get(&sidx) {
@@ -877,9 +1120,7 @@ impl<'a> DesignLowerer<'a> {
                     any_blk |= rw.has_blocking;
                     any_nba |= rw.has_nba;
                     already_mixed_in_single_branch |= rw.has_blocking && rw.has_nba;
-                    for (i, &b) in rw.ever_written.iter().enumerate() {
-                        combined_ever[i] |= b;
-                    }
+                    combined_ever.union_with(&rw.ever_written);
                 }
             }
             if any_blk && any_nba && !already_mixed_in_single_branch {
@@ -893,13 +1134,13 @@ impl<'a> DesignLowerer<'a> {
             }
 
             // Split runs whenever async-reset presence changes across bits of the same variable!
-            let rst_mask: Vec<bool> = match async_rst {
+            let rst_mask: SmallBitSet = match async_rst {
                 Some((_, _, _, rw_map)) => {
-                    rw_map.get(&sidx).map(|rw| rw.ever_written.clone()).unwrap_or_else(|| vec![false; w])
+                    rw_map.get(&sidx).map(|rw| rw.ever_written.clone()).unwrap_or_else(|| SmallBitSet::new(w))
                 }
-                None => vec![false; w],
+                None => SmallBitSet::new(w),
             };
-            let runs = contiguous_runs_with_tag(&combined_ever, &rst_mask);
+            let runs = combined_ever.contiguous_runs_with_tag(&rst_mask);
             for (lo, hi, has_rst) in runs {
                 let slice_w = (hi - lo) + 1;
                 let s_signed = lo == 0 && slice_w == self.slots[sidx].width && self.slots[sidx].signed;
@@ -1000,8 +1241,14 @@ impl<'a> DesignLowerer<'a> {
     }
 
     pub(crate) fn make_proc_binder<'b>(&'b self, ctx: &'b ProcCtx, arena: &'b mut ExprArena) -> ExprBinder<'b> {
-        let mut binder =
-            ExprBinder::new(self.trees, self.design, ctx.inst_id, &ctx.scope_prefix, &ctx.gen_consts, arena);
+        let mut binder = ExprBinder::new(
+            self.trees,
+            self.design,
+            ctx.env.inst_id,
+            &ctx.env.scope_prefix,
+            &ctx.env.gen_consts,
+            arena,
+        );
         binder.locals = ctx.local_decls.clone();
         binder.local_typedefs = ctx.local_typedefs.clone();
         binder.local_typedef_bounds = ctx.local_typedef_bounds.clone();
@@ -1030,7 +1277,7 @@ impl<'a> DesignLowerer<'a> {
         let mut lowerer = ExprLowerer {
             arena,
             config,
-            active_clock: ctx.active_clock,
+            active_clock: ctx.env.active_clock,
             sym_slots: &sym_slots,
             slot_placeholders: &placeholders,
             cur_syms: &ctx.cur_syms,
@@ -1143,24 +1390,6 @@ pub(super) fn extract_decision_modifier_from_toks(toks: &[&str]) -> DecisionModi
     DecisionModifier::None
 }
 
-pub(super) fn contiguous_runs(mask: &[bool]) -> Vec<(u32, u32)> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < mask.len() {
-        if !mask[i] {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i + 1 < mask.len() && mask[i + 1] {
-            i += 1;
-        }
-        out.push((start as u32, i as u32));
-        i += 1;
-    }
-    out
-}
-
 /// Splits `[lo..=hi]` into maximal contiguous bit runs sharing the same `write_cond` node.
 fn split_runs_by_write_cond(lo: u32, hi: u32, write_cond: &[ValueId]) -> Vec<(u32, u32, ValueId)> {
     let mut out = Vec::new();
@@ -1177,25 +1406,6 @@ fn split_runs_by_write_cond(lo: u32, hi: u32, write_cond: &[ValueId]) -> Vec<(u3
     out
 }
 
-pub(super) fn contiguous_runs_with_tag(mask: &[bool], tag: &[bool]) -> Vec<(u32, u32, bool)> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < mask.len() {
-        if !mask[i] {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let t = tag[i];
-        while i + 1 < mask.len() && mask[i + 1] && tag[i + 1] == t {
-            i += 1;
-        }
-        out.push((start as u32, i as u32, t));
-        i += 1;
-    }
-    out
-}
-
 pub(crate) fn is_assign_op(op: &str) -> bool {
     matches!(op, "=" | "<=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "<<<=" | ">>>=")
 }
@@ -1204,4 +1414,50 @@ pub(crate) fn extract_stmt_label(t: &Tree, stmt: NodeId) -> Option<String> {
     t.child(stmt, SyntaxKind::StmtLabel)
         .map(|l| t.bare_text(l).trim_end_matches(':').trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SmallBitSet;
+
+    #[test]
+    fn small_bitset_inline_and_heap_boundaries() {
+        for &w in &[0usize, 1, 7, 63, 64, 65, 127, 128, 129, 256] {
+            let mut a = SmallBitSet::new(w);
+            assert_eq!(a.len(), w);
+            assert!(a.contiguous_runs().is_empty());
+            if w > 0 {
+                a.set_range(0, w);
+                assert_eq!(a.contiguous_runs(), vec![(0, (w - 1) as u32)]);
+                assert!(a.all_in_range(0, w - 1));
+            }
+        }
+
+        // Cross-word boundary runs (bits 62..=65 and 126..=131 in a 200-bit heap bitset).
+        let mut bs = SmallBitSet::new(200);
+        bs.set_range(62, 66);
+        bs.set_range(126, 132);
+        assert_eq!(bs.contiguous_runs(), vec![(62, 65), (126, 131)]);
+        assert!(bs.all_in_range(62, 65));
+        assert!(!bs.all_in_range(61, 65));
+        assert!(!bs.all_in_range(62, 66));
+        assert!(bs.all_in_range(126, 131));
+
+        let mut tag = SmallBitSet::new(200);
+        tag.set_range(64, 66);
+        tag.set_range(126, 129);
+        assert_eq!(
+            bs.contiguous_runs_with_tag(&tag),
+            vec![(62, 63, false), (64, 65, true), (126, 128, true), (129, 131, false)]
+        );
+
+        let mut b = SmallBitSet::new(200);
+        b.set_range(64, 130);
+        let u = SmallBitSet::union(&bs, &b);
+        assert_eq!(u.contiguous_runs(), vec![(62, 131)]);
+        let inter = SmallBitSet::intersect(&bs, &b);
+        assert_eq!(inter.contiguous_runs(), vec![(64, 65), (126, 129)]);
+        assert!(bs.has_bit_not_in(&b));
+        assert!(!inter.has_bit_not_in(&bs));
+    }
 }

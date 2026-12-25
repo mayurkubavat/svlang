@@ -158,8 +158,7 @@ Result<CompilationUnit> Parser::ParseCompilationUnitImpl(Timescale timescale) {
   cu.timescale = timescale;
   unit_timeunit_exp_.reset();
   unit_timeprecision_exp_.reset();
-  active_timeunit_exp_ = &unit_timeunit_exp_;
-  active_timeprecision_exp_ = &unit_timeprecision_exp_;
+  ScopedTimeScaleTarget unit_ts_guard(*this, &unit_timeunit_exp_, &unit_timeprecision_exp_);
 
   while (!AtEof()) {
     const size_t loop_pos = pos_;
@@ -554,13 +553,8 @@ Result<ModuleDecl> Parser::ParseModuleDecl() {
   mod.loc = kw.loc;
   std::optional<int32_t> mod_tu;
   std::optional<int32_t> mod_tp;
-  auto* const prev_tu = active_timeunit_exp_;
-  auto* const prev_tp = active_timeprecision_exp_;
-  active_timeunit_exp_ = &mod_tu;
-  active_timeprecision_exp_ = &mod_tp;
-  auto finalize_mod_ts = [&]() {
-    active_timeunit_exp_ = prev_tu;
-    active_timeprecision_exp_ = prev_tp;
+  ScopedTimeScaleTarget mod_ts_guard(*this, &mod_tu, &mod_tp);
+  auto apply_mod_ts = [&]() {
     const std::optional<Timescale> pp_ts = ActiveTimescale(start_tok_idx);
     const std::optional<int32_t> eff_u =
         mod_tu.has_value()
@@ -669,7 +663,7 @@ Result<ModuleDecl> Parser::ParseModuleDecl() {
           Expect(end_kw, mod.is_interface ? "'endinterface'"
                                           : (mod.is_program ? "'endprogram'" : "'endmodule'"));
       !est.has_value()) {
-    finalize_mod_ts();
+    apply_mod_ts();
     if (!Recovering()) {
       return std::unexpected(std::move(est).error());
     }
@@ -678,7 +672,7 @@ Result<ModuleDecl> Parser::ParseModuleDecl() {
     return mod;
   }
   ConsumeOptionalEndLabel();
-  finalize_mod_ts();
+  apply_mod_ts();
   mod.span = SpanFrom(start);
   return mod;
 }
@@ -1712,11 +1706,11 @@ Status Parser::ParseSpecifyBlock(std::vector<ModuleItem>& items) {
           const size_t val_end = pos_;
           if (!sp.is_pathpulse && val_end > val_start &&
               sp.value_text.find(':') == std::string::npos) {
+            SpeculativeCheckpoint cp(*this);
             pos_ = val_start;
             if (auto ev = ParseExpr(); ev.has_value() && pos_ == val_end) {
               sp.value_expr = std::move(*ev);
             }
-            pos_ = val_end;
           }
         }
         blk.specparams.push_back(std::move(sp));

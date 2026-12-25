@@ -868,3 +868,60 @@ endmodule
     s.tick_posedge("clk$v");
     assert_eq!((s.out_i("q$v"), s.out_i("q$u")), (0xB1, 0x00));
 }
+
+#[test]
+fn xmerge_single_arm_exhaustive_case_and_untouched_slot_consistency() {
+    // 1. 1-arm exhaustive 4-state `case` without `default` under `BranchXMode::XMerge`:
+    //    `sel = 1'bx` must yield `y === 4'bxxxx` (shared `Rc<SlotWriteState>` must not skip the XMerge mux).
+    let case_src = "\
+module single_arm_ex_case(
+    input  logic       sel,
+    output logic [3:0] y
+);
+    always_comb begin
+        case (sel)
+            1'b0, 1'b1: y = 4'hA;
+        endcase
+    end
+endmodule
+";
+    let cfg = LowerConfig { allow_four_state_ops: true, branch_x_mode: BranchXMode::XMerge, ..LowerConfig::default() };
+    let nl_case = lower_with(case_src, &cfg);
+    let dr_case =
+        lower_dual_rail(&nl_case, &DualRailConfig { branch_mode: BranchXMode::XMerge, preserve_two_state: true });
+    assert_pure_two_state(&dr_case);
+    assert_eq!(eval_comb_rails(&dr_case, &[("sel$v", 0), ("sel$u", 0)], "y"), (0xA, 0x0));
+    assert_eq!(eval_comb_rails(&dr_case, &[("sel$v", 1), ("sel$u", 0)], "y"), (0xA, 0x0));
+    assert_eq!(
+        eval_comb_rails(&dr_case, &[("sel$v", 0), ("sel$u", 1)], "y"),
+        (0x0, 0xF),
+        "1-arm exhaustive case under XMerge with sel=1'bx must yield 4'bxxxx"
+    );
+
+    // 2. Untouched pre-written slot alongside a conditional write under `BranchXMode::XMerge`:
+    //    `slot_writes` and `cur_syms` must stay consistent (`a === c`) when `cond = 1'bx`.
+    let if_src = "\
+module xmerge_slot_consistency(
+    input  logic       cond,
+    output logic [7:0] a,
+    output logic [7:0] b,
+    output logic [7:0] c
+);
+    always_comb begin
+        a = 8'h55;
+        b = 8'hAA;
+        if (cond) b = 8'h11;
+        c = a;
+    end
+endmodule
+";
+    let nl_if = lower_with(if_src, &cfg);
+    let dr_if = lower_dual_rail(&nl_if, &DualRailConfig { branch_mode: BranchXMode::XMerge, preserve_two_state: true });
+    assert_pure_two_state(&dr_if);
+    assert_eq!(eval_comb_rails(&dr_if, &[("cond$v", 0), ("cond$u", 0)], "a"), (0x55, 0x00));
+    assert_eq!(eval_comb_rails(&dr_if, &[("cond$v", 0), ("cond$u", 0)], "c"), (0x55, 0x00));
+    assert_eq!(eval_comb_rails(&dr_if, &[("cond$v", 1), ("cond$u", 0)], "b"), (0x11, 0x00));
+    let a_x = eval_comb_rails(&dr_if, &[("cond$v", 0), ("cond$u", 1)], "a");
+    let c_x = eval_comb_rails(&dr_if, &[("cond$v", 0), ("cond$u", 1)], "c");
+    assert_eq!(a_x, c_x, "a and c must stay consistent under XMerge when cond=1'bx");
+}

@@ -354,6 +354,8 @@ class VifSpecScanner {
         if (pd != nullptr && !pd->is_type_param) {
           if (a.is_string) {
             cls_env.params.insert_or_assign(pd->name, a.string_val);
+          } else if (a.is_aggregate && a.aggregate_val != nullptr) {
+            cls_env.AggregateParams().insert_or_assign(pd->name, *a.aggregate_val);
           } else {
             cls_env.params.insert_or_assign(pd->name, a.value_val);
           }
@@ -812,31 +814,33 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
             for (const auto& [k, v] : pit->second.params) {
               param_env.params.insert_or_assign(k, v);
             }
-            for (const auto& [k, v] : pit->second.param_types) {
-              param_env.param_types.insert_or_assign(k, v);
-            }
-            for (const auto& [k, v] : pit->second.typedefs) {
-              param_env.typedefs.insert_or_assign(k, v);
-            }
-            for (const auto& [k, v] : pit->second.enums) {
-              param_env.enums.insert_or_assign(k, v);
+            if (const auto* pr = pit->second.RareOrNull(); pr != nullptr) {
+              for (const auto& [k, v] : pr->param_types) {
+                param_env.ParamTypes().insert_or_assign(k, v);
+              }
+              for (const auto& [k, v] : pr->typedefs) {
+                param_env.Typedefs().insert_or_assign(k, v);
+              }
+              for (const auto& [k, v] : pr->enums) {
+                param_env.Enums().insert_or_assign(k, v);
+              }
             }
           } else {
             if (const auto it = pit->second.params.find(imp.symbol_name);
                 it != pit->second.params.end()) {
               param_env.params.insert_or_assign(it->first, it->second);
             }
-            if (const auto it = pit->second.param_types.find(imp.symbol_name);
-                it != pit->second.param_types.end()) {
-              param_env.param_types.insert_or_assign(it->first, it->second);
-            }
-            if (const auto it = pit->second.typedefs.find(imp.symbol_name);
-                it != pit->second.typedefs.end()) {
-              param_env.typedefs.insert_or_assign(it->first, it->second);
-            }
-            if (const auto it = pit->second.enums.find(imp.symbol_name);
-                it != pit->second.enums.end()) {
-              param_env.enums.insert_or_assign(it->first, it->second);
+            if (const auto* pr = pit->second.RareOrNull(); pr != nullptr) {
+              if (const auto it = pr->param_types.find(imp.symbol_name);
+                  it != pr->param_types.end()) {
+                param_env.ParamTypes().insert_or_assign(it->first, it->second);
+              }
+              if (const auto it = pr->typedefs.find(imp.symbol_name); it != pr->typedefs.end()) {
+                param_env.Typedefs().insert_or_assign(it->first, it->second);
+              }
+              if (const auto it = pr->enums.find(imp.symbol_name); it != pr->enums.end()) {
+                param_env.Enums().insert_or_assign(it->first, it->second);
+              }
             }
           }
         };
@@ -854,13 +858,13 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
           param_env.params.insert_or_assign(k, v);
         }
         for (const auto& [k, v] : us->param_types) {
-          param_env.param_types.insert_or_assign(k, v);
+          param_env.ParamTypes().insert_or_assign(k, v);
         }
         for (const auto& [k, v] : us->typedefs) {
-          param_env.typedefs.insert_or_assign(k, v);
+          param_env.Typedefs().insert_or_assign(k, v);
         }
         for (const auto& [k, v] : us->enum_constants) {
-          param_env.enums.insert_or_assign(k, v);
+          param_env.Enums().insert_or_assign(k, v);
         }
       };
       merge_imports(pb.enclosing_decl);
@@ -871,25 +875,25 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
         param_env.params.insert_or_assign(k, v);
       }
       for (const auto& [k, v] : pb.enclosing_param_types) {
-        param_env.param_types.insert_or_assign(k, v);
+        param_env.ParamTypes().insert_or_assign(k, v);
       }
       for (const auto& [k, v] : pb.enclosing_typedefs) {
-        param_env.typedefs.insert_or_assign(k, v);
+        param_env.Typedefs().insert_or_assign(k, v);
       }
       for (const auto& [k, v] : pb.enclosing_enums) {
-        param_env.enums.insert_or_assign(k, v);
+        param_env.Enums().insert_or_assign(k, v);
       }
       for (const auto& [k, v] : target->Params()) {
         param_env.params.insert_or_assign(k, v);
       }
       for (const auto& [k, v] : target->ParamTypes()) {
-        param_env.param_types.insert_or_assign(k, v);
+        param_env.ParamTypes().insert_or_assign(k, v);
       }
       for (const auto& [k, v] : target->Typedefs()) {
-        param_env.typedefs.insert_or_assign(k, v);
+        param_env.Typedefs().insert_or_assign(k, v);
       }
       for (const auto& [k, v] : target->EnumConstants()) {
-        param_env.enums.insert_or_assign(k, v);
+        param_env.Enums().insert_or_assign(k, v);
       }
 
       std::vector<const ParamDecl*> bound_params;

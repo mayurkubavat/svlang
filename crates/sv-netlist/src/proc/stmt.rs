@@ -9,9 +9,11 @@
 //! - Procedural `if` and `case` muxes register [`crate::BranchMux`] metadata with
 //!   their [`DecisionModifier`] (`unique`/`unique0`/`priority`) for 4-state X-propagation.
 
+use std::rc::Rc;
+
 use sv_semantic::expr::is_streaming_concat_node;
 use sv_semantic::fx::{FxMap, FxSet};
-use sv_semantic::{CVal, ExprArena, ExprKind, Int, Loc, LocalId, RtlType, SymbolId};
+use sv_semantic::{CVal, ExprArena, ExprKind, Int, Loc, LocalId, RtlType};
 use sv_syntax::{Child, NodeId, SyntaxKind, Tree};
 
 use crate::expr_lower::{make_oob_obj_val, mux_obj_val, prepare_streaming_unpack_rhs, ObjSlot, ObjVal};
@@ -21,7 +23,7 @@ use crate::lower::{own_first_tok, subtree_preorder, DesignLowerer};
 use super::async_reset::top_if_else_stmt;
 use super::{
     cval_x_only_mask, cval_z_mask, extract_decision_modifier, extract_decision_modifier_from_toks, extract_stmt_label,
-    is_assign_op, is_report_task_call, own_toks, ConstCasePat, ProcCtx, ProcKind, SlotWriteState,
+    is_assign_op, is_report_task_call, own_toks, ConstCasePat, ProcCtx, ProcKind, SlotWriteState, SmallBitSet,
 };
 
 impl<'a> DesignLowerer<'a> {
@@ -30,7 +32,7 @@ impl<'a> DesignLowerer<'a> {
             return;
         }
         let t = &self.trees[tree_idx];
-        if ctx.in_initial {
+        if ctx.env.kind.is_initial() {
             match t.kind(stmt) {
                 SyntaxKind::EmptyStmt | SyntaxKind::ImportDecl | SyntaxKind::EndLabel | SyntaxKind::Instantiation => {}
                 SyntaxKind::AssertStmt => self.exec_initial_assert(tree_idx, stmt, ctx),
@@ -84,10 +86,10 @@ impl<'a> DesignLowerer<'a> {
             SyntaxKind::ConcurrentAssert => {
                 let loc = self.stmt_loc(tree_idx, stmt, ctx);
                 let reach = ctx.effective_reach(&mut self.builder, loc);
-                if ctx.kind == ProcKind::Subroutine {
+                if ctx.env.kind == ProcKind::Subroutine {
                     self.builder.err(loc, "concurrent assertion inside a function is illegal");
                 } else if !self.call_stack.is_empty() || ctx.loop_depth > 0 {
-                    let mut gen_consts = ctx.gen_consts.clone();
+                    let mut gen_consts = ctx.env.gen_consts.clone();
                     let mut local_decls = ctx.local_decls.clone();
                     for (lname, lbind) in &mut local_decls {
                         if lbind.cval.is_none() {
@@ -108,8 +110,8 @@ impl<'a> DesignLowerer<'a> {
                     self.proc_unrolled_asserts.push(crate::lower::UnrolledProcAssert {
                         tree_idx,
                         node: stmt,
-                        inst_id: ctx.inst_id,
-                        scope_prefix: ctx.scope_prefix.clone(),
+                        inst_id: ctx.env.inst_id,
+                        scope_prefix: ctx.env.scope_prefix.clone(),
                         gen_consts,
                         local_decls,
                         local_typedefs: ctx.local_typedefs.clone(),
@@ -120,7 +122,7 @@ impl<'a> DesignLowerer<'a> {
                     });
                 } else {
                     // An attempt starts only when the flow reaches the assertion (§16.14.6).
-                    self.proc_assert_enables.push((ctx.inst_id, ctx.scope_prefix.clone(), loc, reach));
+                    self.proc_assert_enables.push((ctx.env.inst_id, ctx.env.scope_prefix.clone(), loc, reach));
                 }
             }
             SyntaxKind::SeqBlock => {
@@ -222,7 +224,7 @@ impl<'a> DesignLowerer<'a> {
                 return;
             }
         }
-        if ctx.in_initial {
+        if ctx.env.kind.is_initial() {
             self.builder.unsup(loc, "non-constant 'if' condition inside initial block is not supported");
             return;
         }
@@ -232,25 +234,22 @@ impl<'a> DesignLowerer<'a> {
         let not_cond = self.builder.alloc_not1(cond_val, loc);
         let else_path = self.builder.alloc_and1(reach, not_cond, loc);
 
+        let saved_path_cond = ctx.path_cond;
         let mut then_ctx = ctx.clone();
         then_ctx.path_cond = then_path;
         self.exec_stmt(tree_idx, then_stmt, &mut then_ctx);
 
-        let mut else_ctx = ctx.clone();
-        else_ctx.path_cond = else_path;
+        ctx.path_cond = else_path;
         if let Some(es) = else_stmt {
             if else_is_chained_if {
-                self.exec_if_stmt_with_mod(tree_idx, es, modifier, &mut else_ctx);
+                self.exec_if_stmt_with_mod(tree_idx, es, modifier, ctx);
             } else {
-                self.exec_stmt(tree_idx, es, &mut else_ctx);
+                self.exec_stmt(tree_idx, es, ctx);
             }
         }
 
-        let saved_path_cond = ctx.path_cond;
-        let mut merged =
-            self.merge_branch_ctxs(cond_val, then_ctx, else_ctx, else_stmt.is_some(), BranchOrigin::If, modifier, loc);
-        merged.path_cond = saved_path_cond;
-        *ctx = merged;
+        self.merge_branch_ctxs_into(cond_val, then_ctx, ctx, else_stmt.is_some(), BranchOrigin::If, modifier, loc);
+        ctx.path_cond = saved_path_cond;
     }
 
     fn exec_case_stmt(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx) {
@@ -320,7 +319,7 @@ impl<'a> DesignLowerer<'a> {
         };
         let sel_ty = sel_arena.get(sel_eid).ty.clone();
         let sel_cval = sel_arena.get(sel_eid).cval.clone();
-        if ctx.in_initial && sel_cval.as_ref().is_none_or(|c| !c.known()) {
+        if ctx.env.kind.is_initial() && sel_cval.as_ref().is_none_or(|c| !c.known()) {
             self.builder.unsup(loc, "non-constant 'case' selector inside initial block is not supported");
             return;
         }
@@ -332,7 +331,7 @@ impl<'a> DesignLowerer<'a> {
         let mut any_constant_exhaustive = false;
         let mut const_pats: Vec<ConstCasePat> = Vec::new();
 
-        let mut arm_defs: Vec<FxMap<usize, Vec<bool>>> = Vec::new();
+        let mut arm_sws: Vec<FxMap<usize, Rc<SlotWriteState>>> = Vec::new();
         let mut evaluated_arms: Vec<(ValueId, ProcCtx)> = Vec::with_capacity(branches.len());
 
         for (pats, arm_stmt) in &branches {
@@ -365,7 +364,7 @@ impl<'a> DesignLowerer<'a> {
             arm_ctx.path_cond = arm_path;
             if !arm_ctx.is_statically_unreachable(&self.builder) {
                 self.exec_stmt(tree_idx, *arm_stmt, &mut arm_ctx);
-                arm_defs.push(arm_ctx.slot_writes.iter().map(|(&k, v)| (k, v.def_written.clone())).collect());
+                arm_sws.push(arm_ctx.slot_writes.clone());
                 evaluated_arms.push((arm_hit, arm_ctx));
                 let not_hit = self.builder.alloc_not1(arm_hit, loc);
                 unmatched = self.builder.alloc_and1(unmatched, not_hit, loc);
@@ -384,7 +383,7 @@ impl<'a> DesignLowerer<'a> {
             def_ctx.path_cond = def_path;
             if !def_ctx.is_statically_unreachable(&self.builder) {
                 self.exec_stmt(tree_idx, def_s, &mut def_ctx);
-                arm_defs.push(def_ctx.slot_writes.iter().map(|(&k, v)| (k, v.def_written.clone())).collect());
+                arm_sws.push(def_ctx.slot_writes.clone());
                 Some(def_ctx)
             } else {
                 None
@@ -410,7 +409,7 @@ impl<'a> DesignLowerer<'a> {
         } else if any_constant_exhaustive
             && sel_ty.is_four_state()
             && !evaluated_arms.is_empty()
-            && !matches!(ctx.kind, ProcKind::Clocked | ProcKind::AlwaysLatch)
+            && !(ctx.env.kind.is_ff() || ctx.env.kind.is_latch() || ctx.env.kind.is_initial())
         {
             // Keep pre-case assignments in `base_ctx` so 4-state X/Z selectors follow
             // IEEE 1800-2023 §12.5, while avoiding combinational self-loops on slots that
@@ -419,22 +418,19 @@ impl<'a> DesignLowerer<'a> {
             let last_arm_ctx = &evaluated_arms.last().expect("non-empty").1;
             let mut filled_slots: FxSet<usize> = FxSet::default();
             for (&sidx, last_sw) in &last_arm_ctx.slot_writes {
-                let all_arms_cover_written = last_sw
-                    .ever_written
+                let all_arms_cover_written = arm_sws
                     .iter()
-                    .enumerate()
-                    .all(|(b, &ev)| !ev || arm_defs.iter().all(|m| m.get(&sidx).is_some_and(|v| v[b])));
+                    .all(|m| m.get(&sidx).is_some_and(|sw| !last_sw.ever_written.has_bit_not_in(&sw.def_written)));
                 if !all_arms_cover_written {
                     continue;
                 }
                 match acc.slot_writes.get_mut(&sidx) {
                     None => {
-                        acc.slot_writes.insert(sidx, last_sw.clone());
+                        acc.slot_writes.insert(sidx, Rc::clone(last_sw));
                         filled_slots.insert(sidx);
                     }
-                    Some(bsw) => {
-                        let any_unwritten_pre =
-                            last_sw.ever_written.iter().enumerate().any(|(b, &ev)| ev && !bsw.def_written[b]);
+                    Some(bsw_rc) => {
+                        let any_unwritten_pre = last_sw.ever_written.has_bit_not_in(&bsw_rc.def_written);
                         if any_unwritten_pre {
                             let w = self.slots[sidx].width;
                             let s = self.slots[sidx].signed;
@@ -444,10 +440,10 @@ impl<'a> DesignLowerer<'a> {
                             let mut runs: Vec<(u32, u32, bool)> = Vec::new();
                             let mut b = 0usize;
                             while b < w as usize {
-                                let take_pre = bsw.def_written[b] || !last_sw.ever_written[b];
+                                let take_pre = bsw_rc.def_written.get(b) || !last_sw.ever_written.get(b);
                                 let lo = b as u32;
                                 while b + 1 < w as usize
-                                    && (bsw.def_written[b + 1] || !last_sw.ever_written[b + 1]) == take_pre
+                                    && (bsw_rc.def_written.get(b + 1) || !last_sw.ever_written.get(b + 1)) == take_pre
                                 {
                                     b += 1;
                                 }
@@ -476,6 +472,7 @@ impl<'a> DesignLowerer<'a> {
                                 }
                                 builder.alloc_op(NetOp::Concat, parts, w, s, f4, loc)
                             };
+                            let bsw = Rc::make_mut(bsw_rc);
                             bsw.cur_val = splice_runs(&mut self.builder, bsw.cur_val, last_sw.cur_val);
                             bsw.next_val = splice_runs(&mut self.builder, bsw.next_val, last_sw.next_val);
                             filled_slots.insert(sidx);
@@ -515,16 +512,20 @@ impl<'a> DesignLowerer<'a> {
 
         // Definite-assignment tracking across `case`: bit `b` is definitely assigned iff it was
         // already definitely assigned before `case`, OR (`covers_all` AND every arm assigned it).
-        let covers_all = (default_stmt.is_some() || any_constant_exhaustive) && !arm_defs.is_empty();
-        for (&sidx, sw) in &mut accum_ctx.slot_writes {
-            let pre_def = base_ctx
-                .slot_writes
-                .get(&sidx)
-                .map(|p| p.def_written.clone())
-                .unwrap_or_else(|| vec![false; sw.def_written.len()]);
-            for (b, out_d) in sw.def_written.iter_mut().enumerate() {
-                let all_arms = covers_all && arm_defs.iter().all(|m| m.get(&sidx).is_some_and(|v| v[b]));
-                *out_d = pre_def[b] || all_arms;
+        let covers_all = (default_stmt.is_some() || any_constant_exhaustive) && !arm_sws.is_empty();
+        for (&sidx, sw_rc) in &mut accum_ctx.slot_writes {
+            let w = sw_rc.def_written.len();
+            let mut new_def =
+                base_ctx.slot_writes.get(&sidx).map(|p| p.def_written.clone()).unwrap_or_else(|| SmallBitSet::new(w));
+            if covers_all && arm_sws.iter().all(|m| m.contains_key(&sidx)) {
+                let mut all_arms = arm_sws[0][&sidx].def_written.clone();
+                for m in &arm_sws[1..] {
+                    all_arms.intersect_with(&m[&sidx].def_written);
+                }
+                new_def.union_with(&all_arms);
+            }
+            if sw_rc.def_written != new_def {
+                Rc::make_mut(sw_rc).def_written = new_def;
             }
         }
 
@@ -840,135 +841,226 @@ impl<'a> DesignLowerer<'a> {
         &mut self,
         cond: ValueId,
         then_ctx: ProcCtx,
-        else_ctx: ProcCtx,
+        mut else_ctx: ProcCtx,
         has_explicit_else: bool,
         origin: BranchOrigin,
         modifier: DecisionModifier,
         loc: Loc,
     ) -> ProcCtx {
-        let mut merged = else_ctx.clone();
-        merged.returned_cond = self.builder.alloc_op(
-            NetOp::Mux,
-            vec![cond, then_ctx.returned_cond, else_ctx.returned_cond],
-            1,
-            false,
-            false,
-            loc,
-        );
-        merged.break_cond = self.builder.alloc_op(
-            NetOp::Mux,
-            vec![cond, then_ctx.break_cond, else_ctx.break_cond],
-            1,
-            false,
-            false,
-            loc,
-        );
-        merged.continue_cond = self.builder.alloc_op(
-            NetOp::Mux,
-            vec![cond, then_ctx.continue_cond, else_ctx.continue_cond],
-            1,
-            false,
-            false,
-            loc,
-        );
+        self.merge_branch_ctxs_into(cond, then_ctx, &mut else_ctx, has_explicit_else, origin, modifier, loc);
+        else_ctx
+    }
 
-        // Merge local variables.
-        let mut all_lids: Vec<LocalId> = then_ctx.cur_locals.keys().copied().collect();
-        for &lid in else_ctx.cur_locals.keys() {
-            if !all_lids.contains(&lid) {
-                all_lids.push(lid);
-            }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn merge_branch_ctxs_into(
+        &mut self,
+        cond: ValueId,
+        then_ctx: ProcCtx,
+        merged: &mut ProcCtx,
+        has_explicit_else: bool,
+        origin: BranchOrigin,
+        modifier: DecisionModifier,
+        loc: Loc,
+    ) {
+        let _ = has_explicit_else;
+        if then_ctx.returned_cond != merged.returned_cond {
+            merged.returned_cond = self.builder.alloc_op(
+                NetOp::Mux,
+                vec![cond, then_ctx.returned_cond, merged.returned_cond],
+                1,
+                false,
+                false,
+                loc,
+            );
         }
-        for lid in all_lids {
-            let tv = then_ctx.cur_locals.get(&lid).cloned();
-            let ev = else_ctx.cur_locals.get(&lid).cloned();
-            if let (Some(t_ov), Some(e_ov)) = (tv, ev) {
-                let ty = merged
-                    .local_decls
-                    .values()
-                    .find(|lb| lb.id == lid)
-                    .map(|lb| lb.ty.clone())
-                    .unwrap_or(RtlType::Void);
-                let mv = mux_obj_val(&mut self.builder, cond, t_ov, e_ov, &ty, Some((origin, modifier)), loc);
-                let new_cval = mv.as_packed().and_then(|v| self.builder.const_cval(v).cloned());
+        if then_ctx.break_cond != merged.break_cond {
+            merged.break_cond = self.builder.alloc_op(
+                NetOp::Mux,
+                vec![cond, then_ctx.break_cond, merged.break_cond],
+                1,
+                false,
+                false,
+                loc,
+            );
+        }
+        if then_ctx.continue_cond != merged.continue_cond {
+            merged.continue_cond = self.builder.alloc_op(
+                NetOp::Mux,
+                vec![cond, then_ctx.continue_cond, merged.continue_cond],
+                1,
+                false,
+                false,
+                loc,
+            );
+        }
+
+        // Merge local variables present in both branches in O(L) without linear scans.
+        if !then_ctx.cur_locals.is_empty() && !merged.cur_locals.is_empty() {
+            let mut lid_ty: FxMap<LocalId, RtlType> = FxMap::default();
+            lid_ty.reserve(merged.local_decls.len());
+            for lb in merged.local_decls.values() {
+                lid_ty.entry(lb.id).or_insert_with(|| lb.ty.clone());
+            }
+            let mut merged_any = false;
+            for (lid, t_ov) in then_ctx.cur_locals {
+                if let Some(e_ov) = merged.cur_locals.remove(&lid) {
+                    let ty = lid_ty.get(&lid).unwrap_or(&RtlType::Void);
+                    let mv = mux_obj_val(&mut self.builder, cond, t_ov, e_ov, ty, Some((origin, modifier)), loc);
+                    merged.cur_locals.insert(lid, mv);
+                    merged_any = true;
+                }
+            }
+            if merged_any {
                 for lb in merged.local_decls.values_mut() {
-                    if lb.id == lid {
-                        lb.cval = new_cval.clone();
+                    if let Some(ov) = merged.cur_locals.get(&lb.id) {
+                        lb.cval = ov.as_packed().and_then(|v| self.builder.const_cval(v).cloned());
                     }
                 }
-                merged.cur_locals.insert(lid, mv);
             }
         }
 
-        // Merge module symbol blocking-read maps (`cur_syms`).
-        let mut all_sids: Vec<SymbolId> = then_ctx.cur_syms.keys().copied().collect();
-        for &sid in else_ctx.cur_syms.keys() {
-            if !all_sids.contains(&sid) {
-                all_sids.push(sid);
+        // Merge module symbol blocking-read maps (`cur_syms`) in O(S) without linear scans.
+        if !then_ctx.cur_syms.is_empty() || !merged.cur_syms.is_empty() {
+            let mut else_syms = std::mem::take(&mut merged.cur_syms);
+            merged.cur_syms.reserve(then_ctx.cur_syms.len().max(else_syms.len()));
+            for (sid, t_ov) in then_ctx.cur_syms {
+                if let Some(e_ov) = else_syms.remove(&sid) {
+                    if !self.sym_slots.contains_key(&sid) {
+                        continue;
+                    }
+                    let ty = &self.design.symbol(sid).ty;
+                    let mv = mux_obj_val(&mut self.builder, cond, t_ov, e_ov, ty, Some((origin, modifier)), loc);
+                    merged.cur_syms.insert(sid, mv);
+                } else if let Some(slot) = self.sym_slots.get(&sid).cloned() {
+                    let e_ov = self.read_slot_obj(&slot, loc);
+                    let ty = &self.design.symbol(sid).ty;
+                    let mv = mux_obj_val(&mut self.builder, cond, t_ov, e_ov, ty, Some((origin, modifier)), loc);
+                    merged.cur_syms.insert(sid, mv);
+                }
+            }
+            for (sid, e_ov) in else_syms {
+                if let Some(slot) = self.sym_slots.get(&sid).cloned() {
+                    let t_ov = self.read_slot_obj(&slot, loc);
+                    let ty = &self.design.symbol(sid).ty;
+                    let mv = mux_obj_val(&mut self.builder, cond, t_ov, e_ov, ty, Some((origin, modifier)), loc);
+                    merged.cur_syms.insert(sid, mv);
+                }
             }
         }
-        for sid in all_sids {
-            let ty = self.design.symbol(sid).ty.clone();
-            let slot = match self.sym_slots.get(&sid).cloned() {
-                Some(s) => s,
-                None => continue,
-            };
-            let t_ov = then_ctx.cur_syms.get(&sid).cloned().unwrap_or_else(|| self.read_slot_obj(&slot, loc));
-            let e_ov = else_ctx.cur_syms.get(&sid).cloned().unwrap_or_else(|| self.read_slot_obj(&slot, loc));
-            let mv = mux_obj_val(&mut self.builder, cond, t_ov, e_ov, &ty, Some((origin, modifier)), loc);
-            merged.cur_syms.insert(sid, mv);
-        }
 
-        // Merge per-slot writes (`slot_writes`).
-        let mut all_slots: Vec<usize> = then_ctx.slot_writes.keys().copied().collect();
-        for &sidx in else_ctx.slot_writes.keys() {
-            if !all_slots.contains(&sidx) {
-                all_slots.push(sidx);
+        // Merge per-slot writes (`slot_writes`) in O(K), skipping untouched shared slots in O(1) via `Rc::ptr_eq`
+        // unless 4-state `Mux(cond, t, t)` must be preserved (`BranchXMode::XMerge` / `allow_four_state_ops`).
+        if !then_ctx.slot_writes.is_empty() || !merged.slot_writes.is_empty() {
+            let track_wc = merged.env.kind.tracks_write_cond();
+            let preserve_mux = self.builder.preserve_four_state_mux && self.builder.node_shape(cond).2;
+            let mut else_slots = std::mem::take(&mut merged.slot_writes);
+            merged.slot_writes.reserve(then_ctx.slot_writes.len().max(else_slots.len()));
+            let mut zero1_cache: Option<ValueId> = None;
+
+            for (sidx, t_rc) in then_ctx.slot_writes {
+                if let Some(e_rc) = else_slots.remove(&sidx) {
+                    if !preserve_mux && Rc::ptr_eq(&t_rc, &e_rc) {
+                        merged.slot_writes.insert(sidx, e_rc);
+                        continue;
+                    }
+                    let sw = self.merge_slot_write_state(
+                        sidx,
+                        cond,
+                        Some(&t_rc),
+                        Some(&e_rc),
+                        track_wc,
+                        origin,
+                        modifier,
+                        loc,
+                        &mut zero1_cache,
+                    );
+                    merged.slot_writes.insert(sidx, Rc::new(sw));
+                } else {
+                    let sw = self.merge_slot_write_state(
+                        sidx,
+                        cond,
+                        Some(&t_rc),
+                        None,
+                        track_wc,
+                        origin,
+                        modifier,
+                        loc,
+                        &mut zero1_cache,
+                    );
+                    merged.slot_writes.insert(sidx, Rc::new(sw));
+                }
+            }
+            for (sidx, e_rc) in else_slots {
+                let sw = self.merge_slot_write_state(
+                    sidx,
+                    cond,
+                    None,
+                    Some(&e_rc),
+                    track_wc,
+                    origin,
+                    modifier,
+                    loc,
+                    &mut zero1_cache,
+                );
+                merged.slot_writes.insert(sidx, Rc::new(sw));
             }
         }
-        for sidx in all_slots {
-            let w = self.slots[sidx].width;
-            let s = self.slots[sidx].signed;
-            let four = self.slots[sidx].four_state;
-            let def_v = self.slot_placeholders[sidx];
-            let zero1 = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
+    }
 
-            let t_sw = then_ctx.slot_writes.get(&sidx);
-            let e_sw = else_ctx.slot_writes.get(&sidx);
-            let first_loc = t_sw.or(e_sw).map_or(loc, |x| x.first_loc);
-            let has_blocking = t_sw.is_some_and(|x| x.has_blocking) || e_sw.is_some_and(|x| x.has_blocking);
-            let has_nba = t_sw.is_some_and(|x| x.has_nba) || e_sw.is_some_and(|x| x.has_nba);
+    #[allow(clippy::too_many_arguments)]
+    fn merge_slot_write_state(
+        &mut self,
+        sidx: usize,
+        cond: ValueId,
+        t_sw: Option<&SlotWriteState>,
+        e_sw: Option<&SlotWriteState>,
+        track_wc: bool,
+        origin: BranchOrigin,
+        modifier: DecisionModifier,
+        loc: Loc,
+        zero1_cache: &mut Option<ValueId>,
+    ) -> SlotWriteState {
+        let w = self.slots[sidx].width;
+        let s = self.slots[sidx].signed;
+        let four = self.slots[sidx].four_state;
+        let def_v = self.slot_placeholders[sidx];
 
-            let t_cur = t_sw.map_or(def_v, |x| x.cur_val);
-            let e_cur = e_sw.map_or(def_v, |x| x.cur_val);
-            let m_cur = self.builder.alloc_op(NetOp::Mux, vec![cond, t_cur, e_cur], w, s, four, loc);
-            self.builder.record_branch_mux(m_cur, origin, modifier, loc);
+        let first_loc = t_sw.or(e_sw).map_or(loc, |x| x.first_loc);
+        let has_blocking = t_sw.is_some_and(|x| x.has_blocking) || e_sw.is_some_and(|x| x.has_blocking);
+        let has_nba = t_sw.is_some_and(|x| x.has_nba) || e_sw.is_some_and(|x| x.has_nba);
 
-            let t_nxt = t_sw.map_or(def_v, |x| x.next_val);
-            let e_nxt = e_sw.map_or(def_v, |x| x.next_val);
-            let m_nxt = self.builder.alloc_op(NetOp::Mux, vec![cond, t_nxt, e_nxt], w, s, four, loc);
-            self.builder.record_branch_mux(m_nxt, origin, modifier, loc);
+        let t_cur = t_sw.map_or(def_v, |x| x.cur_val);
+        let e_cur = e_sw.map_or(def_v, |x| x.cur_val);
+        let m_cur = self.builder.alloc_op(NetOp::Mux, vec![cond, t_cur, e_cur], w, s, four, loc);
+        self.builder.record_branch_mux(m_cur, origin, modifier, loc);
 
-            let mut ever = vec![false; w as usize];
-            let mut def = vec![false; w as usize];
-            let mut wcond = vec![zero1; w as usize];
+        let t_nxt = t_sw.map_or(def_v, |x| x.next_val);
+        let e_nxt = e_sw.map_or(def_v, |x| x.next_val);
+        let m_nxt = self.builder.alloc_op(NetOp::Mux, vec![cond, t_nxt, e_nxt], w, s, four, loc);
+        self.builder.record_branch_mux(m_nxt, origin, modifier, loc);
+
+        let (ever, def) = match (t_sw, e_sw) {
+            (Some(t), Some(e)) => (
+                SmallBitSet::union(&t.ever_written, &e.ever_written),
+                SmallBitSet::intersect(&t.def_written, &e.def_written),
+            ),
+            (Some(t), None) => (t.ever_written.clone(), SmallBitSet::new(w as usize)),
+            (None, Some(e)) => (e.ever_written.clone(), SmallBitSet::new(w as usize)),
+            (None, None) => (SmallBitSet::new(w as usize), SmallBitSet::new(w as usize)),
+        };
+
+        let wcond = if track_wc {
+            let zero1 =
+                *zero1_cache.get_or_insert_with(|| self.builder.alloc_const(CVal::new(1, false, 0), false, loc));
+            let mut out = vec![zero1; w as usize];
             // Bits written together share their write condition: one node for each
             // distinct pair, none where both branches agree. A wide signal written a
             // field at a time would otherwise get a node for every bit at every `if`.
             let mut shared: FxMap<(ValueId, ValueId), ValueId> = FxMap::default();
-            for b in 0..(w as usize) {
-                let te = t_sw.is_some_and(|x| x.ever_written[b]);
-                let ee = e_sw.is_some_and(|x| x.ever_written[b]);
-                ever[b] = te || ee;
-
-                let td = t_sw.is_some_and(|x| x.def_written[b]);
-                let ed = e_sw.is_some_and(|x| x.def_written[b]);
-                let _ = has_explicit_else;
-                def[b] = td && ed;
-
+            for (b, slot_wc) in out.iter_mut().enumerate() {
                 let twc = t_sw.map_or(zero1, |x| x.write_cond[b]);
                 let ewc = e_sw.map_or(zero1, |x| x.write_cond[b]);
-                wcond[b] = if twc == ewc {
+                *slot_wc = if twc == ewc {
                     twc
                 } else {
                     *shared.entry((twc, ewc)).or_insert_with(|| {
@@ -976,22 +1068,21 @@ impl<'a> DesignLowerer<'a> {
                     })
                 };
             }
-            merged.slot_writes.insert(
-                sidx,
-                SlotWriteState {
-                    cur_val: m_cur,
-                    next_val: m_nxt,
-                    ever_written: ever,
-                    def_written: def,
-                    write_cond: wcond,
-                    first_loc,
-                    has_blocking,
-                    has_nba,
-                },
-            );
-        }
+            out
+        } else {
+            Vec::new()
+        };
 
-        merged
+        SlotWriteState {
+            cur_val: m_cur,
+            next_val: m_nxt,
+            ever_written: ever,
+            def_written: def,
+            write_cond: wcond,
+            first_loc,
+            has_blocking,
+            has_nba,
+        }
     }
 
     fn exec_immediate_assert(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx) {
@@ -1014,9 +1105,9 @@ impl<'a> DesignLowerer<'a> {
         let Some(expr_val) = self.eval_proc_cond(tree_idx, cond_node, ctx) else { return };
         let enable = ctx.effective_reach(&mut self.builder, loc);
         self.push_check(
-            ctx.inst_id,
-            &ctx.scope_prefix,
-            Check { kind, label, immediate: true, enable, expr: expr_val, clock: ctx.active_clock, loc },
+            ctx.env.inst_id,
+            &ctx.env.scope_prefix,
+            Check { kind, label, immediate: true, enable, expr: expr_val, clock: ctx.env.active_clock, loc },
         );
     }
 
@@ -1088,7 +1179,7 @@ impl<'a> DesignLowerer<'a> {
         let t = &self.trees[tree_idx];
         let loc = self.stmt_loc(tree_idx, stmt, ctx);
         let expr_opt = t.children(stmt).find(|&c| t.kind(c) != SyntaxKind::Attribute);
-        if let (Some(ret_expr), Some((ret_lid, ret_ty))) = (expr_opt, ctx.ret_local.clone()) {
+        if let (Some(ret_expr), Some((ret_lid, ret_ty))) = (expr_opt, ctx.env.ret_local.clone()) {
             let mut arena = ExprArena::new();
             let mut binder = self.make_proc_binder(ctx, &mut arena);
             let eid_opt = binder.bind_assigned(tree_idx, ret_expr, &ret_ty);
@@ -1123,7 +1214,7 @@ impl<'a> DesignLowerer<'a> {
     ) {
         let t = &self.trees[tree_idx];
         let loc = self.stmt_loc(tree_idx, expr_node, ctx);
-        if ctx.in_initial {
+        if ctx.env.kind.is_initial() {
             if t.kind(expr_node) == SyntaxKind::BinaryExpr {
                 let kids: Vec<NodeId> = t.children(expr_node).filter(|&c| t.kind(c) != SyntaxKind::Attribute).collect();
                 let op = own_toks(t, expr_node).into_iter().next().unwrap_or("");
@@ -1185,11 +1276,11 @@ impl<'a> DesignLowerer<'a> {
         loc: Loc,
     ) {
         let is_nba = op == "<=";
-        if is_nba && !matches!(ctx.kind, ProcKind::Clocked | ProcKind::AlwaysLatch | ProcKind::Subroutine) {
+        if is_nba && ctx.env.kind.is_comb() {
             self.builder.err(loc, "non-blocking assignment ('<=') is illegal inside combinational block");
             return;
         }
-        self.check_modport_lhs_legality(ctx.inst_id, tree_idx, lhs_node, &ctx.scope_prefix, loc);
+        self.check_modport_lhs_legality(ctx.env.inst_id, tree_idx, lhs_node, &ctx.env.scope_prefix, loc);
 
         if is_streaming_concat_node(&self.trees[tree_idx], lhs_node) {
             if op != "=" && op != "<=" {
@@ -1213,7 +1304,7 @@ impl<'a> DesignLowerer<'a> {
             let Some(rv) = prepare_streaming_unpack_rhs(&mut self.builder, &rhs_val, &stream_lhs, loc) else {
                 return;
             };
-            if ctx.in_initial && self.builder.const_cval(rv).is_none() {
+            if ctx.env.kind.is_initial() && self.builder.const_cval(rv).is_none() {
                 self.builder.unsup(loc, "non-constant initial assignment is not supported");
                 return;
             }
@@ -1249,7 +1340,7 @@ impl<'a> DesignLowerer<'a> {
             self.flush_expr_diags(binder.diags);
             let Some(rhs_eid) = rhs_eid_opt else { return };
             let Some(rv) = self.lower_in_proc(&arena, rhs_eid, ctx).and_then(|o| o.as_packed()) else { return };
-            if ctx.in_initial && self.builder.const_cval(rv).is_none() {
+            if ctx.env.kind.is_initial() && self.builder.const_cval(rv).is_none() {
                 self.builder.unsup(loc, "non-constant initial assignment is not supported");
                 return;
             }
@@ -1282,7 +1373,7 @@ impl<'a> DesignLowerer<'a> {
                 return;
             }
             let Some(val) = self.lower_in_proc(&arena, rhs_eid, ctx) else { return };
-            if ctx.in_initial && !self.is_const_obj_val(&val) {
+            if ctx.env.kind.is_initial() && !self.is_const_obj_val(&val) {
                 self.builder.unsup(loc, "non-constant initial assignment is not supported");
                 return;
             }

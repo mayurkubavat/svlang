@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -143,6 +144,73 @@ class Parser {
     SourceSpan& out_;
   };
 
+  class ScopedTimeScaleTarget {
+   public:
+    ScopedTimeScaleTarget(Parser& parser, std::optional<int32_t>* tu,
+                          std::optional<int32_t>* tp) noexcept
+        : parser_(parser),
+          prev_tu_(parser.active_timeunit_exp_),
+          prev_tp_(parser.active_timeprecision_exp_) {
+      parser_.active_timeunit_exp_ = tu;
+      parser_.active_timeprecision_exp_ = tp;
+    }
+    ~ScopedTimeScaleTarget() noexcept {
+      parser_.active_timeunit_exp_ = prev_tu_;
+      parser_.active_timeprecision_exp_ = prev_tp_;
+    }
+    ScopedTimeScaleTarget(const ScopedTimeScaleTarget&) = delete;
+    ScopedTimeScaleTarget& operator=(const ScopedTimeScaleTarget&) = delete;
+    ScopedTimeScaleTarget(ScopedTimeScaleTarget&&) = delete;
+    ScopedTimeScaleTarget& operator=(ScopedTimeScaleTarget&&) = delete;
+
+   private:
+    Parser& parser_;
+    std::optional<int32_t>* prev_tu_;
+    std::optional<int32_t>* prev_tp_;
+  };
+
+  /// RAII guard for speculative parser lookahead: saves `pos_`, `last_error_pos_`, and suppresses
+  /// `diags_` until `Commit()` or `Rollback()`/destruction. Nested checkpoints must call
+  /// `Commit()`/`Rollback()` in strict LIFO order (inner before outer) to keep `diags_` balanced.
+  class SpeculativeCheckpoint {
+   public:
+    explicit SpeculativeCheckpoint(Parser& parser) noexcept
+        : parser_(parser),
+          saved_pos_(parser.pos_),
+          saved_last_error_pos_(parser.last_error_pos_),
+          saved_diags_(parser.diags_) {
+      parser_.diags_ = nullptr;
+    }
+    ~SpeculativeCheckpoint() noexcept { Rollback(); }
+    SpeculativeCheckpoint(const SpeculativeCheckpoint&) = delete;
+    SpeculativeCheckpoint& operator=(const SpeculativeCheckpoint&) = delete;
+    SpeculativeCheckpoint(SpeculativeCheckpoint&&) = delete;
+    SpeculativeCheckpoint& operator=(SpeculativeCheckpoint&&) = delete;
+
+    void Commit() noexcept {
+      if (active_) {
+        parser_.diags_ = saved_diags_;
+        active_ = false;
+      }
+    }
+
+    void Rollback() noexcept {
+      if (active_) {
+        parser_.pos_ = saved_pos_;
+        parser_.last_error_pos_ = saved_last_error_pos_;
+        parser_.diags_ = saved_diags_;
+        active_ = false;
+      }
+    }
+
+   private:
+    Parser& parser_;
+    size_t saved_pos_;
+    size_t saved_last_error_pos_;
+    DiagnosticBag* saved_diags_;
+    bool active_ = true;
+  };
+
   [[nodiscard]] ExprPtr MakeExpr(ExprVariant node, SpanAnchor start) const {
     const SourceSpan sp = SpanFrom(start);
     return std::make_unique<Expr>(Expr{.node = std::move(node), .loc = sp.start, .span = sp});
@@ -215,6 +283,10 @@ class Parser {
   Result<SvaPropExprPtr> ParseSvaPropOr();
   Result<SvaPropExprPtr> ParseSvaPropAnd();
   Result<SvaPropExprPtr> ParseSvaPropImpl();
+  Result<SvaSeqExprPtr> FinishSvaSeqRepeat(SvaSeqExprPtr atom);
+  Result<SvaSeqExprPtr> FinishSvaSeqFromAtom(SvaSeqExprPtr atom);
+  Result<SvaPropExprPtr> FinishSvaPropImpl(SvaSeqExprPtr seq, SourceLoc loc);
+  Result<SvaPropExprPtr> FinishSvaPropFromSeq(SvaSeqExprPtr seq, SourceLoc loc);
   [[nodiscard]] bool IsSvaFollowedBy() const noexcept;
   [[nodiscard]] bool CheckIdentKw(std::string_view kw) const noexcept;
   [[nodiscard]] bool IsDriveStrengthAhead() const noexcept;
@@ -320,27 +392,28 @@ class Parser {
   static DataType CloneDataType(const DataType& dt);
 
   [[nodiscard]] bool IsInCelldefine(size_t tok_idx) const noexcept {
-    bool active = false;
-    for (const auto& [idx, state] : celldefines_) {
-      if (idx <= tok_idx) {
-        active = state;
-      } else {
-        break;
-      }
+    // `celldefines_` is appended in monotonically non-decreasing token-index order.
+    const auto it = std::upper_bound(celldefines_.begin(), celldefines_.end(), tok_idx,
+                                     [](size_t idx, const std::pair<size_t, bool>& entry) noexcept {
+                                       return idx < entry.first;
+                                     });
+    if (it == celldefines_.begin()) {
+      return false;
     }
-    return active;
+    return std::prev(it)->second;
   }
 
   [[nodiscard]] std::optional<Timescale> ActiveTimescale(size_t tok_idx) const noexcept {
-    std::optional<Timescale> active;
-    for (const auto& [idx, ts] : timescales_) {
-      if (idx <= tok_idx) {
-        active = ts;
-      } else {
-        break;
-      }
+    // `timescales_` is appended in monotonically non-decreasing token-index order.
+    const auto it = std::upper_bound(
+        timescales_.begin(), timescales_.end(), tok_idx,
+        [](size_t idx, const std::pair<size_t, std::optional<Timescale>>& entry) noexcept {
+          return idx < entry.first;
+        });
+    if (it == timescales_.begin()) {
+      return std::nullopt;
     }
-    return active;
+    return std::prev(it)->second;
   }
 
   std::span<const Token> tokens_;

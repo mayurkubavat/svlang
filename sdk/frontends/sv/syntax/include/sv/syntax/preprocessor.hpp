@@ -257,10 +257,10 @@ class Preprocessor {
   size_t invocation_expanded_bytes_ = 0;
   bool macro_limit_reported_ = false;
   PendingInactiveSpan pending_inactive_{};
-  struct ActiveProtectState {
-    bool in_envelope = false;
+  struct ActiveProtectEnvelope {
     uint32_t file_id = 0;
     uint32_t envelope_line = 0;
+    bool has_encrypted_envelope = false;
     std::string key_owner;
     std::string key_name;
     std::string key_method;
@@ -269,7 +269,7 @@ class Preprocessor {
     ProtectRights rights;
     std::vector<uint8_t> encrypted_key_block;
   };
-  ActiveProtectState protect_state_{};
+  std::optional<ActiveProtectEnvelope> protect_state_;
   std::vector<ProtectedRegionInfo> recorded_protected_regions_;
   std::vector<MacroDef> recorded_macro_defs_;
   std::vector<MacroRef> recorded_macro_refs_;

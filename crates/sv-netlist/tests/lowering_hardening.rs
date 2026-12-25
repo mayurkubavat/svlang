@@ -1250,3 +1250,94 @@ endmodule
         "packed actual to unpacked-array port on instance array must fail closed"
     );
 }
+
+// ============================================================================
+// ProcKind::Initial (folded from ProcCtx::in_initial)
+// ============================================================================
+
+#[test]
+fn proc_kind_initial_blocking_nba_loop_and_func_inlining() {
+    let src = r#"
+module init_kind_dut (
+    input  logic       clk,
+    input  logic [1:0] addr,
+    output logic [7:0] q_blk,
+    output logic [7:0] q_nba,
+    output logic [7:0] mem_rd
+);
+    logic [7:0] mem [0:3];
+
+    function automatic logic [7:0] seed_val(input int idx);
+        return 8'(idx * 8'd10 + 8'd5);
+    endfunction
+
+    initial begin
+        q_blk = 8'h10;
+        q_blk <= 8'h2A;
+        q_nba <= 8'h55;
+        for (int i = 0; i < 4; i = i + 1) begin
+            mem[i] = seed_val(i);
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        q_blk <= q_blk + 8'd1;
+        q_nba <= q_nba + 8'd2;
+    end
+
+    assign mem_rd = mem[addr];
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let s_blk = nl.states.iter().find(|s| s.name.ends_with("q_blk")).expect("q_blk state");
+    let s_nba = nl.states.iter().find(|s| s.name.ends_with("q_nba")).expect("q_nba state");
+    assert_eq!(s_blk.init.as_ref().expect("q_blk init").i(), 0x2A);
+    assert_eq!(s_nba.init.as_ref().expect("q_nba init").i(), 0x55);
+
+    let mut sim = NetlistSim::new(&nl);
+    assert_eq!(sim.out_i("q_blk"), 0x2A);
+    assert_eq!(sim.out_i("q_nba"), 0x55);
+    for idx in 0..4i128 {
+        sim.set_u("addr", idx);
+        assert_eq!(sim.out_i("mem_rd"), idx * 10 + 5);
+    }
+    sim.tick_posedge("clk");
+    assert_eq!(sim.out_i("q_blk"), 0x2B);
+    assert_eq!(sim.out_i("q_nba"), 0x57);
+
+    // Non-constant assignment inside `initial` must still fail closed as Unsupported.
+    let src_nonconst_init = r#"
+module bad_init (input logic [7:0] d, output logic [7:0] q);
+    initial q = d;
+endmodule
+"#;
+    assert!(
+        matches!(lower_src(src_nonconst_init), LowerOutcome::Unsupported(_)),
+        "non-constant initial assignment must be rejected as Unsupported"
+    );
+
+    // Non-blocking assignment inside `always_comb` must remain an error.
+    let src_comb_nba = r#"
+module bad_comb_nba (input logic a, output logic y);
+    always_comb y <= a;
+endmodule
+"#;
+    assert!(
+        matches!(lower_src(src_comb_nba), LowerOutcome::Error(_)),
+        "NBA in always_comb must still be rejected as Error"
+    );
+
+    // Mixing blocking and non-blocking assignments to the same signal in `always_ff` must remain an error.
+    let src_ff_mix = r#"
+module bad_ff_mix (input logic clk, input logic d, output logic q);
+    always_ff @(posedge clk) begin
+        q = d;
+        q <= ~d;
+    end
+endmodule
+"#;
+    assert!(
+        matches!(lower_src(src_ff_mix), LowerOutcome::Error(_)),
+        "mixing '=' and '<=' in always_ff must still be rejected as Error"
+    );
+}

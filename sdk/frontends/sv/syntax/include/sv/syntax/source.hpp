@@ -21,6 +21,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -89,7 +90,7 @@ class SourceManager {
   [[nodiscard]] const SourceFile* GetFile(uint32_t file_id) const noexcept;
 
   /// Returns all registered files in 1-based registration order.
-  [[nodiscard]] const std::vector<SourceFile>& Files() const noexcept { return files_; }
+  [[nodiscard]] const std::deque<SourceFile>& Files() const noexcept { return files_; }
 
   /// Converts `(file_id, byte_offset)` into a 1-based `(line, column)` `SourceLoc`.
   [[nodiscard]] SourceLoc LookupLoc(uint32_t file_id, uint32_t byte_offset,
@@ -131,7 +132,8 @@ class SourceManager {
   [[nodiscard]] static std::string NormalizePathKey(const std::filesystem::path& path);
   [[nodiscard]] bool CandidateExists(const std::filesystem::path& candidate);
 
-  std::vector<SourceFile> files_;
+  /// Pointer-stable across `AddBuffer` / `LoadFile` / `LoadInclude` appends.
+  std::deque<SourceFile> files_;
   std::vector<std::filesystem::path> include_dirs_;
   std::vector<MacroExpansionRecord> expansions_;
   std::shared_ptr<const sv::VfsSnapshot> vfs_;

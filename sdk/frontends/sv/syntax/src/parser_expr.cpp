@@ -414,10 +414,11 @@ Result<ExprPtr> Parser::ParsePrimary() {
   // Builtin/multi-token type cast (`int'(x)`, `int unsigned'(x)`, `logic [7:0]'(x)`, `void'(x)`)
   // or typed assignment pattern (`int'{...}`, `logic [7:0]'{...}`, `struct packed {...}'{...}`).
   if (IsBuiltinTypeStart(t.kind) && !IsNetKindToken(t.kind)) {
-    const size_t saved_pos = pos_;
+    SpeculativeCheckpoint cp(*this);
     const std::string first_text = t.text;
     if (auto dt_res = ParseDataType(); dt_res.has_value()) {
       if (Check(TokenKind::kTick) && Peek(1).Is(TokenKind::kLParen)) {
+        cp.Commit();
         Advance();  // '\''
         Advance();  // '('
         SV_ASSIGN_OR_RETURN(ExprPtr op, ParseExpr());
@@ -434,12 +435,12 @@ Result<ExprPtr> Parser::ParsePrimary() {
         return MakeExpr(std::move(ce), start);
       }
       if (Match(TokenKind::kTickLBrace)) {
+        cp.Commit();
         SV_ASSIGN_OR_RETURN(AssignPatternExpr pat, ParseAssignPatternBody());
         pat.target_data_type = std::make_unique<DataType>(std::move(*dt_res));
         return MakeExpr(std::move(pat), start);
       }
     }
-    pos_ = saved_pos;
   }
 
   // System identifier (`$display`, `$clog2`, `$time`, ...)
@@ -611,14 +612,15 @@ Result<AssignPatternExpr> Parser::ParseAssignPatternBody() {
         // Type-keyed assignment pattern item (`int: 0`, `logic [3:0]: '1`, §5.10).
         // Speculatively check if `:` follows the data type so `int'(x)` or `logic [7:0]'(x)`
         // falls through to expression parsing.
-        const size_t saved = pos_;
+        SpeculativeCheckpoint cp(*this);
         const std::string tkey = Peek().text;
         if (auto dt_res = ParseDataType(); dt_res.has_value() && Match(TokenKind::kColon)) {
+          cp.Commit();
           SV_ASSIGN_OR_RETURN(ExprPtr val, ParseExpr());
           pat.items.push_back(PatternItem{.key = tkey, .value = std::move(val)});
           continue;
         }
-        pos_ = saved;
+        cp.Rollback();
         SV_ASSIGN_OR_RETURN(ExprPtr expr_item, ParseExpr());
         pat.items.push_back(PatternItem{.key = std::nullopt, .value = std::move(expr_item)});
       } else if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kColon)) {

@@ -19,7 +19,7 @@
 pub mod overlay;
 pub mod protect;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -272,6 +272,38 @@ pub struct MacroUse {
     pub defined: bool,
 }
 
+/// Leading horizontal whitespace for an internal preprocessor token.
+///
+/// Kept allocation-free for the common cases (empty, single ASCII space, or a
+/// contiguous slice of a source file in `Preprocessor::sources`) so normal
+/// tokens outside macro stringification never allocate an `Arc<str>`.
+#[derive(Clone, Debug)]
+enum TokenWs {
+    Empty,
+    Space,
+    SourceSlice { file: u32, start: u32, end: u32 },
+    Owned(Arc<str>),
+}
+
+impl TokenWs {
+    #[inline]
+    fn as_str<'a>(&'a self, sources: &'a [Arc<str>]) -> &'a str {
+        match self {
+            TokenWs::Empty => "",
+            TokenWs::Space => " ",
+            TokenWs::SourceSlice { file, start, end } => {
+                sources.get(*file as usize).and_then(|s| s.get(*start as usize..*end as usize)).unwrap_or("")
+            }
+            TokenWs::Owned(s) => s,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, TokenWs::Empty)
+    }
+}
+
 /// A token inside the preprocessor: no trivia, but whether trivia came
 /// before it (stringification keeps single spaces) and whether a line break
 /// did (directives end at the end of their line).
@@ -282,7 +314,7 @@ struct T {
     space_before: bool,
     /// The whitespace (not comments or line breaks) before the token, as
     /// written; stringification keeps it.
-    ws: Arc<str>,
+    ws: TokenWs,
     /// How much of `ws` came before a line continuation. Slang turns a
     /// continuation into trivia for the next token produced, so inside a
     /// define this part follows `" into the stringified text.
@@ -307,8 +339,7 @@ struct Macro {
 }
 
 struct Frame {
-    toks: Vec<T>,
-    idx: usize,
+    toks: VecDeque<T>,
     /// The macro this frame expands, to stop recursion; None for a file.
     macro_name: Option<Arc<str>>,
     /// The file this frame reads, for `include lookup and `__FILE__.
@@ -316,6 +347,15 @@ struct Frame {
     /// Active `` `line `` directive override in this file frame:
     /// `(physical_line_of_directive, logical_filename, next_logical_line)`.
     line_override: Option<(usize, Arc<str>, usize)>,
+    /// Protected region index of this frame (captured from the first token on entry).
+    protected_region: Option<u32>,
+}
+
+impl Frame {
+    fn new(toks: Vec<T>, macro_name: Option<Arc<str>>, file: Option<u32>) -> Self {
+        let protected_region = toks.first().and_then(|t| t.protected_region);
+        Self { toks: VecDeque::from(toks), macro_name, file, line_override: None, protected_region }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -340,6 +380,43 @@ struct ParsedArgs {
     arg_delims: Vec<Origin>,
 }
 
+/// Compact 1-byte tracker for the immediately preceding emitted token when it
+/// affects design-element nesting (`extern module`, `virtual interface`,
+/// `type interface`, `interface class`, `typedef interface class`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+enum PrevKeyword {
+    /// Any token other than the keywords below.
+    #[default]
+    None,
+    /// `extern`, `virtual`, or `type` — prevents the immediately following
+    /// `module`/`macromodule`/`program`/`package`/`interface` from opening a body.
+    DesignElementModifier,
+    /// `interface` that just incremented `design_element_depth` — if the very next
+    /// keyword token is `class`, this is an `interface class` declaration rather
+    /// than a design-element `interface` body, so the depth increment is undone.
+    OpenedInterface,
+}
+
+/// Returns `true` when the tokens after `` `pragma protect `` contain an
+/// IEEE 1735 attribute directive tracked in [`protect::ActiveProtectEnvelope`].
+fn is_protect_attr_directive(tokens: &[T]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(
+            &*t.text,
+            "key_keyowner"
+                | "key_keyname"
+                | "key_method"
+                | "data_method"
+                | "encoding"
+                | "error_handling"
+                | "debug"
+                | "decrypt_license"
+                | "viewport"
+        )
+    })
+}
+
 /// The preprocessor. One instance is one compilation unit: macros defined by
 /// a run stay defined for the next one, which is how
 /// `sv_syntax::parse_files` shares macros across files.
@@ -356,11 +433,9 @@ pub struct Preprocessor {
     /// Nesting depth inside module, interface, program or package bodies
     /// (some directives are not allowed there).
     design_element_depth: u32,
-    /// Text of the last token handed out, for `extern module` and
-    /// `interface class`.
-    last_text: Arc<str>,
-    /// The last token opened a design element.
-    just_opened: bool,
+    /// Compact state of the immediately preceding token for `extern module`,
+    /// `virtual interface`, `type interface`, and `interface class`.
+    prev_keyword: PrevKeyword,
     /// Line start offsets per source, built on the first `__LINE__`.
     line_starts: HashMap<u32, Vec<u32>>,
     /// Inside `expand`: directives met now are in macro arguments.
@@ -377,7 +452,7 @@ pub struct Preprocessor {
     /// `stat` syscalls across many include directories.
     dir_cache: HashMap<PathBuf, DirEntries>,
     /// Active IEEE 1735-2014 `` `pragma protect `` envelope parsing state.
-    protect_state: protect::ProtectParserState,
+    protect_state: protect::ProtectState,
     /// Persistent registry of all IEEE 1735 envelopes seen across `run_source` calls on this
     /// [`Preprocessor`] instance, indexed by global region ID (`T::protected_region`) so macros
     /// defined inside a protected envelope in one file preserve their exact [`ProtectRights`]
@@ -386,9 +461,6 @@ pub struct Preprocessor {
     /// Maps global region ID (`all_protected_regions` index) to the local index in
     /// `self.out.protected_regions` for the current `run_source` call.
     out_region_map: HashMap<u32, usize>,
-    /// `(global_reg_id, local_out_idx)` for the most recently recorded envelope in the current
-    /// `run_source` call, updated on `` `pragma protect end_protected ``.
-    active_envelope_ids: Option<(u32, usize)>,
     /// Cumulative tokens produced by macro expansions in the current `run_source` call.
     expanded_tokens: usize,
     /// Set once `expanded_tokens` exceeds `opts.max_expanded_tokens` so expansion aborts cleanly.
@@ -456,22 +528,41 @@ fn empty() -> Arc<str> {
     EMPTY.with(|e| e.clone())
 }
 
-fn lex_to_t(src: &str, file: u32, from_macro: bool, origin_override: Option<Origin>, lex_opts: LexOptions) -> Vec<T> {
-    let mut out = Vec::new();
+fn lex_to_t_with_offset(
+    src: &str,
+    base_offset: u32,
+    file: u32,
+    from_macro: bool,
+    origin_override: Option<Origin>,
+    lex_opts: LexOptions,
+) -> Vec<T> {
+    let raw_toks = sv_lexer::lex_with_options(src, lex_opts);
+    let mut out = Vec::with_capacity(raw_toks.len() / 2);
     let (mut space, mut newline) = (false, true);
     let mut continuation = false;
-    let mut ws = String::new();
+    let mut ws_single: Option<(u32, u32)> = None;
+    let mut ws_buf = String::new();
+    let mut ws_len = 0usize;
     let mut lc_len = 0usize;
-    for tok in sv_lexer::lex_with_options(src, lex_opts) {
+    let source_backed = !from_macro && origin_override.is_none();
+    for tok in raw_toks {
         match tok.kind {
             Kind::Whitespace => {
                 let text = tok.text(src);
                 // Leading UTF-8 BOM is transparent trivia; don't inject it into
                 // token whitespace or mark token 0 as preceded by a space.
-                if tok.start == 0 && text == "\u{FEFF}" {
+                if base_offset == 0 && tok.start == 0 && text == "\u{FEFF}" {
                     continue;
                 }
-                ws.push_str(text);
+                if ws_len == 0 {
+                    ws_single = Some((tok.start, tok.start + tok.len));
+                } else {
+                    if let Some((s, e)) = ws_single.take() {
+                        ws_buf.push_str(&src[s as usize..e as usize]);
+                    }
+                    ws_buf.push_str(text);
+                }
+                ws_len += text.len();
                 space = true;
             }
             Kind::BlockComment => space = true,
@@ -481,7 +572,7 @@ fn lex_to_t(src: &str, file: u32, from_macro: bool, origin_override: Option<Orig
                 space = true;
             }
             Kind::LineContinuation => {
-                lc_len = ws.len();
+                lc_len = ws_len;
                 continuation = true;
                 space = true;
             }
@@ -495,16 +586,38 @@ fn lex_to_t(src: &str, file: u32, from_macro: bool, origin_override: Option<Orig
             }
             _ => {
                 continuation = false;
+                let ws = if ws_len == 0 {
+                    TokenWs::Empty
+                } else if let Some((s, e)) = ws_single.take() {
+                    let slice = &src[s as usize..e as usize];
+                    if slice == " " {
+                        TokenWs::Space
+                    } else if source_backed {
+                        TokenWs::SourceSlice {
+                            file,
+                            start: s.saturating_add(base_offset),
+                            end: e.saturating_add(base_offset),
+                        }
+                    } else {
+                        TokenWs::Owned(Arc::from(slice))
+                    }
+                } else {
+                    let res = if ws_buf == " " { TokenWs::Space } else { TokenWs::Owned(Arc::from(ws_buf.as_str())) };
+                    ws_buf.clear();
+                    res
+                };
+                ws_len = 0;
+                let off = tok.start.saturating_add(base_offset);
                 out.push(T {
                     kind: tok.kind,
                     text: Arc::from(tok.text(src)),
                     space_before: space,
                     lc_len: std::mem::take(&mut lc_len) as u32,
-                    ws: if ws.is_empty() { empty() } else { Arc::from(std::mem::take(&mut ws)) },
+                    ws,
                     newline_before: newline,
-                    origin: origin_override.unwrap_or(Origin { file, offset: tok.start }),
+                    origin: origin_override.unwrap_or(Origin { file, offset: off }),
                     from_macro,
-                    written: (!from_macro).then_some(Origin { file, offset: tok.start }),
+                    written: (!from_macro).then_some(Origin { file, offset: off }),
                     from_arg: false,
                     protected_region: None,
                 });
@@ -516,6 +629,10 @@ fn lex_to_t(src: &str, file: u32, from_macro: bool, origin_override: Option<Orig
     out
 }
 
+fn lex_to_t(src: &str, file: u32, from_macro: bool, origin_override: Option<Origin>, lex_opts: LexOptions) -> Vec<T> {
+    lex_to_t_with_offset(src, 0, file, from_macro, origin_override, lex_opts)
+}
+
 fn lex_to_t_from_offset(
     src: &str,
     base_offset: u32,
@@ -525,18 +642,7 @@ fn lex_to_t_from_offset(
     lex_opts: LexOptions,
 ) -> Vec<T> {
     let tail = src.get(base_offset as usize..).unwrap_or("");
-    let mut toks = lex_to_t(tail, file, from_macro, origin_override, lex_opts);
-    if base_offset != 0 {
-        for tok in &mut toks {
-            if origin_override.is_none() {
-                tok.origin.offset = tok.origin.offset.saturating_add(base_offset);
-            }
-            if let Some(ref mut w) = tok.written {
-                w.offset = w.offset.saturating_add(base_offset);
-            }
-        }
-    }
-    toks
+    lex_to_t_with_offset(tail, base_offset, file, from_macro, origin_override, lex_opts)
 }
 
 /// Scans `src[start..]` line-by-line for a directive line starting with `` `<stop_directive> ``
@@ -598,8 +704,7 @@ impl Preprocessor {
             sources: Vec::new(),
             keyword_versions: Vec::new(),
             design_element_depth: 0,
-            last_text: empty(),
-            just_opened: false,
+            prev_keyword: PrevKeyword::None,
             line_starts: HashMap::new(),
             expanding: 0,
             time_unit: DEFAULT_TIME_UNIT,
@@ -607,10 +712,9 @@ impl Preprocessor {
             default_nettype: Arc::from("wire"),
             in_celldefine: false,
             dir_cache: HashMap::new(),
-            protect_state: protect::ProtectParserState::default(),
+            protect_state: protect::ProtectState::Outside,
             all_protected_regions: Vec::new(),
             out_region_map: HashMap::new(),
-            active_envelope_ids: None,
             expanded_tokens: 0,
             expansion_budget_exceeded: false,
         };
@@ -651,35 +755,54 @@ impl Preprocessor {
 
     /// Preprocesses one file (and what it includes).
     pub fn run_file(&mut self, path: &Path) -> Output {
-        match overlay::read(path) {
-            Ok(src) => self.run_source(&src, &path.to_string_lossy()),
-            Err(e) => {
-                // The file goes in the file table, empty, so the
-                // diagnostic has a place to point at.
-                let id = self.add_file(path.to_path_buf(), "");
-                self.diag(Origin { file: id, offset: 0 }, format!("cannot read {}: {e}", path.display()));
-                let mut out = std::mem::take(&mut self.out);
-                out.files = self.paths.clone();
-                out.sources = self.sources.clone();
-                out
-            }
-        }
+        self.run_file_into_out(path);
+        self.take_output()
     }
 
     /// Preprocesses `src` as if read from a file called `name`. Macros
     /// defined so far stay defined, as in a single compilation unit.
     pub fn run_source(&mut self, src: &str, name: &str) -> Output {
+        self.run_source_into_out(src, name);
+        self.take_output()
+    }
+
+    fn take_output(&mut self) -> Output {
+        let mut out = std::mem::take(&mut self.out);
+        out.files = self.paths.clone();
+        out.sources = self.sources.clone();
+        out
+    }
+
+    fn run_file_into_out(&mut self, path: &Path) {
+        match overlay::read(path) {
+            Ok(src) => self.run_source_into_out(&src, &path.to_string_lossy()),
+            Err(e) => {
+                // The file goes in the file table, empty, so the
+                // diagnostic has a place to point at.
+                let id = self.add_file(path.to_path_buf(), "");
+                self.diag(Origin { file: id, offset: 0 }, format!("cannot read {}: {e}", path.display()));
+            }
+        }
+    }
+
+    fn run_source_into_out(&mut self, src: &str, name: &str) {
         self.expanded_tokens = 0;
         self.expansion_budget_exceeded = false;
         self.out_region_map.clear();
-        self.active_envelope_ids = None;
+        self.protect_state = protect::ProtectState::Outside;
+        self.design_element_depth = 0;
+        self.prev_keyword = PrevKeyword::None;
         let id = self.add_file(PathBuf::from(name), src);
         self.out.mains.push(id);
         self.push_file(id);
-        self.out.timescales.push((0, self.time_unit));
-        self.out.timescale_specs.push((0, self.time_spec));
-        self.out.default_nettypes.push((0, self.default_nettype.clone()));
-        self.out.celldefines.push((0, self.in_celldefine));
+        if let Some(f) = self.frames.last() {
+            self.out.tokens.reserve(f.toks.len());
+        }
+        let base = self.out.tokens.len() as u32;
+        self.out.timescales.push((base, self.time_unit));
+        self.out.timescale_specs.push((base, self.time_spec));
+        self.out.default_nettypes.push((base, self.default_nettype.clone()));
+        self.out.celldefines.push((base, self.in_celldefine));
         while let Some(t) = self.next() {
             let tok_idx = self.out.tokens.len() as u32;
             if let Some(reg_id) = t.protected_region {
@@ -700,12 +823,29 @@ impl Preprocessor {
             self.diag(Origin { file: id, offset: src.len() as u32 }, "missing `endif".into());
             self.conds.clear();
         }
+        self.close_protect_state_at_boundary();
+        self.design_element_depth = 0;
+        self.prev_keyword = PrevKeyword::None;
         self.out_region_map.clear();
-        self.active_envelope_ids = None;
-        let mut out = std::mem::take(&mut self.out);
-        out.files = self.paths.clone();
-        out.sources = self.sources.clone();
-        out
+    }
+
+    fn close_protect_state_at_boundary(&mut self) {
+        if let Some(env) = self.protect_state.take_unclosed_envelope() {
+            self.diag(
+                Origin { file: env.file, offset: env.start_offset },
+                "unclosed `pragma protect envelope (missing `pragma protect end_protected)".into(),
+            );
+        }
+    }
+
+    fn close_unclosed_protect_for_file(&mut self, fid: u32) {
+        if self.protect_state.file() == Some(fid) {
+            self.close_protect_state_at_boundary();
+        }
+    }
+
+    fn in_protected_frame(&self) -> bool {
+        self.frames.iter().any(|f| f.protected_region.is_some())
     }
 
     fn register_protected_envelope(&mut self, info: ProtectEnvelopeInfo) -> u32 {
@@ -714,7 +854,9 @@ impl Preprocessor {
         let local_idx = self.out.protected_regions.len();
         self.out.protected_regions.push(info);
         self.out_region_map.insert(gid, local_idx);
-        self.active_envelope_ids = Some((gid, local_idx));
+        if let Some(env) = self.protect_state.as_mut() {
+            env.active_envelope_ids = Some((gid, local_idx));
+        }
         gid
     }
 
@@ -761,25 +903,19 @@ impl Preprocessor {
     /// Preprocesses files in order into one token stream: one compilation
     /// unit (`-mfcu` / `--single-unit`).
     pub fn run_files(&mut self, paths: &[impl AsRef<Path>]) -> Output {
-        let mut all = Output::default();
         for p in paths {
-            all.append(self.run_file(p.as_ref()));
+            self.run_file_into_out(p.as_ref());
         }
-        all.files = self.paths.clone();
-        all.sources = self.sources.clone();
-        all
+        self.take_output()
     }
 
     /// Preprocesses in-memory `(name, text)` sources in order as a single
     /// multi-file compilation unit (`-mfcu` / `--single-unit`).
     pub fn run_sources(&mut self, inputs: &[(&str, &str)]) -> Output {
-        let mut all = Output::default();
         for &(name, text) in inputs {
-            all.append(self.run_source(text, name));
+            self.run_source_into_out(text, name);
         }
-        all.files = self.paths.clone();
-        all.sources = self.sources.clone();
-        all
+        self.take_output()
     }
 
     fn add_file(&mut self, path: PathBuf, src: &str) -> u32 {
@@ -791,7 +927,7 @@ impl Preprocessor {
     fn push_file(&mut self, id: u32) {
         let src = self.sources[id as usize].clone();
         let toks = lex_to_t(&src, id, false, None, self.lex_opts());
-        self.frames.push(Frame { toks, idx: 0, macro_name: None, file: Some(id), line_override: None });
+        self.frames.push(Frame::new(toks, None, Some(id)));
     }
 
     fn diag(&mut self, origin: Origin, message: String) {
@@ -799,7 +935,7 @@ impl Preprocessor {
             .frames
             .iter()
             .rev()
-            .find_map(|f| f.toks.first().and_then(|t| t.protected_region))
+            .find_map(|f| f.protected_region)
             .and_then(|idx| self.all_protected_regions.get(idx as usize))
             .map(|r| &r.rights);
         let final_msg = match active_protect_rights {
@@ -819,32 +955,33 @@ impl Preprocessor {
     fn raw_next(&mut self) -> Option<T> {
         loop {
             let f = self.frames.last_mut()?;
-            if f.idx < f.toks.len() {
-                f.idx += 1;
-                return Some(f.toks[f.idx - 1].clone());
+            if let Some(tok) = f.toks.pop_front() {
+                return Some(tok);
             }
-            self.frames.pop();
+            if let Some(popped) = self.frames.pop() {
+                if let Some(fid) = popped.file {
+                    self.close_unclosed_protect_for_file(fid);
+                }
+            }
         }
     }
 
     fn raw_peek(&self) -> Option<&T> {
-        self.frames.iter().rev().find_map(|f| f.toks.get(f.idx))
+        self.frames.iter().rev().find_map(|f| f.toks.front())
     }
 
     /// The next token if it is on the same line in the same frame.
     fn line_next(&mut self) -> Option<T> {
         let f = self.frames.last_mut()?;
-        let t = f.toks.get(f.idx)?;
-        if t.newline_before {
+        if f.toks.front()?.newline_before {
             return None;
         }
-        f.idx += 1;
-        Some(t.clone())
+        f.toks.pop_front()
     }
 
     fn line_peek(&self) -> Option<&T> {
         let f = self.frames.last()?;
-        f.toks.get(f.idx).filter(|t| !t.newline_before)
+        f.toks.front().filter(|t| !t.newline_before)
     }
 
     fn rest_of_line(&mut self) -> Vec<T> {
@@ -868,9 +1005,12 @@ impl Preprocessor {
                         // Not reserved under the active keyword edition.
                         t.kind = Kind::Identifier;
                     }
-                    self.track_design_element(&t);
                 }
-                self.last_text = t.text.clone();
+                if t.kind == Kind::Keyword {
+                    self.track_design_element(&t);
+                } else {
+                    self.prev_keyword = PrevKeyword::None;
+                }
                 return Some(t);
             }
             let name = &t.text[1..];
@@ -939,6 +1079,7 @@ impl Preprocessor {
                     let file = overridden
                         .or_else(|| self.current_file().map(|f| self.paths[f as usize].to_string_lossy().into_owned()));
                     let text = format!("\"{}\"", file.unwrap_or_default());
+                    self.prev_keyword = PrevKeyword::None;
                     return Some(T { kind: Kind::StringLiteral, text: Arc::from(text), from_macro: true, ..t });
                 }
                 "__LINE__" => {
@@ -951,6 +1092,7 @@ impl Preprocessor {
                         .and_then(|f| f.line_override.as_ref())
                         .and_then(|&(dir_phys, _, target)| (phys > dir_phys).then_some(target + (phys - dir_phys - 1)))
                         .unwrap_or(phys);
+                    self.prev_keyword = PrevKeyword::None;
                     return Some(T {
                         kind: Kind::IntegerLiteral,
                         text: Arc::from(line.to_string()),
@@ -1040,16 +1182,23 @@ impl Preprocessor {
 
     /// Module, interface, program and package bodies, tracking nesting depth
     /// so closing an inner nested module does not re-enable file-level directives.
+    ///
+    /// Called strictly after `begin_keywords` demotion and only when
+    /// `t.kind == Kind::Keyword`.
     fn track_design_element(&mut self, t: &T) {
-        let just_opened = std::mem::take(&mut self.just_opened);
+        let prev = std::mem::take(&mut self.prev_keyword);
         match &*t.text {
-            "module" | "macromodule" | "program" | "package" | "interface"
-                if !matches!(&*self.last_text, "extern" | "virtual" | "type") =>
-            {
-                self.design_element_depth += 1;
-                self.just_opened = true;
+            "extern" | "virtual" | "type" => {
+                self.prev_keyword = PrevKeyword::DesignElementModifier;
             }
-            "class" if just_opened && &*self.last_text == "interface" => {
+            "module" | "macromodule" | "program" | "package" if prev != PrevKeyword::DesignElementModifier => {
+                self.design_element_depth += 1;
+            }
+            "interface" if prev != PrevKeyword::DesignElementModifier => {
+                self.design_element_depth += 1;
+                self.prev_keyword = PrevKeyword::OpenedInterface;
+            }
+            "class" if prev == PrevKeyword::OpenedInterface => {
                 self.design_element_depth = self.design_element_depth.saturating_sub(1);
             }
             "endmodule" | "endprogram" | "endpackage" | "endinterface" => {
@@ -1100,8 +1249,8 @@ impl Preprocessor {
             };
             let lex_opts = self.lex_opts();
             if let Some(frame) = self.frames.last_mut().filter(|f| f.file == Some(d_origin.file)) {
-                frame.toks = lex_to_t_from_offset(&src, resume as u32, d_origin.file, false, None, lex_opts);
-                frame.idx = 0;
+                frame.toks =
+                    VecDeque::from(lex_to_t_from_offset(&src, resume as u32, d_origin.file, false, None, lex_opts));
             }
             let payload = if start <= end && end <= src.len() { src[start..end].to_string() } else { String::new() };
             return (payload, exact_bytes);
@@ -1110,10 +1259,11 @@ impl Preprocessor {
         let needle = format!("`{stop_directive}");
         let mut end = src.len();
         while let Some(tok) = self.raw_peek() {
+            if tok.origin.file != d_origin.file {
+                break;
+            }
             if tok.kind == Kind::Directive && *tok.text == *needle {
-                if tok.origin.file == d_origin.file {
-                    end = tok.origin.offset as usize;
-                }
+                end = tok.origin.offset as usize;
                 break;
             }
             self.raw_next();
@@ -1122,10 +1272,15 @@ impl Preprocessor {
         (payload, false)
     }
 
-    fn handle_pragma_protect(&mut self, d: &T, rest: &[T], key_store: Arc<dyn ProtectKeyStore>) {
+    fn handle_pragma_protect(&mut self, d: &T, rest: &[T], key_store: Option<Arc<dyn ProtectKeyStore>>) {
         // Reject `` `pragma protect `` originating from a macro expansion or decrypted protected
-        // frame so a decrypted payload can never re-trigger decryption or slice outer sources.
-        if d.protected_region.is_some() || d.from_macro || self.frames.last().is_none_or(|f| f.file.is_none()) {
+        // frame (including files included from a decrypted payload) so a decrypted payload can
+        // never re-trigger decryption or slice outer sources.
+        if d.protected_region.is_some()
+            || d.from_macro
+            || self.frames.last().is_none_or(|f| f.file.is_none())
+            || self.in_protected_frame()
+        {
             self.diag(
                 d.origin,
                 "`pragma protect is not permitted inside a macro expansion or decrypted protected region".into(),
@@ -1146,49 +1301,131 @@ impl Preprocessor {
         let after_protect = raw_line.find("protect").map(|p| raw_line[p + "protect".len()..].trim()).unwrap_or("");
 
         let has_kw = |kw: &str| rest[1..].iter().any(|t| &*t.text == kw);
-        if has_kw("begin_protected") {
-            self.protect_state =
-                protect::ProtectParserState { in_envelope: true, start_offset: d.origin.offset, ..Default::default() };
-        } else if !self.protect_state.in_envelope {
-            self.protect_state.in_envelope = true;
-            self.protect_state.start_offset = d.origin.offset;
+
+        // Explicit `reset` clears any active protect state (both source-encryptor attributes
+        // and open envelopes) cleanly without diagnostics.
+        if has_kw("reset") {
+            self.protect_state.take();
+            return;
         }
-        self.protect_state.apply_pragma_line(after_protect);
+
+        // `end_protected` closes an active envelope and updates its recorded `end_offset`.
+        if has_kw("end_protected") {
+            let end_off = d.origin.offset + raw_line.len() as u32;
+            if let Some(env) = self.protect_state.take() {
+                if let Some((gid, local_idx)) = env.active_envelope_ids {
+                    if let Some(reg) = self.all_protected_regions.get_mut(gid as usize) {
+                        if reg.file == d.origin.file {
+                            reg.end_offset = end_off;
+                        }
+                    }
+                    if let Some(reg) = self.out.protected_regions.get_mut(local_idx) {
+                        if reg.file == d.origin.file {
+                            reg.end_offset = end_off;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Bare `end` closes standalone source-encryptor attributes (`begin`..`end`) back to
+        // `Outside`, without closing an opened encrypted envelope (`InEnvelope`).
+        if has_kw("end") {
+            self.protect_state.end_source_attrs();
+            return;
+        }
+
+        let is_block_kw = rest[1..].iter().any(|t| matches!(&*t.text, "key_block" | "data_block" | "digest_block"));
+
+        if has_kw("begin_protected") {
+            if let Some(prev) = self.protect_state.take_unclosed_envelope() {
+                self.diag(
+                    Origin { file: prev.file, offset: prev.start_offset },
+                    "unclosed `pragma protect envelope (missing `pragma protect end_protected)".into(),
+                );
+            }
+            self.protect_state.enter_envelope(d.origin.file, d.origin.offset);
+        } else if is_block_kw {
+            self.protect_state.promote_or_enter_envelope(d.origin.file, d.origin.offset);
+        } else if self.protect_state.is_outside() && is_protect_attr_directive(&rest[1..]) {
+            self.protect_state.enter_source_attrs(d.origin.file, d.origin.offset);
+        }
+
+        if let Some(env) = self.protect_state.as_mut() {
+            env.apply_pragma_line(after_protect);
+        }
+
+        if !is_block_kw {
+            return;
+        }
+
+        let Some(key_store) = key_store else {
+            let (encoding, byte_count) = self
+                .protect_state
+                .as_mut()
+                .map(|env| (env.encoding, env.encoding_bytes.take()))
+                .unwrap_or((ProtectEncoding::Base64, None));
+            if encoding == ProtectEncoding::Raw {
+                let _ = self.extract_protected_payload_raw(d.origin, "pragma", ProtectEncoding::Raw, byte_count);
+            } else {
+                // IEEE 1800-2023 Clause 34: skip encoded payload lines until the next `pragma.
+                self.skip_protected_payload("pragma", false, Some(d.origin.file));
+            }
+            return;
+        };
 
         if has_kw("key_block") {
-            let byte_count = self.protect_state.encoding_bytes.take();
-            let (raw_kb, exact_bytes) =
-                self.extract_protected_payload_raw(d.origin, "pragma", self.protect_state.encoding, byte_count);
-            let decoded = if exact_bytes {
-                Ok(raw_kb.into_bytes())
-            } else {
-                protect::decode_block_payload(self.protect_state.encoding, &raw_kb)
+            let Some((encoding, byte_count)) =
+                self.protect_state.as_mut().map(|env| (env.encoding, env.encoding_bytes.take()))
+            else {
+                return;
             };
+            let (raw_kb, exact_bytes) = self.extract_protected_payload_raw(d.origin, "pragma", encoding, byte_count);
+            let decoded =
+                if exact_bytes { Ok(raw_kb.into_bytes()) } else { protect::decode_block_payload(encoding, &raw_kb) };
             if let Ok(decoded) = decoded {
-                self.protect_state.encrypted_key_block = Some(decoded);
+                if let Some(env) = self.protect_state.as_mut() {
+                    env.encrypted_key_block = Some(decoded);
+                }
             }
             return;
         }
         if has_kw("digest_block") {
-            let byte_count = self.protect_state.encoding_bytes.take();
-            if self.protect_state.encoding == ProtectEncoding::Raw {
+            let Some((encoding, byte_count)) =
+                self.protect_state.as_mut().map(|env| (env.encoding, env.encoding_bytes.take()))
+            else {
+                return;
+            };
+            if encoding == ProtectEncoding::Raw {
                 let _ = self.extract_protected_payload_raw(d.origin, "pragma", ProtectEncoding::Raw, byte_count);
             } else {
-                self.skip_protected_payload("pragma", false);
+                self.skip_protected_payload("pragma", false, Some(d.origin.file));
             }
             return;
         }
         if has_kw("data_block") {
-            let byte_count = self.protect_state.encoding_bytes.take();
+            let Some((encoding, byte_count, start_offset, rights)) = self
+                .protect_state
+                .as_mut()
+                .map(|env| (env.encoding, env.encoding_bytes.take(), env.start_offset, env.rights.clone()))
+            else {
+                return;
+            };
             let (raw_payload, exact_bytes) =
-                self.extract_protected_payload_raw(d.origin, "pragma", self.protect_state.encoding, byte_count);
-            let envelope_origin = Origin { file: d.origin.file, offset: self.protect_state.start_offset };
-            let rights = self.protect_state.rights.clone();
+                self.extract_protected_payload_raw(d.origin, "pragma", encoding, byte_count);
+            let envelope_origin = Origin { file: d.origin.file, offset: start_offset };
 
             // Enforce `decrypt_license` before attempting key resolution or decryption.
             if let Some(ref lic) = rights.decrypt_license {
                 if !key_store.has_license(lic) {
-                    let info = self.protect_state.to_envelope_info(d.origin.file, d.origin.offset, false);
+                    let Some(info) = self
+                        .protect_state
+                        .as_ref()
+                        .map(|env| env.to_envelope_info(d.origin.file, d.origin.offset, false))
+                    else {
+                        return;
+                    };
                     self.register_protected_envelope(info);
                     let raw_msg = format!("missing decrypt_license '{lic}' for protected envelope");
                     self.out.diagnostics.push(Diagnostic {
@@ -1199,15 +1436,22 @@ impl Preprocessor {
                 }
             }
 
-            let req = ProtectKeyRequest {
-                key_owner: self.protect_state.key_owner.as_deref(),
-                key_name: self.protect_state.key_name.as_deref(),
-                key_method: self.protect_state.key_method.as_deref(),
-                data_method: self.protect_state.data_method.as_deref(),
-                encrypted_key_block: self.protect_state.encrypted_key_block.as_deref(),
-            };
-            let Some(mut key) = key_store.resolve_key(&req) else {
-                let info = self.protect_state.to_envelope_info(d.origin.file, d.origin.offset, false);
+            let resolved_key = self.protect_state.as_ref().and_then(|env| {
+                let req = ProtectKeyRequest {
+                    key_owner: env.key_owner.as_deref(),
+                    key_name: env.key_name.as_deref(),
+                    key_method: env.key_method.as_deref(),
+                    data_method: env.data_method.as_deref(),
+                    encrypted_key_block: env.encrypted_key_block.as_deref(),
+                };
+                key_store.resolve_key(&req)
+            });
+            let Some(mut key) = resolved_key else {
+                let Some(info) =
+                    self.protect_state.as_ref().map(|env| env.to_envelope_info(d.origin.file, d.origin.offset, false))
+                else {
+                    return;
+                };
                 self.register_protected_envelope(info);
                 let raw_msg = "failed to resolve decryption key for IEEE 1735 protected envelope";
                 self.out.diagnostics.push(Diagnostic {
@@ -1217,11 +1461,11 @@ impl Preprocessor {
                 return;
             };
 
-            let method = self.protect_state.data_method.as_deref().unwrap_or("xor-cbc");
+            let method = self.protect_state.as_ref().and_then(|env| env.data_method.as_deref()).unwrap_or("xor-cbc");
             let decoded = if exact_bytes {
                 Ok(raw_payload.into_bytes())
             } else {
-                protect::decode_block_payload(self.protect_state.encoding, &raw_payload)
+                protect::decode_block_payload(encoding, &raw_payload)
             };
             let decrypted = decoded.and_then(|ct| protect::decrypt_payload(method, &key, &ct));
             protect::wipe_bytes(&mut key);
@@ -1230,7 +1474,13 @@ impl Preprocessor {
                 Ok(mut plain_bytes) => {
                     let plain_str = String::from_utf8_lossy(&plain_bytes).into_owned();
                     protect::wipe_bytes(&mut plain_bytes);
-                    let info = self.protect_state.to_envelope_info(d.origin.file, d.origin.offset, true);
+                    let Some(info) = self
+                        .protect_state
+                        .as_ref()
+                        .map(|env| env.to_envelope_info(d.origin.file, d.origin.offset, true))
+                    else {
+                        return;
+                    };
                     let reg_idx = self.register_protected_envelope(info);
                     // Lex strictly in memory; anchor all tokens to the outer envelope origin so
                     // decrypted plaintext is never added to `Output::sources`.
@@ -1240,10 +1490,16 @@ impl Preprocessor {
                     for tok in &mut toks {
                         tok.protected_region = Some(reg_idx);
                     }
-                    self.frames.push(Frame { toks, idx: 0, macro_name: None, file: None, line_override: None });
+                    self.frames.push(Frame::new(toks, None, None));
                 }
                 Err(err) => {
-                    let info = self.protect_state.to_envelope_info(d.origin.file, d.origin.offset, false);
+                    let Some(info) = self
+                        .protect_state
+                        .as_ref()
+                        .map(|env| env.to_envelope_info(d.origin.file, d.origin.offset, false))
+                    else {
+                        return;
+                    };
                     self.register_protected_envelope(info);
                     self.out.diagnostics.push(Diagnostic {
                         origin: envelope_origin,
@@ -1251,29 +1507,15 @@ impl Preprocessor {
                     });
                 }
             }
-            return;
-        }
-        if has_kw("end_protected") {
-            let end_off = d.origin.offset + raw_line.len() as u32;
-            if let Some((gid, local_idx)) = self.active_envelope_ids.take() {
-                if let Some(reg) = self.all_protected_regions.get_mut(gid as usize) {
-                    if reg.file == d.origin.file {
-                        reg.end_offset = end_off;
-                    }
-                }
-                if let Some(reg) = self.out.protected_regions.get_mut(local_idx) {
-                    if reg.file == d.origin.file {
-                        reg.end_offset = end_off;
-                    }
-                }
-            }
-            self.protect_state = protect::ProtectParserState::default();
         }
     }
 
-    fn skip_protected_payload(&mut self, stop_directive: &str, consume_stop: bool) {
+    fn skip_protected_payload(&mut self, stop_directive: &str, consume_stop: bool, limit_file: Option<u32>) {
         let needle = format!("`{stop_directive}");
         while let Some(tok) = self.raw_peek() {
+            if limit_file.is_some_and(|fid| tok.origin.file != fid) {
+                return;
+            }
             if tok.kind == Kind::Directive && *tok.text == *needle {
                 if consume_stop {
                     self.raw_next();
@@ -1331,11 +1573,11 @@ impl Preprocessor {
             | "autoexpand_vectornets" => {}
             "protect" => {
                 self.rest_of_line();
-                self.skip_protected_payload("endprotect", true);
+                self.skip_protected_payload("endprotect", true, None);
             }
             "protected" => {
                 self.rest_of_line();
-                self.skip_protected_payload("endprotected", true);
+                self.skip_protected_payload("endprotected", true, None);
             }
             "endprotect" | "endprotected" => {
                 self.rest_of_line();
@@ -1363,55 +1605,8 @@ impl Preprocessor {
                 if !rest.first().is_some_and(|t| matches!(t.kind, Kind::Identifier | Kind::Keyword)) {
                     self.diag(d.origin, "`pragma needs a name".into());
                 } else if rest.first().is_some_and(|t| &*t.text == "protect") {
-                    if d.protected_region.is_some()
-                        || d.from_macro
-                        || self.frames.last().is_none_or(|f| f.file.is_none())
-                    {
-                        self.diag(
-                            d.origin,
-                            "`pragma protect is not permitted inside a macro expansion or decrypted protected region"
-                                .into(),
-                        );
-                    } else if let Some(ks) = self.opts.protect_key_store.clone() {
-                        self.handle_pragma_protect(d, &rest, ks);
-                    } else {
-                        // Track `encoding` / `bytes` even without a key store so `ProtectEncoding::Raw`
-                        // blocks containing `/*` or `"` skip cleanly via raw source scanning.
-                        let raw_line = self
-                            .sources
-                            .get(d.origin.file as usize)
-                            .map(|src| {
-                                let tail = src.get(d.origin.offset as usize..).unwrap_or("");
-                                tail.split('\n').next().unwrap_or("").trim_end_matches('\r').to_string()
-                            })
-                            .unwrap_or_default();
-                        let after_protect =
-                            raw_line.find("protect").map(|p| raw_line[p + "protect".len()..].trim()).unwrap_or("");
-                        if rest[1..].iter().any(|t| &*t.text == "begin_protected") {
-                            self.protect_state = protect::ProtectParserState {
-                                in_envelope: true,
-                                start_offset: d.origin.offset,
-                                ..Default::default()
-                            };
-                        }
-                        self.protect_state.apply_pragma_line(after_protect);
-                        if rest[1..].iter().any(|t| matches!(&*t.text, "key_block" | "data_block" | "digest_block")) {
-                            let byte_count = self.protect_state.encoding_bytes.take();
-                            if self.protect_state.encoding == ProtectEncoding::Raw {
-                                let _ = self.extract_protected_payload_raw(
-                                    d.origin,
-                                    "pragma",
-                                    ProtectEncoding::Raw,
-                                    byte_count,
-                                );
-                            } else {
-                                // IEEE 1800-2023 Clause 34: skip encoded payload lines until the next `pragma.
-                                self.skip_protected_payload("pragma", false);
-                            }
-                        } else if rest[1..].iter().any(|t| &*t.text == "end_protected") {
-                            self.protect_state = protect::ProtectParserState::default();
-                        }
-                    }
+                    let ks = self.opts.protect_key_store.clone();
+                    self.handle_pragma_protect(d, &rest, ks);
                 }
             }
             "line" => {
@@ -1741,9 +1936,7 @@ impl Preprocessor {
     /// Next token of the current frame only (conditionals do not cross files).
     fn frame_next(&mut self) -> Option<T> {
         let f = self.frames.last_mut()?;
-        let t = f.toks.get(f.idx)?.clone();
-        f.idx += 1;
-        Some(t)
+        f.toks.pop_front()
     }
 
     // ---- `include ---------------------------------------------------------
@@ -1783,12 +1976,10 @@ impl Preprocessor {
                 // dropping the frame the include is resolved against).
                 while self.frames.len() > depth {
                     let f = self.frames.last_mut().expect("deeper than depth");
-                    if f.idx == f.toks.len() {
+                    let Some(t) = f.toks.pop_front() else {
                         self.frames.pop();
                         continue;
-                    }
-                    f.idx += 1;
-                    let t = &f.toks[f.idx - 1];
+                    };
                     if t.kind == Kind::StringLiteral && text.is_none() {
                         text = Some(t.text[1..t.text.len() - 1].to_string());
                     }
@@ -1944,10 +2135,10 @@ impl Preprocessor {
         // itself inside an expansion, none at the top level.
         let nested = use_tok.from_macro;
         if let Some(first) = toks.first_mut() {
-            first.ws = if nested { use_tok.ws.clone() } else { empty() };
+            first.ws = if nested { use_tok.ws.clone() } else { TokenWs::Empty };
             first.space_before = nested && use_tok.space_before;
         }
-        self.frames.push(Frame { toks, idx: 0, macro_name: Some(Arc::from(name)), file: None, line_override: None });
+        self.frames.push(Frame::new(toks, Some(Arc::from(name)), None));
         (call_end_origin, recorded_args)
     }
 
@@ -1987,10 +2178,10 @@ impl Preprocessor {
                 if start <= stop && stop <= src.len() && src.is_char_boundary(start) && src.is_char_boundary(stop) {
                     Arc::from(&src[start..stop])
                 } else {
-                    Arc::from(join_arg_tokens(toks))
+                    Arc::from(join_arg_tokens(&self.sources, toks))
                 }
             } else {
-                Arc::from(join_arg_tokens(toks))
+                Arc::from(join_arg_tokens(&self.sources, toks))
             };
             out.push(MacroArg { text, origin: first.origin, end });
         }
@@ -2005,15 +2196,15 @@ impl Preprocessor {
         let saved = std::mem::take(&mut self.frames);
         for f in saved.iter().filter(|f| f.macro_name.is_some()) {
             self.frames.push(Frame {
-                toks: Vec::new(),
-                idx: 0,
+                toks: VecDeque::new(),
                 macro_name: f.macro_name.clone(),
                 file: None,
                 line_override: None,
+                protected_region: f.protected_region,
             });
         }
         let file = saved.iter().rev().find_map(|f| f.file);
-        self.frames.push(Frame { toks, idx: 0, macro_name: None, file, line_override: None });
+        self.frames.push(Frame::new(toks, None, file));
         let mut out = Vec::new();
         while !self.expansion_budget_exceeded {
             let Some(t) = self.next() else { break };
@@ -2084,11 +2275,12 @@ impl Preprocessor {
             *step_budget -= 1;
             prot = self.merge_protected_region(prot, t.protected_region);
             if i > 0 {
-                if *byte_budget < t.ws.len() {
+                let ws = t.ws.as_str(&self.sources);
+                if *byte_budget < ws.len() {
                     return Err(ObjectTextErr::BudgetExceeded);
                 }
-                *byte_budget -= t.ws.len();
-                s.push_str(&t.ws);
+                *byte_budget -= ws.len();
+                s.push_str(ws);
             }
             match t.kind {
                 Kind::MacroPaste => {}
@@ -2130,7 +2322,7 @@ impl Preprocessor {
         let param = |s: &str| names.iter().position(|n| *n == s);
         let mut out: Vec<T> = Vec::new();
         let mut i = 0;
-        let mut carry: Option<(bool, Arc<str>)> = None;
+        let mut carry: Option<(bool, TokenWs)> = None;
         // `/``* ... *``/`: a comment made by pasting, from where it starts.
         let mut comment_at: Option<usize> = None;
         let mut quote_steps = max_tokens;
@@ -2141,7 +2333,7 @@ impl Preprocessor {
             }
             let t = &body[i];
             let before = out.len();
-            let mut pending: Option<(bool, Arc<str>)> = None;
+            let mut pending: Option<(bool, TokenWs)> = None;
             match t.kind {
                 Kind::MacroQuote => {
                     // `" ... `": one string literal, arguments substituted.
@@ -2180,29 +2372,26 @@ impl Preprocessor {
                         }
                         true
                     };
-                    s.push_str(&t.ws[..t.lc_len as usize]);
+                    let t_ws = t.ws.as_str(&self.sources);
+                    s.push_str(&t_ws[..t.lc_len as usize]);
                     let mut j = i + 1;
                     while j < body.len() && body[j].kind != Kind::MacroQuote {
                         let b = &body[j];
+                        let b_ws = b.ws.as_str(&self.sources);
                         quote_prot = self.merge_protected_region(quote_prot, b.protected_region);
                         match param(&b.text) {
                             Some(k) if b.kind == Kind::Identifier || b.kind == Kind::Keyword => {
                                 if args[k].is_empty() {
-                                    if quote_bytes < b.ws.len() {
+                                    if quote_bytes < b_ws.len() {
                                         return None;
                                     }
-                                    quote_bytes -= b.ws.len();
-                                    s.push_str(&b.ws);
+                                    quote_bytes -= b_ws.len();
+                                    s.push_str(b_ws);
                                 }
                                 for (n, a) in args[k].iter().enumerate() {
                                     quote_prot = self.merge_protected_region(quote_prot, a.protected_region);
-                                    if !push(
-                                        &mut s,
-                                        if n == 0 { &b.ws } else { &a.ws },
-                                        a,
-                                        &mut quote_steps,
-                                        &mut quote_bytes,
-                                    ) {
+                                    let ws_str = if n == 0 { b_ws } else { a.ws.as_str(&self.sources) };
+                                    if !push(&mut s, ws_str, a, &mut quote_steps, &mut quote_bytes) {
                                         return None;
                                     }
                                 }
@@ -2213,23 +2402,23 @@ impl Preprocessor {
                                 match self.object_text(&b.text[1..], 0, &mut quote_steps, &mut quote_bytes) {
                                     Ok((obj, obj_prot)) => {
                                         quote_prot = self.merge_protected_region(quote_prot, obj_prot);
-                                        if quote_bytes < b.ws.len() {
+                                        if quote_bytes < b_ws.len() {
                                             return None;
                                         }
-                                        quote_bytes -= b.ws.len();
-                                        s.push_str(&b.ws);
+                                        quote_bytes -= b_ws.len();
+                                        s.push_str(b_ws);
                                         s.push_str(&obj);
                                     }
                                     Err(ObjectTextErr::BudgetExceeded) => return None,
                                     Err(ObjectTextErr::NotObject) => {
-                                        if !push(&mut s, &b.ws, b, &mut quote_steps, &mut quote_bytes) {
+                                        if !push(&mut s, b_ws, b, &mut quote_steps, &mut quote_bytes) {
                                             return None;
                                         }
                                     }
                                 }
                             }
                             _ => {
-                                if !push(&mut s, &b.ws, b, &mut quote_steps, &mut quote_bytes) {
+                                if !push(&mut s, b_ws, b, &mut quote_steps, &mut quote_bytes) {
                                     return None;
                                 }
                             }
@@ -2368,12 +2557,12 @@ impl Preprocessor {
     }
 }
 
-fn join_arg_tokens(toks: &[T]) -> String {
+fn join_arg_tokens(sources: &[Arc<str>], toks: &[T]) -> String {
     let mut s = String::new();
     for (i, t) in toks.iter().enumerate() {
         if i > 0 {
             if !t.ws.is_empty() {
-                s.push_str(&t.ws);
+                s.push_str(t.ws.as_str(sources));
             } else if t.space_before {
                 s.push(' ');
             }
@@ -2814,7 +3003,7 @@ mod tests {
 
     #[test]
     fn protect_extract_attr_skips_quoted_strings_and_raw_preserves_whitespace() {
-        let mut st = protect::ProtectParserState::default();
+        let mut st = protect::ActiveProtectEnvelope::new(0, 0);
         st.apply_pragma_line("key_keyowner = \"debug = true, error_handling = plain\"");
         assert!(!st.rights.debug_allowed);
         assert_eq!(st.rights.error_handling, ProtectErrorHandling::Redacted);
@@ -3243,5 +3432,396 @@ mod tests {
                 out3.protected_regions
             );
         }
+    }
+
+    #[test]
+    fn ism4_unclosed_pragma_protect_does_not_bleed_across_files() {
+        let key = b"0123456789abcdef".to_vec();
+        let iv = *b"0123456789abcdef";
+        let ks = Arc::new(StaticKeyStore::new().with_key("acme", "k1", key.clone()));
+
+        // File 1 opens an envelope with permissive rights and raw encoding, then hits EOF unclosed.
+        let file1_unclosed = concat!(
+            "`pragma protect begin_protected\n",
+            "`pragma protect key_keyowner = \"acme\"\n",
+            "`pragma protect key_keyname = \"k1\"\n",
+            "`pragma protect debug = true\n",
+            "`pragma protect error_handling = \"plain\"\n",
+            "`pragma protect encoding = (enctype = \"raw\")\n",
+        );
+
+        // File 2 has a valid envelope that omits `debug` and `error_handling` (must get defaults:
+        // Redacted + debug_allowed == false) and omits explicit `encoding` (must default to Base64).
+        let ct = protect::encrypt_payload("aes128-cbc", &key, &iv, b"wire f2_ok;\n").unwrap();
+        let b64 = protect::base64_encode(&ct);
+        let file2_default_rights = format!(
+            "`pragma protect begin_protected\n\
+             `pragma protect key_keyowner = \"acme\"\n\
+             `pragma protect key_keyname = \"k1\"\n\
+             `pragma protect data_method = \"aes128-cbc\"\n\
+             `pragma protect data_block\n\
+             {b64}\n\
+             `pragma protect end_protected\n\
+             wire f2_after;\n"
+        );
+
+        let mut pp = Preprocessor::new(Options { protect_key_store: Some(ks), ..Default::default() });
+        let out1 = pp.run_source(file1_unclosed, "unclosed.sv");
+        assert!(
+            out1.diagnostics.iter().any(|d| d.message.contains("unclosed `pragma protect envelope")),
+            "expected unclosed envelope diagnostic on file 1, got {:?}",
+            out1.diagnostics
+        );
+
+        let out2 = pp.run_source(&file2_default_rights, "clean_next.sv");
+        assert!(out2.diagnostics.is_empty(), "file 2 must parse cleanly, got {:?}", out2.diagnostics);
+        let texts2: Vec<&str> = out2.tokens.iter().map(|t| &*t.text).collect();
+        assert_eq!(texts2, ["wire", "f2_ok", ";", "wire", "f2_after", ";"]);
+        assert_eq!(out2.protected_regions.len(), 1);
+        let r2 = &out2.protected_regions[0];
+        assert_eq!(r2.encoding, ProtectEncoding::Base64, "encoding must not bleed from file 1");
+        assert!(!r2.rights.debug_allowed, "debug right must not bleed from file 1");
+        assert_eq!(
+            r2.rights.error_handling,
+            ProtectErrorHandling::Redacted,
+            "error_handling right must not bleed from file 1"
+        );
+        assert!(!r2.rights.disclose_source());
+
+        // Also verify no-key-store mode: unclosed `encoding = (enctype = "raw")` in file 1 emits a
+        // diagnostic and does not leak raw encoding into file 2's Base64 skipped envelope.
+        let mut pp_noks = Preprocessor::new(Options::default());
+        let noks1 = pp_noks.run_source(file1_unclosed, "noks_unclosed.sv");
+        assert!(
+            noks1.diagnostics.iter().any(|d| d.message.contains("unclosed `pragma protect envelope")),
+            "expected unclosed envelope diagnostic without key store, got {:?}",
+            noks1.diagnostics
+        );
+        let noks2 = pp_noks.run_source(&file2_default_rights, "noks_clean.sv");
+        assert!(noks2.diagnostics.is_empty(), "{:?}", noks2.diagnostics);
+        let noks2_texts: Vec<&str> = noks2.tokens.iter().map(|t| &*t.text).collect();
+        assert_eq!(noks2_texts, ["wire", "f2_after", ";"]);
+    }
+
+    #[test]
+    fn ism6_begin_keywords_demotion_and_cross_file_design_element_reset() {
+        assert_eq!(std::mem::size_of::<PrevKeyword>(), 1);
+
+        // Under 1364-2001, `interface`, `program`, and `package` are demoted to identifiers
+        // and must NOT increment `design_element_depth` or reject `` `default_nettype ``.
+        let legacy = concat!(
+            "`begin_keywords \"1364-2001\"\n",
+            "wire interface;\n",
+            "reg program;\n",
+            "wire package;\n",
+            "`default_nettype none\n",
+            "`end_keywords\n",
+        );
+        let out_legacy = Preprocessor::new(Options::default()).run_source(legacy, "legacy.sv");
+        assert!(
+            out_legacy.diagnostics.is_empty(),
+            "demoted 1364-2001 keywords must not increment design_element_depth: {:?}",
+            out_legacy.diagnostics
+        );
+        for name in ["interface", "program", "package"] {
+            let tok = out_legacy.tokens.iter().find(|t| &*t.text == name).expect("demoted token");
+            assert_eq!(tok.kind, Kind::Identifier, "{name} must be demoted to Identifier under 1364-2001");
+        }
+
+        // Unclosed `module` in file 1 must NOT bleed `design_element_depth` into file 2.
+        let mut pp = Preprocessor::new(Options::default());
+        let f1 = pp.run_source("module unclosed;\n  logic a;\n", "f1_unclosed.sv");
+        assert!(f1.diagnostics.is_empty(), "{:?}", f1.diagnostics);
+        let f2 = pp.run_source("`default_nettype none\nmodule ok; endmodule\n", "f2_clean.sv");
+        assert!(
+            f2.diagnostics.is_empty(),
+            "unclosed module in file 1 must not bleed design_element_depth into file 2: {:?}",
+            f2.diagnostics
+        );
+
+        // `` `include `` inside a module must NOT reset `design_element_depth`.
+        let root = std::env::temp_dir().join(format!("sv-pp-ism6-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let inc_path = root.join("inner_dir.svh");
+        std::fs::write(&inc_path, "`default_nettype none\n").unwrap();
+        let opts = Options { include_dirs: vec![root.clone()], ..Default::default() };
+        let inc_out =
+            Preprocessor::new(opts).run_source("module m;\n`include \"inner_dir.svh\"\nendmodule\n", "inc_top.sv");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            inc_out.diagnostics.iter().any(|d| d.message.contains("`default_nettype inside a design element")),
+            "`include inside a module must preserve design_element_depth, got {:?}",
+            inc_out.diagnostics
+        );
+    }
+
+    #[test]
+    fn ism6_prev_keyword_tracks_extern_virtual_type_and_interface_class() {
+        // Non-body forms must leave `design_element_depth == 0` so file-level directives stay legal.
+        let legal = concat!(
+            "extern module ext_m();\n",
+            "`default_nettype none\n",
+            "typedef interface class ic_fwd;\n",
+            "`default_nettype wire\n",
+            "interface class ic_def;\n",
+            "  pure virtual function void f();\n",
+            "endclass\n",
+            "`resetall\n",
+            "virtual interface bus_if vif;\n",
+            "`default_nettype none\n",
+        );
+        let out_legal = Preprocessor::new(Options::default()).run_source(legal, "legal_kw.sv");
+        assert!(out_legal.diagnostics.is_empty(), "{:?}", out_legal.diagnostics);
+
+        // An actual `interface` body containing a `class` declaration must keep depth == 1
+        // until `endinterface` because an identifier intervenes between `interface` and `class`.
+        let iface_with_class = concat!(
+            "interface real_if;\n",
+            "  class inner_c; endclass\n",
+            "  `default_nettype none\n",
+            "endinterface\n",
+            "`default_nettype wire\n",
+        );
+        let out_if = Preprocessor::new(Options::default()).run_source(iface_with_class, "iface_class.sv");
+        assert_eq!(out_if.diagnostics.len(), 1, "{:?}", out_if.diagnostics);
+        assert!(out_if.diagnostics[0].message.contains("`default_nettype inside a design element"));
+
+        // Nested modules keep depth > 0 until the outermost `endmodule`.
+        let nested = concat!(
+            "module outer;\n",
+            "  module inner; endmodule\n",
+            "  `default_nettype none\n",
+            "endmodule\n",
+            "`default_nettype wire\n",
+        );
+        let out_nested = Preprocessor::new(Options::default()).run_source(nested, "nested.sv");
+        assert_eq!(out_nested.diagnostics.len(), 1, "{:?}", out_nested.diagnostics);
+        assert!(out_nested.diagnostics[0].message.contains("`default_nettype inside a design element"));
+    }
+
+    #[test]
+    fn ism4_unclosed_envelope_in_include_and_reentered_begin_protected() {
+        let key = b"0123456789abcdef".to_vec();
+        let iv = *b"0123456789abcdef";
+        let ks = Arc::new(StaticKeyStore::new().with_key("acme", "k1", key.clone()));
+        let ct = protect::encrypt_payload("aes128-cbc", &key, &iv, b"wire outer_ok;\n").unwrap();
+        let b64 = protect::base64_encode(&ct);
+
+        let root = std::env::temp_dir().join(format!("sv-pp-ism4-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("unclosed_env.svh"),
+            concat!(
+                "`pragma protect begin_protected\n",
+                "`pragma protect key_keyowner = \"acme\"\n",
+                "`pragma protect key_keyname = \"k1\"\n",
+                "`pragma protect debug = true\n",
+                "`pragma protect error_handling = \"plain\"\n",
+                "`pragma protect encoding = (enctype = \"raw\")\n",
+            ),
+        )
+        .unwrap();
+
+        let top_src = format!(
+            "`include \"unclosed_env.svh\"\n\
+             `pragma protect begin_protected\n\
+             `pragma protect key_keyowner = \"acme\"\n\
+             `pragma protect key_keyname = \"k1\"\n\
+             `pragma protect data_method = \"aes128-cbc\"\n\
+             `pragma protect data_block\n\
+             {b64}\n\
+             `pragma protect end_protected\n\
+             wire outer_after;\n"
+        );
+        let opts =
+            Options { include_dirs: vec![root.clone()], protect_key_store: Some(ks.clone()), ..Default::default() };
+        let out = Preprocessor::new(opts).run_source(&top_src, "top.sv");
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            out.diagnostics.len(),
+            1,
+            "expected 1 unclosed-envelope diag from include, got {:?}",
+            out.diagnostics
+        );
+        assert!(out.diagnostics[0].message.contains("unclosed `pragma protect envelope"));
+        assert_ne!(out.diagnostics[0].origin.file, 0, "diagnostic must point to the included file");
+        let texts: Vec<&str> = out.tokens.iter().map(|t| &*t.text).collect();
+        assert_eq!(texts, ["wire", "outer_ok", ";", "wire", "outer_after", ";"]);
+        assert_eq!(out.protected_regions.len(), 1);
+        let reg = &out.protected_regions[0];
+        assert_eq!(reg.encoding, ProtectEncoding::Base64, "raw encoding must not bleed out of include");
+        assert!(!reg.rights.debug_allowed, "debug right must not bleed out of include");
+        assert_eq!(reg.rights.error_handling, ProtectErrorHandling::Redacted);
+        assert!(
+            reg.end_offset > reg.start_offset,
+            "end_protected must still update end_offset via ActiveProtectEnvelope"
+        );
+
+        // Re-entered `begin_protected` in the same file diagnoses the prior unclosed envelope
+        // and does not bleed its rights or encoding into the second envelope.
+        let reenter_src = format!(
+            "`pragma protect begin_protected\n\
+             `pragma protect debug = true\n\
+             `pragma protect error_handling = \"plain\"\n\
+             `pragma protect encoding = (enctype = \"raw\")\n\
+             `pragma protect begin_protected\n\
+             `pragma protect key_keyowner = \"acme\"\n\
+             `pragma protect key_keyname = \"k1\"\n\
+             `pragma protect data_method = \"aes128-cbc\"\n\
+             `pragma protect data_block\n\
+             {b64}\n\
+             `pragma protect end_protected\n"
+        );
+        let out_re = Preprocessor::new(Options { protect_key_store: Some(ks), ..Default::default() })
+            .run_source(&reenter_src, "reenter.sv");
+        assert_eq!(out_re.diagnostics.len(), 1, "{:?}", out_re.diagnostics);
+        assert!(out_re.diagnostics[0].message.contains("unclosed `pragma protect envelope"));
+        assert_eq!(out_re.diagnostics[0].origin.offset, 0);
+        let reg_re = &out_re.protected_regions[0];
+        assert_eq!(reg_re.encoding, ProtectEncoding::Base64);
+        assert!(!reg_re.rights.debug_allowed);
+        assert_eq!(reg_re.rights.error_handling, ProtectErrorHandling::Redacted);
+    }
+
+    #[test]
+    fn ism4_reset_source_encryptor_attrs_and_unclosed_blocks() {
+        let key = b"0123456789abcdef".to_vec();
+        let iv = *b"0123456789abcdef";
+        let ks = Arc::new(StaticKeyStore::new().with_key("acme", "k1", key.clone()));
+        let ct = protect::encrypt_payload("aes128-cbc", &key, &iv, b"wire mid_ok;\n").unwrap();
+        let b64 = protect::base64_encode(&ct);
+
+        // (a) `` `pragma protect reset `` resets permissive rights / raw encoding mid-file with zero diagnostics.
+        let reset_src = format!(
+            "`pragma protect begin_protected\n\
+             `pragma protect debug = true\n\
+             `pragma protect error_handling = \"plain\"\n\
+             `pragma protect encoding = (enctype = \"raw\")\n\
+             `pragma protect reset\n\
+             `pragma protect begin_protected\n\
+             `pragma protect key_keyowner = \"acme\"\n\
+             `pragma protect key_keyname = \"k1\"\n\
+             `pragma protect data_method = \"aes128-cbc\"\n\
+             `pragma protect data_block\n\
+             {b64}\n\
+             `pragma protect end_protected\n\
+             wire after_reset;\n"
+        );
+        let out_reset = Preprocessor::new(Options { protect_key_store: Some(ks.clone()), ..Default::default() })
+            .run_source(&reset_src, "reset.sv");
+        assert!(
+            out_reset.diagnostics.is_empty(),
+            "`pragma protect reset must emit zero diagnostics: {:?}",
+            out_reset.diagnostics
+        );
+        let texts_reset: Vec<&str> = out_reset.tokens.iter().map(|t| &*t.text).collect();
+        assert_eq!(texts_reset, ["wire", "mid_ok", ";", "wire", "after_reset", ";"]);
+        assert_eq!(out_reset.protected_regions[0].encoding, ProtectEncoding::Base64);
+        assert!(!out_reset.protected_regions[0].rights.debug_allowed);
+        assert_eq!(out_reset.protected_regions[0].rights.error_handling, ProtectErrorHandling::Redacted);
+
+        // Also verify `reset` without a key store.
+        let out_reset_noks = Preprocessor::new(Options::default()).run_source(&reset_src, "reset_noks.sv");
+        assert!(out_reset_noks.diagnostics.is_empty(), "{:?}", out_reset_noks.diagnostics);
+        let texts_noks: Vec<&str> = out_reset_noks.tokens.iter().map(|t| &*t.text).collect();
+        assert_eq!(texts_noks, ["wire", "after_reset", ";"]);
+
+        // (b) Plaintext source-encryptor pragmas (`key_keyowner` + `begin` ... `end`) produce
+        //     zero spurious EOF diagnostics and do not bleed rights into a subsequent envelope.
+        let src_enc = format!(
+            "`pragma protect key_keyowner = \"acme\"\n\
+             `pragma protect debug = true\n\
+             `pragma protect error_handling = \"plain\"\n\
+             `pragma protect encoding = (enctype = \"raw\")\n\
+             `pragma protect begin\n\
+             wire plain_src;\n\
+             `pragma protect end\n\
+             `pragma protect key_keyowner = \"acme\"\n\
+             `pragma protect key_keyname = \"k1\"\n\
+             `pragma protect data_method = \"aes128-cbc\"\n\
+             `pragma protect data_block\n\
+             {b64}\n\
+             `pragma protect end_protected\n"
+        );
+        let out_src_enc = Preprocessor::new(Options { protect_key_store: Some(ks.clone()), ..Default::default() })
+            .run_source(&src_enc, "source_enc.sv");
+        assert!(
+            out_src_enc.diagnostics.is_empty(),
+            "source-encryptor pragmas must not trigger EOF diag: {:?}",
+            out_src_enc.diagnostics
+        );
+        let texts_se: Vec<&str> = out_src_enc.tokens.iter().map(|t| &*t.text).collect();
+        assert_eq!(texts_se, ["wire", "plain_src", ";", "wire", "mid_ok", ";"]);
+        assert_eq!(out_src_enc.protected_regions[0].encoding, ProtectEncoding::Base64);
+        assert!(!out_src_enc.protected_regions[0].rights.debug_allowed);
+
+        // (c) Unclosed `begin_protected` cannot be closed by bare `end`, and unframed `data_block`
+        //     without `end_protected` still emits the unclosed-envelope diagnostic.
+        let bare_end_src =
+            concat!("`pragma protect begin_protected\n", "`pragma protect debug = true\n", "`pragma protect end\n",);
+        let out_bare = Preprocessor::new(Options { protect_key_store: Some(ks.clone()), ..Default::default() })
+            .run_source(bare_end_src, "bare_end.sv");
+        assert_eq!(
+            out_bare.diagnostics.len(),
+            1,
+            "bare `end` must not close `begin_protected`: {:?}",
+            out_bare.diagnostics
+        );
+        assert!(out_bare.diagnostics[0].message.contains("unclosed `pragma protect envelope"));
+
+        let unframed_data_src = format!(
+            "`pragma protect key_keyowner = \"acme\"\n\
+             `pragma protect key_keyname = \"k1\"\n\
+             `pragma protect data_method = \"aes128-cbc\"\n\
+             `pragma protect data_block\n\
+             {b64}\n"
+        );
+        let out_unframed = Preprocessor::new(Options { protect_key_store: Some(ks), ..Default::default() })
+            .run_source(&unframed_data_src, "unframed.sv");
+        assert_eq!(
+            out_unframed.diagnostics.len(),
+            1,
+            "unclosed `data_block` must diagnose at EOF: {:?}",
+            out_unframed.diagnostics
+        );
+        assert!(out_unframed.diagnostics[0].message.contains("unclosed `pragma protect envelope"));
+    }
+
+    #[test]
+    fn mfcu_run_sources_matches_append_and_preserves_stringify_ws() {
+        let f0 = "`timescale 1ns/1ps\n\
+                  `default_nettype none\n\
+                  `define STR(x) `\"lead   x`\"\n\
+                  `define MULTI(a, b) `\"a   \\\n    b`\"\n\
+                  module m0; wire w0; endmodule\n";
+        let f1 = "module m1;\n\
+                  localparam string S0 = `STR(foo   /* c */   bar);\n\
+                  localparam string S1 = `MULTI(alpha,    beta);\n\
+                  endmodule\n";
+        let f2 = "`resetall\nmodule m2; wire w2; endmodule\n";
+
+        let mfcu = Preprocessor::new(Options::default()).run_sources(&[("f0.sv", f0), ("f1.sv", f1), ("f2.sv", f2)]);
+
+        let mut pp_seq = Preprocessor::new(Options::default());
+        let mut seq = Output::default();
+        seq.append(pp_seq.run_source(f0, "f0.sv"));
+        seq.append(pp_seq.run_source(f1, "f1.sv"));
+        seq.append(pp_seq.run_source(f2, "f2.sv"));
+
+        let mfcu_texts: Vec<&str> = mfcu.tokens.iter().map(|t| &*t.text).collect();
+        let seq_texts: Vec<&str> = seq.tokens.iter().map(|t| &*t.text).collect();
+        assert_eq!(mfcu_texts, seq_texts);
+        assert_eq!(mfcu.files, seq.files);
+        assert_eq!(mfcu.sources.len(), seq.sources.len());
+        assert_eq!(mfcu.mains, seq.mains);
+        assert_eq!(mfcu.timescales, seq.timescales);
+        assert_eq!(mfcu.timescale_specs, seq.timescale_specs);
+        assert_eq!(mfcu.default_nettypes, seq.default_nettypes);
+        assert_eq!(mfcu.celldefines, seq.celldefines);
+        assert!(mfcu_texts.contains(&"\"lead   foo      bar\""));
+        assert!(mfcu_texts.contains(&"\"alpha       beta\""));
     }
 }

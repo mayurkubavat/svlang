@@ -123,14 +123,18 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
             }
           }
           for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
-            if (const auto pit2 = cur->params.find(node.name); pit2 != cur->params.end()) {
-              if (const auto* lv = std::get_if<Logic4>(&pit2->second); lv != nullptr) {
-                return {.width = lv->Width(), .is_signed = lv->IsSigned()};
+            if (!cur->params.empty()) {
+              if (const auto pit2 = cur->params.find(node.name); pit2 != cur->params.end()) {
+                if (const auto* lv = std::get_if<Logic4>(&pit2->second); lv != nullptr) {
+                  return {.width = lv->Width(), .is_signed = lv->IsSigned()};
+                }
+                break;
               }
-              break;
             }
-            if (const auto eit = cur->enums.find(node.name); eit != cur->enums.end()) {
-              return {.width = eit->second.Width(), .is_signed = eit->second.IsSigned()};
+            if (const auto* r = cur->RareOrNull(); r != nullptr && !r->enums.empty()) {
+              if (const auto eit = r->enums.find(node.name); eit != r->enums.end()) {
+                return {.width = eit->second.Width(), .is_signed = eit->second.IsSigned()};
+              }
             }
           }
           return {.width = 32u, .is_signed = true};

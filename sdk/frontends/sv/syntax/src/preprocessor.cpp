@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <type_traits>
 #include <utility>
 
 #include "preprocessor_internal.hpp"
@@ -166,6 +167,69 @@ size_t FindDanglingBasedPrefix(std::string_view text, size_t chunk_start, size_t
   return p;
 }
 
+template <typename T>
+class ScopedValueGuard {
+ public:
+  ScopedValueGuard(T& target, T next) noexcept(std::is_nothrow_move_constructible_v<T> &&
+                                               std::is_nothrow_move_assignable_v<T>)
+      : target_(target), prev_(std::move(target)) {
+    target_ = std::move(next);
+  }
+  ~ScopedValueGuard() noexcept(std::is_nothrow_move_assignable_v<T>) { target_ = std::move(prev_); }
+  ScopedValueGuard(const ScopedValueGuard&) = delete;
+  ScopedValueGuard& operator=(const ScopedValueGuard&) = delete;
+  ScopedValueGuard(ScopedValueGuard&&) = delete;
+  ScopedValueGuard& operator=(ScopedValueGuard&&) = delete;
+
+ private:
+  T& target_;
+  T prev_;
+};
+
+template <typename T>
+class ScopedStackPush {
+ public:
+  ScopedStackPush(std::vector<T>& stack, T value) : stack_(stack), active_(true) {
+    stack_.push_back(std::move(value));
+  }
+  ScopedStackPush(std::vector<T>& stack, bool enabled, const T& value)
+      : stack_(stack), active_(enabled) {
+    if (active_) {
+      stack_.push_back(value);
+    }
+  }
+  ~ScopedStackPush() noexcept {
+    if (active_) {
+      stack_.pop_back();
+    }
+  }
+  ScopedStackPush(const ScopedStackPush&) = delete;
+  ScopedStackPush& operator=(const ScopedStackPush&) = delete;
+  ScopedStackPush(ScopedStackPush&&) = delete;
+  ScopedStackPush& operator=(ScopedStackPush&&) = delete;
+
+ private:
+  std::vector<T>& stack_;
+  bool active_;
+};
+
+bool HasProtectKeywordToken(std::string_view line, std::string_view kw) noexcept {
+  size_t i = 0;
+  while (i < line.size()) {
+    while (i < line.size() && !IsIdentStart(line[i])) {
+      ++i;
+    }
+    const size_t start = i;
+    while (i < line.size() && IsIdentCont(line[i])) {
+      ++i;
+    }
+    if (line.substr(start, i - start) == kw) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool HasProtectBlockKeyword(std::string_view rest) noexcept {
   // Check first identifier is `protect`, then check if any subsequent identifier token
   // on the line is `key_block`, `data_block`, or `digest_block` (IEEE 1800-2023 §34).
@@ -294,18 +358,24 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
     SourceManager& sm;
     std::shared_ptr<const sv::VfsSnapshot> prev;
     bool active = false;
+    ScopedVfsGuard(SourceManager& sm_in, std::shared_ptr<const sv::VfsSnapshot> next) : sm(sm_in) {
+      if (next != nullptr && next != sm.GetVfsSnapshot()) {
+        prev = sm.GetVfsSnapshot();
+        active = true;
+        sm.SetVfsSnapshot(std::move(next));
+      }
+    }
     ~ScopedVfsGuard() {
       if (active) {
         sm.SetVfsSnapshot(std::move(prev));
       }
     }
+    ScopedVfsGuard(const ScopedVfsGuard&) = delete;
+    ScopedVfsGuard& operator=(const ScopedVfsGuard&) = delete;
+    ScopedVfsGuard(ScopedVfsGuard&&) = delete;
+    ScopedVfsGuard& operator=(ScopedVfsGuard&&) = delete;
   };
-  ScopedVfsGuard vfs_guard{.sm = sources_, .prev = nullptr, .active = false};
-  if (options_.vfs != nullptr && options_.vfs != sources_.GetVfsSnapshot()) {
-    vfs_guard.prev = sources_.GetVfsSnapshot();
-    vfs_guard.active = true;
-    sources_.SetVfsSnapshot(options_.vfs);
-  }
+  ScopedVfsGuard vfs_guard(sources_, options_.vfs);
 
   PreprocessOutput out;
   cond_stack_.clear();
@@ -321,7 +391,7 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
   recorded_timescales_.emplace_back(0u, active_timescale_);
   recorded_line_directives_.clear();
   recorded_protected_regions_.clear();
-  protect_state_ = ActiveProtectState{};
+  protect_state_.reset();
   file_line_overrides_.clear();
   ResetMetadata();
 
@@ -363,11 +433,29 @@ Status Preprocessor::ProcessFile(uint32_t file_id, uint32_t include_depth,
     return std::unexpected(
         Error::Make(ErrorCode::kInternal, sv::Format("unknown file_id {}", file_id)));
   }
-  const std::string content = f->content;
-  file_line_overrides_.push_back(std::nullopt);
-  Status st = ExpandText(content, file_id, 0, include_depth, 0, 0, 0, SourceLoc::Unknown(), out);
-  file_line_overrides_.pop_back();
+  // `SourceManager` stores files in a pointer-stable `std::deque`, so `f->content` remains valid
+  // across recursive `` `include `` appends without copying the file buffer.
+  const std::string_view content = f->content;
+  Status st = OkStatus();
+  {
+    ScopedStackPush<std::optional<LineOverrideState>> line_override_guard(file_line_overrides_,
+                                                                          std::nullopt);
+    st = ExpandText(content, file_id, 0, include_depth, 0, 0, 0, SourceLoc::Unknown(), out);
+  }
   ClosePendingInactiveRange(file_id, content.size());
+  if (include_depth == 0 && protect_state_.has_value()) {
+    const bool unclosed_encrypted = protect_state_->has_encrypted_envelope;
+    const SourceLoc env_loc{
+        .file = protect_state_->file_id,
+        .line = protect_state_->envelope_line,
+        .column = 0,
+    };
+    protect_state_.reset();
+    if (unclosed_encrypted && st.has_value()) {
+      st = EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
+                      "unterminated `pragma protect envelope (missing end_protected)", env_loc, 1);
+    }
+  }
   return st;
 }
 
@@ -851,13 +939,26 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
       return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
                         "expected pragma_name identifier after `pragma", loc, 7);
     }
-    if (options_.protect_key_store != nullptr && trimmed.starts_with("protect") &&
-        (trimmed.size() == 7 || !IsIdentCont(trimmed[7]))) {
-      return HandlePragmaProtect(Trim(trimmed.substr(7)), text, pos, loc, include_depth,
-                                 macro_depth, out);
-    }
-    if (HasProtectBlockKeyword(trimmed)) {
-      SkipProtectedPayload(text, pos, "pragma", /*consume_stop=*/false);
+    if (trimmed.starts_with("protect") && (trimmed.size() == 7 || !IsIdentCont(trimmed[7]))) {
+      const std::string_view protect_rest = Trim(trimmed.substr(7));
+      if (options_.protect_key_store != nullptr) {
+        return HandlePragmaProtect(protect_rest, text, pos, loc, include_depth, macro_depth, out);
+      }
+      if (HasProtectKeywordToken(protect_rest, "reset")) {
+        protect_state_.reset();
+        return OkStatus();
+      }
+      if (HasProtectKeywordToken(protect_rest, "begin_protected")) {
+        protect_state_.emplace(ActiveProtectEnvelope{
+            .file_id = loc.file, .envelope_line = loc.line, .has_encrypted_envelope = true});
+      }
+      if (HasProtectBlockKeyword(trimmed)) {
+        SkipProtectedPayload(text, pos, "pragma", /*consume_stop=*/false);
+      }
+      if (HasProtectKeywordToken(protect_rest, "end_protected")) {
+        protect_state_.reset();
+      }
+      return OkStatus();
     }
     return OkStatus();
   }
@@ -1152,18 +1253,12 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   }
   const uint32_t next_exp_file = (exp_file != 0) ? exp_file : loc.file;
   const uint32_t next_exp_line = (exp_line != 0) ? exp_line : loc.line;
-  const uint32_t prev_exp_id = current_expansion_id_;
-  current_expansion_id_ = sources_.AddMacroExpansion(def.name, loc, def.def_loc, prev_exp_id);
-  if (self_ref_body) {
-    active_macros_.push_back(def.name);
-  }
-  const Status st = ExpandText(*expanded, def.def_loc.file, 0, include_depth, macro_depth + 1,
-                               next_exp_file, next_exp_line, def.def_loc, out);
-  if (self_ref_body) {
-    active_macros_.pop_back();
-  }
-  current_expansion_id_ = prev_exp_id;
-  return st;
+  const uint32_t next_exp_id =
+      sources_.AddMacroExpansion(def.name, loc, def.def_loc, current_expansion_id_);
+  ScopedValueGuard<uint32_t> exp_id_guard(current_expansion_id_, next_exp_id);
+  ScopedStackPush<std::string> active_macro_guard(active_macros_, self_ref_body, def.name);
+  return ExpandText(*expanded, def.def_loc.file, 0, include_depth, macro_depth + 1, next_exp_file,
+                    next_exp_line, def.def_loc, out);
 }
 
 namespace {
@@ -1208,23 +1303,6 @@ std::optional<std::string> ExtractProtectAttr(std::string_view line, std::string
   return std::nullopt;
 }
 
-bool HasProtectKeywordToken(std::string_view line, std::string_view kw) noexcept {
-  size_t i = 0;
-  while (i < line.size()) {
-    while (i < line.size() && !IsIdentStart(line[i])) {
-      ++i;
-    }
-    const size_t start = i;
-    while (i < line.size() && IsIdentCont(line[i])) {
-      ++i;
-    }
-    if (line.substr(start, i - start) == kw) {
-      return true;
-    }
-  }
-  return false;
-}
-
 std::string ReadProtectedBlockUntilPragma(std::string_view text, size_t& pos) {
   const size_t start = pos;
   SkipProtectedPayload(text, pos, "pragma", /*consume_stop=*/false);
@@ -1266,16 +1344,24 @@ Result<std::vector<uint8_t>> DecodeProtectBlock(ProtectEncoding enc, std::string
 Status Preprocessor::HandlePragmaProtect(std::string_view rest, std::string_view text, size_t& pos,
                                          SourceLoc loc, uint32_t include_depth,
                                          uint32_t macro_depth, pp_detail::TokenChunkBuffer& out) {
-  if (HasProtectKeywordToken(rest, "begin_protected")) {
-    protect_state_ = ActiveProtectState{};
-    protect_state_.in_envelope = true;
-    protect_state_.file_id = loc.file;
-    protect_state_.envelope_line = loc.line;
-  } else if (!protect_state_.in_envelope) {
-    protect_state_.in_envelope = true;
-    protect_state_.file_id = loc.file;
-    protect_state_.envelope_line = loc.line;
+  if (HasProtectKeywordToken(rest, "reset")) {
+    protect_state_.reset();
+    return OkStatus();
   }
+  if (HasProtectKeywordToken(rest, "begin_protected")) {
+    protect_state_.emplace(ActiveProtectEnvelope{
+        .file_id = loc.file, .envelope_line = loc.line, .has_encrypted_envelope = true});
+  } else if (!protect_state_.has_value()) {
+    if (HasProtectKeywordToken(rest, "end_protected")) {
+      if (!recorded_protected_regions_.empty() &&
+          recorded_protected_regions_.back().file_id == loc.file) {
+        recorded_protected_regions_.back().envelope_end_line = loc.line;
+      }
+      return OkStatus();
+    }
+    protect_state_.emplace(ActiveProtectEnvelope{.file_id = loc.file, .envelope_line = loc.line});
+  }
+  ActiveProtectEnvelope& env = *protect_state_;
 
   // Parse `viewport = (object = "...", access = "...")`.
   if (const size_t vp_pos = rest.find("viewport"); vp_pos != std::string_view::npos) {
@@ -1287,30 +1373,30 @@ Status Preprocessor::HandlePragmaProtect(std::string_view rest, std::string_view
       auto obj = ExtractProtectAttr(inner, "object");
       auto acc = ExtractProtectAttr(inner, "access");
       if (obj.has_value() && acc.has_value()) {
-        protect_state_.rights.viewports.emplace_back(std::move(*obj), std::move(*acc));
+        env.rights.viewports.emplace_back(std::move(*obj), std::move(*acc));
       }
     }
   }
   if (auto v = ExtractProtectAttr(rest, "key_keyowner"); v.has_value()) {
-    protect_state_.key_owner = std::move(*v);
+    env.key_owner = std::move(*v);
   }
   if (auto v = ExtractProtectAttr(rest, "key_keyname"); v.has_value()) {
-    protect_state_.key_name = std::move(*v);
+    env.key_name = std::move(*v);
   }
   if (auto v = ExtractProtectAttr(rest, "key_method"); v.has_value()) {
-    protect_state_.key_method = std::move(*v);
+    env.key_method = std::move(*v);
   }
   if (auto v = ExtractProtectAttr(rest, "data_method"); v.has_value()) {
-    protect_state_.data_method = std::move(*v);
+    env.data_method = std::move(*v);
   }
   if (auto v = ExtractProtectAttr(rest, "enctype"); v.has_value()) {
     std::string low = *v;
     std::transform(low.begin(), low.end(), low.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     if (low == "raw") {
-      protect_state_.encoding = ProtectEncoding::kRaw;
+      env.encoding = ProtectEncoding::kRaw;
     } else if (low == "base64") {
-      protect_state_.encoding = ProtectEncoding::kBase64;
+      env.encoding = ProtectEncoding::kBase64;
     }
   }
   if (auto v = ExtractProtectAttr(rest, "error_handling"); v.has_value()) {
@@ -1318,58 +1404,63 @@ Status Preprocessor::HandlePragmaProtect(std::string_view rest, std::string_view
     std::transform(low.begin(), low.end(), low.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     if (low == "silent") {
-      protect_state_.rights.error_handling = ProtectErrorHandling::kSilent;
+      env.rights.error_handling = ProtectErrorHandling::kSilent;
     } else if (low == "delegated") {
-      protect_state_.rights.error_handling = ProtectErrorHandling::kDelegated;
+      env.rights.error_handling = ProtectErrorHandling::kDelegated;
     } else if (low == "plain" || low == "verbose") {
-      protect_state_.rights.error_handling = ProtectErrorHandling::kPlain;
+      env.rights.error_handling = ProtectErrorHandling::kPlain;
     } else {
-      protect_state_.rights.error_handling = ProtectErrorHandling::kRedacted;
+      env.rights.error_handling = ProtectErrorHandling::kRedacted;
     }
   }
   if (auto v = ExtractProtectAttr(rest, "debug"); v.has_value()) {
     std::string low = *v;
     std::transform(low.begin(), low.end(), low.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    protect_state_.rights.debug_allowed =
-        (low == "true" || low == "1" || low == "on" || low == "yes");
+    env.rights.debug_allowed = (low == "true" || low == "1" || low == "on" || low == "yes");
   }
   if (auto v = ExtractProtectAttr(rest, "decrypt_license"); v.has_value()) {
-    protect_state_.rights.decrypt_license = std::move(*v);
+    env.rights.decrypt_license = std::move(*v);
   }
 
   if (HasProtectKeywordToken(rest, "key_block")) {
+    env.has_encrypted_envelope = true;
     const std::string raw_kb = ReadProtectedBlockUntilPragma(text, pos);
-    if (auto dec = DecodeProtectBlock(protect_state_.encoding, raw_kb); dec.has_value()) {
-      protect_state_.encrypted_key_block = std::move(*dec);
+    if (auto dec = DecodeProtectBlock(env.encoding, raw_kb); dec.has_value()) {
+      env.encrypted_key_block = std::move(*dec);
     }
     return OkStatus();
   }
   if (HasProtectKeywordToken(rest, "digest_block")) {
+    env.has_encrypted_envelope = true;
     SkipProtectedPayload(text, pos, "pragma", /*consume_stop=*/false);
     return OkStatus();
   }
   if (HasProtectKeywordToken(rest, "data_block")) {
+    env.has_encrypted_envelope = true;
+    // Snapshot the active envelope by value before recursive `ExpandText()` so nested
+    // `pragma protect` / `end_protected` inside the decrypted payload cannot invalidate `env`.
+    const ActiveProtectEnvelope env_snapshot = env;
     const std::string raw_payload = ReadProtectedBlockUntilPragma(text, pos);
     const SourceLoc env_loc{
-        .file = protect_state_.file_id,
-        .line = protect_state_.envelope_line,
+        .file = env_snapshot.file_id,
+        .line = env_snapshot.envelope_line,
         .column = 0,
     };
-    const ProtectRights rights = protect_state_.rights;
+    const ProtectRights& rights = env_snapshot.rights;
 
     auto record_region = [&](bool decrypted, size_t tok_start, size_t tok_end) {
       recorded_protected_regions_.push_back(ProtectedRegionInfo{
-          .file_id = protect_state_.file_id,
-          .envelope_line = protect_state_.envelope_line,
+          .file_id = env_snapshot.file_id,
+          .envelope_line = env_snapshot.envelope_line,
           .envelope_end_line = loc.line,
           .token_start = tok_start,
           .token_end = tok_end,
-          .key_owner = protect_state_.key_owner,
-          .key_name = protect_state_.key_name,
-          .key_method = protect_state_.key_method,
-          .data_method = protect_state_.data_method,
-          .encoding = protect_state_.encoding,
+          .key_owner = env_snapshot.key_owner,
+          .key_name = env_snapshot.key_name,
+          .key_method = env_snapshot.key_method,
+          .data_method = env_snapshot.data_method,
+          .encoding = env_snapshot.encoding,
           .rights = rights,
           .decrypted = decrypted,
       });
@@ -1387,11 +1478,11 @@ Status Preprocessor::HandlePragmaProtect(std::string_view rest, std::string_view
     std::optional<std::vector<uint8_t>> key;
     if (options_.protect_key_store->resolve_key) {
       ProtectKeyRequest req{
-          .key_owner = protect_state_.key_owner,
-          .key_name = protect_state_.key_name,
-          .key_method = protect_state_.key_method,
-          .data_method = protect_state_.data_method,
-          .encrypted_key_block = protect_state_.encrypted_key_block,
+          .key_owner = env_snapshot.key_owner,
+          .key_name = env_snapshot.key_name,
+          .key_method = env_snapshot.key_method,
+          .data_method = env_snapshot.data_method,
+          .encrypted_key_block = env_snapshot.encrypted_key_block,
       };
       key = options_.protect_key_store->resolve_key(req);
     }
@@ -1402,16 +1493,16 @@ Status Preprocessor::HandlePragmaProtect(std::string_view rest, std::string_view
       return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax, msg, env_loc, 1);
     }
 
-    auto decoded = DecodeProtectBlock(protect_state_.encoding, raw_payload);
+    auto decoded = DecodeProtectBlock(env_snapshot.encoding, raw_payload);
     if (!decoded.has_value()) {
       WipeBuffer(*key);
       record_region(false, 0, 0);
       return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
                         RedactProtectedMessage(rights, decoded.error().message), env_loc, 1);
     }
-    const std::string_view method = protect_state_.data_method.empty()
+    const std::string_view method = env_snapshot.data_method.empty()
                                         ? std::string_view{"xor-cbc"}
-                                        : std::string_view{protect_state_.data_method};
+                                        : std::string_view{env_snapshot.data_method};
     auto decrypted = DecryptProtectPayload(method, *key, *decoded);
     WipeBuffer(*key);
     if (!decrypted.has_value()) {
@@ -1423,9 +1514,30 @@ Status Preprocessor::HandlePragmaProtect(std::string_view rest, std::string_view
     std::string plaintext(reinterpret_cast<const char*>(decrypted->data()), decrypted->size());
     WipeBuffer(*decrypted);
     const size_t tok_start = out.size();
-    const Status st =
-        ExpandText(plaintext, /*file_id=*/0, /*base_offset=*/0, include_depth,
-                   /*macro_depth=*/macro_depth + 1, env_loc.file, env_loc.line, env_loc, out);
+    Status st = OkStatus();
+    {
+      ScopedValueGuard<std::optional<ActiveProtectEnvelope>> inner_protect_guard(protect_state_,
+                                                                                 std::nullopt);
+      st = ExpandText(plaintext, /*file_id=*/0, /*base_offset=*/0, include_depth,
+                      /*macro_depth=*/macro_depth + 1, env_loc.file, env_loc.line, env_loc, out);
+      if (protect_state_.has_value()) {
+        const bool inner_unclosed = protect_state_->has_encrypted_envelope;
+        const SourceLoc inner_loc{
+            .file = protect_state_->file_id != 0 ? protect_state_->file_id : env_loc.file,
+            .line =
+                protect_state_->envelope_line != 0 ? protect_state_->envelope_line : env_loc.line,
+            .column = 0,
+        };
+        protect_state_.reset();
+        if (inner_unclosed && st.has_value()) {
+          st = EmitOrFail(
+              DiagnosticCode::kPpDirectiveSyntax,
+              RedactProtectedMessage(
+                  rights, "unterminated `pragma protect envelope (missing end_protected)"),
+              inner_loc, 1);
+        }
+      }
+    }
     WipeString(plaintext);
     const size_t tok_end = out.size();
     record_region(true, tok_start, tok_end);
@@ -1439,7 +1551,7 @@ Status Preprocessor::HandlePragmaProtect(std::string_view rest, std::string_view
         recorded_protected_regions_.back().file_id == loc.file) {
       recorded_protected_regions_.back().envelope_end_line = loc.line;
     }
-    protect_state_ = ActiveProtectState{};
+    protect_state_.reset();
   }
   return OkStatus();
 }

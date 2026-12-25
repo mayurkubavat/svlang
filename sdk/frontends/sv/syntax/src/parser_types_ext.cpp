@@ -270,15 +270,16 @@ Status Parser::ParseCallArgList(CompactVector<ExprPtr>& args, CompactVector<std:
       // Speculatively parse a type argument (`$bits(byte)`, `$bits(logic [15:0])`, etc.),
       // falling back to `ParseExpr()` for casts or assignment patterns like
       // `$size(logic [7:0]'(4'h5))` or `$size(int'{1})`.
-      const size_t saved_pos = pos_;
+      SpeculativeCheckpoint cp(*this);
       const SpanAnchor tstart = MarkSpan();
       if (auto dt = ParseDataType();
           dt.has_value() && (Check(TokenKind::kComma) || Check(TokenKind::kRParen))) {
+        cp.Commit();
         args.push_back(
             MakeExpr(TypeArgExpr{.type = std::make_unique<DataType>(std::move(*dt))}, tstart));
         push_unnamed_slot();
       } else {
-        pos_ = saved_pos;
+        cp.Rollback();
         SV_ASSIGN_OR_RETURN(ExprPtr arg, ParseExpr());
         args.push_back(std::move(arg));
         push_unnamed_slot();

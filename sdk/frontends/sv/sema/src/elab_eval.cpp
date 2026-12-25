@@ -48,11 +48,13 @@ std::vector<std::string> SuggestConstIdent(std::string_view needle, const ElabSc
     for (const auto& [k, _] : cur->params) {
       cands.push_back(k);
     }
-    for (const auto& [k, _] : cur->enums) {
-      cands.push_back(k);
-    }
-    for (const auto& [k, _] : cur->aggregate_params) {
-      cands.push_back(k);
+    if (const auto* r = cur->RareOrNull(); r != nullptr) {
+      for (const auto& [k, _] : r->enums) {
+        cands.push_back(k);
+      }
+      for (const auto& [k, _] : r->aggregate_params) {
+        cands.push_back(k);
+      }
     }
   }
   return DidYouMean(needle, cands);
@@ -607,25 +609,33 @@ Status CollectArrayQueryDims(const Expr& arg, const ElabScopeEnv& env,
       }
       bool found_symbol = false;
       for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
-        const bool has_var = cur->var_types.contains(tid->name);
+        const auto* r = cur->RareOrNull();
+        const bool has_var =
+            r != nullptr && !r->var_types.empty() && r->var_types.contains(tid->name);
         const bool has_agg =
-            cur->array_params.contains(tid->name) || cur->aggregate_params.contains(tid->name);
-        const bool has_val = cur->param_types.contains(tid->name) ||
-                             cur->params.contains(tid->name) || cur->enums.contains(tid->name);
+            r != nullptr &&
+            ((!r->array_params.empty() && r->array_params.contains(tid->name)) ||
+             (!r->aggregate_params.empty() && r->aggregate_params.contains(tid->name)));
+        const bool has_val =
+            (!cur->params.empty() && cur->params.contains(tid->name)) ||
+            (r != nullptr && ((!r->param_types.empty() && r->param_types.contains(tid->name)) ||
+                              (!r->enums.empty() && r->enums.contains(tid->name))));
         if (has_var || has_agg || has_val) {
           found_symbol = true;
           shadowed_by_var = has_var && !has_agg;
           break;
         }
-        if (const auto tit = cur->typedefs.find(tid->name); tit != cur->typedefs.end()) {
-          if (is_direct_ident) {
-            AppendUnpackedDimsFromResolved(tit->second.unpacked_dims, dims);
-            unpacked_count = tit->second.unpacked_dims.size();
-            AppendPackedDimsFromResolvedType(tit->second, dims);
-            return OkStatus();
+        if (r != nullptr && !r->typedefs.empty()) {
+          if (const auto tit = r->typedefs.find(tid->name); tit != r->typedefs.end()) {
+            if (is_direct_ident) {
+              AppendUnpackedDimsFromResolved(tit->second.unpacked_dims, dims);
+              unpacked_count = tit->second.unpacked_dims.size();
+              AppendPackedDimsFromResolvedType(tit->second, dims);
+              return OkStatus();
+            }
+            found_symbol = true;
+            break;
           }
-          found_symbol = true;
-          break;
         }
       }
       if (!found_symbol) {
@@ -1532,16 +1542,24 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
             }
           }
           for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
-            if (const auto pit = cur->params.find(node.name); pit != cur->params.end()) {
-              return pit->second;
+            if (!cur->params.empty()) {
+              if (const auto pit = cur->params.find(node.name); pit != cur->params.end()) {
+                return pit->second;
+              }
             }
-            if (const auto eit = cur->enums.find(node.name); eit != cur->enums.end()) {
-              return ConstValue{eit->second};
-            }
-            if (const auto agit = cur->aggregate_params.find(node.name);
-                agit != cur->aggregate_params.end()) {
-              if (auto scalar = ToConstValue(agit->second); scalar.has_value()) {
-                return std::move(*scalar);
+            if (const auto* r = cur->RareOrNull(); r != nullptr) {
+              if (!r->enums.empty()) {
+                if (const auto eit = r->enums.find(node.name); eit != r->enums.end()) {
+                  return ConstValue{eit->second};
+                }
+              }
+              if (!r->aggregate_params.empty()) {
+                if (const auto agit = r->aggregate_params.find(node.name);
+                    agit != r->aggregate_params.end()) {
+                  if (auto scalar = ToConstValue(agit->second); scalar.has_value()) {
+                    return std::move(*scalar);
+                  }
+                }
               }
             }
           }
@@ -2252,30 +2270,41 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                   }
                 }
                 for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
-                  if (cur->var_types.contains(tid->name) || cur->array_params.contains(tid->name) ||
-                      cur->aggregate_params.contains(tid->name)) {
-                    break;
-                  }
-                  if (const auto tit = cur->typedefs.find(tid->name); tit != cur->typedefs.end()) {
-                    uint64_t total_bits = tit->second.width;
-                    for (const ResolvedUnpackedDim& ud : tit->second.unpacked_dims) {
-                      if ((ud.kind == RangeDim::Kind::kRange || ud.kind == RangeDim::Kind::kSize) &&
-                          ud.count > 0u) {
-                        if (total_bits <= std::numeric_limits<uint64_t>::max() / ud.count) {
-                          total_bits *= ud.count;
+                  const auto* r = cur->RareOrNull();
+                  if (r != nullptr) {
+                    if ((!r->var_types.empty() && r->var_types.contains(tid->name)) ||
+                        (!r->array_params.empty() && r->array_params.contains(tid->name)) ||
+                        (!r->aggregate_params.empty() && r->aggregate_params.contains(tid->name))) {
+                      break;
+                    }
+                    if (!r->typedefs.empty()) {
+                      if (const auto tit = r->typedefs.find(tid->name); tit != r->typedefs.end()) {
+                        uint64_t total_bits = tit->second.width;
+                        for (const ResolvedUnpackedDim& ud : tit->second.unpacked_dims) {
+                          if ((ud.kind == RangeDim::Kind::kRange ||
+                               ud.kind == RangeDim::Kind::kSize) &&
+                              ud.count > 0u) {
+                            if (total_bits <= std::numeric_limits<uint64_t>::max() / ud.count) {
+                              total_bits *= ud.count;
+                            }
+                          }
                         }
+                        return ConstValue{Logic4::FromU64(32, total_bits, true)};
                       }
                     }
-                    return ConstValue{Logic4::FromU64(32, total_bits, true)};
                   }
-                  if (const auto pit2 = cur->params.find(tid->name); pit2 != cur->params.end()) {
-                    if (const auto* lv = std::get_if<Logic4>(&pit2->second); lv != nullptr) {
-                      return ConstValue{Logic4::FromU64(32, lv->Width(), true)};
+                  if (!cur->params.empty()) {
+                    if (const auto pit2 = cur->params.find(tid->name); pit2 != cur->params.end()) {
+                      if (const auto* lv = std::get_if<Logic4>(&pit2->second); lv != nullptr) {
+                        return ConstValue{Logic4::FromU64(32, lv->Width(), true)};
+                      }
+                      break;
                     }
-                    break;
                   }
-                  if (const auto eit = cur->enums.find(tid->name); eit != cur->enums.end()) {
-                    return ConstValue{Logic4::FromU64(32, eit->second.Width(), true)};
+                  if (r != nullptr && !r->enums.empty()) {
+                    if (const auto eit = r->enums.find(tid->name); eit != r->enums.end()) {
+                      return ConstValue{Logic4::FromU64(32, eit->second.Width(), true)};
+                    }
                   }
                 }
               }
@@ -3141,18 +3170,29 @@ std::optional<PackedSliceRef> TryResolvePackedSlice(
     const Logic4* lv = nullptr;
     const ResolvedType* ptv = nullptr;
     for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
-      if (cur->aggregate_params.contains(id->name) || cur->array_params.contains(id->name)) {
+      const auto* r = cur->RareOrNull();
+      if (r != nullptr &&
+          ((!r->aggregate_params.empty() && r->aggregate_params.contains(id->name)) ||
+           (!r->array_params.empty() && r->array_params.contains(id->name)))) {
         return std::nullopt;
       }
-      const auto pit2 = cur->params.find(id->name);
-      const auto ptit = cur->param_types.find(id->name);
-      if (pit2 != cur->params.end() || ptit != cur->param_types.end()) {
-        if (pit2 != cur->params.end()) {
-          lv = std::get_if<Logic4>(&pit2->second);
+      const ConstValue* found_param = nullptr;
+      if (!cur->params.empty()) {
+        if (const auto pit2 = cur->params.find(id->name); pit2 != cur->params.end()) {
+          found_param = &pit2->second;
         }
-        if (ptit != cur->param_types.end()) {
-          ptv = &ptit->second;
+      }
+      const ResolvedType* found_pt = nullptr;
+      if (r != nullptr && !r->param_types.empty()) {
+        if (const auto ptit = r->param_types.find(id->name); ptit != r->param_types.end()) {
+          found_pt = &ptit->second;
         }
+      }
+      if (found_param != nullptr || found_pt != nullptr) {
+        if (found_param != nullptr) {
+          lv = std::get_if<Logic4>(found_param);
+        }
+        ptv = found_pt;
         break;
       }
     }
@@ -3407,21 +3447,26 @@ Result<AggregateConstValue*> ResolveAggregateLvalueElab(
     const Expr& lhs, ElabScopeEnv& mut_env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
   if (const auto* id = std::get_if<IdentExpr>(&lhs.node); id != nullptr) {
-    if (const auto it = mut_env.aggregate_params.find(id->name);
-        it != mut_env.aggregate_params.end()) {
-      return &it->second;
-    }
-    if (const auto ait = mut_env.array_params.find(id->name); ait != mut_env.array_params.end()) {
-      ArrayValue arr;
-      arr.left_bound = 0;
-      arr.right_bound = ait->second.empty() ? -1 : static_cast<int32_t>(ait->second.size()) - 1;
-      arr.elements.reserve(ait->second.size());
-      for (const ConstValue& cv : ait->second) {
-        arr.elements.push_back(FromConstValue(cv));
+    if (auto* r = mut_env.MutableRareOrNull(); r != nullptr) {
+      if (!r->aggregate_params.empty()) {
+        if (const auto it = r->aggregate_params.find(id->name); it != r->aggregate_params.end()) {
+          return &it->second;
+        }
       }
-      auto [ins_it, _] = mut_env.aggregate_params.insert_or_assign(
-          id->name, AggregateConstValue::MakeArray(std::move(arr)));
-      return &ins_it->second;
+      if (!r->array_params.empty()) {
+        if (const auto ait = r->array_params.find(id->name); ait != r->array_params.end()) {
+          ArrayValue arr;
+          arr.left_bound = 0;
+          arr.right_bound = ait->second.empty() ? -1 : static_cast<int32_t>(ait->second.size()) - 1;
+          arr.elements.reserve(ait->second.size());
+          for (const ConstValue& cv : ait->second) {
+            arr.elements.push_back(FromConstValue(cv));
+          }
+          auto [ins_it, _] = r->aggregate_params.insert_or_assign(
+              id->name, AggregateConstValue::MakeArray(std::move(arr)));
+          return &ins_it->second;
+        }
+      }
     }
     return std::unexpected(Error::Make(
         ErrorCode::kElaboration,
@@ -3513,27 +3558,38 @@ Result<AggregateConstValue> EvalElabAggregateConst(
             }
           }
           for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
-            if (const auto agit = cur->aggregate_params.find(node.name);
-                agit != cur->aggregate_params.end()) {
-              return agit->second;
-            }
-            if (const auto ait = cur->array_params.find(node.name);
-                ait != cur->array_params.end()) {
-              ArrayValue arr;
-              arr.left_bound = 0;
-              arr.right_bound =
-                  ait->second.empty() ? -1 : static_cast<int32_t>(ait->second.size()) - 1;
-              arr.elements.reserve(ait->second.size());
-              for (const ConstValue& cv : ait->second) {
-                arr.elements.push_back(FromConstValue(cv));
+            const auto* r = cur->RareOrNull();
+            if (r != nullptr) {
+              if (!r->aggregate_params.empty()) {
+                if (const auto agit = r->aggregate_params.find(node.name);
+                    agit != r->aggregate_params.end()) {
+                  return agit->second;
+                }
               }
-              return AggregateConstValue::MakeArray(std::move(arr));
+              if (!r->array_params.empty()) {
+                if (const auto ait = r->array_params.find(node.name);
+                    ait != r->array_params.end()) {
+                  ArrayValue arr;
+                  arr.left_bound = 0;
+                  arr.right_bound =
+                      ait->second.empty() ? -1 : static_cast<int32_t>(ait->second.size()) - 1;
+                  arr.elements.reserve(ait->second.size());
+                  for (const ConstValue& cv : ait->second) {
+                    arr.elements.push_back(FromConstValue(cv));
+                  }
+                  return AggregateConstValue::MakeArray(std::move(arr));
+                }
+              }
             }
-            if (const auto pit = cur->params.find(node.name); pit != cur->params.end()) {
-              return FromConstValue(pit->second);
+            if (!cur->params.empty()) {
+              if (const auto pit = cur->params.find(node.name); pit != cur->params.end()) {
+                return FromConstValue(pit->second);
+              }
             }
-            if (const auto eit = cur->enums.find(node.name); eit != cur->enums.end()) {
-              return AggregateConstValue::MakeLogic(eit->second);
+            if (r != nullptr && !r->enums.empty()) {
+              if (const auto eit = r->enums.find(node.name); eit != r->enums.end()) {
+                return AggregateConstValue::MakeLogic(eit->second);
+              }
             }
           }
           return std::unexpected(
@@ -4018,40 +4074,55 @@ ResolvedType InferExprResolvedTypeElab(
             }
           }
           for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
-            if (const auto vit = cur->var_types.find(node.name); vit != cur->var_types.end()) {
-              return vit->second;
-            }
-            if (const auto ptit = cur->param_types.find(node.name);
-                ptit != cur->param_types.end()) {
-              return ptit->second;
-            }
-            if (const auto pit2 = cur->params.find(node.name); pit2 != cur->params.end()) {
-              if (const auto* lv = std::get_if<Logic4>(&pit2->second); lv != nullptr) {
-                return make_vec(lv->Width(), lv->IsSigned(), true);
+            const auto* r = cur->RareOrNull();
+            if (r != nullptr) {
+              if (!r->var_types.empty()) {
+                if (const auto vit = r->var_types.find(node.name); vit != r->var_types.end()) {
+                  return vit->second;
+                }
               }
-              if (std::holds_alternative<double>(pit2->second)) {
-                ResolvedType rt;
-                rt.kind = BaseTypeKind::kReal;
-                rt.width = 64u;
-                rt.is_signed = true;
-                rt.is_packed = false;
-                rt.four_state = false;
-                return rt;
-              }
-              if (std::holds_alternative<std::string>(pit2->second)) {
-                ResolvedType rt;
-                rt.kind = BaseTypeKind::kString;
-                rt.width = 64u;
-                rt.is_packed = false;
-                rt.four_state = false;
-                return rt;
+              if (!r->param_types.empty()) {
+                if (const auto ptit = r->param_types.find(node.name);
+                    ptit != r->param_types.end()) {
+                  return ptit->second;
+                }
               }
             }
-            if (const auto eit = cur->enums.find(node.name); eit != cur->enums.end()) {
-              return make_vec(eit->second.Width(), eit->second.IsSigned(), true);
+            if (!cur->params.empty()) {
+              if (const auto pit2 = cur->params.find(node.name); pit2 != cur->params.end()) {
+                if (const auto* lv = std::get_if<Logic4>(&pit2->second); lv != nullptr) {
+                  return make_vec(lv->Width(), lv->IsSigned(), true);
+                }
+                if (std::holds_alternative<double>(pit2->second)) {
+                  ResolvedType rt;
+                  rt.kind = BaseTypeKind::kReal;
+                  rt.width = 64u;
+                  rt.is_signed = true;
+                  rt.is_packed = false;
+                  rt.four_state = false;
+                  return rt;
+                }
+                if (std::holds_alternative<std::string>(pit2->second)) {
+                  ResolvedType rt;
+                  rt.kind = BaseTypeKind::kString;
+                  rt.width = 64u;
+                  rt.is_packed = false;
+                  rt.four_state = false;
+                  return rt;
+                }
+              }
             }
-            if (const auto tit = cur->typedefs.find(node.name); tit != cur->typedefs.end()) {
-              return tit->second;
+            if (r != nullptr) {
+              if (!r->enums.empty()) {
+                if (const auto eit = r->enums.find(node.name); eit != r->enums.end()) {
+                  return make_vec(eit->second.Width(), eit->second.IsSigned(), true);
+                }
+              }
+              if (!r->typedefs.empty()) {
+                if (const auto tit = r->typedefs.find(node.name); tit != r->typedefs.end()) {
+                  return tit->second;
+                }
+              }
             }
           }
           return make_vec(1u, false, true);
@@ -4241,95 +4312,120 @@ InferredExprTypeElab InferExprTypeWithUnpackedElab(
       }
     }
     for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
-      if (const auto vit = cur->var_types.find(id->name); vit != cur->var_types.end()) {
-        std::vector<ResolvedUnpackedDim> combined_udims;
-        if (const auto uit = cur->var_unpacked_dims.find(id->name);
-            uit != cur->var_unpacked_dims.end()) {
-          combined_udims = uit->second;
-        }
-        ResolvedType vt = vit->second;
-        if (!vt.unpacked_dims.empty()) {
-          combined_udims.insert(combined_udims.end(), vt.unpacked_dims.begin(),
-                                vt.unpacked_dims.end());
-          vt.unpacked_dims.clear();
-        }
-        return InferredExprTypeElab{
-            .type = std::move(vt),
-            .unpacked_dims = std::move(combined_udims),
-        };
-      }
-      if (const auto agit = cur->aggregate_params.find(id->name);
-          agit != cur->aggregate_params.end() &&
-          (agit->second.IsArray() || agit->second.IsAssoc())) {
-        std::vector<ResolvedUnpackedDim> udims;
-        const AggregateConstValue* a_cur = &agit->second;
-        while (a_cur != nullptr && (a_cur->IsArray() || a_cur->IsAssoc())) {
-          if (const auto* arr = a_cur->AsArray(); arr != nullptr) {
-            ResolvedUnpackedDim rd;
-            if (arr->is_queue) {
-              rd.kind = RangeDim::Kind::kQueue;
-            } else if (arr->is_dynamic) {
-              rd.kind = RangeDim::Kind::kDynamic;
-            } else {
-              rd.kind = RangeDim::Kind::kRange;
+      const auto* r = cur->RareOrNull();
+      if (r != nullptr) {
+        if (!r->var_types.empty()) {
+          if (const auto vit = r->var_types.find(id->name); vit != r->var_types.end()) {
+            std::vector<ResolvedUnpackedDim> combined_udims;
+            if (!r->var_unpacked_dims.empty()) {
+              if (const auto uit = r->var_unpacked_dims.find(id->name);
+                  uit != r->var_unpacked_dims.end()) {
+                combined_udims = uit->second;
+              }
             }
-            rd.left = arr->left_bound;
-            rd.right = static_cast<int32_t>(arr->EffectiveRightBound());
-            rd.count = static_cast<uint32_t>(arr->elements.size());
-            udims.push_back(std::move(rd));
-            a_cur = !arr->elements.empty() ? &arr->elements.front() : nullptr;
-          } else if (const auto* assoc = a_cur->AsAssoc(); assoc != nullptr) {
-            ResolvedUnpackedDim rd;
-            rd.kind = RangeDim::Kind::kAssociative;
-            rd.assoc_key_type = assoc->key_type;
-            rd.count = static_cast<uint32_t>(assoc->entries.size());
-            udims.push_back(std::move(rd));
-            a_cur = !assoc->entries.empty() ? &assoc->entries.begin()->second : nullptr;
+            ResolvedType vt = vit->second;
+            if (!vt.unpacked_dims.empty()) {
+              combined_udims.insert(combined_udims.end(), vt.unpacked_dims.begin(),
+                                    vt.unpacked_dims.end());
+              vt.unpacked_dims.clear();
+            }
+            return InferredExprTypeElab{
+                .type = std::move(vt),
+                .unpacked_dims = std::move(combined_udims),
+            };
           }
         }
-        ResolvedType elem_rt;
-        if (const auto ptit = cur->param_types.find(id->name); ptit != cur->param_types.end()) {
-          elem_rt = ptit->second;
-        } else if (a_cur != nullptr) {
-          if (const auto* lv = a_cur->AsLogic(); lv != nullptr) {
-            elem_rt = make_vec(lv->Width(), lv->IsSigned(), true);
-          } else if (a_cur->IsString()) {
-            elem_rt.kind = BaseTypeKind::kString;
-            elem_rt.width = 64u;
-            elem_rt.is_packed = false;
-            elem_rt.four_state = false;
-          } else if (a_cur->IsDouble()) {
-            elem_rt.kind = BaseTypeKind::kReal;
-            elem_rt.width = 64u;
-            elem_rt.is_signed = true;
-            elem_rt.is_packed = false;
-            elem_rt.four_state = false;
+        if (!r->aggregate_params.empty()) {
+          if (const auto agit = r->aggregate_params.find(id->name);
+              agit != r->aggregate_params.end() &&
+              (agit->second.IsArray() || agit->second.IsAssoc())) {
+            std::vector<ResolvedUnpackedDim> udims;
+            const AggregateConstValue* a_cur = &agit->second;
+            while (a_cur != nullptr && (a_cur->IsArray() || a_cur->IsAssoc())) {
+              if (const auto* arr = a_cur->AsArray(); arr != nullptr) {
+                ResolvedUnpackedDim rd;
+                if (arr->is_queue) {
+                  rd.kind = RangeDim::Kind::kQueue;
+                } else if (arr->is_dynamic) {
+                  rd.kind = RangeDim::Kind::kDynamic;
+                } else {
+                  rd.kind = RangeDim::Kind::kRange;
+                }
+                rd.left = arr->left_bound;
+                rd.right = static_cast<int32_t>(arr->EffectiveRightBound());
+                rd.count = static_cast<uint32_t>(arr->elements.size());
+                udims.push_back(std::move(rd));
+                a_cur = !arr->elements.empty() ? &arr->elements.front() : nullptr;
+              } else if (const auto* assoc = a_cur->AsAssoc(); assoc != nullptr) {
+                ResolvedUnpackedDim rd;
+                rd.kind = RangeDim::Kind::kAssociative;
+                rd.assoc_key_type = assoc->key_type;
+                rd.count = static_cast<uint32_t>(assoc->entries.size());
+                udims.push_back(std::move(rd));
+                a_cur = !assoc->entries.empty() ? &assoc->entries.begin()->second : nullptr;
+              }
+            }
+            ResolvedType elem_rt;
+            bool found_pt = false;
+            if (!r->param_types.empty()) {
+              if (const auto ptit = r->param_types.find(id->name); ptit != r->param_types.end()) {
+                elem_rt = ptit->second;
+                found_pt = true;
+              }
+            }
+            if (!found_pt && a_cur != nullptr) {
+              if (const auto* lv = a_cur->AsLogic(); lv != nullptr) {
+                elem_rt = make_vec(lv->Width(), lv->IsSigned(), true);
+              } else if (a_cur->IsString()) {
+                elem_rt.kind = BaseTypeKind::kString;
+                elem_rt.width = 64u;
+                elem_rt.is_packed = false;
+                elem_rt.four_state = false;
+              } else if (a_cur->IsDouble()) {
+                elem_rt.kind = BaseTypeKind::kReal;
+                elem_rt.width = 64u;
+                elem_rt.is_signed = true;
+                elem_rt.is_packed = false;
+                elem_rt.four_state = false;
+              }
+            }
+            return InferredExprTypeElab{.type = std::move(elem_rt),
+                                        .unpacked_dims = std::move(udims)};
           }
         }
-        return InferredExprTypeElab{.type = std::move(elem_rt), .unpacked_dims = std::move(udims)};
+        if (!r->array_params.empty()) {
+          if (const auto ait = r->array_params.find(id->name); ait != r->array_params.end()) {
+            std::vector<ResolvedUnpackedDim> udims;
+            const auto cnt = static_cast<uint32_t>(ait->second.size());
+            udims.push_back(ResolvedUnpackedDim{
+                .kind = RangeDim::Kind::kRange,
+                .left = 0,
+                .right = cnt > 0u ? static_cast<int32_t>(cnt) - 1 : -1,
+                .count = cnt,
+                .assoc_key_type = {},
+            });
+            ResolvedType elem_rt;
+            bool found_pt = false;
+            if (!r->param_types.empty()) {
+              if (const auto ptit = r->param_types.find(id->name); ptit != r->param_types.end()) {
+                elem_rt = ptit->second;
+                found_pt = true;
+              }
+            }
+            if (!found_pt && !ait->second.empty()) {
+              if (const auto* lv = std::get_if<Logic4>(&ait->second.front()); lv != nullptr) {
+                elem_rt = make_vec(lv->Width(), lv->IsSigned(), true);
+              }
+            }
+            return InferredExprTypeElab{.type = std::move(elem_rt),
+                                        .unpacked_dims = std::move(udims)};
+          }
+        }
       }
-      if (const auto ait = cur->array_params.find(id->name); ait != cur->array_params.end()) {
-        std::vector<ResolvedUnpackedDim> udims;
-        const auto cnt = static_cast<uint32_t>(ait->second.size());
-        udims.push_back(ResolvedUnpackedDim{
-            .kind = RangeDim::Kind::kRange,
-            .left = 0,
-            .right = cnt > 0u ? static_cast<int32_t>(cnt) - 1 : -1,
-            .count = cnt,
-            .assoc_key_type = {},
-        });
-        ResolvedType elem_rt;
-        if (const auto ptit = cur->param_types.find(id->name); ptit != cur->param_types.end()) {
-          elem_rt = ptit->second;
-        } else if (!ait->second.empty()) {
-          if (const auto* lv = std::get_if<Logic4>(&ait->second.front()); lv != nullptr) {
-            elem_rt = make_vec(lv->Width(), lv->IsSigned(), true);
-          }
-        }
-        return InferredExprTypeElab{.type = std::move(elem_rt), .unpacked_dims = std::move(udims)};
-      }
-      if (cur->param_types.contains(id->name) || cur->params.contains(id->name) ||
-          cur->enums.contains(id->name) || cur->typedefs.contains(id->name)) {
+      if ((!cur->params.empty() && cur->params.contains(id->name)) ||
+          (r != nullptr && ((!r->param_types.empty() && r->param_types.contains(id->name)) ||
+                            (!r->enums.empty() && r->enums.contains(id->name)) ||
+                            (!r->typedefs.empty() && r->typedefs.contains(id->name))))) {
         break;
       }
     }

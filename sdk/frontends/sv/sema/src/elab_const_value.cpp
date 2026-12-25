@@ -700,7 +700,7 @@ Result<AggregateConstValue> EvalAggregateConstExpr(
     if (auto scalar = ToConstValue(val); scalar.has_value()) {
       env.params.emplace(name, std::move(*scalar));
     }
-    env.aggregate_params.emplace(name, val);
+    env.AggregateParams().emplace(name, val);
   }
   const std::unordered_map<std::string, detail::ElabScopeEnv> empty_pkgs;
   return detail::EvalElabAggregateConst(expr, env, empty_pkgs);
@@ -715,15 +715,23 @@ Result<AggregateConstValue> EvalAggregateConstExpr(const syntax::Expr& expr,
                                   : (design != nullptr ? design->unit_scope.get() : nullptr);
   if (us != nullptr) {
     unit_env.params = us->params;
-    unit_env.array_params = us->array_params;
+    if (!us->array_params.empty()) {
+      unit_env.ArrayParams() = us->array_params;
+    }
     for (const auto& [k, sp] : us->aggregate_params) {
       if (sp != nullptr) {
-        unit_env.aggregate_params.emplace(k, *sp);
+        unit_env.AggregateParams().emplace(k, *sp);
       }
     }
-    unit_env.param_types = us->param_types;
-    unit_env.typedefs = us->typedefs;
-    unit_env.enums = us->enum_constants;
+    if (!us->param_types.empty()) {
+      unit_env.ParamTypes() = us->param_types;
+    }
+    if (!us->typedefs.empty()) {
+      unit_env.Typedefs() = us->typedefs;
+    }
+    if (!us->enum_constants.empty()) {
+      unit_env.Enums() = us->enum_constants;
+    }
   }
 
   detail::ElabScopeEnv env;
@@ -732,21 +740,29 @@ Result<AggregateConstValue> EvalAggregateConstExpr(const syntax::Expr& expr,
   }
   const CanonicalInstanceBody& body = inst.Body();
   env.params = body.params;
-  env.array_params = body.array_params;
+  if (!body.array_params.empty()) {
+    env.ArrayParams() = body.array_params;
+  }
   for (const auto& [k, sp] : body.aggregate_params) {
     if (sp != nullptr) {
-      env.aggregate_params.emplace(k, *sp);
+      env.AggregateParams().emplace(k, *sp);
     }
   }
-  env.param_types = body.param_types;
-  env.typedefs = body.typedefs;
-  env.enums = body.enum_constants;
+  if (!body.param_types.empty()) {
+    env.ParamTypes() = body.param_types;
+  }
+  if (!body.typedefs.empty()) {
+    env.Typedefs() = body.typedefs;
+  }
+  if (!body.enum_constants.empty()) {
+    env.Enums() = body.enum_constants;
+  }
 
   std::unordered_map<std::string, detail::ElabScopeEnv> pkg_envs;
   if (design != nullptr) {
     for (const auto& [uname, usub] : design->unit_subprograms) {
       if (usub != nullptr && !usub->is_task) {
-        env.functions.insert_or_assign(uname, usub);
+        env.Functions().insert_or_assign(uname, usub);
       }
     }
     for (const auto& [pname, pmap] : design->package_params) {
@@ -755,22 +771,26 @@ Result<AggregateConstValue> EvalAggregateConstExpr(const syntax::Expr& expr,
     for (const auto& [pname, amap] : design->package_aggregate_params) {
       for (const auto& [k, sp] : amap) {
         if (sp != nullptr) {
-          pkg_envs[pname].aggregate_params.emplace(k, *sp);
+          pkg_envs[pname].AggregateParams().emplace(k, *sp);
         }
       }
     }
     for (const auto& [pname, emap] : design->package_enums) {
-      pkg_envs[pname].enums = emap;
+      if (!emap.empty()) {
+        pkg_envs[pname].Enums() = emap;
+      }
     }
     for (const auto& [pname, tmap] : design->package_typedefs) {
-      pkg_envs[pname].typedefs = tmap;
+      if (!tmap.empty()) {
+        pkg_envs[pname].Typedefs() = tmap;
+      }
     }
     for (const auto& [pname, pdecl] : design->packages) {
       if (pdecl != nullptr) {
         for (const syntax::ModuleItem& item : pdecl->items) {
           if (const auto* sub = std::get_if<SubprogramDecl>(&item.node);
               sub != nullptr && !sub->is_task) {
-            pkg_envs[pname].functions.insert_or_assign(sub->name, sub);
+            pkg_envs[pname].Functions().insert_or_assign(sub->name, sub);
           }
         }
       }
@@ -780,13 +800,16 @@ Result<AggregateConstValue> EvalAggregateConstExpr(const syntax::Expr& expr,
       if (pit == pkg_envs.end()) {
         return;
       }
+      const auto* pr = pit->second.RareOrNull();
+      if (pr == nullptr || pr->functions.empty()) {
+        return;
+      }
       if (imp.symbol_name == "*") {
-        for (const auto& [fname, fptr] : pit->second.functions) {
-          env.functions.insert_or_assign(fname, fptr);
+        for (const auto& [fname, fptr] : pr->functions) {
+          env.Functions().insert_or_assign(fname, fptr);
         }
-      } else if (const auto fit = pit->second.functions.find(imp.symbol_name);
-                 fit != pit->second.functions.end()) {
-        env.functions.insert_or_assign(fit->first, fit->second);
+      } else if (const auto fit = pr->functions.find(imp.symbol_name); fit != pr->functions.end()) {
+        env.Functions().insert_or_assign(fit->first, fit->second);
       }
     };
     for (const syntax::ImportDecl& imp : design->unit_imports) {
@@ -802,7 +825,7 @@ Result<AggregateConstValue> EvalAggregateConstExpr(const syntax::Expr& expr,
   }
   for (const SubprogramDecl* sub : body.subprograms) {
     if (sub != nullptr && !sub->is_task) {
-      env.functions.insert_or_assign(sub->name, sub);
+      env.Functions().insert_or_assign(sub->name, sub);
     }
   }
   return detail::EvalElabAggregateConst(expr, env, pkg_envs);

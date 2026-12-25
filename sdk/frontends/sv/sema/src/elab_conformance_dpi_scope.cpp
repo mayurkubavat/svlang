@@ -511,8 +511,8 @@ Status ValidateCheckerItems(const std::vector<ModuleItem>& items,
         bool is_udnt = false;
         if (!vd->type.package_name.empty()) {
           if (const auto pit = pkg_envs.find(vd->type.package_name); pit != pkg_envs.end()) {
-            if (const auto tit = pit->second.typedefs.find(vd->type.type_name);
-                tit != pit->second.typedefs.end() && tit->second.is_user_nettype) {
+            if (const auto* rt = pit->second.FindTypedef(vd->type.type_name);
+                rt != nullptr && rt->is_user_nettype) {
               is_udnt = true;
             }
           }
@@ -769,16 +769,20 @@ Status ValidateClauses14_17_24(const CompilationUnit& unit,
                                const ElabScopeEnv& unit_scope,
                                const EmitConformanceErrorFn& emit_error) {
   std::unordered_set<std::string> nettypes;
-  for (const auto& [tname, rt] : unit_scope.typedefs) {
-    if (rt.is_user_nettype) {
-      nettypes.insert(tname);
+  if (const auto* ur = unit_scope.RareOrNull(); ur != nullptr) {
+    for (const auto& [tname, rt] : ur->typedefs) {
+      if (rt.is_user_nettype) {
+        nettypes.insert(tname);
+      }
     }
   }
   for (const auto& [pname, penv] : pkg_envs) {
     (void)pname;
-    for (const auto& [tname, rt] : penv.typedefs) {
-      if (rt.is_user_nettype) {
-        nettypes.insert(tname);
+    if (const auto* pr = penv.RareOrNull(); pr != nullptr) {
+      for (const auto& [tname, rt] : pr->typedefs) {
+        if (rt.is_user_nettype) {
+          nettypes.insert(tname);
+        }
       }
     }
   }

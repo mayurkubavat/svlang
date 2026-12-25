@@ -522,14 +522,15 @@ Status Parser::ParseConnList(std::vector<NamedConn>& out) {
           is_unconnected = true;
         } else if (IsBuiltinTypeStart(Peek().kind) && !IsNetKindToken(Peek().kind)) {
           // IEEE 1800-2023 §23.10 type parameter override: `#(.data_t(logic [7:0]))`.
-          const size_t saved = pos_;
+          SpeculativeCheckpoint cp(*this);
           const SpanAnchor tstart = MarkSpan();
           auto dt_res = ParseDataType();
           if (dt_res.has_value() && Check(TokenKind::kRParen)) {
+            cp.Commit();
             expr = MakeExpr(TypeArgExpr{.type = std::make_unique<DataType>(std::move(*dt_res))},
                             tstart);
           } else {
-            pos_ = saved;
+            cp.Rollback();
             SV_ASSIGN_OR_RETURN(expr, ParseExpr());
           }
         } else {
@@ -553,15 +554,16 @@ Status Parser::ParseConnList(std::vector<NamedConn>& out) {
                               .expr = std::move(expr)});
     } else if (IsBuiltinTypeStart(Peek().kind) && !IsNetKindToken(Peek().kind)) {
       // IEEE 1800-2023 §23.10 positional type-parameter override: `sub #(logic [15:0]) u1 (...);`.
-      const size_t saved = pos_;
+      SpeculativeCheckpoint cp(*this);
       const SpanAnchor tstart = MarkSpan();
       auto dt_res = ParseDataType();
       if (dt_res.has_value() && (Check(TokenKind::kComma) || Check(TokenKind::kRParen))) {
+        cp.Commit();
         ExprPtr expr =
             MakeExpr(TypeArgExpr{.type = std::make_unique<DataType>(std::move(*dt_res))}, tstart);
         out.push_back(NamedConn{.is_wildcard = false, .port_name = {}, .expr = std::move(expr)});
       } else {
-        pos_ = saved;
+        cp.Rollback();
         SV_ASSIGN_OR_RETURN(ExprPtr expr, ParseExpr());
         out.push_back(NamedConn{.is_wildcard = false, .port_name = {}, .expr = std::move(expr)});
       }
@@ -1066,14 +1068,14 @@ Result<RangeDim> Parser::ParseSingleDim(bool allow_assoc) {
   // Associative array keyed by built-in type (`[int]`, `[string]`, `[logic [7:0]]`).
   // Must NOT trigger for type casts inside ranges like `[int'(W)-1:0]` or `[int unsigned'(W)]`.
   if (allow_assoc && IsBuiltinTypeStart(Peek().kind)) {
-    const size_t saved = pos_;
+    SpeculativeCheckpoint cp(*this);
     if (auto kt = ParseDataType(); kt.has_value() && Check(TokenKind::kRBracket)) {
       Advance();  // ']'
+      cp.Commit();
       d.kind = RangeDim::Kind::kAssociative;
       d.assoc_key_type = (kt->kind == BaseTypeKind::kString) ? "string" : "int";
       return d;
     }
-    pos_ = saved;
   }
   // Associative array keyed by parameterized class/struct type (`[T#(cfg)]`, `[pkg::T#(cfg)]`).
   // Must NOT trigger for `[C#(8)::WIDTH]` or `[C#(8)::WIDTH-1:0]` (value expressions).
@@ -1094,15 +1096,15 @@ Result<RangeDim> Parser::ParseSingleDim(bool allow_assoc) {
         ++j;
       }
       if (!Peek(j).Is(TokenKind::kDoubleColon)) {
-        const size_t saved = pos_;
+        SpeculativeCheckpoint cp(*this);
         if (auto kt = ParseDataType(); kt.has_value() && Check(TokenKind::kRBracket)) {
           Advance();  // ']'
+          cp.Commit();
           d.kind = RangeDim::Kind::kAssociative;
           d.assoc_key_type =
               kt->package_name.empty() ? kt->type_name : (kt->package_name + "::" + kt->type_name);
           return d;
         }
-        pos_ = saved;
       }
     }
   }

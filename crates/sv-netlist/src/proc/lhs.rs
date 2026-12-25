@@ -7,6 +7,8 @@
 //! - Out-of-bounds dynamic packed or memory writes are masked via `coerce_two_state_en`
 //!   so out-of-range or unknown indices never corrupt valid storage elements.
 
+use std::rc::Rc;
+
 use sv_semantic::fx::FxMap;
 use sv_semantic::{CVal, ExprArena, ExprId, ExprKind, Loc, PortDir, RtlType, SymbolKind};
 
@@ -20,7 +22,7 @@ use crate::expr_lower::{
 use crate::ir::{MemWritePort, NetOp, ValueId};
 use crate::lower::DesignLowerer;
 
-use super::{LhsRoot, LhsStep, ProcCtx, ProcKind, SlotWriteState};
+use super::{LhsRoot, LhsStep, ProcCtx, SlotWriteState, SmallBitSet};
 
 impl<'a> DesignLowerer<'a> {
     pub(crate) fn apply_bound_lhs_write(
@@ -119,7 +121,7 @@ impl<'a> DesignLowerer<'a> {
                         cur = *base;
                         continue;
                     }
-                    if ctx.in_initial {
+                    if ctx.env.kind.is_initial() {
                         self.builder.unsup(loc, "non-constant bit-select index on LHS inside initial block");
                         return None;
                     }
@@ -167,7 +169,7 @@ impl<'a> DesignLowerer<'a> {
                         cur = *base;
                         continue;
                     }
-                    if ctx.in_initial {
+                    if ctx.env.kind.is_initial() {
                         self.builder.unsup(loc, "non-constant indexed part-select on LHS inside initial block");
                         return None;
                     }
@@ -200,7 +202,7 @@ impl<'a> DesignLowerer<'a> {
                 }
                 ExprKind::ArrayIndex { base, index, dim } => {
                     let iv = self.lower_in_proc(arena, *index, ctx)?.as_packed()?;
-                    if ctx.in_initial && self.builder.const_cval(iv).is_none() {
+                    if ctx.env.kind.is_initial() && self.builder.const_cval(iv).is_none() {
                         self.builder.unsup(loc, "non-constant array index on LHS inside initial block");
                         return None;
                     }
@@ -542,6 +544,7 @@ impl<'a> DesignLowerer<'a> {
                         loc,
                     );
                     let start = ctx
+                        .env
                         .mem_writes_start
                         .get(mid.0 as usize)
                         .copied()
@@ -567,7 +570,7 @@ impl<'a> DesignLowerer<'a> {
                     self.builder.resize_val(pv, mem_w, false, mem_s, loc)
                 };
                 self.builder.memories[mid.0 as usize].writes.push(MemWritePort {
-                    clock: ctx.active_clock,
+                    clock: ctx.env.active_clock,
                     addr: norm_addr,
                     data: word_data,
                     enable: write_en,
@@ -597,7 +600,7 @@ impl<'a> DesignLowerer<'a> {
         let s_signed = self.slots[sidx].signed;
         let s_four = self.slots[sidx].four_state;
         let placeholder = self.slot_placeholders[sidx];
-        let zero1 = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
+        let track_wc = ctx.env.kind.tracks_write_cond();
         let unconditional = ctx.jump_is_clean(&self.builder);
 
         // Expand multi-lane dynamic indexed part-select (`v[idx +: count] = rhs`) into per-lane writes
@@ -698,16 +701,25 @@ impl<'a> DesignLowerer<'a> {
 
         // Ensure `SlotWriteState` entry exists and check blocking/NBA mixing in clocked blocks.
         let (prev_has_blk, prev_has_nba) = {
-            let sw = ctx.slot_writes.entry(sidx).or_insert_with(|| SlotWriteState {
-                cur_val: placeholder,
-                next_val: placeholder,
-                ever_written: vec![false; total_w as usize],
-                def_written: vec![false; total_w as usize],
-                write_cond: vec![zero1; total_w as usize],
-                first_loc: loc,
-                has_blocking: false,
-                has_nba: false,
+            let sw_rc = ctx.slot_writes.entry(sidx).or_insert_with(|| {
+                let write_cond = if track_wc {
+                    let zero1 = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
+                    vec![zero1; total_w as usize]
+                } else {
+                    Vec::new()
+                };
+                Rc::new(SlotWriteState {
+                    cur_val: placeholder,
+                    next_val: placeholder,
+                    ever_written: SmallBitSet::new(total_w as usize),
+                    def_written: SmallBitSet::new(total_w as usize),
+                    write_cond,
+                    first_loc: loc,
+                    has_blocking: false,
+                    has_nba: false,
+                })
             });
+            let sw = Rc::make_mut(sw_rc);
             let prev = (sw.has_blocking, sw.has_nba);
             if is_nba {
                 sw.has_nba = true;
@@ -716,8 +728,7 @@ impl<'a> DesignLowerer<'a> {
             }
             prev
         };
-        if ctx.kind == ProcKind::Clocked
-            && !ctx.in_initial
+        if ctx.env.kind.is_ff()
             && ((is_nba && prev_has_blk && !prev_has_nba) || (!is_nba && prev_has_nba && !prev_has_blk))
         {
             self.builder.err(
@@ -821,30 +832,32 @@ impl<'a> DesignLowerer<'a> {
             };
 
             let hi_bound = (const_lo + const_w).min(total_w) as usize;
-            let (bw, _, _) = self.builder.node_shape(total_bit_lo);
             let mut new_wconds: Vec<(usize, ValueId)> = Vec::new();
-            // The index is also the value id / bit number, and the body borrows the container again.
-            #[allow(clippy::needless_range_loop)]
-            for b in (const_lo as usize)..hi_bound {
-                let bc = self.builder.alloc_const(CVal::new(bw, false, b as i128), false, loc);
-                let hit_b = if slice_w == 1 {
-                    self.builder.alloc_op(NetOp::Eq, vec![total_bit_lo, bc], 1, false, false, loc)
-                } else {
-                    let ge_lo = self.builder.alloc_op(NetOp::ULe, vec![total_bit_lo, bc], 1, false, false, loc);
-                    let sw_c = self.builder.alloc_const(CVal::new(bw, false, slice_w as i128), false, loc);
-                    let end_lo = self.builder.alloc_op(NetOp::Add, vec![total_bit_lo, sw_c], bw, false, false, loc);
-                    let lt_hi = self.builder.alloc_op(NetOp::ULt, vec![bc, end_lo], 1, false, false, loc);
-                    self.builder.alloc_and1(ge_lo, lt_hi, loc)
-                };
-                let eff_b = self.builder.alloc_and1(write_en, hit_b, loc);
-                let prev_wc = ctx.slot_writes[&sidx].write_cond[b];
-                new_wconds.push((b, self.builder.alloc_or1(prev_wc, eff_b, loc)));
+            if track_wc {
+                let (bw, _, _) = self.builder.node_shape(total_bit_lo);
+                // The index is also the value id / bit number, and the body borrows the container again.
+                #[allow(clippy::needless_range_loop)]
+                for b in (const_lo as usize)..hi_bound {
+                    let bc = self.builder.alloc_const(CVal::new(bw, false, b as i128), false, loc);
+                    let hit_b = if slice_w == 1 {
+                        self.builder.alloc_op(NetOp::Eq, vec![total_bit_lo, bc], 1, false, false, loc)
+                    } else {
+                        let ge_lo = self.builder.alloc_op(NetOp::ULe, vec![total_bit_lo, bc], 1, false, false, loc);
+                        let sw_c = self.builder.alloc_const(CVal::new(bw, false, slice_w as i128), false, loc);
+                        let end_lo = self.builder.alloc_op(NetOp::Add, vec![total_bit_lo, sw_c], bw, false, false, loc);
+                        let lt_hi = self.builder.alloc_op(NetOp::ULt, vec![bc, end_lo], 1, false, false, loc);
+                        self.builder.alloc_and1(ge_lo, lt_hi, loc)
+                    };
+                    let eff_b = self.builder.alloc_and1(write_en, hit_b, loc);
+                    let prev_wc = ctx.slot_writes[&sidx].write_cond[b];
+                    new_wconds.push((b, self.builder.alloc_or1(prev_wc, eff_b, loc)));
+                }
             }
-            let sw = ctx.slot_writes.get_mut(&sidx).expect("inserted above");
+            let sw = Rc::make_mut(ctx.slot_writes.get_mut(&sidx).expect("inserted above"));
             sw.next_val = new_nxt;
             sw.cur_val = new_cur;
+            sw.ever_written.set_range(const_lo as usize, hi_bound);
             for (b, wc) in new_wconds {
-                sw.ever_written[b] = true;
                 sw.write_cond[b] = wc;
             }
             return;
@@ -866,30 +879,33 @@ impl<'a> DesignLowerer<'a> {
         };
 
         let hi_bound = (const_lo + const_w).min(total_w) as usize;
-        let mut new_wconds = Vec::with_capacity(hi_bound.saturating_sub(const_lo as usize));
-        let mut shared: FxMap<ValueId, ValueId> = FxMap::default();
-        // The index is also the bit number, and the body borrows the container again.
-        #[allow(clippy::needless_range_loop)]
-        for b in (const_lo as usize)..hi_bound {
-            let prev_wc = ctx.slot_writes[&sidx].write_cond[b];
-            let wc = match shared.get(&prev_wc) {
-                Some(&wc) => wc,
-                None => {
-                    let wc = self.builder.alloc_or1(prev_wc, reach, loc);
-                    shared.insert(prev_wc, wc);
-                    wc
-                }
-            };
-            new_wconds.push((b, wc));
+        let mut new_wconds = Vec::new();
+        if track_wc {
+            new_wconds.reserve(hi_bound.saturating_sub(const_lo as usize));
+            let mut shared: FxMap<ValueId, ValueId> = FxMap::default();
+            // The index is also the bit number, and the body borrows the container again.
+            #[allow(clippy::needless_range_loop)]
+            for b in (const_lo as usize)..hi_bound {
+                let prev_wc = ctx.slot_writes[&sidx].write_cond[b];
+                let wc = match shared.get(&prev_wc) {
+                    Some(&wc) => wc,
+                    None => {
+                        let wc = self.builder.alloc_or1(prev_wc, reach, loc);
+                        shared.insert(prev_wc, wc);
+                        wc
+                    }
+                };
+                new_wconds.push((b, wc));
+            }
         }
-        let sw = ctx.slot_writes.get_mut(&sidx).expect("inserted above");
+        let sw = Rc::make_mut(ctx.slot_writes.get_mut(&sidx).expect("inserted above"));
         sw.next_val = new_nxt;
         sw.cur_val = new_cur;
+        sw.ever_written.set_range(const_lo as usize, hi_bound);
+        if unconditional {
+            sw.def_written.set_range(const_lo as usize, hi_bound);
+        }
         for (b, wc) in new_wconds {
-            sw.ever_written[b] = true;
-            if unconditional {
-                sw.def_written[b] = true;
-            }
             sw.write_cond[b] = wc;
         }
     }

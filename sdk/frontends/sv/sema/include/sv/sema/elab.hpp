@@ -194,13 +194,20 @@ struct ClassSpecArg {
   bool is_type = false;
   /// Flag indicating whether is string.
   bool is_string = false;
+  /// Flag indicating whether is aggregate (unpacked struct/union/array/assoc).
+  bool is_aggregate = false;
   /// Type val.
   ResolvedType type_val;
-  /// Value val.
+  /// Value val (preserves full bit width for packed structs and wide vectors).
   Logic4 value_val = Logic4::Zero(32, true);
   /// String val.
   std::string string_val;
+  /// Aggregate val (non-null when `is_aggregate` is true).
+  std::shared_ptr<const AggregateConstValue> aggregate_val;
 };
+
+/// Canonical mangled formatter for an `AggregateConstValue` (deterministic, no parentheses).
+[[nodiscard]] std::string FormatAggregateMangled(const AggregateConstValue& val);
 
 /// Canonical mangled name formatter for parameterized class specializations (shared by elab/lower).
 [[nodiscard]] std::string FormatClassSpecMangledName(std::string_view base_name,

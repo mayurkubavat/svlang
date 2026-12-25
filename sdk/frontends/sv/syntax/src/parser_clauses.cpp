@@ -370,12 +370,13 @@ Result<ExprPtr> Parser::ParseTypeOpExpr(SpanAnchor start) {
     SV_ASSIGN_OR_RETURN(DataType dt, ParseDataType());
     top.data_type = std::make_unique<DataType>(std::move(dt));
   } else if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kHash)) {
-    const size_t saved = pos_;
+    SpeculativeCheckpoint cp(*this);
     auto dt_res = ParseDataType();
     if (dt_res.has_value() && Check(TokenKind::kRParen)) {
+      cp.Commit();
       top.data_type = std::make_unique<DataType>(std::move(*dt_res));
     } else {
-      pos_ = saved;
+      cp.Rollback();
       SV_ASSIGN_OR_RETURN(top.expr, ParseExpr());
     }
   } else {

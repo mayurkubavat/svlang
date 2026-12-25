@@ -1,6 +1,7 @@
 /// @file
 /// @brief Targeted regression tests for Layer-0 JSON/range-span utilities and hardening bug fixes.
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +24,8 @@
 #include "sv/sema/type_resolver.hpp"
 #include "sv/spine/design_graph.hpp"
 #include "sv/syntax/parser.hpp"
+#include "sv/syntax/preprocessor.hpp"
+#include "sv/syntax/protect.hpp"
 #include "sv/syntax/source.hpp"
 #include "svsdk/c_api.h"
 
@@ -822,6 +825,1217 @@ endmodule
   }
 }
 
+void TestRecoveringTimescaleTargetRaii() {
+  // ISM-1: early return from `ParseModuleDecl()` on malformed header in recovering mode must not
+  // leave `active_timeunit_exp_`/`active_timeprecision_exp_` dangling on a destroyed stack frame.
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+module 123; endmodule
+timeunit 1ns;
+module ok; endmodule
+)sv";
+    const uint32_t fid = sm.AddBuffer("ism1_stray_endmod.sv", src);
+    sv::syntax::Preprocessor pp(sm);
+    auto pp_out = pp.PreprocessFiles({fid});
+    EXPECT_TRUE(pp_out.has_value());
+    if (!pp_out.has_value()) {
+      return;
+    }
+    const auto res = sv::syntax::ParseTokensRecovering(*pp_out, {}, &sm, diags);
+    EXPECT_TRUE(res.had_errors);
+    EXPECT_TRUE(diags.HasErrors());
+    EXPECT_TRUE(res.unit.modules.size() == 1u);
+    if (res.unit.modules.size() == 1u) {
+      EXPECT_TRUE(res.unit.modules[0].name == "ok");
+    }
+  }
+
+  // Directly exercise `*active_timeunit_exp_` write immediately after malformed `ParseModuleDecl()`
+  // early return (reproduces stack-use-after-return without `ScopedTimeScaleTarget`).
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+module 123;
+timeunit 1ns;
+module ok; endmodule
+)sv";
+    const uint32_t fid = sm.AddBuffer("ism1.sv", src);
+    sv::syntax::Preprocessor pp(sm);
+    auto pp_out = pp.PreprocessFiles({fid});
+    EXPECT_TRUE(pp_out.has_value());
+    if (!pp_out.has_value()) {
+      return;
+    }
+    const auto res = sv::syntax::ParseTokensRecovering(*pp_out, {}, &sm, diags);
+    EXPECT_TRUE(res.had_errors);
+    EXPECT_TRUE(diags.HasErrors());
+    EXPECT_TRUE(res.unit.unit_timeunit_exp == std::optional<int32_t>{-9});
+    EXPECT_TRUE(res.unit.modules.size() == 1u);
+    if (res.unit.modules.size() == 1u) {
+      EXPECT_TRUE(res.unit.modules[0].name == "ok");
+      EXPECT_TRUE(res.unit.modules[0].timescale.has_value());
+      if (res.unit.modules[0].timescale.has_value()) {
+        EXPECT_TRUE(res.unit.modules[0].timescale->unit_exp == -9);
+      }
+    }
+  }
+
+  // Nested malformed module inside a valid outer module restores outer module's timescale target.
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+module outer;
+  module 456;
+  timeunit 10ps / 1ps;
+endmodule
+)sv";
+    const uint32_t fid = sm.AddBuffer("ism1_nested.sv", src);
+    sv::syntax::Preprocessor pp(sm);
+    auto pp_out = pp.PreprocessFiles({fid});
+    EXPECT_TRUE(pp_out.has_value());
+    if (!pp_out.has_value()) {
+      return;
+    }
+    const auto res = sv::syntax::ParseTokensRecovering(*pp_out, {}, &sm, diags);
+    EXPECT_TRUE(res.had_errors);
+    EXPECT_TRUE(diags.HasErrors());
+    bool found_outer = false;
+    for (const auto& m : res.unit.modules) {
+      if (m.name == "outer") {
+        found_outer = true;
+        EXPECT_TRUE(m.timescale.has_value());
+        if (m.timescale.has_value()) {
+          EXPECT_TRUE(m.timescale->unit_exp == -11);
+          EXPECT_TRUE(m.timescale->precision_exp == -12);
+        }
+      }
+    }
+    EXPECT_TRUE(found_outer);
+  }
+}
+
+void TestPragmaProtectCrossFileNoBleed() {
+  // ISM-4 (no key store): unclosed `pragma protect begin_protected in file 1 emits a diagnostic
+  // at file 1 EOF and resets envelope state so file 2 parses cleanly.
+  {
+    sv::syntax::SourceManager sm;
+    const uint32_t f1 = sm.AddBuffer("f1.sv", "`pragma protect begin_protected\n");
+    const uint32_t f2 = sm.AddBuffer(
+        "f2.sv", "module ok(input logic a, output logic b);\n  assign b = a;\nendmodule\n");
+    sv::DiagnosticBag diags;
+    sv::syntax::PreprocessOptions opts;
+    opts.diagnostics = &diags;
+    sv::syntax::Preprocessor pp(sm, opts);
+    auto pp_out = pp.PreprocessFiles({f1, f2});
+    EXPECT_TRUE(pp_out.has_value());
+    EXPECT_TRUE(diags.HasErrors());
+    bool saw_unclosed = false;
+    for (const auto& d : diags.Diagnostics()) {
+      if (d.message.find("end_protected") != std::string::npos) {
+        saw_unclosed = true;
+        EXPECT_TRUE(d.span.file_id == f1);
+      }
+    }
+    EXPECT_TRUE(saw_unclosed);
+    if (pp_out.has_value()) {
+      auto cu = sv::syntax::ParseTokens(*pp_out, {}, &sm);
+      EXPECT_TRUE(cu.has_value());
+      if (cu.has_value()) {
+        EXPECT_TRUE(cu->modules.size() == 1u && cu->modules[0].name == "ok");
+      }
+    }
+  }
+
+  // ISM-4 (with key store): leaked key_owner / error_handling / decrypt_license from an unclosed
+  // envelope in file 1 must NOT bleed into file 2.
+  {
+    sv::syntax::SourceManager sm;
+    const uint32_t f1 = sm.AddBuffer("unclosed_ip.sv",
+                                     "`pragma protect begin_protected\n"
+                                     "`pragma protect key_keyowner = \"leaked_owner\"\n"
+                                     "`pragma protect error_handling = \"silent\"\n"
+                                     "`pragma protect decrypt_license = \"denied_lic\"\n");
+    const uint32_t f2 = sm.AddBuffer("clean.sv", "module clean_mod; endmodule\n");
+
+    auto store = std::make_shared<sv::syntax::ProtectKeyStore>();
+    store->check_license = [](std::string_view) { return false; };
+    sv::DiagnosticBag diags;
+    sv::syntax::PreprocessOptions opts;
+    opts.protect_key_store = store;
+    opts.diagnostics = &diags;
+    sv::syntax::Preprocessor pp(sm, opts);
+    auto pp_out = pp.PreprocessFiles({f1, f2});
+    EXPECT_TRUE(pp_out.has_value());
+    EXPECT_TRUE(diags.HasErrors());
+    bool saw_unclosed = false;
+    for (const auto& d : diags.Diagnostics()) {
+      if (d.message.find("end_protected") != std::string::npos) {
+        saw_unclosed = true;
+        EXPECT_TRUE(d.span.file_id == f1);
+      }
+    }
+    EXPECT_TRUE(saw_unclosed);
+    if (pp_out.has_value()) {
+      EXPECT_TRUE(pp_out->protected_regions.empty());
+      auto cu = sv::syntax::ParseTokens(*pp_out, {}, &sm);
+      EXPECT_TRUE(cu.has_value());
+      if (cu.has_value()) {
+        EXPECT_TRUE(cu->modules.size() == 1u && cu->modules[0].name == "clean_mod");
+      }
+    }
+  }
+
+  // ISM-4 (nested `pragma protect` / stray `end_protected` inside decrypted `data_block`):
+  // must snapshot envelope by value and isolate `protect_state_` across recursive `ExpandText()`
+  // so inner pragmas cannot UAF or clobber the outer envelope.
+  {
+    const std::vector<uint8_t> aes_key = {0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+                                          0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f};
+    const std::array<uint8_t, 16> iv = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                        0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10};
+    auto store = std::make_shared<sv::syntax::ProtectKeyStore>();
+    store->resolve_key =
+        [aes_key](const sv::syntax::ProtectKeyRequest& req) -> std::optional<std::vector<uint8_t>> {
+      if (req.key_owner == "acme_ip" && req.key_name == "k_nest") {
+        return aes_key;
+      }
+      return std::nullopt;
+    };
+    sv::syntax::ProtectRights plain_rights;
+    plain_rights.error_handling = sv::syntax::ProtectErrorHandling::kPlain;
+    plain_rights.debug_allowed = true;
+
+    // 1. Stray `end_protected` inside decrypted payload must not UAF `record_region` or clobber
+    //    outer envelope state.
+    const std::string stray_end_payload =
+        "`pragma protect end_protected\n"
+        "module inside_stray_end; endmodule\n";
+    auto env_stray = sv::syntax::EncryptProtectEnvelope(
+        "acme_ip", "k_nest", "aes128-cbc", sv::syntax::ProtectEncoding::kBase64, aes_key, iv,
+        plain_rights, stray_end_payload);
+    EXPECT_TRUE(env_stray.has_value());
+    if (env_stray.has_value()) {
+      sv::syntax::SourceManager sm;
+      const uint32_t fid = sm.AddBuffer("stray_inner_end.sv", *env_stray);
+      sv::DiagnosticBag diags;
+      sv::syntax::PreprocessOptions opts;
+      opts.protect_key_store = store;
+      opts.diagnostics = &diags;
+      sv::syntax::Preprocessor pp(sm, opts);
+      auto pp_out = pp.PreprocessFiles({fid});
+      EXPECT_TRUE(pp_out.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (pp_out.has_value()) {
+        EXPECT_TRUE(pp_out->protected_regions.size() == 1u);
+        if (pp_out->protected_regions.size() == 1u) {
+          EXPECT_TRUE(pp_out->protected_regions[0].decrypted);
+          EXPECT_TRUE(pp_out->protected_regions[0].key_owner == "acme_ip");
+          EXPECT_TRUE(pp_out->protected_regions[0].key_name == "k_nest");
+        }
+        auto cu = sv::syntax::ParseTokens(*pp_out, {}, &sm);
+        EXPECT_TRUE(cu.has_value());
+        if (cu.has_value()) {
+          EXPECT_TRUE(cu->modules.size() == 1u && cu->modules[0].name == "inside_stray_end");
+        }
+      }
+    }
+
+    // 2. Complete nested encrypted envelope inside outer decrypted payload.
+    auto inner_env = sv::syntax::EncryptProtectEnvelope(
+        "acme_ip", "k_nest", "aes128-cbc", sv::syntax::ProtectEncoding::kBase64, aes_key, iv,
+        plain_rights, "module deeply_nested; endmodule\n");
+    EXPECT_TRUE(inner_env.has_value());
+    if (inner_env.has_value()) {
+      const std::string outer_payload = "module outer_plain; endmodule\n" + *inner_env;
+      auto outer_env = sv::syntax::EncryptProtectEnvelope("acme_ip", "k_nest", "aes128-cbc",
+                                                          sv::syntax::ProtectEncoding::kBase64,
+                                                          aes_key, iv, plain_rights, outer_payload);
+      EXPECT_TRUE(outer_env.has_value());
+      if (outer_env.has_value()) {
+        sv::syntax::SourceManager sm;
+        const uint32_t fid = sm.AddBuffer("nested_env.sv", *outer_env);
+        sv::DiagnosticBag diags;
+        sv::syntax::PreprocessOptions opts;
+        opts.protect_key_store = store;
+        opts.diagnostics = &diags;
+        sv::syntax::Preprocessor pp(sm, opts);
+        auto pp_out = pp.PreprocessFiles({fid});
+        EXPECT_TRUE(pp_out.has_value());
+        EXPECT_TRUE(!diags.HasErrors());
+        if (pp_out.has_value()) {
+          EXPECT_TRUE(pp_out->protected_regions.size() == 2u);
+          auto cu = sv::syntax::ParseTokens(*pp_out, {}, &sm);
+          EXPECT_TRUE(cu.has_value());
+          if (cu.has_value()) {
+            EXPECT_TRUE(cu->modules.size() == 2u);
+            if (cu->modules.size() == 2u) {
+              EXPECT_TRUE(cu->modules[0].name == "outer_plain");
+              EXPECT_TRUE(cu->modules[1].name == "deeply_nested");
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Unclosed nested `begin_protected` inside decrypted payload emits diagnostic without
+    //    corrupting outer envelope.
+    auto unclosed_inner_env = sv::syntax::EncryptProtectEnvelope(
+        "acme_ip", "k_nest", "aes128-cbc", sv::syntax::ProtectEncoding::kBase64, aes_key, iv,
+        plain_rights, "`pragma protect begin_protected\nmodule m_unclosed_inner; endmodule\n");
+    EXPECT_TRUE(unclosed_inner_env.has_value());
+    if (unclosed_inner_env.has_value()) {
+      sv::syntax::SourceManager sm;
+      const uint32_t fid = sm.AddBuffer("unclosed_inner.sv", *unclosed_inner_env);
+      sv::DiagnosticBag diags;
+      sv::syntax::PreprocessOptions opts;
+      opts.protect_key_store = store;
+      opts.diagnostics = &diags;
+      sv::syntax::Preprocessor pp(sm, opts);
+      auto pp_out = pp.PreprocessFiles({fid});
+      EXPECT_TRUE(pp_out.has_value());
+      EXPECT_TRUE(diags.HasErrors());
+      bool saw_inner_unclosed = false;
+      for (const auto& d : diags.Diagnostics()) {
+        if (d.message.find("end_protected") != std::string::npos) {
+          saw_inner_unclosed = true;
+        }
+      }
+      EXPECT_TRUE(saw_inner_unclosed);
+    }
+
+    // 4. `pragma protect reset` and standalone source-encryptor pragmas (`author`) do not trigger
+    //    spurious unclosed-envelope diagnostics when a key store is configured.
+    {
+      sv::syntax::SourceManager sm;
+      const uint32_t f1 = sm.AddBuffer("reset_and_meta.sv",
+                                       "`pragma protect author = \"acme\"\n"
+                                       "`pragma protect begin_protected\n"
+                                       "`pragma protect reset\n"
+                                       "module m_meta; endmodule\n");
+      const uint32_t f2 = sm.AddBuffer("meta_only.sv",
+                                       "`pragma protect author = \"acme\"\n"
+                                       "module m_meta2; endmodule\n");
+      sv::DiagnosticBag diags;
+      sv::syntax::PreprocessOptions opts;
+      opts.protect_key_store = store;
+      opts.diagnostics = &diags;
+      sv::syntax::Preprocessor pp(sm, opts);
+      auto pp_out = pp.PreprocessFiles({f1, f2});
+      EXPECT_TRUE(pp_out.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (pp_out.has_value()) {
+        auto cu = sv::syntax::ParseTokens(*pp_out, {}, &sm);
+        EXPECT_TRUE(cu.has_value());
+        if (cu.has_value()) {
+          EXPECT_TRUE(cu->modules.size() == 2u);
+        }
+      }
+    }
+  }
+}
+
+void TestGenerateLexicalScoping() {
+  // ISM-5: `if` / `else` / `case` / `begin` generate blocks must create child lexical scopes so
+  // `localparam` / `typedef` / signal names do not leak into the parent module or sibling blocks.
+  {
+    sv::syntax::SourceManager sm;
+    const std::string src = R"sv(
+module leaf #(parameter int W = 1) (
+  input logic [W-1:0] d
+);
+endmodule
+
+module top #(parameter int SEL = 1) (
+  input logic [7:0] din
+);
+  localparam int OUTER = 10;
+
+  if (1) begin : g_a
+    localparam int P = 1;
+    typedef logic [P-1:0] word_t;
+    word_t s;
+    leaf #(.W(P)) u_leaf (.d(din[0]));
+  end
+
+  if (1) begin : g_b
+    localparam int P = 2;
+    typedef logic [P-1:0] word_t;
+    word_t s;
+    leaf #(.W(P)) u_leaf (.d(din[1:0]));
+  end
+
+  if (0) begin : g_unused
+    localparam int P = 99;
+  end else begin : g_else
+    localparam int P = 3;
+    logic [P-1:0] s_else;
+    leaf #(.W(P)) u_leaf (.d(din[2:0]));
+  end
+
+  case (SEL)
+    0: begin : g_c0
+      localparam int P = 4;
+      logic [P-1:0] s_case;
+    end
+    1: begin : g_c1
+      localparam int P = 5;
+      logic [P-1:0] s_case;
+      leaf #(.W(P)) u_leaf (.d(din[4:0]));
+    end
+    default: begin : g_cd
+      localparam int P = 6;
+    end
+  endcase
+
+  begin : g_direct
+    localparam int P = 7;
+    localparam int OUTER = 77;
+    logic [P-1:0] s_dir;
+    leaf #(.W(OUTER)) u_shadow (.d(din[0]));
+  end
+
+  localparam int CHECK_OUTER = OUTER;
+endmodule
+)sv";
+    auto unit = sv::syntax::ParseSourceString(sm, "gen_scope.sv", src);
+    EXPECT_TRUE(unit.has_value());
+    if (!unit.has_value()) {
+      return;
+    }
+    auto elab = sv::sema::Elaborate(*unit, {.top_module = "top"});
+    EXPECT_TRUE(elab.has_value());
+    if (!elab.has_value()) {
+      return;
+    }
+
+    auto find_inst = [&](std::string_view path) -> const sv::sema::ElaboratedInstance* {
+      std::vector<const sv::sema::ElaboratedInstance*> stack;
+      for (const auto& r : elab->roots) {
+        stack.push_back(&r);
+      }
+      while (!stack.empty()) {
+        const auto* cur = stack.back();
+        stack.pop_back();
+        if (cur->full_path == path) {
+          return cur;
+        }
+        for (const auto& c : cur->children) {
+          stack.push_back(&c);
+        }
+      }
+      return nullptr;
+    };
+
+    auto param_i64 = [&](const sv::sema::ElaboratedInstance* inst,
+                         std::string_view pname) -> std::optional<int64_t> {
+      if (inst == nullptr) {
+        return std::nullopt;
+      }
+      const auto* pv = inst->FindParam(std::string(pname));
+      if (pv == nullptr) {
+        return std::nullopt;
+      }
+      const auto* lv = std::get_if<sv::Logic4>(pv);
+      if (lv == nullptr) {
+        return std::nullopt;
+      }
+      auto u = lv->ToU64();
+      if (!u.has_value()) {
+        return std::nullopt;
+      }
+      return static_cast<int64_t>(*u);
+    };
+
+    const auto* top_i = find_inst("top");
+    EXPECT_TRUE(top_i != nullptr);
+    if (top_i != nullptr) {
+      // Generate-block localparams and typedefs must not leak into parent module scope.
+      EXPECT_TRUE(top_i->FindParam("P") == nullptr);
+      EXPECT_TRUE(top_i->FindTypedef("word_t") == nullptr);
+      // Enclosing module `OUTER` must not be clobbered by `g_direct`'s shadowed `OUTER`.
+      EXPECT_TRUE(param_i64(top_i, "OUTER") == std::optional<int64_t>{10});
+      EXPECT_TRUE(param_i64(top_i, "CHECK_OUTER") == std::optional<int64_t>{10});
+
+      auto sig_width = [&](std::string_view sname) -> std::optional<uint32_t> {
+        for (const auto& s : top_i->Signals()) {
+          if (s.name == sname) {
+            return s.type.width;
+          }
+        }
+        return std::nullopt;
+      };
+      EXPECT_TRUE(sig_width("g_a.s") == std::optional<uint32_t>{1u});
+      EXPECT_TRUE(sig_width("g_b.s") == std::optional<uint32_t>{2u});
+      EXPECT_TRUE(sig_width("g_else.s_else") == std::optional<uint32_t>{3u});
+      EXPECT_TRUE(sig_width("g_direct.s_dir") == std::optional<uint32_t>{7u});
+    }
+
+    EXPECT_TRUE(param_i64(find_inst("top.g_a.u_leaf"), "W") == std::optional<int64_t>{1});
+    EXPECT_TRUE(param_i64(find_inst("top.g_b.u_leaf"), "W") == std::optional<int64_t>{2});
+    EXPECT_TRUE(param_i64(find_inst("top.g_else.u_leaf"), "W") == std::optional<int64_t>{3});
+    EXPECT_TRUE(param_i64(find_inst("top.g_direct.u_shadow"), "W") == std::optional<int64_t>{77});
+
+    // Verify the `case` arm instantiated its child with W == 5.
+    const sv::sema::ElaboratedInstance* case_leaf = nullptr;
+    if (top_i != nullptr) {
+      for (const auto& c : top_i->children) {
+        if (c.inst_name.find("g_c1.u_leaf") != std::string::npos) {
+          case_leaf = &c;
+          break;
+        }
+      }
+    }
+    EXPECT_TRUE(param_i64(case_leaf, "W") == std::optional<int64_t>{5});
+  }
+
+  // Negative check: referencing a generate-if localparam from the enclosing module must fail.
+  {
+    sv::syntax::SourceManager sm;
+    const std::string bad_src = R"sv(
+module bad_leak;
+  if (1) begin
+    localparam int SECRET = 4;
+  end
+  localparam int LEAKED = SECRET;
+endmodule
+)sv";
+    auto unit = sv::syntax::ParseSourceString(sm, "bad_leak.sv", bad_src);
+    EXPECT_TRUE(unit.has_value());
+    if (unit.has_value()) {
+      auto elab = sv::sema::Elaborate(*unit, {.top_module = "bad_leak"});
+      EXPECT_TRUE(!elab.has_value());
+    }
+  }
+}
+
+void TestNestedIsolatedAndPkgImportClassSpecializationDiscovery() {
+  // 1. Nested parameterized class inside a class and inside a package with `import Q::*;`
+  //    visibility into Q's typedefs and parameters during specialization discovery.
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+package q_types_pkg;
+  typedef logic [23:0] q_word_t;
+  localparam int Q_WIDTH = 40;
+endpackage
+
+package p_env_pkg;
+  import q_types_pkg::*;
+
+  class probe_box #(type T = int);
+    T val;
+  endclass
+
+  class outer_holder #(int SCALE = 1);
+    class analysis_imp_sfx #(type T = int, type IMP = int);
+      T item;
+      IMP parent_imp;
+    endclass
+
+    probe_box #(q_word_t) q_typed_box;
+    probe_box #(logic [Q_WIDTH-1:0]) q_param_box;
+    analysis_imp_sfx #(q_word_t, outer_holder#(SCALE)) imp_h;
+  endclass
+
+  class my_consumer;
+    outer_holder::analysis_imp_sfx #(logic [15:0], my_consumer) qual_imp;
+  endclass
+endpackage
+
+module top;
+  import p_env_pkg::*;
+  outer_holder #(2) u_holder;
+  my_consumer u_cons;
+endmodule
+)sv";
+    auto unit = sv::syntax::ParseSourceString(sm, "nested_pkg_imp.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      auto elab =
+          sv::sema::Elaborate(*unit, {.top_module = "top", .sources = &sm, .diagnostics = &diags});
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value()) {
+        bool found_q_word_probe = false;
+        bool found_q_param_probe = false;
+        bool found_bare_nested_imp = false;
+        bool found_qual_nested_imp = false;
+        for (const auto& [mangled, spec] : elab->class_specializations) {
+          (void)mangled;
+          if (spec.base_class_name == "probe_box" && spec.args.size() == 1u &&
+              spec.args[0].is_type) {
+            if (spec.args[0].type_val.width == 24u) {
+              found_q_word_probe = true;
+            }
+            if (spec.args[0].type_val.width == 40u) {
+              found_q_param_probe = true;
+            }
+          }
+          if (spec.base_class_name == "analysis_imp_sfx" && spec.args.size() == 2u &&
+              spec.args[0].is_type && spec.args[0].type_val.width == 24u) {
+            found_bare_nested_imp = true;
+          }
+          if (spec.base_class_name == "outer_holder::analysis_imp_sfx" && spec.args.size() == 2u &&
+              spec.args[0].is_type && spec.args[0].type_val.width == 16u) {
+            found_qual_nested_imp = true;
+          }
+        }
+        EXPECT_TRUE(found_q_word_probe);
+        EXPECT_TRUE(found_q_param_probe);
+        EXPECT_TRUE(found_bare_nested_imp);
+        EXPECT_TRUE(found_qual_nested_imp);
+      }
+    }
+  }
+
+  // 2. Direct SDK `isolated_unit_items` (`-sfcu` separate compilation units) with a
+  //    parameterized class and nested class declared at compilation-unit scope.
+  {
+    sv::syntax::SourceManager sm;
+    const std::string unit_a_src = R"sv(
+localparam int ISO_W = 20;
+
+class iso_imp_decl #(type T = int, int W = ISO_W);
+  class iso_inner #(type U = T);
+    U payload;
+  endclass
+  T data;
+  iso_inner #(logic [W-1:0]) inner_h;
+endclass
+
+class iso_user;
+  iso_imp_decl #(logic [11:0], ISO_W) port_h;
+endclass
+)sv";
+    const std::string unit_b_src = R"sv(
+module top_iso;
+  logic sig;
+endmodule
+)sv";
+    auto cu_a = sv::syntax::ParseSourceString(sm, "iso_a.sv", unit_a_src);
+    auto cu_b = sv::syntax::ParseSourceString(sm, "iso_b.sv", unit_b_src);
+    EXPECT_TRUE(cu_a.has_value());
+    EXPECT_TRUE(cu_b.has_value());
+    if (cu_a.has_value() && cu_b.has_value()) {
+      sv::syntax::CompilationUnit merged;
+      merged.isolated_unit_items.push_back(std::move(cu_a->unit_items));
+      merged.modules = std::move(cu_b->modules);
+
+      sv::DiagnosticBag diags;
+      auto elab = sv::sema::Elaborate(
+          merged, {.top_module = "top_iso", .sources = &sm, .diagnostics = &diags});
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value()) {
+        EXPECT_TRUE(elab->unit_classes.contains("iso_imp_decl"));
+        EXPECT_TRUE(elab->unit_classes.contains("iso_imp_decl::iso_inner"));
+        EXPECT_TRUE(elab->unit_classes.contains("iso_inner"));
+
+        bool found_iso_imp = false;
+        bool found_iso_inner = false;
+        for (const auto& [mangled, spec] : elab->class_specializations) {
+          (void)mangled;
+          if (spec.base_class_name == "iso_imp_decl" && spec.args.size() == 2u &&
+              spec.args[0].is_type && spec.args[0].type_val.width == 12u && !spec.args[1].is_type &&
+              spec.args[1].value_val.ToU64() == std::optional<uint64_t>{20u}) {
+            found_iso_imp = true;
+          }
+          if (spec.base_class_name == "iso_inner" && spec.args.size() == 1u &&
+              spec.args[0].is_type && spec.args[0].type_val.width == 20u) {
+            found_iso_inner = true;
+          }
+        }
+        EXPECT_TRUE(found_iso_imp);
+        EXPECT_TRUE(found_iso_inner);
+      }
+    }
+  }
+
+  // 3. Nested class bare-name alias declared BEFORE a top-level class of the same name must NOT
+  //    shadow or block the top-level class in `unit_classes` or `class_specializations`.
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+class Outer;
+  class item;
+    int nested_only;
+  endclass
+endclass
+
+class item #(int W = 8);
+  logic [W-1:0] data;
+endclass
+
+module top_shadow;
+  item #(16) h16;
+  item #() h8;
+  Outer::item nested_h;
+endmodule
+)sv";
+    auto unit = sv::syntax::ParseSourceString(sm, "nested_no_shadow.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      auto elab = sv::sema::Elaborate(
+          *unit, {.top_module = "top_shadow", .sources = &sm, .diagnostics = &diags});
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value()) {
+        // `unit_classes["item"]` must point to the top-level parameterized `item`, while
+        // `unit_classes["Outer::item"]` points to the nested class.
+        const auto it_top = elab->unit_classes.find("item");
+        const auto it_nested = elab->unit_classes.find("Outer::item");
+        EXPECT_TRUE(it_top != elab->unit_classes.end() && it_top->second != nullptr &&
+                    it_top->second->params.size() == 1u);
+        EXPECT_TRUE(it_nested != elab->unit_classes.end() && it_nested->second != nullptr &&
+                    it_nested->second->params.empty());
+
+        bool found_item_16 = false;
+        bool found_item_8 = false;
+        for (const auto& [mangled, spec] : elab->class_specializations) {
+          (void)mangled;
+          if (spec.base_class_name == "item" && spec.args.size() == 1u && !spec.args[0].is_type) {
+            if (spec.args[0].value_val.ToU64() == std::optional<uint64_t>{16u}) {
+              found_item_16 = true;
+            } else if (spec.args[0].value_val.ToU64() == std::optional<uint64_t>{8u}) {
+              found_item_8 = true;
+            }
+          }
+        }
+        EXPECT_TRUE(found_item_16);
+        EXPECT_TRUE(found_item_8);
+      }
+    }
+  }
+
+  // 4. Required restricted type parameter with no default (`type class T`) must NOT emit a
+  //    spurious error or bogus `T0_1_u_` specialization on a bare/partial reference, while an
+  //    explicit specialization `req_cls #(my_cls)` specializes cleanly.
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+class my_cls;
+  int x;
+endclass
+
+class req_cls #(type class T);
+  T obj;
+endclass
+
+module top_req_type;
+  req_cls #(my_cls) ok_h;
+  req_cls bare_h;
+endmodule
+)sv";
+    auto unit = sv::syntax::ParseSourceString(sm, "req_type_no_default.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      auto elab = sv::sema::Elaborate(
+          *unit, {.top_module = "top_req_type", .sources = &sm, .diagnostics = &diags});
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value()) {
+        bool found_valid = false;
+        bool found_bogus_logic = false;
+        for (const auto& [mangled, spec] : elab->class_specializations) {
+          (void)mangled;
+          if (spec.base_class_name == "req_cls") {
+            if (spec.args.size() == 1u && spec.args[0].is_type &&
+                spec.args[0].type_val.type_name == "my_cls") {
+              found_valid = true;
+            } else {
+              found_bogus_logic = true;
+            }
+          }
+        }
+        EXPECT_TRUE(found_valid);
+        EXPECT_TRUE(!found_bogus_logic);
+      }
+    }
+  }
+}
+
+void TestStructWideClassParamsAndRealPatternCoercion() {
+  // 1. Unpacked struct class parameter + real-to-integral coercion (`1e4` -> `10000`) +
+  //    default vs overridden specialization distinctness + nested `analysis_imp_sfx` resolution +
+  //    member select `cfg.address` in class body.
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+package bus_pkg;
+  typedef struct {
+    int address;
+    int data;
+    int pready_limit;
+  } bus_cfg_t;
+
+  parameter bus_cfg_t my_cfg = '{address: 64, data: 64, pready_limit: 1e4};
+
+  class width_probe #(type T = int);
+    T v;
+  endclass
+
+  class bus_item #(parameter bus_cfg_t cfg = '{address: 32, data: 32, pready_limit: 100});
+    logic [cfg.address-1:0] PADDR;
+    width_probe #(logic [cfg.address-1:0]) addr_probe;
+  endclass
+
+  class analysis_imp_sfx #(type T = int, type IMP = int);
+    T item;
+    IMP parent_imp;
+  endclass
+
+  class my_scb;
+    bus_item #() def_item;
+    bus_item #(my_cfg) cfg_item;
+    bus_item #(.cfg(my_cfg)) named_cfg_item;
+    bus_item #('{address: 64, data: 64, pready_limit: 1e4}) lit_cfg_item;
+    analysis_imp_sfx #(bus_item #(my_cfg), my_scb) imp_custom;
+    analysis_imp_sfx #(bus_item #(), my_scb) imp_default;
+  endclass
+endpackage
+
+module top_unpacked_struct;
+  import bus_pkg::*;
+  localparam int REAL_ARR[2] = '{1e4, 2.5};
+  localparam logic [1:0][15:0] PACKED_REAL_ARR = '{1e4, 2.5};
+  localparam int CHECK_ARR0 = REAL_ARR[0];
+  localparam int CHECK_ARR1 = REAL_ARR[1];
+  localparam int CHECK_PARR0 = PACKED_REAL_ARR[1];
+  localparam int CHECK_PARR1 = PACKED_REAL_ARR[0];
+  my_scb u_scb;
+endmodule
+)sv";
+    auto unit = sv::syntax::ParseSourceString(sm, "unpacked_struct_param.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      auto elab = sv::sema::Elaborate(
+          *unit, {.top_module = "top_unpacked_struct", .sources = &sm, .diagnostics = &diags});
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value()) {
+        // Check array real-to-integral coercion in both unpacked and packed arrays.
+        EXPECT_TRUE(elab->roots.size() == 1u);
+        if (!elab->roots.empty()) {
+          auto get_i64 = [&](const std::string& name) -> std::optional<int64_t> {
+            const auto* pv = elab->roots[0].FindParam(name);
+            if (pv == nullptr) {
+              return std::nullopt;
+            }
+            const auto* lv = std::get_if<sv::Logic4>(pv);
+            if (lv == nullptr || !lv->IsKnown()) {
+              return std::nullopt;
+            }
+            auto u = lv->Resize(64u, true).ToU64();
+            return u.has_value() ? std::optional<int64_t>{static_cast<int64_t>(*u)} : std::nullopt;
+          };
+          EXPECT_TRUE(get_i64("CHECK_ARR0") == std::optional<int64_t>{10000});
+          EXPECT_TRUE(get_i64("CHECK_ARR1") == std::optional<int64_t>{3});
+          EXPECT_TRUE(get_i64("CHECK_PARR0") == std::optional<int64_t>{10000});
+          EXPECT_TRUE(get_i64("CHECK_PARR1") == std::optional<int64_t>{3});
+        }
+
+        // Check `bus_item` specializations: default (address=32) vs custom (address=64,
+        // pready_limit=10000), and canonical deduplication of positional/named/literal overrides.
+        std::string def_mangled;
+        std::string custom_mangled;
+        size_t bus_item_spec_count = 0;
+        bool found_addr_probe_32 = false;
+        bool found_addr_probe_64 = false;
+        bool found_imp_custom = false;
+        bool found_imp_default = false;
+
+        auto struct_field_i64 = [](const sv::sema::AggregateConstValue& agg,
+                                   std::string_view fname) -> std::optional<int64_t> {
+          const auto* sv = agg.AsStruct();
+          if (sv == nullptr) {
+            return std::nullopt;
+          }
+          for (const auto& [k, v] : sv->fields) {
+            if (k == fname) {
+              if (const auto* lv = v.AsLogic(); lv != nullptr && lv->IsKnown()) {
+                if (auto u = lv->Resize(64u, true).ToU64(); u.has_value()) {
+                  return static_cast<int64_t>(*u);
+                }
+              }
+            }
+          }
+          return std::nullopt;
+        };
+
+        for (const auto& [mangled, spec] : elab->class_specializations) {
+          if (spec.base_class_name == "bus_item") {
+            ++bus_item_spec_count;
+            EXPECT_TRUE(spec.args.size() == 1u);
+            if (spec.args.size() == 1u) {
+              EXPECT_TRUE(!spec.args[0].is_type);
+              EXPECT_TRUE(spec.args[0].is_aggregate);
+              EXPECT_TRUE(spec.args[0].aggregate_val != nullptr);
+              if (spec.args[0].aggregate_val != nullptr) {
+                const auto addr = struct_field_i64(*spec.args[0].aggregate_val, "address");
+                const auto data = struct_field_i64(*spec.args[0].aggregate_val, "data");
+                const auto lim = struct_field_i64(*spec.args[0].aggregate_val, "pready_limit");
+                if (addr == std::optional<int64_t>{64} && data == std::optional<int64_t>{64} &&
+                    lim == std::optional<int64_t>{10000}) {
+                  custom_mangled = mangled;
+                } else if (addr == std::optional<int64_t>{32} &&
+                           data == std::optional<int64_t>{32} &&
+                           lim == std::optional<int64_t>{100}) {
+                  def_mangled = mangled;
+                }
+              }
+            }
+          } else if (spec.base_class_name == "width_probe" && spec.args.size() == 1u &&
+                     spec.args[0].is_type) {
+            if (spec.args[0].type_val.width == 32u) {
+              found_addr_probe_32 = true;
+            } else if (spec.args[0].type_val.width == 64u) {
+              found_addr_probe_64 = true;
+            }
+          }
+        }
+
+        EXPECT_TRUE(!custom_mangled.empty());
+        EXPECT_TRUE(!def_mangled.empty());
+        EXPECT_TRUE(custom_mangled != def_mangled);
+        EXPECT_TRUE(bus_item_spec_count == 2u);
+        EXPECT_TRUE(found_addr_probe_32);
+        EXPECT_TRUE(found_addr_probe_64);
+
+        for (const auto& [mangled, spec] : elab->class_specializations) {
+          (void)mangled;
+          if (spec.base_class_name == "analysis_imp_sfx" && spec.args.size() == 2u &&
+              spec.args[0].is_type && spec.args[1].is_type &&
+              spec.args[1].type_val.type_name == "my_scb") {
+            if (!custom_mangled.empty() && spec.args[0].type_val.type_name == custom_mangled) {
+              found_imp_custom = true;
+            }
+            if (!def_mangled.empty() && spec.args[0].type_val.type_name == def_mangled) {
+              found_imp_default = true;
+            }
+          }
+        }
+        EXPECT_TRUE(found_imp_custom);
+        EXPECT_TRUE(found_imp_default);
+      }
+    }
+  }
+
+  // 2. Wide (>64-bit) packed struct class parameter: verify full 96-bit preservation,
+  //    real-to-integral coercion inside packed struct pattern (`1e4` -> `10000`),
+  //    and distinct mangled names when two configs differ only in bits [95:64].
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+package wide_cfg_pkg;
+  typedef struct packed {
+    int address;
+    int data;
+    int limit;
+  } packed_cfg_t;
+
+  parameter packed_cfg_t cfg_a = '{address: 64, data: 32, limit: 1e4};
+  parameter packed_cfg_t cfg_b = '{address: 128, data: 32, limit: 1e4};
+
+  class wide_probe #(type T = int);
+    T v;
+  endclass
+
+  class wide_item #(parameter packed_cfg_t cfg = '{address: 16, data: 32, limit: 100});
+    logic [cfg.address-1:0] addr;
+    wide_probe #(logic [cfg.address-1:0]) probe_h;
+  endclass
+endpackage
+
+module top_wide_packed;
+  import wide_cfg_pkg::*;
+  wide_item #(cfg_a) item_a;
+  wide_item #(cfg_b) item_b;
+  wide_item #() item_def;
+endmodule
+)sv";
+    auto unit = sv::syntax::ParseSourceString(sm, "wide_packed_param.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      auto elab = sv::sema::Elaborate(
+          *unit, {.top_module = "top_wide_packed", .sources = &sm, .diagnostics = &diags});
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value()) {
+        std::string mangled_a;
+        std::string mangled_b;
+        std::string mangled_def;
+        bool found_probe_16 = false;
+        bool found_probe_64 = false;
+        bool found_probe_128 = false;
+
+        for (const auto& [mangled, spec] : elab->class_specializations) {
+          if (spec.base_class_name == "wide_item") {
+            EXPECT_TRUE(spec.args.size() == 1u);
+            if (spec.args.size() == 1u) {
+              const auto& a = spec.args[0];
+              EXPECT_TRUE(!a.is_type);
+              EXPECT_TRUE(!a.is_aggregate);
+              EXPECT_TRUE(a.value_val.Width() == 96u);
+              EXPECT_TRUE(mangled.find("W96_") != std::string::npos);
+              // Extract [95:64] (`address`) and [31:0] (`limit`).
+              const auto words = a.value_val.ValWords();
+              EXPECT_TRUE(words.size() >= 3u);
+              if (words.size() >= 3u) {
+                const uint32_t limit_w = words[0];
+                const uint32_t data_w = words[1];
+                const uint32_t addr_w = words[2];
+                if (addr_w == 64u && data_w == 32u && limit_w == 10000u) {
+                  mangled_a = mangled;
+                } else if (addr_w == 128u && data_w == 32u && limit_w == 10000u) {
+                  mangled_b = mangled;
+                } else if (addr_w == 16u && data_w == 32u && limit_w == 100u) {
+                  mangled_def = mangled;
+                }
+              }
+            }
+          } else if (spec.base_class_name == "wide_probe" && spec.args.size() == 1u &&
+                     spec.args[0].is_type) {
+            if (spec.args[0].type_val.width == 16u) {
+              found_probe_16 = true;
+            } else if (spec.args[0].type_val.width == 64u) {
+              found_probe_64 = true;
+            } else if (spec.args[0].type_val.width == 128u) {
+              found_probe_128 = true;
+            }
+          }
+        }
+
+        EXPECT_TRUE(!mangled_a.empty());
+        EXPECT_TRUE(!mangled_b.empty());
+        EXPECT_TRUE(!mangled_def.empty());
+        EXPECT_TRUE(mangled_a != mangled_b);
+        EXPECT_TRUE(mangled_a != mangled_def);
+        EXPECT_TRUE(mangled_b != mangled_def);
+        EXPECT_TRUE(found_probe_16);
+        EXPECT_TRUE(found_probe_64);
+        EXPECT_TRUE(found_probe_128);
+      }
+    }
+  }
+}
+
+void TestWave2BHotPathCorrectness() {
+  // 1. Deeply nested parenthesized SVA sequences & properties (must parse linearly, no blowup).
+  {
+    std::string nested_seq = "a ##1 b";
+    for (int i = 0; i < 24; ++i) {
+      nested_seq = "(" + nested_seq + ")";
+    }
+    const std::string src =
+        "module top(input logic clk, input logic a, input logic b, input logic c);\n"
+        "  property p_deep;\n"
+        "    @(posedge clk) " +
+        nested_seq +
+        " |-> c;\n"
+        "  endproperty\n"
+        "  property p_paren_impl;\n"
+        "    @(posedge clk) ((a ##1 b) |-> (b ##1 c));\n"
+        "  endproperty\n"
+        "  property p_paren_implies;\n"
+        "    @(posedge clk) (a implies b) until c;\n"
+        "  endproperty\n"
+        "  assert property (p_deep);\n"
+        "  assert property (p_paren_impl);\n"
+        "  assert property (p_paren_implies);\n"
+        "endmodule\n";
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "sva_nested.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      EXPECT_TRUE(cu->modules.size() == 1u);
+    }
+  }
+
+  // 2. Binary-searched `IsInCelldefine` and `ActiveTimescale` with back-to-back directives.
+  {
+    const std::string src = R"sv(
+`celldefine
+`endcelldefine
+`celldefine
+`timescale 1ns/1ps
+`timescale 10ns/100ps
+module m_cell;
+endmodule
+`endcelldefine
+`resetall
+module m_plain;
+endmodule
+`timescale 1us/1ns
+module m_us;
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "cell_ts.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      EXPECT_TRUE(cu->modules.size() == 3u);
+      if (cu->modules.size() == 3u) {
+        EXPECT_TRUE(cu->modules[0].name == "m_cell");
+        EXPECT_TRUE(cu->modules[0].is_cell);
+        EXPECT_TRUE(cu->modules[0].timescale.has_value());
+        if (cu->modules[0].timescale.has_value()) {
+          EXPECT_TRUE(cu->modules[0].timescale->unit_exp == -8);
+          EXPECT_TRUE(cu->modules[0].timescale->precision_exp == -10);
+        }
+        EXPECT_TRUE(cu->modules[1].name == "m_plain");
+        EXPECT_TRUE(!cu->modules[1].is_cell);
+        EXPECT_TRUE(!cu->modules[1].timescale.has_value());
+        EXPECT_TRUE(cu->modules[2].name == "m_us");
+        EXPECT_TRUE(!cu->modules[2].is_cell);
+        EXPECT_TRUE(cu->modules[2].timescale.has_value());
+        if (cu->modules[2].timescale.has_value()) {
+          EXPECT_TRUE(cu->modules[2].timescale->unit_exp == -6);
+          EXPECT_TRUE(cu->modules[2].timescale->precision_exp == -9);
+        }
+      }
+    }
+  }
+
+  // 3. Zero-copy `ProcessFile` stability across 20 newly appended `` `include `` files (VFS).
+  {
+    sv::VfsOverlay vfs_overlay;
+    for (int i = 0; i < 20; ++i) {
+      std::string body =
+          "localparam int INC_P_" + std::to_string(i) + " = " + std::to_string(i + 1) + ";\n";
+      if (i + 1 < 20) {
+        body += "`include \"inc_" + std::to_string(i + 1) + ".svh\"\n";
+      }
+      vfs_overlay.SetFile("/inc/inc_" + std::to_string(i) + ".svh", std::move(body));
+    }
+    vfs_overlay.SetFile("/inc/top.sv",
+                        "module top;\n"
+                        "`include \"inc_0.svh\"\n"
+                        "localparam int SUM = INC_P_0 + INC_P_19;\n"
+                        "endmodule\n");
+    auto vfs = vfs_overlay.Freeze(1);
+    sv::syntax::SourceManager sm;
+    sm.SetVfsSnapshot(vfs);
+    sm.AddIncludeDir("/inc");
+    auto fid = sm.LoadFile("/inc/top.sv");
+    EXPECT_TRUE(fid.has_value());
+    if (fid.has_value()) {
+      sv::syntax::Preprocessor pp(sm, sv::syntax::PreprocessOptions{.vfs = vfs});
+      auto pp_res = pp.PreprocessFiles({*fid});
+      EXPECT_TRUE(pp_res.has_value());
+      if (pp_res.has_value()) {
+        auto cu = sv::syntax::ParseTokens(*pp_res);
+        EXPECT_TRUE(cu.has_value());
+        if (cu.has_value()) {
+          auto elab = sv::sema::Elaborate(*cu, sv::sema::ElaborateOptions{.top_module = "top"});
+          EXPECT_TRUE(elab.has_value() && !elab->roots.empty());
+          if (elab.has_value() && !elab->roots.empty()) {
+            const auto* sum = elab->roots[0].FindParam("SUM");
+            EXPECT_TRUE(sum != nullptr);
+            if (sum != nullptr) {
+              const auto* lv = std::get_if<sv::Logic4>(sum);
+              EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>(21u));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Moved package symbols remain intact in `ElaboratedDesign` (including no-module path).
+  {
+    const std::string src = R"sv(
+package move_pkg;
+  localparam int P_VAL = 42;
+  typedef enum int { E_A = 10, E_B = 20 } e_t;
+  typedef logic [15:0] word_t;
+  localparam int ARR [0:1] = '{7, 9};
+  class box #(int W = P_VAL);
+    logic [W-1:0] data;
+  endclass
+  box #(16) b16;
+endpackage
+)sv";
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "move_pkg.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::sema::ElaborateOptions opts;
+      opts.allow_no_modules = true;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(elab.has_value());
+      if (elab.has_value()) {
+        EXPECT_TRUE(elab->package_params.contains("move_pkg") &&
+                    elab->package_params.at("move_pkg").contains("P_VAL"));
+        EXPECT_TRUE(elab->package_enums.contains("move_pkg") &&
+                    elab->package_enums.at("move_pkg").contains("E_B"));
+        EXPECT_TRUE(elab->package_typedefs.contains("move_pkg") &&
+                    elab->package_typedefs.at("move_pkg").contains("word_t"));
+        EXPECT_TRUE(elab->package_aggregate_params.contains("move_pkg") &&
+                    elab->package_aggregate_params.at("move_pkg").contains("ARR"));
+        EXPECT_TRUE(!elab->class_specializations.empty());
+      }
+    }
+  }
+
+  // 5. Duplicate package names in `unit_.packages` must not double-move / wipe exported symbols.
+  {
+    const std::string src = R"sv(
+package dup_pkg;
+  localparam int P_OLD = 1;
+  typedef logic [7:0] old_t;
+endpackage
+
+package dup_pkg;
+  localparam int P_WIN = 99;
+  typedef logic [15:0] win_t;
+  typedef enum int { E_WIN = 7 } e_win_t;
+  localparam int ARR_WIN [0:1] = '{3, 4};
+endpackage
+
+module top;
+  import dup_pkg::*;
+  localparam int X = P_WIN + E_WIN;
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "dup_pkg.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      auto elab = sv::sema::Elaborate(*cu, sv::sema::ElaborateOptions{.top_module = "top"});
+      EXPECT_TRUE(elab.has_value());
+      if (elab.has_value()) {
+        EXPECT_TRUE(elab->package_params.contains("dup_pkg") &&
+                    elab->package_params.at("dup_pkg").contains("P_WIN"));
+        EXPECT_TRUE(elab->package_typedefs.contains("dup_pkg") &&
+                    elab->package_typedefs.at("dup_pkg").contains("win_t"));
+        EXPECT_TRUE(elab->package_enums.contains("dup_pkg") &&
+                    elab->package_enums.at("dup_pkg").contains("E_WIN"));
+        EXPECT_TRUE(elab->package_aggregate_params.contains("dup_pkg") &&
+                    elab->package_aggregate_params.at("dup_pkg").contains("ARR_WIN"));
+        if (elab->package_params.contains("dup_pkg") &&
+            elab->package_params.at("dup_pkg").contains("P_WIN")) {
+          const auto* lv = std::get_if<sv::Logic4>(&elab->package_params.at("dup_pkg").at("P_WIN"));
+          EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>(99u));
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -836,6 +2050,12 @@ int main() {
   TestCApiFixes();
   TestHierarchicalParamOverridesAndTypeCasting();
   TestRangelessSignedUnsignedParamOverridesAndRealSafety();
+  TestRecoveringTimescaleTargetRaii();
+  TestPragmaProtectCrossFileNoBleed();
+  TestGenerateLexicalScoping();
+  TestNestedIsolatedAndPkgImportClassSpecializationDiscovery();
+  TestStructWideClassParamsAndRealPatternCoercion();
+  TestWave2BHotPathCorrectness();
   if (g_failures != 0) {
     std::fprintf(stderr, "hardening_regression_test: %d failure(s)\n", g_failures);
     return 1;

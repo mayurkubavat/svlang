@@ -12,6 +12,8 @@
 //! - Explicit `static` local declarations inside `always_ff` persist across
 //!   clock ticks via `DesignLowerer::static_local_slots`.
 
+use std::rc::Rc;
+
 use sv_semantic::expr::{extract_subroutine_formals, subroutine_decl_name, SubroutineFormal};
 use sv_semantic::{CVal, ElabItem, ElabItemKind, ExprArena, InstanceId, Loc, LocalBinding, LocalId, PortDir, RtlType};
 use sv_syntax::{Child, NodeId, SyntaxKind, Tree};
@@ -48,7 +50,7 @@ impl<'a> DesignLowerer<'a> {
     }
 
     pub(crate) fn exec_local_decl(&mut self, tree_idx: usize, stmt: NodeId, ctx: &mut ProcCtx) {
-        let allow_static = !ctx.in_initial && ctx.kind != ProcKind::Subroutine;
+        let allow_static = !ctx.env.kind.is_initial() && ctx.env.kind != ProcKind::Subroutine;
         let _ = self.exec_local_decl_with_fallback(tree_idx, stmt, None, allow_static, ctx);
     }
 
@@ -100,8 +102,8 @@ impl<'a> DesignLowerer<'a> {
                         tree_idx,
                         explicit_dt,
                         Some(decl),
-                        Some(ctx.inst_id),
-                        &ctx.scope_prefix,
+                        Some(ctx.env.inst_id),
+                        &ctx.env.scope_prefix,
                     ) else {
                         let diags = binder.diags;
                         self.flush_expr_diags(diags);
@@ -120,8 +122,8 @@ impl<'a> DesignLowerer<'a> {
                     tree_idx,
                     explicit_dt,
                     &resolved_ty,
-                    Some(ctx.inst_id),
-                    &ctx.scope_prefix,
+                    Some(ctx.env.inst_id),
+                    &ctx.env.scope_prefix,
                 );
                 let diags = binder.diags;
                 self.flush_expr_diags(diags);
@@ -133,15 +135,15 @@ impl<'a> DesignLowerer<'a> {
 
             let lid = self.alloc_local_id();
             if is_explicit_static {
-                let key = (ctx.inst_id, ctx.scope_prefix.clone(), tree_idx, decl);
+                let key = (ctx.env.inst_id, ctx.env.scope_prefix.clone(), tree_idx, decl);
                 let slot = if let Some(existing) = self.static_local_slots.get(&key) {
                     existing.clone()
                 } else {
-                    let inst_path = self.design.instance(ctx.inst_id).path.clone();
-                    let full_path = if ctx.scope_prefix.is_empty() {
+                    let inst_path = self.design.instance(ctx.env.inst_id).path.clone();
+                    let full_path = if ctx.env.scope_prefix.is_empty() {
                         format!("{inst_path}.$static_{}_{}_{name}", tree_idx, decl.0)
                     } else {
-                        format!("{inst_path}.{}.$static_{}_{}_{name}", ctx.scope_prefix, tree_idx, decl.0)
+                        format!("{inst_path}.{}.$static_{}_{}_{name}", ctx.env.scope_prefix, tree_idx, decl.0)
                     };
                     let Some(new_slot) = self.alloc_type_slot(None, &full_path, &name, &ty, false, None, loc) else {
                         continue;
@@ -155,7 +157,7 @@ impl<'a> DesignLowerer<'a> {
                             self.apply_bound_init_to_slot(&arena, eid, &new_slot, &ty);
                         }
                     } else {
-                        self.apply_type_defaults_to_slot(ctx.inst_id, &new_slot, &ty, &ctx.scope_prefix);
+                        self.apply_type_defaults_to_slot(ctx.env.inst_id, &new_slot, &ty, &ctx.env.scope_prefix);
                     }
                     self.static_local_slots.insert(key, new_slot.clone());
                     new_slot
@@ -274,9 +276,9 @@ impl<'a> DesignLowerer<'a> {
 
         let mut arena = ExprArena::new();
         let mut binder = self.make_proc_binder(ctx, &mut arena);
-        let ty_opt = binder.eval_simple_dtype(tree_idx, dt, Some(ctx.inst_id), &ctx.scope_prefix);
+        let ty_opt = binder.eval_simple_dtype(tree_idx, dt, Some(ctx.env.inst_id), &ctx.env.scope_prefix);
         let pbounds = ty_opt.as_ref().and_then(|ty| {
-            binder.resolve_dtype_packed_bounds(tree_idx, Some(dt), ty, Some(ctx.inst_id), &ctx.scope_prefix)
+            binder.resolve_dtype_packed_bounds(tree_idx, Some(dt), ty, Some(ctx.env.inst_id), &ctx.env.scope_prefix)
         });
         self.flush_expr_diags(binder.diags);
         if let Some(ty) = ty_opt {
@@ -643,10 +645,11 @@ impl<'a> DesignLowerer<'a> {
         let lookup_direct = |this: &Self, name: &str| -> Option<(RtlType, Option<(i128, i128)>)> {
             if let Some(lb) = ctx.local_decls.get(name) {
                 Some((lb.ty.clone(), lb.packed_bounds))
-            } else if let Some(sid) = this.design.instance(ctx.inst_id).resolve_lexical(&ctx.scope_prefix, name) {
+            } else if let Some(sid) = this.design.instance(ctx.env.inst_id).resolve_lexical(&ctx.env.scope_prefix, name)
+            {
                 let sym = this.design.symbol(sid);
                 Some((sym.ty.clone(), sym.packed_bounds))
-            } else if let Some(sid) = this.design.resolve_hierarchical(ctx.inst_id, &ctx.scope_prefix, name) {
+            } else if let Some(sid) = this.design.resolve_hierarchical(ctx.env.inst_id, &ctx.env.scope_prefix, name) {
                 let sym = this.design.symbol(sid);
                 Some((sym.ty.clone(), sym.packed_bounds))
             } else {
@@ -795,7 +798,7 @@ impl<'a> DesignLowerer<'a> {
         let ret_lid = self.alloc_local_id();
         let def_ret = self.make_default_local_obj_val(ret_ty, &mut sub_ctx, loc);
         sub_ctx.cur_locals.insert(ret_lid, def_ret.clone());
-        sub_ctx.ret_local = Some((ret_lid, ret_ty.clone()));
+        Rc::make_mut(&mut sub_ctx.env).ret_local = Some((ret_lid, ret_ty.clone()));
         if *ret_ty != RtlType::Void {
             let ret_bounds = {
                 let mut arena = ExprArena::new();
@@ -926,15 +929,15 @@ impl<'a> DesignLowerer<'a> {
                         let zero = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
                         let enable = ctx.effective_reach(&mut self.builder, loc);
                         self.push_check(
-                            ctx.inst_id,
-                            &ctx.scope_prefix,
+                            ctx.env.inst_id,
+                            &ctx.env.scope_prefix,
                             crate::ir::Check {
                                 kind: crate::ir::CheckKind::Assert,
                                 label: stmt_label,
                                 immediate: true,
                                 enable,
                                 expr: zero,
-                                clock: ctx.active_clock,
+                                clock: ctx.env.active_clock,
                                 loc,
                             },
                         );
@@ -951,8 +954,8 @@ impl<'a> DesignLowerer<'a> {
         let Some((sub_kind, sub_tree, sub_node, sub_inst, sub_prefix)) = crate::lower::resolve_call_target_in_scope(
             self.trees,
             self.design,
-            ctx.inst_id,
-            &ctx.scope_prefix,
+            ctx.env.inst_id,
+            &ctx.env.scope_prefix,
             t,
             callee_node,
         ) else {
@@ -982,7 +985,7 @@ impl<'a> DesignLowerer<'a> {
         let pre_ctx = (!local_is_one).then(|| ctx.clone());
         let caller_reach = self.builder.alloc_and1(ctx.path_cond, caller_local, loc);
         let reach_is_one = self.is_const_one(caller_reach);
-        let owner_inst = sub_inst.unwrap_or(ctx.inst_id);
+        let owner_inst = sub_inst.unwrap_or(ctx.env.inst_id);
         let gen_consts = self.collect_scope_gen_consts(owner_inst, &sub_prefix);
 
         let mut sub_ctx = ProcCtx::new(
@@ -990,15 +993,15 @@ impl<'a> DesignLowerer<'a> {
             owner_inst,
             sub_prefix.clone(),
             gen_consts,
-            ctx.kind,
-            ctx.active_clock,
+            ctx.env.kind,
+            ctx.env.active_clock,
             loc,
         );
         sub_ctx.path_cond = caller_reach;
         sub_ctx.def_gated = ctx.def_gated || !reach_is_one;
         sub_ctx.cur_syms = ctx.cur_syms.clone();
         sub_ctx.slot_writes = ctx.slot_writes.clone();
-        sub_ctx.mem_writes_start = ctx.mem_writes_start.clone();
+        Rc::make_mut(&mut sub_ctx.env).mem_writes_start = ctx.env.mem_writes_start.clone();
 
         let formals: Vec<SubroutineFormal> = extract_subroutine_formals(&self.trees[sub_tree], sub_node);
         if arg_nodes.len() > formals.len() {
@@ -1088,7 +1091,7 @@ impl<'a> DesignLowerer<'a> {
                 let rlid = self.alloc_local_id();
                 let def_v = self.make_default_local_obj_val(&ret_ty, &mut sub_ctx, loc);
                 sub_ctx.cur_locals.insert(rlid, def_v);
-                sub_ctx.ret_local = Some((rlid, ret_ty.clone()));
+                Rc::make_mut(&mut sub_ctx.env).ret_local = Some((rlid, ret_ty.clone()));
                 sub_ctx
                     .local_decls
                     .insert(name.clone(), LocalBinding { id: rlid, ty: ret_ty, packed_bounds: ret_bounds, cval: None });
@@ -1153,7 +1156,7 @@ impl<'a> DesignLowerer<'a> {
         ctx: &mut ProcCtx,
         loc: Loc,
     ) {
-        self.check_modport_lhs_legality(ctx.inst_id, tree_idx, lhs_node, &ctx.scope_prefix, loc);
+        self.check_modport_lhs_legality(ctx.env.inst_id, tree_idx, lhs_node, &ctx.env.scope_prefix, loc);
         let mut arena = ExprArena::new();
         let Some(lhs_eid) = self.bind_in_proc(tree_idx, lhs_node, ctx, &mut arena, false) else { return };
         let lhs_ty = arena.get(lhs_eid).ty.clone();
@@ -1192,11 +1195,10 @@ impl<'a> DesignLowerer<'a> {
             inst_id,
             item.scope_prefix.clone(),
             item.gen_consts.clone(),
-            ProcKind::Clocked,
+            ProcKind::Initial,
             None,
             item.loc,
         );
-        ctx.in_initial = true;
         self.exec_stmt(item.tree, body, &mut ctx);
 
         // Extract constant `CVal`s written to slots into `self.slots[sidx].init`.
@@ -1224,7 +1226,7 @@ impl<'a> DesignLowerer<'a> {
                 let mut any_written = false;
                 let mut all_const = true;
                 for b in 0..w {
-                    if sw.ever_written[b as usize] {
+                    if sw.ever_written.get(b as usize) {
                         any_written = true;
                         let bit_v = self.builder.alloc_op(
                             crate::ir::NetOp::Slice { hi: b, lo: b },
