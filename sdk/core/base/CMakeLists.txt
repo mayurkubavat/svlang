@@ -9,6 +9,7 @@ add_library(
   src/logic4.cpp
   src/valsem_oracle.cpp
   src/vfs.cpp
+  src/waiver.cpp
   src/work_pool.cpp)
 
 add_library(sv::base ALIAS sv_base)
@@ -34,6 +35,7 @@ target_sources(
            include/sv/base/side_table.hpp
            include/sv/base/valsem_oracle.hpp
            include/sv/base/vfs.hpp
+           include/sv/base/waiver.hpp
            include/sv/base/work_pool.hpp)
 
 target_compile_definitions(sv_base PUBLIC SV_MIN_IEEE_EDITION=${SVLANG_MIN_IEEE_EDITION})

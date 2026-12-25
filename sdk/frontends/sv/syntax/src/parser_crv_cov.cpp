@@ -60,31 +60,62 @@ Status Parser::ParseConstraintBlockItems(std::vector<AstConstraintItem>& out) {
   return OkStatus();
 }
 
-Result<std::string> Parser::ParseSolveVarRef() {
+Result<std::pair<std::string, ExprPtr>> Parser::ParseSolveVarRef() {
+  const SpanAnchor start = MarkSpan();
   std::string ref;
+  ExprPtr expr;
   if ((Check(TokenKind::kKwThis) || Check(TokenKind::kKwSuper)) && Peek(1).Is(TokenKind::kDot)) {
-    ref = Advance().text;
+    const Token kw = Advance();
+    ref = kw.text;
+    if (kw.Is(TokenKind::kKwThis)) {
+      expr = MakeExpr(ThisExpr{}, start);
+    } else {
+      expr = MakeExpr(SuperExpr{}, start);
+    }
   } else {
     SV_ASSIGN_OR_RETURN(ref, ExpectIdent("variable name in 'solve ... before'"));
+    expr = MakeExpr(IdentExpr{.name = ref}, start);
   }
   while (!AtEof()) {
     if (Match(TokenKind::kDot)) {
       SV_ASSIGN_OR_RETURN(std::string mem, ExpectMemberName());
       ref += '.';
       ref += mem;
+      expr = MakeExpr(MemberExpr{.base = std::move(expr), .member = std::move(mem)}, start);
       if (Match(TokenKind::kLParen)) {
         ref += "()";
         SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+        CallExpr call;
+        call.callee = std::move(expr);
+        expr = MakeExpr(std::move(call), start);
       }
     } else if (Match(TokenKind::kLBracket)) {
       ref += '[';
       do {
         SV_ASSIGN_OR_RETURN(ExprPtr idx, ParseExpr());
-        (void)idx;
-        if (Match(TokenKind::kColon) || Match(TokenKind::kPlusColon) ||
-            Match(TokenKind::kMinusColon)) {
+        if (Match(TokenKind::kColon)) {
           SV_ASSIGN_OR_RETURN(ExprPtr rhs, ParseExpr());
-          (void)rhs;
+          expr = MakeExpr(SliceExpr{.base = std::move(expr),
+                                    .kind = SliceKind::kConstRange,
+                                    .lhs = std::move(idx),
+                                    .rhs = std::move(rhs)},
+                          start);
+        } else if (Match(TokenKind::kPlusColon)) {
+          SV_ASSIGN_OR_RETURN(ExprPtr rhs, ParseExpr());
+          expr = MakeExpr(SliceExpr{.base = std::move(expr),
+                                    .kind = SliceKind::kIndexedPlus,
+                                    .lhs = std::move(idx),
+                                    .rhs = std::move(rhs)},
+                          start);
+        } else if (Match(TokenKind::kMinusColon)) {
+          SV_ASSIGN_OR_RETURN(ExprPtr rhs, ParseExpr());
+          expr = MakeExpr(SliceExpr{.base = std::move(expr),
+                                    .kind = SliceKind::kIndexedMinus,
+                                    .lhs = std::move(idx),
+                                    .rhs = std::move(rhs)},
+                          start);
+        } else {
+          expr = MakeExpr(IndexExpr{.base = std::move(expr), .index = std::move(idx)}, start);
         }
       } while (Match(TokenKind::kComma));
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
@@ -92,11 +123,14 @@ Result<std::string> Parser::ParseSolveVarRef() {
     } else if (Match(TokenKind::kLParen)) {
       ref += "()";
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      CallExpr call;
+      call.callee = std::move(expr);
+      expr = MakeExpr(std::move(call), start);
     } else {
       break;
     }
   }
-  return ref;
+  return std::pair<std::string, ExprPtr>{std::move(ref), std::move(expr)};
 }
 
 Result<AstDistConstraint> Parser::ParseDistConstraintBody(ExprPtr target, bool is_soft) {
@@ -187,8 +221,9 @@ Result<AstConstraintItem> Parser::ParseConstraintItem() {
     Advance();
     AstSolveOrder so;
     do {
-      SV_ASSIGN_OR_RETURN(std::string b, ParseSolveVarRef());
-      so.before.push_back(std::move(b));
+      SV_ASSIGN_OR_RETURN(auto b, ParseSolveVarRef());
+      so.before.push_back(std::move(b.first));
+      so.before_exprs.push_back(std::move(b.second));
     } while (Match(TokenKind::kComma));
     if (!Check(TokenKind::kIdent) || Peek().text != "before") {
       return std::unexpected(Error::Make(
@@ -196,8 +231,9 @@ Result<AstConstraintItem> Parser::ParseConstraintItem() {
     }
     Advance();  // 'before'
     do {
-      SV_ASSIGN_OR_RETURN(std::string a, ParseSolveVarRef());
-      so.after.push_back(std::move(a));
+      SV_ASSIGN_OR_RETURN(auto a, ParseSolveVarRef());
+      so.after.push_back(std::move(a.first));
+      so.after_exprs.push_back(std::move(a.second));
     } while (Match(TokenKind::kComma));
     SV_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
     return AstConstraintItem{.node = std::move(so), .loc = loc};

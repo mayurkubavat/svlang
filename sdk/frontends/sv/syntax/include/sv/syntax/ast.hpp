@@ -1432,6 +1432,10 @@ struct AstSolveOrder {
   std::vector<std::string> before;
   /// After.
   std::vector<std::string> after;
+  /// Parsed variable-reference AST expressions parallel 1:1 with `before`.
+  std::vector<ExprPtr> before_exprs;
+  /// Parsed variable-reference AST expressions parallel 1:1 with `after`.
+  std::vector<ExprPtr> after_exprs;
 };
 
 /// Represents `AstImplicationConstraint` (ast implication constraint).

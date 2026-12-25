@@ -950,6 +950,84 @@ void TestFilelistSvLiteralsAndEmptyPlusSeparators() {
   }
 }
 
+void TestFilelistOrderedWarningFlagsAndWaivers() {
+  const std::vector<std::string_view> args = {
+      "-Wall",
+      "-Wno-width",
+      "-Wwidth-truncation",
+      "-Werror",
+      "-Wno-error=shadow",
+      "-Werror=ports",
+      "-Wwarn=E3023",
+      "-suppress",
+      "W3001",
+      "-nowarn",
+      "W3002",
+      "-relax_svbind",
+      "--relax-svbind",
+      "--strict-ieee",
+      "-Wno-error",
+      "--waivers",
+      "cfg/waivers.toml",
+      "--waivers=cfg/extra.toml",
+      "rtl/top.sv",
+  };
+  sv::query::FilelistParseOptions opts;
+  opts.base_dir = "proj";
+  const auto res = sv::query::ParseFilelistArgs(args, opts);
+  EXPECT_TRUE(res.has_value());
+  if (!res.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(res->diagnostics.empty());
+  EXPECT_TRUE(res->relax_svbind);
+  EXPECT_TRUE(res->strict_ieee);
+  EXPECT_TRUE(!res->warnings_as_errors);  // last global toggle was -Wno-error
+  EXPECT_TRUE(res->waiver_files.size() == 2u);
+  if (res->waiver_files.size() == 2u) {
+    EXPECT_TRUE(res->waiver_files[0] == "proj/cfg/waivers.toml");
+    EXPECT_TRUE(res->waiver_files[1] == "proj/cfg/extra.toml");
+  }
+
+  const std::vector<std::string> expected_flags = {
+      "-Wall",
+      "-Wno-width",
+      "-Wwidth-truncation",
+      "-Werror",
+      "-Wno-error=shadow",
+      "-Werror=ports",
+      "-Wwarn=E3023",
+      "-Wno-W3001",
+      "-Wno-W3002",
+      "-Wwarn=bind-unmatched-wildcard",
+      "-Wwarn=bind-unmatched-wildcard",
+      "--strict-ieee",
+      "-Wno-error",
+  };
+  EXPECT_TRUE(res->warning_flags == expected_flags);
+  EXPECT_TRUE(res->suppress_warnings.size() == 3u && res->suppress_warnings[0] == "width" &&
+              res->suppress_warnings[1] == "W3001" && res->suppress_warnings[2] == "W3002");
+
+  // Empty-target flags emit CLI warnings instead of leaking into warning_flags; -Werror=all /
+  // -Wno-error=all keep warnings_as_errors in sync.
+  {
+    const std::vector<std::string_view> edge_args = {
+        "-Wno-", "-Werror=", "-Wno-error=", "-Wwarn=", "-Werror=all", "top.sv",
+    };
+    const auto edge = sv::query::ParseFilelistArgs(edge_args, opts);
+    EXPECT_TRUE(edge.has_value());
+    if (edge.has_value()) {
+      EXPECT_TRUE(edge->diagnostics.size() == 4u);
+      EXPECT_TRUE(edge->warnings_as_errors);
+      EXPECT_TRUE(edge->warning_flags.size() == 1u && edge->warning_flags[0] == "-Werror=all");
+    }
+
+    const std::vector<std::string_view> off_args = {"-Werror=all", "-Wno-error=all", "top.sv"};
+    const auto off = sv::query::ParseFilelistArgs(off_args, opts);
+    EXPECT_TRUE(off.has_value() && !off->warnings_as_errors && off->diagnostics.empty());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -964,6 +1042,7 @@ int main() {
   TestFilelistEnvVarsDiamondDedupAndSymlinkCycle();
   TestFilelistStructuredFieldsAndOptionArities();
   TestFilelistSvLiteralsAndEmptyPlusSeparators();
+  TestFilelistOrderedWarningFlagsAndWaivers();
 
   const int failures = g_failures.load(std::memory_order_relaxed);
   if (failures != 0) {

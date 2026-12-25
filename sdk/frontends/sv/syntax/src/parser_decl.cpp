@@ -882,6 +882,7 @@ Result<DataType> Parser::ParseDataType() {
       }
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}'"));
+    SV_RETURN_IF_ERROR(ParsePackedDims(dt.packed_dims));
     return dt;
   }
 

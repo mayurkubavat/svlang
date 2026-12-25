@@ -132,6 +132,7 @@ std::string RenderJson(const DiagnosticBag& bag, const SourceLookup& src,
   AppendJsonUintField(out, "error_count", bag.ErrorCount(), root_first);
   AppendJsonUintField(out, "warning_count", bag.WarningCount(), root_first);
   AppendJsonUintField(out, "suppressed_count", bag.SuppressedCount(), root_first);
+  AppendJsonUintField(out, "waived_count", bag.WaivedCount(), root_first);
   AppendJsonBoolField(out, "truncated", bag.Truncated(), root_first);
 
   AppendJsonKey(out, "diagnostics", root_first);
@@ -147,9 +148,20 @@ std::string RenderJson(const DiagnosticBag& bag, const SourceLookup& src,
     AppendJsonStrField(out, "severity", DiagnosticSeverityName(d.severity), item_first);
     AppendJsonStrField(out, "code", DiagnosticCodeId(d.code), item_first);
     AppendJsonStrField(out, "slug", DiagnosticCodeSlug(d.code), item_first);
+    AppendJsonStrField(out, "waivability",
+                       DiagnosticWaivabilityName(DiagnosticCodeWaivability(d.code)), item_first);
+    if (const std::string_view clause = DiagnosticClause(d.code); !clause.empty()) {
+      AppendJsonStrField(out, "clause", clause, item_first);
+    }
+    if (const std::string_view group = DiagnosticGroup(d.code); !group.empty()) {
+      AppendJsonStrField(out, "group", group, item_first);
+    }
     AppendJsonStrField(out, "message", d.message, item_first);
     if (d.promoted_from_warning) {
       AppendJsonBoolField(out, "promoted_from_warning", true, item_first);
+    }
+    if (d.demoted_from_error) {
+      AppendJsonBoolField(out, "demoted_from_error", true, item_first);
     }
 
     AppendSpanJsonField(out, "location", d.span, src, item_first);
@@ -241,6 +253,19 @@ std::string RenderSarif(const DiagnosticBag& bag, const SourceLookup& src,
     bool desc_first = true;
     AppendJsonStrField(out, "text", slug, desc_first);
     out.push_back('}');
+
+    AppendJsonKey(out, "properties", r_first);
+    out.push_back('{');
+    bool prop_first = true;
+    AppendJsonStrField(out, "waivability",
+                       DiagnosticWaivabilityName(DiagnosticCodeWaivability(d.code)), prop_first);
+    if (const std::string_view clause = DiagnosticClause(d.code); !clause.empty()) {
+      AppendJsonStrField(out, "clause", clause, prop_first);
+    }
+    if (const std::string_view group = DiagnosticGroup(d.code); !group.empty()) {
+      AppendJsonStrField(out, "group", group, prop_first);
+    }
+    out.push_back('}');
     out.push_back('}');
   }
   out.append("]}}");
@@ -311,6 +336,93 @@ std::string RenderSarif(const DiagnosticBag& bag, const SourceLookup& src,
     out.push_back('}');
   }
   out.append("]}]}");
+  return out;
+}
+
+namespace {
+
+[[nodiscard]] std::string_view DefaultSeverityNameForCode(DiagnosticCode code) noexcept {
+  switch (DiagnosticCodeWaivability(code)) {
+    case DiagnosticWaivability::kHardError:
+    case DiagnosticWaivability::kRelaxableError:
+      return "error";
+    case DiagnosticWaivability::kWarning:
+      return "warning";
+    case DiagnosticWaivability::kNote:
+      return "note";
+  }
+  return "error";
+}
+
+void AppendPadded(std::string& out, std::string_view text, size_t width) {
+  out.append(text);
+  if (text.size() < width) {
+    out.append(width - text.size(), ' ');
+  }
+  out.push_back(' ');
+}
+
+}  // namespace
+
+std::string FormatDiagnosticCatalogHuman() {
+  std::string out;
+  const auto codes = AllDiagnosticCodes();
+  out.reserve(codes.size() * 96u + 128u);
+
+  AppendPadded(out, "CODE", 6u);
+  AppendPadded(out, "SEVERITY", 8u);
+  AppendPadded(out, "WAIVABILITY", 16u);
+  AppendPadded(out, "GROUP", 13u);
+  AppendPadded(out, "SLUG", 30u);
+  out.append("CLAUSE\n");
+
+  for (DiagnosticCode code : codes) {
+    const std::string_view id = DiagnosticCodeId(code);
+    const std::string_view sev = DefaultSeverityNameForCode(code);
+    const std::string_view waiv = DiagnosticWaivabilityName(DiagnosticCodeWaivability(code));
+    const std::string_view grp = DiagnosticGroup(code);
+    const std::string_view slug = DiagnosticCodeSlug(code);
+    const std::string_view clause = DiagnosticClause(code);
+
+    AppendPadded(out, id, 6u);
+    AppendPadded(out, sev, 8u);
+    AppendPadded(out, waiv, 16u);
+    AppendPadded(out, grp.empty() ? "-" : grp, 13u);
+    AppendPadded(out, slug, 30u);
+    out.append(clause.empty() ? "-" : clause);
+    out.push_back('\n');
+  }
+  return out;
+}
+
+std::string FormatDiagnosticCatalogJson() {
+  const auto codes = AllDiagnosticCodes();
+  std::string out;
+  out.reserve(codes.size() * 160u + 128u);
+  out.push_back('{');
+  bool root_first = true;
+  AppendJsonStrField(out, "schema", "sv.diagnostic_catalog/1", root_first);
+  AppendJsonUintField(out, "count", codes.size(), root_first);
+  AppendJsonKey(out, "diagnostics", root_first);
+  out.push_back('[');
+  bool arr_first = true;
+  for (DiagnosticCode code : codes) {
+    if (!arr_first) {
+      out.push_back(',');
+    }
+    arr_first = false;
+    out.push_back('{');
+    bool item_first = true;
+    AppendJsonStrField(out, "code", DiagnosticCodeId(code), item_first);
+    AppendJsonStrField(out, "slug", DiagnosticCodeSlug(code), item_first);
+    AppendJsonStrField(out, "default_severity", DefaultSeverityNameForCode(code), item_first);
+    AppendJsonStrField(out, "waivability",
+                       DiagnosticWaivabilityName(DiagnosticCodeWaivability(code)), item_first);
+    AppendJsonStrField(out, "group", DiagnosticGroup(code), item_first);
+    AppendJsonStrField(out, "clause", DiagnosticClause(code), item_first);
+    out.push_back('}');
+  }
+  out.append("]}");
   return out;
 }
 

@@ -5,9 +5,12 @@
 
 #include "sv/base/diagnostic.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <utility>
+
+#include "sv/base/waiver.hpp"
 
 namespace sv {
 
@@ -95,7 +98,7 @@ void AppendSnippet(std::string& out, const DiagnosticSpan& span, const SourceLoo
   out.push_back('\n');
 }
 
-constexpr std::array<DiagnosticCode, 56> kAllDiagnosticCodes = {
+constexpr std::array<DiagnosticCode, 57> kAllDiagnosticCodes = {
     DiagnosticCode::kLexUnterminatedString,
     DiagnosticCode::kLexInvalidNumber,
     DiagnosticCode::kLexUnexpectedChar,
@@ -136,6 +139,7 @@ constexpr std::array<DiagnosticCode, 56> kAllDiagnosticCodes = {
     DiagnosticCode::kElabAccessViolation,
     DiagnosticCode::kElabRestrictedTypeParam,
     DiagnosticCode::kElabSeverityTask,
+    DiagnosticCode::kElabBindUnmatchedWildcard,
     DiagnosticCode::kElabGeneral,
     DiagnosticCode::kWarnUnusedSignal,
     DiagnosticCode::kWarnDuplicatePortConn,
@@ -154,7 +158,198 @@ constexpr std::array<DiagnosticCode, 56> kAllDiagnosticCodes = {
     DiagnosticCode::kNote,
 };
 
-bool MatchesTarget(DiagnosticCode code, std::string_view target) noexcept {
+struct FilterDecision {
+  bool suppressed = false;
+  bool promoted = false;
+};
+
+FilterDecision EvaluateWarningFilter(const DiagnosticFilter& filter, DiagnosticCode code) noexcept {
+  FilterDecision out{
+      .suppressed = false,
+      .promoted = filter.warnings_as_errors,
+  };
+  for (const std::string& raw : filter.suppressed_warnings) {
+    if (DiagnosticMatchesTarget(code, raw)) {
+      out.suppressed = true;
+      break;
+    }
+  }
+  for (const std::string& raw : filter.promoted_errors) {
+    if (DiagnosticMatchesTarget(code, raw)) {
+      out.promoted = true;
+      break;
+    }
+  }
+  for (const DiagnosticFilter::Rule& rule : filter.rules) {
+    if (!DiagnosticMatchesTarget(code, rule.target)) {
+      continue;
+    }
+    switch (rule.action) {
+      case DiagnosticFilter::RuleAction::kSuppress:
+        out.suppressed = true;
+        break;
+      case DiagnosticFilter::RuleAction::kEnable:
+        out.suppressed = false;
+        break;
+      case DiagnosticFilter::RuleAction::kPromoteToError:
+        out.promoted = true;
+        if (!EqualsIgnoreCase(rule.target, "all")) {
+          out.suppressed = false;
+        }
+        break;
+      case DiagnosticFilter::RuleAction::kDemoteFromError:
+        out.promoted = false;
+        break;
+      case DiagnosticFilter::RuleAction::kDemoteToWarning:
+        break;
+    }
+  }
+  return out;
+}
+
+struct RelaxableDecision {
+  bool demoted = false;
+  bool suppressed = false;
+  bool promoted = false;
+};
+
+RelaxableDecision EvaluateRelaxableFilter(const DiagnosticFilter& filter,
+                                          DiagnosticCode code) noexcept {
+  if (filter.strict_ieee) {
+    return RelaxableDecision{};
+  }
+  RelaxableDecision out{
+      .demoted = false,
+      .suppressed = false,
+      .promoted = filter.warnings_as_errors,
+  };
+  for (const std::string& raw : filter.promoted_errors) {
+    if (DiagnosticMatchesTarget(code, raw)) {
+      out.promoted = true;
+      break;
+    }
+  }
+  for (const DiagnosticFilter::Rule& rule : filter.rules) {
+    if (!DiagnosticMatchesTarget(code, rule.target)) {
+      continue;
+    }
+    switch (rule.action) {
+      case DiagnosticFilter::RuleAction::kDemoteToWarning:
+        out.demoted = true;
+        out.suppressed = false;
+        break;
+      case DiagnosticFilter::RuleAction::kSuppress:
+        if (out.demoted) {
+          out.suppressed = true;
+        }
+        break;
+      case DiagnosticFilter::RuleAction::kEnable:
+        if (out.demoted) {
+          out.suppressed = false;
+        }
+        break;
+      case DiagnosticFilter::RuleAction::kPromoteToError:
+        out.promoted = true;
+        if (out.demoted && !EqualsIgnoreCase(rule.target, "all")) {
+          out.suppressed = false;
+        }
+        break;
+      case DiagnosticFilter::RuleAction::kDemoteFromError:
+        out.promoted = false;
+        break;
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string_view DiagnosticWaivabilityName(DiagnosticWaivability w) noexcept {
+  switch (w) {
+    case DiagnosticWaivability::kHardError:
+      return "hard-error";
+    case DiagnosticWaivability::kRelaxableError:
+      return "relaxable-error";
+    case DiagnosticWaivability::kWarning:
+      return "warning";
+    case DiagnosticWaivability::kNote:
+      return "note";
+  }
+  return "hard-error";
+}
+
+DiagnosticWaivability DiagnosticCodeWaivability(DiagnosticCode code) noexcept {
+  switch (code) {
+    case DiagnosticCode::kElabDefaultNettypeNone:
+    case DiagnosticCode::kElabAccessViolation:
+    case DiagnosticCode::kElabRestrictedTypeParam:
+    case DiagnosticCode::kElabBindUnmatchedWildcard:
+      return DiagnosticWaivability::kRelaxableError;
+    case DiagnosticCode::kPpRedefinedMacro:
+    case DiagnosticCode::kWarnUnusedSignal:
+    case DiagnosticCode::kWarnDuplicatePortConn:
+    case DiagnosticCode::kWarnEmptyModule:
+    case DiagnosticCode::kWarnWidthTruncation:
+    case DiagnosticCode::kWarnWidthExtension:
+    case DiagnosticCode::kWarnSignedUnsignedMix:
+    case DiagnosticCode::kWarnPortWidthMismatch:
+    case DiagnosticCode::kWarnShadowedDecl:
+    case DiagnosticCode::kWarnDefparamDeprecated:
+      return DiagnosticWaivability::kWarning;
+    case DiagnosticCode::kNote:
+      return DiagnosticWaivability::kNote;
+    case DiagnosticCode::kLexUnterminatedString:
+    case DiagnosticCode::kLexInvalidNumber:
+    case DiagnosticCode::kLexUnexpectedChar:
+    case DiagnosticCode::kPpIncludeNotFound:
+    case DiagnosticCode::kPpIncludeDepth:
+    case DiagnosticCode::kPpUndefinedMacro:
+    case DiagnosticCode::kPpMacroDepth:
+    case DiagnosticCode::kPpMacroArgs:
+    case DiagnosticCode::kPpDirectiveSyntax:
+    case DiagnosticCode::kPpConditionalMismatch:
+    case DiagnosticCode::kPpTimescale:
+    case DiagnosticCode::kParseUnexpectedToken:
+    case DiagnosticCode::kParseExpectedToken:
+    case DiagnosticCode::kParseExpectedIdent:
+    case DiagnosticCode::kParseUnsupportedConstruct:
+    case DiagnosticCode::kParseInvalidExpr:
+    case DiagnosticCode::kParseInvalidDecl:
+    case DiagnosticCode::kElabNoModules:
+    case DiagnosticCode::kElabUnknownTop:
+    case DiagnosticCode::kElabUnknownModule:
+    case DiagnosticCode::kElabUnknownPackage:
+    case DiagnosticCode::kElabUnknownIdent:
+    case DiagnosticCode::kElabUnknownSubprogram:
+    case DiagnosticCode::kElabConstExpr:
+    case DiagnosticCode::kElabHierarchyDepth:
+    case DiagnosticCode::kElabGenerateLimit:
+    case DiagnosticCode::kElabUnsupportedTarget:
+    case DiagnosticCode::kElabUnknownPort:
+    case DiagnosticCode::kElabUnknownParam:
+    case DiagnosticCode::kElabEnumRangeIllegal:
+    case DiagnosticCode::kElabRefBindingIllegal:
+    case DiagnosticCode::kElabConfigBinding:
+    case DiagnosticCode::kElabLrmEditionFeature:
+    case DiagnosticCode::kElabDisabledEdition:
+    case DiagnosticCode::kElabInterfaceClassConformance:
+    case DiagnosticCode::kElabSeverityTask:
+    case DiagnosticCode::kElabGeneral:
+    case DiagnosticCode::kIoError:
+    case DiagnosticCode::kCliUsage:
+    case DiagnosticCode::kRuntimeError:
+    case DiagnosticCode::kWatchdogError:
+    case DiagnosticCode::kInternalError:
+      return DiagnosticWaivability::kHardError;
+  }
+  return DiagnosticWaivability::kHardError;
+}
+
+std::span<const DiagnosticCode> AllDiagnosticCodes() noexcept {
+  return kAllDiagnosticCodes;
+}
+
+bool DiagnosticMatchesTarget(DiagnosticCode code, std::string_view target) noexcept {
   if (target.empty()) {
     return false;
   }
@@ -179,61 +374,41 @@ bool IsKnownDiagnosticTarget(std::string_view target) noexcept {
     return true;
   }
   for (DiagnosticCode code : kAllDiagnosticCodes) {
-    if (MatchesTarget(code, target)) {
+    if (DiagnosticMatchesTarget(code, target)) {
       return true;
     }
   }
   return false;
 }
 
-struct FilterDecision {
-  bool suppressed = false;
-  bool promoted = false;
-};
-
-FilterDecision EvaluateFilter(const DiagnosticFilter& filter, DiagnosticCode code) noexcept {
-  FilterDecision out{
-      .suppressed = false,
-      .promoted = filter.warnings_as_errors,
-  };
-  for (const std::string& raw : filter.suppressed_warnings) {
-    if (MatchesTarget(code, raw)) {
-      out.suppressed = true;
-      break;
+bool TargetMatchesAnyRelaxableError(std::string_view target) noexcept {
+  if (target.empty()) {
+    return false;
+  }
+  for (DiagnosticCode code : kAllDiagnosticCodes) {
+    if (DiagnosticCodeWaivability(code) == DiagnosticWaivability::kRelaxableError &&
+        DiagnosticMatchesTarget(code, target)) {
+      return true;
     }
   }
-  for (const std::string& raw : filter.promoted_errors) {
-    if (MatchesTarget(code, raw)) {
-      out.promoted = true;
-      break;
-    }
-  }
-  for (const DiagnosticFilter::Rule& rule : filter.rules) {
-    if (!MatchesTarget(code, rule.target)) {
-      continue;
-    }
-    switch (rule.action) {
-      case DiagnosticFilter::RuleAction::kSuppress:
-        out.suppressed = true;
-        break;
-      case DiagnosticFilter::RuleAction::kEnable:
-        out.suppressed = false;
-        break;
-      case DiagnosticFilter::RuleAction::kPromoteToError:
-        out.promoted = true;
-        if (!EqualsIgnoreCase(rule.target, "all")) {
-          out.suppressed = false;
-        }
-        break;
-      case DiagnosticFilter::RuleAction::kDemoteFromError:
-        out.promoted = false;
-        break;
-    }
-  }
-  return out;
+  return false;
 }
 
-}  // namespace
+bool TargetMatchesOnlyHardError(std::string_view target) noexcept {
+  if (target.empty()) {
+    return false;
+  }
+  bool matched_any = false;
+  for (DiagnosticCode code : kAllDiagnosticCodes) {
+    if (DiagnosticMatchesTarget(code, target)) {
+      matched_any = true;
+      if (DiagnosticCodeWaivability(code) != DiagnosticWaivability::kHardError) {
+        return false;
+      }
+    }
+  }
+  return matched_any;
+}
 
 std::string_view DiagnosticSeverityName(DiagnosticSeverity sev) noexcept {
   switch (sev) {
@@ -329,6 +504,8 @@ std::string_view DiagnosticCodeId(DiagnosticCode code) noexcept {
       return "E3021";
     case DiagnosticCode::kElabSeverityTask:
       return "E3022";
+    case DiagnosticCode::kElabBindUnmatchedWildcard:
+      return "E3023";
     case DiagnosticCode::kElabGeneral:
       return "E3099";
     case DiagnosticCode::kWarnUnusedSignal:
@@ -447,6 +624,8 @@ std::string_view DiagnosticCodeSlug(DiagnosticCode code) noexcept {
       return "restricted-type-param";
     case DiagnosticCode::kElabSeverityTask:
       return "elab-severity-task";
+    case DiagnosticCode::kElabBindUnmatchedWildcard:
+      return "bind-unmatched-wildcard";
     case DiagnosticCode::kElabGeneral:
       return "elaboration";
     case DiagnosticCode::kWarnUnusedSignal:
@@ -561,6 +740,8 @@ std::string_view DiagnosticClause(DiagnosticCode code) noexcept {
       return "IEEE 1800-2023 §6.20.3";
     case DiagnosticCode::kElabSeverityTask:
       return "IEEE 1800-2023 §20.11";
+    case DiagnosticCode::kElabBindUnmatchedWildcard:
+      return "IEEE 1800-2023 §23.3.2.4";
     case DiagnosticCode::kElabGeneral:
       return "IEEE 1800-2023 §23.10";
     case DiagnosticCode::kWarnUnusedSignal:
@@ -605,6 +786,8 @@ std::string_view DiagnosticGroup(DiagnosticCode code) noexcept {
       return "shadow";
     case DiagnosticCode::kWarnDefparamDeprecated:
       return "deprecated";
+    case DiagnosticCode::kElabBindUnmatchedWildcard:
+      return "bind";
     case DiagnosticCode::kLexUnterminatedString:
     case DiagnosticCode::kLexInvalidNumber:
     case DiagnosticCode::kLexUnexpectedChar:
@@ -700,6 +883,7 @@ ErrorCode DiagnosticCodeToErrorCode(DiagnosticCode code) noexcept {
     case DiagnosticCode::kElabAccessViolation:
     case DiagnosticCode::kElabRestrictedTypeParam:
     case DiagnosticCode::kElabSeverityTask:
+    case DiagnosticCode::kElabBindUnmatchedWildcard:
     case DiagnosticCode::kElabGeneral:
     case DiagnosticCode::kWarnUnusedSignal:
     case DiagnosticCode::kWarnDuplicatePortConn:
@@ -764,6 +948,7 @@ Diagnostic Diagnostic::MakeError(DiagnosticCode code, std::string message, Diagn
       .notes = {},
       .suggestions = {},
       .promoted_from_warning = false,
+      .demoted_from_error = false,
   };
 }
 
@@ -776,6 +961,7 @@ Diagnostic Diagnostic::MakeWarning(DiagnosticCode code, std::string message, Dia
       .notes = {},
       .suggestions = {},
       .promoted_from_warning = false,
+      .demoted_from_error = false,
   };
 }
 
@@ -837,13 +1023,42 @@ void DiagnosticFilter::AddDemoteFromError(std::string id) {
   }
 }
 
+void DiagnosticFilter::AddDemoteToWarning(std::string target) {
+  if (!target.empty()) {
+    rules.push_back(Rule{.target = std::move(target), .action = RuleAction::kDemoteToWarning});
+  }
+}
+
 bool DiagnosticFilter::IsSuppressed(DiagnosticCode code) const noexcept {
-  return EvaluateFilter(*this, code).suppressed;
+  const DiagnosticWaivability waiv = DiagnosticCodeWaivability(code);
+  if (waiv == DiagnosticWaivability::kHardError || waiv == DiagnosticWaivability::kNote) {
+    return false;
+  }
+  if (waiv == DiagnosticWaivability::kRelaxableError) {
+    return EvaluateRelaxableFilter(*this, code).suppressed;
+  }
+  return EvaluateWarningFilter(*this, code).suppressed;
 }
 
 bool DiagnosticFilter::IsPromotedToError(DiagnosticCode code) const noexcept {
-  const FilterDecision decision = EvaluateFilter(*this, code);
+  const DiagnosticWaivability waiv = DiagnosticCodeWaivability(code);
+  if (waiv == DiagnosticWaivability::kHardError || waiv == DiagnosticWaivability::kNote) {
+    return false;
+  }
+  if (waiv == DiagnosticWaivability::kRelaxableError) {
+    const RelaxableDecision d = EvaluateRelaxableFilter(*this, code);
+    return d.demoted && !d.suppressed && d.promoted;
+  }
+  const FilterDecision decision = EvaluateWarningFilter(*this, code);
   return !decision.suppressed && decision.promoted;
+}
+
+bool DiagnosticFilter::IsDemotedToWarning(DiagnosticCode code) const noexcept {
+  if (DiagnosticCodeWaivability(code) != DiagnosticWaivability::kRelaxableError) {
+    return false;
+  }
+  const RelaxableDecision d = EvaluateRelaxableFilter(*this, code);
+  return d.demoted && !d.suppressed && !d.promoted;
 }
 
 std::optional<DiagnosticFormat> ParseDiagnosticFormat(std::string_view text) noexcept {
@@ -877,7 +1092,20 @@ void DiagnosticBag::PromoteCodeToError(std::string_view code_or_slug) {
   }
 }
 
+void DiagnosticBag::SetWaiverSet(std::shared_ptr<const WaiverSet> waivers) {
+  waiver_set_ = std::move(waivers);
+  waiver_hit_counts_.assign(waiver_set_ ? waiver_set_->Size() : 0u, 0u);
+}
+
+void DiagnosticBag::SetInlineWaivers(std::shared_ptr<const InlineWaiverTable> inline_waivers) {
+  inline_waivers_ = std::move(inline_waivers);
+}
+
 bool DiagnosticBag::ApplyWarningFlag(std::string_view flag) {
+  if (flag == "--strict-ieee") {
+    filter_.SetStrictIeee(true);
+    return true;
+  }
   if (!flag.starts_with("-W") || flag.size() <= 2u) {
     return false;
   }
@@ -890,6 +1118,14 @@ bool DiagnosticBag::ApplyWarningFlag(std::string_view flag) {
   if (body == "no-error") {
     filter_.warnings_as_errors = false;
     filter_.AddDemoteFromError("all");
+    return true;
+  }
+  if (body.starts_with("warn=")) {
+    const std::string_view target = body.substr(5u);
+    if (!IsKnownDiagnosticTarget(target) || !TargetMatchesAnyRelaxableError(target)) {
+      return false;
+    }
+    filter_.AddDemoteToWarning(std::string(target));
     return true;
   }
   if (body.starts_with("error=")) {
@@ -916,7 +1152,7 @@ bool DiagnosticBag::ApplyWarningFlag(std::string_view flag) {
   }
   if (body.starts_with("no-")) {
     const std::string_view target = body.substr(3u);
-    if (!IsKnownDiagnosticTarget(target)) {
+    if (!IsKnownDiagnosticTarget(target) || TargetMatchesOnlyHardError(target)) {
       return false;
     }
     filter_.AddSuppress(std::string(target));
@@ -930,14 +1166,102 @@ bool DiagnosticBag::ApplyWarningFlag(std::string_view flag) {
 }
 
 void DiagnosticBag::Emit(Diagnostic diag) {
-  if (diag.severity == DiagnosticSeverity::kWarning) {
-    if (filter_.IsSuppressed(diag.code)) {
-      ++suppressed_count_;
-      return;
-    }
-    if (filter_.IsPromotedToError(diag.code)) {
+  EmitImpl(std::move(diag), /*record_waiver_hits=*/true);
+}
+
+void DiagnosticBag::EmitImpl(Diagnostic diag, bool record_waiver_hits) {
+  const DiagnosticWaivability waiv = DiagnosticCodeWaivability(diag.code);
+  // Normalize diagnostics that were previously demoted or promoted (e.g. via MergeFrom) so
+  // re-evaluation under this bag's policy cannot bypass `--strict-ieee` or corrupt metadata flags.
+  if (waiv == DiagnosticWaivability::kRelaxableError) {
+    if (diag.demoted_from_error) {
       diag.severity = DiagnosticSeverity::kError;
-      diag.promoted_from_warning = true;
+      diag.demoted_from_error = false;
+    }
+    if (diag.promoted_from_warning) {
+      diag.promoted_from_warning = false;
+    }
+  } else if (waiv == DiagnosticWaivability::kWarning && diag.promoted_from_warning) {
+    diag.severity = DiagnosticSeverity::kWarning;
+    diag.promoted_from_warning = false;
+  }
+
+  const DiagnosticSeverity orig_severity = diag.severity;
+  const bool is_hard_error =
+      (orig_severity == DiagnosticSeverity::kError && waiv == DiagnosticWaivability::kHardError);
+  const bool is_relaxable_error = (orig_severity == DiagnosticSeverity::kError &&
+                                   waiv == DiagnosticWaivability::kRelaxableError);
+
+  if (orig_severity != DiagnosticSeverity::kNote && !is_hard_error) {
+    // Layer 1: CLI DiagnosticFilter rules.
+    if (orig_severity == DiagnosticSeverity::kWarning) {
+      const FilterDecision decision = EvaluateWarningFilter(filter_, diag.code);
+      if (decision.suppressed) {
+        ++suppressed_count_;
+        return;
+      }
+      if (decision.promoted) {
+        diag.severity = DiagnosticSeverity::kError;
+        diag.promoted_from_warning = true;
+      }
+    } else if (is_relaxable_error && !filter_.strict_ieee) {
+      const RelaxableDecision decision = EvaluateRelaxableFilter(filter_, diag.code);
+      if (decision.suppressed) {
+        ++suppressed_count_;
+        return;
+      }
+      if (decision.demoted) {
+        if (decision.promoted) {
+          diag.severity = DiagnosticSeverity::kError;
+          diag.promoted_from_warning = true;
+          diag.demoted_from_error = false;
+        } else {
+          diag.severity = DiagnosticSeverity::kWarning;
+          diag.demoted_from_error = true;
+          diag.promoted_from_warning = false;
+        }
+      }
+    }
+
+    // Resolve file path for Layer 2 & Layer 3 matching when only file_id is populated.
+    std::string_view resolved_path = diag.span.file_path;
+    if (resolved_path.empty() && diag.span.file_id != 0 && source_lookup_.file_path) {
+      resolved_path = source_lookup_.file_path(diag.span.file_id);
+    }
+
+    // Layer 2: Scoped TOML waiver set.
+    if (waiver_set_ != nullptr && (!is_relaxable_error || !filter_.strict_ieee)) {
+      size_t matched_idx = 0;
+      if (const auto action =
+              waiver_set_->Match(diag, resolved_path, filter_.strict_ieee, &matched_idx);
+          action.has_value()) {
+        if (record_waiver_hits && matched_idx < waiver_hit_counts_.size()) {
+          ++waiver_hit_counts_[matched_idx];
+        }
+        switch (*action) {
+          case WaiverAction::kWaive:
+            ++waived_count_;
+            return;
+          case WaiverAction::kWarn:
+            diag.severity = DiagnosticSeverity::kWarning;
+            diag.promoted_from_warning = false;
+            diag.demoted_from_error = is_relaxable_error;
+            break;
+          case WaiverAction::kError:
+            diag.severity = DiagnosticSeverity::kError;
+            diag.demoted_from_error = false;
+            diag.promoted_from_warning = (orig_severity == DiagnosticSeverity::kWarning);
+            break;
+        }
+      }
+    }
+
+    // Layer 3: Inline source pragma waiver table.
+    if (inline_waivers_ != nullptr && (!is_relaxable_error || !filter_.strict_ieee)) {
+      if (inline_waivers_->IsWaived(diag, resolved_path, filter_.strict_ieee)) {
+        ++waived_count_;
+        return;
+      }
     }
   }
 
@@ -954,6 +1278,7 @@ void DiagnosticBag::Emit(Diagnostic diag) {
             .notes = {},
             .suggestions = {},
             .promoted_from_warning = false,
+            .demoted_from_error = false,
         });
       }
       return;
@@ -981,8 +1306,21 @@ void DiagnosticBag::EmitWarning(DiagnosticCode code, std::string message, Diagno
 }
 
 void DiagnosticBag::MergeFrom(const DiagnosticBag& other) {
+  if (this == &other) {
+    return;
+  }
+  suppressed_count_ += other.suppressed_count_;
+  waived_count_ += other.waived_count_;
+  const bool shared_waivers = (waiver_set_ != nullptr && other.waiver_set_ != nullptr &&
+                               waiver_set_.get() == other.waiver_set_.get());
+  if (shared_waivers) {
+    const size_t n = std::min(waiver_hit_counts_.size(), other.waiver_hit_counts_.size());
+    for (size_t i = 0; i < n; ++i) {
+      waiver_hit_counts_[i] += other.waiver_hit_counts_[i];
+    }
+  }
   for (const Diagnostic& d : other.diagnostics_) {
-    Emit(d);
+    EmitImpl(d, /*record_waiver_hits=*/!shared_waivers);
   }
 }
 
@@ -991,6 +1329,8 @@ void DiagnosticBag::Clear() noexcept {
   error_count_ = 0;
   warning_count_ = 0;
   suppressed_count_ = 0;
+  waived_count_ = 0;
+  std::ranges::fill(waiver_hit_counts_, 0u);
   truncated_ = false;
 }
 

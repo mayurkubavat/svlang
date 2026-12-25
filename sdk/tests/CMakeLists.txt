@@ -3,6 +3,11 @@ target_link_libraries(sv_base_test PRIVATE sv::base)
 svlang_apply_strict_cxx(sv_base_test)
 add_test(NAME sv_base_test COMMAND sv_base_test)
 
+add_executable(sv_waiver_diag_test waiver_diag_test.cpp)
+target_link_libraries(sv_waiver_diag_test PRIVATE sv::base)
+svlang_apply_strict_cxx(sv_waiver_diag_test)
+add_test(NAME sv_waiver_diag_test COMMAND sv_waiver_diag_test)
+
 add_executable(sv_syntax_sema_test syntax_sema_test.cpp)
 target_link_libraries(sv_syntax_sema_test PRIVATE sv::sema)
 svlang_apply_strict_cxx(sv_syntax_sema_test)

@@ -1002,6 +1002,7 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
           ElaboratedInstance bound_inst,
           elab_fn(bound_mod, bd.inst.inst_name, cpath, child_overrides,
                   child_type_overrides.empty() ? nullptr : &child_type_overrides, &bd.inst, 1u));
+      bound_inst.is_bind = true;
       target->children.push_back(std::move(bound_inst));
     }
   }

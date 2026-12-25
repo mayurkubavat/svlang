@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -30,6 +31,25 @@
 #include "sv/base/error.hpp"
 
 namespace sv {
+
+class WaiverSet;
+class InlineWaiverTable;
+
+/// Waivability policy tier for a diagnostic code.
+enum class DiagnosticWaivability : uint8_t {
+  /// Non-waivable hard error (syntax, unknown symbol, malformed construct, I/O, internal).
+  kHardError = 0,
+  /// IEEE error that may be demoted or waived unless `--strict-ieee` is active.
+  kRelaxableError = 1,
+  /// Advisory warning that may be suppressed, waived, or promoted via `-Werror`.
+  kWarning = 2,
+  /// Informational note.
+  kNote = 3,
+};
+
+/// Returns lowercase waivability tier label (`"hard-error"`, `"relaxable-error"`, `"warning"`,
+/// or `"note"`).
+[[nodiscard]] std::string_view DiagnosticWaivabilityName(DiagnosticWaivability w) noexcept;
 
 /// Severity level of an individual compiler or CLI diagnostic.
 enum class DiagnosticSeverity : uint8_t {
@@ -90,6 +110,7 @@ enum class DiagnosticCode : uint16_t {
   kElabAccessViolation = 3020,
   kElabRestrictedTypeParam = 3021,
   kElabSeverityTask = 3022,
+  kElabBindUnmatchedWildcard = 3023,
   kElabGeneral = 3099,
   kWarnUnusedSignal = 3501,
   kWarnDuplicatePortConn = 3502,
@@ -123,6 +144,24 @@ enum class DiagnosticCode : uint16_t {
 /// Returns the warning group slug (e.g. `"width"`, `"signedness"`, `"shadow"`, `"deprecated"`,
 /// `"unused"`, `"ports"`) for warning codes, or an empty string for non-warning codes.
 [[nodiscard]] std::string_view DiagnosticGroup(DiagnosticCode code) noexcept;
+
+/// Returns the policy waivability tier for a `DiagnosticCode`.
+[[nodiscard]] DiagnosticWaivability DiagnosticCodeWaivability(DiagnosticCode code) noexcept;
+
+/// Returns a read-only span covering every registered `DiagnosticCode` in catalog order.
+[[nodiscard]] std::span<const DiagnosticCode> AllDiagnosticCodes() noexcept;
+
+/// Returns `true` when `code` matches `target` (`"all"`, code ID, kebab-case slug, or group).
+[[nodiscard]] bool DiagnosticMatchesTarget(DiagnosticCode code, std::string_view target) noexcept;
+
+/// Returns `true` when `target` is `"all"` or matches any registered code ID, slug, or group.
+[[nodiscard]] bool IsKnownDiagnosticTarget(std::string_view target) noexcept;
+
+/// Returns `true` when `target` matches at least one `kRelaxableError` diagnostic code.
+[[nodiscard]] bool TargetMatchesAnyRelaxableError(std::string_view target) noexcept;
+
+/// Returns `true` when `target` is known and matches exclusively `kHardError` diagnostic codes.
+[[nodiscard]] bool TargetMatchesOnlyHardError(std::string_view target) noexcept;
 
 /// Maps a `DiagnosticCode` to its `sv::ErrorCode`.
 [[nodiscard]] ErrorCode DiagnosticCodeToErrorCode(DiagnosticCode code) noexcept;
@@ -219,6 +258,8 @@ struct Diagnostic {
   std::vector<std::string> suggestions;
   /// Promoted from warning.
   bool promoted_from_warning = false;
+  /// Demoted from a relaxable error to a warning.
+  bool demoted_from_error = false;
 
   /// Make error.
   [[nodiscard]] static Diagnostic MakeError(DiagnosticCode code, std::string message,
@@ -237,8 +278,8 @@ struct Diagnostic {
   void AttachMacroStack(std::span<const MacroExpansionFrame> frames);
 };
 
-/// Filter configuration implementing `-Werror`, `-Werror=<target>`, `-Wno-<target>`, and
-/// `-W<target>` warning group/code policies.
+/// Filter configuration implementing `-Werror`, `-Werror=<target>`, `-Wwarn=<target>`,
+/// `-Wno-<target>`, `-W<target>`, and `--strict-ieee` diagnostic policies.
 struct DiagnosticFilter {
   /// Enumeration `RuleAction`.
   enum class RuleAction : uint8_t {
@@ -246,6 +287,7 @@ struct DiagnosticFilter {
     kEnable = 1,
     kPromoteToError = 2,
     kDemoteFromError = 3,
+    kDemoteToWarning = 4,
   };
 
   /// Represents `Rule` (rule).
@@ -258,6 +300,8 @@ struct DiagnosticFilter {
 
   /// Warnings as errors.
   bool warnings_as_errors = false;
+  /// When `true`, relaxable IEEE errors are strictly enforced and cannot be demoted or waived.
+  bool strict_ieee = false;
   /// Suppressed warnings.
   std::vector<std::string> suppressed_warnings;
   /// Promoted errors.
@@ -273,10 +317,16 @@ struct DiagnosticFilter {
   void AddPromoteToError(std::string id);
   /// Add demote from error.
   void AddDemoteFromError(std::string id);
+  /// Add demote-to-warning rule for relaxable errors matching `target`.
+  void AddDemoteToWarning(std::string target);
+  /// Enables or disables `--strict-ieee` enforcement for relaxable errors.
+  void SetStrictIeee(bool strict) noexcept { strict_ieee = strict; }
   /// Returns `true` when is suppressed.
   [[nodiscard]] bool IsSuppressed(DiagnosticCode code) const noexcept;
   /// Returns `true` when is promoted to error.
   [[nodiscard]] bool IsPromotedToError(DiagnosticCode code) const noexcept;
+  /// Returns `true` when a relaxable error is demoted to a warning (and not suppressed/promoted).
+  [[nodiscard]] bool IsDemotedToWarning(DiagnosticCode code) const noexcept;
 };
 
 /// Output serialization format selected by `--diag-format=human|json|sarif`.
@@ -309,6 +359,27 @@ class DiagnosticBag {
   void SetFilter(DiagnosticFilter filter) { filter_ = std::move(filter); }
   /// Filter.
   [[nodiscard]] const DiagnosticFilter& Filter() const noexcept { return filter_; }
+
+  /// Attaches an optional `SourceLookup` used to resolve `file_id` paths during waiver matching.
+  void SetSourceLookup(SourceLookup lookup) { source_lookup_ = std::move(lookup); }
+
+  /// Attaches a Layer 2 TOML waiver set and resets per-rule hit counters.
+  void SetWaiverSet(std::shared_ptr<const WaiverSet> waivers);
+  /// Returns the currently attached Layer 2 waiver set (may be null).
+  [[nodiscard]] const std::shared_ptr<const WaiverSet>& GetWaiverSet() const noexcept {
+    return waiver_set_;
+  }
+  /// Returns per-rule match counts parallel to `GetWaiverSet()->Rules()`.
+  [[nodiscard]] std::span<const size_t> WaiverHitCounts() const noexcept {
+    return waiver_hit_counts_;
+  }
+
+  /// Attaches a Layer 3 inline pragma waiver table.
+  void SetInlineWaivers(std::shared_ptr<const InlineWaiverTable> inline_waivers);
+  /// Returns the currently attached Layer 3 inline waiver table (may be null).
+  [[nodiscard]] const std::shared_ptr<const InlineWaiverTable>& GetInlineWaivers() const noexcept {
+    return inline_waivers_;
+  }
 
   /// Suppress group.
   void SuppressGroup(std::string_view group);
@@ -343,6 +414,8 @@ class DiagnosticBag {
   [[nodiscard]] size_t WarningCount() const noexcept { return warning_count_; }
   /// Suppressed count.
   [[nodiscard]] size_t SuppressedCount() const noexcept { return suppressed_count_; }
+  /// Number of diagnostics suppressed by Layer 2 TOML waivers or Layer 3 inline pragmas.
+  [[nodiscard]] size_t WaivedCount() const noexcept { return waived_count_; }
   /// Size.
   [[nodiscard]] size_t Size() const noexcept { return diagnostics_.size(); }
   /// Returns `true` when empty.
@@ -364,14 +437,27 @@ class DiagnosticBag {
   [[nodiscard]] Error FirstError() const;
 
  private:
+  void EmitImpl(Diagnostic diag, bool record_waiver_hits);
+
   std::vector<Diagnostic> diagnostics_;
   DiagnosticFilter filter_;
+  SourceLookup source_lookup_;
+  std::shared_ptr<const WaiverSet> waiver_set_;
+  std::vector<size_t> waiver_hit_counts_;
+  std::shared_ptr<const InlineWaiverTable> inline_waivers_;
   size_t max_errors_ = 100;
   size_t error_count_ = 0;
   size_t warning_count_ = 0;
   size_t suppressed_count_ = 0;
+  size_t waived_count_ = 0;
   bool truncated_ = false;
 };
+
+/// Formats the complete diagnostic taxonomy catalog as an aligned human-readable table.
+[[nodiscard]] std::string FormatDiagnosticCatalogHuman();
+
+/// Formats the complete diagnostic taxonomy catalog as structured JSON.
+[[nodiscard]] std::string FormatDiagnosticCatalogJson();
 
 /// Renders diagnostics in human-readable compiler format with source snippets and `~~~^` carets.
 [[nodiscard]] std::string RenderHuman(const DiagnosticBag& bag, const SourceLookup& src = {},

@@ -2036,6 +2036,439 @@ endmodule
   }
 }
 
+void TestBindEnumNestedPkgCollisionAndSolveExprs() {
+  // 1. Item 1: `ElaboratedInstance::is_bind` and filelist `-relax_svbind`.
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+module dut_leaf(input logic clk);
+  logic q;
+endmodule
+
+module mon_leaf(input logic clk);
+  logic seen;
+endmodule
+
+bind dut_leaf mon_leaf u_mon(.clk(clk));
+
+module top_bind;
+  logic clk;
+  dut_leaf u_dut(.clk(clk));
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "bind_tag.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(cu.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (cu.has_value()) {
+      auto elab = sv::sema::Elaborate(
+          *cu, {.top_module = "top_bind", .sources = &sm, .diagnostics = &diags});
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value() && !elab->roots.empty()) {
+        const sv::sema::ElaboratedInstance& root = elab->roots[0];
+        EXPECT_TRUE(!root.is_bind);
+        EXPECT_TRUE(root.children.size() == 1u);
+        if (root.children.size() == 1u) {
+          const sv::sema::ElaboratedInstance& dut = root.children[0];
+          EXPECT_TRUE(dut.inst_name == "u_dut");
+          EXPECT_TRUE(!dut.is_bind);
+          EXPECT_TRUE(dut.children.size() == 1u);
+          if (dut.children.size() == 1u) {
+            EXPECT_TRUE(dut.children[0].inst_name == "u_mon");
+            EXPECT_TRUE(dut.children[0].is_bind);
+          }
+        }
+      }
+    }
+
+    const std::array<std::string_view, 2> args = {"-relax_svbind", "rtl/top.sv"};
+    auto fl = sv::query::ParseFilelistArgs(args);
+    EXPECT_TRUE(fl.has_value());
+    if (fl.has_value()) {
+      EXPECT_TRUE(fl->relax_svbind);
+      EXPECT_TRUE(fl->files.size() == 1u);
+      EXPECT_TRUE(fl->diagnostics.empty());
+    }
+  }
+
+  // 2. Item 2: Enclosing-class enum constants & nested parameterized class `local_env`.
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+class spec_box #(int W = 1);
+  logic [W-1:0] payload;
+endclass
+
+class outer_cfg;
+  localparam int EXTRA = 100;
+  typedef enum int { MODE_BASE = 12, MODE_NEXT } mode_e;
+  enum int { TAG_A = 4, TAG_B = 20 } tag_f;
+
+  class inner_plain;
+    localparam int W_INNER = MODE_NEXT + TAG_B;
+    spec_box #(W_INNER) b_plain;
+  endclass
+
+  class inner_param #(int EXTRA = MODE_BASE);
+    localparam int W_PARAM = EXTRA + TAG_A;
+    spec_box #(W_PARAM) b_param;
+  endclass
+
+  class mid_shadow #(int EXTRA = 7);
+    localparam int W_INNER = 99;
+    class deep_param #(int D = 1);
+      typedef enum logic [1:0] { E0 = 0, E1 = 3 } [3:0] packed_e_f;
+      localparam int W_INNER = E1 + EXTRA + D;
+      spec_box #(W_INNER) b_deep;
+    endclass
+    deep_param #(2) d_h;
+  endclass
+
+  inner_param #() p_def;
+  inner_param #(6) p_six;
+  mid_shadow #() m_h;
+endclass
+
+module top_nested_enum;
+  outer_cfg cfg_h;
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "nested_enum_cls.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(cu.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (cu.has_value()) {
+      auto elab = sv::sema::Elaborate(
+          *cu, {.top_module = "top_nested_enum", .sources = &sm, .diagnostics = &diags});
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value()) {
+        bool found_33 = false;
+        bool found_16 = false;
+        bool found_10 = false;
+        bool found_12 = false;
+        for (const auto& [mangled, spec] : elab->class_specializations) {
+          (void)mangled;
+          if (spec.base_class_name == "spec_box" && spec.args.size() == 1u &&
+              !spec.args[0].is_type) {
+            const auto v = spec.args[0].value_val.ToU64();
+            if (v == std::optional<uint64_t>{33u}) {
+              found_33 = true;
+            } else if (v == std::optional<uint64_t>{16u}) {
+              found_16 = true;
+            } else if (v == std::optional<uint64_t>{10u}) {
+              found_10 = true;
+            } else if (v == std::optional<uint64_t>{12u}) {
+              found_12 = true;
+            }
+          }
+        }
+        EXPECT_TRUE(found_33);
+        EXPECT_TRUE(found_16);
+        EXPECT_TRUE(found_10);
+        EXPECT_TRUE(found_12);
+      }
+    }
+  }
+
+  // 3. Item 3: Collision-aware per-package class registration & lookup.
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+package pkg_a;
+  class shared_item #(int W = 4);
+    logic [W-1:0] a_data;
+  endclass
+  typedef shared_item #(12) a_item_t;
+
+  class shared_plain;
+    int a_only;
+  endclass
+  typedef shared_plain a_plain_t;
+
+  class helper_cls;
+    int from_a;
+  endclass
+  class default_box #(type T = helper_cls);
+    T obj;
+  endclass
+  class only_in_a;
+    int a_val;
+  endclass
+endpackage
+
+package pkg_b;
+  class shared_item #(int W = 8);
+    logic [W-1:0] b_data;
+  endclass
+  typedef shared_item #(20) b_item_t;
+
+  class b_holder;
+    shared_item #() def_h;
+  endclass
+
+  class shared_plain;
+    int b_only;
+  endclass
+  typedef shared_plain b_plain_t;
+
+  class helper_cls;
+    int from_b;
+  endclass
+  typedef pkg_a::default_box #() a_def_box_t;
+  typedef pkg_b::only_in_a missing_from_b_t;
+endpackage
+
+module top_pkg_coll;
+  import pkg_b::*;
+  shared_item #(24) imp_h;
+  pkg_a::shared_item #(16) qual_a;
+  pkg_b::shared_plain plain_b;
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "pkg_cls_coll.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(cu.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (cu.has_value()) {
+      auto elab = sv::sema::Elaborate(
+          *cu, {.top_module = "top_pkg_coll", .sources = &sm, .diagnostics = &diags});
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value()) {
+        bool found_a_12 = false;
+        bool found_a_16 = false;
+        bool found_b_8 = false;
+        bool found_b_20 = false;
+        bool found_b_24 = false;
+        for (const auto& [mangled, spec] : elab->class_specializations) {
+          (void)mangled;
+          if (spec.args.size() == 1u && !spec.args[0].is_type) {
+            const auto v = spec.args[0].value_val.ToU64();
+            if (spec.base_class_name == "pkg_a::shared_item") {
+              if (v == std::optional<uint64_t>{12u}) {
+                found_a_12 = true;
+              } else if (v == std::optional<uint64_t>{16u}) {
+                found_a_16 = true;
+              }
+            } else if (spec.base_class_name == "pkg_b::shared_item") {
+              if (v == std::optional<uint64_t>{8u}) {
+                found_b_8 = true;
+              } else if (v == std::optional<uint64_t>{20u}) {
+                found_b_20 = true;
+              } else if (v == std::optional<uint64_t>{24u}) {
+                found_b_24 = true;
+              }
+            }
+          }
+        }
+        EXPECT_TRUE(found_a_12);
+        EXPECT_TRUE(found_a_16);
+        EXPECT_TRUE(found_b_8);
+        EXPECT_TRUE(found_b_20);
+        EXPECT_TRUE(found_b_24);
+
+        EXPECT_TRUE(elab->package_typedefs.contains("pkg_a") &&
+                    elab->package_typedefs.at("pkg_a").contains("a_plain_t") &&
+                    elab->package_typedefs.at("pkg_a").at("a_plain_t").type_name ==
+                        "pkg_a::shared_plain");
+        EXPECT_TRUE(elab->package_typedefs.contains("pkg_b") &&
+                    elab->package_typedefs.at("pkg_b").contains("b_plain_t") &&
+                    elab->package_typedefs.at("pkg_b").at("b_plain_t").type_name ==
+                        "pkg_b::shared_plain");
+        EXPECT_TRUE(elab->package_typedefs.contains("pkg_b") &&
+                    elab->package_typedefs.at("pkg_b").contains("a_def_box_t"));
+        if (elab->package_typedefs.contains("pkg_b") &&
+            elab->package_typedefs.at("pkg_b").contains("a_def_box_t")) {
+          const std::string& box_tn =
+              elab->package_typedefs.at("pkg_b").at("a_def_box_t").type_name;
+          EXPECT_TRUE(box_tn.find("pkg_a::helper_cls") != std::string::npos);
+          EXPECT_TRUE(box_tn.find("pkg_b::helper_cls") == std::string::npos);
+        }
+        EXPECT_TRUE(elab->package_typedefs.contains("pkg_b") &&
+                    elab->package_typedefs.at("pkg_b").contains("missing_from_b_t") &&
+                    elab->package_typedefs.at("pkg_b").at("missing_from_b_t").type_name ==
+                        "pkg_b::only_in_a");
+
+        if (!elab->roots.empty()) {
+          bool checked_imp = false;
+          bool checked_plain = false;
+          for (const sv::sema::ElaboratedSignal& sig : elab->roots[0].Signals()) {
+            if (sig.name == "imp_h") {
+              EXPECT_TRUE(sig.type.type_name.starts_with("pkg_b::shared_item#("));
+              checked_imp = true;
+            } else if (sig.name == "plain_b") {
+              EXPECT_TRUE(sig.type.type_name == "pkg_b::shared_plain");
+              checked_plain = true;
+            }
+          }
+          EXPECT_TRUE(checked_imp);
+          EXPECT_TRUE(checked_plain);
+        }
+      }
+    }
+  }
+
+  // 4. Item 4: Packed array of enums elaborates as packed vector (`kLogic`/`kBit`), not `kEnum`.
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+typedef enum logic [1:0] { E_IDLE = 0, E_BUSY = 1, E_DONE = 2 } state_e;
+typedef enum bit [2:0] { B_ZERO = 0, B_ONE = 1 } bstate_e;
+
+module top_enum_arr;
+  state_e st_s;
+  state_e [3:0] st_arr;
+  bstate_e [1:0] bst_arr;
+  enum logic [1:0] { I_A = 0, I_B = 3 } [1:0] inline_arr;
+  localparam int CHECK_IB = I_B;
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "packed_enum_arr.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(cu.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (cu.has_value()) {
+      auto elab = sv::sema::Elaborate(
+          *cu, {.top_module = "top_enum_arr", .sources = &sm, .diagnostics = &diags});
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value() && !elab->roots.empty()) {
+        const sv::sema::ElaboratedInstance& root = elab->roots[0];
+        bool saw_s = false;
+        bool saw_arr = false;
+        bool saw_barr = false;
+        bool saw_inline = false;
+        for (const sv::sema::ElaboratedSignal& sig : root.Signals()) {
+          if (sig.name == "st_s") {
+            saw_s = true;
+            EXPECT_TRUE(sig.type.kind == sv::syntax::BaseTypeKind::kEnum);
+            EXPECT_TRUE(sig.type.width == 2u);
+            EXPECT_TRUE(!sig.type.enum_members.empty());
+          } else if (sig.name == "st_arr") {
+            saw_arr = true;
+            EXPECT_TRUE(sig.type.kind == sv::syntax::BaseTypeKind::kLogic);
+            EXPECT_TRUE(sig.type.width == 8u);
+            EXPECT_TRUE(sig.type.packed_elem_width == 2u);
+            EXPECT_TRUE(sig.type.enum_members.empty());
+          } else if (sig.name == "bst_arr") {
+            saw_barr = true;
+            EXPECT_TRUE(sig.type.kind == sv::syntax::BaseTypeKind::kBit);
+            EXPECT_TRUE(sig.type.width == 6u);
+            EXPECT_TRUE(sig.type.packed_elem_width == 3u);
+            EXPECT_TRUE(sig.type.enum_members.empty());
+          } else if (sig.name == "inline_arr") {
+            saw_inline = true;
+            EXPECT_TRUE(sig.type.kind == sv::syntax::BaseTypeKind::kLogic);
+            EXPECT_TRUE(sig.type.width == 4u);
+            EXPECT_TRUE(sig.type.packed_elem_width == 2u);
+            EXPECT_TRUE(sig.type.enum_members.empty());
+          }
+        }
+        EXPECT_TRUE(saw_s);
+        EXPECT_TRUE(saw_arr);
+        EXPECT_TRUE(saw_barr);
+        EXPECT_TRUE(saw_inline);
+        const sv::sema::ConstValue* check_ib = root.FindParam("CHECK_IB");
+        EXPECT_TRUE(check_ib != nullptr);
+        if (check_ib != nullptr) {
+          const auto* lv = std::get_if<sv::Logic4>(check_ib);
+          EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{3u});
+        }
+      }
+    }
+  }
+
+  // 5. Item 6: `AstSolveOrder` preserves parsed AST expressions (`before_exprs` / `after_exprs`).
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+class solve_expr_cls;
+  rand bit [7:0] arr[4];
+  rand bit [7:0] other[4];
+  rand bit [7:0] mat[2][3];
+  rand bit [15:0] vec;
+  rand bit [7:0] q[$];
+  constraint c {
+    foreach (arr[j]) {
+      solve arr[j] before other[j];
+    }
+    solve mat[1, 2] before vec[7:4], vec[0+:4], q.size();
+  }
+endclass
+)sv";
+    const sv::syntax::FeatureFlags flags{.enable_crv = true};
+    auto cu = sv::syntax::ParseSourceString(sm, "solve_exprs.sv", src, {}, flags, &diags);
+    EXPECT_TRUE(cu.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (cu.has_value()) {
+      const sv::syntax::ClassDecl* cls = nullptr;
+      for (const auto& item : cu->unit_items) {
+        if (const auto* c = std::get_if<sv::syntax::ClassDecl>(&item.node);
+            c != nullptr && c->name == "solve_expr_cls") {
+          cls = c;
+          break;
+        }
+      }
+      EXPECT_TRUE(cls != nullptr && cls->constraints.size() == 1u);
+      if (cls != nullptr && cls->constraints.size() == 1u) {
+        const auto& citems = cls->constraints[0].items;
+        EXPECT_TRUE(citems.size() == 2u);
+        if (citems.size() == 2u) {
+          const auto* fe = std::get_if<sv::syntax::AstForeachConstraint>(&citems[0].node);
+          EXPECT_TRUE(fe != nullptr && fe->body.size() == 1u);
+          if (fe != nullptr && fe->body.size() == 1u) {
+            const auto* so = std::get_if<sv::syntax::AstSolveOrder>(&fe->body[0].node);
+            EXPECT_TRUE(so != nullptr && so->before.size() == 1u && so->after.size() == 1u &&
+                        so->before_exprs.size() == 1u && so->after_exprs.size() == 1u);
+            if (so != nullptr && so->before_exprs.size() == 1u && so->after_exprs.size() == 1u) {
+              EXPECT_TRUE(so->before_exprs[0] != nullptr);
+              EXPECT_TRUE(so->after_exprs[0] != nullptr);
+              const auto* b_idx = std::get_if<sv::syntax::IndexExpr>(&so->before_exprs[0]->node);
+              const auto* a_idx = std::get_if<sv::syntax::IndexExpr>(&so->after_exprs[0]->node);
+              EXPECT_TRUE(b_idx != nullptr && b_idx->base != nullptr && b_idx->index != nullptr);
+              EXPECT_TRUE(a_idx != nullptr && a_idx->base != nullptr && a_idx->index != nullptr);
+              if (b_idx != nullptr && b_idx->base != nullptr && b_idx->index != nullptr) {
+                const auto* bb = std::get_if<sv::syntax::IdentExpr>(&b_idx->base->node);
+                const auto* bi = std::get_if<sv::syntax::IdentExpr>(&b_idx->index->node);
+                EXPECT_TRUE(bb != nullptr && bb->name == "arr");
+                EXPECT_TRUE(bi != nullptr && bi->name == "j");
+              }
+              if (a_idx != nullptr && a_idx->base != nullptr && a_idx->index != nullptr) {
+                const auto* ab = std::get_if<sv::syntax::IdentExpr>(&a_idx->base->node);
+                const auto* ai = std::get_if<sv::syntax::IdentExpr>(&a_idx->index->node);
+                EXPECT_TRUE(ab != nullptr && ab->name == "other");
+                EXPECT_TRUE(ai != nullptr && ai->name == "j");
+              }
+            }
+          }
+
+          const auto* so2 = std::get_if<sv::syntax::AstSolveOrder>(&citems[1].node);
+          EXPECT_TRUE(so2 != nullptr && so2->before_exprs.size() == 1u &&
+                      so2->after_exprs.size() == 3u);
+          if (so2 != nullptr && so2->before_exprs.size() == 1u && so2->after_exprs.size() == 3u) {
+            const auto* outer_ix = std::get_if<sv::syntax::IndexExpr>(&so2->before_exprs[0]->node);
+            EXPECT_TRUE(outer_ix != nullptr && outer_ix->base != nullptr &&
+                        std::holds_alternative<sv::syntax::IndexExpr>(outer_ix->base->node));
+            const auto* sl0 = std::get_if<sv::syntax::SliceExpr>(&so2->after_exprs[0]->node);
+            EXPECT_TRUE(sl0 != nullptr && sl0->kind == sv::syntax::SliceKind::kConstRange);
+            const auto* sl1 = std::get_if<sv::syntax::SliceExpr>(&so2->after_exprs[1]->node);
+            EXPECT_TRUE(sl1 != nullptr && sl1->kind == sv::syntax::SliceKind::kIndexedPlus);
+            const auto* call2 = std::get_if<sv::syntax::CallExpr>(&so2->after_exprs[2]->node);
+            EXPECT_TRUE(call2 != nullptr && call2->callee != nullptr);
+            if (call2 != nullptr && call2->callee != nullptr) {
+              const auto* mem = std::get_if<sv::syntax::MemberExpr>(&call2->callee->node);
+              EXPECT_TRUE(mem != nullptr && mem->member == "size");
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2056,6 +2489,7 @@ int main() {
   TestNestedIsolatedAndPkgImportClassSpecializationDiscovery();
   TestStructWideClassParamsAndRealPatternCoercion();
   TestWave2BHotPathCorrectness();
+  TestBindEnumNestedPkgCollisionAndSolveExprs();
   if (g_failures != 0) {
     std::fprintf(stderr, "hardening_regression_test: %d failure(s)\n", g_failures);
     return 1;

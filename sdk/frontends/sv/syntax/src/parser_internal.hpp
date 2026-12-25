@@ -299,7 +299,7 @@ class Parser {
   Status ParseOptionalOverrideSpecifiers(OverrideSpecifiers& out);
   Status ParseAliasDecl(std::vector<ModuleItem>& items);
   Status ParsePackageExportDecl(std::vector<ModuleItem>& items);
-  Result<std::string> ParseSolveVarRef();
+  Result<std::pair<std::string, ExprPtr>> ParseSolveVarRef();
   Result<SvaPropertyExpr> ParseSvaPropertyExpr();
   Status ParseSvaNamedDecl(std::vector<ModuleItem>& items);
   Status ParseConcurrentAssertDecl(std::vector<ModuleItem>& items, std::string label);

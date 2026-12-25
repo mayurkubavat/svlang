@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "sv/base/diagnostic.hpp"
+#include "sv/base/waiver.hpp"
 #include "sv/db/svdb.hpp"
 #include "sv/ir_power/upf.hpp"
 #include "sv/ir_rdl/rdl.hpp"
@@ -50,6 +52,16 @@ void PrintUsage() {
       "  --skip-initial-checks  Skip immediate asserts in `initial` blocks\n"
       "  --isunknown-is-false   Lower `$isunknown(x)` to 1'b0 in 2-state mode\n"
       "  --diag-format=human|json|sarif\n"
+      "  --list-diagnostics     Print full diagnostic catalog (human or --diag-format=json)\n"
+      "  -W<target>             Enable warning target\n"
+      "  -Wno-<target>          Suppress warning target\n"
+      "  -Werror[=<target>]     Promote warnings (or target) to errors\n"
+      "  -Wno-error[=<target>]  Do not promote warnings (or target) to errors\n"
+      "  -Wwarn=<target>        Demote relaxable error target to warning\n"
+      "  -relax_svbind          Alias for -Wwarn=bind-unmatched-wildcard\n"
+      "  --strict-ieee          Forbid demoting or waiving relaxable IEEE errors\n"
+      "  --waivers <file.toml>  Load Layer 2 TOML waiver rules\n"
+      "  --waiver-report        Print waiver utilization report to stderr\n"
       "  --trivia               Verify lossless trivia round-trip (for `lex`)\n",
       stderr);
 }
@@ -76,6 +88,28 @@ int main(int argc, char** argv) {
   const std::string_view subcmd = argv[1];
   if (subcmd == "--help" || subcmd == "-h") {
     PrintUsage();
+    return 0;
+  }
+  if (subcmd == "--list-diagnostics") {
+    sv::DiagnosticFormat catalog_fmt = sv::DiagnosticFormat::kHuman;
+    for (int i = 2; i < argc; ++i) {
+      const std::string_view arg = argv[i];
+      if (arg.starts_with("--diag-format=")) {
+        const auto parsed = sv::ParseDiagnosticFormat(arg.substr(14));
+        if (!parsed.has_value()) {
+          std::fprintf(stderr, "svlang-cpp: invalid --diag-format value\n");
+          return static_cast<int>(sv::ExitCode::kUsage);
+        }
+        catalog_fmt = *parsed;
+      } else {
+        std::fprintf(stderr, "svlang-cpp: unknown option '%s'\n", argv[i]);
+        return static_cast<int>(sv::ExitCode::kUsage);
+      }
+    }
+    const std::string out = (catalog_fmt == sv::DiagnosticFormat::kJson)
+                                ? sv::FormatDiagnosticCatalogJson() + "\n"
+                                : sv::FormatDiagnosticCatalogHuman();
+    std::fwrite(out.data(), 1, out.size(), stdout);
     return 0;
   }
   if (subcmd != "check" && subcmd != "hier" && subcmd != "lex" && subcmd != "netlist" &&
@@ -120,6 +154,10 @@ int main(int argc, char** argv) {
   bool lint_json = false;
   std::string lint_json_out;
   sv::DiagnosticFormat diag_fmt = sv::DiagnosticFormat::kHuman;
+  bool list_diagnostics = false;
+  bool waiver_report = false;
+  std::vector<std::string> warning_flags;
+  std::vector<std::filesystem::path> waiver_files;
   bool verify_trivia = false;
   bool do_netlist = (subcmd == "netlist" || subcmd == "btor2" || subcmd == "aiger" ||
                      subcmd == "yosys" || subcmd == "kdb-save" || subcmd == "formal-bundle");
@@ -212,6 +250,24 @@ int main(int argc, char** argv) {
         std::fprintf(stdout, "%s\n", rid.c_str());
       }
       return 0;
+    } else if (arg == "--list-diagnostics") {
+      list_diagnostics = true;
+    } else if (arg == "--strict-ieee") {
+      warning_flags.emplace_back("--strict-ieee");
+    } else if (arg == "-relax_svbind" || arg == "--relax_svbind" || arg == "--relax-svbind") {
+      warning_flags.emplace_back("-Wwarn=bind-unmatched-wildcard");
+    } else if (arg == "--waivers") {
+      if (i + 1 >= argc) {
+        std::fputs("svlang-cpp: '--waivers' requires a file path argument\n", stderr);
+        return static_cast<int>(sv::ExitCode::kUsage);
+      }
+      waiver_files.emplace_back(argv[++i]);
+    } else if (arg.starts_with("--waivers=") && arg.size() > 10) {
+      waiver_files.emplace_back(std::string(arg.substr(10)));
+    } else if (arg == "--waiver-report") {
+      waiver_report = true;
+    } else if (arg.starts_with("-W") && arg.size() > 2) {
+      warning_flags.emplace_back(arg);
     } else if (arg == "--trivia") {
       verify_trivia = true;
     } else if (arg.starts_with("--diag-format=")) {
@@ -227,6 +283,14 @@ int main(int argc, char** argv) {
     } else {
       files.emplace_back(argv[i]);
     }
+  }
+
+  if (list_diagnostics) {
+    const std::string out = (diag_fmt == sv::DiagnosticFormat::kJson)
+                                ? sv::FormatDiagnosticCatalogJson() + "\n"
+                                : sv::FormatDiagnosticCatalogHuman();
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    return 0;
   }
 
   if (subcmd == "lint") {
@@ -466,9 +530,49 @@ int main(int argc, char** argv) {
   }
 
   sv::DiagnosticBag diags;
+  diags.SetSourceLookup(sources.MakeSourceLookup());
+  for (const std::string& wf : warning_flags) {
+    if (!diags.ApplyWarningFlag(wf)) {
+      std::fprintf(stderr, "svlang-cpp: invalid diagnostic flag '%s'\n", wf.c_str());
+      return static_cast<int>(sv::ExitCode::kUsage);
+    }
+  }
+  if (!waiver_files.empty()) {
+    sv::WaiverSet merged_waivers;
+    for (const auto& wp : waiver_files) {
+      auto loaded = sv::LoadWaiverFile(wp);
+      if (!loaded.has_value()) {
+        std::fprintf(stderr, "svlang-cpp: %s\n", loaded.error().Format().c_str());
+        return static_cast<int>(loaded.error().CliExitCode());
+      }
+      merged_waivers.AppendFrom(*loaded);
+    }
+    diags.SetWaiverSet(std::make_shared<const sv::WaiverSet>(std::move(merged_waivers)));
+  }
+  sv::InlineWaiverTable inline_waiver_acc;
+  size_t scanned_source_files = 0;
+  auto scan_new_source_files = [&]() {
+    const auto& all_files = sources.Files();
+    bool added = false;
+    while (scanned_source_files < all_files.size()) {
+      const auto& sf = all_files[scanned_source_files++];
+      const size_t before = inline_waiver_acc.Size();
+      sv::ScanInlineWaivers(sf.path, sf.content, inline_waiver_acc);
+      if (inline_waiver_acc.Size() > before) {
+        added = true;
+      }
+    }
+    if (added) {
+      diags.SetInlineWaivers(std::make_shared<const sv::InlineWaiverTable>(inline_waiver_acc));
+    }
+  };
+  scan_new_source_files();
   pp_opts.diagnostics = &diags;
   sv::syntax::Preprocessor pp(sources, pp_opts);
   auto pp_out = pp.PreprocessFiles(file_ids);
+  // Scan any `` `include ``d header files loaded during preprocessing so inline pragmas
+  // inside `.svh` headers apply to parsing, elaboration, and netlist lowering.
+  scan_new_source_files();
   sv::syntax::FeatureFlags flags{.enable_crv = true, .enable_coverage = true};
 
   std::optional<sv::syntax::CompilationUnit> parsed_unit;
@@ -514,6 +618,13 @@ int main(int argc, char** argv) {
   } else if (!diags.Empty()) {
     const std::string out = sv::RenderHuman(diags, lookup, false);
     std::fwrite(out.data(), 1, out.size(), stderr);
+  }
+  if (waiver_report && diags.GetWaiverSet() != nullptr) {
+    const std::string report =
+        (diag_fmt == sv::DiagnosticFormat::kJson)
+            ? sv::FormatWaiverReportJson(*diags.GetWaiverSet(), diags.WaiverHitCounts()) + "\n"
+            : sv::FormatWaiverReportHuman(*diags.GetWaiverSet(), diags.WaiverHitCounts());
+    std::fwrite(report.data(), 1, report.size(), stderr);
   }
 
   if (diags.HasErrors()) {

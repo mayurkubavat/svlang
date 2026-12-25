@@ -191,6 +191,8 @@ struct SubstEnv {
   std::unordered_map<std::string, AggregateConstValue> agg_params;
   std::unordered_map<std::string, ResolvedType> param_types;
   std::vector<const ElabScopeEnv*> imported_pkgs;
+  std::vector<std::string> wildcard_imported_pkg_names;
+  std::unordered_map<std::string, std::string> explicit_imported_sym_pkgs;
 };
 
 class SpecDiscoverer {
@@ -211,6 +213,14 @@ class SpecDiscoverer {
   void Run() {
     // 1. Index every ModuleDecl/InterfaceDecl and ClassDecl (+ nested classes & out-of-block
     //    methods) across packages, $unit, isolated `-sfcu` compilation units, and modules.
+    known_pkg_names_.insert("std");
+    known_pkg_names_.insert("UPF");
+    for (const auto& [pname, _] : pkg_envs_) {
+      known_pkg_names_.insert(pname);
+    }
+    for (const PackageDecl& pkg : unit_.packages) {
+      known_pkg_names_.insert(pkg.name);
+    }
     for (const ModuleDecl& mod : unit_.modules) {
       modules_.emplace(mod.name, &mod);
     }
@@ -221,20 +231,22 @@ class SpecDiscoverer {
       } else if (const auto pit = pkg_envs_.find(pkg.name); pit != pkg_envs_.end()) {
         penv = &pit->second;
       }
-      std::vector<const ElabScopeEnv*> pkg_imports = CollectWildcardImports(pkg.items);
-      IndexClassesAndOobMethods(pkg.items, penv, pkg_imports, /*is_module_scope=*/false);
+      auto [pkg_imports, pkg_wildcard_names, pkg_explicit_imports] = CollectScopeImports(pkg.items);
+      IndexClassesAndOobMethods(pkg.items, pkg.name, penv, pkg_imports, pkg_wildcard_names,
+                                pkg_explicit_imports, /*is_module_scope=*/false);
     }
-    IndexClassesAndOobMethods(unit_.unit_items, nullptr, {}, /*is_module_scope=*/false);
+    IndexClassesAndOobMethods(unit_.unit_items, "", nullptr, {}, {}, {}, /*is_module_scope=*/false);
     for (size_t idx = 0; idx < unit_.isolated_unit_items.size(); ++idx) {
       const ElabScopeEnv* iso_env =
           (idx < isolated_unit_scopes_.size()) ? &isolated_unit_scopes_[idx] : nullptr;
-      std::vector<const ElabScopeEnv*> iso_imports =
-          CollectWildcardImports(unit_.isolated_unit_items[idx]);
-      IndexClassesAndOobMethods(unit_.isolated_unit_items[idx], iso_env, iso_imports,
+      auto [iso_imports, iso_wildcard_names, iso_explicit_imports] =
+          CollectScopeImports(unit_.isolated_unit_items[idx]);
+      IndexClassesAndOobMethods(unit_.isolated_unit_items[idx], "", iso_env, iso_imports,
+                                iso_wildcard_names, iso_explicit_imports,
                                 /*is_module_scope=*/false);
     }
     for (const ModuleDecl& mod : unit_.modules) {
-      IndexClassesAndOobMethods(mod.items, nullptr, {}, /*is_module_scope=*/true);
+      IndexClassesAndOobMethods(mod.items, "", nullptr, {}, {}, {}, /*is_module_scope=*/true);
     }
 
     // Seed worklist with any specializations already recorded during module elaboration.
@@ -247,43 +259,69 @@ class SpecDiscoverer {
     //    (Module-local classes are scanned inside `ScanModuleItems` with module params in scope.)
     const SubstEnv empty_env;
     std::unordered_set<const ClassDecl*> scanned_nonparam;
-    for (const auto& [cname, cls] : classes_) {
-      (void)cname;
-      if (cls->params.empty() && !module_local_classes_.contains(cls) &&
+    for (const ClassDecl* cls : all_indexed_classes_) {
+      if (cls != nullptr && cls->params.empty() && !module_local_classes_.contains(cls) &&
           scanned_nonparam.insert(cls).second) {
-        ScanClassBody(*cls, empty_env);
+        const ElabScopeEnv* prev_pkg = active_pkg_env_;
+        std::string prev_pkg_name = active_pkg_name_;
+        if (const auto pit = class_pkg_envs_.find(cls); pit != class_pkg_envs_.end()) {
+          active_pkg_env_ = pit->second;
+        }
+        if (const auto pnit = class_pkg_names_.find(cls); pnit != class_pkg_names_.end()) {
+          active_pkg_name_ = pnit->second;
+        } else {
+          active_pkg_name_.clear();
+        }
+        if (enclosing_class_.contains(cls)) {
+          SubstEnv init_env = empty_env;
+          SeedEnclosingClassEnv(*cls, init_env);
+          ScanClassBody(*cls, init_env);
+        } else {
+          ScanClassBody(*cls, empty_env);
+        }
+        active_pkg_env_ = prev_pkg;
+        active_pkg_name_ = std::move(prev_pkg_name);
       }
     }
     for (const PackageDecl& pkg : unit_.packages) {
       const ElabScopeEnv* prev_pkg = active_pkg_env_;
+      std::string prev_pkg_name = active_pkg_name_;
       if (const auto iit = pkg_internal_envs_.find(pkg.name); iit != pkg_internal_envs_.end()) {
         active_pkg_env_ = &iit->second;
       } else if (const auto pit = pkg_envs_.find(pkg.name); pit != pkg_envs_.end()) {
         active_pkg_env_ = &pit->second;
       }
+      active_pkg_name_ = pkg.name;
       ScanModuleItems(pkg.items, empty_env);
       active_pkg_env_ = prev_pkg;
+      active_pkg_name_ = std::move(prev_pkg_name);
     }
     ScanModuleItems(unit_.unit_items, empty_env);
     for (size_t idx = 0; idx < unit_.isolated_unit_items.size(); ++idx) {
       const ElabScopeEnv* prev_pkg = active_pkg_env_;
+      std::string prev_pkg_name = active_pkg_name_;
       if (idx < isolated_unit_scopes_.size()) {
         active_pkg_env_ = &isolated_unit_scopes_[idx];
       }
+      active_pkg_name_.clear();
       ScanModuleItems(unit_.isolated_unit_items[idx], empty_env);
       active_pkg_env_ = prev_pkg;
+      active_pkg_name_ = std::move(prev_pkg_name);
     }
     for (const ModuleDecl& mod : unit_.modules) {
       const ElabScopeEnv* prev_pkg = active_pkg_env_;
+      std::string prev_pkg_name = active_pkg_name_;
       if (mod.compilation_unit_id > 0u && mod.compilation_unit_id <= isolated_unit_scopes_.size()) {
         active_pkg_env_ = &isolated_unit_scopes_[mod.compilation_unit_id - 1u];
       }
+      active_pkg_name_.clear();
       SubstEnv mod_env = empty_env;
       for (const ParamDecl& p : mod.params) {
         BindParamToSubstEnv(p, mod_env);
       }
       ScanModuleItems(mod.items, mod_env);
       active_pkg_env_ = prev_pkg;
+      active_pkg_name_ = std::move(prev_pkg_name);
     }
 
     // 3. Fixed-point expansion of discovered specializations (large budget for UVM 1800.2-2020
@@ -303,54 +341,117 @@ class SpecDiscoverer {
       ++expanded;
       const ClassDecl& cls = *cit->second;
       const ElabScopeEnv* prev_pkg = active_pkg_env_;
+      std::string prev_pkg_name = active_pkg_name_;
       if (const auto pit = class_pkg_envs_.find(&cls); pit != class_pkg_envs_.end()) {
         active_pkg_env_ = pit->second;
+      }
+      if (const auto pnit = class_pkg_names_.find(&cls); pnit != class_pkg_names_.end()) {
+        active_pkg_name_ = pnit->second;
+      } else {
+        active_pkg_name_.clear();
       }
       const SubstEnv senv = BuildSubstEnv(cls, sit->second);
       ScanClassBody(cls, senv);
       active_pkg_env_ = prev_pkg;
+      active_pkg_name_ = std::move(prev_pkg_name);
     }
   }
 
  private:
-  std::vector<const ElabScopeEnv*> CollectWildcardImports(
-      const std::vector<ModuleItem>& items) const {
-    std::vector<const ElabScopeEnv*> out;
+  struct CollectedImports {
+    std::vector<const ElabScopeEnv*> envs;
+    std::vector<std::string> wildcard_pkg_names;
+    std::unordered_map<std::string, std::string> explicit_sym_pkgs;
+  };
+
+  CollectedImports CollectScopeImports(const std::vector<ModuleItem>& items) const {
+    CollectedImports out;
     for (const ModuleItem& item : items) {
       if (const auto* imp = std::get_if<ImportDecl>(&item.node); imp != nullptr) {
         if (imp->symbol_name == "*") {
           if (const auto pit = pkg_envs_.find(imp->package_name); pit != pkg_envs_.end()) {
-            out.push_back(&pit->second);
+            out.envs.push_back(&pit->second);
           }
+          out.wildcard_pkg_names.push_back(imp->package_name);
+        } else {
+          out.explicit_sym_pkgs.insert_or_assign(imp->symbol_name, imp->package_name);
         }
       }
     }
     return out;
   }
 
-  void IndexClassDeclRec(const ClassDecl& cls, std::string_view prefix,
-                         const ElabScopeEnv* owner_pkg_env,
-                         const std::vector<const ElabScopeEnv*>& owner_pkg_imports,
-                         bool is_module_scope,
-                         std::unordered_map<std::string, const ClassDecl*>& local_classes,
-                         std::unordered_set<std::string>& local_top_level, uint32_t depth = 0u) {
+  void RegisterClassKey(const std::string& local_key, std::string_view pkg_name,
+                        const ClassDecl& cls, bool is_bare_nested_alias) {
+    const std::string owner_key = pkg_name.empty() ? std::string("$unit") : std::string(pkg_name);
+    const std::string pkg_bucket(pkg_name);
+    auto& pmap = pkg_classes_[pkg_bucket];
+    auto& ptop = pkg_top_level_classes_[pkg_bucket];
+    if (!is_bare_nested_alias) {
+      ptop.insert(local_key);
+      pmap.insert_or_assign(local_key, &cls);
+    } else if (!ptop.contains(local_key)) {
+      pmap.try_emplace(local_key, &cls);
+    }
+    const std::string qual_key = owner_key + "::" + local_key;
+    if (!is_bare_nested_alias) {
+      classes_.insert_or_assign(qual_key, &cls);
+    } else {
+      classes_.try_emplace(qual_key, &cls);
+    }
+
+    if (const auto oit = bare_class_owners_.find(local_key); oit != bare_class_owners_.end()) {
+      if (oit->second != owner_key) {
+        colliding_class_names_.insert(local_key);
+        classes_.erase(local_key);
+      } else if (!colliding_class_names_.contains(local_key)) {
+        if (!is_bare_nested_alias) {
+          classes_.insert_or_assign(local_key, &cls);
+        } else if (!top_level_classes_.contains(local_key)) {
+          classes_.try_emplace(local_key, &cls);
+        }
+      }
+    } else {
+      bare_class_owners_.emplace(local_key, owner_key);
+      if (!colliding_class_names_.contains(local_key)) {
+        if (!is_bare_nested_alias) {
+          classes_.insert_or_assign(local_key, &cls);
+        } else if (!top_level_classes_.contains(local_key)) {
+          classes_.try_emplace(local_key, &cls);
+        }
+      }
+    }
+    if (!is_bare_nested_alias) {
+      top_level_classes_.insert(local_key);
+    }
+  }
+
+  void IndexClassDeclRec(
+      const ClassDecl& cls, std::string_view pkg_name, std::string_view prefix,
+      const ElabScopeEnv* owner_pkg_env, const std::vector<const ElabScopeEnv*>& owner_pkg_imports,
+      const std::vector<std::string>& owner_pkg_wildcard_names,
+      const std::unordered_map<std::string, std::string>& owner_pkg_explicit_imports,
+      bool is_module_scope, std::unordered_map<std::string, const ClassDecl*>& local_classes,
+      std::unordered_set<std::string>& local_top_level, uint32_t depth = 0u) {
     if (depth > kMaxNestedClassDepth) {
       return;
     }
+    all_indexed_classes_.push_back(&cls);
     std::string qual;
     if (prefix.empty()) {
-      if (top_level_classes_.insert(cls.name).second) {
-        classes_.insert_or_assign(cls.name, &cls);
-      }
+      RegisterClassKey(cls.name, pkg_name, cls, /*is_bare_nested_alias=*/false);
       if (local_top_level.insert(cls.name).second) {
         local_classes.insert_or_assign(cls.name, &cls);
       }
     } else {
       qual = std::string(prefix) + "::" + cls.name;
-      classes_.emplace(qual, &cls);
-      classes_.try_emplace(cls.name, &cls);
+      RegisterClassKey(qual, pkg_name, cls, /*is_bare_nested_alias=*/false);
+      RegisterClassKey(cls.name, pkg_name, cls, /*is_bare_nested_alias=*/true);
       local_classes.emplace(qual, &cls);
       local_classes.try_emplace(cls.name, &cls);
+    }
+    if (!pkg_name.empty()) {
+      class_pkg_names_.insert_or_assign(&cls, std::string(pkg_name));
     }
     if (owner_pkg_env != nullptr) {
       class_pkg_envs_.emplace(&cls, owner_pkg_env);
@@ -358,25 +459,36 @@ class SpecDiscoverer {
     if (!owner_pkg_imports.empty()) {
       class_pkg_imports_.emplace(&cls, owner_pkg_imports);
     }
+    if (!owner_pkg_wildcard_names.empty()) {
+      class_pkg_wildcard_names_.emplace(&cls, owner_pkg_wildcard_names);
+    }
+    if (!owner_pkg_explicit_imports.empty()) {
+      class_pkg_explicit_imports_.emplace(&cls, owner_pkg_explicit_imports);
+    }
     if (is_module_scope) {
       module_local_classes_.insert(&cls);
     }
     const std::string_view next_prefix = prefix.empty() ? std::string_view(cls.name) : qual;
     for (const ClassDecl& nested : cls.nested_classes) {
-      IndexClassDeclRec(nested, next_prefix, owner_pkg_env, owner_pkg_imports, is_module_scope,
+      enclosing_class_.insert_or_assign(&nested, &cls);
+      IndexClassDeclRec(nested, pkg_name, next_prefix, owner_pkg_env, owner_pkg_imports,
+                        owner_pkg_wildcard_names, owner_pkg_explicit_imports, is_module_scope,
                         local_classes, local_top_level, depth + 1u);
     }
   }
 
-  void IndexClassesAndOobMethods(const std::vector<ModuleItem>& items,
-                                 const ElabScopeEnv* owner_pkg_env,
-                                 const std::vector<const ElabScopeEnv*>& owner_pkg_imports,
-                                 bool is_module_scope) {
+  void IndexClassesAndOobMethods(
+      const std::vector<ModuleItem>& items, std::string_view pkg_name,
+      const ElabScopeEnv* owner_pkg_env, const std::vector<const ElabScopeEnv*>& owner_pkg_imports,
+      const std::vector<std::string>& owner_pkg_wildcard_names,
+      const std::unordered_map<std::string, std::string>& owner_pkg_explicit_imports,
+      bool is_module_scope) {
     std::unordered_map<std::string, const ClassDecl*> local_classes;
     std::unordered_set<std::string> local_top_level;
     for (const ModuleItem& item : items) {
       if (const auto* cls = std::get_if<ClassDecl>(&item.node); cls != nullptr) {
-        IndexClassDeclRec(*cls, "", owner_pkg_env, owner_pkg_imports, is_module_scope,
+        IndexClassDeclRec(*cls, pkg_name, "", owner_pkg_env, owner_pkg_imports,
+                          owner_pkg_wildcard_names, owner_pkg_explicit_imports, is_module_scope,
                           local_classes, local_top_level, 0u);
       }
     }
@@ -393,12 +505,15 @@ class SpecDiscoverer {
           }
         }
       } else if (const auto* gif = std::get_if<GenerateIfDecl>(&item.node); gif != nullptr) {
-        IndexClassesAndOobMethods(gif->then_items, owner_pkg_env, owner_pkg_imports,
+        IndexClassesAndOobMethods(gif->then_items, pkg_name, owner_pkg_env, owner_pkg_imports,
+                                  owner_pkg_wildcard_names, owner_pkg_explicit_imports,
                                   is_module_scope);
-        IndexClassesAndOobMethods(gif->else_items, owner_pkg_env, owner_pkg_imports,
+        IndexClassesAndOobMethods(gif->else_items, pkg_name, owner_pkg_env, owner_pkg_imports,
+                                  owner_pkg_wildcard_names, owner_pkg_explicit_imports,
                                   is_module_scope);
       } else if (const auto* gfor = std::get_if<GenerateForDecl>(&item.node); gfor != nullptr) {
-        IndexClassesAndOobMethods(gfor->body_items, owner_pkg_env, owner_pkg_imports,
+        IndexClassesAndOobMethods(gfor->body_items, pkg_name, owner_pkg_env, owner_pkg_imports,
+                                  owner_pkg_wildcard_names, owner_pkg_explicit_imports,
                                   is_module_scope);
       }
     }
@@ -550,15 +665,16 @@ class SpecDiscoverer {
     return EvalElabAggregateConst(e, full_env, pkg_envs_, target_rt, target_dims);
   }
 
-  void BindParamToSubstEnv(const ParamDecl& pd, SubstEnv& local_env) {
+  bool BindParamToSubstEnv(const ParamDecl& pd, SubstEnv& local_env) {
     if (pd.is_type_param) {
       if (pd.has_default_type) {
         local_env.type_params.insert_or_assign(pd.name, ResolveSimpleType(pd.type, local_env));
+        return true;
       }
-      return;
+      return false;
     }
     if (pd.default_value == nullptr) {
-      return;
+      return false;
     }
     const bool has_explicit_type = HasExplicitParamType(pd.type);
     ResolvedType prt = ResolveSimpleType(pd.type, local_env);
@@ -581,50 +697,320 @@ class SpecDiscoverer {
           agg.has_value()) {
         local_env.agg_params.insert_or_assign(pd.name, std::move(*agg));
         local_env.param_types.insert_or_assign(pd.name, std::move(prt));
+        return true;
       }
-      return;
+      return false;
     }
     if (const auto* sl = std::get_if<StringLiteralExpr>(&pd.default_value->node); sl != nullptr) {
       local_env.str_params.insert_or_assign(pd.name, sl->value);
-      return;
+      return true;
     }
     if (!has_explicit_type) {
       if (auto agg = EvalAggregateVal(*pd.default_value, local_env, nullptr, nullptr);
           agg.has_value() && !agg->IsScalar()) {
         local_env.agg_params.insert_or_assign(pd.name, std::move(*agg));
-        return;
+        return true;
       }
     }
     if (auto cv = EvalConstVal(*pd.default_value, local_env, has_explicit_type ? &prt : nullptr);
         cv.has_value()) {
       if (const auto* sv = std::get_if<std::string>(&(*cv)); sv != nullptr) {
         local_env.str_params.insert_or_assign(pd.name, *sv);
-      } else if (const auto* lv = std::get_if<Logic4>(&(*cv)); lv != nullptr) {
+        return true;
+      }
+      if (const auto* lv = std::get_if<Logic4>(&(*cv)); lv != nullptr) {
         local_env.val_params.insert_or_assign(pd.name, *lv);
         if (has_explicit_type) {
           local_env.param_types.insert_or_assign(pd.name, std::move(prt));
         }
+        return true;
       }
     }
+    return false;
+  }
+
+  void BindEnumMembersToSubstEnv(const DataType& dt, SubstEnv& local_env) {
+    if (dt.kind != BaseTypeKind::kEnum) {
+      return;
+    }
+    uint32_t width = 32u;
+    bool is_signed = true;
+    if (dt.enum_base != nullptr) {
+      const ResolvedType brt = ResolveSimpleType(*dt.enum_base, local_env);
+      width = (brt.width > 0u) ? brt.width : 32u;
+      is_signed = brt.is_signed;
+    }
+    int64_t next_val = 0;
+    for (const EnumMemberDecl& em : dt.enum_members) {
+      std::vector<std::string> names;
+      if (em.range_start != nullptr) {
+        auto first_n = EvalConstI64(*em.range_start, local_env);
+        if (!first_n.has_value()) {
+          continue;
+        }
+        int64_t lo = 0;
+        int64_t hi = 0;
+        if (em.range_end != nullptr) {
+          auto hi_res = EvalConstI64(*em.range_end, local_env);
+          if (!hi_res.has_value()) {
+            continue;
+          }
+          lo = *first_n;
+          hi = *hi_res;
+        } else {
+          if (*first_n <= 0) {
+            continue;
+          }
+          lo = 0;
+          hi = *first_n - 1;
+        }
+        const int64_t span = (lo <= hi) ? (hi - lo) : (lo - hi);
+        if (span > 65536) {
+          continue;
+        }
+        const int64_t step = (lo <= hi) ? 1 : -1;
+        names.reserve(static_cast<size_t>(span + 1));
+        for (int64_t k = lo;; k += step) {
+          names.push_back(em.name + std::to_string(k));
+          if (k == hi) {
+            break;
+          }
+        }
+      } else {
+        names.push_back(em.name);
+      }
+
+      int64_t cur_val = next_val;
+      std::optional<Logic4> explicit_lv;
+      if (em.value != nullptr) {
+        if (auto cv = EvalConstVal(*em.value, local_env); cv.has_value()) {
+          if (const auto* lv = std::get_if<Logic4>(&(*cv)); lv != nullptr) {
+            explicit_lv = lv->Resize(width, lv->IsSigned()).Resize(width, is_signed);
+            if (const auto u = lv->Resize(64u, lv->IsSigned()).ToU64(); u.has_value()) {
+              cur_val = static_cast<int64_t>(*u);
+            }
+          }
+        }
+      }
+      for (size_t i = 0; i < names.size(); ++i) {
+        Logic4 elem_lv = (i == 0u && explicit_lv.has_value())
+                             ? *explicit_lv
+                             : Logic4::FromI64(width, cur_val, is_signed);
+        local_env.val_params.insert_or_assign(names[i], std::move(elem_lv));
+        ++cur_val;
+      }
+      next_val = cur_val;
+    }
+  }
+
+  void BindClassLocalMembers(const ClassDecl& cls, SubstEnv& local_env) {
+    std::vector<const ParamDecl*> unresolved_local_params;
+    for (const ParamDecl& lp : cls.local_params) {
+      if (!BindParamToSubstEnv(lp, local_env)) {
+        unresolved_local_params.push_back(&lp);
+      }
+    }
+    for (const TypedefDecl& td : cls.typedefs) {
+      ResolvedType trt = ResolveSimpleType(td.type, local_env);
+      if (td.type.kind == BaseTypeKind::kEnum) {
+        BindEnumMembersToSubstEnv(td.type, local_env);
+      }
+      local_env.type_params.insert_or_assign(td.name, std::move(trt));
+    }
+    for (const VarDecl& f : cls.fields) {
+      if (f.type.kind == BaseTypeKind::kEnum) {
+        BindEnumMembersToSubstEnv(f.type, local_env);
+      }
+    }
+    // Second pass for `localparam`s that reference enum literals declared in `typedefs`/`fields`.
+    for (const ParamDecl* lp : unresolved_local_params) {
+      (void)BindParamToSubstEnv(*lp, local_env);
+    }
+  }
+
+  void MergeClassImportsIntoEnv(const ClassDecl& cls, SubstEnv& senv) const {
+    if (const auto imp_it = class_pkg_imports_.find(&cls); imp_it != class_pkg_imports_.end()) {
+      for (const ElabScopeEnv* p : imp_it->second) {
+        if (std::ranges::find(senv.imported_pkgs, p) == senv.imported_pkgs.end()) {
+          senv.imported_pkgs.push_back(p);
+        }
+      }
+    }
+    if (const auto wn_it = class_pkg_wildcard_names_.find(&cls);
+        wn_it != class_pkg_wildcard_names_.end()) {
+      for (const std::string& pn : wn_it->second) {
+        if (std::ranges::find(senv.wildcard_imported_pkg_names, pn) ==
+            senv.wildcard_imported_pkg_names.end()) {
+          senv.wildcard_imported_pkg_names.push_back(pn);
+        }
+      }
+    }
+    if (const auto ei_it = class_pkg_explicit_imports_.find(&cls);
+        ei_it != class_pkg_explicit_imports_.end()) {
+      for (const auto& [sym, pn] : ei_it->second) {
+        senv.explicit_imported_sym_pkgs.try_emplace(sym, pn);
+      }
+    }
+    for (const ImportDecl& imp : cls.imports) {
+      if (const auto pit = pkg_envs_.find(imp.package_name); pit != pkg_envs_.end()) {
+        if (std::ranges::find(senv.imported_pkgs, &pit->second) == senv.imported_pkgs.end()) {
+          senv.imported_pkgs.push_back(&pit->second);
+        }
+      }
+      if (imp.symbol_name == "*") {
+        senv.wildcard_imported_pkg_names.push_back(imp.package_name);
+      } else {
+        senv.explicit_imported_sym_pkgs.insert_or_assign(imp.symbol_name, imp.package_name);
+      }
+    }
+  }
+
+  void SeedEnclosingClassEnv(const ClassDecl& cls, SubstEnv& senv) {
+    std::vector<const ClassDecl*> chain;
+    std::unordered_set<const ClassDecl*> visited;
+    visited.insert(&cls);
+    const ClassDecl* cur = &cls;
+    while (chain.size() < kMaxNestedClassDepth) {
+      const auto it = enclosing_class_.find(cur);
+      if (it == enclosing_class_.end() || it->second == nullptr ||
+          !visited.insert(it->second).second) {
+        break;
+      }
+      chain.push_back(it->second);
+      cur = it->second;
+    }
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+      const ClassDecl* enc = *it;
+      MergeClassImportsIntoEnv(*enc, senv);
+      for (const ParamDecl& p : enc->params) {
+        (void)BindParamToSubstEnv(p, senv);
+      }
+      BindClassLocalMembers(*enc, senv);
+    }
+  }
+
+  [[nodiscard]] std::string CanonicalClassKey(std::string_view owner_pkg,
+                                              std::string_view local_name) const {
+    if (colliding_class_names_.contains(std::string(local_name))) {
+      if (!owner_pkg.empty()) {
+        return std::string(owner_pkg) + "::" + std::string(local_name);
+      }
+      return "$unit::" + std::string(local_name);
+    }
+    return std::string(local_name);
+  }
+
+  [[nodiscard]] bool IsKnownPackageName(std::string_view name) const {
+    const std::string key(name);
+    return known_pkg_names_.contains(key) || pkg_envs_.contains(key) ||
+           pkg_internal_envs_.contains(key);
   }
 
   [[nodiscard]] std::pair<std::string, const ClassDecl*> FindClassDeclWithKey(
-      std::string_view name, std::string_view qualifier) const {
-    if (!qualifier.empty()) {
-      std::string qual = std::string(qualifier) + "::" + std::string(name);
-      if (const auto it = classes_.find(qual); it != classes_.end()) {
-        return {std::move(qual), it->second};
+      std::string_view name, std::string_view qualifier, const SubstEnv* senv = nullptr) const {
+    if (qualifier.empty()) {
+      if (const size_t sep = name.find("::"); sep != std::string_view::npos) {
+        qualifier = name.substr(0, sep);
+        name = name.substr(sep + 2u);
       }
     }
-    if (const auto it = classes_.find(std::string(name)); it != classes_.end()) {
+    const std::string local_name(name);
+
+    // 1. Explicit qualifier.
+    if (!qualifier.empty()) {
+      const std::string qstr(qualifier);
+      if (qstr == "$unit") {
+        if (const auto pit = pkg_classes_.find(""); pit != pkg_classes_.end()) {
+          if (const auto cit = pit->second.find(local_name); cit != pit->second.end()) {
+            return {CanonicalClassKey("", local_name), cit->second};
+          }
+        }
+        return {"$unit::" + local_name, nullptr};
+      }
+      if (IsKnownPackageName(qstr)) {
+        if (const auto pit = pkg_classes_.find(qstr); pit != pkg_classes_.end()) {
+          if (const auto cit = pit->second.find(local_name); cit != pit->second.end()) {
+            return {CanonicalClassKey(qstr, local_name), cit->second};
+          }
+        }
+        return {qstr + "::" + local_name, nullptr};
+      }
+      const std::string qual = qstr + "::" + local_name;
+      if (!active_pkg_name_.empty()) {
+        if (const auto pit = pkg_classes_.find(active_pkg_name_); pit != pkg_classes_.end()) {
+          if (const auto cit = pit->second.find(qual); cit != pit->second.end()) {
+            return {CanonicalClassKey(active_pkg_name_, qual), cit->second};
+          }
+        }
+      }
+      if (senv != nullptr) {
+        if (const auto sit = senv->explicit_imported_sym_pkgs.find(qstr);
+            sit != senv->explicit_imported_sym_pkgs.end()) {
+          if (const auto pit = pkg_classes_.find(sit->second); pit != pkg_classes_.end()) {
+            if (const auto cit = pit->second.find(qual); cit != pit->second.end()) {
+              return {CanonicalClassKey(sit->second, qual), cit->second};
+            }
+          }
+        }
+        for (auto it = senv->wildcard_imported_pkg_names.rbegin();
+             it != senv->wildcard_imported_pkg_names.rend(); ++it) {
+          if (const auto pit = pkg_classes_.find(*it); pit != pkg_classes_.end()) {
+            if (const auto cit = pit->second.find(qual); cit != pit->second.end()) {
+              return {CanonicalClassKey(*it, qual), cit->second};
+            }
+          }
+        }
+      }
+      if (const auto it = classes_.find(qual); it != classes_.end()) {
+        return {it->first, it->second};
+      }
+      return {qual, nullptr};
+    }
+
+    // 2. Active package scope.
+    if (!active_pkg_name_.empty()) {
+      if (const auto pit = pkg_classes_.find(active_pkg_name_); pit != pkg_classes_.end()) {
+        if (const auto cit = pit->second.find(local_name); cit != pit->second.end()) {
+          return {CanonicalClassKey(active_pkg_name_, local_name), cit->second};
+        }
+      }
+    }
+
+    // 3. Imported packages (explicit symbol imports first, then wildcard imports).
+    if (senv != nullptr) {
+      if (const auto sit = senv->explicit_imported_sym_pkgs.find(local_name);
+          sit != senv->explicit_imported_sym_pkgs.end()) {
+        if (const auto pit = pkg_classes_.find(sit->second); pit != pkg_classes_.end()) {
+          if (const auto cit = pit->second.find(local_name); cit != pit->second.end()) {
+            return {CanonicalClassKey(sit->second, local_name), cit->second};
+          }
+        }
+      }
+      for (auto it = senv->wildcard_imported_pkg_names.rbegin();
+           it != senv->wildcard_imported_pkg_names.rend(); ++it) {
+        if (const auto pit = pkg_classes_.find(*it); pit != pkg_classes_.end()) {
+          if (const auto cit = pit->second.find(local_name); cit != pit->second.end()) {
+            return {CanonicalClassKey(*it, local_name), cit->second};
+          }
+        }
+      }
+    }
+
+    // 4. Bare unambiguous class lookup (with `$unit` fallback).
+    if (const auto it = classes_.find(local_name); it != classes_.end()) {
       return {it->first, it->second};
     }
-    return {std::string(name), nullptr};
+    if (const auto pit = pkg_classes_.find(""); pit != pkg_classes_.end()) {
+      if (const auto cit = pit->second.find(local_name); cit != pit->second.end()) {
+        return {CanonicalClassKey("", local_name), cit->second};
+      }
+    }
+    return {local_name, nullptr};
   }
 
-  [[nodiscard]] const ClassDecl* FindClassDecl(std::string_view name,
-                                               std::string_view qualifier) const {
-    return FindClassDeclWithKey(name, qualifier).second;
+  [[nodiscard]] const ClassDecl* FindClassDecl(std::string_view name, std::string_view qualifier,
+                                               const SubstEnv* senv = nullptr) const {
+    return FindClassDeclWithKey(name, qualifier, senv).second;
   }
 
   void ApplyPackedDims(ResolvedType& rt, const DataType& dt, const SubstEnv& senv) const {
@@ -690,6 +1076,10 @@ class SpecDiscoverer {
     if (multi_packed && first_span > 0u) {
       rt.packed_elem_width = rt.width / first_span;
     }
+    if (rt.kind == BaseTypeKind::kEnum) {
+      rt.kind = rt.four_state ? BaseTypeKind::kLogic : BaseTypeKind::kBit;
+      rt.enum_members.clear();
+    }
   }
   static size_t SpecNestingDepth(std::string_view s) {
     size_t cur = 0;
@@ -730,7 +1120,7 @@ class SpecDiscoverer {
     if (senv.type_params.contains(key)) {
       return true;
     }
-    if (classes_.contains(key)) {
+    if (classes_.contains(key) || colliding_class_names_.contains(key)) {
       return true;
     }
     if (active_pkg_env_ != nullptr && active_pkg_env_->FindTypedef(key) != nullptr) {
@@ -905,10 +1295,14 @@ class SpecDiscoverer {
     if (dt.kind == BaseTypeKind::kNamed) {
       if (!dt.class_param_args.empty()) {
         rt.type_name = RegisterSpec(dt.type_name, dt.class_param_args, senv, dt.package_name);
-      } else if (!senv.type_params.contains(dt.type_name)) {
-        if (const ClassDecl* cls = FindClassDecl(dt.type_name, dt.package_name);
-            cls != nullptr && !cls->params.empty()) {
-          rt.type_name = RegisterSpec(dt.type_name, {}, senv, dt.package_name);
+      } else if (!dt.package_name.empty() || !senv.type_params.contains(dt.type_name)) {
+        auto [base_key, cls] = FindClassDeclWithKey(dt.type_name, dt.package_name, &senv);
+        if (cls != nullptr) {
+          if (!cls->params.empty()) {
+            rt.type_name = RegisterSpec(dt.type_name, {}, senv, dt.package_name);
+          } else if (base_key != dt.type_name) {
+            rt.type_name = std::move(base_key);
+          }
         }
       }
     } else if (dt.kind == BaseTypeKind::kVirtualInterface && !dt.class_param_args.empty()) {
@@ -922,7 +1316,7 @@ class SpecDiscoverer {
   std::string RegisterSpec(const std::string& raw_base_name,
                            const std::vector<ClassParamArg>& ast_args, const SubstEnv& senv,
                            std::string_view qualifier = {}) {
-    auto [base_name, cls_ptr] = FindClassDeclWithKey(raw_base_name, qualifier);
+    auto [base_name, cls_ptr] = FindClassDeclWithKey(raw_base_name, qualifier, &senv);
     if (cls_ptr == nullptr) {
       return raw_base_name;
     }
@@ -959,36 +1353,48 @@ class SpecDiscoverer {
     }
 
     // Build class-side environment for resolving `pdecl->type` and omitted defaults.
-    SubstEnv cls_param_env;
-    if (const auto imp_it = class_pkg_imports_.find(&cls); imp_it != class_pkg_imports_.end()) {
-      cls_param_env.imported_pkgs = imp_it->second;
-    }
-    for (const ImportDecl& imp : cls.imports) {
-      if (const auto pit = pkg_envs_.find(imp.package_name); pit != pkg_envs_.end()) {
-        cls_param_env.imported_pkgs.push_back(&pit->second);
-      }
-    }
     struct ScopedActivePkgEnv {
-      const ElabScopeEnv*& slot;
-      const ElabScopeEnv* saved;
-      ScopedActivePkgEnv(const ElabScopeEnv*& s, const ElabScopeEnv* next) noexcept
-          : slot(s), saved(s) {
-        slot = next;
+      const ElabScopeEnv*& env_slot;
+      std::string& name_slot;
+      const ElabScopeEnv* saved_env;
+      std::string saved_name;
+      ScopedActivePkgEnv(const ElabScopeEnv*& es, std::string& ns, const ElabScopeEnv* next_env,
+                         std::string next_name) noexcept
+          : env_slot(es), name_slot(ns), saved_env(es), saved_name(std::move(ns)) {
+        env_slot = next_env;
+        name_slot = std::move(next_name);
       }
-      ~ScopedActivePkgEnv() noexcept { slot = saved; }
+      ~ScopedActivePkgEnv() noexcept {
+        env_slot = saved_env;
+        name_slot = std::move(saved_name);
+      }
       ScopedActivePkgEnv(const ScopedActivePkgEnv&) = delete;
       ScopedActivePkgEnv& operator=(const ScopedActivePkgEnv&) = delete;
     };
 
     const ElabScopeEnv* caller_pkg_env = active_pkg_env_;
+    const std::string caller_pkg_name = active_pkg_name_;
     const ElabScopeEnv* owner_pkg_env = caller_pkg_env;
+    std::string owner_pkg_name;
     if (const auto pit = class_pkg_envs_.find(&cls); pit != class_pkg_envs_.end()) {
       owner_pkg_env = pit->second;
+    }
+    if (const auto pnit = class_pkg_names_.find(&cls); pnit != class_pkg_names_.end()) {
+      owner_pkg_name = pnit->second;
+    }
+
+    SubstEnv cls_param_env;
+    {
+      ScopedActivePkgEnv seed_scope(active_pkg_env_, active_pkg_name_, owner_pkg_env,
+                                    owner_pkg_name);
+      SeedEnclosingClassEnv(cls, cls_param_env);
+      MergeClassImportsIntoEnv(cls, cls_param_env);
     }
 
     auto resolve_param_type_and_dims = [&](const ParamDecl& pdecl, ResolvedType& out_rt,
                                            std::vector<ResolvedUnpackedDim>& out_udims) {
-      ScopedActivePkgEnv pkg_scope(active_pkg_env_, owner_pkg_env);
+      ScopedActivePkgEnv pkg_scope(active_pkg_env_, active_pkg_name_, owner_pkg_env,
+                                   owner_pkg_name);
       out_rt = ResolveSimpleType(pdecl.type, cls_param_env);
       if (!pdecl.unpacked_dims.empty()) {
         const ElabScopeEnv fenv = MakeFullEvalEnv(cls_param_env);
@@ -1006,8 +1412,9 @@ class SpecDiscoverer {
     auto eval_value_expr_for_param =
         [&](const Expr& expr, const ParamDecl& pdecl, const ResolvedType& prt,
             const std::vector<ResolvedUnpackedDim>& pudims, const SubstEnv& eval_senv,
-            const ElabScopeEnv* eval_pkg_env, ClassSpecArg& sa) -> bool {
-      ScopedActivePkgEnv pkg_scope(active_pkg_env_, eval_pkg_env);
+            const ElabScopeEnv* eval_pkg_env, const std::string& eval_pkg_name,
+            ClassSpecArg& sa) -> bool {
+      ScopedActivePkgEnv pkg_scope(active_pkg_env_, active_pkg_name_, eval_pkg_env, eval_pkg_name);
       const bool has_explicit_type = HasExplicitParamType(pdecl.type);
       const bool is_unpacked_agg =
           !pudims.empty() || (!prt.is_packed && !prt.struct_fields.empty());
@@ -1102,7 +1509,7 @@ class SpecDiscoverer {
           } else {
             // Value parameter: NEVER fall through to `sa.is_type = true`!
             if (!eval_value_expr_for_param(*arg->expr_val, pdecl, prt, pudims, senv, caller_pkg_env,
-                                           sa)) {
+                                           caller_pkg_name, sa)) {
               return base_name;
             }
           }
@@ -1113,12 +1520,13 @@ class SpecDiscoverer {
           if (!pdecl.has_default_type) {
             return base_name;
           }
-          ScopedActivePkgEnv pkg_scope(active_pkg_env_, owner_pkg_env);
+          ScopedActivePkgEnv pkg_scope(active_pkg_env_, active_pkg_name_, owner_pkg_env,
+                                       owner_pkg_name);
           sa.is_type = true;
           sa.type_val = ResolveSimpleType(pdecl.type, cls_param_env);
         } else if (pdecl.default_value != nullptr) {
           if (!eval_value_expr_for_param(*pdecl.default_value, pdecl, prt, pudims, cls_param_env,
-                                         owner_pkg_env, sa)) {
+                                         owner_pkg_env, owner_pkg_name, sa)) {
             return base_name;
           }
         } else {
@@ -1158,14 +1566,8 @@ class SpecDiscoverer {
 
   SubstEnv BuildSubstEnv(const ClassDecl& cls, const ClassSpecialization& spec) {
     SubstEnv senv;
-    if (const auto imp_it = class_pkg_imports_.find(&cls); imp_it != class_pkg_imports_.end()) {
-      senv.imported_pkgs = imp_it->second;
-    }
-    for (const ImportDecl& imp : cls.imports) {
-      if (const auto pit = pkg_envs_.find(imp.package_name); pit != pkg_envs_.end()) {
-        senv.imported_pkgs.push_back(&pit->second);
-      }
-    }
+    SeedEnclosingClassEnv(cls, senv);
+    MergeClassImportsIntoEnv(cls, senv);
     std::vector<const ClassSpecArg*> override_by_idx(cls.params.size(), nullptr);
     for (size_t i = 0; i < spec.args.size(); ++i) {
       const ClassSpecArg& a = spec.args[i];
@@ -1211,8 +1613,8 @@ class SpecDiscoverer {
     if (dt.kind == BaseTypeKind::kNamed) {
       if (!dt.class_param_args.empty()) {
         (void)RegisterSpec(dt.type_name, dt.class_param_args, senv, dt.package_name);
-      } else if (!senv.type_params.contains(dt.type_name)) {
-        if (const ClassDecl* cls = FindClassDecl(dt.type_name, dt.package_name);
+      } else if (!dt.package_name.empty() || !senv.type_params.contains(dt.type_name)) {
+        if (const ClassDecl* cls = FindClassDecl(dt.type_name, dt.package_name, &senv);
             cls != nullptr && !cls->params.empty()) {
           (void)RegisterSpec(dt.type_name, {}, senv, dt.package_name);
         }
@@ -1429,37 +1831,26 @@ class SpecDiscoverer {
       return;
     }
     const ElabScopeEnv* prev_pkg = active_pkg_env_;
+    std::string prev_pkg_name = active_pkg_name_;
     if (const auto pit = class_pkg_envs_.find(&cls); pit != class_pkg_envs_.end()) {
       active_pkg_env_ = pit->second;
     }
+    if (const auto pnit = class_pkg_names_.find(&cls); pnit != class_pkg_names_.end()) {
+      active_pkg_name_ = pnit->second;
+    } else if (nested_depth == 0u) {
+      active_pkg_name_.clear();
+    }
     SubstEnv local_env = senv;
-    if (const auto imp_it = class_pkg_imports_.find(&cls); imp_it != class_pkg_imports_.end()) {
-      for (const ElabScopeEnv* p : imp_it->second) {
-        if (std::ranges::find(local_env.imported_pkgs, p) == local_env.imported_pkgs.end()) {
-          local_env.imported_pkgs.push_back(p);
-        }
-      }
-    }
-    for (const ImportDecl& imp : cls.imports) {
-      if (const auto pit = pkg_envs_.find(imp.package_name); pit != pkg_envs_.end()) {
-        local_env.imported_pkgs.push_back(&pit->second);
-      }
-    }
+    MergeClassImportsIntoEnv(cls, local_env);
     if (!cls.base_name.empty()) {
       if (!cls.base_param_args.empty()) {
         (void)RegisterSpec(cls.base_name, cls.base_param_args, local_env);
-      } else if (const ClassDecl* bcls = FindClassDecl(cls.base_name, "");
+      } else if (const ClassDecl* bcls = FindClassDecl(cls.base_name, "", &local_env);
                  bcls != nullptr && !bcls->params.empty()) {
         (void)RegisterSpec(cls.base_name, {}, local_env);
       }
     }
-    for (const ParamDecl& lp : cls.local_params) {
-      BindParamToSubstEnv(lp, local_env);
-    }
-    for (const TypedefDecl& td : cls.typedefs) {
-      ResolvedType trt = ResolveSimpleType(td.type, local_env);
-      local_env.type_params.insert_or_assign(td.name, std::move(trt));
-    }
+    BindClassLocalMembers(cls, local_env);
     for (const ClassDecl& nested : cls.nested_classes) {
       if (nested.params.empty()) {
         ScanClassBody(nested, local_env, nested_depth + 1u);
@@ -1479,6 +1870,7 @@ class SpecDiscoverer {
       }
     }
     active_pkg_env_ = prev_pkg;
+    active_pkg_name_ = std::move(prev_pkg_name);
   }
 
   void ScanModuleItems(const std::vector<ModuleItem>& items, const SubstEnv& senv) {
@@ -1487,6 +1879,12 @@ class SpecDiscoverer {
       if (const auto* imp = std::get_if<ImportDecl>(&item.node); imp != nullptr) {
         if (const auto pit = pkg_envs_.find(imp->package_name); pit != pkg_envs_.end()) {
           local_env.imported_pkgs.push_back(&pit->second);
+        }
+        if (imp->symbol_name == "*") {
+          local_env.wildcard_imported_pkg_names.push_back(imp->package_name);
+        } else {
+          local_env.explicit_imported_sym_pkgs.insert_or_assign(imp->symbol_name,
+                                                                imp->package_name);
         }
       } else if (const auto* pd = std::get_if<ParamDecl>(&item.node); pd != nullptr) {
         BindParamToSubstEnv(*pd, local_env);
@@ -1522,14 +1920,26 @@ class SpecDiscoverer {
   std::unordered_map<std::string, ClassSpecialization>& specs_;
   std::unordered_map<std::string, const ModuleDecl*> modules_;
   std::unordered_map<std::string, const ClassDecl*> classes_;
+  std::vector<const ClassDecl*> all_indexed_classes_;
+  std::unordered_map<std::string, std::unordered_map<std::string, const ClassDecl*>> pkg_classes_;
+  std::unordered_map<std::string, std::unordered_set<std::string>> pkg_top_level_classes_;
+  std::unordered_map<std::string, std::string> bare_class_owners_;
+  std::unordered_set<std::string> colliding_class_names_;
+  std::unordered_set<std::string> known_pkg_names_;
+  std::unordered_map<const ClassDecl*, std::string> class_pkg_names_;
+  std::unordered_map<const ClassDecl*, const ClassDecl*> enclosing_class_;
   std::unordered_set<std::string> top_level_classes_;
   std::unordered_set<const ClassDecl*> module_local_classes_;
   std::unordered_map<const ClassDecl*, const ElabScopeEnv*> class_pkg_envs_;
   std::unordered_map<const ClassDecl*, std::vector<const ElabScopeEnv*>> class_pkg_imports_;
+  std::unordered_map<const ClassDecl*, std::vector<std::string>> class_pkg_wildcard_names_;
+  std::unordered_map<const ClassDecl*, std::unordered_map<std::string, std::string>>
+      class_pkg_explicit_imports_;
   std::unordered_map<const ClassDecl*, std::vector<const SubprogramDecl*>> out_of_block_methods_;
   std::unordered_set<const SubprogramDecl*> param_class_oob_methods_;
   std::unordered_set<const ClassDecl*> resolving_defaults_;
   const ElabScopeEnv* active_pkg_env_ = nullptr;
+  std::string active_pkg_name_;
   std::deque<std::string> worklist_;
   std::unordered_set<std::string> queued_;
 };

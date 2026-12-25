@@ -60,6 +60,8 @@ struct ElabScopeEnv {
     ScopeMap<std::vector<ResolvedUnpackedDim>> var_unpacked_dims;
     std::unordered_map<std::string, Logic4> enums;
     ScopeMap<const SubprogramDecl*> functions;
+    std::vector<std::string> imported_pkgs;
+    ScopeMap<std::string> imported_sym_pkgs;
   };
 
   /// Optional immutable enclosing scope (e.g. `$unit` or outer module/generate scope)
@@ -116,6 +118,8 @@ struct ElabScopeEnv {
   }
   [[nodiscard]] std::unordered_map<std::string, Logic4>& Enums() { return Rare().enums; }
   [[nodiscard]] ScopeMap<const SubprogramDecl*>& Functions() { return Rare().functions; }
+  [[nodiscard]] std::vector<std::string>& ImportedPkgs() { return Rare().imported_pkgs; }
+  [[nodiscard]] ScopeMap<std::string>& ImportedSymPkgs() { return Rare().imported_sym_pkgs; }
 
   [[nodiscard]] std::optional<Timescale> FindTimescale() const noexcept {
     for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {

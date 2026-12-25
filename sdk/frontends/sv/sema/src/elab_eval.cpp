@@ -3067,6 +3067,10 @@ Result<ResolvedType> ResolveDataTypeElab(
     if (multi_packed && first_span > 0) {
       rt.packed_elem_width = rt.width / first_span;
     }
+    if (rt.kind == BaseTypeKind::kEnum) {
+      rt.kind = rt.four_state ? BaseTypeKind::kLogic : BaseTypeKind::kBit;
+      rt.enum_members.clear();
+    }
   }
   return rt;
 }

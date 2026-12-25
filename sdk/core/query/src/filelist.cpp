@@ -512,7 +512,7 @@ void AddSdfSpec(std::vector<std::string>& dst, std::string_view prefix, std::str
 [[nodiscard]] bool IsSafeZeroArgSwitch(std::string_view tok) noexcept {
   return tok == "-full64" || tok == "-64bit" || tok == "-kdb" || tok == "-lca" ||
          tok == "-linedebug" || tok == "-debug_all" || tok.starts_with("-debug_access") ||
-         tok == "--timing" || tok == "-Wall" || tok == "-R" || tok == "-c" || tok == "-compile" ||
+         tok == "--timing" || tok == "-R" || tok == "-c" || tok == "-compile" ||
          tok == "-licqueue" || tok == "-licwait" || tok == "-uvmnoautocompile" ||
          tok == "-maxdelays" || tok == "-mindelays" || tok == "-typdelays" || tok == "-nospecify" ||
          tok == "-notimingchecks" || tok == "-covoverwrite" || tok.starts_with("-Mdir=") ||
@@ -764,16 +764,58 @@ class FilelistParserState {
         if (arg_val.has_value()) {
           AddSdfSpec(result_.sdf_specs, "typ:", *arg_val);
         }
-      } else if (tok.starts_with("-Wno-") && tok.size() > 5) {
-        result_.suppress_warnings.push_back(tok.substr(5));
-      } else if (tok == "-suppress" || tok == "-nowarn") {
-        if (auto id = next_val(tok); id.has_value()) {
-          AddNonEmpty(result_.suppress_warnings, UnquoteIfWrapped(*id));
-        }
       } else if (tok == "-Werror") {
         result_.warnings_as_errors = true;
+        result_.warning_flags.push_back(tok);
+      } else if (tok == "-Wno-error") {
+        result_.warnings_as_errors = false;
+        result_.warning_flags.push_back(tok);
+      } else if (tok == "-Wno-" || tok == "-Werror=" || tok == "-Wno-error=" || tok == "-Wwarn=") {
+        result_.diagnostics.push_back(Diagnostic::MakeWarning(
+            DiagnosticCode::kCliUsage,
+            sv::Format("empty diagnostic target in filelist option '{}'", tok),
+            MakeSpan(origin_file, line)));
+      } else if (tok.starts_with("-Werror=") && tok.size() > 8) {
+        const std::string_view target = std::string_view(tok).substr(8);
+        if (target == "all" || target == "ALL") {
+          result_.warnings_as_errors = true;
+        }
+        result_.warning_flags.push_back(tok);
+      } else if (tok.starts_with("-Wno-error=") && tok.size() > 11) {
+        const std::string_view target = std::string_view(tok).substr(11);
+        if (target == "all" || target == "ALL") {
+          result_.warnings_as_errors = false;
+        }
+        result_.warning_flags.push_back(tok);
+      } else if (tok.starts_with("-Wwarn=") && tok.size() > 7) {
+        result_.warning_flags.push_back(tok);
+      } else if (tok.starts_with("-Wno-") && tok.size() > 5) {
+        result_.suppress_warnings.push_back(tok.substr(5));
+        result_.warning_flags.push_back(tok);
+      } else if (tok == "-Wall") {
+        result_.warning_flags.push_back(tok);
+      } else if (tok.starts_with("-W") && tok.size() > 2) {
+        result_.warning_flags.push_back(tok);
+      } else if (tok == "-suppress" || tok == "-nowarn") {
+        if (auto id = next_val(tok); id.has_value()) {
+          const std::string unq = UnquoteIfWrapped(*id);
+          if (!unq.empty()) {
+            result_.suppress_warnings.push_back(unq);
+            result_.warning_flags.push_back("-Wno-" + unq);
+          }
+        }
       } else if (tok == "-vcs-compat" || tok == "--vcs-compat") {
         result_.compat_ops = true;
+      } else if (tok == "-relax_svbind" || tok == "--relax_svbind" || tok == "--relax-svbind") {
+        result_.relax_svbind = true;
+        result_.warning_flags.emplace_back("-Wwarn=bind-unmatched-wildcard");
+      } else if (tok == "--strict-ieee") {
+        result_.strict_ieee = true;
+        result_.warning_flags.emplace_back("--strict-ieee");
+      } else if (match_kv({"--waivers"}, arg_val)) {
+        if (arg_val.has_value()) {
+          AddNonEmpty(result_.waiver_files, ResolvePath(*arg_val, cur_base));
+        }
       } else if (tok == "-l") {
         if (auto lf = next_val(tok); lf.has_value()) {
           SetIfNonEmpty(result_.log_file, ResolvePath(*lf, cur_base));

@@ -265,7 +265,18 @@ using namespace sv::syntax;
           }
           return out;
         } else if constexpr (std::is_same_v<T, AstSolveOrder>) {
-          return n;
+          AstSolveOrder out;
+          out.before = n.before;
+          out.after = n.after;
+          out.before_exprs.reserve(n.before_exprs.size());
+          for (const ExprPtr& e : n.before_exprs) {
+            out.before_exprs.push_back(CloneExpr(e.get()));
+          }
+          out.after_exprs.reserve(n.after_exprs.size());
+          for (const ExprPtr& e : n.after_exprs) {
+            out.after_exprs.push_back(CloneExpr(e.get()));
+          }
+          return out;
         } else if constexpr (std::is_same_v<T, AstImplicationConstraint>) {
           AstImplicationConstraint out;
           out.cond = CloneExpr(n.cond.get());

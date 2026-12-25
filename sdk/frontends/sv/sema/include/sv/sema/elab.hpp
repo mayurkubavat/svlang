@@ -694,6 +694,8 @@ struct ElaboratedInstance {
   bool is_program = false;
   /// True for a `checker` design element.
   bool is_checker = false;
+  /// True when elaborated from a `bind` directive.
+  bool is_bind = false;
   /// Timescale.
   std::optional<Timescale> timescale;
   const ModuleDecl* decl = nullptr;  ///< Non-owning pointer into `CompilationUnit`.

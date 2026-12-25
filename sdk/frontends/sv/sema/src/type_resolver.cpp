@@ -612,6 +612,10 @@ TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataT
       }
       rt.msb = first_msb;
       rt.lsb = first_lsb;
+      if (rt.kind == syntax::BaseTypeKind::kEnum) {
+        rt.kind = rt.four_state ? syntax::BaseTypeKind::kLogic : syntax::BaseTypeKind::kBit;
+        rt.enum_members.clear();
+      }
     }
   }
 

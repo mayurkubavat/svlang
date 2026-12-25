@@ -89,10 +89,19 @@ struct FilelistResult {
   std::vector<std::string> sdf_specs;
   /// Suppressed warning identifiers (`-Wno-<id>`, `-suppress <id>`, `-nowarn <id>`).
   std::vector<std::string> suppress_warnings;
+  /// Ordered diagnostic severity and warning flags in encounter order (e.g. `-Werror`, `-Wno-<t>`,
+  /// `-Wwarn=<t>`, `--strict-ieee`).
+  std::vector<std::string> warning_flags;
+  /// Layer 2 TOML waiver file paths (`--waivers <path>`, `--waivers=<path>`).
+  std::vector<std::string> waiver_files;
   /// Flag indicating whether warnings are promoted to errors (`-Werror`).
   bool warnings_as_errors = false;
+  /// Flag indicating whether strict IEEE mode is enabled (`--strict-ieee`).
+  bool strict_ieee = false;
   /// Flag indicating whether legacy simulator compatibility semantics are enabled.
   bool compat_ops = false;
+  /// Flag indicating whether relaxed SystemVerilog `bind` checks are enabled (`-relax_svbind`).
+  bool relax_svbind = false;
   /// Log output file path (`-l <file>`, `-log <file>`, `-logfile <file>`).
   std::optional<std::string> log_file;
   /// Simulation runtime plusargs (`+...` tokens not consumed as filelist directives).
