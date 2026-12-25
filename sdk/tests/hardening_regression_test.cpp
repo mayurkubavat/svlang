@@ -2037,7 +2037,7 @@ endmodule
 }
 
 void TestBindEnumNestedPkgCollisionAndSolveExprs() {
-  // 1. Item 1: `ElaboratedInstance::is_bind` and filelist `-relax_svbind`.
+  // 1. Item 1: `ElaboratedInstance::is_bind` tagging.
   {
     sv::syntax::SourceManager sm;
     sv::DiagnosticBag diags;
@@ -2080,15 +2080,6 @@ endmodule
           }
         }
       }
-    }
-
-    const std::array<std::string_view, 2> args = {"-relax_svbind", "rtl/top.sv"};
-    auto fl = sv::query::ParseFilelistArgs(args);
-    EXPECT_TRUE(fl.has_value());
-    if (fl.has_value()) {
-      EXPECT_TRUE(fl->relax_svbind);
-      EXPECT_TRUE(fl->files.size() == 1u);
-      EXPECT_TRUE(fl->diagnostics.empty());
     }
   }
 
@@ -2469,6 +2460,120 @@ endclass
   }
 }
 
+void TestReplicateExprUnpackedArrayFlattening() {
+  // Package and module elaboration of `{2{SUB}}`, `{E0, {2{SUB}}}`, `{2{E0, E2}}`, and `{0{SUB}}`.
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+package rep_arr_pkg;
+  typedef enum logic [3:0] { E0 = 4'h1, E1 = 4'h2, E2 = 4'h3 } op_t;
+  localparam op_t SUB[3] = '{E0, E1, E2};
+  localparam op_t ARR[6] = {2{SUB}};
+  localparam op_t MIX[7] = {E0, {2{SUB}}};
+  localparam op_t PAIRS[4] = {2{E0, E2}};
+  localparam op_t ZMIX[1] = {E1, {0{SUB}}};
+  localparam int PKG_ARR_0 = ARR[0];
+  localparam int PKG_ARR_2 = ARR[2];
+  localparam int PKG_ARR_3 = ARR[3];
+  localparam int PKG_ARR_5 = ARR[5];
+  localparam int PKG_MIX_0 = MIX[0];
+  localparam int PKG_MIX_1 = MIX[1];
+  localparam int PKG_MIX_4 = MIX[4];
+  localparam int PKG_MIX_6 = MIX[6];
+  localparam int PKG_PAIRS_3 = PAIRS[3];
+  localparam int PKG_ZMIX_0 = ZMIX[0];
+endpackage
+
+module top_rep_arr;
+  import rep_arr_pkg::*;
+  localparam op_t MOD_SUB[3] = '{E2, E1, E0};
+  localparam op_t MOD_ARR[6] = {2{MOD_SUB}};
+  localparam op_t MOD_MIX[7] = {E0, {2{MOD_SUB}}};
+  localparam int M_ARR_0 = MOD_ARR[0];
+  localparam int M_ARR_3 = MOD_ARR[3];
+  localparam int M_ARR_5 = MOD_ARR[5];
+  localparam int M_MIX_0 = MOD_MIX[0];
+  localparam int M_MIX_1 = MOD_MIX[1];
+  localparam int M_MIX_6 = MOD_MIX[6];
+  localparam int P_CHECK = PKG_ARR_5 + PKG_MIX_6 + PKG_PAIRS_3 + PKG_ZMIX_0;
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "rep_arr_flat.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(cu.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (cu.has_value()) {
+      auto elab = sv::sema::Elaborate(
+          *cu, {.top_module = "top_rep_arr", .sources = &sm, .diagnostics = &diags});
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value()) {
+        auto check_pkg = [&](std::string_view name, uint64_t expected) {
+          EXPECT_TRUE(elab->package_params.contains("rep_arr_pkg"));
+          if (!elab->package_params.contains("rep_arr_pkg")) {
+            return;
+          }
+          const auto& pmap = elab->package_params.at("rep_arr_pkg");
+          EXPECT_TRUE(pmap.contains(std::string(name)));
+          if (const auto it = pmap.find(std::string(name)); it != pmap.end()) {
+            const auto* lv = std::get_if<sv::Logic4>(&it->second);
+            EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{expected});
+          }
+        };
+        check_pkg("PKG_ARR_0", 1u);
+        check_pkg("PKG_ARR_2", 3u);
+        check_pkg("PKG_ARR_3", 1u);
+        check_pkg("PKG_ARR_5", 3u);
+        check_pkg("PKG_MIX_0", 1u);
+        check_pkg("PKG_MIX_1", 1u);
+        check_pkg("PKG_MIX_4", 1u);
+        check_pkg("PKG_MIX_6", 3u);
+        check_pkg("PKG_PAIRS_3", 3u);
+        check_pkg("PKG_ZMIX_0", 2u);
+
+        EXPECT_TRUE(!elab->roots.empty());
+        if (!elab->roots.empty()) {
+          const sv::sema::ElaboratedInstance& root = elab->roots[0];
+          auto check_mod = [&](std::string_view name, uint64_t expected) {
+            const sv::sema::ConstValue* cv = root.FindParam(std::string(name));
+            EXPECT_TRUE(cv != nullptr);
+            if (cv != nullptr) {
+              const auto* lv = std::get_if<sv::Logic4>(cv);
+              EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{expected});
+            }
+          };
+          check_mod("M_ARR_0", 3u);
+          check_mod("M_ARR_3", 3u);
+          check_mod("M_ARR_5", 1u);
+          check_mod("M_MIX_0", 1u);
+          check_mod("M_MIX_1", 3u);
+          check_mod("M_MIX_6", 1u);
+          check_mod("P_CHECK", 11u);
+        }
+      }
+    }
+  }
+
+  // Element limit guard (> 4096 elements) fails cleanly without excessive allocation.
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const std::string src = R"sv(
+module top_rep_limit;
+  localparam int BASE[4] = '{1, 2, 3, 4};
+  localparam int TOO_BIG[4100] = {1025{BASE}};
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "rep_limit.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      auto elab = sv::sema::Elaborate(
+          *cu, {.top_module = "top_rep_limit", .sources = &sm, .diagnostics = &diags});
+      EXPECT_TRUE(!elab.has_value() || diags.HasErrors());
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2490,6 +2595,7 @@ int main() {
   TestStructWideClassParamsAndRealPatternCoercion();
   TestWave2BHotPathCorrectness();
   TestBindEnumNestedPkgCollisionAndSolveExprs();
+  TestReplicateExprUnpackedArrayFlattening();
   if (g_failures != 0) {
     std::fprintf(stderr, "hardening_regression_test: %d failure(s)\n", g_failures);
     return 1;

@@ -346,6 +346,7 @@ namespace {
     case DiagnosticWaivability::kHardError:
     case DiagnosticWaivability::kRelaxableError:
       return "error";
+    case DiagnosticWaivability::kStrictIeeeWarning:
     case DiagnosticWaivability::kWarning:
       return "warning";
     case DiagnosticWaivability::kNote:
@@ -371,7 +372,7 @@ std::string FormatDiagnosticCatalogHuman() {
 
   AppendPadded(out, "CODE", 6u);
   AppendPadded(out, "SEVERITY", 8u);
-  AppendPadded(out, "WAIVABILITY", 16u);
+  AppendPadded(out, "WAIVABILITY", 20u);
   AppendPadded(out, "GROUP", 13u);
   AppendPadded(out, "SLUG", 30u);
   out.append("CLAUSE\n");
@@ -386,7 +387,7 @@ std::string FormatDiagnosticCatalogHuman() {
 
     AppendPadded(out, id, 6u);
     AppendPadded(out, sev, 8u);
-    AppendPadded(out, waiv, 16u);
+    AppendPadded(out, waiv, 20u);
     AppendPadded(out, grp.empty() ? "-" : grp, 13u);
     AppendPadded(out, slug, 30u);
     out.append(clause.empty() ? "-" : clause);

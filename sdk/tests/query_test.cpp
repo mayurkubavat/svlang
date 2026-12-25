@@ -958,13 +958,11 @@ void TestFilelistOrderedWarningFlagsAndWaivers() {
       "-Werror",
       "-Wno-error=shadow",
       "-Werror=ports",
-      "-Wwarn=E3023",
+      "-Wwarn=E3018",
       "-suppress",
       "W3001",
       "-nowarn",
       "W3002",
-      "-relax_svbind",
-      "--relax-svbind",
       "--strict-ieee",
       "-Wno-error",
       "--waivers",
@@ -980,7 +978,6 @@ void TestFilelistOrderedWarningFlagsAndWaivers() {
     return;
   }
   EXPECT_TRUE(res->diagnostics.empty());
-  EXPECT_TRUE(res->relax_svbind);
   EXPECT_TRUE(res->strict_ieee);
   EXPECT_TRUE(!res->warnings_as_errors);  // last global toggle was -Wno-error
   EXPECT_TRUE(res->waiver_files.size() == 2u);
@@ -990,23 +987,28 @@ void TestFilelistOrderedWarningFlagsAndWaivers() {
   }
 
   const std::vector<std::string> expected_flags = {
-      "-Wall",
-      "-Wno-width",
-      "-Wwidth-truncation",
-      "-Werror",
-      "-Wno-error=shadow",
-      "-Werror=ports",
-      "-Wwarn=E3023",
-      "-Wno-W3001",
-      "-Wno-W3002",
-      "-Wwarn=bind-unmatched-wildcard",
-      "-Wwarn=bind-unmatched-wildcard",
-      "--strict-ieee",
+      "-Wall",         "-Wno-width",   "-Wwidth-truncation", "-Werror",    "-Wno-error=shadow",
+      "-Werror=ports", "-Wwarn=E3018", "-Wno-W3001",         "-Wno-W3002", "--strict-ieee",
       "-Wno-error",
   };
   EXPECT_TRUE(res->warning_flags == expected_flags);
   EXPECT_TRUE(res->suppress_warnings.size() == 3u && res->suppress_warnings[0] == "width" &&
               res->suppress_warnings[1] == "W3001" && res->suppress_warnings[2] == "W3002");
+
+  // Unrecognized dash options emit kCliUsage warnings and do not enter warning_flags.
+  {
+    const std::vector<std::string_view> unknown_args = {
+        "-unknown-bind-option",
+        "--unknown-bind-option",
+        "top.sv",
+    };
+    const auto unknown = sv::query::ParseFilelistArgs(unknown_args, opts);
+    EXPECT_TRUE(unknown.has_value());
+    if (unknown.has_value()) {
+      EXPECT_TRUE(unknown->diagnostics.size() == 2u);
+      EXPECT_TRUE(unknown->warning_flags.empty());
+    }
+  }
 
   // Empty-target flags emit CLI warnings instead of leaking into warning_flags; -Werror=all /
   // -Wno-error=all keep warnings_as_errors in sync.

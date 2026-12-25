@@ -806,9 +806,6 @@ class FilelistParserState {
         }
       } else if (tok == "-vcs-compat" || tok == "--vcs-compat") {
         result_.compat_ops = true;
-      } else if (tok == "-relax_svbind" || tok == "--relax_svbind" || tok == "--relax-svbind") {
-        result_.relax_svbind = true;
-        result_.warning_flags.emplace_back("-Wwarn=bind-unmatched-wildcard");
       } else if (tok == "--strict-ieee") {
         result_.strict_ieee = true;
         result_.warning_flags.emplace_back("--strict-ieee");

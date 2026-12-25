@@ -58,8 +58,7 @@ void PrintUsage() {
       "  -Werror[=<target>]     Promote warnings (or target) to errors\n"
       "  -Wno-error[=<target>]  Do not promote warnings (or target) to errors\n"
       "  -Wwarn=<target>        Demote relaxable error target to warning\n"
-      "  -relax_svbind          Alias for -Wwarn=bind-unmatched-wildcard\n"
-      "  --strict-ieee          Forbid demoting or waiving relaxable IEEE errors\n"
+      "  --strict-ieee          Enforce relaxable IEEE errors and strict-IEEE warnings\n"
       "  --waivers <file.toml>  Load Layer 2 TOML waiver rules\n"
       "  --waiver-report        Print waiver utilization report to stderr\n"
       "  --trivia               Verify lossless trivia round-trip (for `lex`)\n",
@@ -254,8 +253,6 @@ int main(int argc, char** argv) {
       list_diagnostics = true;
     } else if (arg == "--strict-ieee") {
       warning_flags.emplace_back("--strict-ieee");
-    } else if (arg == "-relax_svbind" || arg == "--relax_svbind" || arg == "--relax-svbind") {
-      warning_flags.emplace_back("-Wwarn=bind-unmatched-wildcard");
     } else if (arg == "--waivers") {
       if (i + 1 >= argc) {
         std::fputs("svlang-cpp: '--waivers' requires a file path argument\n", stderr);

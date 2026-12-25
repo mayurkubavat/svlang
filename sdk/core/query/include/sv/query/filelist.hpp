@@ -100,8 +100,6 @@ struct FilelistResult {
   bool strict_ieee = false;
   /// Flag indicating whether legacy simulator compatibility semantics are enabled.
   bool compat_ops = false;
-  /// Flag indicating whether relaxed SystemVerilog `bind` checks are enabled (`-relax_svbind`).
-  bool relax_svbind = false;
   /// Log output file path (`-l <file>`, `-log <file>`, `-logfile <file>`).
   std::optional<std::string> log_file;
   /// Simulation runtime plusargs (`+...` tokens not consumed as filelist directives).

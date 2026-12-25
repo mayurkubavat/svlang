@@ -270,6 +270,8 @@ std::string_view DiagnosticWaivabilityName(DiagnosticWaivability w) noexcept {
       return "hard-error";
     case DiagnosticWaivability::kRelaxableError:
       return "relaxable-error";
+    case DiagnosticWaivability::kStrictIeeeWarning:
+      return "strict-ieee-warning";
     case DiagnosticWaivability::kWarning:
       return "warning";
     case DiagnosticWaivability::kNote:
@@ -283,8 +285,9 @@ DiagnosticWaivability DiagnosticCodeWaivability(DiagnosticCode code) noexcept {
     case DiagnosticCode::kElabDefaultNettypeNone:
     case DiagnosticCode::kElabAccessViolation:
     case DiagnosticCode::kElabRestrictedTypeParam:
-    case DiagnosticCode::kElabBindUnmatchedWildcard:
       return DiagnosticWaivability::kRelaxableError;
+    case DiagnosticCode::kElabBindUnmatchedWildcard:
+      return DiagnosticWaivability::kStrictIeeeWarning;
     case DiagnosticCode::kPpRedefinedMacro:
     case DiagnosticCode::kWarnUnusedSignal:
     case DiagnosticCode::kWarnDuplicatePortConn:
@@ -505,7 +508,7 @@ std::string_view DiagnosticCodeId(DiagnosticCode code) noexcept {
     case DiagnosticCode::kElabSeverityTask:
       return "E3022";
     case DiagnosticCode::kElabBindUnmatchedWildcard:
-      return "E3023";
+      return "W3023";
     case DiagnosticCode::kElabGeneral:
       return "E3099";
     case DiagnosticCode::kWarnUnusedSignal:
@@ -773,6 +776,7 @@ std::string_view DiagnosticGroup(DiagnosticCode code) noexcept {
     case DiagnosticCode::kWarnUnusedSignal:
       return "unused";
     case DiagnosticCode::kWarnDuplicatePortConn:
+    case DiagnosticCode::kElabBindUnmatchedWildcard:
       return "ports";
     case DiagnosticCode::kWarnEmptyModule:
       return "module";
@@ -786,8 +790,6 @@ std::string_view DiagnosticGroup(DiagnosticCode code) noexcept {
       return "shadow";
     case DiagnosticCode::kWarnDefparamDeprecated:
       return "deprecated";
-    case DiagnosticCode::kElabBindUnmatchedWildcard:
-      return "bind";
     case DiagnosticCode::kLexUnterminatedString:
     case DiagnosticCode::kLexInvalidNumber:
     case DiagnosticCode::kLexUnexpectedChar:
@@ -1037,6 +1039,9 @@ bool DiagnosticFilter::IsSuppressed(DiagnosticCode code) const noexcept {
   if (waiv == DiagnosticWaivability::kRelaxableError) {
     return EvaluateRelaxableFilter(*this, code).suppressed;
   }
+  if (waiv == DiagnosticWaivability::kStrictIeeeWarning && strict_ieee) {
+    return false;
+  }
   return EvaluateWarningFilter(*this, code).suppressed;
 }
 
@@ -1048,6 +1053,9 @@ bool DiagnosticFilter::IsPromotedToError(DiagnosticCode code) const noexcept {
   if (waiv == DiagnosticWaivability::kRelaxableError) {
     const RelaxableDecision d = EvaluateRelaxableFilter(*this, code);
     return d.demoted && !d.suppressed && d.promoted;
+  }
+  if (waiv == DiagnosticWaivability::kStrictIeeeWarning && strict_ieee) {
+    return true;
   }
   const FilterDecision decision = EvaluateWarningFilter(*this, code);
   return !decision.suppressed && decision.promoted;
@@ -1181,6 +1189,11 @@ void DiagnosticBag::EmitImpl(Diagnostic diag, bool record_waiver_hits) {
     if (diag.promoted_from_warning) {
       diag.promoted_from_warning = false;
     }
+  } else if (waiv == DiagnosticWaivability::kStrictIeeeWarning &&
+             diag.severity != DiagnosticSeverity::kNote) {
+    diag.severity = filter_.strict_ieee ? DiagnosticSeverity::kError : DiagnosticSeverity::kWarning;
+    diag.promoted_from_warning = false;
+    diag.demoted_from_error = false;
   } else if (waiv == DiagnosticWaivability::kWarning && diag.promoted_from_warning) {
     diag.severity = DiagnosticSeverity::kWarning;
     diag.promoted_from_warning = false;
@@ -1188,7 +1201,9 @@ void DiagnosticBag::EmitImpl(Diagnostic diag, bool record_waiver_hits) {
 
   const DiagnosticSeverity orig_severity = diag.severity;
   const bool is_hard_error =
-      (orig_severity == DiagnosticSeverity::kError && waiv == DiagnosticWaivability::kHardError);
+      (orig_severity == DiagnosticSeverity::kError &&
+       (waiv == DiagnosticWaivability::kHardError ||
+        (waiv == DiagnosticWaivability::kStrictIeeeWarning && filter_.strict_ieee)));
   const bool is_relaxable_error = (orig_severity == DiagnosticSeverity::kError &&
                                    waiv == DiagnosticWaivability::kRelaxableError);
 

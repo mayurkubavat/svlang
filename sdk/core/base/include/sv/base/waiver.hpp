@@ -12,7 +12,8 @@
 ///     `// svlang:on`) with an O(N) fast-path skip when `"svlang:"` is absent.
 ///
 /// Hard errors (`DiagnosticWaivability::kHardError`) can never be waived or demoted,
-/// and `--strict-ieee` blocks waiving or demoting `DiagnosticWaivability::kRelaxableError`.
+/// and `--strict-ieee` blocks waiving or demoting `DiagnosticWaivability::kRelaxableError`
+/// and enforces `DiagnosticWaivability::kStrictIeeeWarning` as a non-waivable error.
 
 #pragma once
 

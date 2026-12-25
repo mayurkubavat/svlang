@@ -41,14 +41,16 @@ enum class DiagnosticWaivability : uint8_t {
   kHardError = 0,
   /// IEEE error that may be demoted or waived unless `--strict-ieee` is active.
   kRelaxableError = 1,
+  /// Default warning that becomes a non-waivable error when `--strict-ieee` is active.
+  kStrictIeeeWarning = 2,
   /// Advisory warning that may be suppressed, waived, or promoted via `-Werror`.
-  kWarning = 2,
+  kWarning = 3,
   /// Informational note.
-  kNote = 3,
+  kNote = 4,
 };
 
-/// Returns lowercase waivability tier label (`"hard-error"`, `"relaxable-error"`, `"warning"`,
-/// or `"note"`).
+/// Returns lowercase waivability tier label (`"hard-error"`, `"relaxable-error"`,
+/// `"strict-ieee-warning"`, `"warning"`, or `"note"`).
 [[nodiscard]] std::string_view DiagnosticWaivabilityName(DiagnosticWaivability w) noexcept;
 
 /// Severity level of an individual compiler or CLI diagnostic.
@@ -300,7 +302,8 @@ struct DiagnosticFilter {
 
   /// Warnings as errors.
   bool warnings_as_errors = false;
-  /// When `true`, relaxable IEEE errors are strictly enforced and cannot be demoted or waived.
+  /// When `true`, relaxable IEEE errors and strict-IEEE warnings are enforced as non-waivable
+  /// errors.
   bool strict_ieee = false;
   /// Suppressed warnings.
   std::vector<std::string> suppressed_warnings;
@@ -319,7 +322,7 @@ struct DiagnosticFilter {
   void AddDemoteFromError(std::string id);
   /// Add demote-to-warning rule for relaxable errors matching `target`.
   void AddDemoteToWarning(std::string target);
-  /// Enables or disables `--strict-ieee` enforcement for relaxable errors.
+  /// Enables or disables `--strict-ieee` enforcement for relaxable errors and strict-IEEE warnings.
   void SetStrictIeee(bool strict) noexcept { strict_ieee = strict; }
   /// Returns `true` when is suppressed.
   [[nodiscard]] bool IsSuppressed(DiagnosticCode code) const noexcept;

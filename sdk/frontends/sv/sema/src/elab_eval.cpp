@@ -3862,6 +3862,128 @@ Result<AggregateConstValue> EvalElabAggregateConst(
           SV_ASSIGN_OR_RETURN(ConstValue cv,
                               EvalElabConst(e, env, pkg_envs, std::nullopt, std::nullopt, mut_env));
           return FromConstValue(std::move(cv));
+        } else if constexpr (std::is_same_v<T, ReplicateExpr>) {
+          // IEEE 1800-2023 §10.10 / §11.4.12.1: unpacked array replication (`{N{SUB_ARR}}`,
+          // `{N{e0, e1}}`) when targeting an unpacked array/queue/dynamic array or when any
+          // operand evaluates to an unpacked array; otherwise fall back to packed/string
+          // replication.
+          constexpr uint32_t kMaxReplicateDepth = 16u;
+          constexpr size_t kMaxReplicateElements = 4096u;
+          struct ReplicateDepthGuard {
+            uint32_t& depth;
+            explicit ReplicateDepthGuard(uint32_t& d) noexcept : depth(d) { ++depth; }
+            ~ReplicateDepthGuard() noexcept { --depth; }
+          };
+          static thread_local uint32_t replicate_depth = 0u;
+          if (replicate_depth >= kMaxReplicateDepth) {
+            return std::unexpected(
+                Error::Make(ErrorCode::kElaboration,
+                            "unpacked array replication nesting depth limit exceeded", e.loc));
+          }
+          ReplicateDepthGuard depth_guard(replicate_depth);
+
+          if (node.count == nullptr) {
+            return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                               "missing replication count expression", e.loc));
+          }
+          SV_ASSIGN_OR_RETURN(const int64_t cnt, EvalElabConstI64(*node.count, env, pkg_envs));
+          if (cnt < 0) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration,
+                sv::Format("negative replication multiplier {} is illegal (IEEE 1800-2023 "
+                           "§11.4.12.1)",
+                           cnt),
+                e.loc));
+          }
+          const bool unpacked_target = (target_dims != nullptr && !target_dims->empty());
+          std::vector<AggregateConstValue> evaluated;
+          evaluated.reserve(node.elements.size());
+          bool any_array = false;
+          uint32_t max_rank = 0;
+          for (const ExprPtr& el : node.elements) {
+            if (el == nullptr) {
+              continue;
+            }
+            SV_ASSIGN_OR_RETURN(
+                AggregateConstValue ev,
+                EvalElabAggregateConst(*el, env, pkg_envs, nullptr, nullptr, mut_env));
+            const uint32_t rk = AggregateArrayRank(ev);
+            if (rk > 0u) {
+              any_array = true;
+              max_rank = std::max(max_rank, rk);
+            }
+            evaluated.push_back(std::move(ev));
+          }
+          if (unpacked_target || any_array) {
+            ArrayValue out;
+            const uint32_t target_rank = unpacked_target
+                                             ? static_cast<uint32_t>(target_dims->size())
+                                             : std::max<uint32_t>(1u, max_rank);
+            const bool leaf_scalar = (!unpacked_target || target_dims->size() == 1u);
+            if (unpacked_target) {
+              const ResolvedUnpackedDim& d0 = (*target_dims)[0];
+              out.is_queue = (d0.kind == RangeDim::Kind::kQueue);
+              out.is_dynamic = (d0.kind == RangeDim::Kind::kDynamic);
+              out.left_bound = (out.is_queue || out.is_dynamic) ? 0 : d0.left;
+              out.right_bound =
+                  (out.is_queue || out.is_dynamic) ? -1 : (d0.count > 0u ? d0.right : -1);
+            } else {
+              out.left_bound = 0;
+            }
+            std::vector<AggregateConstValue> unit;
+            for (AggregateConstValue& ev : evaluated) {
+              const uint32_t rk = AggregateArrayRank(ev);
+              if (ev.IsArray() && rk == target_rank) {
+                const auto& sub_elems = ev.AsArray()->elements;
+                if (sub_elems.size() > kMaxReplicateElements - unit.size()) {
+                  return std::unexpected(
+                      Error::Make(ErrorCode::kElaboration,
+                                  "unpacked array replication element limit exceeded", e.loc));
+                }
+                for (AggregateConstValue& sub : ev.AsArray()->elements) {
+                  unit.push_back(leaf_scalar ? CoerceConcatScalar(std::move(sub), target_type)
+                                             : std::move(sub));
+                }
+              } else {
+                if (unit.size() >= kMaxReplicateElements) {
+                  return std::unexpected(
+                      Error::Make(ErrorCode::kElaboration,
+                                  "unpacked array replication element limit exceeded", e.loc));
+                }
+                unit.push_back(leaf_scalar ? CoerceConcatScalar(std::move(ev), target_type)
+                                           : std::move(ev));
+              }
+            }
+            const auto repeat_count = static_cast<uint64_t>(cnt);
+            if (repeat_count > 0u && !unit.empty()) {
+              if (repeat_count > kMaxReplicateElements / unit.size()) {
+                return std::unexpected(
+                    Error::Make(ErrorCode::kElaboration,
+                                "unpacked array replication element limit exceeded", e.loc));
+              }
+              out.elements.reserve(static_cast<size_t>(repeat_count) * unit.size());
+              for (uint64_t r = 0; r < repeat_count; ++r) {
+                if (r + 1u == repeat_count) {
+                  for (AggregateConstValue& item : unit) {
+                    out.elements.push_back(std::move(item));
+                  }
+                } else {
+                  for (const AggregateConstValue& item : unit) {
+                    out.elements.push_back(item);
+                  }
+                }
+              }
+            }
+            if (!unpacked_target || out.is_queue || out.is_dynamic || out.right_bound < 0) {
+              out.left_bound = 0;
+              out.right_bound =
+                  out.elements.empty() ? -1 : static_cast<int32_t>(out.elements.size()) - 1;
+            }
+            return AggregateConstValue::MakeArray(std::move(out));
+          }
+          SV_ASSIGN_OR_RETURN(ConstValue cv,
+                              EvalElabConst(e, env, pkg_envs, std::nullopt, std::nullopt, mut_env));
+          return FromConstValue(std::move(cv));
         } else if constexpr (std::is_same_v<T, CastExpr>) {
           if (node.target_type == "const") {
             return EvalElabAggregateConst(*node.operand, env, pkg_envs, target_type, target_dims,

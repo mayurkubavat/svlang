@@ -2,7 +2,8 @@
 /// @brief Layer 2 TOML Waiver Parser, Glob Matcher, Waiver Reports, and Layer 3 Inline Scanner.
 ///
 /// Invariant: hard errors (`DiagnosticWaivability::kHardError`) can never be waived or demoted,
-/// and `--strict-ieee` blocks waiving or demoting `DiagnosticWaivability::kRelaxableError`.
+/// and `--strict-ieee` blocks waiving or demoting `DiagnosticWaivability::kRelaxableError`
+/// and enforces `DiagnosticWaivability::kStrictIeeeWarning` as a non-waivable error.
 
 #include "sv/base/waiver.hpp"
 
@@ -584,7 +585,9 @@ std::optional<WaiverAction> WaiverSet::Match(const Diagnostic& diag,
       waiv == DiagnosticWaivability::kHardError) {
     return std::nullopt;
   }
-  if (waiv == DiagnosticWaivability::kRelaxableError && strict_ieee) {
+  if ((waiv == DiagnosticWaivability::kRelaxableError ||
+       waiv == DiagnosticWaivability::kStrictIeeeWarning) &&
+      strict_ieee) {
     return std::nullopt;
   }
 
@@ -875,7 +878,9 @@ bool InlineWaiverTable::IsWaived(const Diagnostic& diag, std::string_view resolv
       waiv == DiagnosticWaivability::kHardError) {
     return false;
   }
-  if (waiv == DiagnosticWaivability::kRelaxableError && strict_ieee) {
+  if ((waiv == DiagnosticWaivability::kRelaxableError ||
+       waiv == DiagnosticWaivability::kStrictIeeeWarning) &&
+      strict_ieee) {
     return false;
   }
 
