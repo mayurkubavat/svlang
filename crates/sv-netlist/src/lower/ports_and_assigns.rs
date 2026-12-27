@@ -117,21 +117,24 @@ impl<'a> DesignLowerer<'a> {
                             let (tr, nd) = conn.expr.expect("checked Some");
                             let is_context_only_literal = {
                                 let t = &self.trees[tr];
-                                let mut cur = nd;
-                                while t.kind(cur) == SyntaxKind::ParenExpr {
-                                    let Some(inner) = t.children(cur).find(|&c| t.kind(c) != SyntaxKind::Attribute)
-                                    else {
-                                        break;
-                                    };
-                                    cur = inner;
-                                }
-                                match t.kind(cur) {
-                                    SyntaxKind::AssignPattern => true,
-                                    SyntaxKind::Literal => {
-                                        let raw = t.bare_text(cur);
-                                        matches!(raw.trim(), "'0" | "'1" | "'x" | "'X" | "'z" | "'Z")
+                                if ExprBinder::needs_target_type(t, nd) {
+                                    true
+                                } else {
+                                    let mut cur = nd;
+                                    while t.kind(cur) == SyntaxKind::ParenExpr {
+                                        let Some(inner) = t.children(cur).find(|&c| t.kind(c) != SyntaxKind::Attribute)
+                                        else {
+                                            break;
+                                        };
+                                        cur = inner;
                                     }
-                                    _ => false,
+                                    match t.kind(cur) {
+                                        SyntaxKind::Literal => {
+                                            let raw = t.bare_text(cur);
+                                            matches!(raw.trim(), "'0" | "'1" | "'x" | "'X" | "'z" | "'Z")
+                                        }
+                                        _ => false,
+                                    }
                                 }
                             };
                             if (binding_slice.is_some() || array_meta.is_some()) && !is_context_only_literal {

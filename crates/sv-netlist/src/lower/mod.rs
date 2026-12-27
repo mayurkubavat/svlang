@@ -22,7 +22,7 @@ mod ports_and_assigns;
 mod sva_attach;
 mod tristate;
 
-pub(crate) use sva_attach::{lower_external_property_on_netlist, lower_external_property_with_clocked};
+pub(crate) use sva_attach::{lower_external_property_on_netlist, lower_external_property_with_plan};
 
 use sv_semantic::expr::resolve_interface_port;
 use sv_semantic::fx::{FxMap, FxSet};
@@ -285,27 +285,34 @@ pub fn lower_design(trees: &[Tree], design: &ElaboratedDesign, config: &LowerCon
         return classify_diags_redacted(trees, &design.files, lowerer.builder.diags);
     }
     let mut pending_prophecy_clocks: Vec<(usize, Vec<StateId>)> = Vec::new();
+    let mut stateful_plans: Vec<Option<crate::sva_locals::StatefulLocalPlan>> = vec![None; properties.len()];
     for (idx, prop) in properties.iter_mut().enumerate() {
         if !prop.sva_locals.is_empty() {
-            let prophecy = crate::sva_locals::desugar_property_locals(&mut sva_arena, prop);
-            if !prophecy.is_empty() {
-                let map = prop_locals[idx].get_or_insert_with(FxMap::default);
-                let sids = crate::sva_locals::alloc_prophecy_states(&mut lowerer.builder, &prophecy, prop.loc, map);
-                pending_prophecy_clocks.push((idx, sids));
-            } else if !prop.sva_locals.is_empty() {
-                // Fallback placeholder so unsupported local-variable forms fail per-property rather than design-wide.
-                let map = prop_locals[idx].get_or_insert_with(FxMap::default);
-                for (lid, ty, _) in &prop.sva_locals {
-                    if let Some((w, s, four)) = ty.integral_shape() {
-                        let z = lowerer.builder.alloc_const(CVal::new(w, s, 0), four, prop.loc);
-                        map.insert(*lid, ObjVal::Packed(z));
+            match crate::sva_locals::desugar_property_locals(&mut sva_arena, prop) {
+                crate::sva_locals::LocalDesugar::Desugared => {}
+                crate::sva_locals::LocalDesugar::Prophecy(prophecy) => {
+                    let map = prop_locals[idx].get_or_insert_with(FxMap::default);
+                    let sids = crate::sva_locals::alloc_prophecy_states(&mut lowerer.builder, &prophecy, prop.loc, map);
+                    pending_prophecy_clocks.push((idx, sids));
+                }
+                crate::sva_locals::LocalDesugar::Stateful(plan) => {
+                    stateful_plans[idx] = Some(plan);
+                }
+                crate::sva_locals::LocalDesugar::Unsupported => {
+                    // Fallback placeholder so unsupported local-variable forms fail per-property rather than design-wide.
+                    let map = prop_locals[idx].get_or_insert_with(FxMap::default);
+                    for (lid, ty, _) in &prop.sva_locals {
+                        if let Some((w, s, four)) = ty.integral_shape() {
+                            let z = lowerer.builder.alloc_const(CVal::new(w, s, 0), four, prop.loc);
+                            map.insert(*lid, ObjVal::Packed(z));
+                        }
                     }
                 }
             }
         }
     }
     let (prop_expr_values, prop_expr_values_clocked) =
-        lowerer.lower_sva_properties(&sva_arena, &properties, &prop_locals);
+        lowerer.lower_sva_properties(&sva_arena, &properties, &prop_locals, &stateful_plans);
     for (pidx, sids) in pending_prophecy_clocks {
         if let Some(clk) = &properties[pidx].clock {
             let edge = match clk.edge {

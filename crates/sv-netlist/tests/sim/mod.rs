@@ -34,6 +34,7 @@ pub fn lower_testdata(filename: &str, params: &[(&str, &str)], cfg: &LowerConfig
 pub struct NetlistSim<'a> {
     pub nl: &'a Netlist,
     pub inputs: HashMap<String, CVal>,
+    pub undriven: HashMap<usize, CVal>,
     pub states: Vec<CVal>,
     pub mems: Vec<Vec<CVal>>,
     pub vals: Vec<CVal>,
@@ -91,6 +92,7 @@ impl<'a> NetlistSim<'a> {
         let mut sim = Self {
             nl,
             inputs,
+            undriven: HashMap::new(),
             states,
             mems,
             prev_vals: vals.clone(),
@@ -114,6 +116,15 @@ impl<'a> NetlistSim<'a> {
         self.inputs.insert(port.to_string(), cv.cast(p.width, p.signed));
     }
 
+    pub fn set_undriven_matching(&mut self, needle: &str, val: i128) {
+        for (idx, u) in self.nl.undriven.iter().enumerate() {
+            if u.signal.contains(needle) {
+                let vn = self.nl.value(u.value);
+                self.undriven.insert(idx, CVal::new(vn.width, vn.signed, val));
+            }
+        }
+    }
+
     pub fn out_cval(&mut self, port: &str) -> CVal {
         self.eval_comb();
         let o = self.nl.outputs.iter().find(|o| o.name == port).expect("unknown output port");
@@ -135,7 +146,9 @@ impl<'a> NetlistSim<'a> {
                     ValueKind::Input(pi) => self.inputs[&self.nl.inputs[*pi].name].clone(),
                     ValueKind::Const(c) => c.clone(),
                     ValueKind::StateOut(sid) => self.states[sid.0 as usize].clone(),
-                    ValueKind::Undriven(_) => CVal::new(node.width, node.signed, 0),
+                    ValueKind::Undriven(ui) => {
+                        self.undriven.get(ui).cloned().unwrap_or_else(|| CVal::new(node.width, node.signed, 0))
+                    }
                     ValueKind::MemRead { mem, addr } => {
                         let ac = &self.vals[addr.0 as usize];
                         let words = &self.mems[mem.0 as usize];

@@ -2686,3 +2686,372 @@ endmodule
     assert_eq!(e_gated.loc().map(|(f, l, _)| (f, l)), Some(("cdc_gated.sv", 3)), "{e_gated}");
     assert!(e_gated.message().contains("read combinationally as data"), "{e_gated}");
 }
+
+#[test]
+fn transparent_async_reset_same_step_sync_chain_free_async_computed_and_loop_rejection() {
+    // 1. Standard register + 2-FF async reset synchronizer + cascaded async reset + $past:
+    let nl = netlist(
+        "module arst_tr (\n\
+           input  logic       clk,\n\
+           input  logic       arst,\n\
+           input  logic [7:0] d,\n\
+           output logic [7:0] q,\n\
+           output logic       sync_q1,\n\
+           output logic       sync_q2,\n\
+           output logic [7:0] q_casc\n\
+         );\n\
+           always_ff @(posedge clk or posedge arst)\n\
+             if (arst) q <= 8'h5A;\n\
+             else      q <= d;\n\
+           always_ff @(posedge clk or posedge arst)\n\
+             if (arst) begin\n\
+               sync_q1 <= 1'b1;\n\
+               sync_q2 <= 1'b1;\n\
+             end else begin\n\
+               sync_q1 <= 1'b0;\n\
+               sync_q2 <= sync_q1;\n\
+             end\n\
+           always_ff @(posedge clk or posedge sync_q1)\n\
+             if (sync_q1) q_casc <= 8'h33;\n\
+             else         q_casc <= d;\n\
+         endmodule\n",
+    );
+    let mut opts = Options::default();
+    opts.transparent_async_reset = true;
+    opts.trace_outputs = true;
+    opts.zero_init = true;
+    let m = write(&nl, &opts).unwrap();
+    well_formed(&m.btor2);
+    // Backing states carry `$arst` suffix; trace outputs carry exact RTL names.
+    assert!(m.btor2.lines().any(|l| l.contains(" state ") && l.ends_with(" arst_tr.q$arst")), "{}", m.btor2);
+    assert!(
+        m.btor2.lines().any(|l| l.starts_with("") && l.contains(" output ") && l.ends_with(" arst_tr.q")),
+        "{}",
+        m.btor2
+    );
+
+    let mut sim = BtorSim::new(&m.btor2);
+    // Step 0: arst=0, d=0x11 -> q=0 (init), sync_q1=0, sync_q2=0, q_casc=0
+    sim.eval(&[("arst_tr.arst", 0), ("arst_tr.d", 0x11)]);
+    assert_eq!(sim.out("arst_tr.q"), 0x00);
+    assert_eq!(sim.out("arst_tr.sync_q1"), 0);
+    assert_eq!(sim.out("arst_tr.sync_q2"), 0);
+    assert_eq!(sim.out("arst_tr.q_casc"), 0x00);
+    sim.step();
+
+    // Step 1: arst=0, d=0x22 -> q=0x11 (clocked from step 0)
+    sim.eval(&[("arst_tr.arst", 0), ("arst_tr.d", 0x22)]);
+    assert_eq!(sim.out("arst_tr.q"), 0x11);
+    assert_eq!(sim.out("arst_tr.q_casc"), 0x11);
+    sim.step();
+
+    // Step 2: arst=1 -> IMMEDIATELY on step 2 (zero delay!), q=0x5A, sync_q1=1, sync_q2=1, AND cascaded q_casc=0x33!
+    sim.eval(&[("arst_tr.arst", 1), ("arst_tr.d", 0x99)]);
+    assert_eq!(sim.out("arst_tr.q"), 0x5A, "q must assert reset immediately in same step");
+    assert_eq!(sim.out("arst_tr.sync_q1"), 1, "sync_q1 must assert reset immediately");
+    assert_eq!(sim.out("arst_tr.sync_q2"), 1, "sync_q2 must assert reset immediately");
+    assert_eq!(sim.out("arst_tr.q_casc"), 0x33, "cascaded q_casc must assert reset in same step");
+    sim.step();
+
+    // Step 3: arst=0 -> backing state captured reset value on step 2, so q stays 0x5A, sync_q1=1, sync_q2=1!
+    sim.eval(&[("arst_tr.arst", 0), ("arst_tr.d", 0x77)]);
+    assert_eq!(sim.out("arst_tr.q"), 0x5A, "q must hold reset value at t+1 after arst deasserts");
+    assert_eq!(sim.out("arst_tr.sync_q1"), 1);
+    assert_eq!(sim.out("arst_tr.sync_q2"), 1);
+    assert_eq!(sim.out("arst_tr.q_casc"), 0x33);
+    sim.step();
+
+    // Step 4: arst=0 -> clocked update from step 3 takes effect (q=0x77, sync_q1=0, sync_q2=1)
+    sim.eval(&[("arst_tr.arst", 0), ("arst_tr.d", 0x88)]);
+    assert_eq!(sim.out("arst_tr.q"), 0x77);
+    assert_eq!(sim.out("arst_tr.sync_q1"), 0);
+    assert_eq!(sim.out("arst_tr.sync_q2"), 1);
+
+    // 2. FreeAsync clock + transparent_async_reset: arst asserts q immediately even when tick == 0!
+    let nl_fa = netlist(
+        "module fa_arst (\n\
+           input  logic       clk_a,\n\
+           input  logic       clk_b,\n\
+           input  logic       arst,\n\
+           input  logic [7:0] d,\n\
+           output logic [7:0] qa,\n\
+           output logic [7:0] qb\n\
+         );\n\
+           always_ff @(posedge clk_a or posedge arst)\n\
+             if (arst) qa <= 8'hA5;\n\
+             else      qa <= d;\n\
+           always_ff @(posedge clk_b or posedge arst)\n\
+             if (arst) qb <= 8'h0F;\n\
+             else      qb <= qa;\n\
+         endmodule\n",
+    );
+    let mut fa_opts = Options::default();
+    fa_opts.async_clock_groups = vec![vec!["clk_a".into()], vec!["clk_b".into()]];
+    fa_opts.transparent_async_reset = true;
+    fa_opts.trace_outputs = true;
+    fa_opts.zero_init = true;
+    let m_fa = write(&nl_fa, &fa_opts).unwrap();
+    well_formed(&m_fa.btor2);
+    let mut sim_fa = BtorSim::new(&m_fa.btor2);
+    // Tick clk_a once with arst=0, d=0x42
+    sim_fa.eval(&[("svlang_tick_clk_a", 1), ("svlang_tick_clk_b", 0), ("fa_arst.arst", 0), ("fa_arst.d", 0x42)]);
+    sim_fa.step();
+    sim_fa.eval(&[("svlang_tick_clk_a", 0), ("svlang_tick_clk_b", 0), ("fa_arst.arst", 0), ("fa_arst.d", 0x99)]);
+    assert_eq!(sim_fa.out("fa_arst.qa"), 0x42);
+    // Now assert arst=1 with BOTH tick_clk_a=0 and tick_clk_b=0 -> immediate reset!
+    sim_fa.eval(&[("svlang_tick_clk_a", 0), ("svlang_tick_clk_b", 0), ("fa_arst.arst", 1), ("fa_arst.d", 0x99)]);
+    assert_eq!(sim_fa.out("fa_arst.qa"), 0xA5, "FreeAsync qa must reset immediately even with tick=0");
+    assert_eq!(sim_fa.out("fa_arst.qb"), 0x0F, "FreeAsync qb must reset immediately even with tick=0");
+    sim_fa.step();
+    // Next step: arst=0, tick=0 -> still holds reset value!
+    sim_fa.eval(&[("svlang_tick_clk_a", 0), ("svlang_tick_clk_b", 0), ("fa_arst.arst", 0), ("fa_arst.d", 0x99)]);
+    assert_eq!(sim_fa.out("fa_arst.qa"), 0xA5);
+    assert_eq!(sim_fa.out("fa_arst.qb"), 0x0F);
+
+    // 3. Computed clock register + transparent_async_reset:
+    let nl_cg = netlist(
+        "module cg_arst (\n\
+           input  logic       clk,\n\
+           input  logic       en,\n\
+           input  logic       arst,\n\
+           input  logic [7:0] d,\n\
+           output logic [7:0] q_ref,\n\
+           output logic [7:0] q_g\n\
+         );\n\
+           logic gclk;\n\
+           assign gclk = clk & en;\n\
+           always_ff @(posedge clk or posedge arst)\n\
+             if (arst) q_ref <= 8'hC3;\n\
+             else      q_ref <= d;\n\
+           always_ff @(posedge gclk or posedge arst)\n\
+             if (arst) q_g <= 8'hC3;\n\
+             else      q_g <= d;\n\
+         endmodule\n",
+    );
+    let mut cg_opts = Options::default();
+    cg_opts.clocks = vec![Clock { input: "clk".into(), half_period: 1, phase: 0 }];
+    cg_opts.transparent_async_reset = true;
+    cg_opts.trace_outputs = true;
+    cg_opts.zero_init = true;
+    let m_cg = write(&nl_cg, &cg_opts).unwrap();
+    well_formed(&m_cg.btor2);
+    let mut sim_cg = BtorSim::new(&m_cg.btor2);
+    // Tick 0 (clk=0, en=1, arst=0, d=0x12) -> gclk=0
+    sim_cg.eval(&[("cg_arst.clk", 0), ("cg_arst.en", 1), ("cg_arst.arst", 0), ("cg_arst.d", 0x12)]);
+    sim_cg.step();
+    // Tick 1 (clk=1, en=1, arst=0, d=0x12) -> posedge gclk fires -> q_g=0x12
+    sim_cg.eval(&[("cg_arst.clk", 1), ("cg_arst.en", 1), ("cg_arst.arst", 0), ("cg_arst.d", 0x12)]);
+    assert_eq!(sim_cg.out("cg_arst.q_g"), 0x12);
+    sim_cg.step();
+    // Tick 2 (clk=0, en=0, arst=1, d=0x99) -> gclk completely idle, arst=1 -> q_g immediately 0xC3!
+    sim_cg.eval(&[("cg_arst.clk", 0), ("cg_arst.en", 0), ("cg_arst.arst", 1), ("cg_arst.d", 0x99)]);
+    assert_eq!(sim_cg.out("cg_arst.q_g"), 0xC3, "computed-clock register must assert transparent arst immediately");
+    sim_cg.step();
+    // Tick 3 (clk=1, en=0, arst=0) -> holds 0xC3
+    sim_cg.eval(&[("cg_arst.clk", 1), ("cg_arst.en", 0), ("cg_arst.arst", 0), ("cg_arst.d", 0x99)]);
+    assert_eq!(sim_cg.out("cg_arst.q_g"), 0xC3, "computed-clock register must hold reset value after arst deasserts");
+
+    // 4. Combinational loop through async reset (`arst = q`) must fail closed with `Fail::Rejected`!
+    let nl_loop = netlist(
+        "module arst_loop (input logic clk, d, output logic q);\n\
+           always_ff @(posedge clk or posedge q)\n\
+             if (q) q <= 1'b0;\n\
+             else   q <= d;\n\
+         endmodule\n",
+    );
+    let mut loop_opts = Options::default();
+    loop_opts.transparent_async_reset = true;
+    let err = write(&nl_loop, &loop_opts).unwrap_err();
+    assert!(matches!(err, Fail::Rejected(_)), "expected Rejected for async-reset self-loop, got {err:?}");
+    assert!(err.message().contains("asynchronous reset depends on its own value"), "{err}");
+}
+
+#[test]
+fn exhaustive_two_state_casez_dead_default_pruning_btor2() {
+    // 1. 1-bit casez + 16-bit priority casez with `default: 'x` must emit ZERO x_const_inputs!
+    let nl_exh = netlist(
+        "module arb_exh (\n\
+           input  logic        sel1,\n\
+           input  logic [15:0] req,\n\
+           output logic [7:0]  y1,\n\
+           output logic [3:0]  idx\n\
+         );\n\
+           always_comb begin\n\
+             casez (sel1)\n\
+               1'd0:    y1 = 8'hAA;\n\
+               1'd1:    y1 = 8'h55;\n\
+               default: y1 = {8{1'bx}};\n\
+             endcase\n\
+           end\n\
+           always_comb begin\n\
+             casez (req)\n\
+               16'b1???????????????: idx = 4'd15;\n\
+               16'b01??????????????: idx = 4'd14;\n\
+               16'b001?????????????: idx = 4'd13;\n\
+               16'b0001????????????: idx = 4'd12;\n\
+               16'b00001???????????: idx = 4'd11;\n\
+               16'b000001??????????: idx = 4'd10;\n\
+               16'b0000001?????????: idx = 4'd9;\n\
+               16'b00000001????????: idx = 4'd8;\n\
+               16'b000000001???????: idx = 4'd7;\n\
+               16'b0000000001??????: idx = 4'd6;\n\
+               16'b00000000001?????: idx = 4'd5;\n\
+               16'b000000000001????: idx = 4'd4;\n\
+               16'b0000000000001???: idx = 4'd3;\n\
+               16'b00000000000001??: idx = 4'd2;\n\
+               16'b000000000000001?: idx = 4'd1;\n\
+               16'b0000000000000001: idx = 4'd0;\n\
+               16'b0000000000000000: idx = 4'd0;\n\
+               default:              idx = 4'bxxxx;\n\
+             endcase\n\
+           end\n\
+         endmodule\n",
+    );
+    let mut opts = Options::default();
+    opts.trace_outputs = true;
+    let m = write(&nl_exh, &opts).unwrap();
+    well_formed(&m.btor2);
+    assert!(
+        m.x_sources.x_const_inputs.is_empty(),
+        "exhaustive 2-state casez must prune dead default 'x without allocating svlang_x_* inputs: {:?}",
+        m.x_sources.x_const_inputs
+    );
+    let mut sim = BtorSim::new(&m.btor2);
+    sim.eval(&[("arb_exh.sel1", 0), ("arb_exh.req", 0x0000)]);
+    assert_eq!(sim.out("arb_exh.y1"), 0xAA);
+    assert_eq!(sim.out("arb_exh.idx"), 0);
+    sim.eval(&[("arb_exh.sel1", 1), ("arb_exh.req", 0x0085)]);
+    assert_eq!(sim.out("arb_exh.y1"), 0x55);
+    assert_eq!(sim.out("arb_exh.idx"), 7);
+    sim.eval(&[("arb_exh.sel1", 1), ("arb_exh.req", 0x8000)]);
+    assert_eq!(sim.out("arb_exh.idx"), 15);
+
+    // 2. Non-exhaustive casez (missing 16'b0000...0000) MUST keep `default: 4'bxxxx` live!
+    let nl_non = netlist(
+        "module arb_non (input logic [3:0] req, output logic [1:0] idx);\n\
+           always_comb begin\n\
+             casez (req)\n\
+               4'b1???: idx = 2'd3;\n\
+               4'b01??: idx = 2'd2;\n\
+               4'b001?: idx = 2'd1;\n\
+               4'b0001: idx = 2'd0;\n\
+               default: idx = 2'bxx;\n\
+             endcase\n\
+           end\n\
+         endmodule\n",
+    );
+    let m_non = write(&nl_non, &opts).unwrap();
+    well_formed(&m_non.btor2);
+    assert!(!m_non.x_sources.x_const_inputs.is_empty(), "non-exhaustive casez must keep default 'x live");
+}
+
+#[test]
+fn untyped_assign_patterns_chained_ternary_compare_cast_and_inst_array_btor2() {
+    let nl = netlist(
+        "module leaf_p (input logic [7:0] p, output logic [7:0] q);\n\
+           assign q = p;\n\
+         endmodule\n\
+         module pat_expr_btor (\n\
+           input  logic       c1, c2,\n\
+           input  logic [7:0] a,\n\
+           output logic [7:0] y_chain,\n\
+           output logic       y_eq_l, y_eq_r,\n\
+           output logic [7:0] y_cast,\n\
+           output logic signed [7:0] y_scast,\n\
+           output logic [7:0] y_arr0, y_arr1\n\
+         );\n\
+           assign y_chain = c1 ? (c2 ? a : '{default: 1'b0}) : '{default: 1'b0};\n\
+           assign y_eq_l  = (c1 ? a : '{default: 1'b0}) == '{default: 1'b0};\n\
+           assign y_eq_r  = '{default: 1'b0} == (c1 ? a : '{default: 1'b0});\n\
+           assign y_cast  = 8'(c1 ? '{default: 1'b0} : '{default: 1'b1});\n\
+           assign y_scast = signed'('{default: 1'b1});\n\
+           logic [7:0] arr_q [0:1];\n\
+           leaf_p u_leaf [0:1] (.p(c1 ? '{default: 1'b0} : '{default: 1'b1}), .q(arr_q));\n\
+           assign y_arr0 = arr_q[0];\n\
+           assign y_arr1 = arr_q[1];\n\
+         endmodule\n",
+    );
+    let mut opts = Options::default();
+    opts.trace_outputs = true;
+    let m = write(&nl, &opts).unwrap();
+    well_formed(&m.btor2);
+    let mut sim = BtorSim::new(&m.btor2);
+    sim.eval(&[("pat_expr_btor.c1", 1), ("pat_expr_btor.c2", 1), ("pat_expr_btor.a", 0x42)]);
+    assert_eq!(sim.out("pat_expr_btor.y_chain"), 0x42);
+    assert_eq!(sim.out("pat_expr_btor.y_eq_l"), 0);
+    assert_eq!(sim.out("pat_expr_btor.y_eq_r"), 0);
+    assert_eq!(sim.out("pat_expr_btor.y_cast"), 0x00);
+    assert_eq!(sim.out("pat_expr_btor.y_scast"), 0xFF);
+    assert_eq!(sim.out("pat_expr_btor.y_arr0"), 0x00);
+    assert_eq!(sim.out("pat_expr_btor.y_arr1"), 0x00);
+
+    sim.eval(&[("pat_expr_btor.c1", 0), ("pat_expr_btor.c2", 1), ("pat_expr_btor.a", 0x42)]);
+    assert_eq!(sim.out("pat_expr_btor.y_chain"), 0x00);
+    assert_eq!(sim.out("pat_expr_btor.y_eq_l"), 1);
+    assert_eq!(sim.out("pat_expr_btor.y_eq_r"), 1);
+    assert_eq!(sim.out("pat_expr_btor.y_cast"), 0xFF);
+    assert_eq!(sim.out("pat_expr_btor.y_arr0"), 0xFF);
+    assert_eq!(sim.out("pat_expr_btor.y_arr1"), 0xFF);
+}
+
+#[test]
+fn stateful_sva_counter_and_multiclock_unbounded_liveness_emit_btor2() {
+    // 1. 64-bit `longint` stateful SVA counter in single-clock design -> well-formed Btor2 with bad line:
+    let mut nl_cnt = netlist(
+        "module sva_cnt_btor (\n\
+           input logic clk, rst_n, start, inc, done,\n\
+           input logic [63:0] expected\n\
+         );\n\
+           property p_cnt;\n\
+             longint cnt = 0;\n\
+             @(posedge clk) disable iff (!rst_n)\n\
+             (start, cnt = 0) |-> ((inc, cnt = cnt + 1) or (!inc))[*0:$] ##1 (done && cnt == expected);\n\
+           endproperty\n\
+           a_cnt: assert property (p_cnt);\n\
+         endmodule\n",
+    );
+    let out = nl_cnt.compile_properties(&Default::default());
+    assert!(matches!(out[0], sv_netlist::PropertyOutcome::Compiled { .. }), "{out:?}");
+    let m_cnt = write(&nl_cnt, &Options::default()).unwrap();
+    well_formed(&m_cnt.btor2);
+    assert!(m_cnt.btor2.lines().any(|l| l.contains(" bad ") && l.ends_with(" sva_cnt_btor.a_cnt")), "{}", m_cnt.btor2);
+
+    // 2. Cross-clock `##[1:$]` + `s_eventually` over single-clock NFA -> well-formed Btor2 with justice line:
+    let mut nl_mc = netlist(
+        "module sva_mc_btor (input logic clk_a, clk_b, req, a, b, ack);\n\
+           p_ev_seq: assert property (@(posedge clk_a) req |-> s_eventually (@(posedge clk_b) (a ##1 b)));\n\
+           p_unb_del: assert property (@(posedge clk_a) req |-> strong(##[1:$] @(posedge clk_b) ack));\n\
+         endmodule\n",
+    );
+    let out_mc = nl_mc.compile_properties(&Default::default());
+    assert!(
+        matches!(
+            out_mc[0],
+            sv_netlist::PropertyOutcome::Liveness { .. }
+                | sv_netlist::PropertyOutcome::Compiled { liveness: Some(_), .. }
+        ),
+        "{out_mc:?}"
+    );
+    assert!(
+        matches!(
+            out_mc[1],
+            sv_netlist::PropertyOutcome::Liveness { .. }
+                | sv_netlist::PropertyOutcome::Compiled { liveness: Some(_), .. }
+        ),
+        "{out_mc:?}"
+    );
+    let mut mc_opts = Options::default();
+    mc_opts.async_clock_groups = vec![vec!["clk_a".into()], vec!["clk_b".into()]];
+    let m_mc = write(&nl_mc, &mc_opts).unwrap();
+    well_formed(&m_mc.btor2);
+    assert!(
+        m_mc.btor2.lines().any(|l| l.contains(" justice 1 ") && l.ends_with(" sva_mc_btor.p_ev_seq")),
+        "{}",
+        m_mc.btor2
+    );
+    assert!(
+        m_mc.btor2.lines().any(|l| l.contains(" justice 1 ") && l.ends_with(" sva_mc_btor.p_unb_del")),
+        "{}",
+        m_mc.btor2
+    );
+}

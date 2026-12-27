@@ -385,6 +385,21 @@ impl McCtx<'_> {
         pulse
     }
 
+    /// Latches a pulse on `clk` after `min_cycles` ticks of `clk`, staying active on every
+    /// subsequent tick of `clk` (resettable on `disable iff`). Models unbounded `##[m:$]`
+    /// delays in multiclock antecedents and covers.
+    pub(super) fn sticky_pulse_on_clock(&mut self, pulse: ValueId, clk: ClockSpec, min_cycles: u32) -> ValueId {
+        let base = if min_cycles == 0 { pulse } else { self.shift_pulse_on_clock(pulse, clk, min_cycles) };
+        let e_clk = self.clock_edge(clk);
+        let base_at_clk = self.and(base, e_clk);
+        let base_at_clk = self.gate_dis(base_at_clk);
+        let (sid, sq) = self.alloc_ms_bit("wait", true);
+        let active = self.or(base_at_clk, sq);
+        self.nl.states[sid.0 as usize].next = self.gate_dis(active);
+        let out = self.and(active, e_clk);
+        self.gate_dis(out)
+    }
+
     /// Combines two `ConsequentOut` results under conjunction (`and` / `if-else` / empty-match branches).
     pub(super) fn combine_and_out(&mut self, a: ConsequentOut, b: ConsequentOut) -> Result<ConsequentOut, String> {
         let safety = match (a.safety, b.safety) {

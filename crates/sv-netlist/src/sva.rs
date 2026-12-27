@@ -1892,18 +1892,24 @@ impl Netlist {
         // already lowered ride at the end of `prop_expr_values`, which is kept in step.
         let base = self.prop_expr_values.len();
         let base_clocked = self.prop_expr_values_clocked.len();
-        let mut owned_ext: Vec<Option<(ExprArena, sv_semantic::BoundProperty)>> = vec![None; properties.len()];
+        let mut owned_ext: Vec<
+            Option<(ExprArena, sv_semantic::BoundProperty, Option<crate::sva_locals::StatefulLocalPlan>)>,
+        > = vec![None; properties.len()];
         for (i, x) in properties.iter().enumerate() {
             if !x.property.sva_locals.is_empty() {
                 let mut a = x.arena.clone();
                 let mut p = x.property.clone();
-                let prophecy = crate::sva_locals::desugar_property_locals(&mut a, &mut p);
-                if !prophecy.is_empty() {
-                    // Re-attach prophecy vars to `sva_locals` so `lower_external_property_on_netlist`
-                    // allocates their constant state registers on `self`!
-                    p.sva_locals = prophecy.into_iter().map(|(id, ty)| (id, ty, None)).collect();
-                }
-                owned_ext[i] = Some((a, p));
+                let stateful = match crate::sva_locals::desugar_property_locals(&mut a, &mut p) {
+                    crate::sva_locals::LocalDesugar::Desugared | crate::sva_locals::LocalDesugar::Unsupported => None,
+                    crate::sva_locals::LocalDesugar::Prophecy(prophecy) => {
+                        // Re-attach prophecy vars to `sva_locals` so `lower_external_property_with_plan`
+                        // allocates their constant state registers on `self`!
+                        p.sva_locals = prophecy.into_iter().map(|(id, ty)| (id, ty, None)).collect();
+                        None
+                    }
+                    crate::sva_locals::LocalDesugar::Stateful(plan) => Some(plan),
+                };
+                owned_ext[i] = Some((a, p, stateful));
             }
         }
         struct LoweredExt {
@@ -1914,17 +1920,18 @@ impl Netlist {
         }
         let mut lowered: Vec<Result<LoweredExt, String>> = Vec::new();
         for (i, x) in properties.iter().enumerate() {
-            let (ar, pr) = match &owned_ext[i] {
-                Some((a, p)) => (a, p),
-                None => (x.arena, x.property),
+            let (ar, pr, plan) = match &owned_ext[i] {
+                Some((a, p, pl)) => (a, p, pl.as_ref()),
+                None => (x.arena, x.property, None),
             };
             lowered.push(
-                match crate::lower::lower_external_property_with_clocked(
+                match crate::lower::lower_external_property_with_plan(
                     self,
                     trees,
                     design,
                     ar,
                     pr,
+                    plan,
                     false,
                     opts.isunknown_is_false,
                 ) {
@@ -1954,7 +1961,7 @@ impl Netlist {
                 }
             };
             let (ar, pr) = match &owned_ext[i] {
-                Some((a, p)) => (a, p),
+                Some((a, p, _)) => (a, p),
                 None => (x.arena, x.property),
             };
             let mut leaves = vec![None; ar.exprs.len()];

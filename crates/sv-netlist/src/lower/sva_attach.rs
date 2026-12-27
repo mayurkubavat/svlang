@@ -12,8 +12,8 @@ use crate::builder::{BuildKind, NetBuilder};
 use crate::drivers::SignalSlot;
 use crate::expr_lower::{extract_lsb_bit0, ExprLowerer, FuncInliner, ObjSlot, ObjVal};
 use crate::ir::{
-    Check, CheckKind, ClockSpec, Edge, FreeKind, LowerConfig, MemId, Netlist, NetlistDiag, ValueId, ValueKind,
-    ValueNode,
+    Check, CheckKind, ClockSpec, Edge, FreeKind, LowerConfig, MemId, NetOp, Netlist, NetlistDiag, State, StateId,
+    UndrivenSlice, ValueId, ValueKind, ValueNode,
 };
 
 use super::DesignLowerer;
@@ -89,6 +89,7 @@ impl<'a> DesignLowerer<'a> {
         sva_arena: &ExprArena,
         properties: &[BoundProperty],
         prop_locals: &[Option<FxMap<LocalId, ObjVal>>],
+        stateful_plans: &[Option<crate::sva_locals::StatefulLocalPlan>],
     ) -> (Vec<Option<ValueId>>, Vec<ClockedPropValue>) {
         let mut out = vec![None; sva_arena.exprs.len()];
         let mut out_clocked: FxMap<(ExprId, Option<ClockSpec>), ValueId> = FxMap::default();
@@ -102,6 +103,7 @@ impl<'a> DesignLowerer<'a> {
 
         for (idx, prop) in properties.iter().enumerate() {
             let cur_locals = prop_locals.get(idx).and_then(|o| o.as_ref()).unwrap_or(&empty_locals);
+            let plan = stateful_plans.get(idx).and_then(|o| o.as_ref());
             lower_bound_property_exprs(
                 sva_arena,
                 prop,
@@ -110,6 +112,7 @@ impl<'a> DesignLowerer<'a> {
                 &placeholders,
                 &empty_syms,
                 cur_locals,
+                plan,
                 self,
                 &mut builder,
                 &mut out,
@@ -222,6 +225,173 @@ fn expr_has_sampled_call(arena: &ExprArena, id: ExprId) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn materialize_stateful_locals<I: FuncInliner>(
+    plan: &crate::sva_locals::StatefulLocalPlan,
+    arena: &ExprArena,
+    config: &LowerConfig,
+    top_clk: Option<ClockSpec>,
+    dis_val: Option<ValueId>,
+    sym_slots: &FxMap<SymbolId, ObjSlot>,
+    placeholders: &[ValueId],
+    empty_syms: &FxMap<SymbolId, ObjVal>,
+    base_locals: &FxMap<LocalId, ObjVal>,
+    inliner: &mut I,
+    builder: &mut NetBuilder,
+    loc: Loc,
+) -> Option<FxMap<LocalId, ObjVal>> {
+    let to_bool_2state = |builder: &mut NetBuilder, v: ValueId| -> ValueId {
+        let (w, _, f4) = builder.node_shape(v);
+        let b = if w == 1 { v } else { builder.alloc_op(NetOp::RedOr, vec![v], 1, false, f4, loc) };
+        if builder.node_shape(b).2 {
+            builder.alloc_op(NetOp::CastFourState { four_state: false }, vec![b], 1, false, false, loc)
+        } else {
+            b
+        }
+    };
+    let lower_with =
+        |builder: &mut NetBuilder, inliner: &mut I, locals: &FxMap<LocalId, ObjVal>, eid: ExprId| -> Option<ValueId> {
+            let mut lowerer = ExprLowerer {
+                arena,
+                config,
+                active_clock: top_clk,
+                sym_slots,
+                slot_placeholders: placeholders,
+                cur_syms: empty_syms,
+                cur_locals: locals,
+                inliner,
+            };
+            lowerer.lower_packed(builder, eid)
+        };
+
+    let mut local_map = base_locals.clone();
+    let start_raw = lower_with(builder, inliner, &local_map, plan.start_cond)?;
+    let start_b = to_bool_2state(builder, start_raw);
+
+    let pick_idx = builder.undriven.len();
+    let pick_name = format!("{}._sva_loc_pick_{}", builder.top, pick_idx);
+    let pick = builder.alloc_raw(1, false, false, BuildKind::Undriven(pick_idx), Some(pick_name.clone()), loc);
+    builder.undriven.push(UndrivenSlice { signal: pick_name, hi: 0, lo: 0, value: pick, loc, free: FreeKind::AnySeq });
+
+    let picked_sid = StateId(builder.states.len() as u32);
+    let picked_name = format!("{}._sva_loc_picked_{}", builder.top, picked_sid.0);
+    let picked_out =
+        builder.alloc_raw(1, false, false, BuildKind::StateOut(picked_sid), Some(picked_name.clone()), loc);
+    builder.states.push(State {
+        id: picked_sid,
+        name: picked_name,
+        width: 1,
+        signed: false,
+        four_state: false,
+        clock: top_clk,
+        async_reset: None,
+        init: Some(CVal::new(1, false, 0)),
+        next: picked_out,
+        latch_enable: None,
+        model_step: false,
+        out: picked_out,
+        loc,
+    });
+
+    let not_picked = builder.alloc_not1(picked_out, loc);
+    let mut take = builder.alloc_and1(not_picked, pick, loc);
+    take = builder.alloc_and1(take, start_b, loc);
+    if let Some(dv) = dis_val {
+        let db = to_bool_2state(builder, dv);
+        let not_dis = builder.alloc_not1(db, loc);
+        take = builder.alloc_and1(take, not_dis, loc);
+    }
+    builder.states[picked_sid.0 as usize].next = builder.alloc_or1(picked_out, take, loc);
+    local_map.insert(plan.take_local_id, ObjVal::Packed(take));
+
+    let mut reg_info = Vec::with_capacity(plan.vars.len());
+    for v in &plan.vars {
+        let (w, signed, four) = v.ty.integral_shape()?;
+        let init_raw = lower_with(builder, inliner, &local_map, v.init_expr)?;
+        let init_v = builder.resize_val(init_raw, w, signed, four, loc);
+
+        let sid = StateId(builder.states.len() as u32);
+        let name = format!("{}._sva_loc_cnt_{}_{}", builder.top, v.local_id.0, sid.0);
+        let reg_out = builder.alloc_raw(w, signed, four, BuildKind::StateOut(sid), Some(name.clone()), loc);
+        builder.states.push(State {
+            id: sid,
+            name,
+            width: w,
+            signed,
+            four_state: four,
+            clock: top_clk,
+            async_reset: None,
+            init: Some(CVal::new(w, signed, 0)),
+            next: reg_out,
+            latch_enable: None,
+            model_step: false,
+            out: reg_out,
+            loc,
+        });
+        let cnt_before = builder.alloc_op(NetOp::Mux, vec![take, init_v, reg_out], w, signed, four, loc);
+        local_map.insert(v.local_id, ObjVal::Packed(cnt_before));
+        reg_info.push((sid, cnt_before, w, signed, four));
+    }
+
+    for (v, (sid, cnt_before, w, signed, four)) in plan.vars.iter().zip(reg_info) {
+        let rhs_raw = lower_with(builder, inliner, &local_map, v.upd_rhs)?;
+        let rhs_v = builder.resize_val(rhs_raw, w, signed, four, loc);
+        let uc_b = match v.upd_cond {
+            Some(uc) => {
+                let raw = lower_with(builder, inliner, &local_map, uc)?;
+                to_bool_2state(builder, raw)
+            }
+            None => builder.alloc_const(CVal::new(1, false, 1), false, loc),
+        };
+        let upd_en = if let Some(fc) = v.freeze_on {
+            let fc_raw = lower_with(builder, inliner, &local_map, fc)?;
+            let fc_b = to_bool_2state(builder, fc_raw);
+            let not_fc = builder.alloc_not1(fc_b, loc);
+            let act_sid = StateId(builder.states.len() as u32);
+            let act_name = format!("{}._sva_loc_act_{}", builder.top, act_sid.0);
+            let act_out = builder.alloc_raw(1, false, false, BuildKind::StateOut(act_sid), Some(act_name.clone()), loc);
+            builder.states.push(State {
+                id: act_sid,
+                name: act_name,
+                width: 1,
+                signed: false,
+                four_state: false,
+                clock: top_clk,
+                async_reset: None,
+                init: Some(CVal::new(1, false, 0)),
+                next: act_out,
+                latch_enable: None,
+                model_step: false,
+                out: act_out,
+                loc,
+            });
+            let (active_now, active_next) = if plan.loop_starts_next_tick {
+                let not_take = builder.alloc_not1(take, loc);
+                let an = builder.alloc_and1(act_out, not_take, loc);
+                let keep = builder.alloc_and1(act_out, not_fc, loc);
+                let nxt = builder.alloc_or1(take, keep, loc);
+                (an, nxt)
+            } else {
+                let an = builder.alloc_or1(take, act_out, loc);
+                let nxt = builder.alloc_and1(an, not_fc, loc);
+                (an, nxt)
+            };
+            builder.states[act_sid.0 as usize].next = active_next;
+            builder.alloc_and1(active_now, uc_b, loc)
+        } else if plan.loop_starts_next_tick {
+            let not_take = builder.alloc_not1(take, loc);
+            builder.alloc_and1(not_take, uc_b, loc)
+        } else {
+            uc_b
+        };
+        let cnt_after = builder.alloc_op(NetOp::Mux, vec![upd_en, rhs_v, cnt_before], w, signed, four, loc);
+        builder.states[sid.0 as usize].next = cnt_after;
+        local_map.insert(v.after_local_id, ObjVal::Packed(cnt_after));
+    }
+
+    Some(local_map)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lower_bound_property_exprs<I: FuncInliner>(
     arena: &ExprArena,
     prop: &BoundProperty,
@@ -230,17 +400,18 @@ fn lower_bound_property_exprs<I: FuncInliner>(
     placeholders: &[ValueId],
     empty_syms: &FxMap<SymbolId, ObjVal>,
     empty_locals: &FxMap<sv_semantic::LocalId, ObjVal>,
+    stateful_plan: Option<&crate::sva_locals::StatefulLocalPlan>,
     inliner: &mut I,
     builder: &mut NetBuilder,
     out: &mut [Option<ValueId>],
     out_clocked: &mut FxMap<(ExprId, Option<ClockSpec>), ValueId>,
     out_clocked_order: &mut Vec<(ExprId, Option<ClockSpec>)>,
 ) {
-    let mut lower_one_or_case2 = |eid: ExprId,
-                                  is_clk_sig: bool,
-                                  active_clock: Option<ClockSpec>,
-                                  builder: &mut NetBuilder,
-                                  is_if_cond: bool|
+    let mut lower_one_base = |eid: ExprId,
+                              is_clk_sig: bool,
+                              active_clock: Option<ClockSpec>,
+                              builder: &mut NetBuilder,
+                              is_if_cond: bool|
      -> Option<ValueId> {
         let idx = eid.0 as usize;
         let has_sampled = !is_clk_sig && expr_has_sampled_call(arena, eid);
@@ -297,6 +468,75 @@ fn lower_bound_property_exprs<I: FuncInliner>(
         let iff = clock.iff.and_then(|iff_e| lower_one(iff_e, false, Some(base_clk), builder, false));
         Some(ClockSpec { signal: sig_val, edge, iff })
     }
+
+    let top_clk = prop.clock.as_ref().and_then(|c| resolve_sva_clock(c, &mut lower_one_base, builder));
+    let dis_val = prop.disable_iff.and_then(|dis| lower_one_base(dis, false, top_clk, builder, false));
+    let _ = lower_one_base;
+
+    let owned_locals: Option<FxMap<LocalId, ObjVal>> = stateful_plan.and_then(|plan| {
+        materialize_stateful_locals(
+            plan,
+            arena,
+            config,
+            top_clk,
+            dis_val,
+            sym_slots,
+            placeholders,
+            empty_syms,
+            empty_locals,
+            inliner,
+            builder,
+            prop.loc,
+        )
+    });
+    let eff_locals = owned_locals.as_ref().unwrap_or(empty_locals);
+
+    let mut lower_one_or_case2 = |eid: ExprId,
+                                  is_clk_sig: bool,
+                                  active_clock: Option<ClockSpec>,
+                                  builder: &mut NetBuilder,
+                                  is_if_cond: bool|
+     -> Option<ValueId> {
+        let idx = eid.0 as usize;
+        let has_sampled = !is_clk_sig && expr_has_sampled_call(arena, eid);
+        if has_sampled {
+            if let Some(&existing) = out_clocked.get(&(eid, active_clock)) {
+                return Some(existing);
+            }
+        } else if let Some(existing) = out.get(idx).and_then(|v| *v) {
+            return Some(existing);
+        }
+        let loc = arena.get(eid).loc;
+        let mut lowerer = ExprLowerer {
+            arena,
+            config,
+            active_clock,
+            sym_slots,
+            slot_placeholders: placeholders,
+            cur_syms: empty_syms,
+            cur_locals: eff_locals,
+            inliner,
+        };
+        let raw = if is_if_cond && !config.allow_four_state_ops && is_sva_case_cond_2state(arena, eid) {
+            lower_sva_case_cond_2state(arena, eid, &mut lowerer, builder)?
+        } else {
+            lowerer.lower_packed(builder, eid)?
+        };
+        let val = if is_clk_sig { extract_lsb_bit0(builder, raw, loc) } else { raw };
+        if has_sampled {
+            if out_clocked.insert((eid, active_clock), val).is_none() {
+                out_clocked_order.push((eid, active_clock));
+            }
+            if let Some(slot) = out.get_mut(idx) {
+                if slot.is_none() {
+                    *slot = Some(val);
+                }
+            }
+        } else if let Some(slot) = out.get_mut(idx) {
+            *slot = Some(val);
+        }
+        Some(val)
+    };
 
     /// Walks `seq` lowering all leaf expressions under the flowing clock per IEEE 1800-2023 §16.13.3,
     /// returning the trailing clock at the end of `seq`.
@@ -398,10 +638,6 @@ fn lower_bound_property_exprs<I: FuncInliner>(
         }
     }
 
-    let top_clk = prop.clock.as_ref().and_then(|c| resolve_sva_clock(c, &mut lower_one_or_case2, builder));
-    if let Some(dis) = prop.disable_iff {
-        let _ = lower_one_or_case2(dis, false, top_clk, builder, false);
-    }
     walk_prop(&prop.expr, top_clk, &mut lower_one_or_case2, builder);
 }
 
@@ -504,6 +740,20 @@ pub(crate) fn lower_external_property_with_clocked(
     allow_four_state_ops: bool,
     isunknown_is_false: bool,
 ) -> Result<ExternalPropValues, Vec<NetlistDiag>> {
+    lower_external_property_with_plan(nl, trees, design, arena, prop, None, allow_four_state_ops, isunknown_is_false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_external_property_with_plan(
+    nl: &mut Netlist,
+    trees: &[Tree],
+    design: &ElaboratedDesign,
+    arena: &ExprArena,
+    prop: &BoundProperty,
+    pre_stateful_plan: Option<&crate::sva_locals::StatefulLocalPlan>,
+    allow_four_state_ops: bool,
+    isunknown_is_false: bool,
+) -> Result<ExternalPropValues, Vec<NetlistDiag>> {
     let mut builder = NetBuilder::from_netlist(nl);
     builder.preserve_four_state_mux = allow_four_state_ops;
     let max_file = arena
@@ -589,22 +839,32 @@ pub(crate) fn lower_external_property_with_clocked(
     let mut owned_prop;
     let mut ext_locals = FxMap::default();
     let mut ext_prophecy_sids = Vec::new();
+    let mut owned_stateful_plan: Option<crate::sva_locals::StatefulLocalPlan> = None;
     let (arena_ref, prop_ref): (&ExprArena, &BoundProperty) = if !prop.sva_locals.is_empty() {
         owned_arena = arena.clone();
         owned_prop = prop.clone();
-        let prophecy = if crate::sva_locals::prop_has_match_items(&owned_prop.expr) {
+        let desugar = if crate::sva_locals::prop_has_match_items(&owned_prop.expr) {
             crate::sva_locals::desugar_property_locals(&mut owned_arena, &mut owned_prop)
         } else {
-            owned_prop.sva_locals.iter().map(|(id, ty, _)| (*id, ty.clone())).collect()
+            crate::sva_locals::LocalDesugar::Prophecy(
+                owned_prop.sva_locals.iter().map(|(id, ty, _)| (*id, ty.clone())).collect(),
+            )
         };
-        if !prophecy.is_empty() {
-            ext_prophecy_sids =
-                crate::sva_locals::alloc_prophecy_states(&mut builder, &prophecy, owned_prop.loc, &mut ext_locals);
-        } else if !owned_prop.sva_locals.is_empty() {
-            for (lid, ty, _) in &owned_prop.sva_locals {
-                if let Some((w, s, four)) = ty.integral_shape() {
-                    let z = builder.alloc_const(CVal::new(w, s, 0), four, owned_prop.loc);
-                    ext_locals.insert(*lid, ObjVal::Packed(z));
+        match desugar {
+            crate::sva_locals::LocalDesugar::Desugared => {}
+            crate::sva_locals::LocalDesugar::Prophecy(prophecy) => {
+                ext_prophecy_sids =
+                    crate::sva_locals::alloc_prophecy_states(&mut builder, &prophecy, owned_prop.loc, &mut ext_locals);
+            }
+            crate::sva_locals::LocalDesugar::Stateful(plan) => {
+                owned_stateful_plan = Some(plan);
+            }
+            crate::sva_locals::LocalDesugar::Unsupported => {
+                for (lid, ty, _) in &owned_prop.sva_locals {
+                    if let Some((w, s, four)) = ty.integral_shape() {
+                        let z = builder.alloc_const(CVal::new(w, s, 0), four, owned_prop.loc);
+                        ext_locals.insert(*lid, ObjVal::Packed(z));
+                    }
                 }
             }
         }
@@ -612,6 +872,7 @@ pub(crate) fn lower_external_property_with_clocked(
     } else {
         (arena, prop)
     };
+    let eff_stateful_plan = pre_stateful_plan.or(owned_stateful_plan.as_ref());
     let mut lowered_map: Vec<Option<ValueId>> = vec![None; arena_ref.exprs.len()];
     let mut lowered_clocked: FxMap<(ExprId, Option<ClockSpec>), ValueId> = FxMap::default();
     let mut lowered_clocked_order: Vec<(ExprId, Option<ClockSpec>)> = Vec::new();
@@ -626,6 +887,7 @@ pub(crate) fn lower_external_property_with_clocked(
             &placeholders,
             &empty_syms,
             &ext_locals,
+            eff_stateful_plan,
             &mut inliner,
             &mut builder,
             &mut lowered_map,
@@ -687,6 +949,7 @@ pub(crate) fn lower_external_property_with_clocked(
             &ph_rc,
             &empty_syms,
             &ext_locals,
+            eff_stateful_plan,
             &mut lowerer,
             &mut builder,
             &mut lowered_map,
@@ -724,7 +987,11 @@ pub(crate) fn lower_external_property_with_clocked(
     let old_val_len = nl.values.len();
     let old_samp_len = nl.sampled.len();
     let old_state_len = nl.states.len();
-    if builder.nodes.len() > old_val_len || builder.sampled.len() > old_samp_len || builder.states.len() > old_state_len
+    let old_undriven_len = nl.undriven.len();
+    if builder.nodes.len() > old_val_len
+        || builder.sampled.len() > old_samp_len
+        || builder.states.len() > old_state_len
+        || builder.undriven.len() > old_undriven_len
     {
         let resolve_alias = |mut v: ValueId| -> ValueId {
             while let BuildKind::Alias(next) = builder.nodes[v.0 as usize].kind {
@@ -791,6 +1058,10 @@ pub(crate) fn lower_external_property_with_clocked(
                 *le = resolve_alias(*le);
             }
             nl.states.push(st);
+        }
+        for mut u in builder.undriven.into_iter().skip(old_undriven_len) {
+            u.value = resolve_alias(u.value);
+            nl.undriven.push(u);
         }
         for (_, vid) in &mut pairs {
             *vid = resolve_alias(*vid);

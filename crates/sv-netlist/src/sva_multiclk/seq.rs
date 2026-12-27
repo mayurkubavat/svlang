@@ -125,20 +125,29 @@ impl McCtx<'_> {
                                     "multiclock sequence concatenation across differing clocks inside RHS".into()
                                 );
                             }
-                            let CycleBound::Const(max_c) = range.max else {
-                                return Err("unbounded delay before a multiclock sequence".into());
-                            };
-                            if max_c > MAX_PROPERTY_SPAN {
-                                return Err(too_long());
-                            }
                             if l_emp {
                                 return Err("multiclock sequence delay with empty-matching LHS".into());
                             }
-                            let mut combined = self.c0();
-                            for d in range.min..=max_c {
-                                let shifted = if d == 0 { l_hit } else { self.shift_pulse_on_clock(l_hit, l_clk, d) };
-                                combined = self.or(combined, shifted);
-                            }
+                            let combined = match range.max {
+                                CycleBound::Const(max_c) => {
+                                    if max_c > MAX_PROPERTY_SPAN {
+                                        return Err(too_long());
+                                    }
+                                    let mut acc = self.c0();
+                                    for d in range.min..=max_c {
+                                        let shifted =
+                                            if d == 0 { l_hit } else { self.shift_pulse_on_clock(l_hit, l_clk, d) };
+                                        acc = self.or(acc, shifted);
+                                    }
+                                    acc
+                                }
+                                CycleBound::Unbounded => {
+                                    if range.min > MAX_PROPERTY_SPAN {
+                                        return Err(too_long());
+                                    }
+                                    self.sticky_pulse_on_clock(l_hit, l_clk, range.min)
+                                }
+                            };
                             let (r_hit, r_end_clk, r_emp) =
                                 self.lower_antecedent_seq(rhs_body, combined, l_clk, false)?;
                             if r_emp {
@@ -149,13 +158,7 @@ impl McCtx<'_> {
                     }
                     None => {
                         let (rhs_clk, rhs_body) = self.peel_seq_clock(rhs, in_clk)?;
-                        let CycleBound::Const(max_c) = range.max else {
-                            return Err("unbounded leading delay before a multiclock sequence".into());
-                        };
-                        if max_c > MAX_PROPERTY_SPAN {
-                            return Err(too_long());
-                        }
-                        if range.min == 0 && max_c == 0 {
+                        if range.min == 0 && range.max == CycleBound::Const(0) {
                             let start = if is_root || rhs_clk == in_clk {
                                 in_pulse
                             } else {
@@ -164,36 +167,48 @@ impl McCtx<'_> {
                                     rhs_clk,
                                 )
                             };
-                            self.lower_antecedent_seq(rhs_body, start, rhs_clk, is_root)
-                        } else {
-                            let base_pulse = if is_root {
-                                self.gate_root_pulse(in_pulse, in_clk)
-                            } else {
-                                let e_in = self.clock_edge(in_clk);
-                                let p = self.and(in_pulse, e_in);
-                                self.gate_dis(p)
-                            };
-                            let mut combined = self.c0();
-                            for d in range.min..=max_c {
-                                let shifted =
-                                    if d == 0 { base_pulse } else { self.shift_pulse_on_clock(base_pulse, in_clk, d) };
-                                combined = self.or(combined, shifted);
-                            }
-                            let start = if rhs_clk == in_clk {
-                                combined
-                            } else {
-                                self.emit_handoff(
-                                    Trigger { pulse: combined, src_clk: in_clk, overlapped: true },
-                                    rhs_clk,
-                                )
-                            };
-                            let (r_hit, r_end_clk, r_emp) =
-                                self.lower_antecedent_seq(rhs_body, start, rhs_clk, false)?;
-                            if r_emp {
-                                return Err("multiclock leading delay with empty-matching RHS".into());
-                            }
-                            Ok((r_hit, r_end_clk, false))
+                            return self.lower_antecedent_seq(rhs_body, start, rhs_clk, is_root);
                         }
+                        let base_pulse = if is_root {
+                            self.gate_root_pulse(in_pulse, in_clk)
+                        } else {
+                            let e_in = self.clock_edge(in_clk);
+                            let p = self.and(in_pulse, e_in);
+                            self.gate_dis(p)
+                        };
+                        let combined = match range.max {
+                            CycleBound::Const(max_c) => {
+                                if max_c > MAX_PROPERTY_SPAN {
+                                    return Err(too_long());
+                                }
+                                let mut acc = self.c0();
+                                for d in range.min..=max_c {
+                                    let shifted = if d == 0 {
+                                        base_pulse
+                                    } else {
+                                        self.shift_pulse_on_clock(base_pulse, in_clk, d)
+                                    };
+                                    acc = self.or(acc, shifted);
+                                }
+                                acc
+                            }
+                            CycleBound::Unbounded => {
+                                if range.min > MAX_PROPERTY_SPAN {
+                                    return Err(too_long());
+                                }
+                                self.sticky_pulse_on_clock(base_pulse, in_clk, range.min)
+                            }
+                        };
+                        let start = if rhs_clk == in_clk {
+                            combined
+                        } else {
+                            self.emit_handoff(Trigger { pulse: combined, src_clk: in_clk, overlapped: true }, rhs_clk)
+                        };
+                        let (r_hit, r_end_clk, r_emp) = self.lower_antecedent_seq(rhs_body, start, rhs_clk, false)?;
+                        if r_emp {
+                            return Err("multiclock leading delay with empty-matching RHS".into());
+                        }
+                        Ok((r_hit, r_end_clk, false))
                     }
                 }
             }

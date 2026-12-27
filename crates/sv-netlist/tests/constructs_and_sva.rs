@@ -3441,3 +3441,159 @@ endmodule
     sim.set_u("cond", 0);
     assert_eq!(sim.out_i("cond_out"), 0x00);
 }
+
+#[test]
+fn exhaustive_two_state_case_and_casez_dead_default_pruning_and_four_state_preservation() {
+    // 1. 32-bit priority casez + 1-bit casez + signed `cw > dom_w` case + `case inside` wide ranges,
+    //    all with `default: 'x`: in 2-state mode, ZERO Const nodes may contain X/Z bits!
+    let mut arms_32 = String::new();
+    for bit in (0..32).rev() {
+        let mut pat = String::with_capacity(32);
+        for b in (0..32).rev() {
+            pat.push(if b > bit {
+                '0'
+            } else if b == bit {
+                '1'
+            } else {
+                '?'
+            });
+        }
+        arms_32.push_str(&format!("        32'b{pat}: pri32 = 6'd{bit};\n"));
+    }
+    arms_32.push_str("        32'b00000000000000000000000000000000: pri32 = 6'd32;\n");
+
+    let src = format!(
+        r#"
+module exh_casez (
+    input  logic        s1,
+    input  logic [31:0] req32,
+    input  logic [15:0] u16,
+    input  logic signed [1:0] s2,
+    output logic [7:0]  y1,
+    output logic [5:0]  pri32,
+    output logic [1:0]  rng_y,
+    output logic [2:0]  s2_y
+);
+    always_comb begin
+        casez (s1)
+            1'd0:    y1 = 8'h12;
+            1'd1:    y1 = 8'h34;
+            default: y1 = {{8{{1'bx}}}};
+        endcase
+    end
+    always_comb begin
+        casez (req32)
+{arms_32}        default: pri32 = 6'bxxxxxx;
+        endcase
+    end
+    always_comb begin
+        case (u16) inside
+            [16'h0000 : 16'h7FFF]: rng_y = 2'd1;
+            [16'h8000 : 16'hFFFF]: rng_y = 2'd2;
+            default:               rng_y = 2'bxx;
+        endcase
+    end
+    always_comb begin
+        case (s2)
+            -4'sd2:  s2_y = 3'd1;
+            -4'sd1:  s2_y = 3'd2;
+            4'sd0:   s2_y = 3'd3;
+            4'sd1:   s2_y = 3'd4;
+            default: s2_y = 3'bxxx;
+        endcase
+    end
+endmodule
+"#
+    );
+    let nl_2s = expect_lowered(lower_src(&src));
+    let has_x_const = |nl: &sv_netlist::Netlist| {
+        nl.values.iter().any(|v| matches!(&v.kind, sv_netlist::ValueKind::Const(c) if !c.known()))
+    };
+    assert!(!has_x_const(&nl_2s), "2-state exhaustive case/casez/case-inside must prune dead default 'x completely");
+    let mut sim = NetlistSim::new(&nl_2s);
+    sim.set_u("s1", 0);
+    sim.set_u("req32", 0);
+    sim.set_u("u16", 0x1234);
+    sim.set_u("s2", 0b10); // -2
+    assert_eq!(sim.out_i("y1"), 0x12);
+    assert_eq!(sim.out_i("pri32"), 32);
+    assert_eq!(sim.out_i("rng_y"), 1);
+    assert_eq!(sim.out_i("s2_y"), 1);
+
+    sim.set_u("s1", 1);
+    sim.set_u("req32", 1i128 << 27);
+    sim.set_u("u16", 0xABCD);
+    sim.set_u("s2", 0b01); // +1
+    assert_eq!(sim.out_i("y1"), 0x34);
+    assert_eq!(sim.out_i("pri32"), 27);
+    assert_eq!(sim.out_i("rng_y"), 2);
+    assert_eq!(sim.out_i("s2_y"), 4);
+
+    // 2. With `allow_four_state_ops = true`, `default:` MUST stay live so X/Z selectors hit `default:`!
+    let cfg_4s = LowerConfig { allow_four_state_ops: true, ..LowerConfig::default() };
+    let nl_4s = expect_lowered(lower_src_cfg(&src, &[], &cfg_4s));
+    assert!(
+        has_x_const(&nl_4s),
+        "4-state mode (allow_four_state_ops=true) must keep default 'x live for X/Z selectors"
+    );
+
+    // 3. Non-exhaustive casez (missing one arm) MUST keep `default:` live even in 2-state mode!
+    let non_src = r#"
+module non_exh_casez (input logic [1:0] s, output logic [3:0] y);
+    always_comb begin
+        casez (s)
+            2'b00:   y = 4'h1;
+            2'b01:   y = 4'h2;
+            2'b10:   y = 4'h3;
+            default: y = 4'hF;
+        endcase
+    end
+endmodule
+"#;
+    let nl_non = expect_lowered(lower_src(non_src));
+    let mut nsim = NetlistSim::new(&nl_non);
+    nsim.set_u("s", 0b11);
+    assert_eq!(nsim.out_i("y"), 0xF, "non-exhaustive casez must reach default arm");
+}
+
+#[test]
+fn untyped_assign_pattern_instance_array_port_and_expr_contexts_simulate_exact() {
+    let src = r#"
+module child_p (input logic [3:0] p, output logic [3:0] q);
+    assign q = p ^ 4'h5;
+endmodule
+module top_pat_arr (
+    input  logic       c1, c2,
+    input  logic [3:0] a,
+    output logic [3:0] q0, q1,
+    output logic [3:0] chain_y,
+    output logic       cmp_y,
+    output logic [3:0] cast_y
+);
+    logic [3:0] qs [0:1];
+    child_p u_arr [0:1] (.p(c1 ? '{default: 1'b0} : '{default: 1'b1}), .q(qs));
+    assign q0 = qs[0];
+    assign q1 = qs[1];
+    assign chain_y = c1 ? (c2 ? a : '{default: 1'b0}) : '{default: 1'b0};
+    assign cmp_y   = '{default: 1'b0} == (c1 ? a : '{default: 1'b0});
+    assign cast_y  = 4'(c1 ? '{default: 1'b0} : '{default: 1'b1});
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let mut sim = NetlistSim::new(&nl);
+    sim.set_u("c1", 1);
+    sim.set_u("c2", 1);
+    sim.set_u("a", 0xA);
+    assert_eq!(sim.out_i("q0"), 0x5);
+    assert_eq!(sim.out_i("q1"), 0x5);
+    assert_eq!(sim.out_i("chain_y"), 0xA);
+    assert_eq!(sim.out_i("cmp_y"), 0);
+    assert_eq!(sim.out_i("cast_y"), 0x0);
+
+    sim.set_u("c1", 0);
+    assert_eq!(sim.out_i("q0"), 0xA);
+    assert_eq!(sim.out_i("q1"), 0xA);
+    assert_eq!(sim.out_i("chain_y"), 0x0);
+    assert_eq!(sim.out_i("cmp_y"), 1);
+    assert_eq!(sim.out_i("cast_y"), 0xF);
+}

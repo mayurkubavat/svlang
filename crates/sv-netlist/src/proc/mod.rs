@@ -475,30 +475,232 @@ pub(super) enum ConstCasePat {
     Range { lo: CVal, hi: CVal, cw: u32, cs: bool },
 }
 
-impl ConstCasePat {
-    pub(super) fn matches_two_state(&self, sv: u32, dom_w: u32, dom_s: bool) -> bool {
-        match self {
-            ConstCasePat::Exact { val, cw, cs } => {
-                if !val.known() {
-                    return false;
-                }
-                let sv_ext = CVal::new(dom_w, dom_s && *cs, sv as i128).cast(*cw, *cs);
-                sv_ext.bits_v() == val.bits_v()
+#[derive(Clone)]
+struct BitCube {
+    val: Int,
+    mask: Int,
+}
+
+fn push_range_cubes(mut cur: Int, hi: &Int, dom_w: u32, out: &mut Vec<BitCube>) {
+    let one = Int::from(1);
+    let all_mask = one.shl(dom_w).sub(&one);
+    while cur <= *hi {
+        let mut max_k = 0u32;
+        while max_k < dom_w && !cur.bit(max_k) {
+            let block_end = cur.or(&one.shl(max_k + 1).sub(&one));
+            if block_end <= *hi {
+                max_k += 1;
+            } else {
+                break;
             }
-            ConstCasePat::Wild { val, wild_mask, cw, cs } => {
-                let sv_ext = CVal::new(dom_w, dom_s && *cs, sv as i128).cast(*cw, *cs);
-                let keep = wild_mask.not().trunc((*cw).max(1), false);
-                sv_ext.bits_v().and(&keep) == val.bits_v().and(&keep)
-            }
-            ConstCasePat::Range { lo, hi, cw, cs } => {
-                if !lo.known() || !hi.known() {
-                    return false;
+        }
+        let dc_mask = if max_k == 0 { Int::from(0) } else { one.shl(max_k).sub(&one) };
+        let mask = all_mask.and(&dc_mask.not()).trunc(dom_w, false);
+        let val = cur.and(&mask).trunc(dom_w, false);
+        out.push(BitCube { val, mask });
+        let block_end = cur.or(&dc_mask);
+        if block_end == *hi {
+            break;
+        }
+        cur = block_end.add(&one);
+    }
+}
+
+fn push_wild_cube(val: &CVal, wild_mask: &Int, cw: u32, cs: bool, dom_w: u32, dom_s: bool, out: &mut Vec<BitCube>) {
+    if cw < dom_w {
+        return;
+    }
+    let keep = wild_mask.not().trunc(cw.max(1), false);
+    let mut mask = keep.trunc(dom_w, false);
+    let mut v = val.bits_v().and(&mask).trunc(dom_w, false);
+    if cw > dom_w {
+        let upper_keep = keep.bits(dom_w, cw - dom_w);
+        if !upper_keep.is_zero() {
+            let upper_val = val.bits_v().bits(dom_w, cw - dom_w).and(&upper_keep);
+            if dom_s && cs {
+                let need_one = !upper_val.is_zero();
+                let need_zero = upper_val != upper_keep;
+                if need_one && need_zero {
+                    return;
                 }
-                let sv_ext = CVal::new(dom_w, dom_s && *cs, sv as i128).cast(*cw, *cs);
-                lo.v <= sv_ext.v && sv_ext.v <= hi.v
+                let sign_bit = dom_w - 1;
+                if mask.bit(sign_bit) && v.bit(sign_bit) != need_one {
+                    return;
+                }
+                let sbit = Int::from(1).shl(sign_bit);
+                mask = mask.or(&sbit).trunc(dom_w, false);
+                if need_one {
+                    v = v.or(&sbit).trunc(dom_w, false);
+                } else {
+                    v = v.and(&sbit.not()).trunc(dom_w, false);
+                }
+            } else if !upper_val.is_zero() {
+                return;
             }
         }
     }
+    out.push(BitCube { val: v, mask });
+}
+
+fn push_pat_cubes(pat: &ConstCasePat, dom_w: u32, dom_s: bool, out: &mut Vec<BitCube>) {
+    match pat {
+        ConstCasePat::Exact { val, cw, cs } => {
+            if !val.known() {
+                return;
+            }
+            push_wild_cube(val, &Int::from(0), *cw, *cs, dom_w, dom_s, out);
+        }
+        ConstCasePat::Wild { val, wild_mask, cw, cs } => {
+            push_wild_cube(val, wild_mask, *cw, *cs, dom_w, dom_s, out);
+        }
+        ConstCasePat::Range { lo, hi, cw, cs } => {
+            if !lo.known() || !hi.known() || *cw < dom_w {
+                return;
+            }
+            let one = Int::from(1);
+            let two_w = one.shl(dom_w);
+            if *cs && (dom_s || *cw == dom_w) {
+                let half = one.shl(dom_w - 1);
+                let min_s = Int::from(0).sub(&half);
+                let max_s = half.sub(&one);
+                let a = if lo.v > min_s { lo.v.clone() } else { min_s };
+                let b = if hi.v < max_s { hi.v.clone() } else { max_s };
+                if a > b {
+                    return;
+                }
+                let zero = Int::from(0);
+                let neg_one = Int::from(-1);
+                if b >= zero {
+                    let pos_lo = if a > zero { a.clone() } else { zero };
+                    push_range_cubes(pos_lo, &b, dom_w, out);
+                }
+                if a.is_neg() {
+                    let neg_hi = if b < neg_one { b } else { neg_one };
+                    push_range_cubes(a.add(&two_w), &neg_hi.add(&two_w), dom_w, out);
+                }
+            } else {
+                let zero = Int::from(0);
+                let max_u = two_w.sub(&one);
+                let a = if lo.v > zero { lo.v.clone() } else { zero };
+                let b = if hi.v < max_u { hi.v.clone() } else { max_u };
+                if a <= b {
+                    push_range_cubes(a, &b, dom_w, out);
+                }
+            }
+        }
+    }
+}
+
+fn cubes_cover_all(cubes: &[BitCube], dom_w: u32, budget: &mut usize) -> bool {
+    if cubes.is_empty() {
+        return false;
+    }
+    if cubes.iter().any(|c| c.mask.is_zero()) {
+        return true;
+    }
+    let mut any_zero = Int::from(0);
+    let mut any_one = Int::from(0);
+    let mut common_mask = cubes[0].mask.clone();
+    for c in cubes {
+        let z = c.mask.and(&c.val.not()).trunc(dom_w, false);
+        let o = c.mask.and(&c.val).trunc(dom_w, false);
+        any_zero = any_zero.or(&z);
+        any_one = any_one.or(&o);
+        common_mask = common_mask.and(&c.mask);
+    }
+    let binate = any_zero.and(&any_one).trunc(dom_w, false);
+    if !common_mask.and(&binate.not()).trunc(dom_w, false).is_zero() {
+        return false;
+    }
+    if binate.is_zero() {
+        return false;
+    }
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+
+    let one = Int::from(1);
+    let mut unit_bits = Int::from(0);
+    for c in cubes {
+        if c.mask.and(&c.mask.sub(&one)).is_zero() {
+            unit_bits = unit_bits.or(&c.mask);
+        }
+    }
+    let mut best_bit: Option<u32> = None;
+    let mut best_score: (bool, usize) = (false, 0);
+    let max_b = binate.active_bits().min(dom_w);
+    for b in 0..max_b {
+        if !binate.bit(b) {
+            continue;
+        }
+        let is_unit = unit_bits.bit(b);
+        let freq = cubes.iter().filter(|c| c.mask.bit(b)).count();
+        let score = (is_unit, freq);
+        if best_bit.is_none() || score > best_score {
+            best_bit = Some(b);
+            best_score = score;
+            if is_unit && freq == cubes.len() {
+                break;
+            }
+        }
+    }
+    let Some(pivot) = best_bit else {
+        return false;
+    };
+    let clear_pivot = one.shl(pivot).not();
+
+    let mut cof0_univ = false;
+    let mut cof0 = Vec::with_capacity(cubes.len());
+    for c in cubes {
+        if c.mask.bit(pivot) && c.val.bit(pivot) {
+            continue;
+        }
+        let mask = c.mask.and(&clear_pivot).trunc(dom_w, false);
+        if mask.is_zero() {
+            cof0_univ = true;
+            break;
+        }
+        let val = c.val.and(&clear_pivot).trunc(dom_w, false);
+        cof0.push(BitCube { val, mask });
+    }
+    if !cof0_univ && !cubes_cover_all(&cof0, dom_w, budget) {
+        return false;
+    }
+
+    let mut cof1_univ = false;
+    let mut cof1 = Vec::with_capacity(cubes.len());
+    for c in cubes {
+        if c.mask.bit(pivot) && !c.val.bit(pivot) {
+            continue;
+        }
+        let mask = c.mask.and(&clear_pivot).trunc(dom_w, false);
+        if mask.is_zero() {
+            cof1_univ = true;
+            break;
+        }
+        let val = c.val.and(&clear_pivot).trunc(dom_w, false);
+        cof1.push(BitCube { val, mask });
+    }
+    cof1_univ || cubes_cover_all(&cof1, dom_w, budget)
+}
+
+/// Returns `true` when `const_pats` exhaustively cover every 2-state value of a
+/// `(dom_w, dom_s)` selector, using bounded recursive cube splitting (fail-safe
+/// returning `false` if the node budget is exhausted).
+pub(super) fn is_two_state_exhaustive(dom_w: u32, dom_s: bool, const_pats: &[ConstCasePat]) -> bool {
+    if dom_w == 0 || const_pats.is_empty() {
+        return false;
+    }
+    let mut cubes = Vec::with_capacity(const_pats.len());
+    for pat in const_pats {
+        push_pat_cubes(pat, dom_w, dom_s, &mut cubes);
+        if cubes.len() > 8192 {
+            return false;
+        }
+    }
+    let mut budget = 4096usize;
+    cubes_cover_all(&cubes, dom_w, &mut budget)
 }
 
 pub(super) fn cval_z_mask(cv: &CVal) -> Int {

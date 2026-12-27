@@ -298,7 +298,7 @@ impl<'a> DesignLowerer<'a> {
             let mut cs = ss;
             for (pats, _) in &branches {
                 for &pat_node in pats {
-                    if sv_semantic::expr::ExprBinder::has_untyped_assign_pattern(&self.trees[tree_idx], pat_node) {
+                    if sv_semantic::expr::ExprBinder::needs_target_type(&self.trees[tree_idx], pat_node) {
                         continue;
                     }
                     if let Some((pw, ps, _)) = peek_binder.peek_self_shape(tree_idx, pat_node) {
@@ -377,22 +377,29 @@ impl<'a> DesignLowerer<'a> {
             }
         }
 
-        if default_stmt.is_none() && dom_w <= 10 && !const_pats.is_empty() {
-            let total_states = 1u32 << dom_w;
-            any_constant_exhaustive =
-                (0..total_states).all(|sv| const_pats.iter().any(|cp| cp.matches_two_state(sv, dom_w, dom_s)));
+        if !const_pats.is_empty() {
+            any_constant_exhaustive = super::is_two_state_exhaustive(dom_w, dom_s, &const_pats);
         }
 
+        let dead_default = default_stmt.is_some()
+            && any_constant_exhaustive
+            && !self.config.allow_four_state_ops
+            && self.config.branch_x_mode == BranchXMode::IeeeOptimistic;
+
         let def_ctx_opt = if let Some(def_s) = default_stmt {
-            let def_path = self.builder.alloc_and1(orig_reach, unmatched, loc);
-            let mut def_ctx = base_ctx.clone();
-            def_ctx.path_cond = def_path;
-            if !def_ctx.is_statically_unreachable(&self.builder) {
-                self.exec_stmt(tree_idx, def_s, &mut def_ctx);
-                arm_sws.push(def_ctx.slot_writes.clone());
-                Some(def_ctx)
-            } else {
+            if dead_default {
                 None
+            } else {
+                let def_path = self.builder.alloc_and1(orig_reach, unmatched, loc);
+                let mut def_ctx = base_ctx.clone();
+                def_ctx.path_cond = def_path;
+                if !def_ctx.is_statically_unreachable(&self.builder) {
+                    self.exec_stmt(tree_idx, def_s, &mut def_ctx);
+                    arm_sws.push(def_ctx.slot_writes.clone());
+                    Some(def_ctx)
+                } else {
+                    None
+                }
             }
         } else {
             None
@@ -562,8 +569,8 @@ impl<'a> DesignLowerer<'a> {
         if is_inside && t.kind(pat_node) == SyntaxKind::OpenRange {
             let kids: Vec<NodeId> = t.children(pat_node).filter(|&c| t.kind(c) != SyntaxKind::Attribute).collect();
             if kids.len() == 2 {
-                let lo_pat = sv_semantic::expr::ExprBinder::has_untyped_assign_pattern(t, kids[0]);
-                let hi_pat = sv_semantic::expr::ExprBinder::has_untyped_assign_pattern(t, kids[1]);
+                let lo_pat = sv_semantic::expr::ExprBinder::needs_target_type(t, kids[0]);
+                let hi_pat = sv_semantic::expr::ExprBinder::needs_target_type(t, kids[1]);
                 let (cw, cs) = {
                     let mut peek_arena = ExprArena::new();
                     let mut pb = self.make_proc_binder(ctx, &mut peek_arena);
@@ -621,7 +628,7 @@ impl<'a> DesignLowerer<'a> {
             }
         }
 
-        let is_pat = sv_semantic::expr::ExprBinder::has_untyped_assign_pattern(&self.trees[tree_idx], pat_node);
+        let is_pat = sv_semantic::expr::ExprBinder::needs_target_type(&self.trees[tree_idx], pat_node);
         let (cw, cs) = if is_inside {
             if is_pat {
                 (sw, ss)
@@ -692,8 +699,13 @@ impl<'a> DesignLowerer<'a> {
                         let s_ext = self.builder.resize_val(sel_val, cw, eff_cs, eff_cs, loc);
                         let eff_pat = CVal::four(cw, eff_cs, pat.bits_v().or(&wild_z), wild_z.clone());
                         let hit = self.builder.alloc_op(NetOp::WildEq { rhs: eff_pat }, vec![s_ext], 1, false, sf, loc);
-                        let cp = ConstCasePat::Wild { val: pat.clone(), wild_mask: wild_z, cw, cs: eff_cs };
-                        return Some((hit, Some(cp)));
+                        let cp = sel_z.is_zero().then(|| ConstCasePat::Wild {
+                            val: pat.clone(),
+                            wild_mask: wild_z,
+                            cw,
+                            cs: eff_cs,
+                        });
+                        return Some((hit, cp));
                     }
                     let pat_v = self.lower_in_proc(&arena, pat_e, ctx)?.as_packed()?;
                     let p_ext = self.builder.resize_val(pat_v, cw, eff_cs, eff_cs, loc);
@@ -733,8 +745,13 @@ impl<'a> DesignLowerer<'a> {
                         let s_ext = self.builder.resize_val(sel_val, cw, eff_cs, eff_cs, loc);
                         let eff_pat = CVal::four(cw, eff_cs, pat.bits_v().or(&wild), wild.clone());
                         let hit = self.builder.alloc_op(NetOp::WildEq { rhs: eff_pat }, vec![s_ext], 1, false, sf, loc);
-                        let cp = ConstCasePat::Wild { val: pat.clone(), wild_mask: wild, cw, cs: eff_cs };
-                        return Some((hit, Some(cp)));
+                        let cp = sel_w.is_zero().then(|| ConstCasePat::Wild {
+                            val: pat.clone(),
+                            wild_mask: wild,
+                            cw,
+                            cs: eff_cs,
+                        });
+                        return Some((hit, cp));
                     }
                     let pat_v = self.lower_in_proc(&arena, pat_e, ctx)?.as_packed()?;
                     let p_ext = self.builder.resize_val(pat_v, cw, eff_cs, eff_cs, loc);

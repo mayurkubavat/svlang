@@ -1,6 +1,6 @@
 //! Liveness, DFA, and `until` lowering for multiclock SVA properties.
 
-use sv_semantic::PropKind;
+use sv_semantic::{PropKind, SeqExpr};
 
 use crate::ir::{ClockSpec, ValueId};
 use crate::sva::{too_long, MAX_PROPERTY_SPAN};
@@ -366,6 +366,104 @@ impl McCtx<'_> {
             }
             Ok(ConsequentOut { safety: None, liveness: Some((brk_empty, c2)) })
         }
+    }
+
+    /// Lowers inner-clock-switch `@(src) ant |-> / |=> @(c1) s_eventually [m:$] (@(c2) seq)`
+    /// (or `strong(##[m:$] @(c2) seq)`) where `seq` is a single-clock sequence on `c2`,
+    /// combining a witness-picked countdown/phase tracker on `c1` with a single-clock NFA on `c2`.
+    pub(super) fn emit_s_eventually_inner_clock_switch_seq(
+        &mut self,
+        trigger: Trigger,
+        c1: ClockSpec,
+        c2: ClockSpec,
+        min_ticks: u32,
+        seq: &SeqExpr,
+    ) -> Result<ConsequentOut, String> {
+        if self.kind != PropKind::Assert {
+            return Err(
+                "`s_eventually` wrapping an inner-clock-switched sequence is only supported for assertions".into()
+            );
+        }
+        if min_ticks > MAX_PROPERTY_SPAN {
+            return Err(too_long());
+        }
+        let e_src = self.clock_edge(trigger.src_clk);
+        let e_c1 = self.clock_edge(c1);
+        let e_c2 = self.clock_edge(c2);
+        let not_e_c1 = self.not(e_c1);
+        let not_e_c2 = self.not(e_c2);
+        let trig_at_src = self.and(trigger.pulse, e_src);
+        let trig_at_src = self.gate_dis(trig_at_src);
+        let m = min_ticks as usize;
+
+        let pick = self.alloc_pick("pick");
+        let (used_id, used) = self.alloc_ms_bit("picked", false);
+        let fresh = self.not(used);
+        let can_take = self.and(trig_at_src, fresh);
+        let take = self.and(pick, can_take);
+        self.nl.states[used_id.0 as usize].next = self.or(used, take);
+
+        let (pre_id, pre) = self.alloc_ms_bit("ics_pre", true);
+        let mut stage_ids = Vec::with_capacity(m);
+        let mut stage_outs = Vec::with_capacity(m);
+        for _ in 0..m {
+            let (sid, sq) = self.alloc_ms_bit("ics_cnt", true);
+            stage_ids.push(sid);
+            stage_outs.push(sq);
+        }
+        let (phase_id, phase) = self.alloc_ms_bit("ics_phase", true);
+        let (await_id, await_c2) = self.alloc_ms_bit("ics_await", true);
+
+        let enter_pre = if trigger.overlapped { self.and(take, not_e_c1) } else { take };
+        let enter_at_0 = if trigger.overlapped { self.and(take, e_c1) } else { self.c0() };
+        let pre_hold = self.and(pre, not_e_c1);
+        let pre_next = self.or(pre_hold, enter_pre);
+        self.nl.states[pre_id.0 as usize].next = self.gate_dis(pre_next);
+
+        let from_pre = self.and(pre, e_c1);
+        let c1_tick0 = self.or(from_pre, enter_at_0);
+
+        let hit_c1_m = if m == 0 {
+            c1_tick0
+        } else {
+            let s0_hold = self.and(stage_outs[0], not_e_c1);
+            let s0_next = self.or(s0_hold, c1_tick0);
+            self.nl.states[stage_ids[0].0 as usize].next = self.gate_dis(s0_next);
+            for k in 1..m {
+                let adv = self.and(stage_outs[k - 1], e_c1);
+                let hold = self.and(stage_outs[k], not_e_c1);
+                let nxt = self.or(hold, adv);
+                self.nl.states[stage_ids[k].0 as usize].next = self.gate_dis(nxt);
+            }
+            self.and(stage_outs[m - 1], e_c1)
+        };
+
+        let phase_c1_tick = self.and(phase, e_c1);
+        let c1_tick_now = self.or(hit_c1_m, phase_c1_tick);
+        let launch_raw = self.or(await_c2, c1_tick_now);
+        let launch_c2 = self.and(launch_raw, e_c2);
+        let launch_c2 = self.gate_dis(launch_c2);
+
+        let (hit_c2, accepts_empty) = self.lower_single_clock_seq(seq, launch_c2, c2, false)?;
+        let sat_now = if accepts_empty { self.or(hit_c2, launch_c2) } else { hit_c2 };
+        let not_sat = self.not(sat_now);
+
+        let phase_on = self.or(phase, hit_c1_m);
+        let phase_next = self.and(phase_on, not_sat);
+        self.nl.states[phase_id.0 as usize].next = self.gate_dis(phase_next);
+
+        let await_hold = self.and(await_c2, not_e_c2);
+        let await_arm = self.and(c1_tick_now, not_e_c2);
+        let await_raw = self.or(await_hold, await_arm);
+        let await_next = self.and(await_raw, not_sat);
+        self.nl.states[await_id.0 as usize].next = self.gate_dis(await_next);
+
+        let mut any_watch = self.or(pre, phase);
+        any_watch = self.or(any_watch, await_c2);
+        for &sq in &stage_outs {
+            any_watch = self.or(any_watch, sq);
+        }
+        Ok(ConsequentOut { safety: None, liveness: Some((any_watch, c2)) })
     }
 
     /// Emits a `ConsequentDfa` on `c_dst` using `model_step: true` registers advancing on

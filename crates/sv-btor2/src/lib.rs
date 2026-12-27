@@ -259,6 +259,12 @@ pub struct Options {
     /// Policy for lowering 4-state `===` / `!==` ([`sv_netlist::NetOp::CaseEq`] /
     /// [`sv_netlist::NetOp::CaseNeq`]). Defaults to [`CaseEqMode::Reject`].
     pub case_eq_mode: CaseEqMode,
+    /// When `true`, registers with asynchronous reset (`always_ff @(posedge clk or posedge/negedge arst)`)
+    /// apply their asynchronous reset transparently within the same model step (`out = ite(on, reset_val, state)`),
+    /// matching physical asynchronous reset assertion without a 1-step delay. Backing state nodes
+    /// are named `<name>$arst` and transparent outputs carry `<name>` in `trace_outputs`.
+    /// Defaults to `false` for backward compatibility.
+    pub transparent_async_reset: bool,
 }
 
 /// A reset that the model applies: `value` is true in each of the first `steps` model steps
@@ -308,6 +314,7 @@ impl Default for Options {
             x_is_zero: std::env::var("SVLANG_BTOR2_X_IS_ZERO").is_ok_and(|v| v == "1"),
             metastability_injection: false,
             case_eq_mode: CaseEqMode::Reject,
+            transparent_async_reset: false,
         }
     }
 }
@@ -532,6 +539,8 @@ pub(crate) struct Writer<'n> {
     pub(crate) computed: HashSet<usize>,
     /// Each such register written: `(state_idx, before_state, data_state, value_node)`.
     pub(crate) computed_regs: Vec<(usize, u32, u32, u32)>,
+    /// Registers lowered with transparent same-step async reset: `(state_idx, raw_state, on_node, val_node)`.
+    pub(crate) transparent_arst_regs: Vec<(usize, u32, u32, u32)>,
     /// Previous-step state for a computed clock, keyed by `(clock_node, rising)`.
     pub(crate) clock_before: HashMap<(u32, bool), u32>,
     /// Latches or computed-clock registers currently open (for combinational-loop detection).
@@ -819,6 +828,7 @@ impl<'n> Writer<'n> {
             history_computed: HashMap::new(),
             computed: Default::default(),
             computed_regs: Vec::new(),
+            transparent_arst_regs: Vec::new(),
             clock_before: HashMap::new(),
             latch_open: Default::default(),
             init_step: None,

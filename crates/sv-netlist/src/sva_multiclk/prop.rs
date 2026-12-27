@@ -5,7 +5,7 @@ use sv_semantic::{CycleBound, CycleRange, PropExpr, PropKind, RepeatKind, SeqExp
 use crate::ir::{ClockSpec, ValueId};
 use crate::sva::{bounds_checked, too_long, MAX_PROPERTY_SPAN};
 use crate::sva_nfa::dfa::{compile_consequent_dfa, DfaMode};
-use crate::sva_nfa::nfa::AbortSpec;
+use crate::sva_nfa::nfa::{AbortSpec, NfaSeq};
 use crate::sva_nfa::norm::{as_bool_formula, norm_prop, peel_aborts, reduce_norm_prop, NormProp, ValFormula};
 
 use super::liveness::UntilSpec;
@@ -137,16 +137,63 @@ impl McCtx<'_> {
                         };
                         if let Some((clock, inner_body)) = inner_clocked {
                             let c2 = self.resolve_clock(clock)?;
-                            let bf = as_bool_formula(&inner_body, false).map_err(|_| {
-                                "`s_eventually` of a property that is not a boolean formula".to_string()
-                            })?;
-                            let c2_leaves = self.leaves_for_clk(c2);
-                            let vf = ValFormula::from_bool_formula(&bf, &c2_leaves)?;
-                            let rel_val = vf.emit(self.nl, self.loc);
-                            if c2 == cur_clk {
-                                return self.emit_s_eventually_unbounded_same_clock(trigger, c2, range.min, rel_val);
+                            if let Ok(bf) = as_bool_formula(&inner_body, false) {
+                                let c2_leaves = self.leaves_for_clk(c2);
+                                let vf = ValFormula::from_bool_formula(&bf, &c2_leaves)?;
+                                let rel_val = vf.emit(self.nl, self.loc);
+                                if c2 == cur_clk {
+                                    return self
+                                        .emit_s_eventually_unbounded_same_clock(trigger, c2, range.min, rel_val);
+                                }
+                                return self
+                                    .emit_s_eventually_inner_clock_switch(trigger, cur_clk, c2, range.min, rel_val);
                             }
-                            return self.emit_s_eventually_inner_clock_switch(trigger, cur_clk, c2, range.min, rel_val);
+                            if let PropExpr::Until { strong: true, overlapping, lhs, rhs } = &inner_body {
+                                if c2 == cur_clk && !prop_has_clocked(lhs) && !prop_has_clocked(rhs) {
+                                    // Exact single-clock LTL equivalence: `F[m:$](a s_until b) == F[m:$](b)`,
+                                    // `F[m:$](a s_until_with b) == F[m:$](a && b)`.
+                                    let c2_leaves = self.leaves_for_clk(c2);
+                                    let r_val =
+                                        ValFormula::from_bool_formula(&as_bool_formula(rhs, false)?, &c2_leaves)?
+                                            .emit(self.nl, self.loc);
+                                    let rel_val = if *overlapping {
+                                        let l_val =
+                                            ValFormula::from_bool_formula(&as_bool_formula(lhs, false)?, &c2_leaves)?
+                                                .emit(self.nl, self.loc);
+                                        self.and(l_val, r_val)
+                                    } else {
+                                        r_val
+                                    };
+                                    return self
+                                        .emit_s_eventually_unbounded_same_clock(trigger, c2, range.min, rel_val);
+                                }
+                            }
+                            if prop_has_clocked(&inner_body) {
+                                return Err("`s_eventually` wrapping a compound multiclock property".into());
+                            }
+                            if c2 == cur_clk {
+                                let rewrapped =
+                                    PropExpr::Eventually { strong: true, range: *range, prop: Box::new(inner_body) };
+                                return self.lower_single_clock_consequent_dfa(&rewrapped, c2, trigger, true);
+                            }
+                            match &inner_body {
+                                PropExpr::Seq(s) | PropExpr::Strong(s) | PropExpr::Weak(s) => {
+                                    let nfa_seq = NfaSeq::from_seq(s);
+                                    if !matches!(inner_body, PropExpr::Strong(_)) && nfa_seq.has_unbounded_wait() {
+                                        return Err(
+                                            "`s_eventually` wrapping a weak sequence with unbounded wait".into()
+                                        );
+                                    }
+                                    return self
+                                        .emit_s_eventually_inner_clock_switch_seq(trigger, cur_clk, c2, range.min, s);
+                                }
+                                _ => {
+                                    return Err(
+                                        "`s_eventually` of a property that is not a boolean formula or single-clock sequence"
+                                            .into(),
+                                    );
+                                }
+                            }
                         }
                         if prop_has_clocked(inner) {
                             return Err("`s_eventually` wrapping a compound multiclock property".into());
@@ -155,6 +202,19 @@ impl McCtx<'_> {
                             let clk_leaves = self.leaves_for_clk(cur_clk);
                             let vf = ValFormula::from_bool_formula(&bf, &clk_leaves)?;
                             let rel_val = vf.emit(self.nl, self.loc);
+                            return self.emit_s_eventually_unbounded_same_clock(trigger, cur_clk, range.min, rel_val);
+                        }
+                        if let PropExpr::Until { strong: true, overlapping, lhs, rhs } = inner.as_ref() {
+                            let clk_leaves = self.leaves_for_clk(cur_clk);
+                            let r_val = ValFormula::from_bool_formula(&as_bool_formula(rhs, false)?, &clk_leaves)?
+                                .emit(self.nl, self.loc);
+                            let rel_val = if *overlapping {
+                                let l_val = ValFormula::from_bool_formula(&as_bool_formula(lhs, false)?, &clk_leaves)?
+                                    .emit(self.nl, self.loc);
+                                self.and(l_val, r_val)
+                            } else {
+                                r_val
+                            };
                             return self.emit_s_eventually_unbounded_same_clock(trigger, cur_clk, range.min, rel_val);
                         }
                         // Non-boolean sequence inside `s_eventually [m:$] seq` on `cur_clk`:
@@ -328,8 +388,39 @@ impl McCtx<'_> {
                                     "multiclock sequence concatenation across differing clocks inside RHS".into()
                                 );
                             }
-                            let CycleBound::Const(d) = range.max else {
-                                return Err("unbounded delay before a multiclock sequence".into());
+                            let d = match range.max {
+                                CycleBound::Const(d) => d,
+                                CycleBound::Unbounded => {
+                                    if range.min > MAX_PROPERTY_SPAN {
+                                        return Err(too_long());
+                                    }
+                                    if !strong {
+                                        // Weak `l ##[m:$] rhs` cannot fail finitely after `l` holds.
+                                        return Ok(l_out);
+                                    }
+                                    let (rc, rb) = self.peel_seq_clock(rhs_body, l_clk)?;
+                                    if !seq_has_clocked(rb) {
+                                        let r_trig = Trigger { pulse: l_hit, src_clk: l_clk, overlapped: true };
+                                        let r_out = if let SeqExpr::Bool(e) = rb {
+                                            let bv = self.bool_leaf_for_clk(*e, rc)?;
+                                            if rc == l_clk {
+                                                self.emit_s_eventually_unbounded_same_clock(r_trig, rc, range.min, bv)?
+                                            } else {
+                                                self.emit_s_eventually_inner_clock_switch(
+                                                    r_trig, l_clk, rc, range.min, bv,
+                                                )?
+                                            }
+                                        } else if rc != l_clk {
+                                            self.emit_s_eventually_inner_clock_switch_seq(
+                                                r_trig, l_clk, rc, range.min, rb,
+                                            )?
+                                        } else {
+                                            return Err("unbounded delay before a multiclock sequence".into());
+                                        };
+                                        return self.combine_and_out(l_out, r_out);
+                                    }
+                                    return Err("unbounded delay before a multiclock sequence".into());
+                                }
                             };
                             if d != range.min {
                                 return Err("variable delay before a multiclock sequence in assertion".into());
@@ -355,8 +446,42 @@ impl McCtx<'_> {
                         }
                     }
                     None => {
-                        let CycleBound::Const(d) = range.max else {
-                            return Err("unbounded leading delay before a multiclock sequence".into());
+                        let (rhs_clk, rhs_body) = self.peel_seq_clock(rhs, cur_clk)?;
+                        let d = match range.max {
+                            CycleBound::Const(d) => d,
+                            CycleBound::Unbounded => {
+                                if range.min > MAX_PROPERTY_SPAN {
+                                    return Err(too_long());
+                                }
+                                if !strong {
+                                    // Weak leading `##[m:$] rhs` has no finite counterexample.
+                                    let c0 = self.c0();
+                                    let c1 = self.c1();
+                                    return Ok(ConsequentOut { safety: Some((c0, c1)), liveness: None });
+                                }
+                                if !seq_has_clocked(rhs_body) {
+                                    if let SeqExpr::Bool(e) = rhs_body {
+                                        let bv = self.bool_leaf_for_clk(*e, rhs_clk)?;
+                                        if rhs_clk == cur_clk {
+                                            return self.emit_s_eventually_unbounded_same_clock(
+                                                trigger, rhs_clk, range.min, bv,
+                                            );
+                                        }
+                                        return self.emit_s_eventually_inner_clock_switch(
+                                            trigger, cur_clk, rhs_clk, range.min, bv,
+                                        );
+                                    }
+                                    if rhs_clk == cur_clk {
+                                        let wrapped = PropExpr::Strong(seq.clone());
+                                        return self
+                                            .lower_single_clock_consequent_dfa(&wrapped, cur_clk, trigger, true);
+                                    }
+                                    return self.emit_s_eventually_inner_clock_switch_seq(
+                                        trigger, cur_clk, rhs_clk, range.min, rhs_body,
+                                    );
+                                }
+                                return Err("unbounded leading delay before a multiclock sequence".into());
+                            }
                         };
                         if d != range.min {
                             return Err("variable leading delay before a multiclock sequence in assertion".into());
@@ -364,7 +489,6 @@ impl McCtx<'_> {
                         if d > MAX_PROPERTY_SPAN {
                             return Err(too_long());
                         }
-                        let (rhs_clk, rhs_body) = self.peel_seq_clock(rhs, cur_clk)?;
                         if d == 0 {
                             return self.lower_multiclock_consequent_seq(rhs_body, rhs_clk, trigger, strong);
                         }

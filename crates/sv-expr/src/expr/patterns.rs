@@ -340,7 +340,7 @@ impl<'a> ExprBinder<'a> {
             self.err(loc, "recursive default assignment pattern exceeds maximum element count");
             return None;
         }
-        if Self::has_untyped_assign_pattern(self.tree(tree_idx), val_node)
+        if Self::contains_untyped_assign_pattern(self.tree(tree_idx), val_node)
             || self.tree(tree_idx).kind(val_node) == SyntaxKind::TaggedExpr
         {
             *budget -= 1;

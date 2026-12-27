@@ -776,25 +776,48 @@ impl Writer<'_> {
     }
 
     /// Lowers register `sidx` driven by a clock computed in the design, pairing a held-value
-    /// state preserving the RTL state symbol name with a previous-step pipeline helper state
+    /// state preserving the RTL state symbol name (or `<name>$arst` under
+    /// [`crate::Options::transparent_async_reset`]) with a previous-step pipeline helper state
     /// (`<prefix>_clkdata_<n>`).
     pub(crate) fn computed_register(&mut self, sidx: usize) -> Result<u32, Fail> {
         let st = &self.nl.states[sidx];
-        let (w, name, loc) = (st.width, st.name.clone(), st.loc);
+        let (w, name, loc, async_reset) = (st.width, st.name.clone(), st.loc, st.async_reset);
         let clock = st.clock.expect("a register has a clock");
         if !self.latch_open.insert(sidx) {
             return self.rejected_at(
                 loc,
                 Some(&name),
-                format!("register {name}: its clock is computed from its own value within a step"),
+                if self.opts.transparent_async_reset && async_reset.is_some() {
+                    format!(
+                        "register {name}: its clock or asynchronous reset is computed from its own value within a step"
+                    )
+                } else {
+                    format!("register {name}: its clock is computed from its own value within a step")
+                },
             );
         }
+        let transparent_arst = self.opts.transparent_async_reset && async_reset.is_some();
         let n = self.computed_regs.len();
-        let (before, before_sym) = self.state_named(w, &name);
+        let state_name = if transparent_arst { format!("{name}$arst") } else { name };
+        let (before, before_sym) = self.state_named(w, &state_name);
         self.emit_state_init(sidx, before, before_sym);
         let data = self.state(w, &format!("{}_clkdata_{n}", self.opts.name_prefix));
         let edge = self.computed_edge(clock)?;
-        let value = self.ite(edge, data, before);
+        let mut value = self.ite(edge, data, before);
+        if transparent_arst {
+            let r = async_reset.expect("checked Some");
+            for v in self.cone(r.signal) {
+                self.value(v)?;
+            }
+            for v in self.cone(r.value) {
+                self.value(v)?;
+            }
+            let sig = self.value(r.signal)?;
+            let sig = self.bool(sig);
+            let on = if r.active_high { sig } else { self.un("not", sig) };
+            let val = self.value(r.value)?;
+            value = self.ite(on, val, value);
+        }
         self.computed_regs.push((sidx, before, data, value));
         self.latch_open.remove(&sidx);
         Ok(value)

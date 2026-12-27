@@ -1104,3 +1104,81 @@ endmodule
         assert_eq!(got_elab, got_expr, "sv-semantic vs sv-expr parity mismatch for {name}");
     }
 }
+
+#[test]
+fn untyped_assign_patterns_in_chained_ternaries_comparisons_casts_and_inside() {
+    let src = r#"
+module pat_expr_ctx (
+    input  logic       c1, c2,
+    input  logic [7:0] a,
+    output logic [7:0] o_chain_l,
+    output logic [7:0] o_chain_r,
+    output logic       o_eq_l,
+    output logic       o_neq_r,
+    output logic       o_ceq,
+    output logic [7:0] o_wcast,
+    output logic [7:0] o_wcast_paren,
+    output logic signed [7:0] o_scast,
+    output logic       o_ueq
+);
+    typedef struct { logic [3:0] hi; logic [3:0] lo; } u_pair_t;
+    u_pair_t up;
+    assign up = '{hi: a[7:4], lo: a[3:0]};
+
+    assign o_chain_l     = c1 ? (c2 ? a : '{default: 1'b0}) : '{default: 1'b0};
+    assign o_chain_r     = c1 ? '{default: 1'b0} : (c2 ? a : '{default: 1'b0});
+    assign o_eq_l        = (c1 ? a : '{default: 1'b0}) == '{default: 1'b0};
+    assign o_neq_r       = '{default: 1'b0} != (c1 ? a : '{default: 1'b0});
+    assign o_ceq         = (c1 ? a : '{default: 1'b0}) === '{default: 1'b0};
+    assign o_wcast       = 8'(c1 ? '{default: 1'b0} : '{default: 1'b1});
+    assign o_wcast_paren = 8'(('{default: 1'b1}));
+    assign o_scast       = signed'('{default: 1'b1});
+    assign o_ueq         = (c1 ? up : '{default: 1'b0}) == '{default: 1'b0};
+endmodule
+"#;
+    let tree = parse_source(src, "pat_expr_ctx.sv", Options::default());
+    assert!(tree.errors.is_empty(), "parse errors: {:?}", tree.errors);
+    let trees = [tree];
+    let elab = elaborate_with_params(&trees, &[], &[]);
+    assert!(elab.diags.is_empty(), "elab diags: {:?}", elab.diags);
+    let top = elab.design.tops[0];
+
+    let mut arena = ExprArena::new();
+    let mut binder = ExprBinder::new(&trees, &elab.design, top, "", &[], &mut arena);
+    let mut bound_count = 0usize;
+    for item in &elab.design.instance(top).items {
+        if item.kind == sv_semantic::ElabItemKind::ContinuousAssign {
+            let t = &trees[item.tree];
+            let be = t.child(item.node, SyntaxKind::BinaryExpr).expect("BinaryExpr in ContinuousAssign");
+            let kids: Vec<_> = t.children(be).filter(|&c| t.kind(c) != SyntaxKind::Attribute).collect();
+            let lhs_sid = elab.design.symbol_by_path(&format!("pat_expr_ctx.{}", t.bare_text(kids[0]).trim())).unwrap();
+            let lhs_ty = elab.design.symbol(lhs_sid).ty.clone();
+            let eid = binder
+                .bind_assigned(item.tree, kids[1], &lhs_ty)
+                .unwrap_or_else(|| panic!("failed to bind assign `{}`: {:?}", t.bare_text(item.node), binder.diags));
+            assert!(binder.diags.is_empty(), "unexpected diags for `{}`: {:?}", t.bare_text(item.node), binder.diags);
+            let _ = eid;
+            bound_count += 1;
+        }
+    }
+    assert_eq!(bound_count, 10, "expected all 10 continuous assigns to bind cleanly");
+
+    // Negative check: untyped assignment patterns on BOTH sides of `==` with no target type must still error.
+    let bad_src = "module bad_pat(output logic y); assign y = '{default: 1'b0} == '{default: 1'b1}; endmodule\n";
+    let bad_tree = parse_source(bad_src, "bad_pat.sv", Options::default());
+    let bad_trees = [bad_tree];
+    let bad_elab = elaborate_with_params(&bad_trees, &[], &[]);
+    let bad_top = bad_elab.design.tops[0];
+    let mut bad_arena = ExprArena::new();
+    let mut bad_binder = ExprBinder::new(&bad_trees, &bad_elab.design, bad_top, "", &[], &mut bad_arena);
+    let item = bad_elab
+        .design
+        .instance(bad_top)
+        .items
+        .iter()
+        .find(|i| i.kind == sv_semantic::ElabItemKind::ContinuousAssign)
+        .unwrap();
+    let rhs = rhs_of_assign(&bad_trees[item.tree], item.node);
+    let res = bad_binder.bind_self(item.tree, rhs);
+    assert!(res.is_none() && !bad_binder.diags.is_empty(), "both-untyped comparison must fail closed");
+}

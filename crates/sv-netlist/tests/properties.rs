@@ -2021,3 +2021,387 @@ fn sva_local_vars_bounded_prophecy_case_xmr_and_macro_attr() {
     let out_x = nl_x.compile_properties(&PropertyOptions::default());
     assert!(matches!(out_x[0], PropertyOutcome::Compiled { .. }), "{out_x:?}");
 }
+
+#[test]
+fn stateful_single_thread_sva_local_counters_longint_goto_and_s_until() {
+    // 1. 64-bit `longint cnt = 0` counting `inc` ticks inside `[*0:$] ##1 (done && cnt == expected)`
+    //    (both overlapped `|->` and non-overlapped `|=>`, plus antecedent counting and goto `[->1]` + `s_until`).
+    let src = r#"
+module m_cnt (
+    input logic        clk, rst_n,
+    input logic        start, inc, beat, hold, done,
+    input logic [7:0]  req_tag, rsp_tag,
+    input logic [63:0] expected
+);
+    property p_ov;
+        longint cnt = 0;
+        @(posedge clk) disable iff (!rst_n)
+        (start, cnt = 0) |->
+            ((inc, cnt = cnt + 1) or (!inc))[*0:$] ##1 (done && cnt == expected);
+    endproperty
+    a_ov: assert property (p_ov);
+
+    property p_nov;
+        longint cnt = 0;
+        @(posedge clk) disable iff (!rst_n)
+        (start, cnt = 0) |=>
+            ((inc, cnt = cnt + 1) or (!inc))[*0:$] ##1 (done && cnt == expected);
+    endproperty
+    a_nov: assert property (p_nov);
+
+    property p_goto_until;
+        longint cnt = 0;
+        @(posedge clk) disable iff (!rst_n)
+        (start, cnt = 0) ##0 (beat, cnt = cnt + 1)[->1] |=> (hold s_until (done && cnt == 1));
+    endproperty
+    a_goto: assert property (p_goto_until);
+
+    property p_mixed_capture;
+        longint cnt = 0;
+        logic [7:0] tag;
+        @(posedge clk) disable iff (!rst_n)
+        (start, cnt = 0, tag = req_tag) ##1 ((inc, cnt = cnt + 1) or (!inc))[*0:$] ##1 done
+            |-> (rsp_tag == tag && cnt == expected);
+    endproperty
+    a_mix: assert property (p_mixed_capture);
+
+    property p_cov;
+        longint cnt = 0;
+        @(posedge clk) disable iff (!rst_n)
+        (start, cnt = 0) ##1 ((inc, cnt = cnt + 1) or (!inc))[*0:$] ##1 (done && cnt == 2);
+    endproperty
+    c_cnt: cover property (p_cov);
+endmodule
+"#;
+    let mut nl = lower_src(src).unwrap_netlist();
+    let out = nl.compile_properties(&PropertyOptions::default());
+    assert_eq!(out.len(), 5);
+    for (i, item) in out.iter().enumerate() {
+        assert!(
+            matches!(item, PropertyOutcome::Compiled { .. } | PropertyOutcome::Liveness { .. }),
+            "property {i} must compile, got {item:?}"
+        );
+    }
+    assert!(
+        matches!(out[2], PropertyOutcome::Compiled { liveness: Some(_), .. }),
+        "p_goto_until must emit both safety and liveness: {:?}",
+        out[2]
+    );
+
+    // Simulate `a_ov` and `a_nov` on exact trace with witness pick=1 on cycle 0:
+    // Cycle 0: start=1, inc=1 (counted by a_ov, NOT counted by a_nov!), beat=0, req_tag=0xAB
+    // Cycle 1: start=0, inc=1 (a_ov cnt=2, a_nov cnt=1), beat=1 (a_goto increments cnt -> 1 & freezes!)
+    // Cycle 2: start=0, inc=0, beat=1 (SECOND beat! a_goto MUST stay frozen at cnt=1!), hold=1, done=0
+    // Cycle 3: start=0, inc=1, done=1, expected=2, rsp_tag=0xAB:
+    //   - a_ov sees cnt_before = 2 (cycle 0 + cycle 1) == expected (2) -> PASS!
+    //   - a_nov sees cnt_before = 1 (cycle 1 only) != expected (2) -> FAIL if done=1 & expected=2!
+    //   - a_mix (##1 after start) sees cnt_before = 1 (cycle 1 only) != expected (2) -> FAIL!
+    //   - a_goto sees hold=1, done=1, cnt_after = 1 (frozen despite cycle 2 beat!) -> PASS!
+    let mut nl_sim = lower_src(
+        "module m_ov (input logic clk, rst_n, start, inc, done, input logic [63:0] expected);\n\
+           property p_ov;\n\
+             longint cnt = 0;\n\
+             @(posedge clk) disable iff (!rst_n)\n\
+             (start, cnt = 0) |-> ((inc, cnt = cnt + 1) or (!inc))[*0:$] ##1 (done && cnt == expected);\n\
+           endproperty\n\
+           a_ov: assert property (p_ov);\n\
+         endmodule\n",
+    )
+    .unwrap_netlist();
+    let out_ov = nl_sim.compile_properties(&PropertyOptions::default());
+    assert!(matches!(out_ov[0], PropertyOutcome::Compiled { .. }));
+
+    // Check `a_ov` with `!done`-guarded loop: fails immediately on cycle 3 when `expected != 2`,
+    // and passes when `expected == 2` (verifying `cnt_before` excludes cycle 3's `inc=1`!).
+    let mut nl_sim = lower_src(
+        "module m_ov (input logic clk, rst_n, start, inc, done, input logic [63:0] expected);\n\
+           property p_ov;\n\
+             longint cnt = 0;\n\
+             @(posedge clk) disable iff (!rst_n)\n\
+             (start, cnt = 0) |-> ((!done && inc, cnt = cnt + 1) or (!done && !inc))[*0:$] ##1 (done && cnt == expected);\n\
+           endproperty\n\
+           a_ov: assert property (p_ov);\n\
+         endmodule\n",
+    )
+    .unwrap_netlist();
+    let out_ov = nl_sim.compile_properties(&PropertyOptions::default());
+    assert!(matches!(out_ov[0], PropertyOutcome::Compiled { .. }), "{out_ov:?}");
+
+    let eval_trace = |nl_in: &sv_netlist::Netlist, expected_at_3: i128| -> bool {
+        let mut s = NetlistSim::new(nl_in);
+        let steps = [
+            (1i128, 1i128, 1i128, 0i128, 0i128), // cycle 0: rst_n=1, start=1, inc=1, done=0 (cnt -> 1)
+            (1, 0, 1, 0, 0),                     // cycle 1: inc=1 (cnt -> 2)
+            (1, 0, 0, 0, 0),                     // cycle 2: inc=0 (cnt stays 2)
+            (1, 0, 1, 1, expected_at_3),         // cycle 3: done=1, inc=1 (not counted in cnt_before == 2!)
+        ];
+        for (cyc, &(rst_n, start, inc, done, exp)) in steps.iter().enumerate() {
+            s.set_u("rst_n", rst_n);
+            s.set_u("start", start);
+            s.set_u("inc", inc);
+            s.set_u("done", done);
+            s.set_u("expected", exp);
+            s.set_undriven_matching("_sva_loc_pick", i128::from(cyc == 0));
+            s.tick_posedge("clk");
+        }
+        !s.failed_asserts.is_empty()
+    };
+    assert!(!eval_trace(&nl_sim, 2), "a_ov must PASS when expected == 2");
+    assert!(eval_trace(&nl_sim, 3), "a_ov must FAIL when expected == 3 (actual count is 2)");
+
+    // Verify antecedent mixed capture + counter (`##1` after start -> cycle 0's `inc` NOT counted!):
+    let mut nl_mix = lower_src(
+        "module m_mix (input logic clk, rst_n, start, inc, done, input logic [7:0] req_tag, rsp_tag, input logic [63:0] expected);\n\
+           property p_mix;\n\
+             longint cnt = 0;\n\
+             logic [7:0] tag;\n\
+             @(posedge clk) disable iff (!rst_n)\n\
+             (start, cnt = 0, tag = req_tag) ##1 ((inc, cnt = cnt + 1) or (!inc))[*0:$] ##1 done\n\
+               |-> (rsp_tag == tag && cnt == expected);\n\
+           endproperty\n\
+           a_mix: assert property (p_mix);\n\
+         endmodule\n",
+    )
+    .unwrap_netlist();
+    let out_mix = nl_mix.compile_properties(&PropertyOptions::default());
+    assert!(matches!(out_mix[0], PropertyOutcome::Compiled { .. }), "{out_mix:?}");
+    let eval_mix = |rsp_tag: i128, exp: i128| -> bool {
+        let mut s = NetlistSim::new(&nl_mix);
+        for (cyc, &(start, inc, done, rtag)) in
+            [(1, 1, 0, 0xAB), (0, 1, 0, 0x00), (0, 0, 0, 0x00), (0, 1, 1, 0x00)].iter().enumerate()
+        {
+            s.set_u("rst_n", 1);
+            s.set_u("start", start);
+            s.set_u("inc", inc);
+            s.set_u("done", done);
+            s.set_u("req_tag", rtag);
+            s.set_u("rsp_tag", rsp_tag);
+            s.set_u("expected", exp);
+            s.set_undriven_matching("_sva_loc_pick", i128::from(cyc == 0));
+            s.tick_posedge("clk");
+        }
+        !s.failed_asserts.is_empty()
+    };
+    assert!(!eval_mix(0xAB, 1), "a_mix must PASS when rsp_tag==0xAB and cnt==1 (cycle 0 inc excluded)");
+    assert!(eval_mix(0xAB, 2), "a_mix must FAIL when expected==2 (actual cnt is 1)");
+    assert!(eval_mix(0xCD, 1), "a_mix must FAIL when rsp_tag!=captured tag");
+
+    // Also verify `p_goto_until` freezes `cnt` at 1 even if `beat` fires a second time!
+    let mut nl_goto = lower_src(
+        "module m_goto (input logic clk, rst_n, start, beat, hold, done);\n\
+           property p_goto;\n\
+             longint cnt = 0;\n\
+             @(posedge clk) disable iff (!rst_n)\n\
+             (start, cnt = 0) ##0 (beat, cnt = cnt + 1)[->1] |=> (hold s_until (done && cnt == 1));\n\
+           endproperty\n\
+           a_goto: assert property (p_goto);\n\
+         endmodule\n",
+    )
+    .unwrap_netlist();
+    let out_goto = nl_goto.compile_properties(&PropertyOptions::default());
+    assert!(matches!(out_goto[0], PropertyOutcome::Compiled { liveness: Some(_), .. }), "{out_goto:?}");
+    let mut sg = NetlistSim::new(&nl_goto);
+    for (cyc, &(start, beat, hold, done)) in [(1, 0, 0, 0), (0, 1, 0, 0), (0, 1, 1, 0), (0, 0, 1, 1)].iter().enumerate()
+    {
+        sg.set_u("rst_n", 1);
+        sg.set_u("start", start);
+        sg.set_u("beat", beat);
+        sg.set_u("hold", hold);
+        sg.set_u("done", done);
+        sg.set_undriven_matching("_sva_loc_pick", i128::from(cyc == 0));
+        sg.tick_posedge("clk");
+    }
+    assert!(sg.failed_asserts.is_empty(), "a_goto must freeze cnt at 1 despite second beat: {:?}", sg.failed_asserts);
+
+    // Fail-closed checks: `assume property` with stateful counter and non-deterministic `or` must be `Unsupported`.
+    let bad_src = r#"
+module m_bad (input logic clk, start, a, b, done, input logic [63:0] exp);
+    property p_asm;
+        longint cnt = 0;
+        @(posedge clk) (start, cnt = 0) |-> ((a, cnt = cnt + 1) or (!a))[*0:$] ##1 (done && cnt == exp);
+    endproperty
+    m_asm: assume property (p_asm);
+
+    property p_nondet;
+        longint cnt = 0;
+        @(posedge clk) (start, cnt = 0) |-> ((a, cnt = cnt + 1) or (b, cnt = cnt + 2))[*0:$] ##1 (done && cnt == exp);
+    endproperty
+    a_nondet: assert property (p_nondet);
+endmodule
+"#;
+    let mut nl_bad = lower_src(bad_src).unwrap_netlist();
+    let out_bad = nl_bad.compile_properties(&PropertyOptions::default());
+    assert!(
+        matches!(out_bad[0], PropertyOutcome::Unsupported(_)),
+        "assume stateful counter must fail closed: {out_bad:?}"
+    );
+    assert!(
+        matches!(out_bad[1], PropertyOutcome::Unsupported(_)),
+        "non-det stateful counter must fail closed: {out_bad:?}"
+    );
+}
+
+#[test]
+fn sva_locals_pass_b_and_pass_c_soundness_regressions() {
+    // 1. Pass B: initialized local written on only ONE branch of `or` or inside `[*0:1]` with
+    //    unbounded delay must fail closed (cannot discard declaration initializer on skipped paths).
+    let pass_b_bad = r#"
+module m_pb (input logic clk, a, b, c, input logic [7:0] d, out);
+    property p_or_partial;
+        logic [7:0] x = 8'hAA;
+        @(posedge clk) (((a, x = d) or b) ##[1:$] c) |-> (out == x);
+    endproperty
+    a_or_partial: assert property (p_or_partial);
+
+    property p_rep0_init;
+        logic [7:0] x = 8'hAA;
+        @(posedge clk) ((a, x = d)[*0:1] ##[1:$] c) |-> (out == x);
+    endproperty
+    a_rep0_init: assert property (p_rep0_init);
+endmodule
+"#;
+    let mut nl_pb = lower_src(pass_b_bad).unwrap_netlist();
+    let out_pb = nl_pb.compile_properties(&PropertyOptions::default());
+    assert!(
+        matches!(out_pb[0], PropertyOutcome::Unsupported(_)),
+        "Pass B partial-or init must fail closed: {out_pb:?}"
+    );
+    assert!(matches!(out_pb[1], PropertyOutcome::Unsupported(_)), "Pass B [*0:1] init must fail closed: {out_pb:?}");
+
+    // 2. Pass C fail-closed soundness guards:
+    //    (a) Case 3 bare `assert property` must fail closed (only `cover` may use witness-picked `take` positively).
+    //    (b) Case 1 non-constant consequent guard `start |-> (req, cnt = 0) ##0 ...` must fail closed.
+    //    (c) Case 2 unfrozen direct loop with `##0` + `[*0:$]` must fail closed.
+    //    (d) Case 2 unfrozen multi-tick `tail` (`done ##1 done2`) with RHS reading `cnt` must fail closed.
+    //    (e) Sequential cross-local mutating dependency `(a = a + 1, b = a + 1)` must fail closed.
+    //    (f) Signedness-cast `x == 2'd3` vs `signed'(x) == -2'sd1` must NOT be treated as mutually exclusive.
+    let pass_c_bad = r#"
+module m_pc_bad (
+    input logic        clk, rst_n, start, req, inc, done, done2,
+    input logic [1:0]  x,
+    input logic [63:0] exp
+);
+    property p_bare_assert;
+        longint cnt = 0;
+        @(posedge clk) disable iff (!rst_n)
+        (start, cnt = 0) ##0 ((inc, cnt = cnt + 1) or (!inc))[*0:$] ##1 (done && cnt == 2);
+    endproperty
+    a_bare: assert property (p_bare_assert);
+
+    property p_nonconst_guard;
+        longint cnt = 0;
+        @(posedge clk) disable iff (!rst_n)
+        start |-> (req, cnt = 0) ##0 ((inc, cnt = cnt + 1) or (!inc))[*0:$] ##1 (done && cnt == exp);
+    endproperty
+    a_guard: assert property (p_nonconst_guard);
+
+    property p_ambig_min0;
+        longint cnt = 0;
+        @(posedge clk) disable iff (!rst_n)
+        ((start, cnt = 0) ##0 ((inc, cnt = cnt + 1) or (!inc))[*0:$]) |-> (cnt == exp);
+    endproperty
+    a_min0: assert property (p_ambig_min0);
+
+    property p_multitick_tail;
+        longint cnt = 0;
+        @(posedge clk) disable iff (!rst_n)
+        (start, cnt = 0) ##1 ((inc, cnt = cnt + 1) or (!inc))[*0:$] ##1 (done ##1 done2) |-> (cnt == exp);
+    endproperty
+    a_mtail: assert property (p_multitick_tail);
+
+    property p_cross_local;
+        longint a = 0;
+        longint b = 0;
+        @(posedge clk) disable iff (!rst_n)
+        (start, a = 0, b = 0) |-> ((inc, a = a + 1, b = a + 1) or (!inc))[*0:$] ##1 (done && b == exp);
+    endproperty
+    a_cross: assert property (p_cross_local);
+
+    property p_sign_alias;
+        longint cnt = 0;
+        @(posedge clk) disable iff (!rst_n)
+        (start, cnt = 0) |-> ((x == 2'd3, cnt = cnt + 1) or (signed'(x) == -2'sd1, cnt = cnt + 2))[*0:$] ##1 (done && cnt == exp);
+    endproperty
+    a_sign: assert property (p_sign_alias);
+endmodule
+"#;
+    let mut nl_pc_bad = lower_src(pass_c_bad).unwrap_netlist();
+    let out_pc_bad = nl_pc_bad.compile_properties(&PropertyOptions::default());
+    assert_eq!(out_pc_bad.len(), 6);
+    for (i, label) in ["a_bare", "a_guard", "a_min0", "a_mtail", "a_cross", "a_sign"].iter().enumerate() {
+        assert!(
+            matches!(out_pc_bad[i], PropertyOutcome::Unsupported(_)),
+            "{label} must fail closed, got {:?}",
+            out_pc_bad[i]
+        );
+    }
+
+    // 3. Direct unfrozen loop in Case 2 (`##1 loop[*1:$] |-> (cnt == expected)`):
+    //    RHS evaluates on the SAME tick as the loop match item, so it MUST read `cnt_after` (not `cnt_before`)!
+    let direct_src = r#"
+module m_direct (input logic clk, rst_n, start, inc, input logic [63:0] expected);
+    property p_dir;
+        longint cnt = 0;
+        @(posedge clk) disable iff (!rst_n)
+        ((start, cnt = 0) ##1 ((inc, cnt = cnt + 1) or (!inc))[*1:$]) |-> (cnt == expected);
+    endproperty
+    a_dir: assert property (p_dir);
+endmodule
+"#;
+    let mut nl_dir = lower_src(direct_src).unwrap_netlist();
+    let out_dir = nl_dir.compile_properties(&PropertyOptions::default());
+    assert!(matches!(out_dir[0], PropertyOutcome::Compiled { .. }), "p_dir must compile: {out_dir:?}");
+
+    // Cycle 0: start=1, inc=1 (not counted because `##1` starts loop at cycle 1)
+    // Cycle 1: start=0, inc=1 -> match item increments cnt to 1 -> `|-> (cnt == expected)` MUST see 1!
+    let run_dir = |exp_at_1: i128| -> bool {
+        let mut s = NetlistSim::new(&nl_dir);
+        for (cyc, &(start, inc, exp)) in [(1, 1, 99), (0, 1, exp_at_1)].iter().enumerate() {
+            s.set_u("rst_n", 1);
+            s.set_u("start", start);
+            s.set_u("inc", inc);
+            s.set_u("expected", exp);
+            s.set_undriven_matching("_sva_loc_pick", i128::from(cyc == 0));
+            s.tick_posedge("clk");
+        }
+        !s.failed_asserts.is_empty()
+    };
+    assert!(!run_dir(1), "p_dir must PASS when expected == 1 (cnt_after on tick 1)");
+    assert!(run_dir(0), "p_dir must FAIL when expected == 0 (would wrongly pass if reading cnt_before)");
+
+    // 4. IEEE 1800-2023 §16.9.2.1 `##0` / empty-match soundness regressions:
+    //    (a) Case 1 must NOT peel `(1'b1, cnt = 0) ##0` over a nullable `[*0:$]` RHS.
+    //    (b) `split_leading_start_seq` must NOT reassociate `(start ##0 beat[*0:$]) ##1 tail`
+    //        into `start ##0 (beat[*0:$] ##1 tail)` in either `cover` or `assert`.
+    let empty_fusion_src = r#"
+module m_empty_fusion (input logic clk, start, beat, done);
+    property p_case1_nullable;
+        longint cnt = 0;
+        @(posedge clk) start |-> (1'b1, cnt = 0) ##0 (beat, cnt = cnt + 1)[*0:$];
+    endproperty
+    a_case1_nullable: assert property (p_case1_nullable);
+
+    property p_cov_reassoc;
+        longint cnt = 0;
+        @(posedge clk) (start, cnt = 0) ##0 (beat, cnt = cnt + 1)[*0:$] ##1 (done && cnt == 0);
+    endproperty
+    c_reassoc: cover property (p_cov_reassoc);
+
+    property p_ant_reassoc;
+        longint cnt = 0;
+        @(posedge clk) (start, cnt = 0) ##0 (beat, cnt = cnt + 1)[*0:$] ##1 done |-> (cnt >= 1);
+    endproperty
+    a_ant_reassoc: assert property (p_ant_reassoc);
+endmodule
+"#;
+    let mut nl_ef = lower_src(empty_fusion_src).unwrap_netlist();
+    let out_ef = nl_ef.compile_properties(&PropertyOptions::default());
+    assert_eq!(out_ef.len(), 3);
+    for (i, label) in ["a_case1_nullable", "c_reassoc", "a_ant_reassoc"].iter().enumerate() {
+        assert!(
+            matches!(out_ef[i], PropertyOutcome::Unsupported(_)),
+            "{label} must fail closed on nullable ##0 fusion/reassociation, got {:?}",
+            out_ef[i]
+        );
+    }
+}

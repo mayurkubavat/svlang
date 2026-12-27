@@ -1752,3 +1752,159 @@ endmodule
         );
     }
 }
+
+#[test]
+fn multiclock_unbounded_delay_and_s_eventually_over_single_clock_nfa() {
+    // 1. Unbounded delay `##[0:$]` and `##[1:$]` in multiclock antecedents, covers, and consequents:
+    let src_del = "\
+module m_unb(input logic c1, c2, req, a, b, d, ack);
+  p_ant_0:   assert property (@(posedge c1) (a ##[0:$] (b ##1 @(posedge c2) ack)) |-> d);
+  p_ant_1:   assert property (@(posedge c1) (a ##[1:$] (b ##1 @(posedge c2) ack)) |-> d);
+  p_lead_0:  assert property (@(posedge c1) (##[0:$] @(posedge c2) ack) |-> d);
+  p_cons_1:  assert property (@(posedge c1) req |-> strong(##[1:$] @(posedge c2) ack));
+  c_lead_0:  cover  property (@(posedge c1) req |-> ##[0:$] @(posedge c2) ack);
+endmodule
+";
+    let mut nl = lower_src(src_del);
+    let out = nl.compile_properties(&PropertyOptions::default());
+    assert_eq!(out.len(), 5);
+    assert!(matches!(out[0], PropertyOutcome::Compiled { liveness: None, .. }), "p_ant_0: {out:?}");
+    assert!(matches!(out[1], PropertyOutcome::Compiled { liveness: None, .. }), "p_ant_1: {out:?}");
+    assert!(matches!(out[2], PropertyOutcome::Compiled { liveness: None, .. }), "p_lead_0: {out:?}");
+    let cons_live_idx = match out[3] {
+        PropertyOutcome::Liveness { index } | PropertyOutcome::Compiled { liveness: Some(index), .. } => index,
+        ref other => panic!("p_cons_1 must compile with liveness, got {other:?}"),
+    };
+    assert!(matches!(out[4], PropertyOutcome::Compiled { .. }), "c_lead_0: {out:?}");
+
+    // Verify `p_ant_0` vs `p_ant_1`: `a=1, b=1` on SAME `c1` tick triggers `p_ant_0` (NOT `p_ant_1`),
+    // while `b=1` two `c1` ticks later triggers BOTH `p_ant_0` and `p_ant_1`!
+    let mut sim = StepSim::new(&nl);
+    sim.set_undriven_matching("pick", 1);
+    sim.set("req", 1);
+    sim.set("a", 1);
+    sim.set("b", 1);
+    sim.set("ack", 0);
+    sim.set("d", 0);
+    sim.step(&[("c1", Edge::Posedge)]); // c1#0: a=1, b=1 -> p_ant_0 arms handoff to c2; p_ant_1 does NOT!
+    sim.set("req", 0);
+    sim.set("a", 0);
+    sim.set("b", 0);
+    sim.set("ack", 1);
+    sim.step(&[("c2", Edge::Posedge)]); // c2#0: ack=1, d=0 -> p_ant_0 fails, p_ant_1 does NOT!
+    assert!(
+        sim.failed_asserts.iter().any(|(_, l)| l == "m_unb.p_ant_0"),
+        "p_ant_0 must fail: {:?}",
+        sim.failed_asserts
+    );
+    assert!(
+        !sim.failed_asserts.iter().any(|(_, l)| l == "m_unb.p_ant_1"),
+        "p_ant_1 must NOT fire at d=0: {:?}",
+        sim.failed_asserts
+    );
+    assert!(sim.hit_covers.iter().any(|(_, l)| l == "m_unb.c_lead_0"), "c_lead_0 must hit: {:?}", sim.hit_covers);
+    // p_cons_1 needs at least 1 c1 tick after req before ack clears it!
+    let lv_before = sim.step(&[]);
+    assert_eq!(lv_before[cons_live_idx], 1, "p_cons_1 liveness must remain 1 before c1#1");
+
+    // Advance c1#1 with b=1 (after d>=1 from a=1) and ack=1 on next c2 -> p_ant_1 fires AND p_cons_1 clears!
+    sim.set("b", 1);
+    sim.set("ack", 0);
+    sim.step(&[("c1", Edge::Posedge)]); // c1#1
+    sim.set("b", 0);
+    sim.set("ack", 1);
+    sim.step(&[("c2", Edge::Posedge)]); // c2#1: ack=1, d=0 -> p_ant_1 fails AND p_cons_1 clears!
+    assert!(
+        sim.failed_asserts.iter().any(|(_, l)| l == "m_unb.p_ant_1"),
+        "p_ant_1 must fail at d=1: {:?}",
+        sim.failed_asserts
+    );
+    let lv_after = sim.step(&[]);
+    assert_eq!(lv_after[cons_live_idx], 0, "p_cons_1 liveness must clear once ack holds after c1#1");
+
+    // 2. Cross-clock `s_eventually` over single-clock NFA consequents (`a ##1 b`, `strong(ack[->1])`,
+    //    `a s_until b`, and inner-clock-switched `s_eventually (@(c2) (a ##1 b))` / `s_eventually [1:$] (@(c2) strong(a ##[0:$] b))`):
+    let src_ev = "\
+module m_ev(input logic c1, c2, req, a, b, ack);
+  p_same_seq:   assert property (@(posedge c1) req |-> @(posedge c2) s_eventually (a ##1 b));
+  p_same_goto:  assert property (@(posedge c1) req |-> @(posedge c2) s_eventually strong(ack[->1]));
+  p_same_until: assert property (@(posedge c1) req |-> @(posedge c2) s_eventually (a s_until b));
+  p_ic_seq:     assert property (@(posedge c1) req |-> s_eventually (@(posedge c2) (a ##1 b)));
+  p_ic_strong:  assert property (@(posedge c1) req |-> s_eventually [1:$] (@(posedge c2) strong(a ##[0:$] b)));
+  p_ic_bad_wk:  assert property (@(posedge c1) req |-> s_eventually (@(posedge c2) weak(a ##[1:$] b)));
+endmodule
+";
+    let mut nl_ev = lower_src(src_ev);
+    let out_ev = nl_ev.compile_properties(&PropertyOptions::default());
+    assert_eq!(out_ev.len(), 6);
+    for (i, name) in ["p_same_seq", "p_same_goto", "p_same_until", "p_ic_seq", "p_ic_strong"].iter().enumerate() {
+        assert!(
+            matches!(out_ev[i], PropertyOutcome::Liveness { .. } | PropertyOutcome::Compiled { liveness: Some(_), .. }),
+            "{name} must compile with liveness, got {:?}",
+            out_ev[i]
+        );
+    }
+    assert!(
+        matches!(out_ev[5], PropertyOutcome::Unsupported(ref m) if m.contains("weak sequence with unbounded wait")),
+        "p_ic_bad_wk must fail closed on weak unbounded sequence, got {:?}",
+        out_ev[5]
+    );
+
+    let ic_seq_live = match out_ev[3] {
+        PropertyOutcome::Liveness { index } | PropertyOutcome::Compiled { liveness: Some(index), .. } => index,
+        _ => unreachable!(),
+    };
+    let same_until_live = match out_ev[2] {
+        PropertyOutcome::Liveness { index } | PropertyOutcome::Compiled { liveness: Some(index), .. } => index,
+        _ => unreachable!(),
+    };
+    let mut sim_ev = StepSim::new(&nl_ev);
+    sim_ev.set_undriven_matching("pick", 1);
+    sim_ev.set("req", 1);
+    sim_ev.set("a", 1);
+    sim_ev.set("b", 0);
+    sim_ev.set("ack", 0);
+    // Step 0: c1 + c2 both fire with req=1, a=1, b=0 -> `a ##1 b` started on c2, not yet finished!
+    sim_ev.step(&[("c1", Edge::Posedge), ("c2", Edge::Posedge)]);
+    sim_ev.set("req", 0);
+    let lv0 = sim_ev.step(&[]);
+    assert_eq!(lv0[ic_seq_live], 1, "p_ic_seq liveness must stay 1 while waiting for b");
+    assert_eq!(lv0[same_until_live], 1, "p_same_until liveness must stay 1 before b");
+    // Step 1: c2 fires with b=1 -> BOTH `a ##1 b` and `a s_until b` complete and clear liveness!
+    sim_ev.set("a", 0);
+    sim_ev.set("b", 1);
+    sim_ev.step(&[("c2", Edge::Posedge)]);
+    let lv1 = sim_ev.step(&[]);
+    assert_eq!(lv1[ic_seq_live], 0, "p_ic_seq liveness must clear once a ##1 b matches on c2");
+    assert_eq!(lv1[same_until_live], 0, "p_same_until liveness must clear once b holds on c2");
+
+    // 3. `s_eventually (@(c2) (a s_until[_with] b))` MUST fail closed when `c2 != cur_clk`,
+    //    while succeeding when `c2 == cur_clk` (exact single-clock LTL equivalence).
+    let src_until_ic = "\
+module m_until_ic(input logic c1, c2, req, a, b);
+  p_diff_u:  assert property (@(posedge c1) req |-> s_eventually (@(posedge c2) (a s_until b)));
+  p_diff_uw: assert property (@(posedge c1) req |-> s_eventually (@(posedge c2) (a s_until_with b)));
+  p_same_u:  assert property (@(posedge c1) req |-> @(posedge c2) s_eventually (@(posedge c2) (a s_until b)));
+  p_same_uw: assert property (@(posedge c1) req |-> @(posedge c2) s_eventually (@(posedge c2) (a s_until_with b)));
+endmodule
+";
+    let mut nl_uic = lower_src(src_until_ic);
+    let out_uic = nl_uic.compile_properties(&PropertyOptions::default());
+    assert_eq!(out_uic.len(), 4);
+    assert!(matches!(out_uic[0], PropertyOutcome::Unsupported(_)), "c2!=c1 s_until must fail closed: {:?}", out_uic[0]);
+    assert!(
+        matches!(out_uic[1], PropertyOutcome::Unsupported(_)),
+        "c2!=c1 s_until_with must fail closed: {:?}",
+        out_uic[1]
+    );
+    assert!(
+        matches!(out_uic[2], PropertyOutcome::Liveness { .. } | PropertyOutcome::Compiled { liveness: Some(_), .. }),
+        "c2==cur_clk s_until must compile: {:?}",
+        out_uic[2]
+    );
+    assert!(
+        matches!(out_uic[3], PropertyOutcome::Liveness { .. } | PropertyOutcome::Compiled { liveness: Some(_), .. }),
+        "c2==cur_clk s_until_with must compile: {:?}",
+        out_uic[3]
+    );
+}

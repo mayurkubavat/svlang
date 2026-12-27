@@ -411,6 +411,9 @@ impl Writer<'_> {
                 if self.computed.contains(&(s.0 as usize)) {
                     return self.computed_register(s.0 as usize);
                 }
+                if self.opts.transparent_async_reset && st.async_reset.is_some() {
+                    return self.transparent_arst_register(s.0 as usize);
+                }
                 self.state(w, &st.name)
             }
             ValueKind::MemRead { mem, addr } => {
@@ -441,6 +444,38 @@ impl Writer<'_> {
                 self.netop(id, op, &a, args, w)?
             }
         })
+    }
+
+    /// Lowers a register with asynchronous reset in transparent same-step mode:
+    /// emits a backing `<name>$arst` state and returns `ite(on, val, raw_state)` so
+    /// asynchronous reset takes effect immediately in the same model step it asserts.
+    pub(crate) fn transparent_arst_register(&mut self, sidx: usize) -> Result<u32, Fail> {
+        let st = &self.nl.states[sidx];
+        let (w, name, loc) = (st.width, st.name.clone(), st.loc);
+        let r = st.async_reset.expect("transparent_arst_register requires async_reset");
+        if !self.latch_open.insert(sidx) {
+            return self.rejected_at(
+                loc,
+                Some(&name),
+                format!("register {name}: its asynchronous reset depends on its own value within a step"),
+            );
+        }
+        for v in self.cone(r.signal) {
+            self.value(v)?;
+        }
+        for v in self.cone(r.value) {
+            self.value(v)?;
+        }
+        let sig = self.value(r.signal)?;
+        let sig = self.bool(sig);
+        let on = if r.active_high { sig } else { self.un("not", sig) };
+        let val = self.value(r.value)?;
+        let (raw_state, raw_sym) = self.state_named(w, &format!("{name}$arst"));
+        self.emit_state_init(sidx, raw_state, raw_sym);
+        let out = self.ite(on, val, raw_state);
+        self.transparent_arst_regs.push((sidx, raw_state, on, val));
+        self.latch_open.remove(&sidx);
+        Ok(out)
     }
 
     /// Lowers a combinational [`NetOp`] node over already-lowered Btor2 operands `a`.
@@ -1158,8 +1193,12 @@ impl Writer<'_> {
                 continue;
             }
             // A latch: its value and held state are written where it is read. So is a
-            // register on a computed clock (its next values follow below).
-            if st.latch_enable.is_some() || self.computed.contains(&(st.id.0 as usize)) {
+            // register on a computed clock or a transparent async-reset register
+            // (their next values follow below).
+            if st.latch_enable.is_some()
+                || self.computed.contains(&(st.id.0 as usize))
+                || (self.opts.transparent_async_reset && st.async_reset.is_some())
+            {
                 self.value(st.out)?;
                 continue;
             }
@@ -1181,6 +1220,21 @@ impl Writer<'_> {
             }
             let srt = self.sort(st.width);
             self.pending.push((srt, s, n));
+        }
+        // Transparent async-reset registers: their current-step value already applies
+        // `ite(on, val, raw_state)`; update their backing state so reset holds into t+1.
+        for i in 0..self.transparent_arst_regs.len() {
+            let (sidx, raw_state, on, val) = self.transparent_arst_regs[i];
+            let st = &nl.states[sidx];
+            let mut n = self.value(st.next)?;
+            if !st.model_step {
+                if let Some(f) = self.fire(st.clock)? {
+                    n = self.ite(f, n, raw_state);
+                }
+            }
+            n = self.ite(on, val, n);
+            let srt = self.sort(st.width);
+            self.pending.push((srt, raw_state, n));
         }
         // A register on a computed clock: it keeps its value of this step, and its data of
         // this step; an asynchronous reset overrides both so the reset takes effect on the
@@ -1358,10 +1412,13 @@ impl Writer<'_> {
             for t in &nl.traces {
                 match nl.value(t.value).kind {
                     ValueKind::Input(_) => {}
-                    // A register is a named state already; a latch's value is not.
+                    // A register is a named state already; a latch, computed-clock flop, or
+                    // transparent async-reset flop's value is combinational over its backing state.
                     ValueKind::StateOut(s)
                         if nl.states[s.0 as usize].latch_enable.is_none()
-                            && !self.computed.contains(&(s.0 as usize)) => {}
+                            && !self.computed.contains(&(s.0 as usize))
+                            && !(self.opts.transparent_async_reset
+                                && nl.states[s.0 as usize].async_reset.is_some()) => {}
                     _ => named.push((t.name.clone(), t.value)),
                 }
             }

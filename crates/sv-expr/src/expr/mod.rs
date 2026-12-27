@@ -200,7 +200,7 @@ impl<'a> ExprBinder<'a> {
             return self.bind_streaming_assigned(tree_idx, node, lhs_ty, false, loc);
         }
         if self.tree(tree_idx).kind(node) == SyntaxKind::CondExpr
-            && (lhs_ty.integral_shape().is_none() || Self::has_untyped_assign_pattern(self.tree(tree_idx), node))
+            && (lhs_ty.integral_shape().is_none() || Self::contains_untyped_assign_pattern(self.tree(tree_idx), node))
         {
             let kids = Self::expr_kids(self.tree(tree_idx), node);
             let (c_node, t_node, e_node) = (*kids.first()?, *kids.get(1)?, *kids.get(2)?);
@@ -230,12 +230,16 @@ impl<'a> ExprBinder<'a> {
             return Some(rhs);
         };
         let is_unbased = self.is_unbased_literal(tree_idx, node);
-        let saved_diags = self.diags.len();
-        let peek = self.peek_self_shape(tree_idx, node);
-        if self.diags.len() > saved_diags {
-            return None;
-        }
-        let rhs_self = peek.unwrap_or(lhs_shape);
+        let rhs_self = if Self::needs_target_type(self.tree(tree_idx), node) {
+            lhs_shape
+        } else {
+            let saved_diags = self.diags.len();
+            let peek = self.peek_self_shape(tree_idx, node);
+            if self.diags.len() > saved_diags {
+                return None;
+            }
+            peek.unwrap_or(lhs_shape)
+        };
         let ctx = assigned_shape(lhs_shape, rhs_self, is_unbased);
         let bound = self.bind_node(tree_idx, node, Some(ctx))?;
         if self.arena.get(bound).ty.integral_shape().is_none() {
@@ -308,9 +312,11 @@ impl<'a> ExprBinder<'a> {
         t.children(node).filter(|&c| t.kind(c) != SyntaxKind::Attribute).collect()
     }
 
-    /// Returns `true` when `node` is an untyped assignment pattern `'{...}` (possibly
-    /// parenthesized or inside a conditional branch) requiring assignment-context typing.
-    pub fn has_untyped_assign_pattern(t: &Tree, mut node: NodeId) -> bool {
+    /// Returns `true` when `node` has no self-determined type of its own and requires a
+    /// target type from its surrounding context: an untyped assignment pattern `'{...}`,
+    /// or a conditional expression whose **both** branches require a target type (peeling
+    /// parentheses).
+    pub fn needs_target_type(t: &Tree, mut node: NodeId) -> bool {
         while t.kind(node) == SyntaxKind::ParenExpr {
             let Some(inner) = Self::expr_kids(t, node).into_iter().next() else { return false };
             node = inner;
@@ -319,11 +325,41 @@ impl<'a> ExprBinder<'a> {
             SyntaxKind::AssignPattern => true,
             SyntaxKind::CondExpr => {
                 let kids = Self::expr_kids(t, node);
-                kids.get(1).is_some_and(|&n| Self::has_untyped_assign_pattern(t, n))
-                    || kids.get(2).is_some_and(|&n| Self::has_untyped_assign_pattern(t, n))
+                kids.get(1).is_some_and(|&n| Self::needs_target_type(t, n))
+                    && kids.get(2).is_some_and(|&n| Self::needs_target_type(t, n))
+            }
+            SyntaxKind::CastExpr => {
+                let kids = Self::expr_kids(t, node);
+                let is_sign_or_const =
+                    kids.first().is_some_and(|&n| matches!(t.bare_text(n).trim(), "signed" | "unsigned" | "const"));
+                is_sign_or_const && kids.get(1).is_some_and(|&n| Self::needs_target_type(t, n))
             }
             _ => false,
         }
+    }
+
+    /// Returns `true` when `node` is or contains an untyped assignment pattern `'{...}`
+    /// (possibly parenthesized or inside either branch of a conditional expression) that
+    /// should receive top-down assignment-context typing.
+    pub fn contains_untyped_assign_pattern(t: &Tree, mut node: NodeId) -> bool {
+        while t.kind(node) == SyntaxKind::ParenExpr {
+            let Some(inner) = Self::expr_kids(t, node).into_iter().next() else { return false };
+            node = inner;
+        }
+        match t.kind(node) {
+            SyntaxKind::AssignPattern => true,
+            SyntaxKind::CondExpr => {
+                let kids = Self::expr_kids(t, node);
+                kids.get(1).is_some_and(|&n| Self::contains_untyped_assign_pattern(t, n))
+                    || kids.get(2).is_some_and(|&n| Self::contains_untyped_assign_pattern(t, n))
+            }
+            _ => false,
+        }
+    }
+
+    /// Backward-compatible alias for [`Self::contains_untyped_assign_pattern`].
+    pub fn has_untyped_assign_pattern(t: &Tree, node: NodeId) -> bool {
+        Self::contains_untyped_assign_pattern(t, node)
     }
 
     /// Lightweight self-determined `(width, signed, four_state)` computation before context pushdown.
@@ -774,8 +810,8 @@ impl<'a> ExprBinder<'a> {
         }
 
         if COMPARE.contains(&op_str) {
-            let lhs_pat = Self::has_untyped_assign_pattern(self.tree(tree_idx), lhs_node);
-            let rhs_pat = Self::has_untyped_assign_pattern(self.tree(tree_idx), rhs_node);
+            let lhs_pat = Self::needs_target_type(self.tree(tree_idx), lhs_node);
+            let rhs_pat = Self::needs_target_type(self.tree(tree_idx), rhs_node);
             let (lhs, rhs, ls, rs) = if lhs_pat != rhs_pat {
                 // IEEE 1800-2023 §10.9 & §11.4.5: propagate the peer operand's type to an
                 // untyped assignment pattern operand in a comparison.
@@ -1058,8 +1094,34 @@ impl<'a> ExprBinder<'a> {
     ) -> Option<ExprId> {
         let (c_node, t_node, e_node) = (*kids.first()?, *kids.get(1)?, *kids.get(2)?);
         let cond = self.bind_condition(tree_idx, c_node)?;
-        let t_pat = Self::has_untyped_assign_pattern(self.tree(tree_idx), t_node);
-        let e_pat = Self::has_untyped_assign_pattern(self.tree(tree_idx), e_node);
+        let t_pat = Self::needs_target_type(self.tree(tree_idx), t_node);
+        let e_pat = Self::needs_target_type(self.tree(tree_idx), e_node);
+        if t_pat && e_pat {
+            if let Some((cw, cs, c4)) = ctx {
+                let target_ty = RtlType::Integral {
+                    width: cw,
+                    signed: cs,
+                    four_state: c4 || self.arena.get(cond).ty.is_four_state(),
+                };
+                let then_val = self.bind_assigned(tree_idx, t_node, &target_ty)?;
+                let else_val = self.bind_assigned(tree_idx, e_node, &target_ty)?;
+                let cval = match &self.arena.get(cond).cval {
+                    Some(cc) => match cc.truth() {
+                        Some(true) => self.arena.get(then_val).cval.clone(),
+                        Some(false) => self.arena.get(else_val).cval.clone(),
+                        None => match (&self.arena.get(then_val).cval, &self.arena.get(else_val).cval) {
+                            (Some(a), Some(b)) => {
+                                let merged = CVal::merge(a, b);
+                                Some(if target_ty.is_four_state() { merged } else { merged.two_state() })
+                            }
+                            _ => None,
+                        },
+                    },
+                    None => None,
+                };
+                return Some(self.arena.alloc(ExprKind::Cond { cond, then_val, else_val }, target_ty, cval, loc));
+            }
+        }
         if t_pat != e_pat {
             // IEEE 1800-2023 §10.9 & §11.4.11: if one branch has a known type and the
             // other is an untyped assignment pattern, propagate the sibling branch's type.
@@ -1381,7 +1443,7 @@ impl<'a> ExprBinder<'a> {
                     self.err(loc, "range '[lo:hi]' is illegal for unpacked aggregate 'inside' expression");
                     return None;
                 }
-                let item = if Self::has_untyped_assign_pattern(self.tree(tree_idx), k) {
+                let item = if Self::contains_untyped_assign_pattern(self.tree(tree_idx), k) {
                     self.bind_assigned(tree_idx, k, &lhs_ty)?
                 } else {
                     let it = self.bind_self(tree_idx, k)?;
@@ -1408,7 +1470,7 @@ impl<'a> ExprBinder<'a> {
             };
             let _ = is_range;
             for sub in sub_nodes {
-                if Self::has_untyped_assign_pattern(self.tree(tree_idx), sub) {
+                if Self::needs_target_type(self.tree(tree_idx), sub) {
                     continue;
                 }
                 if let Some(sh) = self.peek_self_shape(tree_idx, sub) {
@@ -1428,13 +1490,13 @@ impl<'a> ExprBinder<'a> {
             if is_range {
                 let rkids = Self::expr_kids(self.tree(tree_idx), k);
                 if rkids.len() == 2 {
-                    let lo = if Self::has_untyped_assign_pattern(self.tree(tree_idx), rkids[0]) {
+                    let lo = if Self::needs_target_type(self.tree(tree_idx), rkids[0]) {
                         self.bind_assigned(tree_idx, rkids[0], &lhs_ty)?
                     } else {
                         self.bind_node(tree_idx, rkids[0], Some(max_shape))?
                     };
                     let lo = self.arena.coerce(lo, max_shape.0, max_shape.1, max_shape.2, loc);
-                    let hi = if Self::has_untyped_assign_pattern(self.tree(tree_idx), rkids[1]) {
+                    let hi = if Self::needs_target_type(self.tree(tree_idx), rkids[1]) {
                         self.bind_assigned(tree_idx, rkids[1], &lhs_ty)?
                     } else {
                         self.bind_node(tree_idx, rkids[1], Some(max_shape))?
@@ -1443,7 +1505,7 @@ impl<'a> ExprBinder<'a> {
                     items.push(InsideItem::Range(lo, hi));
                 }
             } else {
-                let it = if Self::has_untyped_assign_pattern(self.tree(tree_idx), k) {
+                let it = if Self::needs_target_type(self.tree(tree_idx), k) {
                     self.bind_assigned(tree_idx, k, &lhs_ty)?
                 } else {
                     self.bind_node(tree_idx, k, Some(max_shape))?
@@ -2705,7 +2767,16 @@ impl<'a> ExprBinder<'a> {
 
         // `signed'(x)` / `unsigned'(x)` / `const'(x)`
         if matches!(trimmed, "signed" | "unsigned" | "const") {
-            let inner = self.bind_self(tree_idx, inner_node)?;
+            let inner = if Self::needs_target_type(self.tree(tree_idx), inner_node) {
+                if let Some((cw, cs, c4)) = ctx {
+                    let target_ty = RtlType::Integral { width: cw, signed: cs, four_state: c4 };
+                    self.bind_assigned(tree_idx, inner_node, &target_ty)?
+                } else {
+                    self.bind_self(tree_idx, inner_node)?
+                }
+            } else {
+                self.bind_self(tree_idx, inner_node)?
+            };
             if trimmed == "const" {
                 return Some(self.apply_ctx(inner, ctx, ctx.is_some(), loc));
             }
@@ -2761,7 +2832,7 @@ impl<'a> ExprBinder<'a> {
             self.err(loc, "cast width must be a positive constant within maximum bit width");
             return None;
         };
-        if self.tree(tree_idx).kind(inner_node) == SyntaxKind::AssignPattern {
+        if Self::needs_target_type(self.tree(tree_idx), inner_node) {
             let target_ty = RtlType::Integral { width: target_w, signed: false, four_state: true };
             let bound = self.bind_assigned(tree_idx, inner_node, &target_ty)?;
             return Some(self.apply_ctx(bound, ctx, ctx.is_some(), loc));
