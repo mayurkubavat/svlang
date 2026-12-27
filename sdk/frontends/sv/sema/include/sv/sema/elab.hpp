@@ -506,6 +506,8 @@ struct CanonicalInstanceBody {
   std::vector<std::shared_ptr<const GenerateContext>> gate_gen_ctxs;
   /// Subprograms.
   std::vector<const SubprogramDecl*> subprograms;
+  /// Subprogram gen ctxs.
+  std::vector<std::shared_ptr<const GenerateContext>> subprogram_gen_ctxs;
   /// Dpi decls.
   std::vector<const DpiImportDecl*> dpi_decls;
   /// Modports.
@@ -893,6 +895,11 @@ struct ElaboratedInstance {
   /// Subprogram declarations on the shared canonical body.
   [[nodiscard]] const std::vector<const SubprogramDecl*>& Subprograms() const noexcept {
     return Body().subprograms;
+  }
+  /// Generate contexts aligned with `Subprograms()`.
+  [[nodiscard]] const std::vector<std::shared_ptr<const GenerateContext>>& SubprogramGenCtxs()
+      const noexcept {
+    return Body().subprogram_gen_ctxs;
   }
   /// DPI import declarations on the shared canonical body.
   [[nodiscard]] const std::vector<const DpiImportDecl*>& DpiDecls() const noexcept {

@@ -1930,6 +1930,7 @@ class Elaborator {
               return OkStatus();
             } else if constexpr (std::is_same_v<T, SubprogramDecl>) {
               out.subprograms.push_back(&node);
+              out.subprogram_gen_ctxs.push_back(gen_ctx);
               return OkStatus();
             } else if constexpr (std::is_same_v<T, DpiImportDecl>) {
               out.dpi_decls.push_back(&node);
