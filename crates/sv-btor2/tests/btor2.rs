@@ -373,14 +373,26 @@ fn several_clocks_need_a_wave_each() {
     let e = write(&nl, &opts).unwrap_err();
     assert!(e.to_string().contains("b (the clock of two.q) is not a declared clock"), "{e}");
 
-    opts.clocks.push(Clock { input: "b".into(), half_period: 2, phase: 1 });
+    // Non-coincident single-edge waves (`a` edges at 0,2,4,...; `b` edges at 1,5,9,... -> stride=1)
+    // require full half-cycle square-wave stepping with `steps_per_cycle == 2` and 2 clock constraints.
+    opts.clocks.push(Clock { input: "b".into(), half_period: 2, phase: 0 });
+    let m_half = write(&nl, &opts).unwrap();
+    well_formed(&m_half.btor2);
+    assert_eq!(m_half.steps_per_cycle, 2);
+    assert!(m_half.notes.iter().any(|n| n.contains("2 clocks")), "{:?}", m_half.notes);
+    // One tick counter, and each clock input held to its wave.
+    assert_eq!(lines(&m_half.btor2, "state").iter().filter(|l| l.ends_with(" svlang_clock_phase")).count(), 1);
+    assert_eq!(lines(&m_half.btor2, "constraint").len(), 2, "{}", m_half.btor2);
+
+    // Phase-aligned single-edge waves (`a` edges at 0,2,4,...; `b` edges at 2,6,10,... -> stride=2)
+    // compress cleanly to `steps_per_cycle == 1` with 1 phase counter and zero clock-level constraints.
+    opts.clocks[1].phase = 1;
     let m = write(&nl, &opts).unwrap();
     well_formed(&m.btor2);
-    assert_eq!(m.steps_per_cycle, 2);
+    assert_eq!(m.steps_per_cycle, 1);
     assert!(m.notes.iter().any(|n| n.contains("2 clocks")), "{:?}", m.notes);
-    // One tick counter, and each clock input held to its wave.
     assert_eq!(lines(&m.btor2, "state").iter().filter(|l| l.ends_with(" svlang_clock_phase")).count(), 1);
-    assert_eq!(lines(&m.btor2, "constraint").len(), 2, "{}", m.btor2);
+    assert!(lines(&m.btor2, "constraint").is_empty(), "{}", m.btor2);
 
     opts.clocks[1].half_period = 0;
     assert!(write(&nl, &opts).unwrap_err().to_string().contains("half period of 0"));
@@ -786,6 +798,24 @@ impl BtorSim {
             return self.vals[&id];
         }
         panic!("unknown output or state '{name}' in BtorSim");
+    }
+
+    fn constraints_ok(&self) -> bool {
+        self.lines
+            .iter()
+            .filter(|(_, op, _)| op == "constraint")
+            .all(|(_, _, args)| self.vals[&args[0].parse::<u64>().unwrap()] != 0)
+    }
+
+    fn bad_hits(&self) -> Vec<String> {
+        self.lines
+            .iter()
+            .filter(|(_, op, _)| op == "bad")
+            .filter_map(|(_, _, args)| {
+                let cond = self.vals[&args[0].parse::<u64>().unwrap()];
+                (cond != 0).then(|| args.get(1).cloned().unwrap_or_default())
+            })
+            .collect()
     }
 }
 
@@ -1804,4 +1834,855 @@ fn untyped_assign_patterns_and_unpacked_eq_emit_and_simulate_in_btor2() {
     assert_eq!(sim.out("pat_btor.ok_in"), 1);
     assert_eq!(sim.out("pat_btor.out_idx"), 0b0101);
     assert_eq!(sim.out("pat_btor.out_rep"), 0b1111);
+}
+
+#[test]
+fn memory_bit_budget_and_exclude_emit_array_sort_while_small_blasts() {
+    let src = "\
+module mem_btor (
+    input  logic          clk,
+    input  logic          we,
+    input  logic [2:0]    waddr,
+    input  logic [2:0]    raddr,
+    input  logic [2196:0] w_wide,
+    input  logic [31:0]   w_narrow,
+    output logic [2196:0] r_wide,
+    output logic [31:0]   r_small,
+    output logic [31:0]   r_excl
+);
+    logic [2196:0] wide_mem  [0:7];
+    logic [31:0]   small_mem [0:7];
+    logic [31:0]   excl_mem  [0:7];
+
+    always_ff @(posedge clk) begin
+        if (we) begin
+            wide_mem[waddr]  <= w_wide;
+            small_mem[waddr] <= w_narrow;
+            excl_mem[waddr]  <= w_narrow;
+        end
+    end
+    assign r_wide  = wide_mem[raddr];
+    assign r_small = small_mem[raddr];
+    assign r_excl  = excl_mem[raddr];
+endmodule
+";
+    let cfg = LowerConfig {
+        blast_memories_up_to: Some(4096),
+        blast_memories_max_bits: Some(8192),
+        blast_memories_exclude: vec!["excl_mem".into()],
+        ..Default::default()
+    };
+    let nl = lower_trees(&[sv_syntax::parse_source(src, "mem_btor.sv", Default::default())], &[], &[], &cfg)
+        .unwrap_netlist();
+    assert_eq!(nl.memories.len(), 2, "wide_mem and excl_mem must remain arrays");
+
+    let m = write(&nl, &Options::default()).unwrap();
+    well_formed(&m.btor2);
+    // Both `wide_mem` (2197-bit elements) and `excl_mem` (32-bit elements) emit `sort array` states.
+    let array_sorts: Vec<&str> = lines(&m.btor2, "sort").into_iter().filter(|l| l.contains("sort array")).collect();
+    assert_eq!(array_sorts.len(), 2, "expected 2 array sorts (2197b + 32b):\n{}", m.btor2);
+    assert!(lines(&m.btor2, "sort").iter().any(|l| l.contains("sort bitvec 2197")), "{}", m.btor2);
+    let states = lines(&m.btor2, "state");
+    assert!(states.iter().any(|l| l.ends_with(" mem_btor.wide_mem")), "{states:?}");
+    assert!(states.iter().any(|l| l.ends_with(" mem_btor.excl_mem")), "{states:?}");
+    // `small_mem` (8 x 32b = 256b) blasted cleanly into 8 registers.
+    for i in 0..8 {
+        assert!(states.iter().any(|l| l.ends_with(&format!(" mem_btor.small_mem[{i}]"))), "missing small_mem[{i}]");
+    }
+    assert!(!states.iter().any(|l| l.ends_with(" mem_btor.small_mem")), "{states:?}");
+}
+
+#[test]
+fn aligned_multiclock_single_step_fast_path_and_data_read_fallback() {
+    let aligned_src = "\
+module aligned_mc (
+    input  logic       clk_a,
+    input  logic       clk_b,
+    input  logic [7:0] d,
+    output logic [7:0] q_a,
+    output logic [7:0] q_b
+);
+    always_ff @(posedge clk_a) q_a <= d;
+    always_ff @(posedge clk_b) q_b <= q_a;
+    always @(posedge clk_b) a_pipe: assert (q_b == $past(q_a));
+endmodule
+";
+    let nl = netlist(aligned_src);
+    let mut opts = Options::default();
+    opts.clocks = vec![
+        Clock { input: "clk_a".into(), half_period: 1, phase: 0 },
+        Clock { input: "clk_b".into(), half_period: 1, phase: 0 },
+    ];
+    let m = write(&nl, &opts).unwrap();
+    well_formed(&m.btor2);
+    assert_eq!(m.steps_per_cycle, 1, "aligned equal-period clocks must use steps_per_cycle=1");
+    assert!(
+        !lines(&m.btor2, "state").iter().any(|l| l.ends_with(" svlang_clock_phase")),
+        "aligned fast path must emit zero phase latch:\n{}",
+        m.btor2
+    );
+    assert!(
+        lines(&m.btor2, "constraint").is_empty(),
+        "aligned fast path must emit zero clock constraints:\n{}",
+        m.btor2
+    );
+    assert!(lines(&m.btor2, "ite").is_empty(), "aligned fast path must emit zero clock ite muxes:\n{}", m.btor2);
+
+    // Exact cycle-by-cycle simulation at 1 step per edge!
+    let mut sim = BtorSim::new(&m.btor2);
+    sim.eval(&[("aligned_mc.d", 0x11)]);
+    sim.step();
+    sim.eval(&[("aligned_mc.d", 0x22)]);
+    assert_eq!(sim.out("aligned_mc.q_a"), 0x11);
+    assert_eq!(sim.out("aligned_mc.q_b"), 0x00);
+    assert!(sim.bad_hits().is_empty());
+    sim.step();
+    sim.eval(&[("aligned_mc.d", 0x33)]);
+    assert_eq!(sim.out("aligned_mc.q_a"), 0x22);
+    assert_eq!(sim.out("aligned_mc.q_b"), 0x11);
+    assert!(sim.bad_hits().is_empty());
+
+    // Identical non-zero `(half_period, phase)` also takes the aligned single-step fast path!
+    opts.clocks = vec![
+        Clock { input: "clk_a".into(), half_period: 3, phase: 2 },
+        Clock { input: "clk_b".into(), half_period: 3, phase: 2 },
+    ];
+    let m_same_phase = write(&nl, &opts).unwrap();
+    assert_eq!(m_same_phase.steps_per_cycle, 1);
+    assert!(!lines(&m_same_phase.btor2, "state").iter().any(|l| l.ends_with(" svlang_clock_phase")));
+
+    // Soundness fallback: reading `clk_a` combinationally as data MUST fall back to half-cycle square wave!
+    let data_read_src = "\
+module aligned_read_clk (
+    input  logic clk_a,
+    input  logic clk_b,
+    input  logic d,
+    output logic q_a,
+    output logic q_b,
+    output logic y
+);
+    always_ff @(posedge clk_a) q_a <= d;
+    always_ff @(posedge clk_b) q_b <= q_a;
+    assign y = clk_a & d;
+endmodule
+";
+    let nl_read = netlist(data_read_src);
+    let mut opts_read = Options::default();
+    opts_read.clocks = vec![
+        Clock { input: "clk_a".into(), half_period: 1, phase: 0 },
+        Clock { input: "clk_b".into(), half_period: 1, phase: 0 },
+    ];
+    let m_read = write(&nl_read, &opts_read).unwrap();
+    well_formed(&m_read.btor2);
+    assert_eq!(m_read.steps_per_cycle, 2, "clock read as data must fall back to square-wave model");
+    assert!(lines(&m_read.btor2, "state").iter().any(|l| l.ends_with(" svlang_clock_phase")));
+    assert_eq!(lines(&m_read.btor2, "constraint").len(), 2);
+
+    // Direct output pass-through of a clock also falls back soundly.
+    let passthrough_src = "\
+module aligned_out_clk (
+    input  logic clk_a, clk_b, d,
+    output logic q_a, q_b, clk_out
+);
+    always_ff @(posedge clk_a) q_a <= d;
+    always_ff @(posedge clk_b) q_b <= q_a;
+    assign clk_out = clk_a;
+endmodule
+";
+    let m_out = write(&netlist(passthrough_src), &opts_read).unwrap();
+    assert_eq!(m_out.steps_per_cycle, 2);
+}
+
+#[test]
+fn integer_ratio_full_period_multiclock_stepping_and_simulation() {
+    // Helper: runs a compressed model (`base_src`) alongside the exact same RTL with an extra
+    // clock-level observer (`assign clk_obs = clk_fast;`, forcing `HalfCycle`), stepping `HalfCycle`
+    // through `r + k * stride` and asserting bit-for-bit identical `(q_fast, q_slow)` at every edge!
+    let check_equiv = |base_src: &str,
+                       obs_src: &str,
+                       clocks: Vec<Clock>,
+                       expected_steps_per_cycle: u32,
+                       stride: usize,
+                       rem: usize,
+                       compressed_steps: usize| {
+        let mut opts = Options::default();
+        opts.trace_outputs = true;
+        opts.clocks = clocks;
+        let m_comp = write(&netlist(base_src), &opts).unwrap();
+        well_formed(&m_comp.btor2);
+        assert_eq!(m_comp.steps_per_cycle, expected_steps_per_cycle, "compressed steps_per_cycle mismatch");
+
+        let m_half = write(&netlist(obs_src), &opts).unwrap();
+        well_formed(&m_half.btor2);
+
+        let mut sim_c = BtorSim::new(&m_comp.btor2);
+        let mut sim_h = BtorSim::new(&m_half.btor2);
+
+        // Advance `HalfCycle` over initial dead ticks `0..rem` (zero active clock edges).
+        for _ in 0..rem {
+            sim_h.eval(&[("ratio_mc.rst", 0), ("ratio_mc.d", 0xEE)]);
+            sim_h.step();
+        }
+        for k in 0..compressed_steps {
+            let rst = u64::from(k == 0);
+            let d = (0x10 + k as u64) & 0xFF;
+            sim_c.eval(&[("ratio_mc.rst", rst), ("ratio_mc.d", d)]);
+            sim_h.eval(&[("ratio_mc.rst", rst), ("ratio_mc.d", d)]);
+            assert_eq!(
+                sim_c.out("ratio_mc.q_fast"),
+                sim_h.out("ratio_mc.q_fast"),
+                "step k={k}: q_fast diverged from HalfCycle"
+            );
+            assert_eq!(
+                sim_c.out("ratio_mc.q_slow"),
+                sim_h.out("ratio_mc.q_slow"),
+                "step k={k}: q_slow diverged from HalfCycle"
+            );
+            assert_eq!(sim_c.bad_hits(), sim_h.bad_hits(), "step k={k}: bad_hits diverged from HalfCycle");
+            sim_c.step();
+            sim_h.step();
+            // Advance `HalfCycle` across the `stride - 1` dead ticks between `r + k*S` and `r + (k+1)*S`.
+            for _ in 1..stride {
+                sim_h.eval(&[("ratio_mc.rst", 0), ("ratio_mc.d", 0xDD)]);
+                sim_h.step();
+            }
+        }
+        m_comp
+    };
+
+    let pos_pos_src = "\
+module ratio_mc (
+    input  logic       clk_fast,
+    input  logic       clk_slow,
+    input  logic       rst,
+    input  logic [7:0] d,
+    output logic [7:0] q_fast,
+    output logic [7:0] q_slow
+);
+    always_ff @(posedge clk_fast) if (rst) q_fast <= 8'd0; else q_fast <= d;
+    always_ff @(posedge clk_slow) if (rst) q_slow <= 8'd0; else q_slow <= d;
+endmodule
+";
+    let pos_pos_obs = "\
+module ratio_mc (
+    input  logic       clk_fast,
+    input  logic       clk_slow,
+    input  logic       rst,
+    input  logic [7:0] d,
+    output logic [7:0] q_fast,
+    output logic [7:0] q_slow,
+    output logic       clk_obs
+);
+    always_ff @(posedge clk_fast) if (rst) q_fast <= 8'd0; else q_fast <= d;
+    always_ff @(posedge clk_slow) if (rst) q_slow <= 8'd0; else q_slow <= d;
+    assign clk_obs = clk_fast;
+endmodule
+";
+
+    // Example 1: c1(1, 0, Pos) + c2(1, 0, Pos) -> S=2, r=0, lcm=1 (`steps_per_cycle == 1`, zero phase latch).
+    let m1 = check_equiv(
+        pos_pos_src,
+        pos_pos_obs,
+        vec![
+            Clock { input: "clk_fast".into(), half_period: 1, phase: 0 },
+            Clock { input: "clk_slow".into(), half_period: 1, phase: 0 },
+        ],
+        1,
+        2,
+        0,
+        8,
+    );
+    assert!(!lines(&m1.btor2, "state").iter().any(|l| l.ends_with(" svlang_clock_phase")));
+
+    // Example 2: c1(1, 0, Pos) [off=0] + c2(2, 1, Pos) [off=2] -> S=2, r=0, P1=1/off=0, P2=2/off=1, lcm=2!
+    let m2 = check_equiv(
+        pos_pos_src,
+        pos_pos_obs,
+        vec![
+            Clock { input: "clk_fast".into(), half_period: 1, phase: 0 },
+            Clock { input: "clk_slow".into(), half_period: 2, phase: 1 },
+        ],
+        1,
+        2,
+        0,
+        10,
+    );
+    let phase_line = lines(&m2.btor2, "state")
+        .into_iter()
+        .find(|l| l.ends_with(" svlang_clock_phase"))
+        .expect("compressed 1:2 needs 1-bit phase counter");
+    let phase_sort_id = phase_line.split_whitespace().nth(2).unwrap();
+    let sort_line = lines(&m2.btor2, "sort").into_iter().find(|l| l.starts_with(&format!("{phase_sort_id} "))).unwrap();
+    assert!(sort_line.contains("sort bitvec 1"), "expected 1-bit phase counter (lcm=2), got: {sort_line}");
+    assert!(lines(&m2.btor2, "constraint").is_empty(), "full-period stepping emits zero clock level constraints");
+
+    // Example 3: c1(1, 0, Pos) [off=0] + c2(2, 0, Pos) [off=1] -> diff=1 -> S=1 -> MUST stay HalfCycle!
+    // Preserves non-simultaneity (c1 fires at t=0,2,4,...; c2 fires at t=1,5,9,...).
+    let m3 = check_equiv(
+        pos_pos_src,
+        pos_pos_obs,
+        vec![
+            Clock { input: "clk_fast".into(), half_period: 1, phase: 0 },
+            Clock { input: "clk_slow".into(), half_period: 2, phase: 0 },
+        ],
+        2,
+        1,
+        0,
+        10,
+    );
+    assert_eq!(lines(&m3.btor2, "constraint").len(), 2, "S=1 must stay HalfCycle with 2 clock constraints");
+
+    // Example 4: c1(2, 0, Pos) [full=4, off=1] + c2(4, 0, Pos) [full=8, off=3] -> S=2, r=1,
+    // P1=2/off=0, P2=4/off=1, lcm=4 (`steps_per_cycle == 2` instead of `4`), preserving alternating edges!
+    let m4 = check_equiv(
+        pos_pos_src,
+        pos_pos_obs,
+        vec![
+            Clock { input: "clk_fast".into(), half_period: 2, phase: 0 },
+            Clock { input: "clk_slow".into(), half_period: 4, phase: 0 },
+        ],
+        2,
+        2,
+        1,
+        12,
+    );
+    assert!(lines(&m4.btor2, "constraint").is_empty(), "S=2 compressed model emits zero clock level constraints");
+
+    // Example 5: Mixed single-edge polarities (`posedge clk_fast` + `negedge clk_slow`):
+    // - c1(1, 0, Pos) [off=0] + c2(1, 1, Neg) [off=0] -> S=2, r=0, lcm=1 (`steps_per_cycle == 1`)!
+    // - c1(2, 0, Pos) [off=1] + c2(2, 0, Neg) [off=3] -> S=2, r=1, P1=2/off=0, P2=2/off=1, lcm=2 (`steps_per_cycle == 2`)!
+    let pos_neg_src = "\
+module ratio_mc (
+    input  logic       clk_fast,
+    input  logic       clk_slow,
+    input  logic       rst,
+    input  logic [7:0] d,
+    output logic [7:0] q_fast,
+    output logic [7:0] q_slow
+);
+    always_ff @(posedge clk_fast) if (rst) q_fast <= 8'd0; else q_fast <= d;
+    always_ff @(negedge clk_slow) if (rst) q_slow <= 8'd0; else q_slow <= d;
+endmodule
+";
+    let pos_neg_obs = "\
+module ratio_mc (
+    input  logic       clk_fast,
+    input  logic       clk_slow,
+    input  logic       rst,
+    input  logic [7:0] d,
+    output logic [7:0] q_fast,
+    output logic [7:0] q_slow,
+    output logic       clk_obs
+);
+    always_ff @(posedge clk_fast) if (rst) q_fast <= 8'd0; else q_fast <= d;
+    always_ff @(negedge clk_slow) if (rst) q_slow <= 8'd0; else q_slow <= d;
+    assign clk_obs = clk_fast;
+endmodule
+";
+    let m5a = check_equiv(
+        pos_neg_src,
+        pos_neg_obs,
+        vec![
+            Clock { input: "clk_fast".into(), half_period: 1, phase: 0 },
+            Clock { input: "clk_slow".into(), half_period: 1, phase: 1 },
+        ],
+        1,
+        2,
+        0,
+        8,
+    );
+    assert!(!lines(&m5a.btor2, "state").iter().any(|l| l.ends_with(" svlang_clock_phase")));
+
+    let m5b = check_equiv(
+        pos_neg_src,
+        pos_neg_obs,
+        vec![
+            Clock { input: "clk_fast".into(), half_period: 2, phase: 0 },
+            Clock { input: "clk_slow".into(), half_period: 2, phase: 0 },
+        ],
+        2,
+        2,
+        1,
+        8,
+    );
+    assert!(lines(&m5b.btor2, "constraint").is_empty());
+
+    // Inter-edge soundness guards on stride-`S` compression:
+    // (a) Compressible multi-clock `(1,0)+(2,1)` with an `always_latch` MUST fall back to `HalfCycle` (`steps_per_cycle == 2`).
+    let mut guard_opts = Options::default();
+    guard_opts.clocks = vec![
+        Clock { input: "clk_fast".into(), half_period: 1, phase: 0 },
+        Clock { input: "clk_slow".into(), half_period: 2, phase: 1 },
+    ];
+    let latch_mc = netlist(
+        "module latch_mc(input logic clk_fast, clk_slow, en, d, output logic qf, qs, ql);\n\
+           always_ff @(posedge clk_fast) qf <= d;\n\
+           always_ff @(posedge clk_slow) qs <= d;\n\
+           always_latch if (en) ql <= d;\n\
+         endmodule\n",
+    );
+    let m_latch_mc = write(&latch_mc, &guard_opts).unwrap();
+    well_formed(&m_latch_mc.btor2);
+    assert_eq!(m_latch_mc.steps_per_cycle, 2, "always_latch must prevent stride-S compression");
+    assert_eq!(lines(&m_latch_mc.btor2, "constraint").len(), 2);
+
+    // (b) Compressible multi-clock `(1,0)+(2,1)` with `always_comb assert` + clocked `assume` MUST fall back to `HalfCycle`.
+    let unclk_mc = netlist(
+        "module unclk_mc(input logic clk_fast, clk_slow, d, output logic qf, qs);\n\
+           always_ff @(posedge clk_fast) qf <= d;\n\
+           always_ff @(posedge clk_slow) qs <= d;\n\
+           always @(posedge clk_fast) m_clk: assume (d);\n\
+           always_comb a_comb: assert (qf == qf);\n\
+         endmodule\n",
+    );
+    let m_unclk_mc = write(&unclk_mc, &guard_opts).unwrap();
+    well_formed(&m_unclk_mc.btor2);
+    assert_eq!(m_unclk_mc.steps_per_cycle, 2, "unclocked check + clocked assume must prevent stride-S compression");
+    assert_eq!(
+        lines(&m_unclk_mc.btor2, "constraint").iter().filter(|l| l.ends_with(" svlang_clock")).count(),
+        2,
+        "HalfCycle fallback must emit 2 clock wave constraints"
+    );
+}
+
+#[test]
+fn free_async_cdc_mode_interleaving_progress_fairness_and_diagnostics() {
+    // 1. Unsynchronized multi-bit counter across two async clock domains:
+    //    `FreeAsync` exposes the unsynchronized jump bug in 1-step-per-edge interleaving!
+    let buggy_cdc = "\
+module cdc_bug (
+    input  logic       clk_a,
+    input  logic       clk_b,
+    input  logic       rst,
+    output logic [3:0] cnt_a,
+    output logic [3:0] snap_b,
+    output logic [3:0] prev_b
+);
+    always_ff @(posedge clk_a or posedge rst) begin
+        if (rst) cnt_a <= 4'd0;
+        else     cnt_a <= cnt_a + 4'd1;
+    end
+    always_ff @(posedge clk_b or posedge rst) begin
+        if (rst) begin
+            snap_b <= 4'd0;
+            prev_b <= 4'd0;
+        end else begin
+            snap_b <= cnt_a;
+            prev_b <= snap_b;
+        end
+    end
+    // Claims snap_b changes by at most 1 per clk_b edge (FALSE when clk_a ticks twice per clk_b!)
+    always @(posedge clk_b) a_step1: assert (rst || (snap_b - prev_b) <= 4'd1);
+endmodule
+";
+    let nl_bug = netlist(buggy_cdc);
+    let mut opts = Options::default();
+    opts.async_clock_groups = vec![vec!["clk_a".into()], vec!["clk_b".into()]];
+    let m_bug = write(&nl_bug, &opts).unwrap();
+    well_formed(&m_bug.btor2);
+    assert_eq!(m_bug.steps_per_cycle, 1);
+    let inputs = lines(&m_bug.btor2, "input");
+    assert!(inputs.iter().any(|l| l.ends_with(" svlang_tick_clk_a")), "{inputs:?}");
+    assert!(inputs.iter().any(|l| l.ends_with(" svlang_tick_clk_b")), "{inputs:?}");
+    assert!(
+        lines(&m_bug.btor2, "constraint").iter().any(|l| l.ends_with(" svlang_async_progress")),
+        "pure FreeAsync must emit progress constraint:\n{}",
+        m_bug.btor2
+    );
+    assert!(!lines(&m_bug.btor2, "state").iter().any(|l| l.ends_with(" svlang_clock_phase")));
+
+    // Simulate: (0,0) violates progress constraint; (1,0), (1,0), (0,1), (0,1) hits the unsynchronized CDC bug!
+    let mut sim = BtorSim::new(&m_bug.btor2);
+    sim.eval(&[("cdc_bug.rst", 1), ("svlang_tick_clk_a", 0), ("svlang_tick_clk_b", 0)]);
+    assert!(!sim.constraints_ok(), "both ticks=0 must violate async_progress constraint");
+    // Reset step (both tick or one ticks with async rst=1)
+    sim.eval(&[("cdc_bug.rst", 1), ("svlang_tick_clk_a", 1), ("svlang_tick_clk_b", 1)]);
+    assert!(sim.constraints_ok());
+    sim.step();
+    // clk_a ticks twice while clk_b is idle -> cnt_a becomes 2 while snap_b stays 0!
+    for _ in 0..2 {
+        sim.eval(&[("cdc_bug.rst", 0), ("svlang_tick_clk_a", 1), ("svlang_tick_clk_b", 0)]);
+        assert!(sim.constraints_ok() && sim.bad_hits().is_empty());
+        sim.step();
+    }
+    // Now clk_b ticks: cnt_a is 2 while snap_b is 0 -> snap_b captures 2, and next clk_b edge fails `a_step1`!
+    sim.eval(&[("cdc_bug.rst", 0), ("svlang_tick_clk_a", 0), ("svlang_tick_clk_b", 1)]);
+    assert!(sim.constraints_ok());
+    assert_eq!(sim.out("cdc_bug.cnt_a"), 2);
+    assert_eq!(sim.out("cdc_bug.snap_b"), 0);
+    sim.step();
+    sim.eval(&[("cdc_bug.rst", 0), ("svlang_tick_clk_a", 0), ("svlang_tick_clk_b", 1)]);
+    assert!(sim.constraints_ok());
+    assert!(sim.bad_hits().iter().any(|b| b == "cdc_bug.a_step1"), "expected CDC bug hit, got {:?}", sim.bad_hits());
+
+    // 2. Synchronized 2-FF Gray-code CDC with single-step handshake (req/ack):
+    //    `gray_a` changes by at most 1 bit per acknowledged step, so 2-FF `gray_sync2` preserves
+    //    `$countones(gray_sync2 ^ prev_gray_b) <= 1` across arbitrary async interleavings!
+    let safe_cdc = "\
+module cdc_gray (
+    input  logic       clk_a,
+    input  logic       clk_b,
+    input  logic       rst,
+    output logic [3:0] gray_a,
+    output logic [3:0] gray_sync2
+);
+    logic [3:0] cnt_a;
+    logic [3:0] gray_sync1, prev_gray_b;
+    logic       req_a, ack_a1, ack_a2;
+    logic       req_b1, req_b2, ack_b;
+
+    always_ff @(posedge clk_a or posedge rst) begin
+        if (rst) begin
+            cnt_a  <= 4'd0;
+            gray_a <= 4'd0;
+            req_a  <= 1'b0;
+            ack_a1 <= 1'b0;
+            ack_a2 <= 1'b0;
+        end else begin
+            ack_a1 <= ack_b;
+            ack_a2 <= ack_a1;
+            if (req_a == ack_a2) begin
+                cnt_a  <= cnt_a + 4'd1;
+                gray_a <= (cnt_a + 4'd1) ^ ((cnt_a + 4'd1) >> 1);
+                req_a  <= ~req_a;
+            end
+        end
+    end
+    always_ff @(posedge clk_b or posedge rst) begin
+        if (rst) begin
+            req_b1      <= 1'b0;
+            req_b2      <= 1'b0;
+            ack_b       <= 1'b0;
+            gray_sync1  <= 4'd0;
+            gray_sync2  <= 4'd0;
+            prev_gray_b <= 4'd0;
+        end else begin
+            req_b1      <= req_a;
+            req_b2      <= req_b1;
+            ack_b       <= req_b2;
+            gray_sync1  <= gray_a;
+            gray_sync2  <= gray_sync1;
+            prev_gray_b <= gray_sync2;
+        end
+    end
+    always @(posedge clk_b) a_gray_1bit: assert (rst || $countones(gray_sync2 ^ prev_gray_b) <= 32'd1);
+endmodule
+";
+    let nl_safe = netlist(safe_cdc);
+    let m_safe = write(&nl_safe, &opts).unwrap();
+    well_formed(&m_safe.btor2);
+    let mut sim_safe = BtorSim::new(&m_safe.btor2);
+    sim_safe.eval(&[("cdc_gray.rst", 1), ("svlang_tick_clk_a", 1), ("svlang_tick_clk_b", 1)]);
+    sim_safe.step();
+    let schedule = [(1, 0), (1, 0), (0, 1), (1, 1), (0, 1), (0, 1), (1, 0), (0, 1), (1, 1), (1, 0), (0, 1), (0, 1)];
+    for &(ta, tb) in &schedule {
+        sim_safe.eval(&[("cdc_gray.rst", 0), ("svlang_tick_clk_a", ta), ("svlang_tick_clk_b", tb)]);
+        assert!(sim_safe.constraints_ok());
+        assert!(sim_safe.bad_hits().is_empty(), "synchronized Gray CDC invariant failed: {:?}", sim_safe.bad_hits());
+        sim_safe.step();
+    }
+
+    // 3. Liveness fairness in `FreeAsync`: emits `fair` line for EVERY async domain!
+    let mut nl_live = netlist(
+        "module cdc_live(input logic clk_a, clk_b, req, gnt);\n\
+           p_live: assert property (@(posedge clk_a) req |-> @(posedge clk_b) s_eventually gnt);\n\
+         endmodule\n",
+    );
+    nl_live.compile_properties(&Default::default());
+    let m_live = write(&nl_live, &opts).unwrap();
+    well_formed(&m_live.btor2);
+    let fairs = lines(&m_live.btor2, "fair");
+    assert!(fairs.iter().any(|l| l.ends_with(" svlang_async_fair_clk_a")), "{fairs:?}");
+    assert!(fairs.iter().any(|l| l.ends_with(" svlang_async_fair_clk_b")), "{fairs:?}");
+
+    // 4. Synchronous sub-group inside `async_clock_groups`: `clk_a` and `clk_a2` share one tick input!
+    let grp_nl = netlist(
+        "module cdc_grp(input logic clk_a, clk_a2, clk_b, d, output logic q1, q2, qb);\n\
+           always_ff @(posedge clk_a)  q1 <= d;\n\
+           always_ff @(posedge clk_a2) q2 <= d;\n\
+           always_ff @(posedge clk_b)  qb <= q1;\n\
+         endmodule\n",
+    );
+    let mut grp_opts = Options::default();
+    grp_opts.async_clock_groups = vec![vec!["clk_a".into(), "clk_a2".into()], vec!["clk_b".into()]];
+    let m_grp = write(&grp_nl, &grp_opts).unwrap();
+    well_formed(&m_grp.btor2);
+    let grp_inputs = lines(&m_grp.btor2, "input");
+    assert!(grp_inputs.iter().any(|l| l.ends_with(" svlang_tick_clk_a")), "{grp_inputs:?}");
+    assert!(!grp_inputs.iter().any(|l| l.ends_with(" svlang_tick_clk_a2")), "{grp_inputs:?}");
+    assert!(grp_inputs.iter().any(|l| l.ends_with(" svlang_tick_clk_b")), "{grp_inputs:?}");
+
+    // 5. `async_progress: false` omits progress constraint; mixed deterministic + FreeAsync
+    //    emits `svlang_tick_det` gating the deterministic group AND includes it in `async_progress`
+    //    and `fair`, so deterministic stepping never caps `FreeAsync` clock frequencies!
+    let mut no_prog = opts.clone();
+    no_prog.async_progress = false;
+    let m_noprog = write(&nl_bug, &no_prog).unwrap();
+    assert!(!lines(&m_noprog.btor2, "constraint").iter().any(|l| l.ends_with(" svlang_async_progress")));
+
+    // Mixed deterministic `clk_a` + `FreeAsync` `clk_b`: counter on `clk_b` sampled into `clk_a`!
+    // If `clk_a` stepped unconditionally, `clk_b` could tick at most once per `clk_a` edge and
+    // `a_step1` would be FALSELY PROVED. With `svlang_tick_det`, `clk_b` can tick twice while
+    // `svlang_tick_det == 0`, exposing the CDC bug!
+    let mixed_cdc = "\
+module mixed_cdc (
+    input  logic       clk_a,
+    input  logic       clk_b,
+    input  logic       rst,
+    output logic [3:0] cnt_b,
+    output logic [3:0] snap_a,
+    output logic [3:0] prev_a
+);
+    always_ff @(posedge clk_b or posedge rst) begin
+        if (rst) cnt_b <= 4'd0;
+        else     cnt_b <= cnt_b + 4'd1;
+    end
+    always_ff @(posedge clk_a or posedge rst) begin
+        if (rst) begin
+            snap_a <= 4'd0;
+            prev_a <= 4'd0;
+        end else begin
+            snap_a <= cnt_b;
+            prev_a <= snap_a;
+        end
+    end
+    always @(posedge clk_a) a_step1: assert (rst || (snap_a - prev_a) <= 4'd1);
+endmodule
+";
+    let mut mixed_opts = Options::default();
+    mixed_opts.clocks = vec![Clock { input: "clk_a".into(), half_period: 1, phase: 0 }];
+    mixed_opts.async_clock_groups = vec![vec!["clk_b".into()]];
+    let m_mixed = write(&netlist(mixed_cdc), &mixed_opts).unwrap();
+    well_formed(&m_mixed.btor2);
+    assert_eq!(m_mixed.steps_per_cycle, 1);
+    let m_inputs = lines(&m_mixed.btor2, "input");
+    assert!(m_inputs.iter().any(|l| l.ends_with(" svlang_tick_det")), "{m_inputs:?}");
+    assert!(m_inputs.iter().any(|l| l.ends_with(" svlang_tick_clk_b")), "{m_inputs:?}");
+    assert!(
+        lines(&m_mixed.btor2, "constraint").iter().any(|l| l.ends_with(" svlang_async_progress")),
+        "mixed mode must emit progress constraint covering tick_det | tick_clk_b"
+    );
+    let mut sim_mix = BtorSim::new(&m_mixed.btor2);
+    sim_mix.eval(&[("mixed_cdc.rst", 1), ("svlang_tick_det", 0), ("svlang_tick_clk_b", 0)]);
+    assert!(!sim_mix.constraints_ok(), "both tick_det=0 and tick_clk_b=0 must violate async_progress");
+    sim_mix.eval(&[("mixed_cdc.rst", 1), ("svlang_tick_det", 1), ("svlang_tick_clk_b", 1)]);
+    assert!(sim_mix.constraints_ok());
+    sim_mix.step();
+    // Tick FreeAsync `clk_b` twice while deterministic `clk_a` (`tick_det`) is stalled!
+    for _ in 0..2 {
+        sim_mix.eval(&[("mixed_cdc.rst", 0), ("svlang_tick_det", 0), ("svlang_tick_clk_b", 1)]);
+        assert!(sim_mix.constraints_ok() && sim_mix.bad_hits().is_empty());
+        sim_mix.step();
+    }
+    sim_mix.eval(&[("mixed_cdc.rst", 0), ("svlang_tick_det", 1), ("svlang_tick_clk_b", 0)]);
+    assert_eq!(sim_mix.out("mixed_cdc.cnt_b"), 2);
+    assert_eq!(sim_mix.out("mixed_cdc.snap_a"), 0);
+    sim_mix.step();
+    sim_mix.eval(&[("mixed_cdc.rst", 0), ("svlang_tick_det", 1), ("svlang_tick_clk_b", 0)]);
+    assert!(
+        sim_mix.bad_hits().iter().any(|b| b == "mixed_cdc.a_step1"),
+        "mixed deterministic + FreeAsync must expose CDC bug when async clock overtakes det clock: {:?}",
+        sim_mix.bad_hits()
+    );
+
+    // Mixed deterministic + FreeAsync liveness emits `fair` for BOTH `det` and `clk_b`!
+    let m_mix_live = write(&nl_live, &mixed_opts).unwrap();
+    well_formed(&m_mix_live.btor2);
+    let mix_fairs = lines(&m_mix_live.btor2, "fair");
+    assert!(mix_fairs.iter().any(|l| l.ends_with(" svlang_async_fair_det")), "{mix_fairs:?}");
+    assert!(mix_fairs.iter().any(|l| l.ends_with(" svlang_async_fair_clk_b")), "{mix_fairs:?}");
+
+    // Mixed multi-clock deterministic (`clk_a` + `clk_a2` with phase counter) + FreeAsync `clk_b`:
+    // `svlang_clock_phase` must hold when `svlang_tick_det == 0` and advance only when `svlang_tick_det == 1`!
+    let mut mixed_multi_opts = Options::default();
+    mixed_multi_opts.clocks = vec![
+        Clock { input: "clk_a".into(), half_period: 1, phase: 0 },
+        Clock { input: "clk_a2".into(), half_period: 2, phase: 1 },
+    ];
+    mixed_multi_opts.async_clock_groups = vec![vec!["clk_b".into()]];
+    let m_mix_multi = write(&grp_nl, &mixed_multi_opts).unwrap();
+    well_formed(&m_mix_multi.btor2);
+    let mut sim_mm = BtorSim::new(&m_mix_multi.btor2);
+    sim_mm.eval(&[("cdc_grp.d", 1), ("svlang_tick_det", 0), ("svlang_tick_clk_b", 1)]);
+    assert_eq!(sim_mm.out("svlang_clock_phase"), 0);
+    sim_mm.step();
+    sim_mm.eval(&[("cdc_grp.d", 1), ("svlang_tick_det", 1), ("svlang_tick_clk_b", 0)]);
+    assert_eq!(sim_mm.out("svlang_clock_phase"), 0, "phase must hold when tick_det=0");
+    sim_mm.step();
+    sim_mm.eval(&[("cdc_grp.d", 1), ("svlang_tick_det", 0), ("svlang_tick_clk_b", 1)]);
+    assert_eq!(sim_mm.out("svlang_clock_phase"), 1, "phase must advance when tick_det=1");
+
+    // 6. Overlapping `options.clocks` + `options.async_clock_groups` validation:
+    // (a) Standard SDC single-clock async groups with differing periods in `options.clocks` -> ALLOWED.
+    let mut sdc_opts = Options::default();
+    sdc_opts.clocks = vec![
+        Clock { input: "clk_a".into(), half_period: 10, phase: 0 },
+        Clock { input: "clk_b".into(), half_period: 13, phase: 0 },
+    ];
+    sdc_opts.async_clock_groups = vec![vec!["clk_a".into()], vec!["clk_b".into()]];
+    well_formed(&write(&nl_bug, &sdc_opts).unwrap().btor2);
+
+    // (b) Multi-clock async group with IDENTICAL `(half_period, phase)` in `options.clocks` -> ALLOWED.
+    let mut same_sched = Options::default();
+    same_sched.clocks = vec![
+        Clock { input: "clk_a".into(), half_period: 2, phase: 1 },
+        Clock { input: "clk_a2".into(), half_period: 2, phase: 1 },
+        Clock { input: "clk_b".into(), half_period: 5, phase: 0 },
+    ];
+    same_sched.async_clock_groups = vec![vec!["clk_a".into(), "clk_a2".into()], vec!["clk_b".into()]];
+    well_formed(&write(&grp_nl, &same_sched).unwrap().btor2);
+
+    // (c) `half_period == 0` in `options.clocks` for an async clock -> `Fail::Rejected`.
+    let mut zero_hp = sdc_opts.clone();
+    zero_hp.clocks[0].half_period = 0;
+    let e_zero = write(&nl_bug, &zero_hp).unwrap_err();
+    assert!(matches!(e_zero, Fail::Rejected(_)) && e_zero.message().contains("half period of 0"), "{e_zero:?}");
+
+    // (d) Multi-clock async group with CONFLICTING `(half_period, phase)` -> `Fail::Unsupported`.
+    let mut conflict_sched = same_sched.clone();
+    conflict_sched.clocks[1].half_period = 4;
+    let e_conf = write(&grp_nl, &conflict_sched).unwrap_err();
+    assert!(
+        matches!(e_conf, Fail::Unsupported(_)) && e_conf.message().contains("different deterministic schedules"),
+        "{e_conf:?}"
+    );
+
+    // (e) Multi-clock async group where one clock has non-default `(2, 0)` and sibling is undeclared -> `Fail::Unsupported`.
+    let mut partial_sched = Options::default();
+    partial_sched.clocks = vec![Clock { input: "clk_a".into(), half_period: 2, phase: 0 }];
+    partial_sched.async_clock_groups = vec![vec!["clk_a".into(), "clk_a2".into()], vec!["clk_b".into()]];
+    let e_part = write(&grp_nl, &partial_sched).unwrap_err();
+    assert!(
+        matches!(e_part, Fail::Unsupported(_)) && e_part.message().contains("non-default deterministic schedule"),
+        "{e_part:?}"
+    );
+
+    // 7. Inter-edge `async_progress` auto-disable:
+    // (a) Design containing an `always_latch` auto-disables `async_progress` with an explanatory note.
+    let latch_cdc = netlist(
+        "module latch_cdc(input logic clk_a, clk_b, en, d, output logic qa, qb, ql);\n\
+           always_ff @(posedge clk_a) qa <= d;\n\
+           always_ff @(posedge clk_b) qb <= qa;\n\
+           always_latch if (en) ql <= d;\n\
+         endmodule\n",
+    );
+    let m_latch = write(&latch_cdc, &opts).unwrap();
+    well_formed(&m_latch.btor2);
+    assert!(!lines(&m_latch.btor2, "constraint").iter().any(|l| l.ends_with(" svlang_async_progress")));
+    assert!(m_latch.notes.iter().any(|n| n.contains("async_progress")), "{:?}", m_latch.notes);
+
+    // (b) Design combining an unclocked check with a clocked assumption auto-disables `async_progress`.
+    let unclk_cdc = netlist(
+        "module unclk_cdc(input logic clk_a, clk_b, d, output logic qa, qb);\n\
+           always_ff @(posedge clk_a) qa <= d;\n\
+           always_ff @(posedge clk_b) qb <= qa;\n\
+           always @(posedge clk_a) m_clk: assume (d);\n\
+           always_comb a_comb: assert (qa == qa);\n\
+         endmodule\n",
+    );
+    let m_unclk = write(&unclk_cdc, &opts).unwrap();
+    well_formed(&m_unclk.btor2);
+    assert!(!lines(&m_unclk.btor2, "constraint").iter().any(|l| l.ends_with(" svlang_async_progress")));
+    assert!(m_unclk.notes.iter().any(|n| n.contains("async_progress")), "{:?}", m_unclk.notes);
+
+    // 8. Fail-closed diagnostics for `FreeAsync`:
+    // (a) Clock read combinationally as data -> `Fail::Unsupported` with `file:line:col` provenance.
+    let bad_data = lower_trees(
+        &[sv_syntax::parse_source(
+            "module bad_data(input logic clk_a, clk_b, d, output logic q_a, q_b, y);\n\
+               always_ff @(posedge clk_a) q_a <= d;\n\
+               always_ff @(posedge clk_b) q_b <= q_a;\n\
+               assign y = clk_a & d;\n\
+             endmodule\n",
+            "cdc_data.sv",
+            Default::default(),
+        )],
+        &[],
+        &[],
+        &LowerConfig::default(),
+    )
+    .unwrap_netlist();
+    let e_data = write(&bad_data, &opts).unwrap_err();
+    assert!(matches!(e_data, Fail::Unsupported(_)), "expected Unsupported, got {e_data:?}");
+    assert_eq!(e_data.loc().map(|(f, l, _)| (f, l)), Some(("cdc_data.sv", 4)), "{e_data}");
+    assert!(e_data.message().contains("read combinationally as data"), "{e_data}");
+
+    // (b) `Edge::AnyEdge` on a FreeAsync clock -> `Fail::Unsupported` with provenance.
+    let mut bad_any = lower_trees(
+        &[sv_syntax::parse_source(
+            "module bad_any(input logic clk_a, clk_b, a, b);\n\
+               p: assert property (@(edge clk_a) a |-> @(posedge clk_b) b);\n\
+             endmodule\n",
+            "cdc_any.sv",
+            Default::default(),
+        )],
+        &[],
+        &[],
+        &LowerConfig::default(),
+    )
+    .unwrap_netlist();
+    bad_any.compile_properties(&Default::default());
+    let e_any = write(&bad_any, &opts).unwrap_err();
+    assert!(matches!(e_any, Fail::Unsupported(_)), "expected Unsupported, got {e_any:?}");
+    assert!(e_any.message().contains("dual-edge"), "{e_any}");
+
+    // (c) Mixed posedge and negedge on a FreeAsync clock -> `Fail::Unsupported` with provenance.
+    let bad_mix = lower_trees(
+        &[sv_syntax::parse_source(
+            "module bad_mix(input logic clk_a, clk_b, d, output logic p, n, q);\n\
+               always_ff @(posedge clk_a) p <= d;\n\
+               always_ff @(negedge clk_a) n <= d;\n\
+               always_ff @(posedge clk_b) q <= p;\n\
+             endmodule\n",
+            "cdc_mix.sv",
+            Default::default(),
+        )],
+        &[],
+        &[],
+        &LowerConfig::default(),
+    )
+    .unwrap_netlist();
+    let e_mix = write(&bad_mix, &opts).unwrap_err();
+    assert!(matches!(e_mix, Fail::Unsupported(_)), "expected Unsupported, got {e_mix:?}");
+    assert_eq!(e_mix.loc().map(|(f, l, _)| (f, l)), Some(("cdc_mix.sv", 3)), "{e_mix}");
+    assert!(e_mix.message().contains("cannot mix posedge and negedge"), "{e_mix}");
+
+    // (d) Duplicate clock across two `async_clock_groups` vs within the same group -> distinct `Fail::Rejected`.
+    let mut dup_opts = Options::default();
+    dup_opts.async_clock_groups = vec![vec!["clk_a".into()], vec!["clk_a".into(), "clk_b".into()]];
+    let e_dup = write(&nl_bug, &dup_opts).unwrap_err();
+    assert!(matches!(e_dup, Fail::Rejected(_)), "expected Rejected, got {e_dup:?}");
+    assert!(e_dup.message().contains("more than one async_clock_groups"), "{e_dup}");
+
+    let mut dup_same_opts = Options::default();
+    dup_same_opts.async_clock_groups = vec![vec!["clk_a".into(), "clk_a".into()], vec!["clk_b".into()]];
+    let e_dup_same = write(&nl_bug, &dup_same_opts).unwrap_err();
+    assert!(matches!(e_dup_same, Fail::Rejected(_)), "expected Rejected, got {e_dup_same:?}");
+    assert!(e_dup_same.message().contains("same async_clock_groups"), "{e_dup_same}");
+
+    // (e) Gated/computed clock `gclk = clk_a & en` derived from a `FreeAsync`-declared input with
+    //     overlapping `options.clocks = [clk_a]` MUST fail closed with `Fail::Unsupported`!
+    let bad_gated = lower_trees(
+        &[sv_syntax::parse_source(
+            "module bad_gated(input logic clk_a, clk_b, en, d, output logic q_g, q_b);\n\
+               logic gclk;\n\
+               assign gclk = clk_a & en;\n\
+               always_ff @(posedge gclk)  q_g <= d;\n\
+               always_ff @(posedge clk_b) q_b <= q_g;\n\
+             endmodule\n",
+            "cdc_gated.sv",
+            Default::default(),
+        )],
+        &[],
+        &[],
+        &LowerConfig::default(),
+    )
+    .unwrap_netlist();
+    let mut gated_opts = Options::default();
+    gated_opts.clocks = vec![Clock { input: "clk_a".into(), half_period: 1, phase: 0 }];
+    gated_opts.async_clock_groups = vec![vec!["clk_a".into()], vec!["clk_b".into()]];
+    let e_gated = write(&bad_gated, &gated_opts).unwrap_err();
+    assert!(matches!(e_gated, Fail::Unsupported(_)), "expected Unsupported, got {e_gated:?}");
+    assert_eq!(e_gated.loc().map(|(f, l, _)| (f, l)), Some(("cdc_gated.sv", 3)), "{e_gated}");
+    assert!(e_gated.message().contains("read combinationally as data"), "{e_gated}");
 }

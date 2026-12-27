@@ -68,7 +68,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use sv_netlist::{FreeKind, Netlist, ValueId, ValueKind};
 use sv_semantic::{BitState, CVal, Loc};
 
-use clocks::Wave;
+use clocks::{AsyncClockGroup, Wave, WaveStepMode};
 
 /// Why a netlist could not be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,10 +129,18 @@ pub struct Model {
     pub btor2: String,
     /// What was left out or is worth telling the user (unchecked concurrent assertions, no assertions at all).
     pub notes: Vec<String>,
-    /// Model steps in one cycle of the fastest clock the design uses: 1 for a design on one
-    /// edge of one clock, and twice that clock's [`Clock::half_period`] (2 with
-    /// [`Options::both_edges`] alone) for a design on both edges or on several clocks. A
-    /// depth an engine reports is in model steps.
+    /// Model steps in one cycle of the fastest clock the design uses:
+    /// - `1` for a single-edge single-clock design, a pure `FreeAsync` design, or a
+    ///   single-edge multi-clock design whose exact active-edge grid compresses to period `1`
+    ///   for the fastest clock (when no clock is read as data).
+    /// - `min(2 * half_period) / stride` for a single-edge multi-clock design whose active
+    ///   edges align on a uniform stride `stride > 1` (skipping only dead half-cycle ticks
+    ///   where zero clocks fire, when no clock is read as data).
+    /// - Twice the fastest clock's [`Clock::half_period`] (`2` with [`Options::both_edges`] alone)
+    ///   when half-cycle square-wave stepping is required (dual-edge, non-coincident unit-stride
+    ///   edge offsets, computed clocks, or combinational reads of a clock level).
+    ///
+    /// A depth an engine reports is in model steps.
     pub steps_per_cycle: u32,
     /// Structured manifest of uninitialized states, X-constant inputs, and undriven inputs emitted in [`Self::btor2`].
     pub x_sources: XSourceManifest,
@@ -213,6 +221,22 @@ pub struct Options {
     /// clocked checks all use one edge of one clock is written with one step per edge of
     /// that clock whatever is declared here.
     pub clocks: Vec<Clock>,
+    /// Independent asynchronous clock groups modelled in `FreeAsync` CDC mode.
+    ///
+    /// Each inner `Vec<String>` lists top-level clock input names belonging to one
+    /// synchronous group whose active edges are driven by a single free 1-bit primary input
+    /// (`<prefix>_tick_<name>`). Distinct groups receive independent free tick inputs so a
+    /// model checker explores arbitrary CDC interleavings at 1 step per edge. Empty by default.
+    pub async_clock_groups: Vec<Vec<String>>,
+    /// When `true` (default) and [`Self::async_clock_groups`] is active, emits a progress
+    /// constraint (`tick_0 | tick_1 | ...`, including `<prefix>_tick_det` in mixed deterministic
+    /// + `FreeAsync` mode) so at least one clock domain ticks on every model step.
+    ///
+    /// **Inter-edge soundness caveat:** if the design contains level-sensitive latches
+    /// (`always_latch`) or combines unclocked checks with clocked assumptions, forcing a clock
+    /// tick on every step would hide inter-edge behavior; in those designs `async_progress` is
+    /// automatically disabled and a note is recorded in [`Model::notes`].
+    pub async_progress: bool,
     /// A reset condition the model holds true for its first steps and false ever after
     /// ([`Reset`]). `None` by default: the design's reset is an input like any other.
     pub reset: Option<Reset>,
@@ -276,6 +300,8 @@ impl Default for Options {
             covers: false,
             both_edges: false,
             clocks: Vec::new(),
+            async_clock_groups: Vec::new(),
+            async_progress: true,
             reset: None,
             zero_init: std::env::var("SVLANG_BTOR2_ZERO_INIT").is_ok_and(|v| v == "1"),
             non_resettable_init: NonResettableInit::Free,
@@ -436,11 +462,21 @@ pub fn write(nl: &Netlist, options: &Options) -> Result<Model, Fail> {
             w.notes.push(format!("injected {count} symbolic CDC/RDC metastability mux(es)"));
         }
     }
-    let computed;
-    (w.waves, computed, w.reads_clocks) = w.check_clocks()?;
-    w.computed = computed.into_iter().collect();
+    let plan = w.check_clocks()?;
+    w.waves = plan.waves;
+    w.async_groups = plan.async_groups;
+    w.reads_clocks = plan.reads_clocks;
+    w.computed = plan.computed.into_iter().collect();
     w.run(options.trace_outputs)?;
-    let steps_per_cycle = w.waves.iter().map(|c| 2 * c.half_period).min().unwrap_or(1);
+    let steps_per_cycle = w
+        .waves
+        .iter()
+        .map(|c| match c.mode {
+            WaveStepMode::HalfCycle => 2 * c.half_period,
+            WaveStepMode::FullPeriod { period, .. } => period,
+        })
+        .min()
+        .unwrap_or(1);
     Ok(Model {
         btor2: w.text,
         notes: w.notes,
@@ -476,9 +512,15 @@ pub(crate) struct Writer<'n> {
     /// Btor2 array state of each non-blasted memory: `(state_node, array_sort, index_width)`.
     pub(crate) mems: HashMap<u32, (u32, u32, u32)>,
     pub(crate) notes: Vec<String>,
-    /// The clocks the model drives, for a design on both edges or on several clocks: one
-    /// model step is then one tick. Empty for a design on one edge of one clock.
+    /// The clocks the model drives deterministically. Empty for a single-edge single-clock
+    /// design, an aligned single-step multi-clock design, or a pure `FreeAsync` design.
     pub(crate) waves: Vec<Wave>,
+    /// Independent `FreeAsync` asynchronous clock groups, each driven by a free 1-bit tick input.
+    pub(crate) async_groups: Vec<AsyncClockGroup>,
+    /// Free 1-bit `<prefix>_tick_det` input gating the deterministic clock group whenever both
+    /// deterministic `waves` and `async_groups` are active simultaneously (so deterministic
+    /// stepping never caps `FreeAsync` clock frequencies).
+    pub(crate) det_tick: Option<u32>,
     /// The design has registers, sampled-value functions or checks on a clock computed in
     /// it: such a clock is read in every model step.
     pub(crate) reads_clocks: bool,
@@ -770,6 +812,8 @@ impl<'n> Writer<'n> {
             mems: HashMap::new(),
             notes: Vec::new(),
             waves: Vec::new(),
+            async_groups: Vec::new(),
+            det_tick: None,
             reads_clocks: false,
             before: HashMap::new(),
             history_computed: HashMap::new(),

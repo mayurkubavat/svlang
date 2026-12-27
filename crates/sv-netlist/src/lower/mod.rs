@@ -404,11 +404,15 @@ pub fn lower_design(trees: &[Tree], design: &ElaboratedDesign, config: &LowerCon
             if config.tristate_contention_checks || config.tristate_floating_checks {
                 netlist.add_tristate_checks(config.tristate_contention_checks, config.tristate_floating_checks, 0);
             }
-            if let Some(min_words) = config.bbox_array_words {
-                netlist.black_box_memories(min_words);
+            if config.bbox_array_words.is_some() || config.bbox_array_bits.is_some() {
+                netlist.black_box_memories_with_limits(config.bbox_array_words, config.bbox_array_bits);
             }
             if let Some(max_depth) = config.blast_memories_up_to {
-                netlist.blast_memories(max_depth);
+                netlist.blast_memories_with_options(
+                    max_depth,
+                    config.blast_memories_max_bits,
+                    &config.blast_memories_exclude,
+                );
             }
             if let Some(min_w) = config.bbox_mul_width {
                 netlist.black_box_multipliers(min_w);

@@ -583,7 +583,18 @@ fn mc1_liveness_clock_discovery_fair_gating_and_justice_stalled_clock_soundness(
     ];
     let m_two = write(&nl_two, &opts).unwrap();
     well_formed(&m_two.btor2);
+    // Non-coincident edges (`c1` at 0,2,4,...; `c2` at 1,5,9,... -> stride=1) keep HalfCycle (`steps_per_cycle == 2`).
     assert_eq!(m_two.steps_per_cycle, 2);
+    // Phase-aligned edges (`c1` at 0,2,4,...; `c2` at 2,6,10,... -> stride=2) compress to `steps_per_cycle == 1`!
+    opts.clocks[1].phase = 1;
+    let m_two_compressed = write(&nl_two, &opts).unwrap();
+    well_formed(&m_two_compressed.btor2);
+    assert_eq!(m_two_compressed.steps_per_cycle, 1);
+    assert!(
+        lines(&m_two_compressed.btor2, "state").iter().any(|l| l.ends_with(" svlang_clock_phase")),
+        "{}",
+        m_two_compressed.btor2
+    );
 
     // 2. Single-clock gated clock (`gclk = clk & en`) with `assume s_eventually` AND `assert s_eventually`:
     //    When `en = 0` forever (stalled clock!), `fair` MUST stay `0` (cannot vacuously pass!)
@@ -640,14 +651,58 @@ fn mc4_btor2_periodic_multiclock_safety_liveness_async_disable_and_dual_rail_svl
         Clock { input: "c1".into(), half_period: 1, phase: 0 },
         Clock { input: "c2".into(), half_period: 2, phase: 1 },
     ];
+    // Compressed stride-2 full-period model (`k=0` -> `c1`-only, `k=1` -> `c1 & c2`, `steps_per_cycle == 1`).
     let m = write(&nl, &opts).unwrap();
     well_formed(&m.btor2);
-    assert_eq!(m.steps_per_cycle, 2);
+    assert_eq!(m.steps_per_cycle, 1);
 
-    // Trace A: Step 0 (`c1`-only, req=1), Step 1 (idle, rst pulses 1!), Step 2 (`c1&c2`, rst=0, req=0, gnt=0):
-    // Async `rst` at idle Step 1 MUST abort Step 0's pending handoff and watch!
+    // Trace B (compressed): Simultaneous edge at Step 1 (`c1` & `c2` both rise!) with `req=1, gnt=0`:
+    // `p_ov` MUST fail at Step 1; `p_nov` MUST NOT fail at Step 1 (defers to Step 3!).
     {
         let mut sim = BtorSim::parse(&m.btor2);
+        sim.step(&[("rst", 0), ("req", 0), ("gnt", 0)]); // k=0 (c1-only, t=0)
+        let (b1, c1, _, _) = sim.step(&[("rst", 0), ("req", 1), ("gnt", 0)]); // k=1 (c1 & c2, t=2)
+        assert!(c1);
+        assert!(b1.iter().any(|s| s == "mc.p_ov"), "p_ov must fail at simultaneous step k=1: {b1:?}");
+        assert!(!b1.iter().any(|s| s == "mc.p_nov"), "p_nov must defer to k=3: {b1:?}");
+    }
+
+    // Trace C (compressed): Continuous `req == 1` with periodic `gnt == 1` on `c2`: Miyano-Hayashi `a_mh` witnesses `fair == 1`!
+    {
+        let mut sim = BtorSim::parse(&m.btor2);
+        let mut fair_hits = 0usize;
+        for step in 0..8 {
+            let gnt = u64::from(step % 2 == 1);
+            let (_, cons_ok, _, fairs) = sim.step(&[("rst", 0), ("req", 1), ("gnt", gnt)]);
+            assert!(cons_ok);
+            if fairs.iter().any(|(nm, v)| nm == "mc.a_mh" && *v) {
+                fair_hits += 1;
+            }
+        }
+        assert!(fair_hits >= 3, "Miyano-Hayashi assume must hit fair=1 repeatedly under continuous req=1");
+    }
+
+    // Half-cycle equivalence & idle-step async reset (`assign clk_obs = c1;` forces `HalfCycle`, `steps_per_cycle == 2`):
+    let mut nl_half = netlist(
+        "module mc(input logic c1, c2, rst, req, gnt, output logic clk_obs);\n\
+           assign clk_obs = c1;\n\
+           p_ov:   assert property (@(posedge c1) disable iff (rst) req |-> @(posedge c2) gnt);\n\
+           p_nov:  assert property (@(posedge c1) disable iff (rst) req |=> @(posedge c2) gnt);\n\
+           p_live: assert property (@(posedge c1) disable iff (rst) req |-> @(posedge c2) s_eventually gnt);\n\
+           p_ev13: assert property (@(posedge c1) disable iff (rst) req |-> @(posedge c2) s_eventually [1:3] gnt);\n\
+           p_wev:  assert property (@(posedge c1) disable iff (rst) req |-> @(posedge c2) eventually [1:3] gnt);\n\
+           a_mh:   assume property (@(posedge c1) disable iff (rst) req |-> @(posedge c2) s_eventually gnt);\n\
+         endmodule\n",
+    );
+    nl_half.compile_properties(&Default::default());
+    let m_half = write(&nl_half, &opts).unwrap();
+    well_formed(&m_half.btor2);
+    assert_eq!(m_half.steps_per_cycle, 2);
+
+    // Trace A (HalfCycle): Step 0 (`c1`-only, req=1), Step 1 (idle, rst pulses 1!), Step 2 (`c1&c2`, rst=0, req=0, gnt=0):
+    // Async `rst` at idle Step 1 MUST abort Step 0's pending handoff and watch!
+    {
+        let mut sim = BtorSim::parse(&m_half.btor2);
         let (b0, c0, _, _) = sim.step(&[("rst", 0), ("req", 1), ("gnt", 0), ("pick", 1)]);
         assert!(c0 && b0.is_empty(), "step 0: {b0:?}");
         let (b1, c1, _, _) = sim.step(&[("rst", 1), ("req", 0), ("gnt", 0), ("pick", 0)]);
@@ -658,31 +713,15 @@ fn mc4_btor2_periodic_multiclock_safety_liveness_async_disable_and_dual_rail_svl
         assert!(!live_j.1, "step 2: async rst at step 1 must clear p_live watch");
     }
 
-    // Trace B: Simultaneous edge at Step 2 (`c1` & `c2` both rise!) with `req=1, gnt=0`:
-    // `p_ov` MUST fail at Step 2; `p_nov` MUST NOT fail at Step 2 (defers to Step 6!).
+    // Trace B (HalfCycle): Step 2 (`c1` & `c2` both rise!) matches compressed Step 1 bit-for-bit!
     {
-        let mut sim = BtorSim::parse(&m.btor2);
+        let mut sim = BtorSim::parse(&m_half.btor2);
         sim.step(&[("rst", 0), ("req", 0), ("gnt", 0)]); // step 0 (c1)
         sim.step(&[("rst", 0), ("req", 0), ("gnt", 0)]); // step 1 (idle)
         let (b2, c2, _, _) = sim.step(&[("rst", 0), ("req", 1), ("gnt", 0)]); // step 2 (c1 & c2!)
         assert!(c2);
         assert!(b2.iter().any(|s| s == "mc.p_ov"), "p_ov must fail at simultaneous step 2: {b2:?}");
         assert!(!b2.iter().any(|s| s == "mc.p_nov"), "p_nov must defer to step 6: {b2:?}");
-    }
-
-    // Trace C: Continuous `req == 1` with periodic `gnt == 1` on `c2`: Miyano-Hayashi `a_mh` witnesses `fair == 1`!
-    {
-        let mut sim = BtorSim::parse(&m.btor2);
-        let mut fair_hits = 0usize;
-        for step in 0..16 {
-            let gnt = u64::from(step % 4 == 2);
-            let (_, cons_ok, _, fairs) = sim.step(&[("rst", 0), ("req", 1), ("gnt", gnt)]);
-            assert!(cons_ok);
-            if fairs.iter().any(|(nm, v)| nm == "mc.a_mh" && *v) {
-                fair_hits += 1;
-            }
-        }
-        assert!(fair_hits >= 3, "Miyano-Hayashi assume must hit fair=1 repeatedly under continuous req=1");
     }
 
     // 2. Periodic 2:3 (`c1: hp=2`, `c2: hp=3`) + `AnyEdge` + `iff` + multiclock `cover` + 3-clock chain:

@@ -215,7 +215,7 @@ impl Writer<'_> {
         (id, name)
     }
 
-    fn input(&mut self, w: u32, name: &str) -> u32 {
+    pub(crate) fn input(&mut self, w: u32, name: &str) -> u32 {
         self.input_named(w, name).0
     }
 
@@ -352,8 +352,13 @@ impl Writer<'_> {
             ValueKind::Input(i) => {
                 let name = format!("{}.{}", nl.top, nl.inputs[*i].name);
                 let input = self.input(w, &name);
-                // A clock the model drives is held to its wave.
-                if let Some(level) = self.waves.iter().find(|k| k.signal == id).map(|k| k.level) {
+                // A clock the model drives as a half-cycle square wave is held to its wave level.
+                if let Some(level) = self
+                    .waves
+                    .iter()
+                    .find(|k| k.signal == id && k.mode == crate::clocks::WaveStepMode::HalfCycle)
+                    .map(|k| k.level)
+                {
                     let level = if w == 1 { level } else { self.op("uext", w, &[level], &(w - 1).to_string()) };
                     let same = self.cmp("eq", input, level);
                     let name = format!("{}_clock", self.opts.name_prefix);
@@ -921,7 +926,7 @@ impl Writer<'_> {
     }
 
     /// Emits a `constraint` line, optionally named for attribution.
-    fn constraint(&mut self, cond: u32, name: Option<&str>) {
+    pub(crate) fn constraint(&mut self, cond: u32, name: Option<&str>) {
         let mut body = format!("constraint {cond}");
         if let Some(n) = name {
             write!(body, " {}", symbol(n)).unwrap();
@@ -1294,6 +1299,17 @@ impl Writer<'_> {
         }
         // Liveness: a `justice` line that a trace hitting it infinitely often witnesses, or
         // a `fair` line that every such trace has to hit infinitely often.
+        if !nl.liveness.is_empty() && !self.async_groups.is_empty() {
+            if let Some(dt) = self.det_tick {
+                let fname = symbol(&format!("{}_async_fair_det", self.opts.name_prefix));
+                self.line(format!("fair {dt} {fname}"));
+            }
+            for i in 0..self.async_groups.len() {
+                let tick = self.async_groups[i].tick;
+                let fname = symbol(&format!("{}_async_fair_{}", self.opts.name_prefix, self.async_groups[i].name));
+                self.line(format!("fair {tick} {fname}"));
+            }
+        }
         for l in &nl.liveness {
             let v = self.value(l.signal)?;
             let mut v = self.bool(v);

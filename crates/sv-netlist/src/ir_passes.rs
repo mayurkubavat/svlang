@@ -22,6 +22,68 @@ use crate::ir::{
     XConstSource, XSourceManifest,
 };
 
+/// Linear-time wildcard `*` glob match (each `*` matches zero or more bytes).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Returns `true` when hierarchical memory name `name` matches `pattern`:
+/// - exact match (`"top.u_fifo.mem"`),
+/// - dot-boundary suffix match (`".u_fifo.mem"` or `"u_fifo.mem"` matching `"top.u_fifo.mem"`), or
+/// - wildcard `*` glob match (against the full name or any dot-delimited suffix when `pattern`
+///   does not start with `*`).
+pub(crate) fn memory_name_matches_pattern(name: &str, pattern: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern.contains('*') {
+        if let Some(sub) = pattern.strip_prefix('.') {
+            return name.char_indices().any(|(i, c)| c == '.' && glob_match(sub, &name[i + 1..]));
+        }
+        if glob_match(pattern, name) {
+            return true;
+        }
+        if !pattern.starts_with('*') {
+            return name.char_indices().any(|(i, c)| c == '.' && glob_match(pattern, &name[i + 1..]));
+        }
+        return false;
+    }
+    if let Some(sub) = pattern.strip_prefix('.') {
+        return !sub.is_empty()
+            && name.ends_with(sub)
+            && name.len() > sub.len()
+            && name.as_bytes()[name.len() - sub.len() - 1] == b'.';
+    }
+    name == pattern
+        || (name.ends_with(pattern)
+            && name.len() > pattern.len()
+            && name.as_bytes()[name.len() - pattern.len() - 1] == b'.')
+}
+
 impl Netlist {
     /// Recomputes [`Self::x_sources`] from [`Self::states`], [`Self::values`], and [`Self::undriven`].
     pub fn refresh_x_sources(&mut self) {
@@ -142,6 +204,13 @@ impl Netlist {
     /// Preserves the topological ordering of [`Self::values`] and remaps [`Self::prop_expr_values`]
     /// and [`Self::symbol_values`].
     pub fn blast_memories(&mut self, max_depth: usize) {
+        self.blast_memories_with_options(max_depth, None, &[]);
+    }
+
+    /// Like [`Self::blast_memories`], additionally enforcing an optional total bit budget
+    /// `max_bits` (`depth.saturating_mul(width) <= max_bits`) and skipping any memory whose
+    /// hierarchical name matches an entry in `exclude` (exact match, dot-suffix, or `*` glob).
+    pub fn blast_memories_with_options(&mut self, max_depth: usize, max_bits: Option<usize>, exclude: &[String]) {
         enum BlastedMem {
             Kept(MemId),
             Rom {
@@ -160,6 +229,14 @@ impl Netlist {
 
         let can_blast = |m: &Memory| -> bool {
             if (m.depth as usize) > max_depth {
+                return false;
+            }
+            if let Some(limit) = max_bits {
+                if u64::from(m.depth).saturating_mul(u64::from(m.width)) > limit as u64 {
+                    return false;
+                }
+            }
+            if exclude.iter().any(|pat| memory_name_matches_pattern(&m.name, pat)) {
                 return false;
             }
             if m.writes.is_empty() {
@@ -426,7 +503,19 @@ impl Netlist {
     /// [`ValueKind::MemRead`] ports with unconstrained [`FreeKind::Cut`] values and removing the
     /// boxed memories (`elaborate -bbox_a`). Returns the number of memories boxed.
     pub fn black_box_memories(&mut self, min_words: usize) -> usize {
-        if !self.memories.iter().any(|m| (m.depth as usize) >= min_words) {
+        self.black_box_memories_with_limits(Some(min_words), None)
+    }
+
+    /// Abstracts [`Memory`] arrays meeting either threshold — `min_words` (`depth >= min_words`)
+    /// or `min_bits` (`depth.saturating_mul(width) >= min_bits`) — by replacing all of their
+    /// [`ValueKind::MemRead`] ports with unconstrained [`FreeKind::Cut`] values and removing the
+    /// boxed memories. Returns the number of memories boxed.
+    pub fn black_box_memories_with_limits(&mut self, min_words: Option<usize>, min_bits: Option<usize>) -> usize {
+        let should_box = |m: &Memory| -> bool {
+            min_words.is_some_and(|w| (m.depth as usize) >= w)
+                || min_bits.is_some_and(|b| u64::from(m.depth).saturating_mul(u64::from(m.width)) >= b as u64)
+        };
+        if !self.memories.iter().any(should_box) {
             return 0;
         }
         let mut remap: Vec<Option<MemId>> = vec![None; self.memories.len()];
@@ -439,7 +528,7 @@ impl Netlist {
             let idx = mem.id.0 as usize;
             mem_names[idx] = mem.name.clone();
             mem_widths[idx] = mem.width;
-            if (mem.depth as usize) >= min_words {
+            if should_box(&mem) {
                 boxed += 1;
             } else {
                 let new_id = MemId(kept.len() as u32);

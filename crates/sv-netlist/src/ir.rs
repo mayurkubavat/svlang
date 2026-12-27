@@ -881,6 +881,15 @@ pub struct LowerConfig {
     pub max_loop_iters: usize,
     /// When `Some(max_depth)`, expands eligible memories with `depth <= max_depth` via [`Netlist::blast_memories`].
     pub blast_memories_up_to: Option<usize>,
+    /// Optional total bit-count budget for [`Self::blast_memories_up_to`]: when `Some(max_bits)`,
+    /// any memory whose total storage `depth.saturating_mul(width) > max_bits` is kept as an
+    /// unblasted [`Memory`] array even if `depth <= max_depth`. `None` by default (unlimited bits).
+    pub blast_memories_max_bits: Option<usize>,
+    /// Named exclusions for [`Self::blast_memories_up_to`]: any memory whose hierarchical name
+    /// matches an entry (exact match, dot-suffix such as `".u_fifo.mem"` or `"u_fifo.mem"`, or
+    /// `*` glob) stays an unblasted [`Memory`] array so downstream passes (e.g. `abstract_memory`)
+    /// can target it even when it is smaller than the blast thresholds. Empty by default.
+    pub blast_memories_exclude: Vec<String>,
     /// When `false` (default, matching 2-state model checkers), rejects `$isunknown` and 4-state non-constant `casez`/`casex` items with [`LowerOutcome::Unsupported`].
     pub allow_four_state_ops: bool,
     /// Cut points, by full hierarchical path (`"top.u0.cnt"`): each named signal is
@@ -923,6 +932,10 @@ pub struct LowerConfig {
     /// When `Some(min_words)`, abstracts unpacked-array memories with `depth >= min_words` by
     /// replacing their [`ValueKind::MemRead`] ports with unconstrained [`FreeKind::Cut`] values (`-bbox_a`).
     pub bbox_array_words: Option<usize>,
+    /// When `Some(min_bits)`, abstracts unpacked-array memories whose total bit count
+    /// `depth.saturating_mul(width) >= min_bits` by replacing their [`ValueKind::MemRead`] ports
+    /// with unconstrained [`FreeKind::Cut`] values (parallel to [`Self::bbox_array_words`]). `None` by default.
+    pub bbox_array_bits: Option<usize>,
     /// When `true`, synthesizes immediate safety assertions (`<net>._tri_contention`) checking that
     /// no two simultaneously enabled tri-state drivers drive opposing bit values (`!(en_i && en_j && d_i != d_j)`).
     pub tristate_contention_checks: bool,
@@ -943,6 +956,8 @@ impl Default for LowerConfig {
             top: None,
             max_loop_iters: 65_536,
             blast_memories_up_to: None,
+            blast_memories_max_bits: None,
+            blast_memories_exclude: Vec::new(),
             allow_four_state_ops: false,
             cut_points: Vec::new(),
             black_box_modules: Vec::new(),
@@ -951,6 +966,7 @@ impl Default for LowerConfig {
             isunknown_is_false: false,
             bbox_mul_width: None,
             bbox_array_words: None,
+            bbox_array_bits: None,
             tristate_contention_checks: false,
             tristate_floating_checks: false,
             branch_x_mode: BranchXMode::IeeeOptimistic,
