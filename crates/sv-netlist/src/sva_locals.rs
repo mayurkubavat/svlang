@@ -712,51 +712,7 @@ fn and_bool_expr(arena: &mut ExprArena, a: ExprId, b: ExprId, loc: Loc) -> ExprI
 }
 
 fn expr_mentions_locals(arena: &ExprArena, eid: ExprId, sva_ids: &HashSet<LocalId>) -> bool {
-    match &arena.get(eid).kind {
-        ExprKind::Local(lid) => sva_ids.contains(lid),
-        ExprKind::Symbol(_) | ExprKind::Const(_) | ExprKind::UnbasedUnsized(_) => false,
-        ExprKind::Unary { arg, .. }
-        | ExprKind::Replicate { expr: arg, .. }
-        | ExprKind::Member { base: arg, .. }
-        | ExprKind::PartSelect { base: arg, .. }
-        | ExprKind::Resize { arg, .. }
-        | ExprKind::CastSign { arg, .. }
-        | ExprKind::CastFourState { arg, .. } => expr_mentions_locals(arena, *arg, sva_ids),
-        ExprKind::Binary { lhs, rhs, .. }
-        | ExprKind::BitSelect { base: lhs, index: rhs, .. }
-        | ExprKind::IndexedPartSelect { base: lhs, base_idx: rhs, .. }
-        | ExprKind::ArrayIndex { base: lhs, index: rhs, .. } => {
-            expr_mentions_locals(arena, *lhs, sva_ids) || expr_mentions_locals(arena, *rhs, sva_ids)
-        }
-        ExprKind::Cond { cond, then_val, else_val } => {
-            expr_mentions_locals(arena, *cond, sva_ids)
-                || expr_mentions_locals(arena, *then_val, sva_ids)
-                || expr_mentions_locals(arena, *else_val, sva_ids)
-        }
-        ExprKind::Inside { expr, items } => {
-            expr_mentions_locals(arena, *expr, sva_ids)
-                || items.iter().any(|it| match it {
-                    InsideItem::Single(x) => expr_mentions_locals(arena, *x, sva_ids),
-                    InsideItem::Range(l, h) => {
-                        expr_mentions_locals(arena, *l, sva_ids) || expr_mentions_locals(arena, *h, sva_ids)
-                    }
-                })
-        }
-        ExprKind::Concat(parts) | ExprKind::SysCall { args: parts, .. } | ExprKind::FuncCall { args: parts, .. } => {
-            parts.iter().any(|&p| expr_mentions_locals(arena, p, sva_ids))
-        }
-        ExprKind::Sampled { expr, gate, clock, .. } => {
-            expr_mentions_locals(arena, *expr, sva_ids)
-                || gate.is_some_and(|g| expr_mentions_locals(arena, g, sva_ids))
-                || clock.is_some_and(|c| expr_mentions_locals(arena, c, sva_ids))
-        }
-        ExprKind::AssignPattern(entries) => entries.iter().any(|(_, x)| expr_mentions_locals(arena, *x, sva_ids)),
-        ExprKind::Tagged { value, .. } => value.is_some_and(|v| expr_mentions_locals(arena, v, sva_ids)),
-        ExprKind::Matches { expr, guard, .. } => {
-            expr_mentions_locals(arena, *expr, sva_ids)
-                || guard.is_some_and(|g| expr_mentions_locals(arena, g, sva_ids))
-        }
-    }
+    arena.any_subexpr(eid, |e| matches!(e.kind, ExprKind::Local(lid) if sva_ids.contains(&lid)))
 }
 
 fn seq_mentions_locals(arena: &ExprArena, seq: &SeqExpr, sva_ids: &HashSet<LocalId>) -> bool {

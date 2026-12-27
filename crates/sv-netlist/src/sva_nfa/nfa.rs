@@ -149,6 +149,16 @@ impl<'a> SeqNfaBuilder<'a> {
         Ok((idx, out))
     }
 
+    /// Runs `f` with `self.in_loop` set to `true`, unconditionally restoring the prior flag
+    /// regardless of whether `f` returns `Ok` or exits early via `?` / `Err`.
+    fn with_in_loop<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.in_loop;
+        self.in_loop = true;
+        let res = f(self);
+        self.in_loop = saved;
+        res
+    }
+
     fn apply_throughout(&mut self, mut g: Guard) -> Result<Guard, String> {
         for &th in &self.throughout_stack.clone() {
             g = self.pool.and(g, th)?;
@@ -478,72 +488,67 @@ impl<'a> SeqNfaBuilder<'a> {
                 if range.max == CycleBound::Const(0) {
                     return Ok(Frag { accepts_empty: true, end_now: Guard::False, min_nonempty_len: None });
                 }
-                let saved_loop = self.in_loop;
-                self.in_loop = true;
-                let probe = self.build_probe_nullable(seq)?;
-                let eff_min = if probe { 1 } else { range.min.max(1) };
-                let accepts_empty = range.min == 0 || probe;
+                self.with_in_loop(|this| {
+                    let probe = this.build_probe_nullable(seq)?;
+                    let eff_min = if probe { 1 } else { range.min.max(1) };
+                    let accepts_empty = range.min == 0 || probe;
 
-                let res = match range.max {
-                    CycleBound::Const(max_reps) => {
-                        if max_reps > crate::sva::MAX_PROPERTY_SPAN {
-                            self.in_loop = saved_loop;
-                            return Err(too_long());
-                        }
-                        let mut end_now = Guard::False;
-                        let mut min_len: Option<u32> = None;
-                        let mut cur_inj = inject;
-                        let mut cur_off = min_off;
-                        for rep in 1..=max_reps {
-                            let f = self.build(seq, cur_inj, cur_off, false)?;
-                            let Some(step_l) = f.min_nonempty_len else {
-                                break;
-                            };
-                            if rep >= eff_min {
-                                end_now = self.pool.or(end_now, f.end_now)?;
-                                let cand = step_l.saturating_mul(rep);
-                                min_len = Some(min_len.map_or(cand, |m| m.min(cand)));
+                    match range.max {
+                        CycleBound::Const(max_reps) => {
+                            if max_reps > crate::sva::MAX_PROPERTY_SPAN {
+                                return Err(too_long());
                             }
-                            if rep < max_reps {
-                                let (_, q) = self.alloc_reg(f.end_now)?;
+                            let mut end_now = Guard::False;
+                            let mut min_len: Option<u32> = None;
+                            let mut cur_inj = inject;
+                            let mut cur_off = min_off;
+                            for rep in 1..=max_reps {
+                                let f = this.build(seq, cur_inj, cur_off, false)?;
+                                let Some(step_l) = f.min_nonempty_len else {
+                                    break;
+                                };
+                                if rep >= eff_min {
+                                    end_now = this.pool.or(end_now, f.end_now)?;
+                                    let cand = step_l.saturating_mul(rep);
+                                    min_len = Some(min_len.map_or(cand, |m| m.min(cand)));
+                                }
+                                if rep < max_reps {
+                                    let (_, q) = this.alloc_reg(f.end_now)?;
+                                    cur_inj = q;
+                                    cur_off = cur_off.saturating_add(step_l);
+                                }
+                            }
+                            Ok(Frag { accepts_empty, end_now, min_nonempty_len: min_len })
+                        }
+                        CycleBound::Unbounded => {
+                            if eff_min > crate::sva::MAX_PROPERTY_SPAN {
+                                return Err(too_long());
+                            }
+                            let mut cur_inj = inject;
+                            let mut cur_off = min_off;
+                            let mut total_min: u32 = 0;
+                            // Build `eff_min - 1` mandatory non-empty prefix copies:
+                            for _ in 1..eff_min {
+                                let f = this.build(seq, cur_inj, cur_off, false)?;
+                                let Some(step_l) = f.min_nonempty_len else {
+                                    return Ok(Frag { accepts_empty, end_now: Guard::False, min_nonempty_len: None });
+                                };
+                                total_min = total_min.saturating_add(step_l);
+                                let (_, q) = this.alloc_reg(f.end_now)?;
                                 cur_inj = q;
                                 cur_off = cur_off.saturating_add(step_l);
                             }
+                            // Build the repeating tail copy `seq_+` fed by `cur_inj | reg(tail.end_now)`.
+                            let (fb_idx, fb_q) = this.alloc_reg(Guard::False)?;
+                            let loop_inj = this.pool.or(cur_inj, fb_q)?;
+                            let f_tail = this.build(seq, loop_inj, cur_off, false)?;
+                            let fb_next = this.apply_throughout(f_tail.end_now)?;
+                            this.state_next[fb_idx] = fb_next;
+                            let min_len = f_tail.min_nonempty_len.map(|l| total_min.saturating_add(l));
+                            Ok(Frag { accepts_empty, end_now: f_tail.end_now, min_nonempty_len: min_len })
                         }
-                        Ok(Frag { accepts_empty, end_now, min_nonempty_len: min_len })
                     }
-                    CycleBound::Unbounded => {
-                        if eff_min > crate::sva::MAX_PROPERTY_SPAN {
-                            self.in_loop = saved_loop;
-                            return Err(too_long());
-                        }
-                        let mut cur_inj = inject;
-                        let mut cur_off = min_off;
-                        let mut total_min: u32 = 0;
-                        // Build `eff_min - 1` mandatory non-empty prefix copies:
-                        for _ in 1..eff_min {
-                            let f = self.build(seq, cur_inj, cur_off, false)?;
-                            let Some(step_l) = f.min_nonempty_len else {
-                                self.in_loop = saved_loop;
-                                return Ok(Frag { accepts_empty, end_now: Guard::False, min_nonempty_len: None });
-                            };
-                            total_min = total_min.saturating_add(step_l);
-                            let (_, q) = self.alloc_reg(f.end_now)?;
-                            cur_inj = q;
-                            cur_off = cur_off.saturating_add(step_l);
-                        }
-                        // Build the repeating tail copy `seq_+` fed by `cur_inj | reg(tail.end_now)`.
-                        let (fb_idx, fb_q) = self.alloc_reg(Guard::False)?;
-                        let loop_inj = self.pool.or(cur_inj, fb_q)?;
-                        let f_tail = self.build(seq, loop_inj, cur_off, false)?;
-                        let fb_next = self.apply_throughout(f_tail.end_now)?;
-                        self.state_next[fb_idx] = fb_next;
-                        let min_len = f_tail.min_nonempty_len.map(|l| total_min.saturating_add(l));
-                        Ok(Frag { accepts_empty, end_now: f_tail.end_now, min_nonempty_len: min_len })
-                    }
-                };
-                self.in_loop = saved_loop;
-                res
+                })
             }
             NfaSeq::Repeat { kind: RepeatKind::Goto, range, seq } => {
                 bounds_checked(range, "the goto repetition")?;
@@ -786,5 +791,76 @@ fn seq_has_single_fixed_latency(s: &NfaSeq) -> bool {
         | NfaSeq::Within(..)
         | NfaSeq::Clocked
         | NfaSeq::UnsupportedLocal => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sv_semantic::ExprArena;
+
+    fn empty_netlist() -> Netlist {
+        Netlist {
+            top: "top".into(),
+            files: vec![String::new()],
+            values: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            states: Vec::new(),
+            memories: Vec::new(),
+            sampled: Vec::new(),
+            checks: Vec::new(),
+            undriven: Vec::new(),
+            traces: Vec::new(),
+            tristate_buses: Vec::new(),
+            sva_arena: ExprArena::new(),
+            properties: Vec::new(),
+            prop_expr_values: Vec::new(),
+            prop_expr_values_clocked: Vec::new(),
+            property_enables: Vec::new(),
+            table_words: Vec::new(),
+            property_names: Vec::new(),
+            property_checks: Vec::new(),
+            liveness: Vec::new(),
+            property_liveness: Vec::new(),
+            symbol_values: Vec::new(),
+            branch_muxes: Vec::new(),
+            x_sources: Default::default(),
+            abstractions: Default::default(),
+        }
+    }
+
+    #[test]
+    fn in_loop_flag_is_restored_on_early_error_return() {
+        let nl = empty_netlist();
+        let leaves: Vec<Option<ValueId>> = Vec::new();
+        let mut builder = SeqNfaBuilder::new(&nl, &leaves, 8);
+        assert!(!builder.in_loop);
+
+        // 1. Direct error inside `with_in_loop` restores `in_loop` to `false`.
+        let err: Result<(), String> = builder.with_in_loop(|this| {
+            assert!(this.in_loop);
+            Err("boom".into())
+        });
+        assert!(err.is_err());
+        assert!(!builder.in_loop, "with_in_loop must restore in_loop on Err");
+
+        // 2. Early `?` return inside `NfaSeq::Repeat { Consecutive }` (via `build_probe_nullable` on `Clocked`)
+        //    and via `build` failing on an unlowered leaf must both leave `in_loop == false`.
+        let repeat_clocked = NfaSeq::Repeat {
+            kind: RepeatKind::Consecutive,
+            range: CycleRange { min: 1, max: CycleBound::Const(2) },
+            seq: Box::new(NfaSeq::Clocked),
+        };
+        assert!(builder.build(&repeat_clocked, Guard::True, 0, true).is_err());
+        assert!(!builder.in_loop, "Repeat error in probe must restore in_loop");
+
+        let repeat_unlowered = NfaSeq::Repeat {
+            kind: RepeatKind::Consecutive,
+            range: CycleRange { min: 1, max: CycleBound::Unbounded },
+            seq: Box::new(NfaSeq::Bool(ExprId(0))),
+        };
+        assert!(builder.build(&repeat_unlowered, Guard::True, 0, true).is_err());
+        assert!(!builder.in_loop, "Repeat error in body must restore in_loop");
     }
 }

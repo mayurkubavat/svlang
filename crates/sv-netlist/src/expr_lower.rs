@@ -1035,58 +1035,7 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
 
 /// Returns the source location of the first `SysFunc::IsUnknown` call reachable from `id`.
 fn expr_has_isunknown(arena: &ExprArena, id: ExprId) -> Option<Loc> {
-    let e = arena.get(id);
-    match &e.kind {
-        ExprKind::SysCall { func: SysFunc::IsUnknown, .. } => Some(e.loc),
-        ExprKind::SysCall { args, .. } | ExprKind::FuncCall { args, .. } | ExprKind::Concat(args) => {
-            args.iter().find_map(|&a| expr_has_isunknown(arena, a))
-        }
-        ExprKind::Unary { arg, .. }
-        | ExprKind::Replicate { expr: arg, .. }
-        | ExprKind::Member { base: arg, .. }
-        | ExprKind::PartSelect { base: arg, .. }
-        | ExprKind::Resize { arg, .. }
-        | ExprKind::CastSign { arg, .. }
-        | ExprKind::CastFourState { arg, .. } => expr_has_isunknown(arena, *arg),
-        ExprKind::Binary { lhs, rhs, .. }
-        | ExprKind::BitSelect { base: lhs, index: rhs, .. }
-        | ExprKind::IndexedPartSelect { base: lhs, base_idx: rhs, .. }
-        | ExprKind::ArrayIndex { base: lhs, index: rhs, .. } => {
-            expr_has_isunknown(arena, *lhs).or_else(|| expr_has_isunknown(arena, *rhs))
-        }
-        ExprKind::Cond { cond, then_val, else_val } => expr_has_isunknown(arena, *cond)
-            .or_else(|| expr_has_isunknown(arena, *then_val))
-            .or_else(|| expr_has_isunknown(arena, *else_val)),
-        ExprKind::Inside { expr: target, items } => {
-            if let Some(loc) = expr_has_isunknown(arena, *target) {
-                return Some(loc);
-            }
-            for item in items {
-                match item {
-                    InsideItem::Single(ie) => {
-                        if let Some(loc) = expr_has_isunknown(arena, *ie) {
-                            return Some(loc);
-                        }
-                    }
-                    InsideItem::Range(lo, hi) => {
-                        if let Some(loc) = expr_has_isunknown(arena, *lo).or_else(|| expr_has_isunknown(arena, *hi)) {
-                            return Some(loc);
-                        }
-                    }
-                }
-            }
-            None
-        }
-        ExprKind::Sampled { expr: inner, gate, clock, .. } => expr_has_isunknown(arena, *inner)
-            .or_else(|| gate.and_then(|g| expr_has_isunknown(arena, g)))
-            .or_else(|| clock.and_then(|c| expr_has_isunknown(arena, c))),
-        ExprKind::AssignPattern(entries) => entries.iter().find_map(|(_, ae)| expr_has_isunknown(arena, *ae)),
-        ExprKind::Tagged { value, .. } => value.and_then(|v| expr_has_isunknown(arena, v)),
-        ExprKind::Matches { expr, guard, .. } => {
-            expr_has_isunknown(arena, *expr).or_else(|| guard.and_then(|g| expr_has_isunknown(arena, g)))
-        }
-        ExprKind::Symbol(_) | ExprKind::Local(_) | ExprKind::Const(_) | ExprKind::UnbasedUnsized(_) => None,
-    }
+    arena.find_subexpr(id, |e| matches!(e.kind, ExprKind::SysCall { func: SysFunc::IsUnknown, .. }).then_some(e.loc))
 }
 
 /// Extracts physical bit 0 (`Slice { hi: 0, lo: 0 }`) as a 1-bit unsigned value per IEEE 1800 section 9.4.2.

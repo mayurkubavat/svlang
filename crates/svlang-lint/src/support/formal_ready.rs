@@ -254,11 +254,7 @@ fn cone_touches_any(nl: &Netlist, root: ValueId, targets: &HashSet<ValueId>) -> 
         if targets.contains(&v) {
             return true;
         }
-        match &nl.value(v).kind {
-            ValueKind::Op { args, .. } => stack.extend(args.iter().copied()),
-            ValueKind::Sampled(si) => stack.push(nl.sampled[*si].expr),
-            _ => {}
-        }
+        nl.for_each_value_operand(v, false, |child| stack.push(child));
     }
     false
 }
@@ -341,9 +337,7 @@ fn analyze_resetless_control(
                 }
                 continue;
             }
-            if let ValueKind::Op { args, .. } = &nl.value(v).kind {
-                stack.extend(args.iter().copied());
-            }
+            nl.for_each_value_operand(v, false, |child| stack.push(child));
         }
     }
 }
@@ -745,13 +739,9 @@ fn analyze_assumes_on_netlist(
                         user_state = Some(sname.clone());
                     }
                 }
-                ValueKind::Sampled(si) => {
-                    stack.push(nl.sampled[*si].expr);
+                _ => {
+                    nl.for_each_value_operand(v, false, |child| stack.push(child));
                 }
-                ValueKind::Op { args, .. } => {
-                    stack.extend(args.iter().copied());
-                }
-                _ => {}
             }
         }
         if !has_data_input {
@@ -766,5 +756,96 @@ fn analyze_assumes_on_netlist(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use svlang::netlist::{ClockSpec, Edge, MemId, SampledNode, ValueNode};
+    use svlang::{ExprArena, SampledKind};
+
+    fn empty_netlist() -> Netlist {
+        Netlist {
+            top: "top".into(),
+            files: vec![String::new()],
+            values: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            states: Vec::new(),
+            memories: Vec::new(),
+            sampled: Vec::new(),
+            checks: Vec::new(),
+            undriven: Vec::new(),
+            traces: Vec::new(),
+            tristate_buses: Vec::new(),
+            sva_arena: ExprArena::new(),
+            properties: Vec::new(),
+            prop_expr_values: Vec::new(),
+            prop_expr_values_clocked: Vec::new(),
+            property_enables: Vec::new(),
+            table_words: Vec::new(),
+            property_names: Vec::new(),
+            property_checks: Vec::new(),
+            liveness: Vec::new(),
+            property_liveness: Vec::new(),
+            symbol_values: Vec::new(),
+            branch_muxes: Vec::new(),
+            x_sources: Default::default(),
+            abstractions: Default::default(),
+        }
+    }
+
+    fn push_val(nl: &mut Netlist, kind: ValueKind) -> ValueId {
+        let id = ValueId(nl.values.len() as u32);
+        nl.values.push(ValueNode {
+            id,
+            width: 1,
+            signed: false,
+            four_state: false,
+            kind,
+            name: None,
+            loc: svlang::Loc::default(),
+        });
+        id
+    }
+
+    #[test]
+    fn cone_touches_any_traces_memread_sampled_gate_and_clock_edge() {
+        let mut nl = empty_netlist();
+        let rst = push_val(&mut nl, ValueKind::Input(0));
+        let other = push_val(&mut nl, ValueKind::Input(1));
+        let clk = push_val(&mut nl, ValueKind::Input(2));
+
+        // 1. MemRead.addr -> rst
+        let mem_read = push_val(&mut nl, ValueKind::MemRead { mem: MemId(0), addr: rst });
+        // 2. Sampled.gate -> rst (with expr = other, clock = clk)
+        let sampled_id = ValueId(nl.values.len() as u32);
+        nl.sampled.push(SampledNode {
+            kind: SampledKind::Past,
+            expr: other,
+            depth: 1,
+            clock: Some(ClockSpec::simple(clk, Edge::Posedge)),
+            gate: Some(rst),
+            out: sampled_id,
+            loc: svlang::Loc::default(),
+        });
+        let sampled_v = push_val(&mut nl, ValueKind::Sampled(0));
+        assert_eq!(sampled_v, sampled_id);
+        // 3. ClockEdge.signal -> rst
+        let ce_sig = push_val(&mut nl, ValueKind::ClockEdge(ClockSpec::simple(rst, Edge::Posedge)));
+        // 4. ClockEdge.iff -> rst
+        let ce_iff =
+            push_val(&mut nl, ValueKind::ClockEdge(ClockSpec { signal: clk, edge: Edge::Posedge, iff: Some(rst) }));
+
+        let targets = HashSet::from([rst]);
+        assert!(cone_touches_any(&nl, mem_read, &targets), "MemRead.addr must be traced");
+        assert!(cone_touches_any(&nl, sampled_v, &targets), "Sampled.gate must be traced");
+        assert!(cone_touches_any(&nl, ce_sig, &targets), "ClockEdge.signal must be traced");
+        assert!(cone_touches_any(&nl, ce_iff, &targets), "ClockEdge.iff must be traced");
+
+        // Sampling clock is excluded when include_sampled_clock == false.
+        let clk_only = HashSet::from([clk]);
+        assert!(!cone_touches_any(&nl, sampled_v, &clk_only), "Sampled.clock should not be traced when excluded");
     }
 }

@@ -8,6 +8,7 @@
 //! coercions so downstream passes (netlist lowering, SVA binding) never have to
 //! re-derive width or signedness propagation.
 
+use sv_fxhash::FxSet;
 use sv_syntax::{NodeId, SyntaxKind, Tree};
 
 use crate::elab_ir::{InstanceId, RtlType, SymbolId};
@@ -396,6 +397,82 @@ pub enum ExprKind {
     },
 }
 
+impl ExprKind {
+    /// Invokes `f` on every direct child [`ExprId`] referenced by this expression node in
+    /// deterministic source order.
+    ///
+    /// Leaf variants ([`ExprKind::Symbol`], [`ExprKind::Local`], [`ExprKind::Const`],
+    /// [`ExprKind::UnbasedUnsized`]) invoke `f` zero times.
+    pub fn for_each_child(&self, mut f: impl FnMut(ExprId)) {
+        match self {
+            ExprKind::Symbol(_) | ExprKind::Local(_) | ExprKind::Const(_) | ExprKind::UnbasedUnsized(_) => {}
+            ExprKind::Unary { arg, .. }
+            | ExprKind::Replicate { expr: arg, .. }
+            | ExprKind::Member { base: arg, .. }
+            | ExprKind::PartSelect { base: arg, .. }
+            | ExprKind::Resize { arg, .. }
+            | ExprKind::CastSign { arg, .. }
+            | ExprKind::CastFourState { arg, .. } => f(*arg),
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::BitSelect { base: lhs, index: rhs, .. }
+            | ExprKind::IndexedPartSelect { base: lhs, base_idx: rhs, .. }
+            | ExprKind::ArrayIndex { base: lhs, index: rhs, .. } => {
+                f(*lhs);
+                f(*rhs);
+            }
+            ExprKind::Cond { cond, then_val, else_val } => {
+                f(*cond);
+                f(*then_val);
+                f(*else_val);
+            }
+            ExprKind::Inside { expr, items } => {
+                f(*expr);
+                for item in items {
+                    match item {
+                        InsideItem::Single(e) => f(*e),
+                        InsideItem::Range(lo, hi) => {
+                            f(*lo);
+                            f(*hi);
+                        }
+                    }
+                }
+            }
+            ExprKind::Concat(parts)
+            | ExprKind::SysCall { args: parts, .. }
+            | ExprKind::FuncCall { args: parts, .. } => {
+                for &p in parts {
+                    f(p);
+                }
+            }
+            ExprKind::Sampled { expr, gate, clock, .. } => {
+                f(*expr);
+                if let Some(g) = gate {
+                    f(*g);
+                }
+                if let Some(c) = clock {
+                    f(*c);
+                }
+            }
+            ExprKind::AssignPattern(entries) => {
+                for (_, e) in entries {
+                    f(*e);
+                }
+            }
+            ExprKind::Tagged { value, .. } => {
+                if let Some(v) = value {
+                    f(*v);
+                }
+            }
+            ExprKind::Matches { expr, guard, .. } => {
+                f(*expr);
+                if let Some(g) = guard {
+                    f(*g);
+                }
+            }
+        }
+    }
+}
+
 /// One arena-allocated bound, typed expression node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundExpr {
@@ -455,6 +532,62 @@ impl ExprArena {
     /// Panics if `id` is out of bounds for `self.exprs`.
     pub fn get(&self, id: ExprId) -> &BoundExpr {
         &self.exprs[id.0 as usize]
+    }
+
+    /// Visits `root` and every unique reachable sub-expression once in heap-iterative
+    /// pre-order (`O(|V| + |E|)` even on shared DAGs).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `root` or any reachable child [`ExprId`] is out of bounds for `self.exprs`.
+    pub fn visit_subexprs(&self, root: ExprId, mut f: impl FnMut(&BoundExpr)) {
+        let mut stack = vec![root];
+        let mut visited = FxSet::default();
+        let mut children = Vec::new();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let expr = self.get(id);
+            f(expr);
+            children.clear();
+            expr.kind.for_each_child(|c| children.push(c));
+            stack.extend(children.iter().rev().copied());
+        }
+    }
+
+    /// Searches `root` and its unique reachable sub-expressions in heap-iterative pre-order
+    /// (`O(|V| + |E|)` even on shared DAGs), returning the first `Some(value)` produced by `f`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `root` or any visited child [`ExprId`] is out of bounds for `self.exprs`.
+    pub fn find_subexpr<T>(&self, root: ExprId, mut f: impl FnMut(&BoundExpr) -> Option<T>) -> Option<T> {
+        let mut stack = vec![root];
+        let mut visited = FxSet::default();
+        let mut children = Vec::new();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let expr = self.get(id);
+            if let Some(found) = f(expr) {
+                return Some(found);
+            }
+            children.clear();
+            expr.kind.for_each_child(|c| children.push(c));
+            stack.extend(children.iter().rev().copied());
+        }
+        None
+    }
+
+    /// Returns `true` if `pred` holds for `root` or any reachable sub-expression.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `root` or any visited child [`ExprId`] is out of bounds for `self.exprs`.
+    pub fn any_subexpr(&self, root: ExprId, mut pred: impl FnMut(&BoundExpr) -> bool) -> bool {
+        self.find_subexpr(root, |e| pred(e).then_some(())).is_some()
     }
 
     /// Allocates a [`BoundExpr`] in the arena and returns its [`ExprId`].
@@ -807,5 +940,194 @@ pub(super) fn eval_bit_sysfunc(func: SysFunc, cv: &CVal) -> CVal {
             CVal::bool(ones <= 1)
         }
         _ => CVal::new(32, true, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn u8_ty() -> RtlType {
+        RtlType::Integral { width: 8, signed: false, four_state: false }
+    }
+
+    #[test]
+    fn arena_subexpr_walkers_cover_all_child_bearing_variants() {
+        let mut arena = ExprArena::new();
+        let loc = Loc::default();
+        let ty = u8_ty();
+
+        // Build distinct LocalId leaves so we can verify every child-bearing variant is reached in order.
+        let mut next_local = 0u32;
+        let mut mk_leaf = |a: &mut ExprArena| -> (LocalId, ExprId) {
+            let lid = LocalId(next_local);
+            next_local += 1;
+            let eid = a.alloc(ExprKind::Local(lid), ty.clone(), None, loc);
+            (lid, eid)
+        };
+
+        let (_, l0) = mk_leaf(&mut arena);
+        let (_, l1) = mk_leaf(&mut arena);
+        let (_, l2) = mk_leaf(&mut arena);
+        let (_, l3) = mk_leaf(&mut arena);
+        let (_, l4) = mk_leaf(&mut arena);
+        let (_, l5) = mk_leaf(&mut arena);
+        let (_, l6) = mk_leaf(&mut arena);
+        let (_, l7) = mk_leaf(&mut arena);
+        let (_, l8) = mk_leaf(&mut arena);
+        let (_, l9) = mk_leaf(&mut arena);
+        let (_, l10) = mk_leaf(&mut arena);
+        let (_, l11) = mk_leaf(&mut arena);
+        let (_, l12) = mk_leaf(&mut arena);
+        let (_, l13) = mk_leaf(&mut arena);
+        let (_, l14) = mk_leaf(&mut arena);
+        let (_, l15) = mk_leaf(&mut arena);
+        let (_, l16) = mk_leaf(&mut arena);
+        let (_, l17) = mk_leaf(&mut arena);
+        let (_, l18) = mk_leaf(&mut arena);
+        let (_, l19) = mk_leaf(&mut arena);
+        let (_, l20) = mk_leaf(&mut arena);
+        let (_, l21) = mk_leaf(&mut arena);
+
+        // Leaf kinds that have no children.
+        let sym = arena.alloc(ExprKind::Symbol(SymbolId(0)), ty.clone(), None, loc);
+        let cst = arena.alloc(ExprKind::Const(CVal::new(8, false, 1)), ty.clone(), None, loc);
+        let unbased = arena.alloc(ExprKind::UnbasedUnsized(BitState::One), ty.clone(), None, loc);
+
+        // Single-child variants chained around leaves.
+        let unary = arena.alloc(ExprKind::Unary { op: UnaryOp::BitNot, arg: l0 }, ty.clone(), None, loc);
+        let rep = arena.alloc(ExprKind::Replicate { count: 2, expr: unary }, ty.clone(), None, loc);
+        let mem = arena.alloc(
+            ExprKind::Member { base: rep, field: "f".into(), packed_slice: Some((0, 8)) },
+            ty.clone(),
+            None,
+            loc,
+        );
+        let part = arena.alloc(
+            ExprKind::PartSelect { base: mem, msb: 7, lsb: 0, bounds: (7, 0), elem_width: 1 },
+            ty.clone(),
+            None,
+            loc,
+        );
+        let resize = arena.alloc(ExprKind::Resize { arg: part, width: 8, signed: false }, ty.clone(), None, loc);
+        let cast_s = arena.alloc(ExprKind::CastSign { arg: resize, signed: true }, ty.clone(), None, loc);
+        let cast_4 = arena.alloc(ExprKind::CastFourState { arg: cast_s, four_state: true }, ty.clone(), None, loc);
+
+        // Two-child variants.
+        let bin = arena.alloc(ExprKind::Binary { op: BinaryOp::Add, lhs: l1, rhs: l2 }, ty.clone(), None, loc);
+        let bit_sel = arena.alloc(
+            ExprKind::BitSelect { base: l3, index: l4, bounds: (7, 0), elem_width: 1 },
+            ty.clone(),
+            None,
+            loc,
+        );
+        let idx_part = arena.alloc(
+            ExprKind::IndexedPartSelect {
+                base: l5,
+                base_idx: l6,
+                width: 4,
+                ascending: true,
+                bounds: (7, 0),
+                elem_width: 1,
+            },
+            ty.clone(),
+            None,
+            loc,
+        );
+        let arr_idx = arena.alloc(ExprKind::ArrayIndex { base: l7, index: l8, dim: (0, 3) }, ty.clone(), None, loc);
+
+        // Three-child / variadic / optional-child variants.
+        let cond = arena.alloc(ExprKind::Cond { cond: l9, then_val: l10, else_val: l11 }, ty.clone(), None, loc);
+        let inside = arena.alloc(
+            ExprKind::Inside { expr: l12, items: vec![InsideItem::Single(l13), InsideItem::Range(l14, l15)] },
+            ty.clone(),
+            None,
+            loc,
+        );
+        let syscall =
+            arena.alloc(ExprKind::SysCall { func: SysFunc::IsUnknown, args: vec![l16] }, ty.clone(), None, loc);
+        let sampled = arena.alloc(
+            ExprKind::Sampled {
+                kind: SampledKind::Past,
+                expr: l17,
+                depth: 1,
+                gate: Some(l18),
+                clock: Some(l19),
+                clock_posedge: Some(true),
+            },
+            ty.clone(),
+            None,
+            loc,
+        );
+        let fcall = arena.alloc(
+            ExprKind::FuncCall {
+                callee: (0, NodeId(0)),
+                callee_inst: None,
+                callee_scope_prefix: String::new(),
+                name: "fn_x".into(),
+                args: vec![l20],
+            },
+            ty.clone(),
+            None,
+            loc,
+        );
+        let pat = arena.alloc(ExprKind::AssignPattern(vec![(None, l21)]), ty.clone(), None, loc);
+        let tagged = arena.alloc(
+            ExprKind::Tagged { member: "Some".into(), tag_index: 1, value: Some(pat) },
+            ty.clone(),
+            None,
+            loc,
+        );
+        let matches_e = arena.alloc(
+            ExprKind::Matches { expr: fcall, tagged_member: Some("Some".into()), guard: Some(tagged) },
+            ty.clone(),
+            None,
+            loc,
+        );
+
+        let root = arena.alloc(
+            ExprKind::Concat(vec![
+                sym, cst, unbased, cast_4, bin, bit_sel, idx_part, arr_idx, cond, inside, syscall, sampled, matches_e,
+            ]),
+            ty,
+            None,
+            loc,
+        );
+
+        let mut seen_locals = Vec::new();
+        arena.visit_subexprs(root, |e| {
+            if let ExprKind::Local(lid) = e.kind {
+                seen_locals.push(lid.0);
+            }
+        });
+        assert_eq!(seen_locals, (0..=21).collect::<Vec<u32>>());
+
+        let found_sys = arena.find_subexpr(root, |e| {
+            matches!(e.kind, ExprKind::SysCall { func: SysFunc::IsUnknown, .. }).then_some(e.id)
+        });
+        assert_eq!(found_sys, Some(syscall));
+
+        assert!(arena.any_subexpr(root, |e| matches!(e.kind, ExprKind::Local(LocalId(19)))));
+        assert!(!arena.any_subexpr(root, |e| matches!(e.kind, ExprKind::Local(LocalId(99)))));
+    }
+
+    #[test]
+    fn shared_dag_traversal_visits_each_node_once() {
+        let mut arena = ExprArena::new();
+        let loc = Loc::default();
+        let ty = u8_ty();
+
+        // 40-level diamond DAG has 2^40 paths but only 41 unique nodes.
+        let leaf = arena.alloc(ExprKind::Local(LocalId(7)), ty.clone(), None, loc);
+        let mut cur = leaf;
+        for _ in 0..40 {
+            cur = arena.alloc(ExprKind::Binary { op: BinaryOp::Add, lhs: cur, rhs: cur }, ty.clone(), None, loc);
+        }
+
+        let mut count = 0usize;
+        arena.visit_subexprs(cur, |_| count += 1);
+        assert_eq!(count, 41);
+        assert!(arena.any_subexpr(cur, |e| matches!(e.kind, ExprKind::Local(LocalId(7)))));
+        assert!(!arena.any_subexpr(cur, |e| matches!(e.kind, ExprKind::Local(LocalId(99)))));
     }
 }

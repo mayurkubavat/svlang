@@ -15,6 +15,7 @@ esac
 step() { echo "== $*"; "$@"; }
 
 step python3 tools/codegen/gen_guidelines.py --check
+step python3 tools/gates/file_size_ratchet.py
 step cargo fmt --all --check
 step cargo clippy --all-targets --locked -- -D warnings
 step env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked

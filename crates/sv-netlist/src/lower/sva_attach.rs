@@ -3,8 +3,8 @@
 
 use sv_semantic::fx::{FxMap, FxSet};
 use sv_semantic::{
-    BoundProperty, CVal, ElaboratedDesign, ExprArena, ExprId, ExprKind, InsideItem, InstanceId, Loc, LocalId, PropExpr,
-    RtlType, SeqExpr, SvaBinder, SvaClock, SvaEdge, SymbolId, SymbolKind,
+    BoundProperty, CVal, ElaboratedDesign, ExprArena, ExprId, ExprKind, InstanceId, Loc, LocalId, PropExpr, RtlType,
+    SeqExpr, SvaBinder, SvaClock, SvaEdge, SymbolId, SymbolKind,
 };
 use sv_syntax::{NodeId, Tree};
 
@@ -185,43 +185,7 @@ fn lower_sva_case_cond_2state<I: FuncInliner>(
 /// Returns `true` if `id` contains any sampled-value system call (`$past`, `$rose`, `$fell`,
 /// `$stable`, `$changed`, `$sampled`) whose sampling clock may depend on enclosing clock flow.
 fn expr_has_sampled_call(arena: &ExprArena, id: ExprId) -> bool {
-    match &arena.get(id).kind {
-        ExprKind::Sampled { .. } => true,
-        ExprKind::SysCall { args, .. } | ExprKind::FuncCall { args, .. } | ExprKind::Concat(args) => {
-            args.iter().any(|&a| expr_has_sampled_call(arena, a))
-        }
-        ExprKind::Unary { arg, .. }
-        | ExprKind::Replicate { expr: arg, .. }
-        | ExprKind::Member { base: arg, .. }
-        | ExprKind::PartSelect { base: arg, .. }
-        | ExprKind::Resize { arg, .. }
-        | ExprKind::CastSign { arg, .. }
-        | ExprKind::CastFourState { arg, .. } => expr_has_sampled_call(arena, *arg),
-        ExprKind::Binary { lhs, rhs, .. }
-        | ExprKind::BitSelect { base: lhs, index: rhs, .. }
-        | ExprKind::IndexedPartSelect { base: lhs, base_idx: rhs, .. }
-        | ExprKind::ArrayIndex { base: lhs, index: rhs, .. } => {
-            expr_has_sampled_call(arena, *lhs) || expr_has_sampled_call(arena, *rhs)
-        }
-        ExprKind::Cond { cond, then_val, else_val } => {
-            expr_has_sampled_call(arena, *cond)
-                || expr_has_sampled_call(arena, *then_val)
-                || expr_has_sampled_call(arena, *else_val)
-        }
-        ExprKind::Inside { expr: target, items } => {
-            expr_has_sampled_call(arena, *target)
-                || items.iter().any(|item| match item {
-                    InsideItem::Single(ie) => expr_has_sampled_call(arena, *ie),
-                    InsideItem::Range(lo, hi) => expr_has_sampled_call(arena, *lo) || expr_has_sampled_call(arena, *hi),
-                })
-        }
-        ExprKind::AssignPattern(entries) => entries.iter().any(|(_, ae)| expr_has_sampled_call(arena, *ae)),
-        ExprKind::Tagged { value, .. } => value.is_some_and(|v| expr_has_sampled_call(arena, v)),
-        ExprKind::Matches { expr, guard, .. } => {
-            expr_has_sampled_call(arena, *expr) || guard.is_some_and(|g| expr_has_sampled_call(arena, g))
-        }
-        ExprKind::Symbol(_) | ExprKind::Local(_) | ExprKind::Const(_) | ExprKind::UnbasedUnsized(_) => false,
-    }
+    arena.any_subexpr(id, |e| matches!(e.kind, ExprKind::Sampled { .. }))
 }
 
 #[allow(clippy::too_many_arguments)]

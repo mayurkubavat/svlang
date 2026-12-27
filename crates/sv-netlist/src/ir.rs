@@ -1115,4 +1115,46 @@ impl Netlist {
     pub fn x_source_manifest(&self) -> &XSourceManifest {
         &self.x_sources
     }
+
+    /// Invokes `f` on every direct [`ValueId`] operand referenced by [`Self::value`]`(id)`.
+    ///
+    /// Leaf and state-boundary variants ([`ValueKind::Input`], [`ValueKind::Const`],
+    /// [`ValueKind::StateOut`], [`ValueKind::Undriven`]) yield no operands.
+    /// [`ValueKind::Op`] yields every argument in order, [`ValueKind::MemRead`] yields its
+    /// `addr`, [`ValueKind::ClockEdge`] yields `signal` and optional `iff`, and
+    /// [`ValueKind::Sampled`] yields `expr`, optional `gate`, and—when `include_sampled_clock`
+    /// is `true`—its sampling clock `signal` and optional `iff`.
+    pub fn for_each_value_operand(&self, id: ValueId, include_sampled_clock: bool, mut f: impl FnMut(ValueId)) {
+        match &self.value(id).kind {
+            ValueKind::Input(_) | ValueKind::Const(_) | ValueKind::StateOut(_) | ValueKind::Undriven(_) => {}
+            ValueKind::Op { args, .. } => {
+                for &a in args {
+                    f(a);
+                }
+            }
+            ValueKind::MemRead { addr, .. } => f(*addr),
+            ValueKind::Sampled(si) => {
+                if let Some(sn) = self.sampled.get(*si) {
+                    f(sn.expr);
+                    if let Some(gate) = sn.gate {
+                        f(gate);
+                    }
+                    if include_sampled_clock {
+                        if let Some(clk) = sn.clock {
+                            f(clk.signal);
+                            if let Some(iff) = clk.iff {
+                                f(iff);
+                            }
+                        }
+                    }
+                }
+            }
+            ValueKind::ClockEdge(clk) => {
+                f(clk.signal);
+                if let Some(iff) = clk.iff {
+                    f(iff);
+                }
+            }
+        }
+    }
 }

@@ -815,74 +815,11 @@ impl<'a> SvaBinder<'a> {
     }
 
     fn collect_expr_locals(&self, eid: ExprId, out: &mut Vec<LocalId>) {
-        let e = self.arena.get(eid);
-        match &e.kind {
-            ExprKind::Local(lid) => out.push(*lid),
-            ExprKind::Unary { arg, .. }
-            | ExprKind::Replicate { expr: arg, .. }
-            | ExprKind::Member { base: arg, .. }
-            | ExprKind::PartSelect { base: arg, .. }
-            | ExprKind::Resize { arg, .. }
-            | ExprKind::CastSign { arg, .. }
-            | ExprKind::CastFourState { arg, .. } => self.collect_expr_locals(*arg, out),
-            ExprKind::Binary { lhs, rhs, .. }
-            | ExprKind::BitSelect { base: lhs, index: rhs, .. }
-            | ExprKind::IndexedPartSelect { base: lhs, base_idx: rhs, .. }
-            | ExprKind::ArrayIndex { base: lhs, index: rhs, .. } => {
-                self.collect_expr_locals(*lhs, out);
-                self.collect_expr_locals(*rhs, out);
+        self.arena.visit_subexprs(eid, |e| {
+            if let ExprKind::Local(lid) = e.kind {
+                out.push(lid);
             }
-            ExprKind::Cond { cond, then_val, else_val } => {
-                self.collect_expr_locals(*cond, out);
-                self.collect_expr_locals(*then_val, out);
-                self.collect_expr_locals(*else_val, out);
-            }
-            ExprKind::Concat(parts)
-            | ExprKind::SysCall { args: parts, .. }
-            | ExprKind::FuncCall { args: parts, .. } => {
-                for &p in parts {
-                    self.collect_expr_locals(p, out);
-                }
-            }
-            ExprKind::Inside { expr, items } => {
-                self.collect_expr_locals(*expr, out);
-                for it in items {
-                    match it {
-                        crate::expr::InsideItem::Single(x) => self.collect_expr_locals(*x, out),
-                        crate::expr::InsideItem::Range(l, h) => {
-                            self.collect_expr_locals(*l, out);
-                            self.collect_expr_locals(*h, out);
-                        }
-                    }
-                }
-            }
-            ExprKind::Sampled { expr, gate, clock, .. } => {
-                self.collect_expr_locals(*expr, out);
-                if let Some(g) = gate {
-                    self.collect_expr_locals(*g, out);
-                }
-                if let Some(c) = clock {
-                    self.collect_expr_locals(*c, out);
-                }
-            }
-            ExprKind::AssignPattern(entries) => {
-                for (_, x) in entries {
-                    self.collect_expr_locals(*x, out);
-                }
-            }
-            ExprKind::Tagged { value, .. } => {
-                if let Some(v) = value {
-                    self.collect_expr_locals(*v, out);
-                }
-            }
-            ExprKind::Matches { expr, guard, .. } => {
-                self.collect_expr_locals(*expr, out);
-                if let Some(g) = guard {
-                    self.collect_expr_locals(*g, out);
-                }
-            }
-            ExprKind::Const(_) | ExprKind::Symbol(_) | ExprKind::UnbasedUnsized(_) => {}
-        }
+        });
     }
 
     fn check_expr_locals_assigned(
