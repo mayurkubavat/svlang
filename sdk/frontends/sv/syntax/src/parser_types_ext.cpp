@@ -347,6 +347,12 @@ Result<TypedefDecl> Parser::ParseSingleTypedef() {
     Advance();
     return TypedefDecl{.type = DataType{}, .name = std::move(fname), .loc = kw.loc};
   }
+  // IEEE 1800 §6.18 unqualified forward typedef (`typedef type_identifier;`).
+  if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kSemicolon)) {
+    std::string fname = Advance().text;
+    Advance();
+    return TypedefDecl{.type = DataType{}, .name = std::move(fname), .loc = kw.loc};
+  }
   SV_ASSIGN_OR_RETURN(DataType dt, ParseDataType());
   SV_ASSIGN_OR_RETURN(std::string name, ExpectIdent("typedef name"));
   TypedefDecl td;

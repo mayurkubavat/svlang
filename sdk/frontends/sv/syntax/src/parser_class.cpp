@@ -706,7 +706,7 @@ Result<ClassDecl> Parser::ParseClassDecl() {
   return IsNamedTypeBeforeIdent();
 }
 
-[[nodiscard]] bool Parser::LooksLikeModuleInst() const noexcept {
+[[nodiscard]] bool Parser::LooksLikeModuleInst(bool allow_unnamed) const noexcept {
   if (!Peek(0).Is(TokenKind::kIdent)) {
     return false;
   }
@@ -722,6 +722,9 @@ Result<ClassDecl> Parser::ParseClassDecl() {
         --depth;
       ++i;
     }
+  }
+  if (allow_unnamed && Peek(i).Is(TokenKind::kLParen)) {
+    return true;
   }
   // Must have instance name.
   if (!Peek(i).Is(TokenKind::kIdent)) {

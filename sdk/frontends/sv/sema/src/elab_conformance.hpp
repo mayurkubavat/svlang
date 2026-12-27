@@ -45,7 +45,8 @@ using EmitConformanceWarningFn =
 [[nodiscard]] Status ValidateUnitConformanceSemantics(
     const syntax::CompilationUnit& unit,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, const ElabScopeEnv& unit_scope,
-    const EmitConformanceErrorFn& emit_error, const EmitConformanceCodedErrorFn& emit_coded = {});
+    const EmitConformanceErrorFn& emit_error, const EmitConformanceCodedErrorFn& emit_coded = {},
+    bool vcs_compat = false);
 
 /// Validates IEEE 1800-2023 elaborated-instance semantic rules:
 /// - §22.8 `` `default_nettype none `` implicit net rejection (`E3018`)

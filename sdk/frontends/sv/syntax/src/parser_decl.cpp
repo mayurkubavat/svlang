@@ -108,6 +108,12 @@ Status Parser::ParseTypedefDecl(std::vector<ModuleItem>& items) {
     Advance();
     return OkStatus();
   }
+  // IEEE 1800 §6.18 unqualified forward typedef (`typedef type_identifier;`).
+  if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kSemicolon)) {
+    Advance();
+    Advance();
+    return OkStatus();
+  }
   SV_ASSIGN_OR_RETURN(DataType dt, ParseDataType());
   SV_ASSIGN_OR_RETURN(std::string name, ExpectIdent("typedef name"));
   TypedefDecl td;
@@ -479,10 +485,16 @@ Status Parser::ParseModuleInstDecl(std::vector<ModuleItem>& items) {
     inst.loc = loc;
     // Copy parameter overrides for each comma-separated instance.
     // (For the common single-instance case we move directly.)
-    SV_ASSIGN_OR_RETURN(inst.inst_name, ExpectIdent("instance name"));
-    if (Check(TokenKind::kLBracket)) {
-      SV_ASSIGN_OR_RETURN(RangeDim r, ParseSingleDim());
-      inst.array_range = std::move(r);
+    if (Check(TokenKind::kLParen)) {
+      // IEEE 1800 §29.5 unnamed UDP instantiation: `my_udp (z, a, b);` / `my_udp (z1, a1), (z2,
+      // a2);`.
+      inst.inst_name = sv::Format("__udp_anon_{}", pos_);
+    } else {
+      SV_ASSIGN_OR_RETURN(inst.inst_name, ExpectIdent("instance name"));
+      if (Check(TokenKind::kLBracket)) {
+        SV_ASSIGN_OR_RETURN(RangeDim r, ParseSingleDim());
+        inst.array_range = std::move(r);
+      }
     }
     SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
     if (!Check(TokenKind::kRParen)) {

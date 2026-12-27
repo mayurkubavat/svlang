@@ -963,7 +963,11 @@ struct ElaborateOptions {
   /// Max hierarchy depth.
   uint32_t max_hierarchy_depth = 64;
   /// Max generate iters.
-  uint32_t max_generate_iters = 4096;
+  uint32_t max_generate_iters = 65536;
+  /// Maximum statement steps executed per constant function evaluation.
+  uint32_t max_const_func_steps = 1048576;
+  /// Relax strict IEEE checks for legacy syntax compatibility mode.
+  bool vcs_compat = false;
   bool allow_no_modules = false;  ///< Permit module-less $unit (package/class/directive check).
   const SourceManager* sources = nullptr;  ///< Optional source table for span/macro enrichment.
   DiagnosticBag* diagnostics = nullptr;    ///< Optional multi-diagnostic collector.

@@ -494,7 +494,7 @@ Status ValidateTaggedAndStream(const CompilationUnit& unit, const DesignIndex& i
 Status ValidateUnitConformanceSemantics(
     const CompilationUnit& unit, const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
     const ElabScopeEnv& unit_scope, const EmitConformanceErrorFn& emit_error,
-    const EmitConformanceCodedErrorFn& emit_coded) {
+    const EmitConformanceCodedErrorFn& emit_coded, bool vcs_compat) {
   const EmitConformanceCodedErrorFn coded_fn =
       emit_coded ? emit_coded
                  : EmitConformanceCodedErrorFn(
@@ -541,7 +541,9 @@ Status ValidateUnitConformanceSemantics(
   SV_RETURN_IF_ERROR(ValidateClauses14_17_24(unit, pkg_envs, unit_scope, emit_error));
 
   // 5. IEEE 1800-2023 §6.21 implicit-static procedural variable initializer restriction.
-  SV_RETURN_IF_ERROR(ValidateImplicitStaticUnit(unit, emit_error));
+  if (!vcs_compat) {
+    SV_RETURN_IF_ERROR(ValidateImplicitStaticUnit(unit, emit_error));
+  }
 
   return OkStatus();
 }

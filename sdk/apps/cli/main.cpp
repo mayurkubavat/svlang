@@ -3,11 +3,13 @@
 ///
 /// Invariant: maps `sv::ErrorCode` deterministically to semantic CLI exit codes `0..5`.
 
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -44,8 +46,12 @@ void PrintUsage() {
       "  -I <dir>               Add include directory\n"
       "  -D NAME[=VAL]          Define preprocessor macro\n"
       "  -G NAME=VAL            Override top-level parameter\n"
-      "  --top <mod>            Top module name\n"
-      "  --allow-no-modules     Permit package/class-only compilation units\n"
+      "  --top <mod>               Top module name\n"
+      "  --allow-no-modules        Permit package/class-only compilation units\n"
+      "  --max-generate-iters <N>  Maximum iterations per generate-for loop (default 65536)\n"
+      "  --max-const-func-steps <N> Maximum statement steps per constant function (default "
+      "1048576)\n"
+      "  -vcs-compat, --vcs-compat Enable legacy syntax compatibility mode\n"
       "  --netlist              Lower to word-level RTL netlist and dump (for `check`)\n"
       "  --blast-memories <N>   Blast memories with depth <= N to flip-flops\n"
       "  --allow-four-state-ops Allow 4-state equality ops in netlist lowering\n"
@@ -194,6 +200,51 @@ int main(int argc, char** argv) {
       elab_opts.top_module = argv[++i];
     } else if (arg == "--allow-no-modules") {
       elab_opts.allow_no_modules = true;
+    } else if (arg == "--max-generate-iters" || arg.starts_with("--max-generate-iters=")) {
+      std::string_view val_sv;
+      if (arg == "--max-generate-iters") {
+        if (i + 1 >= argc) {
+          std::fprintf(stderr, "error: --max-generate-iters requires a positive integer value\n");
+          return static_cast<int>(sv::ExitCode::kUsage);
+        }
+        val_sv = argv[++i];
+      } else {
+        val_sv = arg.substr(21);
+      }
+      uint64_t parsed = 0;
+      const auto [ptr, ec] = std::from_chars(val_sv.data(), val_sv.data() + val_sv.size(), parsed);
+      if (val_sv.empty() || ec != std::errc{} || ptr != val_sv.data() + val_sv.size() ||
+          parsed == 0u || parsed > std::numeric_limits<uint32_t>::max()) {
+        std::fprintf(stderr, "error: invalid --max-generate-iters value '%.*s' (expected 1..%u)\n",
+                     static_cast<int>(val_sv.size()), val_sv.data(),
+                     std::numeric_limits<uint32_t>::max());
+        return static_cast<int>(sv::ExitCode::kUsage);
+      }
+      elab_opts.max_generate_iters = static_cast<uint32_t>(parsed);
+    } else if (arg == "--max-const-func-steps" || arg.starts_with("--max-const-func-steps=")) {
+      std::string_view val_sv;
+      if (arg == "--max-const-func-steps") {
+        if (i + 1 >= argc) {
+          std::fprintf(stderr, "error: --max-const-func-steps requires a positive integer value\n");
+          return static_cast<int>(sv::ExitCode::kUsage);
+        }
+        val_sv = argv[++i];
+      } else {
+        val_sv = arg.substr(23);
+      }
+      uint64_t parsed = 0;
+      const auto [ptr, ec] = std::from_chars(val_sv.data(), val_sv.data() + val_sv.size(), parsed);
+      if (val_sv.empty() || ec != std::errc{} || ptr != val_sv.data() + val_sv.size() ||
+          parsed == 0u || parsed > std::numeric_limits<uint32_t>::max()) {
+        std::fprintf(
+            stderr, "error: invalid --max-const-func-steps value '%.*s' (expected 1..%u)\n",
+            static_cast<int>(val_sv.size()), val_sv.data(), std::numeric_limits<uint32_t>::max());
+        return static_cast<int>(sv::ExitCode::kUsage);
+      }
+      elab_opts.max_const_func_steps = static_cast<uint32_t>(parsed);
+    } else if (arg == "-vcs-compat" || arg == "--vcs-compat") {
+      pp_opts.vcs_compat_ops = true;
+      elab_opts.vcs_compat = true;
     } else if (arg == "--netlist") {
       do_netlist = true;
     } else if (arg == "--blast-memories" && i + 1 < argc) {

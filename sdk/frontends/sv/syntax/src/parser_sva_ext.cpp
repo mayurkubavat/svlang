@@ -795,7 +795,11 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropImpl() {
 
   // Handle parenthesized property expression `(always p)`, `(req |-> ack)`, `(a s_until b)`, etc.
   if (Check(TokenKind::kLParen)) {
-    if (IsSvaPropStartKw(Peek(1))) {
+    size_t lp = 1;
+    while (pos_ + lp < tokens_.size() && Peek(lp).Is(TokenKind::kLParen)) {
+      ++lp;
+    }
+    if (IsSvaPropStartKw(Peek(lp))) {
       Advance();  // '('
       SV_ASSIGN_OR_RETURN(SvaPropExprPtr inner, ParseSvaPropExpr());
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));

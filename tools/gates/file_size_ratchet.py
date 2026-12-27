@@ -14,7 +14,7 @@ from pathlib import Path
 
 NEW_FILE_CAP = 1500
 
-# Remaining legacy Rust source files >= 1,500 LOC with their exact non-increasing ceilings.
+# Legacy Rust source files >= 1,500 LOC with their exact non-increasing ceilings.
 GRANDFATHERED_MAX_LOC: dict[str, int] = {
     "crates/sv-checks/src/checks.rs": 3300,
     "crates/sv-expr/src/expr/mod.rs": 3135,
@@ -36,10 +36,12 @@ GRANDFATHERED_MAX_LOC: dict[str, int] = {
 
 
 def count_loc(path: Path) -> int:
+    """Return the line count of a UTF-8 source file."""
     return len(path.read_text(encoding="utf-8").splitlines())
 
 
 def main() -> int:
+    """Validate all Rust source files against the non-increasing LOC ratchet."""
     repo_root = Path(__file__).resolve().parents[2]
     scanned: dict[str, int] = {}
     for path in sorted(repo_root.glob("crates/*/src/**/*.rs")):
@@ -53,18 +55,19 @@ def main() -> int:
             cap = GRANDFATHERED_MAX_LOC[rel]
             if loc > cap:
                 errors.append(
-                    f"FAIL {rel}: {loc} LOC exceeds grandfathered ceiling {cap} LOC (+{loc - cap}); "
-                    f"decompose instead of raising the cap"
+                    f"FAIL {rel}: {loc} LOC exceeds grandfathered ceiling "
+                    f"{cap} LOC (+{loc - cap}); decompose instead of raising the cap"
                 )
             elif loc < NEW_FILE_CAP:
                 errors.append(
                     f"RATCHET {rel}: dropped to {loc} LOC (< {NEW_FILE_CAP}); "
-                    f"remove it from GRANDFATHERED_MAX_LOC in tools/gates/file_size_ratchet.py"
+                    "remove it from GRANDFATHERED_MAX_LOC in "
+                    "tools/gates/file_size_ratchet.py"
                 )
         elif loc >= NEW_FILE_CAP:
             errors.append(
-                f"FAIL {rel}: {loc} LOC reaches/exceeds new-file cap (< {NEW_FILE_CAP} LOC); "
-                f"split into focused submodules"
+                f"FAIL {rel}: {loc} LOC reaches/exceeds new-file cap "
+                f"(< {NEW_FILE_CAP} LOC); split into focused submodules"
             )
 
     for rel in sorted(GRANDFATHERED_MAX_LOC):

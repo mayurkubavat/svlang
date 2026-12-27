@@ -859,15 +859,45 @@ Status Parser::ParseForeachHeader(ExprPtr& array_expr, std::vector<std::string>&
   } else if (Match(TokenKind::kKwSuper)) {
     array_expr = MakeExpr(SuperExpr{}, arr_start);
   } else {
-    SV_ASSIGN_OR_RETURN(std::string arr_name, ExpectIdent("foreach array"));
-    std::string pkg_scope;
-    if (Match(TokenKind::kDoubleColon)) {
-      pkg_scope = std::move(arr_name);
-      SV_ASSIGN_OR_RETURN(arr_name, ExpectIdent("foreach scoped array"));
+    SV_ASSIGN_OR_RETURN(std::string cur_name, ExpectIdent("foreach array"));
+    auto param_args_followed_by_scope = [&]() -> bool {
+      if (!Check(TokenKind::kHash) || !Peek(1).Is(TokenKind::kLParen)) {
+        return false;
+      }
+      size_t look = 2;
+      int depth = 1;
+      while (pos_ + look < tokens_.size() && depth > 0) {
+        if (Peek(look).Is(TokenKind::kLParen)) {
+          ++depth;
+        } else if (Peek(look).Is(TokenKind::kRParen)) {
+          --depth;
+        }
+        ++look;
+      }
+      return depth == 0 && Peek(look).Is(TokenKind::kDoubleColon);
+    };
+
+    std::vector<ScopeSegment> chain;
+    while (true) {
+      std::vector<ClassParamArg> seg_args;
+      if (param_args_followed_by_scope()) {
+        Advance();  // '#'
+        SV_RETURN_IF_ERROR(ParseClassParamArgs(seg_args));
+      }
+      if (!Match(TokenKind::kDoubleColon)) {
+        break;
+      }
+      chain.push_back(ScopeSegment{.name = std::move(cur_name), .param_args = std::move(seg_args)});
+      SV_ASSIGN_OR_RETURN(cur_name, ExpectIdent("foreach scoped array"));
     }
-    array_expr = MakeExpr(IdentExpr{.package_scope = CompactString(std::move(pkg_scope)),
-                                    .name = std::move(arr_name)},
-                          arr_start);
+
+    IdentExpr id;
+    id.name = std::move(cur_name);
+    if (chain.size() == 1u && chain[0].param_args.empty()) {
+      id.package_scope = chain[0].name;
+    }
+    id.scope_chain = std::move(chain);
+    array_expr = MakeExpr(std::move(id), arr_start);
   }
   while (true) {
     if (Match(TokenKind::kDot)) {

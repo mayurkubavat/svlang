@@ -774,9 +774,10 @@ Status Parser::ParseParamPortList(std::vector<ParamDecl>& out) {
           last_restriction = TypeParamRestriction::kClass;
         }
       }
-    } else if (last_is_type && (IsBuiltinTypeStart(Peek().kind) || Check(TokenKind::kLBracket))) {
+    } else if (last_is_type && (IsDataTypeAheadForParam() || Check(TokenKind::kLBracket))) {
       last_is_type = false;
       last_restriction = TypeParamRestriction::kNone;
+      last_type = DataType{};
     }
 
     if (last_is_type) {
@@ -1271,9 +1272,9 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
     return ParseBindDecl(items);
   }
 
-  // Disambiguate module/interface instantiation vs named-type variable declaration.
+  // Disambiguate module/interface/UDP instantiation vs named-type variable declaration.
   if (t.Is(TokenKind::kIdent)) {
-    if (LooksLikeModuleInst()) {
+    if (LooksLikeModuleInst(/*allow_unnamed=*/true)) {
       return ParseModuleInstDecl(items);
     }
     return ParseVarDeclListInto(items);

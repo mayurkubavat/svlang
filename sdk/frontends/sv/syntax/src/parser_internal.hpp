@@ -383,7 +383,7 @@ class Parser {
   [[nodiscard]] bool IsNamedTypeBeforeIdent() const noexcept;
   [[nodiscard]] bool IsDataTypeAheadForParam() const noexcept;
   [[nodiscard]] bool LooksLikeLocalVarDecl() const noexcept;
-  [[nodiscard]] bool LooksLikeModuleInst() const noexcept;
+  [[nodiscard]] bool LooksLikeModuleInst(bool allow_unnamed = false) const noexcept;
   Status ParseClassParamArgs(CompactVector<ClassParamArg>& out);
   Status ParseClassParamArgs(std::vector<ClassParamArg>& out);
   Status SkipBalancedParens();

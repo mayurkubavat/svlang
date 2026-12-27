@@ -27,7 +27,7 @@ using sv::syntax::NetKind;
 namespace {
 
 constexpr uint32_t kMaxConstFuncDepth = 32;
-constexpr uint32_t kMaxConstFuncSteps = 4096;
+constexpr uint32_t kDefaultMaxConstFuncSteps = 1048576;
 
 /// IEEE 1800-2023 §6.12.2 real-to-integral rounding (nearest integer, halfway away from zero),
 /// guarded against NaN, Inf, and int64 overflow.
@@ -407,6 +407,7 @@ struct ConstExecState {
   const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs;
   uint32_t depth = 0;
   uint32_t steps = 0;
+  uint32_t max_steps = kDefaultMaxConstFuncSteps;
   FlowKind flow = FlowKind::kNormal;
   std::optional<ResolvedType> ret_type;
   std::optional<AggregateConstValue> ret_val;
@@ -719,10 +720,11 @@ Status ExecConstStmt(const Stmt& stmt, ConstExecState& st) {
   if (st.flow != FlowKind::kNormal) {
     return OkStatus();
   }
-  if (++st.steps > kMaxConstFuncSteps) {
+  if (st.steps >= st.max_steps) {
     return std::unexpected(
         Error::Make(ErrorCode::kElaboration, "constant function exceeded step limit", stmt.loc));
   }
+  ++st.steps;
   return std::visit(
       [&](const auto& node) -> Status {
         using T = std::decay_t<decltype(node)>;
@@ -1196,7 +1198,12 @@ Result<AggregateConstValue> EvalElabConstFuncCallAggregate(
         sv::Format("unsupported function call '{}' in constant expression", callee_id.name), loc));
   }
   const SubprogramDecl& fn = *fn_ptr;
-  ConstExecState st{.env = ElabScopeEnv(lookup), .pkg_envs = pkg_envs, .depth = depth + 1};
+  const uint32_t max_steps = env.FindMaxConstFuncSteps();
+  ConstExecState st{.env = ElabScopeEnv(lookup),
+                    .pkg_envs = pkg_envs,
+                    .depth = depth + 1,
+                    .max_steps = max_steps};
+  st.env.max_const_func_steps = max_steps;
 
   // Bind formal parameters (positional, named, or default; scalar or aggregate).
   for (size_t i = 0; i < fn.args.size(); ++i) {

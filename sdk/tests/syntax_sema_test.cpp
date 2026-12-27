@@ -3522,6 +3522,504 @@ endmodule
   expect_param("CHECK_T9_8", 0xEEu);
 }
 
+void TestMultilineDefineParamsCompatAndStrict() {
+  const std::string multiline_src =
+      "`define ADD_PAIR(\n"
+      "  a = 1, // first formal default\r\n"
+      "  b = (2 + // multiline default expression\n"
+      "       3)\n"
+      ") ((a) + (b))\n"
+      "module m_define_compat;\n"
+      "  localparam int X = `ADD_PAIR();\n"
+      "  localparam int Y = `ADD_PAIR(10, 20);\n"
+      "endmodule\n";
+
+  // Legacy syntax compatibility mode accepts unescaped newlines and `//` comments in formal
+  // parameter lists and default values.
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    sv::syntax::PreprocessOptions pp_opts;
+    pp_opts.vcs_compat_ops = true;
+    auto unit = sv::syntax::ParseSourceString(sm, "multiline_def_compat.sv", multiline_src, pp_opts,
+                                              {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      EXPECT_TRUE(unit->modules.size() == 1u);
+    }
+  }
+
+  // Default strict mode rejects unescaped newlines inside `` `define `` formal parameter lists
+  // with `kPpDirectiveSyntax` (E1506).
+  {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto unit =
+        sv::syntax::ParseSourceString(sm, "multiline_def_strict.sv", multiline_src, {}, {}, &diags);
+    EXPECT_TRUE(!unit.has_value() || diags.HasErrors());
+    bool saw_pp_syntax = false;
+    for (const auto& d : diags.Diagnostics()) {
+      if (d.code == sv::DiagnosticCode::kPpDirectiveSyntax) {
+        saw_pp_syntax = true;
+      }
+    }
+    EXPECT_TRUE(saw_pp_syntax);
+  }
+
+  // Unterminated multiline formal parameter list in legacy syntax compatibility mode must diagnose
+  // `kPpDirectiveSyntax` cleanly without looping.
+  {
+    const std::string bad_unterm =
+        "`define UNTERM_MACRO(\n"
+        "  a = 1,\n"
+        "  b = (2 + 3\n"
+        "module m_never;\n"
+        "endmodule\n";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    sv::syntax::PreprocessOptions pp_opts;
+    pp_opts.vcs_compat_ops = true;
+    auto unit = sv::syntax::ParseSourceString(sm, "multiline_def_unterm.sv", bad_unterm, pp_opts,
+                                              {}, &diags);
+    EXPECT_TRUE(!unit.has_value() || diags.HasErrors());
+    bool saw_pp_syntax = false;
+    for (const auto& d : diags.Diagnostics()) {
+      if (d.code == sv::DiagnosticCode::kPpDirectiveSyntax) {
+        saw_pp_syntax = true;
+      }
+    }
+    EXPECT_TRUE(saw_pp_syntax);
+  }
+}
+
+void TestColonCommentVsColonSlashLexing() {
+  // `default://comment` must lex as `default` + `:` + comment, never `:/`.
+  {
+    sv::syntax::SourceManager sm;
+    const uint32_t fid = sm.AddBuffer("colon_line.sv", "default://comment\n");
+    auto toks = sv::syntax::LexBuffer(sm, fid);
+    EXPECT_TRUE(toks.has_value());
+    if (toks.has_value()) {
+      EXPECT_TRUE(toks->size() == 3u);
+      EXPECT_TRUE((*toks)[0].kind == sv::syntax::TokenKind::kKwDefault);
+      EXPECT_TRUE((*toks)[1].kind == sv::syntax::TokenKind::kColon);
+      EXPECT_TRUE((*toks)[2].kind == sv::syntax::TokenKind::kEof);
+    }
+  }
+
+  // `default:/*comment*/` must lex as `default` + `:` + block comment, never `:/`.
+  {
+    sv::syntax::SourceManager sm;
+    const uint32_t fid = sm.AddBuffer("colon_block.sv", "default:/*comment*/");
+    auto toks = sv::syntax::LexBuffer(sm, fid);
+    EXPECT_TRUE(toks.has_value());
+    if (toks.has_value()) {
+      EXPECT_TRUE(toks->size() == 3u);
+      EXPECT_TRUE((*toks)[0].kind == sv::syntax::TokenKind::kKwDefault);
+      EXPECT_TRUE((*toks)[1].kind == sv::syntax::TokenKind::kColon);
+      EXPECT_TRUE((*toks)[2].kind == sv::syntax::TokenKind::kEof);
+    }
+  }
+
+  // `dist { 1 :/ 2 }` must still lex `:/` as `kColonSlash`.
+  {
+    sv::syntax::SourceManager sm;
+    const uint32_t fid = sm.AddBuffer("colon_dist.sv", "dist { 1 :/ 2 }");
+    auto toks = sv::syntax::LexBuffer(sm, fid);
+    EXPECT_TRUE(toks.has_value());
+    if (toks.has_value()) {
+      bool saw_colon_slash = false;
+      for (const auto& t : *toks) {
+        if (t.kind == sv::syntax::TokenKind::kColonSlash) {
+          saw_colon_slash = true;
+        }
+      }
+      EXPECT_TRUE(saw_colon_slash);
+    }
+  }
+
+  // End-to-end parse with both case-label comments and `dist` `:/` weights.
+  {
+    const std::string src = R"sv(
+class c_dist_colon;
+  rand int x;
+  constraint c_w { x dist { 1 :/ 2, 3 :/ 4 }; }
+endclass
+
+module m_colon_comment (
+  input  logic [1:0] sel,
+  output logic       y
+);
+  always_comb begin
+    case (sel)
+      2'd0:/*block*/ y = 1'b1;
+      default://line
+        y = 1'b0;
+    endcase
+  end
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    sv::syntax::FeatureFlags flags{.enable_crv = true};
+    auto unit = sv::syntax::ParseSourceString(sm, "colon_comment.sv", src, {}, flags, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+  }
+}
+
+void TestSvaNestedParenPropertyKeywords() {
+  const std::string src = R"sv(
+module m_sva_nested_paren (
+  input logic clk,
+  input logic a,
+  input logic b
+);
+  p_or:   assert property (@(posedge clk) ((s_eventually a) or (always !b)));
+  p_deep: assert property (@(posedge clk) (((always a))));
+  p_bool: assert property (@(posedge clk) ((a) && b));
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "sva_nested_paren.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value() || unit->modules.empty()) {
+    return;
+  }
+
+  std::vector<const sv::syntax::ConcurrentAssertDecl*> asserts;
+  for (const auto& item : unit->modules[0].items) {
+    if (const auto* ca = std::get_if<sv::syntax::ConcurrentAssertDecl>(&item.node); ca != nullptr) {
+      asserts.push_back(ca);
+    }
+  }
+  EXPECT_TRUE(asserts.size() == 3u);
+  if (asserts.size() != 3u) {
+    return;
+  }
+
+  EXPECT_TRUE(asserts[0]->prop.root_prop != nullptr);
+  if (asserts[0]->prop.root_prop != nullptr) {
+    EXPECT_TRUE(asserts[0]->prop.root_prop->kind == sv::syntax::SvaPropExpr::Kind::kOr);
+    EXPECT_TRUE(asserts[0]->prop.root_prop->lhs != nullptr &&
+                asserts[0]->prop.root_prop->lhs->kind ==
+                    sv::syntax::SvaPropExpr::Kind::kSEventually);
+    EXPECT_TRUE(asserts[0]->prop.root_prop->rhs != nullptr &&
+                asserts[0]->prop.root_prop->rhs->kind == sv::syntax::SvaPropExpr::Kind::kAlways);
+  }
+  EXPECT_TRUE(asserts[1]->prop.root_prop != nullptr &&
+              asserts[1]->prop.root_prop->kind == sv::syntax::SvaPropExpr::Kind::kAlways);
+  EXPECT_TRUE(asserts[2]->prop.root_prop != nullptr &&
+              asserts[2]->prop.root_prop->kind == sv::syntax::SvaPropExpr::Kind::kSequence);
+}
+
+void TestUnnamedUdpInstantiationAndProcCallGuard() {
+  const std::string src = R"sv(
+module m_unnamed_udp (
+  input  logic a,
+  input  logic b,
+  output logic z0,
+  output logic z1,
+  output logic z2,
+  output logic z3
+);
+  task automatic foo(input logic x, input logic y);
+  endtask
+
+  my_udp (z0, a, b);
+  my_udp #(1) (z1, a, b);
+  my_udp (z2, a, b), (z3, a, b);
+
+  initial begin
+    foo(a, b);
+  end
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "unnamed_udp.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value() || unit->modules.empty()) {
+    return;
+  }
+
+  std::vector<const sv::syntax::ModuleInstDecl*> insts;
+  const sv::syntax::ProcessDecl* init_proc = nullptr;
+  for (const auto& item : unit->modules[0].items) {
+    if (const auto* mi = std::get_if<sv::syntax::ModuleInstDecl>(&item.node); mi != nullptr) {
+      insts.push_back(mi);
+    } else if (const auto* pd = std::get_if<sv::syntax::ProcessDecl>(&item.node); pd != nullptr) {
+      init_proc = pd;
+    }
+  }
+  EXPECT_TRUE(insts.size() == 4u);
+  if (insts.size() == 4u) {
+    for (size_t i = 0; i < insts.size(); ++i) {
+      EXPECT_TRUE(insts[i]->module_type == "my_udp");
+      EXPECT_TRUE(insts[i]->inst_name.starts_with("__udp_anon_"));
+      EXPECT_TRUE(insts[i]->port_conns.size() == 3u);
+    }
+    EXPECT_TRUE(insts[1]->param_overrides.size() == 1u);
+    EXPECT_TRUE(insts[2]->inst_name != insts[3]->inst_name);
+  }
+
+  // Negative guard: procedural `foo(a, b);` must parse as an `ExprStmt` containing `CallExpr`,
+  // never as a `CheckerInstStmt`.
+  EXPECT_TRUE(init_proc != nullptr && init_proc->body != nullptr);
+  if (init_proc != nullptr && init_proc->body != nullptr) {
+    const auto* blk = std::get_if<sv::syntax::BlockStmt>(&init_proc->body->node);
+    EXPECT_TRUE(blk != nullptr && blk->stmts.size() == 1u);
+    if (blk != nullptr && blk->stmts.size() == 1u) {
+      EXPECT_TRUE(!std::holds_alternative<sv::syntax::CheckerInstStmt>(blk->stmts[0]->node));
+      const auto* es = std::get_if<sv::syntax::ExprStmt>(&blk->stmts[0]->node);
+      EXPECT_TRUE(es != nullptr && es->expr != nullptr &&
+                  std::holds_alternative<sv::syntax::CallExpr>(es->expr->node));
+    }
+  }
+}
+
+void TestStickyTypeParamResetInParamPortLists() {
+  const std::string src = R"sv(
+package p_sticky_pkg;
+  typedef logic [7:0] my_t;
+endpackage
+
+module m_sticky_mod #(
+  type T = int,
+  p_sticky_pkg::my_t [3:0] N = 0,
+  type A = bit,
+  U = logic
+);
+endmodule
+
+interface if_sticky_if #(
+  type T = int,
+  my_t N = 0,
+  type A = bit,
+  U = logic
+);
+endinterface
+
+class c_sticky_cls #(
+  type T = int,
+  my_t N = 0,
+  type A = bit,
+  U = logic
+);
+endclass
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "sticky_type_param.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value()) {
+    return;
+  }
+
+  EXPECT_TRUE(unit->modules.size() == 2u);
+  if (unit->modules.size() == 2u) {
+    const auto& mp = unit->modules[0].params;
+    EXPECT_TRUE(mp.size() == 4u);
+    if (mp.size() == 4u) {
+      EXPECT_TRUE(mp[0].is_type_param && mp[0].name == "T");
+      EXPECT_TRUE(!mp[1].is_type_param && mp[1].name == "N");
+      EXPECT_TRUE(std::string_view(mp[1].type.package_name) == "p_sticky_pkg");
+      EXPECT_TRUE(std::string_view(mp[1].type.type_name) == "my_t");
+      EXPECT_TRUE(mp[1].type.packed_dims.size() == 1u);
+      EXPECT_TRUE(mp[2].is_type_param && mp[2].name == "A");
+      EXPECT_TRUE(mp[3].is_type_param && mp[3].name == "U");
+    }
+
+    const auto& ip = unit->modules[1].params;
+    EXPECT_TRUE(ip.size() == 4u);
+    if (ip.size() == 4u) {
+      EXPECT_TRUE(ip[0].is_type_param && ip[0].name == "T");
+      EXPECT_TRUE(!ip[1].is_type_param && ip[1].name == "N");
+      EXPECT_TRUE(std::string_view(ip[1].type.type_name) == "my_t");
+      EXPECT_TRUE(ip[2].is_type_param && ip[2].name == "A");
+      EXPECT_TRUE(ip[3].is_type_param && ip[3].name == "U");
+    }
+  }
+
+  const sv::syntax::ClassDecl* cls = nullptr;
+  for (const auto& item : unit->unit_items) {
+    if (const auto* cd = std::get_if<sv::syntax::ClassDecl>(&item.node); cd != nullptr) {
+      cls = cd;
+    }
+  }
+  EXPECT_TRUE(cls != nullptr && cls->params.size() == 4u);
+  if (cls != nullptr && cls->params.size() == 4u) {
+    EXPECT_TRUE(cls->params[0].is_type_param && cls->params[0].name == "T");
+    EXPECT_TRUE(!cls->params[1].is_type_param && cls->params[1].name == "N");
+    EXPECT_TRUE(std::string_view(cls->params[1].type.type_name) == "my_t");
+    EXPECT_TRUE(cls->params[2].is_type_param && cls->params[2].name == "A");
+    EXPECT_TRUE(cls->params[3].is_type_param && cls->params[3].name == "U");
+  }
+}
+
+void TestUnqualifiedForwardTypedef() {
+  const std::string src = R"sv(
+typedef unit_fwd_t;
+typedef logic [3:0] unit_fwd_t;
+
+package p_fwd_pkg;
+  typedef pkg_fwd_t;
+  typedef struct packed { logic a; logic b; } pkg_fwd_t;
+endpackage
+
+class c_fwd_cls;
+  typedef cls_fwd_t;
+  typedef int cls_fwd_t;
+endclass
+
+module m_fwd_mod;
+  typedef mod_fwd_t;
+  typedef logic [7:0] mod_fwd_t;
+
+  function automatic int f_local();
+    typedef fn_fwd_t;
+    typedef int fn_fwd_t;
+    fn_fwd_t v = 1;
+    return v;
+  endfunction
+
+  initial begin
+    typedef blk_fwd_t;
+    typedef int blk_fwd_t;
+    blk_fwd_t x = f_local();
+  end
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "unqual_fwd_typedef.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+}
+
+void TestChainedScopeQualifiersInForeach() {
+  const std::string src = R"sv(
+package fe_pkg;
+  class fe_cls #(int W = 4);
+    static int arr [0:3];
+  endclass
+  int pkg_arr [0:3];
+endpackage
+
+class c_fe_constr;
+  rand int dummy [0:3];
+  constraint c_fe {
+    foreach (fe_pkg::fe_cls#(8)::arr[i]) {
+      dummy[i] == i;
+    }
+  }
+endclass
+
+module m_fe_chained;
+  int sum;
+  initial begin
+    sum = 0;
+    foreach (fe_pkg::fe_cls::arr[i]) begin
+      sum = sum + i;
+    end
+    foreach (fe_pkg::fe_cls#(8)::arr[j]) begin
+      sum = sum + j;
+    end
+    foreach (fe_pkg::pkg_arr[k]) begin
+      sum = sum + k;
+    end
+  end
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  sv::syntax::FeatureFlags flags{.enable_crv = true};
+  auto unit = sv::syntax::ParseSourceString(sm, "foreach_chained_scope.sv", src, {}, flags, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value() || unit->modules.empty()) {
+    return;
+  }
+
+  const sv::syntax::ProcessDecl* init_proc = nullptr;
+  for (const auto& item : unit->modules[0].items) {
+    if (const auto* pd = std::get_if<sv::syntax::ProcessDecl>(&item.node); pd != nullptr) {
+      init_proc = pd;
+    }
+  }
+  EXPECT_TRUE(init_proc != nullptr && init_proc->body != nullptr);
+  if (init_proc == nullptr || init_proc->body == nullptr) {
+    return;
+  }
+  const auto* blk = std::get_if<sv::syntax::BlockStmt>(&init_proc->body->node);
+  EXPECT_TRUE(blk != nullptr && blk->stmts.size() == 4u);
+  if (blk == nullptr || blk->stmts.size() != 4u) {
+    return;
+  }
+
+  // 1. `fe_pkg::fe_cls::arr[i]`
+  if (const auto* fe0 = std::get_if<sv::syntax::ForeachStmt>(&blk->stmts[1]->node);
+      fe0 != nullptr && fe0->array_expr != nullptr) {
+    const auto* id = std::get_if<sv::syntax::IdentExpr>(&fe0->array_expr->node);
+    EXPECT_TRUE(id != nullptr);
+    if (id != nullptr) {
+      EXPECT_TRUE(id->name == "arr");
+      EXPECT_TRUE(id->package_scope.empty());
+      EXPECT_TRUE(id->scope_chain.size() == 2u);
+      if (id->scope_chain.size() == 2u) {
+        EXPECT_TRUE(id->scope_chain[0].name == "fe_pkg");
+        EXPECT_TRUE(id->scope_chain[1].name == "fe_cls");
+        EXPECT_TRUE(id->scope_chain[1].param_args.empty());
+      }
+    }
+  } else {
+    EXPECT_TRUE(false);
+  }
+
+  // 2. `fe_pkg::fe_cls#(8)::arr[j]`
+  if (const auto* fe1 = std::get_if<sv::syntax::ForeachStmt>(&blk->stmts[2]->node);
+      fe1 != nullptr && fe1->array_expr != nullptr) {
+    const auto* id = std::get_if<sv::syntax::IdentExpr>(&fe1->array_expr->node);
+    EXPECT_TRUE(id != nullptr);
+    if (id != nullptr) {
+      EXPECT_TRUE(id->name == "arr");
+      EXPECT_TRUE(id->package_scope.empty());
+      EXPECT_TRUE(id->scope_chain.size() == 2u);
+      if (id->scope_chain.size() == 2u) {
+        EXPECT_TRUE(id->scope_chain[0].name == "fe_pkg");
+        EXPECT_TRUE(id->scope_chain[1].name == "fe_cls");
+        EXPECT_TRUE(id->scope_chain[1].param_args.size() == 1u);
+      }
+    }
+  } else {
+    EXPECT_TRUE(false);
+  }
+
+  // 3. `fe_pkg::pkg_arr[k]`
+  if (const auto* fe2 = std::get_if<sv::syntax::ForeachStmt>(&blk->stmts[3]->node);
+      fe2 != nullptr && fe2->array_expr != nullptr) {
+    const auto* id = std::get_if<sv::syntax::IdentExpr>(&fe2->array_expr->node);
+    EXPECT_TRUE(id != nullptr);
+    if (id != nullptr) {
+      EXPECT_TRUE(id->name == "pkg_arr");
+      EXPECT_TRUE(std::string_view(id->package_scope) == "fe_pkg");
+      EXPECT_TRUE(id->scope_chain.size() == 1u);
+    }
+  } else {
+    EXPECT_TRUE(false);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3555,6 +4053,13 @@ int main() {
   TestWaitOrderAndDelayedTriggerAst();
   TestExplicitMultiTopElaboration();
   TestConstEvalAggregateAndPackedHardening();
+  TestMultilineDefineParamsCompatAndStrict();
+  TestColonCommentVsColonSlashLexing();
+  TestSvaNestedParenPropertyKeywords();
+  TestUnnamedUdpInstantiationAndProcCallGuard();
+  TestStickyTypeParamResetInParamPortLists();
+  TestUnqualifiedForwardTypedef();
+  TestChainedScopeQualifiersInForeach();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

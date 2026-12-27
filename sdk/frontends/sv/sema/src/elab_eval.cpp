@@ -235,6 +235,156 @@ Result<AggregateConstValue> EvalAggregateMethodCall(
     }
   }
 
+  // IEEE 1800-2023 §6.19.5: Enumerated type methods (`.num()`, `.first()`, `.last()`,
+  // `.next([N])`, `.prev([N])`, `.name()`). Check before `EvalElabAggregateConst` on the receiver
+  // (and before the 1-arg associative-array iterator branch) so `.num()`/`.first()`/`.last()` work
+  // on enum variables and typedef names without requiring a constant value.
+  if (m == "num" || m == "first" || m == "last" || m == "next" || m == "prev" || m == "name") {
+    auto infer_enum_receiver = [&](const Expr& recv_expr,
+                                   auto& self) -> std::optional<ResolvedType> {
+      if (const auto* inner_call = std::get_if<CallExpr>(&recv_expr.node);
+          inner_call != nullptr && inner_call->callee != nullptr) {
+        if (const auto* inner_mem = std::get_if<MemberExpr>(&inner_call->callee->node);
+            inner_mem != nullptr && inner_mem->base != nullptr &&
+            (((inner_mem->member == "first" || inner_mem->member == "last") &&
+              inner_call->args.empty()) ||
+             ((inner_mem->member == "next" || inner_mem->member == "prev") &&
+              inner_call->args.size() <= 1u))) {
+          return self(*inner_mem->base, self);
+        }
+      }
+      const InferredExprTypeElab inferred = InferExprTypeWithUnpackedElab(recv_expr, env, pkg_envs);
+      if (inferred.type.kind == BaseTypeKind::kEnum && !inferred.type.enum_members.empty() &&
+          inferred.unpacked_dims.empty()) {
+        return inferred.type;
+      }
+      if (!inferred.unpacked_dims.empty()) {
+        return std::nullopt;
+      }
+      if (const auto* rid = std::get_if<IdentExpr>(&recv_expr.node); rid != nullptr) {
+        const ElabScopeEnv* lookup = &env;
+        if (!rid->package_scope.empty()) {
+          if (const auto pit = pkg_envs.find(rid->package_scope); pit != pkg_envs.end()) {
+            lookup = &pit->second;
+          } else {
+            lookup = nullptr;
+          }
+        } else if (rid->scope_chain.size() == 1u) {
+          if (const auto pit = pkg_envs.find(rid->scope_chain.front().name);
+              pit != pkg_envs.end()) {
+            lookup = &pit->second;
+          } else {
+            lookup = nullptr;
+          }
+        } else if (rid->scope_chain.size() > 1u) {
+          lookup = nullptr;
+        }
+        if (lookup != nullptr && lookup->FindVarType(rid->name) == nullptr &&
+            lookup->FindParam(rid->name) == nullptr &&
+            lookup->FindAggregateParam(rid->name) == nullptr &&
+            lookup->FindArrayParam(rid->name) == nullptr) {
+          if (const ResolvedType* td = lookup->FindTypedef(rid->name);
+              td != nullptr && td->kind == BaseTypeKind::kEnum && !td->enum_members.empty() &&
+              td->unpacked_dims.empty()) {
+            return *td;
+          }
+        }
+      }
+      return std::nullopt;
+    };
+
+    if (const auto enum_rt = infer_enum_receiver(*callee_mem.base, infer_enum_receiver);
+        enum_rt.has_value()) {
+      if (m == "num" && call.args.empty()) {
+        return AggregateConstValue::MakeLogic(
+            Logic4::FromI64(32u, static_cast<int64_t>(enum_rt->enum_members.size()), true));
+      }
+      if (m == "first" && call.args.empty()) {
+        return AggregateConstValue::MakeLogic(enum_rt->enum_members.front().second);
+      }
+      if (m == "last" && call.args.empty()) {
+        return AggregateConstValue::MakeLogic(enum_rt->enum_members.back().second);
+      }
+      if ((m == "next" || m == "prev") &&
+          (call.args.empty() || (call.args.size() == 1u && call.args[0] != nullptr))) {
+        SV_ASSIGN_OR_RETURN(ConstValue recv_cv, EvalElabConst(*callee_mem.base, env, pkg_envs,
+                                                              std::nullopt, std::nullopt, mut_env));
+        const auto* recv_lv = std::get_if<Logic4>(&recv_cv);
+        if (recv_lv == nullptr) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kElaboration,
+              sv::Format("enum method '.{}()' requires an integral constant receiver", m), loc));
+        }
+        const uint64_t n = static_cast<uint64_t>(enum_rt->enum_members.size());
+        uint64_t step_mod = 1u % n;
+        if (call.args.size() == 1u) {
+          SV_ASSIGN_OR_RETURN(
+              ConstValue step_cv,
+              EvalElabConst(*call.args[0], env, pkg_envs, std::nullopt, std::nullopt, mut_env));
+          const auto* step_lv = std::get_if<Logic4>(&step_cv);
+          if (step_lv == nullptr || !step_lv->IsKnown()) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration,
+                sv::Format("enum method '.{}()' step argument must be a known integer constant", m),
+                loc));
+          }
+          const auto wide = step_lv->Resize(64u, step_lv->IsSigned()).ToU64();
+          if (!wide.has_value()) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration,
+                sv::Format("enum method '.{}()' step argument must be a known integer constant", m),
+                loc));
+          }
+          if (step_lv->IsSigned()) {
+            const int64_t n_i64 = static_cast<int64_t>(n);
+            int64_t rem = static_cast<int64_t>(*wide) % n_i64;
+            if (rem < 0) {
+              rem += n_i64;
+            }
+            step_mod = static_cast<uint64_t>(rem);
+          } else {
+            step_mod = (*wide) % n;
+          }
+        }
+        std::optional<size_t> found_idx;
+        for (size_t idx = 0; idx < enum_rt->enum_members.size(); ++idx) {
+          if (EvalConstBinaryLogic(BinaryOp::kCaseEq, *recv_lv, enum_rt->enum_members[idx].second)
+                  .IsTrue()) {
+            found_idx = idx;
+            break;
+          }
+        }
+        if (!found_idx.has_value()) {
+          const uint32_t w = std::max<uint32_t>(1u, enum_rt->width);
+          return AggregateConstValue::MakeLogic(enum_rt->four_state
+                                                    ? Logic4::AllX(w, enum_rt->is_signed)
+                                                    : Logic4::Zero(w, enum_rt->is_signed));
+        }
+        const uint64_t cur_idx = static_cast<uint64_t>(*found_idx);
+        const uint64_t target =
+            (m == "next") ? ((cur_idx + step_mod) % n) : ((cur_idx + n - step_mod) % n);
+        return AggregateConstValue::MakeLogic(
+            enum_rt->enum_members[static_cast<size_t>(target)].second);
+      }
+      if (m == "name" && call.args.empty()) {
+        SV_ASSIGN_OR_RETURN(ConstValue recv_cv, EvalElabConst(*callee_mem.base, env, pkg_envs,
+                                                              std::nullopt, std::nullopt, mut_env));
+        const auto* recv_lv = std::get_if<Logic4>(&recv_cv);
+        if (recv_lv == nullptr) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kElaboration,
+                          "enum method '.name()' requires an integral constant receiver", loc));
+        }
+        for (const auto& [ename, eval] : enum_rt->enum_members) {
+          if (EvalConstBinaryLogic(BinaryOp::kCaseEq, *recv_lv, eval).IsTrue()) {
+            return AggregateConstValue::MakeString(ename);
+          }
+        }
+        return AggregateConstValue::MakeString(std::string{});
+      }
+    }
+  }
+
   // Associative-array iterator methods (`.first/.last/.next/.prev`) read the receiver read-only
   // and mutate only the key variable argument.
   if ((m == "first" || m == "last" || m == "next" || m == "prev") && call.args.size() == 1 &&

@@ -71,6 +71,9 @@ struct ElabScopeEnv {
   /// Active IEEE 1800-2023 §3.14.2 / §22.7 timescale for this scope (if explicitly set).
   std::optional<Timescale> timescale;
 
+  /// Configurable statement step cap for constant function evaluation (inherited via `parent`).
+  std::optional<uint32_t> max_const_func_steps;
+
   std::unordered_map<std::string, ConstValue> params;
 
   ElabScopeEnv() = default;
@@ -78,12 +81,14 @@ struct ElabScopeEnv {
   ElabScopeEnv(const ElabScopeEnv& other)
       : parent(other.parent),
         timescale(other.timescale),
+        max_const_func_steps(other.max_const_func_steps),
         params(other.params),
         rare_(other.rare_ ? std::make_unique<RareMaps>(*other.rare_) : nullptr) {}
   ElabScopeEnv& operator=(const ElabScopeEnv& other) {
     if (this != &other) {
       parent = other.parent;
       timescale = other.timescale;
+      max_const_func_steps = other.max_const_func_steps;
       params = other.params;
       rare_ = other.rare_ ? std::make_unique<RareMaps>(*other.rare_) : nullptr;
     }
@@ -128,6 +133,15 @@ struct ElabScopeEnv {
       }
     }
     return std::nullopt;
+  }
+
+  [[nodiscard]] uint32_t FindMaxConstFuncSteps() const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (cur->max_const_func_steps.has_value()) {
+        return *cur->max_const_func_steps;
+      }
+    }
+    return 1048576u;
   }
 
   [[nodiscard]] const ConstValue* FindParam(const std::string& name) const noexcept {

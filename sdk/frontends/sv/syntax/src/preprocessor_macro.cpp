@@ -177,9 +177,13 @@ bool IsCompilerDirectiveName(std::string_view name) noexcept {
          name == "__FILE__" || name == "__LINE__";
 }
 
-void SkipDefineParamWs(std::string_view text, size_t& pos) noexcept {
+void SkipDefineParamWs(std::string_view text, size_t& pos, bool allow_multiline) noexcept {
   while (pos < text.size()) {
     if (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r') {
+      ++pos;
+      continue;
+    }
+    if (allow_multiline && text[pos] == '\n') {
       ++pos;
       continue;
     }
@@ -193,6 +197,16 @@ void SkipDefineParamWs(std::string_view text, size_t& pos) noexcept {
         pos = look + 1;
         continue;
       }
+    }
+    if (allow_multiline && text[pos] == '/' && pos + 1 < text.size() && text[pos + 1] == '/') {
+      pos += 2;
+      while (pos < text.size() && text[pos] != '\n') {
+        ++pos;
+      }
+      if (pos < text.size() && text[pos] == '\n') {
+        ++pos;
+      }
+      continue;
     }
     if (text[pos] == '/' && pos + 1 < text.size() && text[pos + 1] == '*') {
       pos += 2;
@@ -232,10 +246,11 @@ Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc l
   if (pos < text.size() && text[pos] == '(') {
     def.function_like = true;
     ++pos;
+    const bool allow_multiline = options_.vcs_compat_ops;
     bool closed_params = false;
     while (pos < text.size()) {
-      SkipDefineParamWs(text, pos);
-      if (pos >= text.size() || text[pos] == '\n') {
+      SkipDefineParamWs(text, pos, allow_multiline);
+      if (pos >= text.size() || (!allow_multiline && text[pos] == '\n')) {
         break;
       }
       if (text[pos] == ')') {
@@ -254,7 +269,7 @@ Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc l
         ++pos;
       }
       def.params.emplace_back(text.substr(pstart, pos - pstart));
-      SkipDefineParamWs(text, pos);
+      SkipDefineParamWs(text, pos, allow_multiline);
       std::optional<std::string> dflt;
       if (pos < text.size() && text[pos] == '=') {
         ++pos;
@@ -275,12 +290,47 @@ Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc l
             }
             continue;
           }
-          if (ch == '\\' && pos + 1 < text.size() && text[pos + 1] == '\n') {
+          if (ch == '\\') {
+            size_t look = pos + 1;
+            while (look < text.size() &&
+                   (text[look] == ' ' || text[look] == '\t' || text[look] == '\r')) {
+              ++look;
+            }
+            if (look < text.size() && text[look] == '\n') {
+              pos = look + 1;
+              dflt_buf.push_back(' ');
+              continue;
+            }
+          }
+          if (ch == '/' && pos + 1 < text.size() && text[pos + 1] == '*') {
             pos += 2;
+            while (pos + 1 < text.size() && (text[pos] != '*' || text[pos + 1] != '/')) {
+              ++pos;
+            }
+            pos = (pos + 1 < text.size()) ? (pos + 2) : text.size();
+            dflt_buf.push_back(' ');
+            continue;
+          }
+          if (allow_multiline && ch == '/' && pos + 1 < text.size() && text[pos + 1] == '/') {
+            pos += 2;
+            while (pos < text.size() && text[pos] != '\n') {
+              ++pos;
+            }
+            if (pos < text.size() && text[pos] == '\n') {
+              ++pos;
+            }
             dflt_buf.push_back(' ');
             continue;
           }
           if (ch == '\n' || ch == '\r') {
+            if (allow_multiline) {
+              ++pos;
+              if (ch == '\r' && pos < text.size() && text[pos] == '\n') {
+                ++pos;
+              }
+              dflt_buf.push_back(' ');
+              continue;
+            }
             break;
           }
           if (ch == '"') {
@@ -323,7 +373,7 @@ Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc l
         dflt = std::string(Trim(dflt_buf));
       }
       def.defaults.push_back(std::move(dflt));
-      SkipDefineParamWs(text, pos);
+      SkipDefineParamWs(text, pos, allow_multiline);
       if (pos < text.size() && text[pos] == ',') {
         ++pos;
       } else if (pos < text.size() && text[pos] == ')') {

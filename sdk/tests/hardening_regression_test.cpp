@@ -2574,6 +2574,457 @@ endmodule
   }
 }
 
+void TestConfigurableConstFuncStepsAndGenerateIters() {
+  // 1. Constant function exceeding legacy 4096 step cap succeeds with default 1048576 cap,
+  //    and fails cleanly when a tight custom `max_const_func_steps` is set.
+  {
+    sv::syntax::SourceManager sm;
+    const std::string src = R"sv(
+package step_pkg;
+  function automatic int sum_to(input int n);
+    int acc;
+    int i;
+    acc = 0;
+    for (i = 0; i < n; i = i + 1) begin
+      acc = acc + i;
+    end
+    return acc;
+  endfunction
+  localparam int PKG_SUM = sum_to(3000);
+endpackage
+
+module top_steps;
+  import step_pkg::*;
+  localparam int MOD_SUM = sum_to(3000);
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "const_steps.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags_ok;
+      sv::sema::ElaborateOptions opts_ok;
+      opts_ok.top_module = "top_steps";
+      opts_ok.sources = &sm;
+      opts_ok.diagnostics = &diags_ok;
+      auto elab_ok = sv::sema::Elaborate(*cu, opts_ok);
+      EXPECT_TRUE(elab_ok.has_value());
+      EXPECT_TRUE(!diags_ok.HasErrors());
+      if (elab_ok.has_value() && !elab_ok->roots.empty()) {
+        const auto* v = elab_ok->roots[0].FindParam("MOD_SUM");
+        EXPECT_TRUE(v != nullptr);
+        if (v != nullptr) {
+          const auto* lv = std::get_if<sv::Logic4>(v);
+          EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{4498500u});
+        }
+      }
+
+      sv::DiagnosticBag diags_tight;
+      sv::sema::ElaborateOptions opts_tight;
+      opts_tight.top_module = "top_steps";
+      opts_tight.max_const_func_steps = 100u;
+      opts_tight.sources = &sm;
+      opts_tight.diagnostics = &diags_tight;
+      auto elab_tight = sv::sema::Elaborate(*cu, opts_tight);
+      EXPECT_TRUE(!elab_tight.has_value() || diags_tight.HasErrors());
+    }
+  }
+
+  // 2. Generate-for loop exceeding legacy 4096 iter cap succeeds with default 65536 cap,
+  //    and fails cleanly when a tight custom `max_generate_iters` is set.
+  {
+    sv::syntax::SourceManager sm;
+    const std::string src = R"sv(
+module top_gen_iters #(parameter int COUNT = 5000);
+  genvar i;
+  generate
+    for (i = 0; i < COUNT; i = i + 1) begin : g_loop
+    end
+  endgenerate
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "gen_iters.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags_ok;
+      sv::sema::ElaborateOptions opts_ok;
+      opts_ok.top_module = "top_gen_iters";
+      opts_ok.sources = &sm;
+      opts_ok.diagnostics = &diags_ok;
+      auto elab_ok = sv::sema::Elaborate(*cu, opts_ok);
+      EXPECT_TRUE(elab_ok.has_value());
+      EXPECT_TRUE(!diags_ok.HasErrors());
+
+      sv::DiagnosticBag diags_tight;
+      sv::sema::ElaborateOptions opts_tight;
+      opts_tight.top_module = "top_gen_iters";
+      opts_tight.max_generate_iters = 50u;
+      opts_tight.sources = &sm;
+      opts_tight.diagnostics = &diags_tight;
+      auto elab_tight = sv::sema::Elaborate(*cu, opts_tight);
+      EXPECT_TRUE(!elab_tight.has_value() || diags_tight.HasErrors());
+    }
+  }
+}
+
+void TestChildParamOverrideOrderAndPreviewScope() {
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  const std::string src = R"sv(
+package arr_fn_pkg;
+  typedef int arr8_t[8];
+  function automatic arr8_t f_arr();
+    arr8_t r;
+    for (int i = 0; i < 8; i = i + 1) begin
+      r[i] = i + 10;
+    end
+    return r;
+  endfunction
+endpackage
+
+module child_arr #(
+  parameter int N = 4,
+  localparam int M = N,
+  parameter int Arr[M] = '{default: 0}
+);
+  localparam int A0 = Arr[0];
+  localparam int A7 = Arr[7];
+  localparam int SUM = A0 + A7;
+endmodule
+
+module child_body_arr;
+  parameter int N = 2;
+  typedef logic [7:0] elem_t;
+  parameter elem_t ARR[N] = '{default: 8'h0};
+  localparam int LAST = ARR[3];
+endmodule
+
+module top_child_ov;
+  import arr_fn_pkg::*;
+  localparam int N = 8;
+  localparam int K = 2;
+
+  // Out-of-order named override: `.Arr` listed before `.N(8)`.
+  child_arr #(.Arr(f_arr()), .N(8)) u_ooo();
+
+  // In-order override using parent `N` inside pattern while child `Arr[M]` resolves `M=8`.
+  child_arr #(.N(8), .Arr('{N{32'sd1}})) u_rep();
+
+  // Parent-scope isolation: parent `N` (=8) is evaluated in parent scope even when child
+  // overrides `.N(8)` and parent expression references parent `K` (=2).
+  child_arr #(.Arr('{K{32'sd3, 32'sd4, 32'sd5, 32'sd6}}), .N(8)) u_iso();
+
+  // Body-parameter module without `#(...)` header port list, with interleaved typedef.
+  child_body_arr #(.ARR('{8'h11, 8'h22, 8'h33, 8'h44}), .N(4)) u_body();
+endmodule
+)sv";
+  auto cu = sv::syntax::ParseSourceString(sm, "child_param_ov.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_child_ov";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value() || elab->roots.empty()) {
+    return;
+  }
+
+  auto find_child = [&](std::string_view name) -> const sv::sema::ElaboratedInstance* {
+    for (const auto& ch : elab->roots[0].children) {
+      if (ch.inst_name == name) {
+        return &ch;
+      }
+    }
+    return nullptr;
+  };
+  auto check_u64 = [&](const sv::sema::ElaboratedInstance* inst, std::string_view p, uint64_t exp) {
+    EXPECT_TRUE(inst != nullptr);
+    if (inst == nullptr) {
+      return;
+    }
+    const auto* v = inst->FindParam(std::string(p));
+    EXPECT_TRUE(v != nullptr);
+    if (v != nullptr) {
+      const auto* lv = std::get_if<sv::Logic4>(v);
+      EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{exp});
+    }
+  };
+
+  check_u64(find_child("u_ooo"), "A0", 10u);
+  check_u64(find_child("u_ooo"), "A7", 17u);
+  check_u64(find_child("u_ooo"), "SUM", 27u);
+
+  check_u64(find_child("u_rep"), "A0", 1u);
+  check_u64(find_child("u_rep"), "A7", 1u);
+  check_u64(find_child("u_rep"), "SUM", 2u);
+
+  check_u64(find_child("u_iso"), "A0", 3u);
+  check_u64(find_child("u_iso"), "A7", 6u);
+  check_u64(find_child("u_iso"), "SUM", 9u);
+
+  check_u64(find_child("u_body"), "LAST", 0x44u);
+}
+
+void TestNamedTypeParamArrayOverrides() {
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  const std::string src = R"sv(
+package type_ov_pkg;
+  typedef logic [7:0] elem_t;
+  typedef logic [7:0] unpacked_elem_t [0:1];
+endpackage
+
+module type_ov_child #(
+  parameter type array_t = logic [7:0]
+);
+  localparam int BITS = $bits(array_t);
+endmodule
+
+module top_type_ov;
+  type_ov_child #(.array_t(type_ov_pkg::elem_t [3:0])) u_1d();
+  type_ov_child #(.array_t(type_ov_pkg::elem_t [3:0][7:0])) u_2d();
+  type_ov_child #(.array_t(type_ov_pkg::elem_t [5])) u_sz();
+  type_ov_child #(.array_t(type_ov_pkg::unpacked_elem_t [2:0])) u_unpacked();
+endmodule
+)sv";
+  auto cu = sv::syntax::ParseSourceString(sm, "type_param_arr.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_type_ov";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value() || elab->roots.empty()) {
+    return;
+  }
+
+  auto find_child = [&](std::string_view name) -> const sv::sema::ElaboratedInstance* {
+    for (const auto& ch : elab->roots[0].children) {
+      if (ch.inst_name == name) {
+        return &ch;
+      }
+    }
+    return nullptr;
+  };
+  auto check_bits = [&](std::string_view inst_name, uint64_t expected_bits) {
+    const auto* ch = find_child(inst_name);
+    EXPECT_TRUE(ch != nullptr);
+    if (ch == nullptr) {
+      return;
+    }
+    const auto* pv = ch->FindParam("BITS");
+    EXPECT_TRUE(pv != nullptr);
+    if (pv != nullptr) {
+      const auto* lv = std::get_if<sv::Logic4>(pv);
+      EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{expected_bits});
+    }
+  };
+
+  check_bits("u_1d", 32u);
+  check_bits("u_2d", 256u);
+  check_bits("u_sz", 40u);
+
+  const auto* u_2d = find_child("u_2d");
+  EXPECT_TRUE(u_2d != nullptr);
+  if (u_2d != nullptr) {
+    const auto* td = u_2d->FindTypedef("array_t");
+    EXPECT_TRUE(td != nullptr);
+    if (td != nullptr) {
+      EXPECT_TRUE(td->width == 256u);
+      EXPECT_TRUE(td->packed_dims.size() == 3u);
+      if (td->packed_dims.size() == 3u) {
+        EXPECT_TRUE(td->packed_dims[0].first == 3 && td->packed_dims[0].second == 0);
+        EXPECT_TRUE(td->packed_dims[1].first == 7 && td->packed_dims[1].second == 0);
+        EXPECT_TRUE(td->packed_dims[2].first == 7 && td->packed_dims[2].second == 0);
+      }
+    }
+  }
+
+  const auto* u_unp = find_child("u_unpacked");
+  EXPECT_TRUE(u_unp != nullptr);
+  if (u_unp != nullptr) {
+    const auto* td = u_unp->FindTypedef("array_t");
+    EXPECT_TRUE(td != nullptr);
+    if (td != nullptr) {
+      EXPECT_TRUE(td->unpacked_dims.size() == 2u);
+      if (td->unpacked_dims.size() == 2u) {
+        EXPECT_TRUE(td->unpacked_dims[0].count == 3u);
+        EXPECT_TRUE(td->unpacked_dims[1].count == 2u);
+      }
+    }
+  }
+}
+
+void TestPkgEnumVarImportAndMethods() {
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  const std::string src = R"sv(
+package enum_var_pkg;
+  typedef enum logic [2:0] {
+    ST_IDLE = 3'd0,
+    ST_RUN  = 3'd2,
+    ST_DONE = 3'd5
+  } state_e;
+  state_e cur_state;
+  localparam state_e INIT_ST = ST_RUN;
+endpackage
+
+module sub_explicit_imp;
+  import enum_var_pkg::cur_state;
+  localparam int EXP_NUM = cur_state.num();
+  localparam int EXP_FIRST = cur_state.first();
+  localparam int EXP_LAST = cur_state.last();
+endmodule
+
+module top_enum_methods;
+  import enum_var_pkg::*;
+  localparam int NUM_WC = cur_state.num();
+  localparam int FIRST_WC = cur_state.first();
+  localparam int LAST_WC = cur_state.last();
+  localparam int QUAL_NUM = enum_var_pkg::cur_state.num();
+  localparam int TYPE_NUM = state_e.num();
+  localparam int NEXT_1 = INIT_ST.next();
+  localparam int NEXT_WRAP = INIT_ST.next(2);
+  localparam int PREV_1 = INIT_ST.prev();
+  localparam int PREV_WRAP = INIT_ST.prev(2);
+  localparam string NAME_RUN = INIT_ST.name();
+  sub_explicit_imp u_exp();
+endmodule
+)sv";
+  auto cu = sv::syntax::ParseSourceString(sm, "pkg_enum_var.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_enum_methods";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value() || elab->roots.empty()) {
+    return;
+  }
+
+  auto check_u64 = [&](const sv::sema::ElaboratedInstance& inst, std::string_view p, uint64_t exp) {
+    const auto* v = inst.FindParam(std::string(p));
+    EXPECT_TRUE(v != nullptr);
+    if (v != nullptr) {
+      const auto* lv = std::get_if<sv::Logic4>(v);
+      EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{exp});
+    }
+  };
+
+  const auto& root = elab->roots[0];
+  check_u64(root, "NUM_WC", 3u);
+  check_u64(root, "FIRST_WC", 0u);
+  check_u64(root, "LAST_WC", 5u);
+  check_u64(root, "QUAL_NUM", 3u);
+  check_u64(root, "TYPE_NUM", 3u);
+  check_u64(root, "NEXT_1", 5u);
+  check_u64(root, "NEXT_WRAP", 0u);
+  check_u64(root, "PREV_1", 0u);
+  check_u64(root, "PREV_WRAP", 5u);
+
+  const auto* name_v = root.FindParam("NAME_RUN");
+  EXPECT_TRUE(name_v != nullptr);
+  if (name_v != nullptr) {
+    const auto* sv_str = std::get_if<std::string>(name_v);
+    EXPECT_TRUE(sv_str != nullptr && *sv_str == "ST_RUN");
+  }
+
+  EXPECT_TRUE(root.children.size() == 1u);
+  if (!root.children.empty()) {
+    check_u64(root.children[0], "EXP_NUM", 3u);
+    check_u64(root.children[0], "EXP_FIRST", 0u);
+    check_u64(root.children[0], "EXP_LAST", 5u);
+  }
+}
+
+void TestLegacyCompatRelaxations() {
+  // 1. IEEE §6.21 implicit-static procedural variable initializer: strict fails, compat passes.
+  {
+    sv::syntax::SourceManager sm;
+    const std::string src = R"sv(
+module top_imp_static;
+  initial begin
+    int x = 1;
+  end
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "imp_static.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags_strict;
+      sv::sema::ElaborateOptions opts_strict;
+      opts_strict.top_module = "top_imp_static";
+      opts_strict.vcs_compat = false;
+      opts_strict.sources = &sm;
+      opts_strict.diagnostics = &diags_strict;
+      auto elab_strict = sv::sema::Elaborate(*cu, opts_strict);
+      EXPECT_TRUE(!elab_strict.has_value() || diags_strict.HasErrors());
+
+      sv::DiagnosticBag diags_compat;
+      sv::sema::ElaborateOptions opts_compat;
+      opts_compat.top_module = "top_imp_static";
+      opts_compat.vcs_compat = true;
+      opts_compat.sources = &sm;
+      opts_compat.diagnostics = &diags_compat;
+      auto elab_compat = sv::sema::Elaborate(*cu, opts_compat);
+      EXPECT_TRUE(elab_compat.has_value());
+      EXPECT_TRUE(!diags_compat.HasErrors());
+    }
+  }
+
+  // 2. IEEE §23.3.3.3 non-lvalue `inout` port connection: strict fails, compat passes.
+  {
+    sv::syntax::SourceManager sm;
+    const std::string src = R"sv(
+module sub_io(inout wire a);
+endmodule
+
+module top_io;
+  sub_io u_io(.a(1'b0));
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "non_lval_inout.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags_strict;
+      sv::sema::ElaborateOptions opts_strict;
+      opts_strict.top_module = "top_io";
+      opts_strict.vcs_compat = false;
+      opts_strict.sources = &sm;
+      opts_strict.diagnostics = &diags_strict;
+      auto elab_strict = sv::sema::Elaborate(*cu, opts_strict);
+      EXPECT_TRUE(!elab_strict.has_value() || diags_strict.HasErrors());
+
+      sv::DiagnosticBag diags_compat;
+      sv::sema::ElaborateOptions opts_compat;
+      opts_compat.top_module = "top_io";
+      opts_compat.vcs_compat = true;
+      opts_compat.sources = &sm;
+      opts_compat.diagnostics = &diags_compat;
+      auto elab_compat = sv::sema::Elaborate(*cu, opts_compat);
+      EXPECT_TRUE(elab_compat.has_value());
+      EXPECT_TRUE(!diags_compat.HasErrors());
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2596,6 +3047,11 @@ int main() {
   TestWave2BHotPathCorrectness();
   TestBindEnumNestedPkgCollisionAndSolveExprs();
   TestReplicateExprUnpackedArrayFlattening();
+  TestConfigurableConstFuncStepsAndGenerateIters();
+  TestChildParamOverrideOrderAndPreviewScope();
+  TestNamedTypeParamArrayOverrides();
+  TestPkgEnumVarImportAndMethods();
+  TestLegacyCompatRelaxations();
   if (g_failures != 0) {
     std::fprintf(stderr, "hardening_regression_test: %d failure(s)\n", g_failures);
     return 1;

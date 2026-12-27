@@ -148,6 +148,7 @@ class Elaborator {
     ElaboratedDesign design;
     design.timescale = unit_.timescale;
     unit_scope_.timescale = EffectiveUnitTimescale();
+    unit_scope_.max_const_func_steps = opts_.max_const_func_steps;
     const size_t errs_before =
         (opts_.diagnostics != nullptr) ? opts_.diagnostics->ErrorCount() : 0u;
 
@@ -171,7 +172,9 @@ class Elaborator {
 
     // 1a. Seed built-in IEEE 1800 `std` and IEEE 1801 `UPF` packages, then index user packages,
     // modules, and $unit.
-    pkg_envs_.emplace("std", ScopeEnv{});
+    ScopeEnv std_env;
+    std_env.max_const_func_steps = opts_.max_const_func_steps;
+    pkg_envs_.emplace("std", std::move(std_env));
     const bool has_user_upf_pkg =
         std::ranges::any_of(unit_.packages, [](const PackageDecl& p) { return p.name == "UPF"; });
     if (!has_user_upf_pkg) {
@@ -279,6 +282,7 @@ class Elaborator {
     for (const std::vector<ModuleItem>& file_items : unit_.isolated_unit_items) {
       ScopeEnv iso_env;
       iso_env.timescale = EffectiveUnitTimescale();
+      iso_env.max_const_func_steps = opts_.max_const_func_steps;
       for (const ModuleItem& item : file_items) {
         if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {
           std::vector<std::pair<std::string, Logic4>> inline_enums;
@@ -394,7 +398,8 @@ class Elaborator {
       return EmitCodedError(code, std::move(msg), loc);
     };
     SV_RETURN_IF_ERROR(detail::ValidateUnitConformanceSemantics(
-        unit_, pkg_envs_, unit_scope_, emit_conformance_err, emit_conformance_coded));
+        unit_, pkg_envs_, unit_scope_, emit_conformance_err, emit_conformance_coded,
+        opts_.vcs_compat));
 
     std::vector<std::string> explicit_tops;
     auto push_explicit_top = [&](const std::string& name) {
@@ -800,6 +805,8 @@ class Elaborator {
     const Timescale unit_ts = EffectiveUnitTimescale();
     internal_env.timescale = unit_ts;
     export_env.timescale = unit_ts;
+    internal_env.max_const_func_steps = opts_.max_const_func_steps;
+    export_env.max_const_func_steps = opts_.max_const_func_steps;
     std::vector<ImportDecl> pkg_imports;
     for (const ModuleItem& item : pkg.items) {
       if (const auto* sub = std::get_if<SubprogramDecl>(&item.node);
@@ -870,6 +877,30 @@ class Elaborator {
         }
         internal_env.Typedefs().insert_or_assign(td->name, rt);
         export_env.Typedefs().insert_or_assign(td->name, std::move(rt));
+      } else if (const auto* vd = std::get_if<VarDecl>(&item.node); vd != nullptr) {
+        std::vector<std::pair<std::string, Logic4>> inline_enums;
+        if (auto rt = ResolveType(vd->type, internal_env, &inline_enums); rt.has_value()) {
+          if (vd->type.kind == BaseTypeKind::kEnum) {
+            for (const auto& [ename, eval] : inline_enums) {
+              internal_env.Enums().insert_or_assign(ename, eval);
+              export_env.Enums().insert_or_assign(ename, eval);
+            }
+          }
+          std::vector<ResolvedUnpackedDim> udims;
+          if (!vd->unpacked_dims.empty()) {
+            (void)ResolveUnpackedDims(vd->unpacked_dims, internal_env, udims);
+          }
+          if (!rt->unpacked_dims.empty()) {
+            udims.insert(udims.end(), rt->unpacked_dims.begin(), rt->unpacked_dims.end());
+            rt->unpacked_dims.clear();
+          }
+          internal_env.VarTypes().insert_or_assign(vd->name, *rt);
+          export_env.VarTypes().insert_or_assign(vd->name, std::move(*rt));
+          if (!udims.empty()) {
+            internal_env.VarUnpackedDims().insert_or_assign(vd->name, udims);
+            export_env.VarUnpackedDims().insert_or_assign(vd->name, std::move(udims));
+          }
+        }
       }
     }
     pkg_internal_envs_.insert_or_assign(pkg.name, std::move(internal_env));
@@ -946,6 +977,10 @@ class Elaborator {
           env.ParamTypes().insert_or_assign(k, v);
         for (const auto& [k, v] : sr->typedefs)
           env.Typedefs().insert_or_assign(k, v);
+        for (const auto& [k, v] : sr->var_types)
+          env.VarTypes().insert_or_assign(k, v);
+        for (const auto& [k, v] : sr->var_unpacked_dims)
+          env.VarUnpackedDims().insert_or_assign(k, v);
         for (const auto& [k, v] : sr->enums)
           env.Enums().insert_or_assign(k, v);
         for (const auto& [k, v] : sr->functions)
@@ -981,6 +1016,15 @@ class Elaborator {
         if (!sr->typedefs.empty()) {
           if (const auto tit = sr->typedefs.find(imp.symbol_name); tit != sr->typedefs.end())
             env.Typedefs().insert_or_assign(tit->first, tit->second);
+        }
+        if (!sr->var_types.empty()) {
+          if (const auto vit = sr->var_types.find(imp.symbol_name); vit != sr->var_types.end())
+            env.VarTypes().insert_or_assign(vit->first, vit->second);
+        }
+        if (!sr->var_unpacked_dims.empty()) {
+          if (const auto vuit = sr->var_unpacked_dims.find(imp.symbol_name);
+              vuit != sr->var_unpacked_dims.end())
+            env.VarUnpackedDims().insert_or_assign(vuit->first, vuit->second);
         }
         if (!sr->enums.empty()) {
           if (const auto eit = sr->enums.find(imp.symbol_name); eit != sr->enums.end())
@@ -2163,27 +2207,7 @@ class Elaborator {
                   }
                 }
               }
-              std::unordered_map<std::string, ConstValue> child_overrides;
-              std::unordered_map<std::string, std::vector<ConstValue>> child_array_overrides;
-              std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>
-                  child_aggregate_overrides;
-              std::unordered_map<std::string, ResolvedType> child_type_overrides;
-              auto find_child_param = [&](std::string_view pname) -> const ParamDecl* {
-                for (const ParamDecl& cp : child_mod.params) {
-                  if (!cp.is_localparam && cp.name == pname) {
-                    return &cp;
-                  }
-                }
-                if (!child_mod.has_param_port_list) {
-                  for (const ModuleItem& ci : child_mod.items) {
-                    if (const auto* bp = std::get_if<ParamDecl>(&ci.node);
-                        bp != nullptr && !bp->is_localparam && bp->name == pname) {
-                      return bp;
-                    }
-                  }
-                }
-                return nullptr;
-              };
+              std::unordered_map<std::string, const Expr*> override_expr_by_name;
               for (size_t i = 0; i < node.param_overrides.size(); ++i) {
                 const NamedConn& ov = node.param_overrides[i];
                 if (!ov.port_name.empty() && !valid_params.contains(ov.port_name)) {
@@ -2223,74 +2247,318 @@ class Elaborator {
                     !ov.port_name.empty()
                         ? ov.port_name
                         : (i < param_names.size() ? std::string(param_names[i]) : std::string{});
-                if (const auto* ta = std::get_if<TypeArgExpr>(&ov.expr->node);
-                    ta != nullptr && ta->type != nullptr) {
-                  SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(*ta->type, env));
-                  if (!target_name.empty()) {
-                    child_type_overrides.insert_or_assign(target_name, std::move(rt));
-                  }
-                  continue;
+                if (!target_name.empty()) {
+                  override_expr_by_name.insert_or_assign(target_name, ov.expr.get());
                 }
-                const ParamDecl* child_param =
-                    target_name.empty() ? nullptr : find_child_param(target_name);
-                if (const auto* ov_id = std::get_if<IdentExpr>(&ov.expr->node); ov_id != nullptr) {
-                  const ScopeEnv* lookup = &env;
-                  if (!ov_id->package_scope.empty()) {
-                    if (const auto pit = pkg_envs_.find(ov_id->package_scope);
-                        pit != pkg_envs_.end()) {
-                      lookup = &pit->second;
+              }
+
+              std::unordered_map<std::string, ConstValue> child_overrides;
+              std::unordered_map<std::string, std::vector<ConstValue>> child_array_overrides;
+              std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>
+                  child_aggregate_overrides;
+              std::unordered_map<std::string, ResolvedType> child_type_overrides;
+
+              if (!child_mod.is_primitive && !override_expr_by_name.empty()) {
+                const bool child_has_iso_unit =
+                    (child_mod.compilation_unit_id != 0 &&
+                     child_mod.compilation_unit_id <= isolated_unit_scopes_.size());
+                const ScopeEnv& child_base_unit_scope =
+                    child_has_iso_unit ? isolated_unit_scopes_[child_mod.compilation_unit_id - 1u]
+                                       : unit_scope_;
+                ScopeEnv child_preview_env;
+                child_preview_env.parent = &child_base_unit_scope;
+                child_preview_env.timescale =
+                    child_mod.timescale.value_or(EffectiveUnitTimescale());
+                for (const ModuleItem& ci : child_mod.items) {
+                  if (const auto* imp = std::get_if<ImportDecl>(&ci.node); imp != nullptr) {
+                    (void)ApplyImport(*imp, child_preview_env);
+                  } else if (const auto* sub = std::get_if<SubprogramDecl>(&ci.node);
+                             sub != nullptr && !sub->is_task) {
+                    child_preview_env.Functions().insert_or_assign(sub->name, sub);
+                  }
+                }
+
+                auto make_const_int_expr = [](int64_t val, SourceLoc loc) -> ExprPtr {
+                  if (val >= 0) {
+                    return std::make_unique<Expr>(
+                        Expr{.node = IntLiteralExpr{.raw = std::to_string(val)}, .loc = loc});
+                  }
+                  const uint64_t mag = uint64_t{0} - static_cast<uint64_t>(val);
+                  return std::make_unique<Expr>(Expr{
+                      .node =
+                          UnaryExpr{
+                              .op = UnaryOp::kMinus,
+                              .operand = std::make_unique<Expr>(Expr{
+                                  .node = IntLiteralExpr{.raw = std::to_string(mag)}, .loc = loc}),
+                          },
+                      .loc = loc,
+                  });
+                };
+
+                auto process_child_param = [&](const ParamDecl& cp) -> Status {
+                  const auto ov_it = !cp.is_localparam ? override_expr_by_name.find(cp.name)
+                                                       : override_expr_by_name.end();
+                  if (ov_it == override_expr_by_name.end()) {
+                    if (cp.is_type_param) {
+                      if (auto rt = ResolveType(cp.type, child_preview_env); rt.has_value()) {
+                        child_preview_env.Typedefs().insert_or_assign(cp.name, std::move(*rt));
+                      }
+                    } else if (cp.default_value != nullptr) {
+                      if (auto st = detail::BindParamDeclElab(
+                              cp, child_preview_env, nullptr, pkg_envs_,
+                              [this, &child_preview_env](const DataType& dt) {
+                                return ResolveType(dt, child_preview_env);
+                              });
+                          !st.has_value()) {
+                        child_preview_env.params.insert_or_assign(cp.name, Logic4::Zero(32, true));
+                      }
+                    } else {
+                      child_preview_env.params.insert_or_assign(cp.name, Logic4::Zero(32, true));
+                    }
+                    return OkStatus();
+                  }
+
+                  const std::string& target_name = cp.name;
+                  const Expr* ov_expr = ov_it->second;
+                  if (const auto* ta = std::get_if<TypeArgExpr>(&ov_expr->node);
+                      ta != nullptr && ta->type != nullptr) {
+                    SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(*ta->type, env));
+                    child_type_overrides.insert_or_assign(target_name, rt);
+                    child_preview_env.Typedefs().insert_or_assign(target_name, std::move(rt));
+                    return OkStatus();
+                  }
+
+                  if (cp.is_type_param && (std::holds_alternative<SliceExpr>(ov_expr->node) ||
+                                           std::holds_alternative<IndexExpr>(ov_expr->node))) {
+                    struct PeeledDimRef {
+                      RangeDim::Kind kind = RangeDim::Kind::kRange;
+                      const Expr* msb = nullptr;
+                      const Expr* lsb = nullptr;
+                    };
+                    const Expr* type_base = ov_expr;
+                    std::vector<PeeledDimRef> peeled_dims;
+                    bool peel_ok = true;
+                    while (type_base != nullptr) {
+                      if (const auto* sl = std::get_if<SliceExpr>(&type_base->node);
+                          sl != nullptr) {
+                        if (sl->kind != SliceKind::kConstRange || sl->lhs == nullptr ||
+                            sl->rhs == nullptr) {
+                          peel_ok = false;
+                          break;
+                        }
+                        peeled_dims.push_back(PeeledDimRef{
+                            .kind = RangeDim::Kind::kRange,
+                            .msb = sl->lhs.get(),
+                            .lsb = sl->rhs.get(),
+                        });
+                        type_base = sl->base.get();
+                      } else if (const auto* ix = std::get_if<IndexExpr>(&type_base->node);
+                                 ix != nullptr) {
+                        if (ix->index == nullptr) {
+                          peel_ok = false;
+                          break;
+                        }
+                        peeled_dims.push_back(PeeledDimRef{
+                            .kind = RangeDim::Kind::kSize,
+                            .msb = ix->index.get(),
+                            .lsb = nullptr,
+                        });
+                        type_base = ix->base.get();
+                      } else {
+                        break;
+                      }
+                    }
+                    if (peel_ok && !peeled_dims.empty() && type_base != nullptr) {
+                      if (const auto* base_id = std::get_if<IdentExpr>(&type_base->node);
+                          base_id != nullptr) {
+                        std::reverse(peeled_dims.begin(), peeled_dims.end());
+                        DataType base_dt;
+                        base_dt.kind = BaseTypeKind::kNamed;
+                        base_dt.loc = type_base->loc;
+                        if (!base_id->package_scope.empty()) {
+                          base_dt.package_name = base_id->package_scope;
+                          base_dt.type_name = base_id->name;
+                        } else if (!base_id->scope_chain.empty()) {
+                          base_dt.package_name = base_id->scope_chain.front().name;
+                          std::string tname;
+                          for (size_t si = 1u; si < base_id->scope_chain.size(); ++si) {
+                            tname += base_id->scope_chain[si].name;
+                            tname += "::";
+                          }
+                          tname += base_id->name;
+                          base_dt.type_name = std::move(tname);
+                        } else {
+                          base_dt.type_name = base_id->name;
+                        }
+                        SV_ASSIGN_OR_RETURN(ResolvedType base_rt, ResolveType(base_dt, env));
+                        const bool base_kind_packable =
+                            base_rt.kind == BaseTypeKind::kLogic ||
+                            base_rt.kind == BaseTypeKind::kBit ||
+                            base_rt.kind == BaseTypeKind::kInt ||
+                            base_rt.kind == BaseTypeKind::kInteger ||
+                            base_rt.kind == BaseTypeKind::kByte ||
+                            base_rt.kind == BaseTypeKind::kShortint ||
+                            base_rt.kind == BaseTypeKind::kLongint ||
+                            base_rt.kind == BaseTypeKind::kTime ||
+                            base_rt.kind == BaseTypeKind::kEnum ||
+                            base_rt.kind == BaseTypeKind::kStructPacked ||
+                            base_rt.kind == BaseTypeKind::kUnionPacked ||
+                            base_rt.kind == BaseTypeKind::kUnionTagged;
+                        const bool base_is_unpacked = !base_kind_packable || !base_rt.is_packed ||
+                                                      !base_rt.unpacked_dims.empty();
+                        size_t packed_count = 0u;
+                        if (!base_is_unpacked) {
+                          while (packed_count < peeled_dims.size() &&
+                                 peeled_dims[packed_count].kind == RangeDim::Kind::kRange) {
+                            ++packed_count;
+                          }
+                        }
+                        if (packed_count > 0u) {
+                          for (size_t di = 0u; di < packed_count; ++di) {
+                            const PeeledDimRef& pd = peeled_dims[di];
+                            RangeDim rd;
+                            rd.kind = RangeDim::Kind::kRange;
+                            SV_ASSIGN_OR_RETURN(const int64_t hi, EvalConstI64(*pd.msb, env));
+                            SV_ASSIGN_OR_RETURN(const int64_t lo, EvalConstI64(*pd.lsb, env));
+                            rd.msb = make_const_int_expr(hi, pd.msb->loc);
+                            rd.lsb = make_const_int_expr(lo, pd.lsb->loc);
+                            base_dt.packed_dims.push_back(std::move(rd));
+                          }
+                          SV_ASSIGN_OR_RETURN(base_rt, ResolveType(base_dt, env));
+                        }
+                        if (packed_count == peeled_dims.size()) {
+                          child_type_overrides.insert_or_assign(target_name, base_rt);
+                          child_preview_env.Typedefs().insert_or_assign(target_name,
+                                                                        std::move(base_rt));
+                          return OkStatus();
+                        }
+                        CompactVector<RangeDim> udim_ast;
+                        udim_ast.reserve(peeled_dims.size() - packed_count);
+                        for (size_t di = packed_count; di < peeled_dims.size(); ++di) {
+                          const PeeledDimRef& pd = peeled_dims[di];
+                          RangeDim rd;
+                          rd.kind = pd.kind;
+                          if (pd.kind == RangeDim::Kind::kRange) {
+                            SV_ASSIGN_OR_RETURN(const int64_t hi, EvalConstI64(*pd.msb, env));
+                            SV_ASSIGN_OR_RETURN(const int64_t lo, EvalConstI64(*pd.lsb, env));
+                            rd.msb = make_const_int_expr(hi, pd.msb->loc);
+                            rd.lsb = make_const_int_expr(lo, pd.lsb->loc);
+                          } else {
+                            auto sz_res = EvalConstI64(*pd.msb, env);
+                            if (sz_res.has_value()) {
+                              rd.msb = make_const_int_expr(*sz_res, pd.msb->loc);
+                            } else if (const auto* kid = std::get_if<IdentExpr>(&pd.msb->node);
+                                       kid != nullptr) {
+                              rd.kind = RangeDim::Kind::kAssociative;
+                              rd.assoc_key_type = kid->name;
+                            } else {
+                              return std::unexpected(std::move(sz_res).error());
+                            }
+                          }
+                          udim_ast.push_back(std::move(rd));
+                        }
+                        SV_ASSIGN_OR_RETURN(auto resolved_udims, detail::ResolveUnpackedDimsElab(
+                                                                     udim_ast, env, pkg_envs_));
+                        resolved_udims.insert(resolved_udims.end(), base_rt.unpacked_dims.begin(),
+                                              base_rt.unpacked_dims.end());
+                        base_rt.unpacked_dims = std::move(resolved_udims);
+                        child_type_overrides.insert_or_assign(target_name, base_rt);
+                        child_preview_env.Typedefs().insert_or_assign(target_name,
+                                                                      std::move(base_rt));
+                        return OkStatus();
+                      }
                     }
                   }
-                  if (const ResolvedType* tv = lookup->FindTypedef(ov_id->name); tv != nullptr) {
-                    if (!target_name.empty()) {
-                      child_type_overrides.insert_or_assign(target_name, *tv);
+
+                  if (const auto* ov_id = std::get_if<IdentExpr>(&ov_expr->node);
+                      ov_id != nullptr) {
+                    const ScopeEnv* lookup = &env;
+                    std::string pkg_scope = ov_id->package_scope.Str();
+                    std::string id_type_name = ov_id->name;
+                    if (pkg_scope.empty() && !ov_id->scope_chain.empty()) {
+                      pkg_scope = ov_id->scope_chain.front().name;
+                      if (ov_id->scope_chain.size() > 1u) {
+                        id_type_name.clear();
+                        for (size_t si = 1u; si < ov_id->scope_chain.size(); ++si) {
+                          id_type_name += ov_id->scope_chain[si].name;
+                          id_type_name += "::";
+                        }
+                        id_type_name += ov_id->name;
+                      }
                     }
-                    continue;
-                  }
-                  if (child_param != nullptr && child_param->is_type_param) {
-                    DataType named_dt;
-                    named_dt.kind = BaseTypeKind::kNamed;
-                    named_dt.type_name = ov_id->name;
-                    named_dt.package_name = ov_id->package_scope;
-                    SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(named_dt, env));
-                    if (!target_name.empty()) {
-                      child_type_overrides.insert_or_assign(target_name, std::move(rt));
+                    if (!pkg_scope.empty()) {
+                      if (const auto pit = pkg_envs_.find(pkg_scope); pit != pkg_envs_.end()) {
+                        lookup = &pit->second;
+                      } else {
+                        lookup = nullptr;
+                      }
                     }
-                    continue;
-                  }
-                  if (const AggregateConstValue* agv = lookup->FindAggregateParam(ov_id->name);
-                      agv != nullptr && !agv->IsScalar()) {
-                    if (!target_name.empty()) {
-                      child_aggregate_overrides.insert_or_assign(
-                          target_name, std::make_shared<const AggregateConstValue>(*agv));
+                    if (lookup != nullptr) {
+                      if (const ResolvedType* tv = lookup->FindTypedef(id_type_name);
+                          tv != nullptr) {
+                        child_type_overrides.insert_or_assign(target_name, *tv);
+                        child_preview_env.Typedefs().insert_or_assign(target_name, *tv);
+                        return OkStatus();
+                      }
+                    }
+                    if (cp.is_type_param) {
+                      DataType named_dt;
+                      named_dt.kind = BaseTypeKind::kNamed;
+                      named_dt.type_name = id_type_name;
+                      named_dt.package_name = pkg_scope;
+                      SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(named_dt, env));
+                      child_type_overrides.insert_or_assign(target_name, rt);
+                      child_preview_env.Typedefs().insert_or_assign(target_name, std::move(rt));
+                      return OkStatus();
+                    }
+                    const bool direct_pkg_or_local =
+                        lookup != nullptr && ov_id->scope_chain.size() <= 1u &&
+                        (ov_id->scope_chain.empty() ||
+                         ov_id->scope_chain.front().param_args.empty());
+                    if (direct_pkg_or_local) {
+                      if (const AggregateConstValue* agv = lookup->FindAggregateParam(ov_id->name);
+                          agv != nullptr && !agv->IsScalar()) {
+                        child_aggregate_overrides.insert_or_assign(
+                            target_name, std::make_shared<const AggregateConstValue>(*agv));
+                        if (auto ert = ResolveType(cp.type, child_preview_env); ert.has_value()) {
+                          ert->unpacked_dims.clear();
+                          child_preview_env.ParamTypes().insert_or_assign(target_name,
+                                                                          std::move(*ert));
+                        }
+                        child_preview_env.AggregateParams().insert_or_assign(target_name, *agv);
+                        if (const std::vector<ConstValue>* av = lookup->FindArrayParam(ov_id->name);
+                            av != nullptr) {
+                          child_array_overrides.insert_or_assign(target_name, *av);
+                          child_preview_env.ArrayParams().insert_or_assign(target_name, *av);
+                        }
+                        return OkStatus();
+                      }
                       if (const std::vector<ConstValue>* av = lookup->FindArrayParam(ov_id->name);
                           av != nullptr) {
                         child_array_overrides.insert_or_assign(target_name, *av);
+                        if (auto ert = ResolveType(cp.type, child_preview_env); ert.has_value()) {
+                          ert->unpacked_dims.clear();
+                          child_preview_env.ParamTypes().insert_or_assign(target_name,
+                                                                          std::move(*ert));
+                        }
+                        child_preview_env.ArrayParams().insert_or_assign(target_name, *av);
+                        return OkStatus();
                       }
                     }
-                    continue;
                   }
-                  if (const std::vector<ConstValue>* av = lookup->FindArrayParam(ov_id->name);
-                      av != nullptr) {
-                    if (!target_name.empty()) {
-                      child_array_overrides.insert_or_assign(target_name, *av);
-                    }
-                    continue;
-                  }
-                }
-                std::optional<ResolvedType> target_rt;
-                std::vector<ResolvedUnpackedDim> target_udims;
-                bool expect_aggregate = false;
-                if (child_param != nullptr) {
-                  if (auto crt = ResolveType(child_param->type, env); crt.has_value()) {
+
+                  std::optional<ResolvedType> target_rt;
+                  std::vector<ResolvedUnpackedDim> target_udims;
+                  bool expect_aggregate = false;
+                  if (auto crt = ResolveType(cp.type, child_preview_env); crt.has_value()) {
                     if (!crt->is_packed && !crt->struct_fields.empty()) {
                       expect_aggregate = true;
                     }
                     target_rt = std::move(*crt);
                   }
-                  if (!child_param->unpacked_dims.empty()) {
-                    if (auto cud = detail::ResolveUnpackedDimsElab(child_param->unpacked_dims, env,
-                                                                   pkg_envs_);
+                  if (!cp.unpacked_dims.empty()) {
+                    if (auto cud = detail::ResolveUnpackedDimsElab(cp.unpacked_dims,
+                                                                   child_preview_env, pkg_envs_);
                         cud.has_value()) {
                       target_udims = std::move(*cud);
                       expect_aggregate = true;
@@ -2302,13 +2570,16 @@ class Elaborator {
                     target_rt->unpacked_dims.clear();
                     expect_aggregate = true;
                   }
-                }
-                if (expect_aggregate || std::holds_alternative<AssignPatternExpr>(ov.expr->node)) {
-                  auto agg_val = detail::EvalElabAggregateConst(
-                      *ov.expr, env, pkg_envs_, target_rt.has_value() ? &(*target_rt) : nullptr,
-                      target_udims.empty() ? nullptr : &target_udims);
-                  if (agg_val.has_value() && !agg_val->IsScalar()) {
-                    if (!target_name.empty()) {
+                  if (expect_aggregate ||
+                      std::holds_alternative<AssignPatternExpr>(ov_expr->node)) {
+                    auto agg_val = detail::EvalElabAggregateConst(
+                        *ov_expr, env, pkg_envs_, target_rt.has_value() ? &(*target_rt) : nullptr,
+                        target_udims.empty() ? nullptr : &target_udims);
+                    if (agg_val.has_value() && !agg_val->IsScalar()) {
+                      if (target_rt.has_value()) {
+                        child_preview_env.ParamTypes().insert_or_assign(target_name, *target_rt);
+                      }
+                      child_preview_env.AggregateParams().insert_or_assign(target_name, *agg_val);
                       if (target_udims.size() == 1u) {
                         if (const auto* arr = agg_val->AsArray(); arr != nullptr) {
                           std::vector<ConstValue> flat;
@@ -2323,6 +2594,7 @@ class Elaborator {
                             }
                           }
                           if (all_scalar) {
+                            child_preview_env.ArrayParams().insert_or_assign(target_name, flat);
                             child_array_overrides.insert_or_assign(target_name, std::move(flat));
                           }
                         }
@@ -2330,21 +2602,50 @@ class Elaborator {
                       child_aggregate_overrides.insert_or_assign(
                           target_name,
                           std::make_shared<const AggregateConstValue>(std::move(*agg_val)));
+                      return OkStatus();
                     }
-                    continue;
-                  }
-                  if (agg_val.has_value()) {
-                    if (auto sc = ToConstValue(*agg_val); sc.has_value()) {
-                      if (!target_name.empty()) {
+                    if (agg_val.has_value()) {
+                      if (auto sc = ToConstValue(*agg_val); sc.has_value()) {
+                        child_preview_env.params.insert_or_assign(
+                            target_name,
+                            CastParamOverrideToDeclaredType(cp, *sc, child_preview_env));
                         child_overrides.insert_or_assign(target_name, std::move(*sc));
+                        return OkStatus();
                       }
-                      continue;
                     }
                   }
-                }
-                SV_ASSIGN_OR_RETURN(ConstValue val, EvalConst(*ov.expr, env));
-                if (!target_name.empty()) {
+                  SV_ASSIGN_OR_RETURN(ConstValue val, EvalConst(*ov_expr, env));
+                  child_preview_env.params.insert_or_assign(
+                      target_name, CastParamOverrideToDeclaredType(cp, val, child_preview_env));
                   child_overrides.insert_or_assign(target_name, std::move(val));
+                  return OkStatus();
+                };
+
+                if (child_mod.has_param_port_list) {
+                  for (const ParamDecl& cp : child_mod.params) {
+                    SV_RETURN_IF_ERROR(process_child_param(cp));
+                  }
+                } else {
+                  for (const ParamDecl& cp : child_mod.params) {
+                    SV_RETURN_IF_ERROR(process_child_param(cp));
+                  }
+                  for (const ModuleItem& ci : child_mod.items) {
+                    if (const auto* td = std::get_if<TypedefDecl>(&ci.node); td != nullptr) {
+                      std::vector<std::pair<std::string, Logic4>> inline_enums;
+                      if (auto rt = ResolveType(td->type, child_preview_env, &inline_enums);
+                          rt.has_value()) {
+                        (void)ResolveTypedefUnpackedDims(*td, child_preview_env, *rt);
+                        if (td->type.kind == BaseTypeKind::kEnum) {
+                          for (const auto& [ename, eval] : inline_enums) {
+                            child_preview_env.Enums().insert_or_assign(ename, eval);
+                          }
+                        }
+                        child_preview_env.Typedefs().insert_or_assign(td->name, std::move(*rt));
+                      }
+                    } else if (const auto* bp = std::get_if<ParamDecl>(&ci.node); bp != nullptr) {
+                      SV_RETURN_IF_ERROR(process_child_param(*bp));
+                    }
+                  }
                 }
               }
               const std::string cname =
@@ -4556,7 +4857,7 @@ class Elaborator {
           (expr != nullptr && expr->loc.IsKnown()) ? expr->loc : child.inst_ast->loc;
 
       if (port.port_dir == PortDir::kInout) {
-        if (is_non_lvalue_expr) {
+        if (is_non_lvalue_expr && !opts_.vcs_compat) {
           return std::unexpected(Error::Make(
               ErrorCode::kElaboration,
               sv::Format("inout port '{}' cannot be connected to a non-lvalue expression "

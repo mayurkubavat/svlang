@@ -698,7 +698,7 @@ class Scanner {
           if (rem[1] == '=') {
             return emit(2, TokenKind::kColonEq);
           }
-          if (rem[1] == '/') {
+          if (rem[1] == '/' && !(rem.size() >= 3 && (rem[2] == '/' || rem[2] == '*'))) {
             return emit(2, TokenKind::kColonSlash);
           }
         }
