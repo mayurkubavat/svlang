@@ -23,8 +23,8 @@ use sv_netlist::{CheckKind, ClockSpec, FreeKind, MemId, NetOp, Netlist, ValueId,
 use sv_semantic::{BitState, CVal, PropKind, SampledKind};
 
 use crate::{
-    bits, bits_x_as_one, check_label, rejected, symbol, unsupported, Btor2AbstractionInput, Btor2XSource, CaseEqMode,
-    Fail, NonResettableInit, Writer,
+    bits, bits_x_as_one, check_label, symbol, Btor2AbstractionInput, Btor2XSource, CaseEqMode, Fail, NonResettableInit,
+    Writer,
 };
 
 /// Classification of statically reachable `X`/`Z` constant bits in a netlist operand.
@@ -415,7 +415,7 @@ impl Writer<'_> {
                 self.op("read", w, &[m, a], "")
             }
             ValueKind::Sampled(i) => self.sampled(*i)?,
-            ValueKind::ClockEdge(c) => self.clock_edge_node(*c)?,
+            ValueKind::ClockEdge(c) => self.clock_edge_node(id, *c)?,
             ValueKind::Op { op: op @ (NetOp::CaseEq | NetOp::CaseNeq), args } => {
                 let is_eq = matches!(op, NetOp::CaseEq);
                 match self.case_eq_decision(is_eq, args) {
@@ -425,7 +425,7 @@ impl Writer<'_> {
                         self.cmp(if is_eq { "eq" } else { "neq" }, a0, a1)
                     }
                     CaseEqDecision::FoldConst(val) => self.num(1, u64::from(val)),
-                    CaseEqDecision::Reject(msg) => return rejected(msg),
+                    CaseEqDecision::Reject(msg) => return self.rejected_value(id, msg),
                 }
             }
             ValueKind::Op { op, args } => {
@@ -433,13 +433,20 @@ impl Writer<'_> {
                 for x in args {
                     a.push(self.value(*x)?);
                 }
-                self.netop(op, &a, args, w)?
+                self.netop(id, op, &a, args, w)?
             }
         })
     }
 
     /// Lowers a combinational [`NetOp`] node over already-lowered Btor2 operands `a`.
-    pub(crate) fn netop(&mut self, op: &NetOp, a: &[u32], ids: &[ValueId], w: u32) -> Result<u32, Fail> {
+    pub(crate) fn netop(
+        &mut self,
+        cur_id: ValueId,
+        op: &NetOp,
+        a: &[u32],
+        ids: &[ValueId],
+        w: u32,
+    ) -> Result<u32, Fail> {
         use NetOp::*;
         Ok(match op {
             Add => self.bin("add", a[0], a[1]),
@@ -452,7 +459,7 @@ impl Writer<'_> {
             Pow => {
                 let e = self.nl.value(ids[1]);
                 let ValueKind::Const(c) = &e.kind else {
-                    return unsupported("non-constant power");
+                    return self.unsupported_value(cur_id, "non-constant power");
                 };
                 let exp = if !c.known() || c.v.is_neg() || c.v.active_bits() > 13 {
                     None
@@ -460,7 +467,7 @@ impl Writer<'_> {
                     c.v.to_i128().filter(|&e| (0..=4096).contains(&e))
                 };
                 let Some(exp) = exp else {
-                    return unsupported("power with a negative, unknown or large exponent");
+                    return self.unsupported_value(cur_id, "power with a negative, unknown or large exponent");
                 };
                 let mut r = self.num(w, 1);
                 for _ in 0..exp {
@@ -499,7 +506,7 @@ impl Writer<'_> {
                 match self.case_eq_decision(is_eq, ids) {
                     CaseEqDecision::TwoStateCompare => self.cmp(if is_eq { "eq" } else { "neq" }, a[0], a[1]),
                     CaseEqDecision::FoldConst(val) => self.num(1, u64::from(val)),
-                    CaseEqDecision::Reject(msg) => return rejected(msg),
+                    CaseEqDecision::Reject(msg) => return self.rejected_value(cur_id, msg),
                 }
             }
             WildEq { rhs } | WildNeq { rhs } => {
@@ -562,7 +569,9 @@ impl Writer<'_> {
                 let one = self.num(32, 1);
                 self.cmp("ulte", c, one)
             }
-            IsUnknown => return rejected("$isunknown (X and Z are not modelled: values are two-state)"),
+            IsUnknown => {
+                return self.rejected_value(cur_id, "$isunknown (X and Z are not modelled: values are two-state)");
+            }
         })
     }
 
@@ -748,6 +757,7 @@ impl Writer<'_> {
         }
         let mem = &self.nl.memories[id.0 as usize];
         let mem_name = mem.name.clone();
+        let mem_loc = mem.loc;
         let mem_width = mem.width;
         let mem_default = mem.default_init.clone();
         let mem_init = mem.init.clone();
@@ -780,10 +790,14 @@ impl Writer<'_> {
                     m
                 } else {
                     if nr_mode == NonResettableInit::Free && mem_init.iter().any(|(_, cv)| !cv.known()) {
-                        return unsupported(format!(
-                            "unknown initial word values of memory {} kept as an array (raise the blast limit)",
-                            mem_name
-                        ));
+                        return self.unsupported_at(
+                            mem_loc,
+                            Some(&mem_name),
+                            format!(
+                                "unknown initial word values of memory {} kept as an array (raise the blast limit)",
+                                mem_name
+                            ),
+                        );
                     }
                     let base_name = self.unique(&format!("{}_meminit_{}", self.opts.name_prefix, id.0));
                     let base = self.line(format!("state {s} {base_name}"));
@@ -803,10 +817,11 @@ impl Writer<'_> {
             }
             None => {
                 if !mem_init.is_empty() {
-                    return unsupported(format!(
-                        "initial values of memory {} kept as an array (raise the blast limit)",
-                        mem_name
-                    ));
+                    return self.unsupported_at(
+                        mem_loc,
+                        Some(&mem_name),
+                        format!("initial values of memory {} kept as an array (raise the blast limit)", mem_name),
+                    );
                 }
                 let name = self.unique(&mem_name);
                 self.line(format!("state {s} {name}"))
@@ -937,15 +952,18 @@ impl Writer<'_> {
                 ),
             },
             CaseEqMode::TwoStateAll => match (l_xz, r_xz) {
-                (StaticXz::None, StaticXz::None) => CaseEqDecision::TwoStateCompare,
-                (StaticXz::Definite, StaticXz::None) | (StaticXz::None, StaticXz::Definite) => {
-                    // Under 2-state semantics no non-X signal bit is X/Z, so `===` against a
-                    // definite static X/Z literal is strictly 0 and `!==` is strictly 1.
-                    CaseEqDecision::FoldConst(!is_eq)
-                }
-                _ => CaseEqDecision::Reject(
+                (StaticXz::Definite, StaticXz::Definite) => CaseEqDecision::Reject(
                     "case equality (=== / !==) with ambiguous X/Z operands (X and Z are not modelled: lower with lower_dual_rail first)",
                 ),
+                (StaticXz::Definite, _) | (_, StaticXz::Definite) => {
+                    // Under 2-state semantics non-definite operands hold 2-state values, so
+                    // `===` against a definite static X/Z literal is strictly 0 and `!==` is 1.
+                    CaseEqDecision::FoldConst(!is_eq)
+                }
+                (StaticXz::None | StaticXz::Maybe, StaticXz::None | StaticXz::Maybe) => {
+                    // Under 2-state Btor2, conditional `'x` arms are already modelled as 2-state values.
+                    CaseEqDecision::TwoStateCompare
+                }
             },
         }
     }
@@ -960,30 +978,16 @@ impl Writer<'_> {
         )
     }
 
-    /// Under [`CaseEqMode::TwoStateAll`], returns a mask of dead `Const` and pure structural
-    /// wrapper nodes (`Concat`, `Slice`, `ZeroExt`, `SignExt`, `CastFourState`) whose sole
-    /// consumers are short-circuited `CaseEq`/`CaseNeq` comparisons, so they are not eagerly
-    /// emitted as spurious `<prefix>_x_*` free inputs or recorded in `x_sources.x_const_inputs`
-    /// (while never suppressing failable ops on unrelated dead wires).
-    fn dead_folded_case_eq_nodes(&self, trace_outputs: bool) -> Option<Vec<bool>> {
-        if self.opts.case_eq_mode != CaseEqMode::TwoStateAll {
-            return None;
-        }
+    /// Computes the mask of netlist [`ValueId`]s reachable from active Btor2 roots
+    /// (primary/undriven inputs, outputs, non-cut states, emitted checks, liveness,
+    /// reset, read memories' write ports, and traces when `trace_outputs` is enabled).
+    /// Dead/unobserved value nodes and operands of short-circuited `CaseEq`/`CaseNeq`
+    /// nodes are excluded so they do not eagerly fail or emit spurious free X inputs.
+    fn live_values(&self, trace_outputs: bool) -> Vec<bool> {
         let nl = self.nl;
         let n = nl.values.len();
-        let mut folded = vec![false; n];
-        let mut any_folded = false;
-        for (i, slot) in folded.iter_mut().enumerate() {
-            if self.is_folded_case_eq(ValueId(i as u32)) {
-                *slot = true;
-                any_folded = true;
-            }
-        }
-        if !any_folded {
-            return None;
-        }
-
         let mut live = vec![false; n];
+        let mut live_mems = vec![false; nl.memories.len()];
         let mut stack: Vec<ValueId> = Vec::new();
         let mark = |id: ValueId, live: &mut [bool], stack: &mut Vec<ValueId>| {
             let idx = id.0 as usize;
@@ -1000,14 +1004,7 @@ impl Writer<'_> {
         };
 
         for (i, v) in nl.values.iter().enumerate() {
-            if matches!(
-                v.kind,
-                ValueKind::Input(_)
-                    | ValueKind::Undriven(_)
-                    | ValueKind::StateOut(_)
-                    | ValueKind::ClockEdge(_)
-                    | ValueKind::MemRead { .. }
-            ) {
+            if matches!(v.kind, ValueKind::Input(_) | ValueKind::Undriven(_)) {
                 mark(ValueId(i as u32), &mut live, &mut stack);
             }
         }
@@ -1031,27 +1028,10 @@ impl Writer<'_> {
                 mark(ar.value, &mut live, &mut stack);
             }
         }
-        for m in &nl.memories {
-            for wp in &m.writes {
-                mark(wp.addr, &mut live, &mut stack);
-                mark(wp.data, &mut live, &mut stack);
-                mark(wp.enable, &mut live, &mut stack);
-                if let Some(c) = wp.clock {
-                    mark_clk(c, &mut live, &mut stack);
-                }
-            }
-        }
-        for s in &nl.sampled {
-            mark(s.out, &mut live, &mut stack);
-            mark(s.expr, &mut live, &mut stack);
-            if let Some(c) = s.clock {
-                mark_clk(c, &mut live, &mut stack);
-            }
-            if let Some(g) = s.gate {
-                mark(g, &mut live, &mut stack);
-            }
-        }
         for c in &nl.checks {
+            if c.kind == CheckKind::Cover && !self.opts.covers {
+                continue;
+            }
             mark(c.enable, &mut live, &mut stack);
             mark(c.expr, &mut live, &mut stack);
             if let Some(clk) = c.clock {
@@ -1072,12 +1052,36 @@ impl Writer<'_> {
         }
 
         while let Some(id) = stack.pop() {
-            if folded[id.0 as usize] {
+            if self.is_folded_case_eq(id) {
                 // Short-circuited `CaseEq`/`CaseNeq` does not consume its operands.
                 continue;
             }
             match &nl.value(id).kind {
-                ValueKind::MemRead { addr, .. } => mark(*addr, &mut live, &mut stack),
+                ValueKind::MemRead { mem, addr } => {
+                    mark(*addr, &mut live, &mut stack);
+                    let midx = mem.0 as usize;
+                    if midx < live_mems.len() && !live_mems[midx] {
+                        live_mems[midx] = true;
+                        for wp in &nl.memories[midx].writes {
+                            mark(wp.addr, &mut live, &mut stack);
+                            mark(wp.data, &mut live, &mut stack);
+                            mark(wp.enable, &mut live, &mut stack);
+                            if let Some(c) = wp.clock {
+                                mark_clk(c, &mut live, &mut stack);
+                            }
+                        }
+                    }
+                }
+                ValueKind::Sampled(si) => {
+                    let s = &nl.sampled[*si];
+                    mark(s.expr, &mut live, &mut stack);
+                    if let Some(c) = s.clock {
+                        mark_clk(c, &mut live, &mut stack);
+                    }
+                    if let Some(g) = s.gate {
+                        mark(g, &mut live, &mut stack);
+                    }
+                }
                 ValueKind::ClockEdge(c) => mark_clk(*c, &mut live, &mut stack),
                 ValueKind::Op { args, .. } => {
                     for &a in args {
@@ -1088,25 +1092,7 @@ impl Writer<'_> {
             }
         }
 
-        Some(
-            (0..n)
-                .map(|i| {
-                    !live[i]
-                        && matches!(
-                            nl.values[i].kind,
-                            ValueKind::Const(_)
-                                | ValueKind::Op {
-                                    op: NetOp::Concat
-                                        | NetOp::Slice { .. }
-                                        | NetOp::ZeroExt { .. }
-                                        | NetOp::SignExt { .. }
-                                        | NetOp::CastFourState { .. },
-                                    ..
-                                }
-                        )
-                })
-                .collect(),
-        )
+        live
     }
 
     // ---- driver
@@ -1125,18 +1111,18 @@ impl Writer<'_> {
             }
         }
         self.clock_waves();
-        let skip_dead_xz = self.dead_folded_case_eq_nodes(trace_outputs);
-        // Values in netlist order (topological), so names come out in
-        // declaration order.
-        for i in 0..nl.values.len() {
-            if skip_dead_xz.as_ref().is_some_and(|skip| skip[i]) {
+        let live = self.live_values(trace_outputs);
+        // Live values in netlist order (topological), so names come out in
+        // declaration order without eagerly failing on dead/unobserved nodes.
+        for (i, &is_live) in live.iter().enumerate() {
+            if !is_live {
                 continue;
             }
             self.value(ValueId(i as u32))?;
         }
         // Concurrent properties are written through the checks Netlist::compile_properties
         // made for them; the rest are left out, which is only safe for assertions and covers.
-        let left_out: Vec<&sv_semantic::BoundProperty> = nl
+        let left_out: Vec<(usize, &sv_semantic::BoundProperty)> = nl
             .properties
             .iter()
             .enumerate()
@@ -1144,12 +1130,15 @@ impl Writer<'_> {
                 nl.property_checks.get(*i).copied().flatten().is_none()
                     && nl.property_liveness.get(*i).copied().flatten().is_none()
             })
-            .map(|(_, p)| p)
             .collect();
         if !left_out.is_empty() {
-            let assumes = left_out.iter().any(|p| matches!(p.kind, PropKind::Assume | PropKind::Restrict));
-            if assumes {
-                return unsupported(
+            if let Some((idx, prop)) =
+                left_out.iter().find(|(_, p)| matches!(p.kind, PropKind::Assume | PropKind::Restrict))
+            {
+                let hier = nl.property_names.get(*idx).map(String::as_str);
+                return self.unsupported_at(
+                    prop.loc,
+                    hier,
                     "concurrent assumptions in the RTL (assume or restrict property) that are not compiled to checks: leaving them out would make the model weaker than the design says",
                 );
             }
@@ -1232,6 +1221,10 @@ impl Writer<'_> {
         let mut bads = 0;
         let mut covers_left_out = 0;
         for c in &nl.checks {
+            if c.kind == CheckKind::Cover && !self.opts.covers {
+                covers_left_out += 1;
+                continue;
+            }
             let en = self.value(c.enable)?;
             let en = self.bool(en);
             let ex = self.value(c.expr)?;
@@ -1241,10 +1234,6 @@ impl Writer<'_> {
                 // what the edge sampled: whether it failed (or was hit) in the step before.
                 let edge = self.computed_edge(c.clock.expect("a computed clock"))?;
                 let cover = c.kind == CheckKind::Cover;
-                if cover && !self.opts.covers {
-                    covers_left_out += 1;
-                    continue;
-                }
                 let then = if cover { ex } else { self.un("not", ex) };
                 let then = self.bin("and", en, then);
                 let was = self.value_before(then, true);

@@ -321,3 +321,34 @@ fn inout_port_net_type_validation() {
         assert_eq!(o.status.code(), Some(0), "{tag}: stdout={} stderr={}", stdout(&o), stderr(&o));
     }
 }
+
+#[test]
+fn case_eq_mode_cli_and_stages_btor2_location() {
+    let (_, f) = source(
+        "case-eq-cli",
+        "ce.sv",
+        "module ce(input logic [3:0] a, output logic y);\n  assign y = (a !== 4'bxxxx);\nendmodule\n",
+    );
+    let path = f.to_str().unwrap();
+
+    // Default reject mode fails in btor2 and reports exact file/line in `stages` JSON.
+    let o_def = svlang(&["btor2", "--four-state", path]);
+    assert_eq!(o_def.status.code(), Some(1), "stdout={}", stdout(&o_def));
+    assert!(stderr(&o_def).contains("ce.sv:2:"), "stderr={}", stderr(&o_def));
+
+    let o_st = svlang(&["stages", "--four-state", path]);
+    assert_eq!(o_st.status.code(), Some(1));
+    let st_out = stdout(&o_st);
+    assert!(st_out.contains("\"blocked_at\": \"btor2\""), "{st_out}");
+    assert!(st_out.contains("ce.sv\"") && st_out.contains("\"line\": 2"), "{st_out}");
+
+    // `--case-eq-mode two-state-all` succeeds for both `btor2` and `aiger --ascii`.
+    let o_btor = svlang(&["btor2", "--four-state", "--case-eq-mode", "two-state-all", path]);
+    assert_eq!(o_btor.status.code(), Some(0), "stderr={}", stderr(&o_btor));
+    let o_aig = svlang(&["aiger", "--ascii", "--four-state", "--case-eq-mode", "two-state-all", path]);
+    assert_eq!(o_aig.status.code(), Some(0), "stderr={}", stderr(&o_aig));
+
+    // Invalid `--case-eq-mode` exits with usage status 2.
+    let o_bad = svlang(&["btor2", "--case-eq-mode", "bogus", path]);
+    assert_eq!(o_bad.status.code(), Some(2));
+}

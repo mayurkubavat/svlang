@@ -652,7 +652,7 @@ impl<'a> DesignLowerer<'a> {
                         let sub_incomplete = !sw.def_written.all_in_range(sub_lo as usize, sub_hi as usize);
                         let s_signed = sub_lo == 0 && sub_w == self.slots[sidx].width && self.slots[sidx].signed;
                         let s_four = self.slots[sidx].four_state;
-                        if kind == ProcKind::LegacyComb && !sub_incomplete {
+                        if kind == ProcKind::LegacyComb && (!sub_incomplete || self.is_const_one(en)) {
                             let val = self.builder.alloc_op(
                                 NetOp::Slice { hi: sub_hi, lo: sub_lo },
                                 vec![sw.next_val],

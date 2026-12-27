@@ -102,7 +102,15 @@ impl<'a> DesignLowerer<'a> {
                 }
                 ExprKind::BitSelect { base, index, bounds, elem_width } => {
                     let base_w = arena.get(*base).ty.bit_width().unwrap_or(1);
-                    if let Some(icv) = arena.get(*index).cval.clone() {
+                    let idx_signed = arena.get(*index).ty.is_signed();
+                    let (iv_opt, icv_opt) = if let Some(icv) = arena.get(*index).cval.clone() {
+                        (None, Some(icv))
+                    } else {
+                        let iv = self.lower_in_proc(arena, *index, ctx)?.as_packed()?;
+                        let icv = self.builder.const_cval(iv).cloned().map(|c| c.cast(c.w, idx_signed));
+                        (Some(iv), icv)
+                    };
+                    if let Some(icv) = icv_opt {
                         if icv.known() {
                             if let Some(off) = sv_semantic::expr::map_bit_offset(icv.i(), *bounds, *elem_width, base_w)
                             {
@@ -125,8 +133,7 @@ impl<'a> DesignLowerer<'a> {
                         self.builder.unsup(loc, "non-constant bit-select index on LHS inside initial block");
                         return None;
                     }
-                    let iv = self.lower_in_proc(arena, *index, ctx)?.as_packed()?;
-                    let idx_signed = arena.get(*index).ty.is_signed();
+                    let iv = iv_opt.expect("index lowered when cval is None");
                     let (in_bounds, bit_lo) = proc_packed_offset(
                         &mut self.builder,
                         iv,
@@ -152,7 +159,15 @@ impl<'a> DesignLowerer<'a> {
                 ExprKind::IndexedPartSelect { base, base_idx, width, ascending, bounds, elem_width } => {
                     let base_w = arena.get(*base).ty.bit_width().unwrap_or(1);
                     let slice_w = (*width) * (*elem_width);
-                    if let Some(icv) = arena.get(*base_idx).cval.clone() {
+                    let idx_signed = arena.get(*base_idx).ty.is_signed();
+                    let (iv_opt, icv_opt) = if let Some(icv) = arena.get(*base_idx).cval.clone() {
+                        (None, Some(icv))
+                    } else {
+                        let iv = self.lower_in_proc(arena, *base_idx, ctx)?.as_packed()?;
+                        let icv = self.builder.const_cval(iv).cloned().map(|c| c.cast(c.w, idx_signed));
+                        (Some(iv), icv)
+                    };
+                    if let Some(icv) = icv_opt {
                         if icv.known() {
                             let cnt = *width as usize;
                             let lo_sv = if *ascending { icv.i() } else { icv.i() - ((*width as i128) - 1) };
@@ -173,8 +188,7 @@ impl<'a> DesignLowerer<'a> {
                         self.builder.unsup(loc, "non-constant indexed part-select on LHS inside initial block");
                         return None;
                     }
-                    let iv = self.lower_in_proc(arena, *base_idx, ctx)?.as_packed()?;
-                    let idx_signed = arena.get(*base_idx).ty.is_signed();
+                    let iv = iv_opt.expect("base_idx lowered when cval is None");
                     if *width <= 1 {
                         let (in_bounds, bit_lo) = proc_packed_offset(
                             &mut self.builder,

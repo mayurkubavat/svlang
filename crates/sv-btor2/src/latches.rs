@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 use sv_netlist::{NetOp, ValueId, ValueKind};
 
-use crate::{rejected, Fail, Writer};
+use crate::{Fail, Writer};
 
 impl Writer<'_> {
     /// Lowers transparent latch `sidx` (whose netlist output is `out`), substituting
@@ -26,11 +26,15 @@ impl Writer<'_> {
     /// any asynchronous reset mux with top priority.
     pub(crate) fn latch(&mut self, sidx: usize, out: ValueId) -> Result<u32, Fail> {
         let st = &self.nl.states[sidx];
-        let (w, next, async_reset, name) = (st.width, st.next, st.async_reset, st.name.clone());
+        let (w, next, async_reset, name, loc) = (st.width, st.next, st.async_reset, st.name.clone(), st.loc);
         if !self.latch_open.insert(sidx) {
-            return rejected(format!(
-                "latch {name}: its value depends on itself within a step (a loop through the open latch, or latches that feed each other)"
-            ));
+            return self.rejected_at(
+                loc,
+                Some(&name),
+                format!(
+                    "latch {name}: its value depends on itself within a step (a loop through the open latch, or latches that feed each other)"
+                ),
+            );
         }
         let (held, held_sym) = self.state_named(w, &name);
         self.emit_state_init(sidx, held, held_sym);
@@ -144,6 +148,6 @@ impl Writer<'_> {
             let select = matches!(op, NetOp::Mux) && i == 0;
             a.push(if select { self.value(*x)? } else { self.latch_data(*x, out, held, memo)? });
         }
-        self.netop(op, &a, args, node.width)
+        self.netop(v, op, &a, args, node.width)
     }
 }

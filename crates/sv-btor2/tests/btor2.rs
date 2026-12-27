@@ -716,7 +716,9 @@ impl BtorSim {
                 "eq" => u64::from(v(1, &self.vals) == v(2, &self.vals)),
                 "neq" => u64::from(v(1, &self.vals) != v(2, &self.vals)),
                 "ugte" => u64::from(v(1, &self.vals) >= v(2, &self.vals)),
+                "ugt" => u64::from(v(1, &self.vals) > v(2, &self.vals)),
                 "ulte" => u64::from(v(1, &self.vals) <= v(2, &self.vals)),
+                "ult" => u64::from(v(1, &self.vals) < v(2, &self.vals)),
                 "uext" => v(1, &self.vals) & Self::mask(sid_w(0)),
                 "slice" => {
                     let hi: u32 = args[2].parse().unwrap();
@@ -731,6 +733,37 @@ impl BtorSim {
                     }
                 }
                 "redor" => u64::from(v(1, &self.vals) != 0),
+                "redxor" => u64::from(v(1, &self.vals).count_ones() & 1),
+                "srl" => {
+                    let sh = v(2, &self.vals) as u32;
+                    let w = sid_w(0);
+                    if sh >= w {
+                        0
+                    } else {
+                        (v(1, &self.vals) >> sh) & Self::mask(w)
+                    }
+                }
+                "sll" => {
+                    let sh = v(2, &self.vals) as u32;
+                    let w = sid_w(0);
+                    if sh >= w {
+                        0
+                    } else {
+                        (v(1, &self.vals) << sh) & Self::mask(w)
+                    }
+                }
+                "concat" => {
+                    let hi = v(1, &self.vals);
+                    let lo = v(2, &self.vals);
+                    let lo_id: u64 = args[2].parse().unwrap();
+                    let lo_w = self
+                        .lines
+                        .iter()
+                        .find(|(i, _, _)| *i == lo_id)
+                        .map(|(_, _, a)| self.sort_w[&a[0].parse().unwrap()])
+                        .unwrap();
+                    ((hi << lo_w) | lo) & Self::mask(sid_w(0))
+                }
                 other => panic!("unsupported Btor2 op in test simulator: {other}"),
             };
             self.vals.insert(*id, out);
@@ -1397,8 +1430,8 @@ fn case_eq_modes_handle_known_operands_and_xz_literals_soundly() {
     let err_both = write(&both_xz_nl, &all_opts).unwrap_err();
     assert!(matches!(err_both, Fail::Rejected(ref msg) if msg.contains("ambiguous X/Z")), "{err_both}");
 
-    // 4. Conditional/computed X/Z cones MUST fail closed in BOTH `TwoStateKnown` and `TwoStateAll`
-    //    (never falsely proving `4'bxxxx !== (sel ? 4'bxxxx : 4'b0000)` or bypassing via free X!).
+    // 4. Conditional/computed X/Z cones MUST fail closed under strict `TwoStateKnown`, while
+    //    `TwoStateAll` folds `(Definite, Maybe)` and lowers `(None, Maybe)` to 2-state `eq`/`neq`.
     let cond_xz_nl = netlist(
         "module cxz(input logic sel, input logic [3:0] a, output logic p1, p2);\n\
            logic [3:0] rhs;\n\
@@ -1407,10 +1440,18 @@ fn case_eq_modes_handle_known_operands_and_xz_literals_soundly() {
            assign p2 = (a === rhs);\n\
          endmodule\n",
     );
-    for opts in [&known_opts, &all_opts] {
-        let err = write(&cond_xz_nl, opts).unwrap_err();
-        assert!(matches!(err, Fail::Rejected(ref msg) if msg.contains("ambiguous X/Z")), "{err}");
-    }
+    let err_known = write(&cond_xz_nl, &known_opts).unwrap_err();
+    assert!(matches!(err_known, Fail::Rejected(ref msg) if msg.contains("ambiguous X/Z")), "{err_known}");
+
+    let m_cxz = write(&cond_xz_nl, &all_opts).unwrap();
+    well_formed(&m_cxz.btor2);
+    let mut sim_cxz = BtorSim::new(&m_cxz.btor2);
+    sim_cxz.eval(&[("cxz.sel", 0), ("cxz.a", 0)]);
+    assert_eq!(sim_cxz.out("cxz.p1"), 1);
+    assert_eq!(sim_cxz.out("cxz.p2"), 1);
+    sim_cxz.eval(&[("cxz.sel", 0), ("cxz.a", 5)]);
+    assert_eq!(sim_cxz.out("cxz.p1"), 1);
+    assert_eq!(sim_cxz.out("cxz.p2"), 0);
 
     // 5. Diamond of 30 concats/slices must not blow up exponentially.
     let mut diamond_src =
@@ -1437,7 +1478,8 @@ fn case_eq_modes_handle_known_operands_and_xz_literals_soundly() {
         m_lxz.x_sources.x_const_inputs
     );
 
-    // 7. Unrelated dead failable op (`$isunknown`) is never silently swallowed when `TwoStateAll` folds another `CaseEq`.
+    // 7. Dead/unobserved `$isunknown` is pruned when not observed (`trace_outputs = false`),
+    //    while an observed `$isunknown` (via `trace_outputs = true` or output) is still rejected.
     let dead_err_nl = sv_netlist::lower_trees(
         &[sv_syntax::parse_source(
             "module derr(input logic [3:0] a, output logic ok);\n\
@@ -1455,8 +1497,11 @@ fn case_eq_modes_handle_known_operands_and_xz_literals_soundly() {
     .unwrap_netlist();
     let mut all_notrace = Options::default();
     all_notrace.case_eq_mode = sv_btor2::CaseEqMode::TwoStateAll;
-    let err_dead = write(&dead_err_nl, &all_notrace).unwrap_err();
-    assert!(matches!(err_dead, Fail::Rejected(ref msg) if msg.contains("$isunknown")), "{err_dead}");
+    let m_pruned = write(&dead_err_nl, &all_notrace).unwrap();
+    well_formed(&m_pruned.btor2);
+
+    let err_observed = write(&dead_err_nl, &all_opts).unwrap_err();
+    assert!(matches!(err_observed, Fail::Rejected(ref msg) if msg.contains("$isunknown")), "{err_observed}");
 }
 
 #[test]
@@ -1497,4 +1542,266 @@ fn external_property_honors_isunknown_is_false() {
     let m = write(&nl, &Options::default()).unwrap();
     well_formed(&m.btor2);
     assert!(lines(&m.btor2, "bad").iter().any(|l| l.ends_with(" ext.p_no_x")));
+}
+
+#[test]
+fn gray_to_binary_for_loop_bit_writes_emit_btor2_without_false_latch_loop() {
+    let nl = netlist(
+        "module g2b #(parameter int W = 4) (\n\
+           input  logic [W-1:0] g,\n\
+           input  logic         en,\n\
+           input  logic [W-1:0] d,\n\
+           output logic [W-1:0] b_mod_i,\n\
+           output logic [W-1:0] b_loc_i,\n\
+           output logic [W-1:0] q_latch\n\
+         );\n\
+           integer i;\n\
+           always @(g) begin\n\
+             for (i = 0; i < W; i = i + 1)\n\
+               b_mod_i[i] = ^(g >> i);\n\
+           end\n\
+           always_comb begin\n\
+             for (int k = 0; k < W; k++)\n\
+               b_loc_i[k] = ^(g >> k);\n\
+           end\n\
+           always @(en or d) if (en) q_latch = d;\n\
+         endmodule\n",
+    );
+    let mut opts = Options::default();
+    opts.trace_outputs = true;
+    opts.zero_init = true;
+    let m = write(&nl, &opts).unwrap();
+    well_formed(&m.btor2);
+
+    let mut sim = BtorSim::new(&m.btor2);
+    sim.eval(&[("g2b.g", 0b1101), ("g2b.en", 1), ("g2b.d", 0xA)]);
+    assert_eq!(sim.out("g2b.b_mod_i"), 0b1001);
+    assert_eq!(sim.out("g2b.b_loc_i"), 0b1001);
+    assert_eq!(sim.out("g2b.q_latch"), 0xA);
+    sim.step();
+    sim.eval(&[("g2b.g", 0b0110), ("g2b.en", 0), ("g2b.d", 0x3)]);
+    assert_eq!(sim.out("g2b.b_mod_i"), 0b0100);
+    assert_eq!(sim.out("g2b.b_loc_i"), 0b0100);
+    assert_eq!(sim.out("g2b.q_latch"), 0xA);
+}
+
+#[test]
+fn two_state_all_casez_conditional_x_mux_and_stable_emit_and_simulate() {
+    let mut nl = sv_netlist::lower_trees(
+        &[sv_syntax::parse_source(
+            "module ts_hard (\n\
+               input  logic       clk,\n\
+               input  logic       rst,\n\
+               input  logic [1:0] sel,\n\
+               input  logic [3:0] din,\n\
+               input  logic [3:0] dyn_pat,\n\
+               output logic [3:0] mux_x,\n\
+               output logic       neq_zero,\n\
+               output logic       wild_hit,\n\
+               output logic       dyn_hit,\n\
+               output logic       is_stable\n\
+             );\n\
+               always_comb begin\n\
+                 case (sel)\n\
+                   2'd0:    mux_x = 4'h0;\n\
+                   2'd1:    mux_x = din;\n\
+                   default: mux_x = 'x;\n\
+                 endcase\n\
+               end\n\
+               assign neq_zero = (mux_x !== 4'h0);\n\
+               always_comb begin\n\
+                 casez (din)\n\
+                   4'b1??0: wild_hit = 1'b1;\n\
+                   default: wild_hit = 1'b0;\n\
+                 endcase\n\
+               end\n\
+               always_comb begin\n\
+                 casez (din)\n\
+                   dyn_pat: dyn_hit = 1'b1;\n\
+                   default: dyn_hit = 1'b0;\n\
+                 endcase\n\
+               end\n\
+               logic [3:0] reg_d;\n\
+               always_ff @(posedge clk) if (rst) reg_d <= 4'h0; else reg_d <= din;\n\
+               always_ff @(posedge clk) is_stable <= $stable(reg_d);\n\
+               p_rst_stable: assert property (@(posedge clk) disable iff (rst !== 1'b0) (reg_d == 4'h0) |-> (din === din));\n\
+             endmodule\n",
+            "ts_hard.sv",
+            Default::default(),
+        )],
+        &[],
+        &[],
+        &LowerConfig { allow_four_state_ops: true, ..LowerConfig::default() },
+    )
+    .unwrap_netlist();
+    let _ = nl.compile_properties(&sv_netlist::PropertyOptions::default());
+
+    let mut opts = Options::default();
+    opts.case_eq_mode = sv_btor2::CaseEqMode::TwoStateAll;
+    opts.trace_outputs = true;
+    opts.zero_init = true;
+    let m = write(&nl, &opts).unwrap();
+    well_formed(&m.btor2);
+
+    let mut sim = BtorSim::new(&m.btor2);
+    sim.eval(&[
+        ("ts_hard.clk", 0),
+        ("ts_hard.rst", 0),
+        ("ts_hard.sel", 0),
+        ("ts_hard.din", 0b1010),
+        ("ts_hard.dyn_pat", 0b1010),
+    ]);
+    assert_eq!(sim.out("ts_hard.neq_zero"), 0);
+    assert_eq!(sim.out("ts_hard.wild_hit"), 1);
+    assert_eq!(sim.out("ts_hard.dyn_hit"), 1);
+    sim.step();
+    sim.eval(&[
+        ("ts_hard.clk", 0),
+        ("ts_hard.rst", 0),
+        ("ts_hard.sel", 1),
+        ("ts_hard.din", 0b1010),
+        ("ts_hard.dyn_pat", 0b0001),
+    ]);
+    assert_eq!(sim.out("ts_hard.neq_zero"), 1);
+    assert_eq!(sim.out("ts_hard.wild_hit"), 1);
+    assert_eq!(sim.out("ts_hard.dyn_hit"), 0);
+}
+
+#[test]
+fn btor2_fail_reports_source_location_and_hierarchical_instance_path() {
+    // 1. CaseEq inside a sub-instance.
+    let ce_nl = sv_netlist::lower_trees(
+        &[sv_syntax::parse_source(
+            "module leaf_ce(input logic [3:0] a, b, output logic y);\n\
+               assign y = (a === b);\n\
+             endmodule\n\
+             module top_ce(input logic [3:0] a, b, output logic y);\n\
+               leaf_ce u_sub(.a(a), .b(b), .y(y));\n\
+             endmodule\n",
+            "hier_ce.sv",
+            Default::default(),
+        )],
+        &["top_ce".into()],
+        &[],
+        &LowerConfig { allow_four_state_ops: true, ..LowerConfig::default() },
+    )
+    .unwrap_netlist();
+    let err_ce = write(&ce_nl, &Options::default()).unwrap_err();
+    assert_eq!(err_ce.loc().map(|(f, l, _)| (f, l)), Some(("hier_ce.sv", 2)), "{err_ce}");
+    assert!(
+        err_ce.hier_path().is_some_and(|h| h.contains("top_ce.u_sub")),
+        "expected sub-instance hier path, got {:?} ({err_ce})",
+        err_ce.hier_path()
+    );
+    let rendered = err_ce.to_string();
+    assert!(rendered.contains("hier_ce.sv:2:") && rendered.contains("not modelled:"), "{rendered}");
+
+    // 2. $isunknown inside a sub-instance.
+    let unk_nl = sv_netlist::lower_trees(
+        &[sv_syntax::parse_source(
+            "module leaf_unk(input logic [3:0] a, output logic u);\n\
+               assign u = $isunknown(a);\n\
+             endmodule\n\
+             module top_unk(input logic [3:0] a, output logic u);\n\
+               leaf_unk u_chk(.a(a), .u(u));\n\
+             endmodule\n",
+            "hier_unk.sv",
+            Default::default(),
+        )],
+        &["top_unk".into()],
+        &[],
+        &LowerConfig { allow_four_state_ops: true, ..LowerConfig::default() },
+    )
+    .unwrap_netlist();
+    let err_unk = write(&unk_nl, &Options::default()).unwrap_err();
+    assert_eq!(err_unk.loc().map(|(f, l, _)| (f, l)), Some(("hier_unk.sv", 2)), "{err_unk}");
+    assert!(
+        err_unk.hier_path().is_some_and(|h| h.contains("top_unk.u_chk")),
+        "expected sub-instance hier path, got {:?} ({err_unk})",
+        err_unk.hier_path()
+    );
+
+    // 3. Latch loop inside a sub-instance.
+    let latch_nl = sv_netlist::lower_trees(
+        &[sv_syntax::parse_source(
+            "module leaf_lat(input logic en, output logic q);\n\
+               always_latch if (en) q = ~q;\n\
+             endmodule\n\
+             module top_lat(input logic en, output logic q);\n\
+               leaf_lat u_lat(.en(en), .q(q));\n\
+             endmodule\n",
+            "hier_lat.sv",
+            Default::default(),
+        )],
+        &["top_lat".into()],
+        &[],
+        &LowerConfig::default(),
+    )
+    .unwrap_netlist();
+    let err_lat = write(&latch_nl, &Options::default()).unwrap_err();
+    assert_eq!(err_lat.loc().map(|(f, l, _)| (f, l)), Some(("hier_lat.sv", 2)), "{err_lat}");
+    assert_eq!(err_lat.hier_path(), Some("top_lat.u_lat.q"), "{err_lat}");
+    assert!(err_lat.to_string().contains("latch top_lat.u_lat.q: its value depends on itself"), "{err_lat}");
+
+    // 4. Unclocked $past in a both-edges design.
+    let samp_nl = sv_netlist::lower_trees(
+        &[sv_syntax::parse_source(
+            "module top_samp(input logic clk, a, output logic p, n, y);\n\
+               always_ff @(posedge clk) p <= a;\n\
+               always_ff @(negedge clk) n <= a;\n\
+               assign y = $past(a);\n\
+             endmodule\n",
+            "hier_samp.sv",
+            Default::default(),
+        )],
+        &["top_samp".into()],
+        &[],
+        &LowerConfig::default(),
+    )
+    .unwrap_netlist();
+    let mut both = Options::default();
+    both.both_edges = true;
+    let err_samp = write(&samp_nl, &both).unwrap_err();
+    assert_eq!(err_samp.loc().map(|(f, l, _)| (f, l)), Some(("hier_samp.sv", 4)), "{err_samp}");
+    assert!(
+        err_samp.hier_path().is_some_and(|h| h.contains("top_samp.y")),
+        "expected hier path for unclocked $past, got {:?} ({err_samp})",
+        err_samp.hier_path()
+    );
+    assert!(err_samp.to_string().contains("not supported yet:"), "{err_samp}");
+}
+
+#[test]
+fn untyped_assign_patterns_and_unpacked_eq_emit_and_simulate_in_btor2() {
+    let nl = netlist(
+        "module pat_btor (\n\
+           input  logic [3:0][1:0] sig,\n\
+           input  logic [3:0]      x0, x1,\n\
+           output logic            ok_pa,\n\
+           output logic            ok_ua,\n\
+           output logic            ok_in,\n\
+           output logic [3:0]      out_idx,\n\
+           output logic [3:0]      out_rep\n\
+         );\n\
+           logic [3:0] arr [0:1];\n\
+           assign arr     = '{x0, x1};\n\
+           assign ok_pa   = (sig == '{2'd1, 2'd1, 2'd0, 2'd0});\n\
+           assign ok_ua   = (arr == '{4'hA, 4'h5});\n\
+           assign ok_in   = (sig inside { '{2'd1, 2'd1, 2'd0, 2'd0}, '{default: 2'd0} });\n\
+           assign out_idx = '{0: 1'b1, 2: 1'b1, default: 1'b0};\n\
+           assign out_rep = '{2{2{1'b1}}};\n\
+         endmodule\n",
+    );
+    let mut opts = Options::default();
+    opts.trace_outputs = true;
+    let m = write(&nl, &opts).unwrap();
+    well_formed(&m.btor2);
+
+    let mut sim = BtorSim::new(&m.btor2);
+    sim.eval(&[("pat_btor.sig", 0x50), ("pat_btor.x0", 0xA), ("pat_btor.x1", 0x5)]);
+    assert_eq!(sim.out("pat_btor.ok_pa"), 1);
+    assert_eq!(sim.out("pat_btor.ok_ua"), 1);
+    assert_eq!(sim.out("pat_btor.ok_in"), 1);
+    assert_eq!(sim.out("pat_btor.out_idx"), 0b0101);
+    assert_eq!(sim.out("pat_btor.out_rep"), 0b1111);
 }

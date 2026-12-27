@@ -2343,7 +2343,7 @@ endmodule
     assert!(l1_nl.dump().contains("isunknown("), "corner 1: expected isunknown op in 4-state mode");
 
     // Corner 2: async-reset-style `always_latch` + 4-state X-prop (`casez` with dynamic pattern under 4-state mode
-    // fails closed; constant `===` with 4-state literal lowers cleanly with `case_eq`).
+    // lowers via symmetric 4-state bit comparisons; constant `===` with 4-state literal lowers cleanly with `case_eq`).
     let latch_xprop_dyn = r#"
 module m2_latch_xprop_dyn (
     input  logic       rst_n,
@@ -2363,15 +2363,9 @@ module m2_latch_xprop_dyn (
     end
 endmodule
 "#;
-    match lower_src_cfg(latch_xprop_dyn, &[], &four_state_cfg) {
-        LowerOutcome::Unsupported(ds) => {
-            assert!(
-                ds.iter().any(|d| d.message.contains("casez/casex")),
-                "corner 2a: expected non-constant casez/casex Unsupported, got {ds:#?}"
-            );
-        }
-        other => panic!("corner 2a: expected Unsupported on dynamic casez under 4-state mode, got {other:?}"),
-    }
+    let l2_dyn_nl = expect_lowered(lower_src_cfg(latch_xprop_dyn, &[], &four_state_cfg));
+    assert!(l2_dyn_nl.states.iter().any(|s| s.latch_enable.is_some()), "corner 2a: expected latch state");
+    assert!(l2_dyn_nl.dump().contains("case_eq("), "corner 2a: expected symmetric case_eq ops");
     let latch_xprop_const = r#"
 module m2_latch_xprop_const (
     input  logic       rst_n,
@@ -3230,4 +3224,220 @@ endmodule
     assert_eq!(s.out_i("port_2d_rt_pack"), expect_2d, "2D child port round-trip must preserve left-to-right order");
     assert_eq!(s.out_i("port_2d_m_1_0"), 0x11, "2D child m_in[1][0] must match parent src2d[0][3]");
     assert_eq!(s.out_i("port_2d_m_0_3"), 0xEE, "2D child m_in[0][3] must match parent src2d[1][0]");
+}
+
+#[test]
+fn for_loop_bit_and_part_select_writes_do_not_infer_false_latches() {
+    let src = r#"
+module loop_comb_and_latch #(parameter int W = 4) (
+    input  logic [W-1:0] g,
+    input  logic         en,
+    input  logic [W-1:0] d,
+    output logic [W-1:0] b_sens,
+    output logic [W-1:0] b_star,
+    output logic [W-1:0] b_comb,
+    output logic [W-1:0] b_part,
+    output logic [W-1:0] q_latch
+);
+    integer i;
+    always @(g) begin
+        for (i = 0; i < W; i = i + 1)
+            b_sens[i] = ^(g >> i);
+    end
+
+    integer j;
+    always @* begin
+        for (j = 0; j < W; j = j + 1)
+            b_star[j] = ^(g >> j);
+    end
+
+    always_comb begin
+        for (int k = 0; k < W; k++)
+            b_comb[k] = ^(g >> k);
+    end
+
+    integer p;
+    always @(g) begin
+        for (p = 0; p < 2; p = p + 1)
+            b_part[p*2 +: 2] = g[p*2 +: 2];
+    end
+
+    // Genuine partial-assignment latch must still synthesize a latch State.
+    always @(en or d) begin
+        if (en) q_latch = d;
+    end
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let latch_names: Vec<&str> =
+        nl.states.iter().filter(|s| s.latch_enable.is_some()).map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        latch_names,
+        vec!["loop_comb_and_latch.q_latch"],
+        "only genuine partial latch q_latch should synthesize a latch state: {latch_names:?}"
+    );
+
+    let mut sim = NetlistSim::new(&nl);
+    for g_val in 0i128..16 {
+        let mut expected = 0i128;
+        for bit in 0..4 {
+            expected |= (((g_val >> bit).count_ones() & 1) as i128) << bit;
+        }
+        sim.set_u("g", g_val);
+        sim.set_u("en", 1);
+        sim.set_u("d", g_val ^ 0xF);
+        assert_eq!(sim.out_i("b_sens"), expected, "b_sens for g={g_val:#x}");
+        assert_eq!(sim.out_i("b_star"), expected, "b_star for g={g_val:#x}");
+        assert_eq!(sim.out_i("b_comb"), expected, "b_comb for g={g_val:#x}");
+        assert_eq!(sim.out_i("b_part"), g_val, "b_part for g={g_val:#x}");
+    }
+}
+
+#[test]
+fn untyped_patterns_in_compare_case_inside_and_unpacked_eq_simulate_exact() {
+    let src = r#"
+module pat_ops (
+    input  logic [3:0][1:0] sig,
+    input  logic [3:0]      a0, a1, b0, b1,
+    input  logic            sel,
+    output logic            eq_pa,
+    output logic            eq_ua_arr,
+    output logic            eq_ua_pat,
+    output logic            neq_ua_pat,
+    output logic            eq_us_pat,
+    output logic            in_pa,
+    output logic            in_ua,
+    output logic [1:0]      case_hit,
+    output logic [3:0]      idx_int,
+    output logic [3:0]      nest_rep,
+    output logic [15:0]     rec_pa3,
+    output logic [7:0]      rec_ua2
+);
+    typedef struct packed { logic [3:0] hi; logic [3:0] lo; } p_pair_t;
+    typedef struct { logic [3:0] x; logic [3:0] y; } u_pair_t;
+
+    logic [3:0] arr_a [0:1];
+    logic [3:0] arr_b [0:1];
+    assign arr_a = '{a0, a1};
+    assign arr_b = '{b0, b1};
+
+    u_pair_t us;
+    assign us = '{x: a0, y: a1};
+
+    assign eq_pa      = (sig == '{2'd1, 2'd1, 2'd0, 2'd0});
+    assign eq_ua_arr  = (arr_a == arr_b);
+    assign eq_ua_pat  = (arr_a == '{4'hA, 4'h5});
+    assign neq_ua_pat = (arr_a != '{4'hA, 4'h5});
+    assign eq_us_pat  = (us == '{x: 4'hA, y: 4'h5});
+    assign in_pa      = (sig inside { '{2'd1, 2'd1, 2'd0, 2'd0}, '{2'd3, 2'd2, 2'd1, 2'd0} });
+    assign in_ua      = (arr_a inside { '{4'hA, 4'h5}, '{4'h1, 4'h2} });
+
+    p_pair_t ps;
+    assign ps = '{hi: a0, lo: a1};
+    always_comb begin
+        case (ps)
+            '{4'hA, 4'h5}: case_hit = 2'd1;
+            16'h0012:      case_hit = 2'd2;
+            default:       case_hit = 2'd0;
+        endcase
+    end
+
+    assign idx_int  = '{0: 1'b1, 2: 1'b1, default: 1'b0};
+    assign nest_rep = sel ? '{2{2{1'b1}}} : '{2{2{1'b0}}};
+
+    logic [1:0][1:0][3:0] pa3;
+    assign pa3 = '{default: 4'h5};
+    assign rec_pa3 = pa3;
+
+    logic [3:0] mat [0:1][0:1];
+    assign mat = '{default: 4'hC};
+    assign rec_ua2 = {mat[0][0], mat[1][1]};
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let mut sim = NetlistSim::new(&nl);
+
+    // sig = {2'd1, 2'd1, 2'd0, 2'd0} = 8'b01_01_00_00 = 0x50
+    sim.set_u("sig", 0x50);
+    sim.set_u("a0", 0xA);
+    sim.set_u("a1", 0x5);
+    sim.set_u("b0", 0xA);
+    sim.set_u("b1", 0x5);
+    sim.set_u("sel", 1);
+
+    assert_eq!(sim.out_i("eq_pa"), 1);
+    assert_eq!(sim.out_i("eq_ua_arr"), 1);
+    assert_eq!(sim.out_i("eq_ua_pat"), 1);
+    assert_eq!(sim.out_i("neq_ua_pat"), 0);
+    assert_eq!(sim.out_i("eq_us_pat"), 1);
+    assert_eq!(sim.out_i("in_pa"), 1);
+    assert_eq!(sim.out_i("in_ua"), 1);
+    assert_eq!(sim.out_i("case_hit"), 1);
+    assert_eq!(sim.out_i("idx_int"), 0b0101);
+    assert_eq!(sim.out_i("nest_rep"), 0b1111);
+    assert_eq!(sim.out_i("rec_pa3"), 0x5555);
+    assert_eq!(sim.out_i("rec_ua2"), 0xCC);
+
+    // Change inputs to test mismatches & alternate arms.
+    sim.set_u("sig", 0xE4); // {2'd3, 2'd2, 2'd1, 2'd0}
+    sim.set_u("a0", 0x1);
+    sim.set_u("a1", 0x2);
+    sim.set_u("sel", 0);
+    assert_eq!(sim.out_i("eq_pa"), 0);
+    assert_eq!(sim.out_i("eq_ua_arr"), 0);
+    assert_eq!(sim.out_i("eq_ua_pat"), 0);
+    assert_eq!(sim.out_i("neq_ua_pat"), 1);
+    assert_eq!(sim.out_i("eq_us_pat"), 0);
+    assert_eq!(sim.out_i("in_pa"), 1);
+    assert_eq!(sim.out_i("in_ua"), 1);
+    assert_eq!(sim.out_i("case_hit"), 2);
+    assert_eq!(sim.out_i("nest_rep"), 0b0000);
+}
+
+#[test]
+fn nested_packed_struct_and_array_defaults_and_four_state_cond_simulate_exact() {
+    let src = r#"
+module nested_def_sim (
+    input  logic            cond,
+    input  bit [7:0]        a2,
+    input  logic [3:0]      s_hi, s_lo,
+    input  logic [1:0][3:0] row_2x4,
+    output logic [15:0]     big0, big1,
+    output logic [15:0]     cube0, cube1,
+    output logic [7:0]      cond_out
+);
+    typedef struct packed { logic [3:0] a; logic [3:0] b; } small_t;
+    typedef struct packed { small_t hi; small_t lo; }       big_t;
+
+    small_t small_v;
+    assign small_v = '{a: s_hi, b: s_lo};
+
+    big_t big_arr [0:1];
+    assign big_arr = '{default: small_v};
+    assign big0 = big_arr[0];
+    assign big1 = big_arr[1];
+
+    logic [1:0][1:0][3:0] cube [0:1];
+    assign cube = '{default: row_2x4};
+    assign cube0 = cube[0];
+    assign cube1 = cube[1];
+
+    assign cond_out = cond ? a2 : '{default: 1'b0};
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let mut sim = NetlistSim::new(&nl);
+    sim.set_u("cond", 1);
+    sim.set_u("a2", 0xAB);
+    sim.set_u("s_hi", 0xD);
+    sim.set_u("s_lo", 0x4);
+    sim.set_u("row_2x4", 0x7E);
+    assert_eq!(sim.out_i("big0"), 0xD4D4, "big_t default small_v must populate both hi and lo fields");
+    assert_eq!(sim.out_i("big1"), 0xD4D4);
+    assert_eq!(sim.out_i("cube0"), 0x7E7E, "cube default row_2x4 must populate both [1:0] rows");
+    assert_eq!(sim.out_i("cube1"), 0x7E7E);
+    assert_eq!(sim.out_i("cond_out"), 0xAB);
+
+    sim.set_u("cond", 0);
+    assert_eq!(sim.out_i("cond_out"), 0x00);
 }

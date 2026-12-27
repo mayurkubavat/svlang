@@ -271,14 +271,15 @@ impl<'a> DesignLowerer<'a> {
         let loc = self.stmt_loc(tree_idx, sel_node, ctx);
 
         // Bind selector (in IEEE 1800 section 12.5 table-wide context when not `case inside`).
-        let (sel_arena, sel_eid, case_w, case_signed, dom_w, dom_s) = if is_inside {
+        let (sel_arena, sel_eid, orig_sel_ty, case_w, case_signed, dom_w, dom_s) = if is_inside {
             let mut sa = ExprArena::new();
             let Some(se) = self.bind_in_proc(tree_idx, sel_node, ctx, &mut sa, false) else { return };
             let Some((sw, ss, _)) = sa.get(se).ty.integral_shape() else {
                 self.builder.err(loc, "case selector expression must be integral or packed");
                 return;
             };
-            (sa, se, sw, ss, sw, ss)
+            let orig_ty = sa.get(se).ty.clone();
+            (sa, se, orig_ty, sw, ss, sw, ss)
         } else {
             let mut peek_arena = ExprArena::new();
             let mut peek_binder = self.make_proc_binder(ctx, &mut peek_arena);
@@ -297,6 +298,9 @@ impl<'a> DesignLowerer<'a> {
             let mut cs = ss;
             for (pats, _) in &branches {
                 for &pat_node in pats {
+                    if sv_semantic::expr::ExprBinder::has_untyped_assign_pattern(&self.trees[tree_idx], pat_node) {
+                        continue;
+                    }
                     if let Some((pw, ps, _)) = peek_binder.peek_self_shape(tree_idx, pat_node) {
                         cw = cw.max(pw);
                         cs = cs && ps;
@@ -314,8 +318,9 @@ impl<'a> DesignLowerer<'a> {
             while let ExprKind::Resize { arg, .. } | ExprKind::CastFourState { arg, .. } = sa.get(root_e).kind {
                 root_e = arg;
             }
-            let (dw, ds) = if sa.get(root_e).ty.bit_width() == Some(sw) { (sw, ss) } else { (cw, cs) };
-            (sa, se, cw, cs, dw, ds)
+            let orig_ty = sa.get(root_e).ty.clone();
+            let (dw, ds) = if orig_ty.bit_width() == Some(sw) { (sw, ss) } else { (cw, cs) };
+            (sa, se, orig_ty, cw, cs, dw, ds)
         };
         let sel_ty = sel_arena.get(sel_eid).ty.clone();
         let sel_cval = sel_arena.get(sel_eid).cval.clone();
@@ -342,6 +347,7 @@ impl<'a> DesignLowerer<'a> {
                     pat_node,
                     sel_val,
                     &sel_ty,
+                    &orig_sel_ty,
                     sel_cval.as_ref(),
                     case_w,
                     case_signed,
@@ -540,6 +546,7 @@ impl<'a> DesignLowerer<'a> {
         pat_node: NodeId,
         sel_val: ValueId,
         sel_ty: &RtlType,
+        orig_sel_ty: &RtlType,
         sel_cval: Option<&CVal>,
         case_w: u32,
         case_signed: bool,
@@ -555,18 +562,36 @@ impl<'a> DesignLowerer<'a> {
         if is_inside && t.kind(pat_node) == SyntaxKind::OpenRange {
             let kids: Vec<NodeId> = t.children(pat_node).filter(|&c| t.kind(c) != SyntaxKind::Attribute).collect();
             if kids.len() == 2 {
+                let lo_pat = sv_semantic::expr::ExprBinder::has_untyped_assign_pattern(t, kids[0]);
+                let hi_pat = sv_semantic::expr::ExprBinder::has_untyped_assign_pattern(t, kids[1]);
                 let (cw, cs) = {
                     let mut peek_arena = ExprArena::new();
                     let mut pb = self.make_proc_binder(ctx, &mut peek_arena);
-                    let lsh = pb.peek_self_shape(tree_idx, kids[0]).unwrap_or((sw, ss, sf));
-                    let hsh = pb.peek_self_shape(tree_idx, kids[1]).unwrap_or((sw, ss, sf));
+                    let lsh = if lo_pat {
+                        (sw, ss, sf)
+                    } else {
+                        pb.peek_self_shape(tree_idx, kids[0]).unwrap_or((sw, ss, sf))
+                    };
+                    let hsh = if hi_pat {
+                        (sw, ss, sf)
+                    } else {
+                        pb.peek_self_shape(tree_idx, kids[1]).unwrap_or((sw, ss, sf))
+                    };
                     (sw.max(lsh.0).max(hsh.0), ss && lsh.1 && hsh.1)
                 };
                 let mut arena = ExprArena::new();
                 let (lo_e, hi_e) = {
                     let mut binder = self.make_proc_binder(ctx, &mut arena);
-                    let le = binder.bind_with_context(tree_idx, kids[0], cw, cs);
-                    let he = binder.bind_with_context(tree_idx, kids[1], cw, cs);
+                    let le = if lo_pat {
+                        binder.bind_assigned(tree_idx, kids[0], orig_sel_ty)
+                    } else {
+                        binder.bind_with_context(tree_idx, kids[0], cw, cs)
+                    };
+                    let he = if hi_pat {
+                        binder.bind_assigned(tree_idx, kids[1], orig_sel_ty)
+                    } else {
+                        binder.bind_with_context(tree_idx, kids[1], cw, cs)
+                    };
                     self.flush_expr_diags(binder.diags);
                     (le?, he?)
                 };
@@ -596,11 +621,16 @@ impl<'a> DesignLowerer<'a> {
             }
         }
 
+        let is_pat = sv_semantic::expr::ExprBinder::has_untyped_assign_pattern(&self.trees[tree_idx], pat_node);
         let (cw, cs) = if is_inside {
-            let mut peek_arena = ExprArena::new();
-            let mut pb = self.make_proc_binder(ctx, &mut peek_arena);
-            let psh = pb.peek_self_shape(tree_idx, pat_node).unwrap_or((sw, ss, sf));
-            (sw.max(psh.0), ss && psh.1)
+            if is_pat {
+                (sw, ss)
+            } else {
+                let mut peek_arena = ExprArena::new();
+                let mut pb = self.make_proc_binder(ctx, &mut peek_arena);
+                let psh = pb.peek_self_shape(tree_idx, pat_node).unwrap_or((sw, ss, sf));
+                (sw.max(psh.0), ss && psh.1)
+            }
         } else {
             (case_w, case_signed)
         };
@@ -608,22 +638,19 @@ impl<'a> DesignLowerer<'a> {
         let mut arena = ExprArena::new();
         let pat_e = {
             let mut binder = self.make_proc_binder(ctx, &mut arena);
-            let r = binder.bind_with_context(tree_idx, pat_node, cw, cs);
+            let r = if is_pat {
+                binder.bind_assigned(tree_idx, pat_node, orig_sel_ty)
+            } else {
+                binder.bind_with_context(tree_idx, pat_node, cw, cs)
+            };
             self.flush_expr_diags(binder.diags);
             r?
         };
-        let pat_loc = arena.get(pat_e).loc;
         let ps = arena.get(pat_e).ty.is_signed();
         let pf = arena.get(pat_e).ty.is_four_state();
         let eff_cs = ss && ps;
         let pat_cval = arena.get(pat_e).cval.clone().map(|c| c.cast(cw, eff_cs));
         let sel_cval_ext = sel_cval.map(|c| c.cast(cw, eff_cs));
-
-        if (is_casez || is_casex) && !is_inside && self.config.allow_four_state_ops && pat_cval.is_none() {
-            self.builder
-                .unsup(pat_loc, "non-constant casez/casex item is not supported when allow_four_state_ops is enabled");
-            return None;
-        }
 
         // `case (...) inside`: asymmetric wildcard equality (`==?`), only RHS `x`/`z`/`?` are wildcards.
         if is_inside {
@@ -775,16 +802,29 @@ impl<'a> DesignLowerer<'a> {
         is_casex: bool,
         loc: Loc,
     ) -> ValueId {
-        let s_is_const = self.builder.const_cval(s_ext).is_some();
-        let p_is_const = self.builder.const_cval(p_ext).is_some();
+        let s_cv = self.builder.const_cval(s_ext).cloned();
+        let p_cv = self.builder.const_cval(p_ext).cloned();
+        let s_is_const = s_cv.is_some();
+        let p_is_const = p_cv.is_some();
         let s_dyn_4 = sf && !s_is_const;
         let p_dyn_4 = pf && !p_is_const;
 
+        let mut eff_wild = static_wild.clone();
+        if let Some(sc) = &s_cv {
+            let w = if is_casex { sc.u.clone() } else { cval_z_mask(sc) };
+            eff_wild = eff_wild.or(&w).trunc(cw.max(1), false);
+        }
+        if let Some(pc) = &p_cv {
+            let w = if is_casex { pc.u.clone() } else { cval_z_mask(pc) };
+            eff_wild = eff_wild.or(&w).trunc(cw.max(1), false);
+        }
+        let eff_keep =
+            if eff_wild == *static_wild { keep_mask.clone() } else { eff_wild.not().trunc(cw.max(1), false) };
+
         // Fast path when neither operand can carry runtime unknown bits.
         if !s_dyn_4 && !p_dyn_4 {
-            return if !static_wild.is_zero() {
-                let keep_c =
-                    self.builder.alloc_const(CVal::four(cw, false, keep_mask.clone(), Int::from(0)), false, loc);
+            return if !eff_wild.is_zero() {
+                let keep_c = self.builder.alloc_const(CVal::four(cw, false, eff_keep, Int::from(0)), false, loc);
                 let lhs_m = self.builder.alloc_op(NetOp::And, vec![s_ext, keep_c], cw, false, sf, loc);
                 let rhs_m = self.builder.alloc_op(NetOp::And, vec![p_ext, keep_c], cw, false, pf, loc);
                 self.builder.alloc_op(NetOp::CaseEq, vec![lhs_m, rhs_m], 1, false, false, loc)
@@ -797,7 +837,7 @@ impl<'a> DesignLowerer<'a> {
         let c_z1 = (!is_casex).then(|| self.builder.alloc_const(CVal::all_z(1, false), true, loc));
         let mut acc: Option<ValueId> = None;
         for bit in 0..cw {
-            if !static_wild.shr(bit).and(&one_int).is_zero() {
+            if !eff_wild.shr(bit).and(&one_int).is_zero() {
                 continue;
             }
             let s_i = if cw == 1 {

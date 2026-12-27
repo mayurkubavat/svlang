@@ -65,6 +65,8 @@ options:
                           (default 1), its wave moved PHASE steps later (repeatable)
   --both-edges            btor2, aiger: accept both edges of the one clock
   --x-zero                btor2, aiger: lower X/Z constant bits as 0 instead of free inputs
+  --case-eq-mode MODE     btor2, aiger: 4-state === / !== policy: reject (default),
+                          two-state-known, or two-state-all
   --blast-memories N      netlist, btor2, aiger, yosys: expand memories of depth <= N
   --four-state            netlist, btor2, aiger, yosys: keep ===, !== and $isunknown
   --skip-initial-checks   leave out initial-block assertions over signals
@@ -90,6 +92,7 @@ struct Opts {
     covers: bool,
     both_edges: bool,
     x_zero: bool,
+    case_eq_mode: svlang::btor2::CaseEqMode,
     clocks: Vec<svlang::btor2::Clock>,
     lower: LowerConfig,
     compile_args: Vec<String>,
@@ -113,6 +116,19 @@ fn parse(args: &[String]) -> Result<Opts, Usage> {
             "--covers" => o.covers = true,
             "--both-edges" => o.both_edges = true,
             "--x-zero" => o.x_zero = true,
+            "--case-eq-mode" => {
+                let v = value(a, &mut it)?;
+                o.case_eq_mode = match v.as_str() {
+                    "reject" => svlang::btor2::CaseEqMode::Reject,
+                    "two-state-known" => svlang::btor2::CaseEqMode::TwoStateKnown,
+                    "two-state-all" => svlang::btor2::CaseEqMode::TwoStateAll,
+                    _ => {
+                        return Err(Usage(format!(
+                            "--case-eq-mode expects reject, two-state-known, or two-state-all, not '{v}'"
+                        )));
+                    }
+                };
+            }
             "--clock" => {
                 let v = value(a, &mut it)?;
                 let mut parts = v.split(':');
@@ -240,6 +256,7 @@ fn btor2_options(o: &Opts) -> svlang::btor2::Options {
     opts.covers = o.covers;
     opts.both_edges = o.both_edges;
     opts.x_is_zero |= o.x_zero;
+    opts.case_eq_mode = o.case_eq_mode;
     opts.clocks.clone_from(&o.clocks);
     opts
 }
@@ -346,7 +363,9 @@ fn stages(o: &Opts) -> Result<(String, bool), Usage> {
                         );
                     }
                     Err(e) => {
-                        found.push(("btor2", "unsupported", String::new(), 0, 0, e.to_string()));
+                        let (file, line, col) =
+                            e.loc().map_or((String::new(), 0, 0), |(f, l, c)| (f.to_string(), l, c));
+                        found.push(("btor2", "unsupported", file, line, col, e.to_string()));
                         blocked = Some("btor2");
                     }
                 }

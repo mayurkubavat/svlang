@@ -308,7 +308,9 @@ impl<'a> ExprBinder<'a> {
         t.children(node).filter(|&c| t.kind(c) != SyntaxKind::Attribute).collect()
     }
 
-    fn has_untyped_assign_pattern(t: &Tree, mut node: NodeId) -> bool {
+    /// Returns `true` when `node` is an untyped assignment pattern `'{...}` (possibly
+    /// parenthesized or inside a conditional branch) requiring assignment-context typing.
+    pub fn has_untyped_assign_pattern(t: &Tree, mut node: NodeId) -> bool {
         while t.kind(node) == SyntaxKind::ParenExpr {
             let Some(inner) = Self::expr_kids(t, node).into_iter().next() else { return false };
             node = inner;
@@ -772,13 +774,92 @@ impl<'a> ExprBinder<'a> {
         }
 
         if COMPARE.contains(&op_str) {
-            let ls = self.peek_self_shape(tree_idx, lhs_node)?;
-            let rs = self.peek_self_shape(tree_idx, rhs_node)?;
-            let op_ctx = binary_shape(ls, rs, false);
-            let lhs = self.bind_node(tree_idx, lhs_node, Some(op_ctx))?;
-            let lhs = self.arena.coerce(lhs, op_ctx.0, op_ctx.1, op_ctx.2, loc);
-            let rhs = self.bind_node(tree_idx, rhs_node, Some(op_ctx))?;
-            let rhs = self.arena.coerce(rhs, op_ctx.0, op_ctx.1, op_ctx.2, loc);
+            let lhs_pat = Self::has_untyped_assign_pattern(self.tree(tree_idx), lhs_node);
+            let rhs_pat = Self::has_untyped_assign_pattern(self.tree(tree_idx), rhs_node);
+            let (lhs, rhs, ls, rs) = if lhs_pat != rhs_pat {
+                // IEEE 1800-2023 §10.9 & §11.4.5: propagate the peer operand's type to an
+                // untyped assignment pattern operand in a comparison.
+                let (l_id, r_id, peer_ty) = if rhs_pat {
+                    let l = self.bind_self(tree_idx, lhs_node)?;
+                    let ty = self.arena.get(l).ty.clone();
+                    let r = self.bind_assigned(tree_idx, rhs_node, &ty)?;
+                    (l, r, ty)
+                } else {
+                    let r = self.bind_self(tree_idx, rhs_node)?;
+                    let ty = self.arena.get(r).ty.clone();
+                    let l = self.bind_assigned(tree_idx, lhs_node, &ty)?;
+                    (l, r, ty)
+                };
+                if let (Some(ls), Some(rs)) =
+                    (self.arena.get(l_id).ty.integral_shape(), self.arena.get(r_id).ty.integral_shape())
+                {
+                    let op_ctx = binary_shape(ls, rs, false);
+                    let l_coerced = self.arena.coerce(l_id, op_ctx.0, op_ctx.1, op_ctx.2, loc);
+                    let r_coerced = self.arena.coerce(r_id, op_ctx.0, op_ctx.1, op_ctx.2, loc);
+                    (l_coerced, r_coerced, ls, rs)
+                } else if matches!(op_str, "==" | "!=" | "===" | "!==") {
+                    return self.desugar_unpacked_eq(
+                        l_id,
+                        r_id,
+                        &peer_ty,
+                        matches!(op_str, "===" | "!=="),
+                        matches!(op_str, "!=" | "!=="),
+                        ctx,
+                        loc,
+                    );
+                } else {
+                    self.err(loc, format!("comparison operator '{op_str}' is illegal on unpacked aggregate type"));
+                    return None;
+                }
+            } else {
+                let d0 = self.diags.len();
+                let ls_opt = self.peek_self_shape(tree_idx, lhs_node);
+                if self.diags.len() > d0 {
+                    return None;
+                }
+                let d1 = self.diags.len();
+                let rs_opt = self.peek_self_shape(tree_idx, rhs_node);
+                if self.diags.len() > d1 {
+                    return None;
+                }
+                match (ls_opt, rs_opt) {
+                    (Some(ls), Some(rs)) => {
+                        let op_ctx = binary_shape(ls, rs, false);
+                        let l_id = self.bind_node(tree_idx, lhs_node, Some(op_ctx))?;
+                        let l_id = self.arena.coerce(l_id, op_ctx.0, op_ctx.1, op_ctx.2, loc);
+                        let r_id = self.bind_node(tree_idx, rhs_node, Some(op_ctx))?;
+                        let r_id = self.arena.coerce(r_id, op_ctx.0, op_ctx.1, op_ctx.2, loc);
+                        (l_id, r_id, ls, rs)
+                    }
+                    (None, None) if matches!(op_str, "==" | "!=" | "===" | "!==") => {
+                        let l_id = self.bind_self(tree_idx, lhs_node)?;
+                        let r_id = self.bind_self(tree_idx, rhs_node)?;
+                        let l_ty = self.arena.get(l_id).ty.clone();
+                        let r_ty = self.arena.get(r_id).ty.clone();
+                        if !types_assignment_compatible(&l_ty, &r_ty) {
+                            self.err(loc, format!("incompatible unpacked aggregate types in '{op_str}' comparison"));
+                            return None;
+                        }
+                        return self.desugar_unpacked_eq(
+                            l_id,
+                            r_id,
+                            &l_ty,
+                            matches!(op_str, "===" | "!=="),
+                            matches!(op_str, "!=" | "!=="),
+                            ctx,
+                            loc,
+                        );
+                    }
+                    (None, None) => {
+                        self.err(loc, format!("comparison operator '{op_str}' is illegal on unpacked aggregate type"));
+                        return None;
+                    }
+                    _ => {
+                        self.err(loc, format!("cannot compare packed and unpacked types with '{op_str}'"));
+                        return None;
+                    }
+                }
+            };
 
             // Fail-closed rule for wildcard equality (`==?`, `!=?`): RHS must fold to a constant!
             if matches!(op_str, "==?" | "!=?") && self.arena.get(rhs).cval.is_none() {
@@ -982,7 +1063,7 @@ impl<'a> ExprBinder<'a> {
         if t_pat != e_pat {
             // IEEE 1800-2023 §10.9 & §11.4.11: if one branch has a known type and the
             // other is an untyped assignment pattern, propagate the sibling branch's type.
-            let (then_val, else_val, res_ty) = if e_pat {
+            let (mut then_val, mut else_val, mut res_ty) = if e_pat {
                 let tv = self.bind_self(tree_idx, t_node)?;
                 let ty = self.arena.get(tv).ty.clone();
                 let ev = self.bind_assigned(tree_idx, e_node, &ty)?;
@@ -993,12 +1074,25 @@ impl<'a> ExprBinder<'a> {
                 let tv = self.bind_assigned(tree_idx, t_node, &ty)?;
                 (tv, ev, ty)
             };
+            let promote_four = self.arena.get(cond).ty.is_four_state() || ctx.is_some_and(|c| c.2);
+            if promote_four {
+                if let Some((w, s, f4)) = res_ty.integral_shape() {
+                    if !f4 {
+                        then_val = self.arena.coerce(then_val, w, s, true, loc);
+                        else_val = self.arena.coerce(else_val, w, s, true, loc);
+                        res_ty = RtlType::Integral { width: w, signed: s, four_state: true };
+                    }
+                }
+            }
             let cval = match &self.arena.get(cond).cval {
                 Some(cc) => match cc.truth() {
                     Some(true) => self.arena.get(then_val).cval.clone(),
                     Some(false) => self.arena.get(else_val).cval.clone(),
                     None => match (&self.arena.get(then_val).cval, &self.arena.get(else_val).cval) {
-                        (Some(a), Some(b)) => Some(CVal::merge(a, b)),
+                        (Some(a), Some(b)) => {
+                            let merged = CVal::merge(a, b);
+                            Some(if res_ty.is_four_state() { merged } else { merged.two_state() })
+                        }
                         _ => None,
                     },
                 },
@@ -1068,6 +1162,199 @@ impl<'a> ExprBinder<'a> {
         Some(self.arena.alloc(ExprKind::Cond { cond, then_val, else_val }, res_ty, None, loc))
     }
 
+    fn extract_unpacked_elem(
+        &mut self,
+        base: ExprId,
+        pos: usize,
+        sv_idx: i128,
+        dim: (i128, i128),
+        elem_ty: &RtlType,
+        loc: Loc,
+    ) -> ExprId {
+        if let ExprKind::AssignPattern(entries) = &self.arena.get(base).kind {
+            if let Some((_, eid)) = entries.get(pos) {
+                return *eid;
+            }
+        }
+        let idx_cv = CVal::new(32, true, sv_idx);
+        let idx_e = self.arena.alloc(
+            ExprKind::Const(idx_cv.clone()),
+            RtlType::Integral { width: 32, signed: true, four_state: false },
+            Some(idx_cv),
+            loc,
+        );
+        self.arena.alloc(ExprKind::ArrayIndex { base, index: idx_e, dim }, elem_ty.clone(), None, loc)
+    }
+
+    fn extract_unpacked_field(&mut self, base: ExprId, field: &str, field_ty: &RtlType, loc: Loc) -> ExprId {
+        if let ExprKind::AssignPattern(entries) = &self.arena.get(base).kind {
+            if let Some((_, eid)) = entries.iter().find(|(k, _)| k.as_deref() == Some(field)) {
+                return *eid;
+            }
+        }
+        self.arena.alloc(
+            ExprKind::Member { base, field: field.to_string(), packed_slice: None },
+            field_ty.clone(),
+            None,
+            loc,
+        )
+    }
+
+    fn collect_aggregate_eq_terms(
+        &mut self,
+        lhs: ExprId,
+        rhs: ExprId,
+        ty: &RtlType,
+        is_case: bool,
+        loc: Loc,
+        out: &mut Vec<ExprId>,
+    ) -> Option<()> {
+        if ty.integral_shape().is_some() {
+            if out.len() >= MAX_ARRAY_ELEMS as usize {
+                self.err(loc, "unpacked aggregate comparison exceeds maximum element count");
+                return None;
+            }
+            let ls = self.arena.get(lhs).ty.integral_shape()?;
+            let rs = self.arena.get(rhs).ty.integral_shape()?;
+            let op_ctx = binary_shape(ls, rs, false);
+            let lhs = self.arena.coerce(lhs, op_ctx.0, op_ctx.1, op_ctx.2, loc);
+            let rhs = self.arena.coerce(rhs, op_ctx.0, op_ctx.1, op_ctx.2, loc);
+            let four = !is_case && (ls.2 || rs.2);
+            let bop = if is_case { BinaryOp::CaseEq } else { BinaryOp::Eq };
+            let op_str = if is_case { "===" } else { "==" };
+            let cval = match (&self.arena.get(lhs).cval, &self.arena.get(rhs).cval) {
+                (Some(a), Some(b)) => {
+                    CVal::eval_binary(op_str, a.clone(), b.clone()).map(|c| if four { c } else { c.two_state() })
+                }
+                _ => None,
+            };
+            let eq_id = self.arena.alloc(
+                ExprKind::Binary { op: bop, lhs, rhs },
+                RtlType::Integral { width: 1, signed: false, four_state: four },
+                cval,
+                loc,
+            );
+            out.push(eq_id);
+            return Some(());
+        }
+        match ty {
+            RtlType::UnpackedArray { elem, dims } if !dims.is_empty() => {
+                let (l_left, l_right) = dims[0];
+                let Some(cnt_u32) = range_len_u32(l_left, l_right, MAX_ARRAY_ELEMS) else {
+                    self.err(loc, "unpacked array comparison exceeds maximum element count");
+                    return None;
+                };
+                if out.len().saturating_add(cnt_u32 as usize) > MAX_ARRAY_ELEMS as usize {
+                    self.err(loc, "unpacked array comparison exceeds maximum element count");
+                    return None;
+                }
+                let (r_left, r_right) = match &self.arena.get(rhs).ty {
+                    RtlType::UnpackedArray { dims: rdims, .. } if !rdims.is_empty() => rdims[0],
+                    _ => (l_left, l_right),
+                };
+                let sub_ty = if dims.len() > 1 {
+                    RtlType::UnpackedArray { elem: elem.clone(), dims: dims[1..].to_vec() }
+                } else {
+                    (**elem).clone()
+                };
+                for pos in 0..cnt_u32 as usize {
+                    let l_idx = if l_left >= l_right { l_left - pos as i128 } else { l_left + pos as i128 };
+                    let r_idx = if r_left >= r_right { r_left - pos as i128 } else { r_left + pos as i128 };
+                    let le = self.extract_unpacked_elem(lhs, pos, l_idx, (l_left, l_right), &sub_ty, loc);
+                    let re = self.extract_unpacked_elem(rhs, pos, r_idx, (r_left, r_right), &sub_ty, loc);
+                    self.collect_aggregate_eq_terms(le, re, &sub_ty, is_case, loc, out)?;
+                }
+                Some(())
+            }
+            RtlType::UnpackedStruct { fields, .. } => {
+                for (fname, fty) in fields {
+                    let le = self.extract_unpacked_field(lhs, fname, fty, loc);
+                    let re = self.extract_unpacked_field(rhs, fname, fty, loc);
+                    self.collect_aggregate_eq_terms(le, re, fty, is_case, loc, out)?;
+                }
+                Some(())
+            }
+            _ => {
+                self.err(loc, "unsupported unpacked aggregate type in equality comparison");
+                None
+            }
+        }
+    }
+
+    fn fold_balanced_logical(&mut self, mut terms: Vec<ExprId>, op: BinaryOp, empty_val: bool, loc: Loc) -> ExprId {
+        if terms.is_empty() {
+            let cv = CVal::new(1, false, i128::from(empty_val));
+            return self.arena.alloc(
+                ExprKind::Const(cv.clone()),
+                RtlType::Integral { width: 1, signed: false, four_state: false },
+                Some(cv),
+                loc,
+            );
+        }
+        let op_str = if op == BinaryOp::LogAnd { "&&" } else { "||" };
+        while terms.len() > 1 {
+            let mut next = Vec::with_capacity(terms.len().div_ceil(2));
+            let mut it = terms.into_iter();
+            while let Some(a) = it.next() {
+                if let Some(b) = it.next() {
+                    let four = self.arena.get(a).ty.is_four_state() || self.arena.get(b).ty.is_four_state();
+                    let cval = match (&self.arena.get(a).cval, &self.arena.get(b).cval) {
+                        (Some(ca), Some(cb)) => {
+                            CVal::eval_binary(op_str, ca.clone(), cb.clone())
+                                .map(|c| if four { c } else { c.two_state() })
+                        }
+                        _ => None,
+                    };
+                    next.push(self.arena.alloc(
+                        ExprKind::Binary { op, lhs: a, rhs: b },
+                        RtlType::Integral { width: 1, signed: false, four_state: four },
+                        cval,
+                        loc,
+                    ));
+                } else {
+                    next.push(a);
+                }
+            }
+            terms = next;
+        }
+        terms[0]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn desugar_unpacked_eq(
+        &mut self,
+        lhs: ExprId,
+        rhs: ExprId,
+        ty: &RtlType,
+        is_case: bool,
+        negate: bool,
+        ctx: Option<(u32, bool, bool)>,
+        loc: Loc,
+    ) -> Option<ExprId> {
+        let mut terms = Vec::new();
+        self.collect_aggregate_eq_terms(lhs, rhs, ty, is_case, loc, &mut terms)?;
+        let eq_tree = self.fold_balanced_logical(terms, BinaryOp::LogAnd, true, loc);
+        let res = if negate {
+            let four = !is_case && self.arena.get(eq_tree).ty.is_four_state();
+            let cval = self.arena.get(eq_tree).cval.as_ref().and_then(|c| CVal::eval_unary("!", c.clone())).map(|c| {
+                if four {
+                    c
+                } else {
+                    c.two_state()
+                }
+            });
+            self.arena.alloc(
+                ExprKind::Unary { op: UnaryOp::LogNot, arg: eq_tree },
+                RtlType::Integral { width: 1, signed: false, four_state: four },
+                cval,
+                loc,
+            )
+        } else {
+            eq_tree
+        };
+        Some(self.apply_ctx(res, ctx, ctx.is_some(), loc))
+    }
+
     fn bind_inside(
         &mut self,
         tree_idx: usize,
@@ -1077,41 +1364,90 @@ impl<'a> ExprBinder<'a> {
         loc: Loc,
     ) -> Option<ExprId> {
         let lhs_node = *kids.first()?;
-        let lhs_shape = self.peek_self_shape(tree_idx, lhs_node)?;
-        let mut max_shape = lhs_shape;
-        let t = self.tree(tree_idx);
-        let range_items: Vec<NodeId> = kids[1..]
-            .iter()
-            .flat_map(|&k| if t.kind(k) == SyntaxKind::RangeList { Self::expr_kids(t, k) } else { vec![k] })
-            .collect();
-        for &k in &range_items {
+        let lhs_self = self.bind_self(tree_idx, lhs_node)?;
+        let lhs_ty = self.arena.get(lhs_self).ty.clone();
+        let range_items: Vec<NodeId> = {
             let t = self.tree(tree_idx);
-            if t.kind(k) == SyntaxKind::OpenRange {
-                for sub in Self::expr_kids(t, k) {
-                    if let Some(sh) = self.peek_self_shape(tree_idx, sub) {
-                        max_shape = binary_shape(max_shape, sh, false);
-                    }
+            kids[1..]
+                .iter()
+                .flat_map(|&k| if t.kind(k) == SyntaxKind::RangeList { Self::expr_kids(t, k) } else { vec![k] })
+                .collect()
+        };
+        let Some(lhs_shape) = lhs_ty.integral_shape() else {
+            // Unpacked aggregate `inside { item1, item2, ... }`: OR of element-wise equalities.
+            let mut terms = Vec::with_capacity(range_items.len());
+            for &k in &range_items {
+                if self.tree(tree_idx).kind(k) == SyntaxKind::OpenRange {
+                    self.err(loc, "range '[lo:hi]' is illegal for unpacked aggregate 'inside' expression");
+                    return None;
                 }
-            } else if let Some(sh) = self.peek_self_shape(tree_idx, k) {
-                max_shape = binary_shape(max_shape, sh, false);
+                let item = if Self::has_untyped_assign_pattern(self.tree(tree_idx), k) {
+                    self.bind_assigned(tree_idx, k, &lhs_ty)?
+                } else {
+                    let it = self.bind_self(tree_idx, k)?;
+                    if !types_assignment_compatible(&lhs_ty, &self.arena.get(it).ty) {
+                        self.err(loc, "incompatible unpacked aggregate type in 'inside' item");
+                        return None;
+                    }
+                    it
+                };
+                terms.push(self.desugar_unpacked_eq(lhs_self, item, &lhs_ty, false, false, None, loc)?);
+            }
+            let res = self.fold_balanced_logical(terms, BinaryOp::LogOr, false, loc);
+            return Some(self.apply_ctx(res, ctx, ctx.is_some(), loc));
+        };
+        let mut max_shape = lhs_shape;
+        for &k in &range_items {
+            let (is_range, sub_nodes) = {
+                let t = self.tree(tree_idx);
+                if t.kind(k) == SyntaxKind::OpenRange {
+                    (true, Self::expr_kids(t, k))
+                } else {
+                    (false, vec![k])
+                }
+            };
+            let _ = is_range;
+            for sub in sub_nodes {
+                if Self::has_untyped_assign_pattern(self.tree(tree_idx), sub) {
+                    continue;
+                }
+                if let Some(sh) = self.peek_self_shape(tree_idx, sub) {
+                    max_shape = binary_shape(max_shape, sh, false);
+                }
             }
         }
-        let expr = self.bind_node(tree_idx, lhs_node, Some(max_shape))?;
-        let expr = self.arena.coerce(expr, max_shape.0, max_shape.1, max_shape.2, loc);
+        let expr = if max_shape == lhs_shape {
+            lhs_self
+        } else {
+            let e = self.bind_node(tree_idx, lhs_node, Some(max_shape))?;
+            self.arena.coerce(e, max_shape.0, max_shape.1, max_shape.2, loc)
+        };
         let mut items = Vec::new();
         for &k in &range_items {
-            let t = self.tree(tree_idx);
-            if t.kind(k) == SyntaxKind::OpenRange {
-                let rkids = Self::expr_kids(t, k);
+            let is_range = self.tree(tree_idx).kind(k) == SyntaxKind::OpenRange;
+            if is_range {
+                let rkids = Self::expr_kids(self.tree(tree_idx), k);
                 if rkids.len() == 2 {
-                    let lo = self.bind_node(tree_idx, rkids[0], Some(max_shape))?;
+                    let lo = if Self::has_untyped_assign_pattern(self.tree(tree_idx), rkids[0]) {
+                        self.bind_assigned(tree_idx, rkids[0], &lhs_ty)?
+                    } else {
+                        self.bind_node(tree_idx, rkids[0], Some(max_shape))?
+                    };
                     let lo = self.arena.coerce(lo, max_shape.0, max_shape.1, max_shape.2, loc);
-                    let hi = self.bind_node(tree_idx, rkids[1], Some(max_shape))?;
+                    let hi = if Self::has_untyped_assign_pattern(self.tree(tree_idx), rkids[1]) {
+                        self.bind_assigned(tree_idx, rkids[1], &lhs_ty)?
+                    } else {
+                        self.bind_node(tree_idx, rkids[1], Some(max_shape))?
+                    };
                     let hi = self.arena.coerce(hi, max_shape.0, max_shape.1, max_shape.2, loc);
                     items.push(InsideItem::Range(lo, hi));
                 }
             } else {
-                let it = self.bind_node(tree_idx, k, Some(max_shape))?;
+                let it = if Self::has_untyped_assign_pattern(self.tree(tree_idx), k) {
+                    self.bind_assigned(tree_idx, k, &lhs_ty)?
+                } else {
+                    self.bind_node(tree_idx, k, Some(max_shape))?
+                };
                 let it = self.arena.coerce(it, max_shape.0, max_shape.1, max_shape.2, loc);
                 items.push(InsideItem::Single(it));
             }

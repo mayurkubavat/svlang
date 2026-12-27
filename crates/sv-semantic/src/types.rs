@@ -15,7 +15,7 @@ pub(crate) const MAX_EVAL_DEPTH: usize = 200;
 pub(crate) const INT_TYPES: [&str; 9] =
     ["bit", "logic", "reg", "int", "integer", "byte", "shortint", "longint", "time"];
 
-fn int_width(k: &str) -> (u32, bool) {
+pub(crate) fn int_width(k: &str) -> (u32, bool) {
     match k {
         "int" | "integer" => (32, true),
         "byte" => (8, true),

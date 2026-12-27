@@ -419,7 +419,7 @@ impl Builder<'_> {
                 }
                 return wrapped;
             } else {
-                let inner = RtlType::Integral { width: base_w, signed: false, four_state };
+                let inner = RtlType::Integral { width: base_w, signed, four_state };
                 self.wrap_packed_dims(inner, &pdims, scope, env)
             };
             return inner_start;

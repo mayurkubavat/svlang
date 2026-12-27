@@ -44,6 +44,7 @@ pub(crate) enum Shape {
         fields: Vec<Field>,
         w: u32,
         signed: bool,
+        is_union: bool,
     },
     Scalar {
         w: u32,
@@ -110,17 +111,25 @@ impl Builder<'_> {
                     Field { name, lo, w, ty }
                 })
                 .collect();
-            return Some(Shape::Struct { fields, w: total.max(1), signed: own.contains(&"signed") });
+            return Some(Shape::Struct { fields, w: total.max(1), signed: own.contains(&"signed"), is_union: union });
         }
-        // A typedef or type parameter: what it names (with no dims of our own left).
+        // A typedef, predefined integer type, or type parameter (with no dims of our own left).
         if ty.drop as usize >= dims.len() && !dims.is_empty() {
-            // `logic [7:0]` with its dims all selected: one bit; `t_t [3:0]`:
-            // a t_t.
+            // `logic [7:0]` with its dims all selected: one bit; `int [1:0]`: an int; `t_t [3:0]`: a t_t.
             let own = self.own_tokens(ty.dt);
             if own.iter().any(|t| matches!(*t, "bit" | "logic" | "reg"))
                 || own.iter().all(|t| matches!(*t, "signed" | "unsigned"))
             {
                 return Some(Shape::Scalar { w: 1, s: false });
+            }
+            if let Some(kw) = own.iter().find(|t| types::INT_TYPES.contains(t)).copied() {
+                let (w, mut s) = types::int_width(kw);
+                if own.contains(&"signed") {
+                    s = true;
+                } else if own.contains(&"unsigned") {
+                    s = false;
+                }
+                return Some(Shape::Scalar { w, s });
             }
             let inner = self.named_type(ty.dt, ty.scope, env)?;
             return self.shape(inner, env, depth + 1);
@@ -183,6 +192,7 @@ impl Builder<'_> {
 
     /// The width and signedness of a value of the type.
     fn ty_shape(&self, ty: Ty, env: &Env) -> Option<(u32, bool)> {
+        let ty = self.canonical_ty(ty, env, 0)?;
         if ty.drop == 0 {
             if let Some(r) = self.int_shape(ty.dt, ty.scope, env, 0) {
                 return Some(r);
@@ -246,6 +256,26 @@ impl Builder<'_> {
                     Shape::Array { elem, .. } => Some(elem),
                     _ => None,
                 }
+            }
+            CastExpr => {
+                let target = *self.children(e).first()?;
+                if self.kind(target) == TypeExpr {
+                    return Some(Ty::of(self.child(target, DataType)?, scope));
+                }
+                if matches!(self.kind(target), NameExpr | ScopedExpr) {
+                    let toks = self.toks_of(target);
+                    if toks.first() == Some(&"type") && toks.get(1) == Some(&"(") {
+                        let arg = self.children(target).into_iter().next()?;
+                        if self.kind(arg) == DataType || self.lookup_type_pub(arg, scope).is_some() {
+                            return Some(Ty::of(arg, scope));
+                        }
+                        return self.expr_ty(arg, scope, env);
+                    }
+                    if self.named_type(target, scope, env).is_some() {
+                        return Some(Ty::of(target, scope));
+                    }
+                }
+                None
             }
             _ => None,
         }
@@ -388,7 +418,7 @@ impl Builder<'_> {
         if depth > types::MAX_EVAL_DEPTH || w == 0 || w > types::MAX_BIT_WIDTH {
             return None;
         }
-        let items = self.pattern_items(e);
+        let items = self.pattern_items(e, scope, env, depth + 1)?;
         if items.is_empty() {
             return None;
         }
@@ -425,7 +455,7 @@ impl Builder<'_> {
     pub(crate) fn eval_typed(&self, e: NodeRef, ty: Ty, scope: usize, env: &Env, depth: usize) -> Option<CVal> {
         let v = self.eval_typed4(e, ty, scope, env, depth)?;
         // x and z read as 0 in a two-state type.
-        Some(if self.two_state(ty.dt) { v.two_state() } else { v })
+        Some(if self.ty_two_state(ty, env, 0) { v.two_state() } else { v })
     }
 
     fn eval_typed4(&self, e: NodeRef, ty: Ty, scope: usize, env: &Env, depth: usize) -> Option<CVal> {
@@ -450,27 +480,33 @@ impl Builder<'_> {
         if self.kind(e) != AssignPattern {
             return self.eval_ctx(e, w, s, scope, env, depth + 1);
         }
-        let items = self.pattern_items(e);
+        let items = self.pattern_items(e, scope, env, depth + 1)?;
         let default = items.iter().find(|(k, _)| matches!(k, Key::Default)).map(|x| x.1);
         let mut acc = CVal::new(w, s, 0i128);
         match self.shape(ty, env, 0)? {
-            Shape::Struct { fields, .. } => {
+            Shape::Struct { fields, is_union, .. } => {
                 let positional = items.iter().all(|(k, _)| matches!(k, Key::None));
                 if positional && items.len() != fields.len() {
                     return None;
                 }
                 for (i, f) in fields.iter().enumerate() {
-                    let x = if positional {
-                        Some(items[i].1)
+                    let (x, is_def) = if positional {
+                        (Some(items[i].1), false)
+                    } else if let Some(v) = items
+                        .iter()
+                        .find(|(k, _)| matches!(k, Key::Name(n) if *n == f.name))
+                        .map(|x| x.1)
+                        .or_else(|| self.typed_default(&items, f.ty, env))
+                    {
+                        (Some(v), false)
                     } else {
-                        items
-                            .iter()
-                            .find(|(k, _)| matches!(k, Key::Name(n) if *n == f.name))
-                            .map(|x| x.1)
-                            .or_else(|| self.typed_default(&items, f.ty, env))
-                            .or(default)
+                        (default, true)
                     };
-                    let fv = self.eval_typed(x?, f.ty, scope, env, depth + 1)?;
+                    let fv = if is_def && !is_union {
+                        self.eval_typed_default(x?, f.ty, scope, env, depth + 1)?
+                    } else {
+                        self.eval_typed(x?, f.ty, scope, env, depth + 1)?
+                    };
                     acc = acc.with_bits(f.lo, &fv.cast(f.w, false));
                 }
             }
@@ -483,6 +519,52 @@ impl Builder<'_> {
                 for k in 0..n {
                     // Element k from the left: `left`, then towards `right`.
                     let index = if left >= right { left - k as i128 } else { left + k as i128 };
+                    let (x, is_def) = if positional {
+                        (Some(items[k].1), false)
+                    } else {
+                        let mut hit = None;
+                        for (key, val) in &items {
+                            if let Key::Index(ix) = key {
+                                if self.eval(*ix, scope, env, depth + 1).is_some_and(|c| c.i() == index) {
+                                    hit = Some(*val);
+                                }
+                            }
+                        }
+                        match hit {
+                            Some(v) => (Some(v), false),
+                            None => (default, true),
+                        }
+                    };
+                    let ev = if is_def {
+                        self.eval_typed_default(x?, elem, scope, env, depth + 1)?
+                    } else {
+                        self.eval_typed(x?, elem, scope, env, depth + 1)?
+                    };
+                    let at = (n - 1 - k) as u32 * elem_w;
+                    acc = acc.with_bits(at, &ev.cast(elem_w, false));
+                }
+            }
+            Shape::Scalar { .. } => {
+                if items.is_empty() {
+                    return None;
+                }
+                if items.len() == 1 && matches!(items[0].0, Key::Default) {
+                    // `'{default: x}` of an integer: replicate bit 0 of `x` across all `w` bits.
+                    let x = self.eval(items[0].1, scope, env, depth + 1)?;
+                    let filled = match x.bit_state(0) {
+                        sv_ir::cval::BitState::Zero => CVal::new(w, s, 0i128),
+                        sv_ir::cval::BitState::One => CVal::new(w, s, -1i128),
+                        sv_ir::cval::BitState::X => CVal::all_x(w, s),
+                        sv_ir::cval::BitState::Z => CVal::all_z(w, s),
+                    };
+                    return Some(filled);
+                }
+                let positional = items.iter().all(|(k, _)| matches!(k, Key::None));
+                if positional && items.len() != w as usize {
+                    return None;
+                }
+                for k in 0..(w as usize) {
+                    let index = (w as i128) - 1 - (k as i128);
                     let x = if positional {
                         Some(items[k].1)
                     } else {
@@ -496,18 +578,200 @@ impl Builder<'_> {
                         }
                         hit.or(default)
                     };
-                    let ev = self.eval_typed(x?, elem, scope, env, depth + 1)?;
-                    let at = (n - 1 - k) as u32 * elem_w;
-                    acc = acc.with_bits(at, &ev.cast(elem_w, false));
+                    let bv = self.eval(x?, scope, env, depth + 1)?;
+                    let at = (w as usize - 1 - k) as u32;
+                    acc = acc.with_bits(at, &bv.cast(1, false));
                 }
-            }
-            Shape::Scalar { .. } => {
-                // `'{default: x}` of an integer: every bit from x.
-                let x = self.eval(default?, scope, env, depth + 1)?;
-                return Some(x.cast(w, s));
             }
         }
         Some(acc)
+    }
+
+    /// Resolves typedef / type-parameter chains on `ty` when no un-dropped packed dimensions
+    /// remain on `ty.dt`, returning the canonical underlying `Ty`.
+    fn canonical_ty(&self, mut ty: Ty, env: &Env, mut depth: usize) -> Option<Ty> {
+        while depth <= MAX_DEPTH {
+            let dims = self.packed_dims(ty.dt);
+            if (ty.drop as usize) < dims.len() {
+                return Some(ty);
+            }
+            if !dims.is_empty() {
+                let own = self.own_tokens(ty.dt);
+                if own.iter().any(|t| matches!(*t, "bit" | "logic" | "reg"))
+                    || own.iter().all(|t| matches!(*t, "signed" | "unsigned"))
+                {
+                    return Some(ty);
+                }
+            }
+            let Some(inner) = self.named_type(ty.dt, ty.scope, env) else {
+                return Some(ty);
+            };
+            ty = inner;
+            depth += 1;
+        }
+        None
+    }
+
+    /// If `ty` canonically names an `enum` declaration (with no remaining packed array
+    /// dimensions), returns that `enum` declaration's `DataType` node for nominal identity.
+    fn canonical_enum(&self, ty: Ty, env: &Env, depth: usize) -> Option<NodeRef> {
+        let cty = self.canonical_ty(ty, env, depth)?;
+        if (cty.drop as usize) < self.packed_dims(cty.dt).len() {
+            return None;
+        }
+        (self.own_tokens(cty.dt).first() == Some(&"enum")).then_some(cty.dt)
+    }
+
+    /// Returns `true` iff `ty` is strictly 2-state, following typedefs, type parameters,
+    /// enum base types (default `int` = 2-state), packed array elements, and packed struct/union
+    /// fields (2-state iff all members are 2-state, matching `sv-expr`).
+    fn ty_two_state(&self, ty: Ty, env: &Env, depth: usize) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        let Some(cty) = self.canonical_ty(ty, env, depth) else {
+            return false;
+        };
+        let own = self.own_tokens(cty.dt);
+        match own.first().copied() {
+            Some("bit" | "int" | "byte" | "shortint" | "longint") => true,
+            Some("logic" | "reg" | "integer" | "time") => false,
+            Some("enum") => {
+                self.child(cty.dt, DataType).is_none_or(|b| self.ty_two_state(Ty::of(b, cty.scope), env, depth + 1))
+            }
+            Some("struct" | "union") => match self.shape(cty, env, depth) {
+                Some(Shape::Struct { fields, .. }) => {
+                    !fields.is_empty() && fields.iter().all(|f| self.ty_two_state(f.ty, env, depth + 1))
+                }
+                Some(Shape::Array { elem, .. }) => self.ty_two_state(elem, env, depth + 1),
+                _ => false,
+            },
+            _ => match self.shape(cty, env, depth) {
+                Some(Shape::Array { elem, .. }) => self.ty_two_state(elem, env, depth + 1),
+                _ => self.two_state(cty.dt),
+            },
+        }
+    }
+
+    /// Normalizes a plain non-enum scalar or leaf 1D packed vector (`logic [0:7]`, `logic [7:0]`,
+    /// `bit [7:0]`, `byte unsigned`, etc.) to `(width, signed, two_state)` to match `sv-expr`'s
+    /// `RtlType::Integral`. Returns `None` for enums, packed structs/unions, and multi-D arrays.
+    fn leaf_integral(&self, ty: Ty, env: &Env, depth: usize) -> Option<(u32, bool, bool)> {
+        if self.canonical_enum(ty, env, depth).is_some() {
+            return None;
+        }
+        match self.shape(ty, env, 0)? {
+            Shape::Scalar { w, s } => Some((w, s, self.ty_two_state(ty, env, depth))),
+            Shape::Array { elem, .. }
+                if self.canonical_enum(elem, env, depth + 1).is_none()
+                    && matches!(self.shape(elem, env, 0), Some(Shape::Scalar { w: 1, .. })) =>
+            {
+                let (w, s) = self.ty_shape(ty, env)?;
+                Some((w, s, self.ty_two_state(ty, env, depth)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Strict structural/nominal type match between two packed [`Ty`]s per IEEE 1800-2023
+    /// §6.22.1 / §10.9.1 (nominal identity for packed structs/unions/enums, exact bounds and
+    /// signedness on outer packed array dimensions, leaf 1D vector normalization matching
+    /// `sv-expr`, and full typedef-aware 2-state vs 4-state checking).
+    fn shapes_match(&self, a: Ty, b: Ty, env: &Env, depth: usize) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        let (ea, eb) = (self.canonical_enum(a, env, depth), self.canonical_enum(b, env, depth));
+        if ea.is_some() || eb.is_some() {
+            return ea == eb;
+        }
+        let (la, lb) = (self.leaf_integral(a, env, depth), self.leaf_integral(b, env, depth));
+        if la.is_some() || lb.is_some() {
+            return la == lb;
+        }
+        match (self.shape(a, env, 0), self.shape(b, env, 0)) {
+            (
+                Some(Shape::Array { left: la, right: ra, elem: ea, elem_w: ewa }),
+                Some(Shape::Array { left: lb, right: rb, elem: eb, elem_w: ewb }),
+            ) => {
+                let array_signed = |ty: Ty| -> bool {
+                    self.canonical_ty(ty, env, depth)
+                        .is_some_and(|cty| cty.drop == 0 && self.own_tokens(cty.dt).contains(&"signed"))
+                };
+                la == lb
+                    && ra == rb
+                    && ewa == ewb
+                    && array_signed(a) == array_signed(b)
+                    && self.ty_two_state(a, env, depth) == self.ty_two_state(b, env, depth)
+                    && self.shapes_match(ea, eb, env, depth + 1)
+            }
+            (
+                Some(Shape::Struct { fields: fa, w: wa, signed: sa, is_union: ua }),
+                Some(Shape::Struct { fields: fb, w: wb, signed: sb, is_union: ub }),
+            ) => {
+                let ca = self.canonical_ty(a, env, depth).map(|t| t.dt);
+                let cb = self.canonical_ty(b, env, depth).map(|t| t.dt);
+                ca.is_some()
+                    && ca == cb
+                    && ua == ub
+                    && wa == wb
+                    && sa == sb
+                    && self.ty_two_state(a, env, depth) == self.ty_two_state(b, env, depth)
+                    && fa.len() == fb.len()
+                    && fa.iter().zip(fb.iter()).all(|(x, y)| {
+                        x.name == y.name && x.lo == y.lo && x.w == y.w && self.shapes_match(x.ty, y.ty, env, depth + 1)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Evaluates a `default: e` assignment-pattern value recursively into nested packed
+    /// `Shape::Array` dimensions and non-union `Shape::Struct` fields (matching `sv-expr`
+    /// per IEEE 1800-2023 §10.9.1), stopping when `e`'s static type matches `ty`
+    /// or at leaf 1D packed vectors and scalars.
+    fn eval_typed_default(&self, mut e: NodeRef, ty: Ty, scope: usize, env: &Env, depth: usize) -> Option<CVal> {
+        if depth > types::MAX_EVAL_DEPTH {
+            return None;
+        }
+        while self.kind(e) == ParenExpr {
+            e = *self.children(e).first()?;
+        }
+        let toks = self.toks_of(e);
+        if self.kind(e) == AssignPattern || matches!(toks.as_slice(), ["'0" | "'1" | "'x" | "'X" | "'z" | "'Z"]) {
+            return self.eval_typed(e, ty, scope, env, depth + 1);
+        }
+        if let Some(et) = self.expr_ty(e, scope, env) {
+            if self.shapes_match(et, ty, env, 0) {
+                return self.eval_typed(e, ty, scope, env, depth + 1);
+            }
+        }
+        match self.shape(ty, env, 0)? {
+            Shape::Array { left, right, elem, elem_w } if self.leaf_integral(ty, env, 0).is_none() => {
+                let (w, s) = self.ty_shape(ty, env)?;
+                let n = (left - right).unsigned_abs() as usize + 1;
+                if n > sv_ir::cval::MAX_ARRAY_ELEMS as usize {
+                    return None;
+                }
+                let ev = self.eval_typed_default(e, elem, scope, env, depth + 1)?;
+                let mut acc = CVal::new(w, s, 0i128);
+                let elem_bits = ev.cast(elem_w, false);
+                for k in 0..n {
+                    let at = (n - 1 - k) as u32 * elem_w;
+                    acc = acc.with_bits(at, &elem_bits);
+                }
+                Some(if self.ty_two_state(ty, env, 0) { acc.two_state() } else { acc })
+            }
+            Shape::Struct { fields, w, signed, is_union: false } => {
+                let mut acc = CVal::new(w, signed, 0i128);
+                for f in fields {
+                    let fv = self.eval_typed_default(e, f.ty, scope, env, depth + 1)?;
+                    acc = acc.with_bits(f.lo, &fv.cast(f.w, false));
+                }
+                Some(if self.ty_two_state(ty, env, 0) { acc.two_state() } else { acc })
+            }
+            _ => self.eval_typed(e, ty, scope, env, depth + 1),
+        }
     }
 
     /// `e` evaluated in a context `w` bits wide (IEEE 1800 11.6.1): the
@@ -575,8 +839,50 @@ impl Builder<'_> {
         items.iter().find(|(k, _)| matches!(k, Key::Type(t) if *t == want)).map(|x| x.1)
     }
 
-    /// The items of an assignment pattern with their keys.
-    fn pattern_items(&self, e: NodeRef) -> Vec<(Key, NodeRef)> {
+    /// Expands an assignment-pattern replication `count{...}` (including nested replications
+    /// such as `'{2{2{1'b0}}}`) into positional `(Key::None, NodeRef)` entries.
+    fn expand_pattern_replicate(
+        &self,
+        count_node: NodeRef,
+        body_concat: NodeRef,
+        scope: usize,
+        env: &Env,
+        depth: usize,
+        out: &mut Vec<(Key, NodeRef)>,
+    ) -> Option<()> {
+        if depth > types::MAX_EVAL_DEPTH {
+            return None;
+        }
+        let cnt_cv = self.eval(count_node, scope, env, depth + 1)?;
+        if !cnt_cv.known() || cnt_cv.v.is_neg() {
+            return None;
+        }
+        let rep = cnt_cv.v.to_i128().filter(|&n| (1..=sv_ir::cval::MAX_ARRAY_ELEMS as i128).contains(&n))? as usize;
+        let body_kids: Vec<NodeRef> =
+            self.children(body_concat).into_iter().filter(|&c| self.kind(c) != Attribute).collect();
+        let is_nested_rep = !self.own_tokens(body_concat).iter().any(|tok| matches!(*tok, "," | "<<" | ">>"))
+            && body_kids.len() == 2
+            && self.kind(body_kids[1]) == ConcatExpr;
+        let inner: Vec<(Key, NodeRef)> = if is_nested_rep {
+            let mut sub = Vec::new();
+            self.expand_pattern_replicate(body_kids[0], body_kids[1], scope, env, depth + 1, &mut sub)?;
+            sub
+        } else {
+            body_kids.into_iter().map(|n| (Key::None, n)).collect()
+        };
+        let added = rep.checked_mul(inner.len())?;
+        if out.len().checked_add(added)? > sv_ir::cval::MAX_ARRAY_ELEMS as usize {
+            return None;
+        }
+        out.reserve(added);
+        for _ in 0..rep {
+            out.extend(inner.iter().cloned());
+        }
+        Some(())
+    }
+
+    /// The items of an assignment pattern with their keys (expanding `'{N{...}}` replications).
+    fn pattern_items(&self, e: NodeRef, scope: usize, env: &Env, depth: usize) -> Option<Vec<(Key, NodeRef)>> {
         let t = self.tree(e);
         let mut out = Vec::new();
         let mut pending: Vec<NodeRef> = Vec::new();
@@ -587,7 +893,8 @@ impl Builder<'_> {
                      default: &mut bool,
                      colon: &mut bool,
                      key_tok: &mut Option<String>,
-                     out: &mut Vec<(Key, NodeRef)>| {
+                     out: &mut Vec<(Key, NodeRef)>|
+         -> Option<()> {
             if *default {
                 if let Some(v) = pending.last() {
                     out.push((Key::Default, *v));
@@ -604,6 +911,8 @@ impl Builder<'_> {
                     Key::Index(key)
                 };
                 out.push((k, pending[1]));
+            } else if !*colon && pending.len() == 2 && self.kind(pending[1]) == ConcatExpr {
+                self.expand_pattern_replicate(pending[0], pending[1], scope, env, depth + 1, out)?;
             } else if let Some(v) = pending.first() {
                 out.push((Key::None, *v));
             }
@@ -611,11 +920,12 @@ impl Builder<'_> {
             *default = false;
             *colon = false;
             *key_tok = None;
+            Some(())
         };
         for c in &t.node(e.node).children {
             match *c {
                 sv_syntax::Child::Token(i) => match &*t.tokens[i as usize].text {
-                    "," | "}" => flush(&mut pending, &mut default, &mut colon, &mut key_tok, &mut out),
+                    "," | "}" => flush(&mut pending, &mut default, &mut colon, &mut key_tok, &mut out)?,
                     "default" => default = true,
                     ":" => colon = true,
                     "'{" => {}
@@ -626,13 +936,13 @@ impl Builder<'_> {
                     let r = NodeRef { tree: e.tree, node: n };
                     if self.kind(r) == DataType && pending.is_empty() {
                         key_tok = Some(self.toks_of(r).concat());
-                    } else {
+                    } else if self.kind(r) != Attribute {
                         pending.push(r);
                     }
                 }
             }
         }
-        out
+        Some(out)
     }
 
     /// Stores `value` into the part of a function local that `lhs` names
@@ -689,6 +999,7 @@ impl Builder<'_> {
     }
 }
 
+#[derive(Clone)]
 enum Key {
     None,
     Default,

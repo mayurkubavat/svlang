@@ -14,7 +14,7 @@ use crate::elab_ir::RtlType;
 use sv_ir::cval::{range_len_u32, CVal, MAX_ARRAY_ELEMS};
 use sv_ir::Loc;
 
-use super::ir::{cval_nonneg_u32, fill_cval};
+use super::ir::{cval_pos_u32, fill_cval, types_assignment_compatible};
 use super::{ExprBinder, ExprId, ExprKind, LocalBinding, LocalId};
 
 impl<'a> ExprBinder<'a> {
@@ -36,32 +36,8 @@ impl<'a> ExprBinder<'a> {
                 RawPatternItem::Entry { key_text, key_node, val } => {
                     raw_entries.push((key_text, key_node, val));
                 }
-                RawPatternItem::Replicate { count, items } => {
-                    let count_expr = self.bind_self(tree_idx, count)?;
-                    let Some(cnt_cv) = self.arena.get(count_expr).cval.clone() else {
-                        self.err(loc, "assignment pattern replication count must be a constant expression");
-                        return None;
-                    };
-                    let Some(rep) = cval_nonneg_u32(&cnt_cv, MAX_ARRAY_ELEMS) else {
-                        self.err(
-                            loc,
-                            "assignment pattern replication count is negative, unknown, or exceeds maximum limit",
-                        );
-                        return None;
-                    };
-                    let Some(added) = (rep as usize)
-                        .checked_mul(items.len())
-                        .filter(|&n| raw_entries.len() + n <= MAX_ARRAY_ELEMS as usize)
-                    else {
-                        self.err(loc, "assignment pattern replication exceeds maximum element count");
-                        return None;
-                    };
-                    raw_entries.reserve(added);
-                    for _ in 0..rep {
-                        for &it in &items {
-                            raw_entries.push((None, None, it));
-                        }
-                    }
+                RawPatternItem::Replicate { count, body } => {
+                    self.expand_pattern_replicate(tree_idx, count, body, loc, &mut raw_entries)?;
                 }
             }
         }
@@ -81,13 +57,18 @@ impl<'a> ExprBinder<'a> {
                     loc,
                 )?;
                 let mut bound_fields: Vec<ExprId> = Vec::with_capacity(fields.len());
+                let mut budget = MAX_ARRAY_ELEMS as usize;
                 for (idx, pf) in fields.iter().enumerate() {
-                    let val_node = find_struct_pattern_entry(&raw_entries, idx, &pf.name, &pf.ty);
-                    let Some(vn) = val_node else {
+                    let Some((vn, is_def)) = find_struct_pattern_entry(&raw_entries, idx, &pf.name, &pf.ty) else {
                         self.err(loc, format!("missing member '{}' in struct assignment pattern", pf.name));
                         return None;
                     };
-                    bound_fields.push(self.bind_assigned(tree_idx, vn, &pf.ty)?);
+                    let be = if is_def {
+                        self.bind_default_value(tree_idx, vn, &pf.ty, loc, &mut budget)?
+                    } else {
+                        self.bind_assigned(tree_idx, vn, &pf.ty)?
+                    };
+                    bound_fields.push(be);
                 }
                 let all_const = bound_fields.iter().all(|&e| self.arena.get(e).cval.is_some());
                 let cval = if all_const && !bound_fields.is_empty() {
@@ -145,9 +126,14 @@ impl<'a> ExprBinder<'a> {
                     loc,
                 )?;
                 let mut out = Vec::with_capacity(fields.len());
+                let mut budget = MAX_ARRAY_ELEMS as usize;
                 for (idx, (fname, fty)) in fields.iter().enumerate() {
-                    let be = if let Some(vn) = find_struct_pattern_entry(&raw_entries, idx, fname, fty) {
-                        self.bind_assigned(tree_idx, vn, fty)?
+                    let be = if let Some((vn, is_def)) = find_struct_pattern_entry(&raw_entries, idx, fname, fty) {
+                        if is_def {
+                            self.bind_default_value(tree_idx, vn, fty, loc, &mut budget)?
+                        } else {
+                            self.bind_assigned(tree_idx, vn, fty)?
+                        }
                     } else if let Some(Some(def)) = defaults.get(idx) {
                         if let (Some(cv), Some((w, s, _))) = (&def.cval, fty.integral_shape()) {
                             let c = cv.cast(w, s);
@@ -171,8 +157,14 @@ impl<'a> ExprBinder<'a> {
                 let cnt = cnt_u32 as usize;
                 let resolved = self.resolve_array_pattern_entries(tree_idx, &raw_entries, *left, *right, cnt, loc)?;
                 let mut parts = Vec::with_capacity(cnt);
-                for vn in resolved {
-                    parts.push(self.bind_assigned(tree_idx, vn, elem)?);
+                let mut budget = MAX_ARRAY_ELEMS as usize;
+                for (vn, is_def) in resolved {
+                    let be = if is_def {
+                        self.bind_default_value(tree_idx, vn, elem, loc, &mut budget)?
+                    } else {
+                        self.bind_assigned(tree_idx, vn, elem)?
+                    };
+                    parts.push(be);
                 }
                 let all_const = parts.iter().all(|&e| self.arena.get(e).cval.is_some());
                 let cval = if all_const && !parts.is_empty() {
@@ -198,8 +190,14 @@ impl<'a> ExprBinder<'a> {
                     (**elem).clone()
                 };
                 let mut out = Vec::with_capacity(cnt);
-                for vn in resolved {
-                    out.push((None, self.bind_assigned(tree_idx, vn, &sub_ty)?));
+                let mut budget = MAX_ARRAY_ELEMS as usize;
+                for (vn, is_def) in resolved {
+                    let be = if is_def {
+                        self.bind_default_value(tree_idx, vn, &sub_ty, loc, &mut budget)?
+                    } else {
+                        self.bind_assigned(tree_idx, vn, &sub_ty)?
+                    };
+                    out.push((None, be));
                 }
                 Some(self.arena.alloc(ExprKind::AssignPattern(out), target_ty.clone(), None, loc))
             }
@@ -220,23 +218,11 @@ impl<'a> ExprBinder<'a> {
                     self.err(loc, "integral assignment pattern exceeds maximum element count");
                     return None;
                 }
-                if raw_entries.iter().any(|(k, _, _)| k.is_some()) {
-                    self.err(loc, "named keys are illegal in integral assignment pattern");
-                    return None;
-                }
-                if raw_entries.len() != w as usize {
-                    self.err(
-                        loc,
-                        format!(
-                            "assignment pattern for {w}-bit integral target requires {w} elements, got {}",
-                            raw_entries.len()
-                        ),
-                    );
-                    return None;
-                }
-                let mut parts = Vec::with_capacity(raw_entries.len());
-                for (_, _, vn) in &raw_entries {
-                    parts.push(self.bind_assigned(tree_idx, *vn, &bit_ty)?);
+                let resolved =
+                    self.resolve_array_pattern_entries(tree_idx, &raw_entries, (w as i128) - 1, 0, w as usize, loc)?;
+                let mut parts = Vec::with_capacity(resolved.len());
+                for (vn, _) in resolved {
+                    parts.push(self.bind_assigned(tree_idx, vn, &bit_ty)?);
                 }
                 let all_const = parts.iter().all(|&e| self.arena.get(e).cval.is_some());
                 let cval = if all_const && !parts.is_empty() {
@@ -251,6 +237,209 @@ impl<'a> ExprBinder<'a> {
             _ => {
                 self.err(loc, "assignment pattern is illegal for target type");
                 None
+            }
+        }
+    }
+
+    /// Recursively expands a pattern replication `count{body}` (including nested replications
+    /// such as `'{2{2{1'b0}}}`) into positional entries.
+    fn expand_pattern_replicate(
+        &mut self,
+        tree_idx: usize,
+        count: NodeId,
+        body: NodeId,
+        loc: Loc,
+        out: &mut Vec<(Option<String>, Option<NodeId>, NodeId)>,
+    ) -> Option<()> {
+        let count_expr = self.bind_self(tree_idx, count)?;
+        let Some(cnt_cv) = self.arena.get(count_expr).cval.clone() else {
+            self.err(loc, "assignment pattern replication count must be a constant expression");
+            return None;
+        };
+        let Some(rep) = cval_pos_u32(&cnt_cv, MAX_ARRAY_ELEMS) else {
+            self.err(loc, "assignment pattern replication count must be a positive constant within maximum limit");
+            return None;
+        };
+        let (is_nested_rep, kids) = {
+            let t = self.tree(tree_idx);
+            let kids: Vec<NodeId> = t.children(body).filter(|&c| t.kind(c) != SyntaxKind::Attribute).collect();
+            let nested = !t.own_token_texts(body).any(|tok| matches!(tok, "," | "<<" | ">>"))
+                && kids.len() == 2
+                && t.kind(kids[1]) == SyntaxKind::ConcatExpr;
+            (nested, kids)
+        };
+        let inner: Vec<(Option<String>, Option<NodeId>, NodeId)> = if is_nested_rep {
+            let mut sub = Vec::new();
+            self.expand_pattern_replicate(tree_idx, kids[0], kids[1], loc, &mut sub)?;
+            sub
+        } else {
+            kids.into_iter().map(|it| (None, None, it)).collect()
+        };
+        let Some(added) = (rep as usize)
+            .checked_mul(inner.len())
+            .filter(|&n| out.len().checked_add(n).is_some_and(|tot| tot <= MAX_ARRAY_ELEMS as usize))
+        else {
+            self.err(loc, "assignment pattern replication exceeds maximum element count");
+            return None;
+        };
+        out.reserve(added);
+        for _ in 0..rep {
+            out.extend(inner.iter().cloned());
+        }
+        Some(())
+    }
+
+    /// Attempts to bind `val_node` directly when its own type already matches the aggregate
+    /// `target_ty` (e.g. `'{default: init_struct}`), restoring arena/diags on mismatch.
+    fn try_bind_matching_aggregate(
+        &mut self,
+        tree_idx: usize,
+        val_node: NodeId,
+        target_ty: &RtlType,
+    ) -> Option<ExprId> {
+        if self.is_unbased_literal(tree_idx, val_node) {
+            return None;
+        }
+        let saved_exprs = self.arena.exprs.len();
+        let saved_diags = self.diags.len();
+        let cand = self.bind_self(tree_idx, val_node);
+        if let Some(eid) = cand {
+            if self.diags.len() == saved_diags {
+                let cand_ty = &self.arena.get(eid).ty;
+                let matches = match target_ty {
+                    RtlType::UnpackedArray { .. } | RtlType::UnpackedStruct { .. } => {
+                        types_assignment_compatible(target_ty, cand_ty)
+                    }
+                    RtlType::PackedStruct { .. } | RtlType::PackedArray { .. } => {
+                        packed_types_match_structurally(target_ty, cand_ty)
+                    }
+                    _ => false,
+                };
+                if matches {
+                    return Some(eid);
+                }
+            }
+        }
+        self.arena.exprs.truncate(saved_exprs);
+        self.diags.truncate(saved_diags);
+        None
+    }
+
+    /// Binds a `default: val_node` assignment-pattern value recursively into nested
+    /// `UnpackedArray`, `UnpackedStruct`, `PackedArray`, and `PackedStruct` targets
+    /// per IEEE 1800-2023 §10.9.1, enforcing a shared total-element `budget`.
+    fn bind_default_value(
+        &mut self,
+        tree_idx: usize,
+        val_node: NodeId,
+        target_ty: &RtlType,
+        loc: Loc,
+        budget: &mut usize,
+    ) -> Option<ExprId> {
+        if *budget == 0 {
+            self.err(loc, "recursive default assignment pattern exceeds maximum element count");
+            return None;
+        }
+        if Self::has_untyped_assign_pattern(self.tree(tree_idx), val_node)
+            || self.tree(tree_idx).kind(val_node) == SyntaxKind::TaggedExpr
+        {
+            *budget -= 1;
+            return self.bind_assigned(tree_idx, val_node, target_ty);
+        }
+        match target_ty {
+            RtlType::UnpackedArray { elem, dims } if !dims.is_empty() => {
+                if let Some(eid) = self.try_bind_matching_aggregate(tree_idx, val_node, target_ty) {
+                    *budget -= 1;
+                    return Some(eid);
+                }
+                let (left, right) = dims[0];
+                let Some(cnt_u32) = range_len_u32(left, right, MAX_ARRAY_ELEMS) else {
+                    self.err(loc, "unpacked array default pattern exceeds maximum element count");
+                    return None;
+                };
+                if (cnt_u32 as usize) > *budget {
+                    self.err(loc, "recursive default assignment pattern exceeds maximum element count");
+                    return None;
+                }
+                let sub_ty = if dims.len() > 1 {
+                    RtlType::UnpackedArray { elem: elem.clone(), dims: dims[1..].to_vec() }
+                } else {
+                    (**elem).clone()
+                };
+                let mut out = Vec::with_capacity(cnt_u32 as usize);
+                for _ in 0..cnt_u32 {
+                    out.push((None, self.bind_default_value(tree_idx, val_node, &sub_ty, loc, budget)?));
+                }
+                Some(self.arena.alloc(ExprKind::AssignPattern(out), target_ty.clone(), None, loc))
+            }
+            RtlType::UnpackedStruct { fields, is_union: false, .. } => {
+                if let Some(eid) = self.try_bind_matching_aggregate(tree_idx, val_node, target_ty) {
+                    *budget -= 1;
+                    return Some(eid);
+                }
+                if fields.len() > *budget {
+                    self.err(loc, "recursive default assignment pattern exceeds maximum element count");
+                    return None;
+                }
+                let mut out = Vec::with_capacity(fields.len());
+                for (fname, fty) in fields {
+                    out.push((Some(fname.clone()), self.bind_default_value(tree_idx, val_node, fty, loc, budget)?));
+                }
+                Some(self.arena.alloc(ExprKind::AssignPattern(out), target_ty.clone(), None, loc))
+            }
+            RtlType::PackedArray { elem, left, right, width, signed, .. } => {
+                if let Some(eid) = self.try_bind_matching_aggregate(tree_idx, val_node, target_ty) {
+                    *budget -= 1;
+                    return Some(eid);
+                }
+                let Some(cnt_u32) = range_len_u32(*left, *right, MAX_ARRAY_ELEMS) else {
+                    self.err(loc, "packed array default pattern exceeds maximum element count");
+                    return None;
+                };
+                if (cnt_u32 as usize) > *budget {
+                    self.err(loc, "recursive default assignment pattern exceeds maximum element count");
+                    return None;
+                }
+                let mut parts = Vec::with_capacity(cnt_u32 as usize);
+                for _ in 0..cnt_u32 {
+                    parts.push(self.bind_default_value(tree_idx, val_node, elem, loc, budget)?);
+                }
+                let all_const = parts.iter().all(|&e| self.arena.get(e).cval.is_some());
+                let cval = if all_const && !parts.is_empty() {
+                    let mut it = parts.iter().filter_map(|&e| self.arena.get(e).cval.clone());
+                    let first = it.next()?;
+                    Some(it.fold(first, |acc, x| CVal::concat(&acc, &x)).cast(*width, *signed))
+                } else {
+                    None
+                };
+                Some(self.arena.alloc(ExprKind::Concat(parts), target_ty.clone(), cval, loc))
+            }
+            RtlType::PackedStruct { width, signed, fields, .. } => {
+                if let Some(eid) = self.try_bind_matching_aggregate(tree_idx, val_node, target_ty) {
+                    *budget -= 1;
+                    return Some(eid);
+                }
+                if fields.len() > *budget {
+                    self.err(loc, "recursive default assignment pattern exceeds maximum element count");
+                    return None;
+                }
+                let mut parts = Vec::with_capacity(fields.len());
+                for pf in fields {
+                    parts.push(self.bind_default_value(tree_idx, val_node, &pf.ty, loc, budget)?);
+                }
+                let all_const = parts.iter().all(|&e| self.arena.get(e).cval.is_some());
+                let cval = if all_const && !parts.is_empty() {
+                    let mut it = parts.iter().filter_map(|&e| self.arena.get(e).cval.clone());
+                    let first = it.next()?;
+                    Some(it.fold(first, |acc, x| CVal::concat(&acc, &x)).cast(*width, *signed))
+                } else {
+                    None
+                };
+                Some(self.arena.alloc(ExprKind::Concat(parts), target_ty.clone(), cval, loc))
+            }
+            _ => {
+                *budget -= 1;
+                self.bind_assigned(tree_idx, val_node, target_ty)
             }
         }
     }
@@ -535,7 +724,7 @@ impl<'a> ExprBinder<'a> {
         right: i128,
         elem_count: usize,
         loc: Loc,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Option<Vec<(NodeId, bool)>> {
         let any_pos = entries.iter().any(|(k, _, _)| k.is_none());
         let any_keyed = entries.iter().any(|(k, _, _)| k.as_deref().is_some_and(|s| s != "default"));
         let any_default = entries.iter().any(|(k, _, _)| k.as_deref() == Some("default"));
@@ -554,23 +743,23 @@ impl<'a> ExprBinder<'a> {
         if !any_keyed {
             let mut out = Vec::with_capacity(elem_count);
             for idx in 0..elem_count {
-                let vn = if entries.iter().all(|(k, _, _)| k.is_none()) {
-                    entries.get(idx).map(|(_, _, n)| *n)
+                let hit = if entries.iter().all(|(k, _, _)| k.is_none()) {
+                    entries.get(idx).map(|(_, _, n)| (*n, false))
                 } else {
                     None
                 }
-                .or(default_node);
-                let Some(vn) = vn else {
+                .or_else(|| default_node.map(|n| (n, true)));
+                let Some(pair) = hit else {
                     self.err(loc, "insufficient elements in array assignment pattern");
                     return None;
                 };
-                out.push(vn);
+                out.push(pair);
             }
             return Some(out);
         }
         let lo = left.min(right);
         let hi = left.max(right);
-        let mut slots: Vec<Option<NodeId>> = vec![default_node; elem_count];
+        let mut slots: Vec<Option<(NodeId, bool)>> = vec![default_node.map(|n| (n, true)); elem_count];
         let mut seen_indices: Vec<i128> = Vec::new();
         for (k_opt, k_node, vn) in entries {
             let Some(k) = k_opt else { continue };
@@ -600,15 +789,15 @@ impl<'a> ExprBinder<'a> {
             }
             seen_indices.push(sv_idx);
             let pos = (left - sv_idx).unsigned_abs() as usize;
-            slots[pos] = Some(*vn);
+            slots[pos] = Some((*vn, false));
         }
         let mut out = Vec::with_capacity(elem_count);
         for s in slots {
-            let Some(vn) = s else {
+            let Some(pair) = s else {
                 self.err(loc, "insufficient elements in array assignment pattern");
                 return None;
             };
-            out.push(vn);
+            out.push(pair);
         }
         Some(out)
     }
@@ -616,7 +805,7 @@ impl<'a> ExprBinder<'a> {
 
 enum RawPatternItem {
     Entry { key_text: Option<String>, key_node: Option<NodeId>, val: NodeId },
-    Replicate { count: NodeId, items: Vec<NodeId> },
+    Replicate { count: NodeId, body: NodeId },
 }
 
 fn parse_assign_pattern_items(t: &Tree, pat: NodeId) -> Vec<RawPatternItem> {
@@ -631,9 +820,7 @@ fn parse_assign_pattern_items(t: &Tree, pat: NodeId) -> Vec<RawPatternItem> {
                  key_node: &mut Option<NodeId>,
                  out: &mut Vec<RawPatternItem>| {
         if !*has_colon && pending.len() == 2 && t.kind(pending[1]) == SyntaxKind::ConcatExpr {
-            let count = pending[0];
-            let items: Vec<NodeId> = t.children(pending[1]).filter(|&c| t.kind(c) != SyntaxKind::Attribute).collect();
-            out.push(RawPatternItem::Replicate { count, items });
+            out.push(RawPatternItem::Replicate { count: pending[0], body: pending[1] });
         } else if let Some(vn) = pending.pop() {
             let kt = if *has_colon { key_tok.take() } else { None };
             let kn = if *has_colon { key_node.take() } else { None };
@@ -691,6 +878,90 @@ fn parse_assign_pattern_items(t: &Tree, pat: NodeId) -> Vec<RawPatternItem> {
     out
 }
 
+/// Strict structural type equality for packed aggregates per IEEE 1800-2023 §6.22.1 / §10.9.1,
+/// preventing `types_assignment_compatible` from conflating packed structs/arrays of different shapes.
+fn packed_types_match_structurally(a: &RtlType, b: &RtlType) -> bool {
+    match (a, b) {
+        (
+            RtlType::Integral { width: wa, signed: sa, four_state: fa },
+            RtlType::Integral { width: wb, signed: sb, four_state: fb },
+        ) => wa == wb && sa == sb && fa == fb,
+        (
+            RtlType::PackedStruct { name: na, width: wa, signed: sa, four_state: fa, fields: fla },
+            RtlType::PackedStruct { name: nb, width: wb, signed: sb, four_state: fb, fields: flb },
+        ) => {
+            na == nb
+                && wa == wb
+                && sa == sb
+                && fa == fb
+                && fla.len() == flb.len()
+                && fla.iter().zip(flb.iter()).all(|(fa, fb)| {
+                    fa.name == fb.name
+                        && fa.lo == fb.lo
+                        && fa.width == fb.width
+                        && packed_types_match_structurally(&fa.ty, &fb.ty)
+                })
+        }
+        (
+            RtlType::PackedUnion { name: na, width: wa, signed: sa, four_state: fa, fields: fla },
+            RtlType::PackedUnion { name: nb, width: wb, signed: sb, four_state: fb, fields: flb },
+        ) => {
+            na == nb
+                && wa == wb
+                && sa == sb
+                && fa == fb
+                && fla.len() == flb.len()
+                && fla.iter().zip(flb.iter()).all(|(fa, fb)| {
+                    fa.name == fb.name
+                        && fa.lo == fb.lo
+                        && fa.width == fb.width
+                        && packed_types_match_structurally(&fa.ty, &fb.ty)
+                })
+        }
+        (
+            RtlType::PackedArray { elem: ea, left: la, right: ra, width: wa, signed: sa, four_state: fa },
+            RtlType::PackedArray { elem: eb, left: lb, right: rb, width: wb, signed: sb, four_state: fb },
+        ) => la == lb && ra == rb && wa == wb && sa == sb && fa == fb && packed_types_match_structurally(ea, eb),
+        (
+            RtlType::TaggedUnion {
+                name: na,
+                packed: true,
+                signed: sa,
+                four_state: fa,
+                tag_width: ta,
+                width: wa,
+                fields: fla,
+            },
+            RtlType::TaggedUnion {
+                name: nb,
+                packed: true,
+                signed: sb,
+                four_state: fb,
+                tag_width: tb,
+                width: wb,
+                fields: flb,
+            },
+        ) => {
+            na == nb
+                && sa == sb
+                && fa == fb
+                && ta == tb
+                && wa == wb
+                && fla.len() == flb.len()
+                && fla.iter().zip(flb.iter()).all(|((fna, fta), (fnb, ftb))| {
+                    fna == fnb
+                        && ((matches!(fta, RtlType::Void) && matches!(ftb, RtlType::Void))
+                            || packed_types_match_structurally(fta, ftb))
+                })
+        }
+        (
+            RtlType::Enum { name: na, width: wa, signed: sa, four_state: fa, variants: va },
+            RtlType::Enum { name: nb, width: wb, signed: sb, four_state: fb, variants: vb },
+        ) => na == nb && wa == wb && sa == sb && fa == fb && va == vb,
+        _ => false,
+    }
+}
+
 fn struct_type_key_matches(key: &str, ty: &RtlType) -> bool {
     match ty {
         RtlType::Integral { width, signed, four_state } => match key {
@@ -727,15 +998,15 @@ fn find_struct_pattern_entry(
     pos: usize,
     field_name: &str,
     field_ty: &RtlType,
-) -> Option<NodeId> {
+) -> Option<(NodeId, bool)> {
     if !field_name.is_empty() {
         if let Some((_, _, n)) = entries.iter().rev().find(|(k, _, _)| k.as_deref() == Some(field_name)) {
-            return Some(*n);
+            return Some((*n, false));
         }
     }
     if entries.iter().all(|(k, _, _)| k.is_none()) {
         if let Some((_, _, n)) = entries.get(pos) {
-            return Some(*n);
+            return Some((*n, false));
         }
     }
     if let Some((_, _, n)) = entries
@@ -743,9 +1014,9 @@ fn find_struct_pattern_entry(
         .rev()
         .find(|(k, _, _)| k.as_deref().is_some_and(|kt| kt != "default" && struct_type_key_matches(kt, field_ty)))
     {
-        return Some(*n);
+        return Some((*n, false));
     }
-    entries.iter().rev().find(|(k, _, _)| k.as_deref() == Some("default")).map(|(_, _, n)| *n)
+    entries.iter().rev().find(|(k, _, _)| k.as_deref() == Some("default")).map(|(_, _, n)| (*n, true))
 }
 
 #[cfg(test)]

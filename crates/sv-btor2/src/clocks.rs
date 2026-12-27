@@ -19,7 +19,7 @@
 //!   same node never alias.
 
 use sv_netlist::{ClockSpec, Edge, ValueId, ValueKind};
-use sv_semantic::SampledKind;
+use sv_semantic::{Loc, SampledKind};
 
 use crate::{rejected, unsupported, Fail, Writer, MAX_CLOCK_CYCLE};
 
@@ -60,7 +60,7 @@ impl Writer<'_> {
     /// to drive. Returns `(waves, computed_register_indices, reads_clocks)`.
     pub(crate) fn check_clocks(&self) -> Result<(Vec<Wave>, Vec<usize>, bool), Fail> {
         let nl = self.nl;
-        let mut uses: Vec<(ClockSpec, String)> = Vec::new();
+        let mut uses: Vec<(ClockSpec, String, Loc)> = Vec::new();
         // Registers on a clock that is not a top-level input, when clocks are declared.
         let mut computed: Vec<usize> = Vec::new();
         let is_input = |v: ValueId| matches!(nl.value(v).kind, ValueKind::Input(_));
@@ -70,17 +70,30 @@ impl Writer<'_> {
             }
             match s.clock {
                 Some(c) if !self.opts.clocks.is_empty() && !is_input(c.signal) => computed.push(i),
-                Some(c) => uses.push((c, s.name.clone())),
+                Some(c) => uses.push((c, s.name.clone(), s.loc)),
                 // A latch has no clock: it is open or closed within a step.
                 None if s.latch_enable.is_some() => {}
-                None => return rejected(format!("register {} with no clock (not modelled)", s.name)),
+                None => {
+                    return self.rejected_at(
+                        s.loc,
+                        Some(&s.name),
+                        format!("register {} with no clock (not modelled)", s.name),
+                    );
+                }
             }
         }
         for m in &nl.memories {
             for p in &m.writes {
+                let wloc = if p.loc.line > 0 { p.loc } else { m.loc };
                 match p.clock {
-                    Some(c) => uses.push((c, m.name.clone())),
-                    None => return rejected(format!("unclocked write to memory {} (not modelled)", m.name)),
+                    Some(c) => uses.push((c, m.name.clone(), wloc)),
+                    None => {
+                        return self.rejected_at(
+                            wloc,
+                            Some(&m.name),
+                            format!("unclocked write to memory {} (not modelled)", m.name),
+                        );
+                    }
                 }
             }
         }
@@ -90,14 +103,14 @@ impl Writer<'_> {
         for s in &nl.sampled {
             match s.clock {
                 Some(c) if on_computed(c) => others.push(c),
-                Some(c) => uses.push((c, "a sampled-value function".into())),
+                Some(c) => uses.push((c, "a sampled-value function".into(), s.loc)),
                 None => {}
             }
         }
         for c in &nl.checks {
             match c.clock {
                 Some(k) if on_computed(k) => others.push(k),
-                Some(k) => uses.push((k, "an assertion".into())),
+                Some(k) => uses.push((k, c.label.clone().unwrap_or_else(|| "an assertion".into()), c.loc)),
                 None => {}
             }
         }
@@ -105,7 +118,7 @@ impl Writer<'_> {
             if on_computed(l.clock) {
                 others.push(l.clock);
             } else {
-                uses.push((l.clock, l.label.clone().unwrap_or_else(|| "a liveness property".into())));
+                uses.push((l.clock, l.label.clone().unwrap_or_else(|| "a liveness property".into()), l.loc));
             }
         }
         for v in &nl.values {
@@ -113,14 +126,14 @@ impl Writer<'_> {
                 if on_computed(k) {
                     others.push(k);
                 } else {
-                    uses.push((k, "a multi-clock property".into()));
+                    uses.push((k, "a multi-clock property".into(), v.loc));
                 }
             }
         }
         // Everything on one edge (not `AnyEdge`) of one non-computed clock: one step is that edge.
         let all: Vec<ClockSpec> = uses
             .iter()
-            .map(|(c, _)| *c)
+            .map(|(c, _, _)| *c)
             .chain(computed.iter().map(|&i| nl.states[i].clock.expect("a computed clock")))
             .chain(others.iter().copied())
             .collect();
@@ -153,32 +166,47 @@ impl Writer<'_> {
             }
         }
         let first_computed;
-        let (c0, n0) = match uses.first() {
+        let (c0, n0, loc0) = match uses.first() {
             Some(u) => u,
             None => {
-                let name = computed.first().map_or("an assertion".to_string(), |&i| nl.states[i].name.clone());
-                first_computed = (all[0], name);
+                let (name, loc) = computed.first().map_or(("an assertion".to_string(), Loc::default()), |&i| {
+                    (nl.states[i].name.clone(), nl.states[i].loc)
+                });
+                first_computed = (all[0], name, loc);
                 &first_computed
             }
         };
-        let one_clock = !reads_clocks && uses.iter().all(|(c, _)| c.signal == c0.signal);
-        for (c, n) in &uses {
+        let one_clock = !reads_clocks && uses.iter().all(|(c, _, _)| c.signal == c0.signal);
+        for (c, n, uloc) in &uses {
             if waves.iter().any(|w| w.signal == c.signal) {
                 continue;
             }
             // The model drives the clock, so it has to be a signal nothing else drives.
             let ValueKind::Input(i) = nl.value(c.signal).kind else {
-                return rejected(if one_clock {
-                    format!("blocks clocked on different edges of a clock that is not a top-level input ({n0})")
+                let (loc, hier, msg) = if one_clock {
+                    (
+                        *loc0,
+                        Some(n0.as_str()),
+                        format!("blocks clocked on different edges of a clock that is not a top-level input ({n0})"),
+                    )
                 } else if self.opts.clocks.is_empty() {
-                    format!(
-                        "more than one clock ({n0}, {n}), and the clock of {n} is not a top-level input (no clock is declared, so a computed clock is not modelled)"
+                    (
+                        *uloc,
+                        Some(n.as_str()),
+                        format!(
+                            "more than one clock ({n0}, {n}), and the clock of {n} is not a top-level input (no clock is declared, so a computed clock is not modelled)"
+                        ),
                     )
                 } else {
-                    format!(
-                        "{n} is written on a clock computed in the design: registers, sampled-value functions and assertions are modelled on such a clock, memory writes are not"
+                    (
+                        *uloc,
+                        Some(n.as_str()),
+                        format!(
+                            "{n} is written on a clock computed in the design: registers, sampled-value functions and assertions are modelled on such a clock, memory writes are not"
+                        ),
                     )
-                });
+                };
+                return self.rejected_at(loc, hier, msg);
             };
             let name = &nl.inputs[i].name;
             let (half_period, phase) = match self.opts.clocks.iter().find(|k| &k.input == name) {
@@ -188,32 +216,46 @@ impl Writer<'_> {
                 Some(k) => (k.half_period, k.phase),
                 None if one_clock && self.opts.both_edges => (1, 0),
                 None if one_clock => {
-                    let other = uses.iter().find(|(k, _)| k.edge != c0.edge).map_or("", |(_, n)| n.as_str());
-                    if other.is_empty() {
-                        return rejected(format!(
-                            "{n0} is clocked on both edges (`edge`); every register steps on each model step"
-                        ));
-                    }
-                    return rejected(format!(
-                        "blocks clocked on different edges ({n0}, {other}); every register steps on each model step"
-                    ));
+                    let other = uses.iter().find(|(k, _, _)| k.edge != c0.edge);
+                    let Some((_, other_n, other_loc)) = other else {
+                        return self.rejected_at(
+                            *loc0,
+                            Some(n0.as_str()),
+                            format!("{n0} is clocked on both edges (`edge`); every register steps on each model step"),
+                        );
+                    };
+                    return self.rejected_at(
+                        *other_loc,
+                        Some(other_n.as_str()),
+                        format!(
+                            "blocks clocked on different edges ({n0}, {other_n}); every register steps on each model step"
+                        ),
+                    );
                 }
                 None if self.opts.clocks.is_empty() => {
-                    let other = uses.iter().find(|(k, _)| k.signal != c0.signal).map_or("", |(_, n)| n.as_str());
-                    return rejected(format!(
-                        "more than one clock ({n0}, {other}); every register steps on each model step"
-                    ));
+                    let other = uses.iter().find(|(k, _, _)| k.signal != c0.signal);
+                    let (other_n, other_loc) = other.map_or(("", *loc0), |(_, n, l)| (n.as_str(), *l));
+                    return self.rejected_at(
+                        other_loc,
+                        (!other_n.is_empty()).then_some(other_n),
+                        format!("more than one clock ({n0}, {other_n}); every register steps on each model step"),
+                    );
                 }
                 None => {
-                    return rejected(format!(
-                        "more than one clock, and {name} (the clock of {n}) is not a declared clock"
-                    ));
+                    return self.rejected_at(
+                        *uloc,
+                        Some(n.as_str()),
+                        format!("more than one clock, and {name} (the clock of {n}) is not a declared clock"),
+                    );
                 }
             };
             waves.push(Wave { signal: c.signal, half_period, phase, level: 0, rise: 0, fall: 0 });
         }
-        if nl.sampled.iter().any(|s| s.clock.is_none() && s.kind != SampledKind::Sampled) {
-            return unsupported(
+        if let Some(s) = nl.sampled.iter().find(|s| s.clock.is_none() && s.kind != SampledKind::Sampled) {
+            let hier = self.resolve_hier_for_value(s.out);
+            return self.unsupported_at(
+                s.loc,
+                hier.as_deref(),
                 "a sampled-value function with no clock in a design on both clock edges or several clocks",
             );
         }
@@ -347,10 +389,14 @@ impl Writer<'_> {
     /// (`<prefix>_clkdata_<n>`).
     pub(crate) fn computed_register(&mut self, sidx: usize) -> Result<u32, Fail> {
         let st = &self.nl.states[sidx];
-        let (w, name) = (st.width, st.name.clone());
+        let (w, name, loc) = (st.width, st.name.clone(), st.loc);
         let clock = st.clock.expect("a register has a clock");
         if !self.latch_open.insert(sidx) {
-            return rejected(format!("register {name}: its clock is computed from its own value within a step"));
+            return self.rejected_at(
+                loc,
+                Some(&name),
+                format!("register {name}: its clock is computed from its own value within a step"),
+            );
         }
         let n = self.computed_regs.len();
         let (before, before_sym) = self.state_named(w, &name);
@@ -456,9 +502,12 @@ impl Writer<'_> {
     /// Emits a 1-bit Btor2 node evaluating to `1` on model steps where `clock` fires
     /// (supporting primary wave clocks, `AnyEdge`, and `iff` gating).
     /// Fails closed for computed clocks to prevent 1-step phase skew against primary `Wave` edges.
-    pub(crate) fn clock_edge_node(&mut self, clock: ClockSpec) -> Result<u32, Fail> {
+    pub(crate) fn clock_edge_node(&mut self, cur_id: ValueId, clock: ClockSpec) -> Result<u32, Fail> {
         if self.is_computed(Some(clock)) {
-            return unsupported("multi-clock property referencing a computed clock is not yet supported in Btor2");
+            return self.unsupported_value(
+                cur_id,
+                "multi-clock property referencing a computed clock is not yet supported in Btor2",
+            );
         }
         match self.fire(Some(clock))? {
             Some(f) => Ok(f),

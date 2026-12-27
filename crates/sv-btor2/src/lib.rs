@@ -63,10 +63,10 @@ mod clocks;
 mod emit;
 mod latches;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use sv_netlist::{FreeKind, Netlist, ValueId};
-use sv_semantic::{BitState, CVal};
+use sv_netlist::{FreeKind, Netlist, ValueId, ValueKind};
+use sv_semantic::{BitState, CVal, Loc};
 
 use clocks::Wave;
 
@@ -163,10 +163,11 @@ pub enum CaseEqMode {
     /// contains `X` or `Z` constant bits (e.g. `disable iff (rst !== 1'b0)`, `a === b`).
     /// Comparisons against `X`/`Z` literals (e.g. `a === 4'bxxxx`, `a !== 1'bx`) still fail closed.
     TwoStateKnown,
-    /// Lower known-operand 4-state `===` / `!==` to 2-state `eq` / `neq`, and short-circuit
-    /// comparisons where exactly one operand statically contains `X`/`Z` constant bits to
-    /// constant `0` (`===`) or `1` (`!==`) without emitting free `<prefix>_x_*` inputs.
-    /// Comparisons where both operands contain static `X`/`Z` bits still fail closed.
+    /// Lower known-operand and conditional-`'x` 4-state `===` / `!==` to 2-state `eq` / `neq`,
+    /// and short-circuit comparisons where exactly one operand structurally guarantees a static
+    /// `X`/`Z` constant bit to constant `0` (`===`) or `1` (`!==`) without emitting free
+    /// `<prefix>_x_*` inputs. Comparisons where both operands structurally contain static `X`/`Z`
+    /// bits still fail closed.
     TwoStateAll,
 }
 
@@ -297,12 +298,115 @@ impl Options {
     }
 }
 
+/// Source `(file, line, column)` attached to a [`Fail`].
+pub(crate) type FailLoc<'a> = (&'a str, u32, u32);
+
+/// Splits an optional leading `<file>:<line>:<col>: ` and `[<hier>] ` prefix from a
+/// [`Fail`] payload string, returning `(loc, hier_path, bare_message)`.
+pub(crate) fn parse_fail_context(raw: &str) -> (Option<FailLoc<'_>>, Option<&str>, &str) {
+    let mut rest = raw;
+    let mut loc = None;
+    if let Some((prefix, after)) = rest.split_once(": ") {
+        if let Some((before_col, col_str)) = prefix.rsplit_once(':') {
+            if let Some((file, line_str)) = before_col.rsplit_once(':') {
+                if !file.is_empty()
+                    && !line_str.is_empty()
+                    && !col_str.is_empty()
+                    && line_str.bytes().all(|b| b.is_ascii_digit())
+                    && col_str.bytes().all(|b| b.is_ascii_digit())
+                {
+                    if let (Ok(line), Ok(col)) = (line_str.parse::<u32>(), col_str.parse::<u32>()) {
+                        if line > 0 {
+                            loc = Some((file, line, col));
+                            rest = after;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut hier = None;
+    if rest.starts_with('[') {
+        let mut depth = 0usize;
+        let mut close_idx = None;
+        for (idx, ch) in rest.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = close_idx {
+            if rest[end + 1..].starts_with(' ') {
+                let candidate = &rest[1..end];
+                if !candidate.is_empty() {
+                    hier = Some(candidate);
+                    rest = &rest[end + 2..];
+                }
+            }
+        }
+    }
+    (loc, hier, rest)
+}
+
+/// Formats optional source location and hierarchical context onto a [`Fail`] payload.
+pub(crate) fn format_fail_context(loc: Option<(&str, u32, u32)>, hier: Option<&str>, msg: &str) -> String {
+    let mut out = String::new();
+    if let Some((file, line, col)) = loc {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{file}:{line}:{col}: ");
+    }
+    if let Some(h) = hier.filter(|h| !h.is_empty()) {
+        use std::fmt::Write as _;
+        let _ = write!(out, "[{h}] ");
+    }
+    out.push_str(msg);
+    out
+}
+
+impl Fail {
+    fn raw_text(&self) -> &str {
+        match self {
+            Fail::Unsupported(e) | Fail::Rejected(e) => e.as_str(),
+        }
+    }
+
+    /// Source `(file, line, column)` attached to this failure, if available.
+    pub fn loc(&self) -> Option<(&str, u32, u32)> {
+        parse_fail_context(self.raw_text()).0
+    }
+
+    /// Hierarchical instance or signal path attached to this failure, if available.
+    pub fn hier_path(&self) -> Option<&str> {
+        parse_fail_context(self.raw_text()).1
+    }
+
+    /// The underlying failure message without leading source location or hierarchy prefix.
+    pub fn message(&self) -> &str {
+        parse_fail_context(self.raw_text()).2
+    }
+}
+
 impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Fail::Unsupported(e) => write!(f, "not supported yet: {e}"),
-            Fail::Rejected(e) => write!(f, "not modelled: {e}"),
+        let (tag, raw) = match self {
+            Fail::Unsupported(e) => ("not supported yet", e.as_str()),
+            Fail::Rejected(e) => ("not modelled", e.as_str()),
+        };
+        let (loc, hier, msg) = parse_fail_context(raw);
+        if let Some((file, line, col)) = loc {
+            write!(f, "{file}:{line}:{col}: ")?;
         }
+        if let Some(h) = hier {
+            write!(f, "[{h}] ")?;
+        }
+        write!(f, "{tag}: {msg}")
     }
 }
 
@@ -446,6 +550,205 @@ pub(crate) fn bits_x_as_one(c: &CVal, w: u32) -> String {
 }
 
 impl<'n> Writer<'n> {
+    /// Resolves `loc` against [`Netlist::files`], honoring macro expansion locations
+    /// identically to `NetBuilder::file_of`.
+    pub(crate) fn resolve_loc(&self, loc: Loc) -> Option<(&str, u32, u32)> {
+        let (file_idx, line, col) = match loc.expansion {
+            Some((ef, eline)) if eline > 0 => (ef, eline, 0),
+            Some((ef, _)) => (ef, loc.line, loc.column),
+            None => (loc.file, loc.line, loc.column),
+        };
+        if line == 0 {
+            return None;
+        }
+        let file = self.nl.files.get(file_idx as usize).map(String::as_str).unwrap_or("");
+        if file.is_empty() {
+            return None;
+        }
+        Some((file, line, col))
+    }
+
+    /// Resolves the nearest hierarchical signal, state, memory, check, liveness, or output
+    /// name consuming `start`. Invoked lazily on error paths only (zero happy-path overhead).
+    pub(crate) fn resolve_hier_for_value(&self, start: ValueId) -> Option<String> {
+        let nl = self.nl;
+        let v = nl.value(start);
+        if let Some(n) = &v.name {
+            if !n.is_empty() {
+                return Some(n.clone());
+            }
+        }
+        match &v.kind {
+            ValueKind::StateOut(s) => return Some(nl.states[s.0 as usize].name.clone()),
+            ValueKind::Input(i) => return Some(format!("{}.{}", nl.top, nl.inputs[*i].name)),
+            ValueKind::Undriven(i) => return Some(nl.undriven[*i].signal.clone()),
+            ValueKind::MemRead { mem, .. } => return Some(nl.memories[mem.0 as usize].name.clone()),
+            _ => {}
+        }
+
+        // Map ValueId -> preferred hierarchical name across all named netlist consumers,
+        // preferring the deepest hierarchical path (most `.` separators) so sub-instance
+        // signals win over top-level port aliases sharing the same ValueId.
+        let mut direct: HashMap<u32, String> = HashMap::new();
+        let insert_hier = |map: &mut HashMap<u32, String>, id: u32, name: &str| {
+            if name.is_empty() {
+                return;
+            }
+            let replace = match map.get(&id) {
+                None => true,
+                Some(prev) => name.bytes().filter(|&b| b == b'.').count() > prev.bytes().filter(|&b| b == b'.').count(),
+            };
+            if replace {
+                map.insert(id, name.to_string());
+            }
+        };
+        for t in &nl.traces {
+            insert_hier(&mut direct, t.value.0, &t.name);
+        }
+        for st in &nl.states {
+            insert_hier(&mut direct, st.out.0, &st.name);
+            insert_hier(&mut direct, st.next.0, &st.name);
+            if let Some(en) = st.latch_enable {
+                insert_hier(&mut direct, en.0, &st.name);
+            }
+            if let Some(ar) = &st.async_reset {
+                insert_hier(&mut direct, ar.signal.0, &st.name);
+                insert_hier(&mut direct, ar.value.0, &st.name);
+            }
+            if let Some(c) = st.clock {
+                insert_hier(&mut direct, c.signal.0, &st.name);
+                if let Some(iff) = c.iff {
+                    insert_hier(&mut direct, iff.0, &st.name);
+                }
+            }
+        }
+        for c in &nl.checks {
+            if let Some(lbl) = &c.label {
+                insert_hier(&mut direct, c.expr.0, lbl);
+                insert_hier(&mut direct, c.enable.0, lbl);
+                if let Some(clk) = c.clock {
+                    insert_hier(&mut direct, clk.signal.0, lbl);
+                    if let Some(iff) = clk.iff {
+                        insert_hier(&mut direct, iff.0, lbl);
+                    }
+                }
+            }
+        }
+        for l in &nl.liveness {
+            if let Some(lbl) = &l.label {
+                insert_hier(&mut direct, l.signal.0, lbl);
+                insert_hier(&mut direct, l.clock.signal.0, lbl);
+                if let Some(iff) = l.clock.iff {
+                    insert_hier(&mut direct, iff.0, lbl);
+                }
+            }
+        }
+        for m in &nl.memories {
+            for wp in &m.writes {
+                insert_hier(&mut direct, wp.data.0, &m.name);
+                insert_hier(&mut direct, wp.addr.0, &m.name);
+                insert_hier(&mut direct, wp.enable.0, &m.name);
+                if let Some(clk) = wp.clock {
+                    insert_hier(&mut direct, clk.signal.0, &m.name);
+                    if let Some(iff) = clk.iff {
+                        insert_hier(&mut direct, iff.0, &m.name);
+                    }
+                }
+            }
+        }
+        for o in &nl.outputs {
+            let full = format!("{}.{}", nl.top, o.name);
+            insert_hier(&mut direct, o.value.0, &full);
+        }
+
+        if let Some(name) = direct.get(&start.0) {
+            return Some(name.clone());
+        }
+
+        // Build reverse-use adjacency only when BFS is actually needed.
+        let mut consumers: Vec<Vec<ValueId>> = vec![Vec::new(); nl.values.len()];
+        let mut add_edge = |src: ValueId, dst: ValueId| {
+            let idx = src.0 as usize;
+            if idx < consumers.len() {
+                consumers[idx].push(dst);
+            }
+        };
+        for (i, vn) in nl.values.iter().enumerate() {
+            let dst = ValueId(i as u32);
+            match &vn.kind {
+                ValueKind::Op { args, .. } => {
+                    for &a in args {
+                        add_edge(a, dst);
+                    }
+                }
+                ValueKind::MemRead { addr, .. } => add_edge(*addr, dst),
+                ValueKind::Sampled(si) => {
+                    let s = &nl.sampled[*si];
+                    add_edge(s.expr, dst);
+                    if let Some(g) = s.gate {
+                        add_edge(g, dst);
+                    }
+                    if let Some(c) = s.clock {
+                        add_edge(c.signal, dst);
+                        if let Some(iff) = c.iff {
+                            add_edge(iff, dst);
+                        }
+                    }
+                }
+                ValueKind::ClockEdge(c) => {
+                    add_edge(c.signal, dst);
+                    if let Some(iff) = c.iff {
+                        add_edge(iff, dst);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut queue: VecDeque<ValueId> = VecDeque::new();
+        visited.insert(start.0);
+        queue.push_back(start);
+        while let Some(cur) = queue.pop_front() {
+            if let Some(name) = direct.get(&cur.0) {
+                return Some(name.clone());
+            }
+            if let Some(n) = &nl.value(cur).name {
+                if !n.is_empty() {
+                    return Some(n.clone());
+                }
+            }
+            if let Some(nexts) = consumers.get(cur.0 as usize) {
+                for &nxt in nexts {
+                    if visited.insert(nxt.0) {
+                        queue.push_back(nxt);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn rejected_at<T>(&self, loc: Loc, hier: Option<&str>, msg: impl AsRef<str>) -> Result<T, Fail> {
+        Err(Fail::Rejected(format_fail_context(self.resolve_loc(loc), hier, msg.as_ref())))
+    }
+
+    pub(crate) fn unsupported_at<T>(&self, loc: Loc, hier: Option<&str>, msg: impl AsRef<str>) -> Result<T, Fail> {
+        Err(Fail::Unsupported(format_fail_context(self.resolve_loc(loc), hier, msg.as_ref())))
+    }
+
+    pub(crate) fn rejected_value<T>(&self, id: ValueId, msg: impl AsRef<str>) -> Result<T, Fail> {
+        let loc = self.nl.value(id).loc;
+        let hier = self.resolve_hier_for_value(id);
+        self.rejected_at(loc, hier.as_deref(), msg)
+    }
+
+    pub(crate) fn unsupported_value<T>(&self, id: ValueId, msg: impl AsRef<str>) -> Result<T, Fail> {
+        let loc = self.nl.value(id).loc;
+        let hier = self.resolve_hier_for_value(id);
+        self.unsupported_at(loc, hier.as_deref(), msg)
+    }
+
     /// Returns `true` for a signal cut whole by a formal cut point.
     pub(crate) fn cut(&self, name: &str) -> bool {
         self.nl.undriven.iter().any(|u| u.free == FreeKind::Cut && u.signal == name)

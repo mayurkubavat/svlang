@@ -770,3 +770,337 @@ endmodule
     assert!(binder.bind_self(0, bad_n).is_none());
     assert!(binder.diags.iter().any(|d| d.message.contains("$countbits expects at least 2 arguments")));
 }
+
+#[test]
+fn assign_pattern_comparisons_recursive_defaults_and_nested_replications() {
+    let src = r#"
+module pat_expr (
+    input  logic [3:0][1:0] pa,
+    input  logic [3:0]      ua_a [0:1],
+    input  logic [3:0]      ua_b [0:1]
+);
+    typedef struct packed { logic [3:0] hi; logic [3:0] lo; } p_pair_t;
+    typedef struct { logic [3:0] a; logic [3:0] b; } u_pair_t;
+
+    // sv-semantic packed constant evaluation: scalar default bit-replication,
+    // index-keyed scalar, and nested `'{N{M{...}}}` replications.
+    localparam byte        LP_DEF_ONE  = '{default: 1'b1};
+    localparam byte        LP_REP_ALT  = '{4{1'b1, 1'b0}};
+    localparam byte        LP_IDX_BYTE = '{0: 1'b1, 7: 1'b1, default: 1'b0};
+    localparam logic [3:0] LP_NEST_ONE = '{2{2{1'b1}}};
+    localparam logic [3:0] LP_NEST_Z   = '{2{2{1'b0}}};
+    localparam logic [1:0][1:0][3:0] LP_PA3_DEF = '{default: 4'h5};
+
+    // sv-expr binding: untyped patterns in comparisons, inside, recursive defaults,
+    // index-keyed integral patterns, and nested replications.
+    logic        cmp_pa_rhs = (pa == '{2'd1, 2'd1, 2'd0, 2'd0});
+    logic        cmp_pa_lhs = ('{2'd1, 2'd1, 2'd0, 2'd0} == pa);
+    logic        cmp_ua_eq  = (ua_a == ua_b);
+    logic        cmp_ua_pat = (ua_a == '{4'hA, 4'h5});
+    logic        cmp_ua_neq = (ua_a != '{4'hA, 4'h5});
+    logic        in_pa      = (pa inside { '{2'd1, 2'd1, 2'd0, 2'd0}, '{default: 2'd0} });
+    logic        in_ua      = (ua_a inside { '{4'h1, 4'h2}, '{4'h3, 4'h4} });
+    logic [3:0]  idx_int    = '{0: 1'b1, 2: 1'b1, default: 1'b0};
+    logic [3:0]  nest_zero  = '{2{2{1'b0}}};
+    logic [3:0]  nest_one   = '{2{2{1'b1}}};
+    logic [1:0][1:0][3:0] pa3_def = '{default: 4'h5};
+    p_pair_t     p_arr [0:1]      = '{default: 4'h3};
+    logic [3:0]  mat [0:1][0:1]   = '{default: 4'h9};
+    u_pair_t     u_arr [0:1]      = '{default: 4'h7};
+endmodule
+"#;
+    let tree = parse_source(src, "pat_expr.sv", Options::default());
+    assert!(tree.errors.is_empty(), "parse errors: {:?}", tree.errors);
+    let trees = [tree];
+    let elab = elaborate_with_params(&trees, &[], &[]);
+    assert!(elab.diags.is_empty(), "elab diags: {:?}", elab.diags);
+    let top = elab.design.tops[0];
+
+    for (name, expected_u) in [
+        ("LP_DEF_ONE", 0xFFu128),
+        ("LP_REP_ALT", 0xAAu128),
+        ("LP_IDX_BYTE", 0x81u128),
+        ("LP_NEST_ONE", 0xFu128),
+        ("LP_NEST_Z", 0x0u128),
+        ("LP_PA3_DEF", 0x5555u128),
+    ] {
+        let sid = elab.design.symbol_by_path(&format!("pat_expr.{name}")).unwrap();
+        let cv = elab.design.symbol(sid).cval.as_ref().unwrap_or_else(|| panic!("missing cval for {name}"));
+        assert!(cv.known(), "{name} should be known: {cv:?}");
+        let got = (cv.i() as u128) & ((1u128 << cv.w) - 1);
+        assert_eq!(got, expected_u, "wrong value for {name}");
+    }
+
+    let mut arena = ExprArena::new();
+    let mut binder = ExprBinder::new(&trees, &elab.design, top, "", &[], &mut arena);
+
+    for (name, expected_cval) in [
+        ("cmp_pa_rhs", None),
+        ("cmp_pa_lhs", None),
+        ("cmp_ua_eq", None),
+        ("cmp_ua_pat", None),
+        ("cmp_ua_neq", None),
+        ("in_pa", None),
+        ("in_ua", None),
+        ("idx_int", Some(0b0101i128)),
+        ("nest_zero", Some(0b0000i128)),
+        ("nest_one", Some(0b1111i128)),
+        ("pa3_def", Some(0x5555i128)),
+        ("p_arr", None),
+        ("mat", None),
+        ("u_arr", None),
+    ] {
+        let sid = elab.design.symbol_by_path(&format!("pat_expr.{name}")).unwrap();
+        let sym = elab.design.symbol(sid);
+        let init_n = sym.init_node.unwrap().1;
+        let ty = sym.ty.clone();
+        let eid =
+            binder.bind_assigned(0, init_n, &ty).unwrap_or_else(|| panic!("failed to bind {name}: {:?}", binder.diags));
+        assert!(binder.diags.is_empty(), "unexpected diags binding {name}: {:?}", binder.diags);
+        if let Some(exp) = expected_cval {
+            let cv = binder.arena.get(eid).cval.as_ref().unwrap_or_else(|| panic!("expected const for {name}"));
+            assert_eq!(cv.i(), exp, "const mismatch for {name}");
+        }
+    }
+}
+
+#[test]
+fn assign_pattern_strict_structural_default_cond_four_state_and_zero_rep_rejection() {
+    let src = r#"
+module pat_review (
+    input  logic            cond,
+    input  bit [7:0]        a2,
+    input  logic [1:0][3:0] row_2x4
+);
+    typedef struct packed { logic [3:0] a; logic [3:0] b; } small_t;
+    typedef struct packed { small_t hi; small_t lo; }       big_t;
+
+    // 1. Nested PackedStruct & PackedArray recursive defaults must match strictly structurally,
+    //    recursing into `big_t` fields and outer `[1:0]` dim instead of zero-extending.
+    localparam small_t      SMALL_C     = '{4'hA, 4'h5};
+    localparam big_t        BIG_DEF     = '{default: SMALL_C};
+    localparam big_t        BIG_NIB     = '{default: 4'h5};
+    localparam small_t [1:0] ARR_NIB    = '{default: 4'h5};
+    localparam logic [1:0][3:0] ROW_C   = '{4'hC, 4'h3};
+    localparam logic [1:0][1:0][3:0] CUBE_C      = '{default: ROW_C};
+    localparam logic [1:0][3:0]      LP_PA2_DEF  = '{default: 4'h5};
+    localparam logic [1:0][1:0][3:0] LP_PA3_8BIT = '{default: 8'h12};
+
+    big_t                   big_arr [0:1] = '{default: SMALL_C};
+    logic [1:0][1:0][3:0]   cube_arr [0:1] = '{default: row_2x4};
+
+    // 2. 4-state `cond` promotes 2-state branch + untyped pattern to 4-state RtlType.
+    logic [7:0] cond_dyn = cond ? a2 : '{default: 1'b0};
+    logic [7:0] cond_x   = 1'bx ? 8'b1010_0101 : '{default: 1'b0};
+
+    // 3. Zero replication count `'{0{...}}` must fail closed per IEEE 1800-2023 §10.9.1.
+    localparam logic [3:0] LP_ZERO_REP = '{0{1'b1}};
+    logic [3:0] bad_rep_only  = '{0{1'b1}};
+    logic [3:0] bad_rep_mixed = '{0{1'b1}, 4{1'b0}};
+endmodule
+"#;
+    let tree = parse_source(src, "pat_review.sv", Options::default());
+    assert!(tree.errors.is_empty(), "parse errors: {:?}", tree.errors);
+    let trees = [tree];
+    let elab = elaborate_with_params(&trees, &[], &[]);
+    let top = elab.design.tops[0];
+
+    // Zero-count replication in localparam must NOT produce a valid CVal.
+    let lp_zero_sid = elab.design.symbol_by_path("pat_review.LP_ZERO_REP").unwrap();
+    assert!(
+        elab.design.symbol(lp_zero_sid).cval.is_none(),
+        "zero-count replication localparam must not evaluate to a valid constant"
+    );
+
+    let mut arena = ExprArena::new();
+    let mut binder = ExprBinder::new(&trees, &elab.design, top, "", &[], &mut arena);
+
+    // Both `sv-semantic` (`elab.design.symbol(...).cval`) and `sv-expr` (`binder.bind_assigned`)
+    // must agree identically on all nested packed-struct and packed-array `default:` localparams.
+    for (name, expected) in [
+        ("BIG_DEF", 0xA5A5i128),
+        ("CUBE_C", 0xC3C3i128),
+        ("BIG_NIB", 0x5555i128),
+        ("ARR_NIB", 0x5555i128),
+        ("LP_PA2_DEF", 0x55i128),
+        ("LP_PA3_8BIT", 0x2222i128),
+    ] {
+        let sid = elab.design.symbol_by_path(&format!("pat_review.{name}")).unwrap();
+        let sym = elab.design.symbol(sid);
+        let elab_cv = sym.cval.as_ref().unwrap_or_else(|| panic!("missing elab cval for {name}"));
+        assert!(elab_cv.known(), "elab cval for {name} should be known: {elab_cv:?}");
+        assert_eq!(elab_cv.i(), expected, "elab cval mismatch for {name}");
+
+        let eid = binder
+            .bind_assigned(0, sym.init_node.unwrap().1, &sym.ty)
+            .unwrap_or_else(|| panic!("failed to bind {name}: {:?}", binder.diags));
+        let expr_cv = binder.arena.get(eid).cval.as_ref().unwrap_or_else(|| panic!("missing expr cval for {name}"));
+        assert_eq!(expr_cv.i(), expected, "expr cval mismatch for {name}");
+    }
+
+    // Unpacked array of big_t with default small_t must produce two 16-bit elements each equal to 0xA5A5.
+    let big_arr_sid = elab.design.symbol_by_path("pat_review.big_arr").unwrap();
+    let big_arr_sym = elab.design.symbol(big_arr_sid);
+    let big_arr_eid = binder.bind_assigned(0, big_arr_sym.init_node.unwrap().1, &big_arr_sym.ty).unwrap();
+    if let ExprKind::AssignPattern(elems) = &binder.arena.get(big_arr_eid).kind {
+        assert_eq!(elems.len(), 2);
+        for (_, el) in elems {
+            assert_eq!(binder.arena.get(*el).cval.as_ref().map(CVal::i), Some(0xA5A5));
+        }
+    } else {
+        panic!("expected AssignPattern for big_arr");
+    }
+
+    // Unpacked array of [1:0][1:0][3:0] with default row_2x4 must bind cleanly as Concat([row_2x4, row_2x4]) per element.
+    let cube_arr_sid = elab.design.symbol_by_path("pat_review.cube_arr").unwrap();
+    let cube_arr_sym = elab.design.symbol(cube_arr_sid);
+    let cube_arr_eid = binder.bind_assigned(0, cube_arr_sym.init_node.unwrap().1, &cube_arr_sym.ty).unwrap();
+    if let ExprKind::AssignPattern(elems) = &binder.arena.get(cube_arr_eid).kind {
+        assert_eq!(elems.len(), 2);
+        for (_, el) in elems {
+            assert!(
+                matches!(&binder.arena.get(*el).kind, ExprKind::Concat(parts) if parts.len() == 2),
+                "expected 2-part Concat for cube_arr element, got {:?}",
+                binder.arena.get(*el).kind
+            );
+        }
+    } else {
+        panic!("expected AssignPattern for cube_arr");
+    }
+    assert!(binder.diags.is_empty(), "unexpected diags: {:?}", binder.diags);
+
+    // 4-state `cond` promotes 2-state `bit [7:0] a2` + untyped pattern to 4-state RtlType.
+    let cd_sid = elab.design.symbol_by_path("pat_review.cond_dyn").unwrap();
+    let cd_eid = binder.bind_self(0, elab.design.symbol(cd_sid).init_node.unwrap().1).unwrap();
+    assert!(binder.arena.get(cd_eid).ty.is_four_state(), "4-state cond must promote Cond RtlType to four_state");
+
+    // Constant `1'bx ? 8'b1010_0101 : '{default: 1'b0}` must have four_state RtlType and preserve X bits on differing bits.
+    let cx_sid = elab.design.symbol_by_path("pat_review.cond_x").unwrap();
+    let cx_eid = binder.bind_self(0, elab.design.symbol(cx_sid).init_node.unwrap().1).unwrap();
+    let cx_be = binder.arena.get(cx_eid);
+    assert!(cx_be.ty.is_four_state());
+    let cx_cv = cx_be.cval.as_ref().expect("const merged cval");
+    assert!(!cx_cv.known(), "1'bx merge of 8'b1010_0101 and 8'b0000_0000 must contain X bits: {cx_cv:?}");
+    assert!(binder.diags.is_empty(), "unexpected diags: {:?}", binder.diags);
+
+    // Zero replication counts must be rejected with diagnostics.
+    for bad_name in ["bad_rep_only", "bad_rep_mixed"] {
+        binder.diags.clear();
+        let sid = elab.design.symbol_by_path(&format!("pat_review.{bad_name}")).unwrap();
+        let sym = elab.design.symbol(sid);
+        assert!(binder.bind_assigned(0, sym.init_node.unwrap().1, &sym.ty).is_none(), "{bad_name} must be rejected");
+        assert!(
+            binder.diags.iter().any(|d| d.message.contains("positive constant")),
+            "expected positive-constant diag for {bad_name}, got {:?}",
+            binder.diags
+        );
+    }
+}
+
+#[test]
+fn packed_default_sv_semantic_and_sv_expr_parity_on_typedefs_signed_casts_nominal_and_1d() {
+    let src = r#"
+module pat_parity;
+    // 1. Typedef 2-state vs 4-state (`int` vs `integer`) and same-2-state alias.
+    typedef int my_int_t;
+    typedef my_int_t my_int_alias_t;
+    typedef integer my_integer_t;
+
+    localparam my_int_t [1:0]       A_INT2      = '{32'd1, 32'd2};
+    localparam my_integer_t [1:0][1:0] B_INT4   = '{default: A_INT2};
+    localparam my_int_alias_t [1:0][1:0] B_SAME = '{default: A_INT2};
+
+    // 2. Signed vs unsigned packed array (`logic signed [1:0][3:0]` vs `logic [1:0][1:0][3:0]`).
+    localparam logic signed [1:0][3:0] SROW  = '{4'hC, 4'h3};
+    localparam logic [1:0][1:0][3:0]   UCUBE = '{default: SROW};
+
+    // 3. Type-casted `CastExpr` (both pattern cast and value cast) and parenthesized cast.
+    typedef struct packed { logic [3:0] a; logic [3:0] b; } small_t;
+    typedef struct packed { small_t hi; small_t lo; }       big_t;
+
+    localparam big_t B_CAST_PAT   = '{default: small_t'{4'hA, 4'h5}};
+    localparam big_t B_CAST_VAL   = '{default: small_t'(8'hA5)};
+    localparam big_t B_CAST_PAREN = '{default: (small_t'(8'hA5))};
+
+    // 4. Nominal identity for packed structs & enums, plus 1D vector parity.
+    typedef struct packed { logic [3:0] a; logic [3:0] b; } s1_t;
+    typedef s1_t                                            s1_alias_t;
+    typedef struct packed { logic [3:0] a; logic [3:0] b; } s2_t;
+    typedef struct packed { s1_t hi; s1_t lo; }             b1_t;
+    typedef struct packed { s2_t hi; s2_t lo; }             b2_t;
+
+    localparam s1_t       S1_VAL   = '{4'hA, 4'h5};
+    localparam s1_alias_t S1A_VAL  = '{4'hA, 4'h5};
+    localparam b2_t       B2_MISM  = '{default: S1_VAL};
+    localparam b1_t       B1_ALIAS = '{default: S1A_VAL};
+
+    typedef enum int { E_A = 32'd1, E_B = 32'd2 } e1_t;
+    localparam e1_t [1:0]       E_PAIR      = '{E_A, E_B};
+    localparam int [1:0][1:0]   INT_FROM_E  = '{default: E_PAIR};
+
+    localparam logic [1:0][0:7]      ROW_ASC  = '{8'hAA, 8'h55};
+    localparam logic [1:0][1:0][7:0] MAT_DESC = '{default: ROW_ASC};
+
+    // 5. Typedef signed 1D element (`s8_t [1:0]`), 2-state struct typedef/inline-array X coercion,
+    //    and `my_int_t [1:0]` matching `int [1:0][1:0]`'s element.
+    typedef logic signed [7:0] s8_t;
+    localparam s8_t [1:0]            S8_ROW    = '{8'h01, 8'h02};
+    localparam logic [1:0][1:0][7:0] U8_MAT    = '{default: S8_ROW};
+
+    typedef bit [3:0] nib2_t;
+    typedef struct packed { nib2_t a; nib2_t b; } ts2_t;
+    localparam ts2_t TS2_X = '{default: 4'hx};
+
+    typedef struct packed { bit [3:0] a; bit [3:0] b; } [1:0] row2_t;
+    localparam row2_t ROW2_X = '{default: 4'hx};
+
+    localparam int [1:0][1:0] INT_MATCH = '{default: A_INT2};
+endmodule
+"#;
+    let tree = parse_source(src, "pat_parity.sv", Options::default());
+    assert!(tree.errors.is_empty(), "parse errors: {:?}", tree.errors);
+    let trees = [tree];
+    let elab = elaborate_with_params(&trees, &[], &[]);
+    assert!(elab.diags.is_empty(), "elab diags: {:?}", elab.diags);
+    let top = elab.design.tops[0];
+
+    let mut arena = ExprArena::new();
+    let mut binder = ExprBinder::new(&trees, &elab.design, top, "", &[], &mut arena);
+
+    // Build expected 128-bit packed constants `{w3, w2, w1, w0}` (each 32-bit MSB-first).
+    let pack4x32 = |w3: u128, w2: u128, w1: u128, w0: u128| -> u128 { (w3 << 96) | (w2 << 64) | (w1 << 32) | w0 };
+
+    for (name, expected_u) in [
+        ("B_INT4", pack4x32(2, 2, 2, 2)),
+        ("B_SAME", pack4x32(1, 2, 1, 2)),
+        ("UCUBE", 0x3333u128),
+        ("B_CAST_PAT", 0xA5A5u128),
+        ("B_CAST_VAL", 0xA5A5u128),
+        ("B_CAST_PAREN", 0xA5A5u128),
+        ("B2_MISM", 0x5555u128),
+        ("B1_ALIAS", 0xA5A5u128),
+        ("INT_FROM_E", pack4x32(2, 2, 2, 2)),
+        ("MAT_DESC", 0xAA55_AA55u128),
+        ("U8_MAT", 0x0202_0202u128),
+        ("TS2_X", 0x00u128),
+        ("ROW2_X", 0x0000u128),
+        ("INT_MATCH", pack4x32(1, 2, 1, 2)),
+    ] {
+        let sid = elab.design.symbol_by_path(&format!("pat_parity.{name}")).unwrap();
+        let sym = elab.design.symbol(sid);
+        let elab_cv = sym.cval.as_ref().unwrap_or_else(|| panic!("missing elab cval for {name}"));
+        assert!(elab_cv.known(), "elab cval for {name} should be known: {elab_cv:?}");
+        let mask = if elab_cv.w >= 128 { u128::MAX } else { (1u128 << elab_cv.w) - 1 };
+        let got_elab = (elab_cv.i() as u128) & mask;
+        assert_eq!(got_elab, expected_u, "sv-semantic elab cval mismatch for {name}");
+
+        let eid = binder
+            .bind_assigned(0, sym.init_node.unwrap().1, &sym.ty)
+            .unwrap_or_else(|| panic!("failed to bind {name}: {:?}", binder.diags));
+        assert!(binder.diags.is_empty(), "unexpected diags for {name}: {:?}", binder.diags);
+        let expr_cv = binder.arena.get(eid).cval.as_ref().unwrap_or_else(|| panic!("missing expr cval for {name}"));
+        let got_expr = (expr_cv.i() as u128) & mask;
+        assert_eq!(got_expr, expected_u, "sv-expr cval mismatch for {name}");
+        assert_eq!(got_elab, got_expr, "sv-semantic vs sv-expr parity mismatch for {name}");
+    }
+}
