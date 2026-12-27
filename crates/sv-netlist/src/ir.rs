@@ -872,6 +872,24 @@ pub struct Netlist {
     pub abstractions: crate::abstraction::AbstractionManifest,
 }
 
+/// Policy for lowering 4-state `$isunknown(...)` ([`NetOp::IsUnknown`]) in two-state
+/// formal models.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IsUnknownMode {
+    /// Fail closed on any live `$isunknown(...)` (default library contract; use dual-rail
+    /// lowering via [`crate::lower_dual_rail`] when exact 4-state X-detection is required).
+    #[default]
+    Reject,
+    /// Preserve `$isunknown(...)` during netlist lowering so the formal back end can lower
+    /// calls reachable only from SVA assertions, assumptions, covers, or liveness properties
+    /// to constant `1'b0` in two-state mode (emitting a diagnostic note), while rejecting any
+    /// `$isunknown(...)` feeding RTL datapath, state, memory, or outputs.
+    SvaTwoStateKnown,
+    /// Lower every `$isunknown(...)` to constant `1'b0` in two-state mode (including RTL
+    /// datapath).
+    AlwaysFalse,
+}
+
 /// Configuration controlling RTL netlist lowering.
 #[derive(Clone, Debug)]
 pub struct LowerConfig {
@@ -926,6 +944,12 @@ pub struct LowerConfig {
     /// check such as `assert (!$isunknown(x))` then always holds: it says nothing about
     /// the design. Ignored when `allow_four_state_ops` is `true`.
     pub isunknown_is_false: bool,
+    /// Tri-state policy for lowering `$isunknown(x)` while [`Self::allow_four_state_ops`]
+    /// is `false` ([`IsUnknownMode::Reject`], [`IsUnknownMode::SvaTwoStateKnown`], or
+    /// [`IsUnknownMode::AlwaysFalse`]). Defaults to [`IsUnknownMode::Reject`]; when left at
+    /// `Reject` and legacy [`Self::isunknown_is_false`] is `true`, [`Self::effective_isunknown_mode`]
+    /// returns [`IsUnknownMode::AlwaysFalse`]. Ignored when `allow_four_state_ops` is `true`.
+    pub isunknown_mode: IsUnknownMode,
     /// When `Some(min_width)`, replaces variable-by-variable `Mul`/`UDiv`/`SDiv`/`UMod`/`SMod`
     /// operations of width `>= min_width` with unconstrained [`FreeKind::Cut`] values (`-bbox_mul`).
     pub bbox_mul_width: Option<u32>,
@@ -964,6 +988,7 @@ impl Default for LowerConfig {
             black_box_instances: Vec::new(),
             skip_initial_checks: false,
             isunknown_is_false: false,
+            isunknown_mode: IsUnknownMode::Reject,
             bbox_mul_width: None,
             bbox_array_words: None,
             bbox_array_bits: None,
@@ -971,6 +996,18 @@ impl Default for LowerConfig {
             tristate_floating_checks: false,
             branch_x_mode: BranchXMode::IeeeOptimistic,
             two_state_init: TwoStateInitPolicy::IeeeZero,
+        }
+    }
+}
+
+impl LowerConfig {
+    /// Effective `$isunknown` lowering policy, combining [`Self::isunknown_mode`] with
+    /// legacy [`Self::isunknown_is_false`].
+    #[must_use]
+    pub const fn effective_isunknown_mode(&self) -> IsUnknownMode {
+        match self.isunknown_mode {
+            IsUnknownMode::Reject if self.isunknown_is_false => IsUnknownMode::AlwaysFalse,
+            other => other,
         }
     }
 }

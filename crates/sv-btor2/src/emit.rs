@@ -12,7 +12,8 @@
 //!   sorts always match.
 //! - [`NetOp::CaseEq`]/[`NetOp::CaseNeq`] on 4-state operands is governed by
 //!   [`crate::Options::case_eq_mode`] (default [`crate::CaseEqMode::Reject`]);
-//!   [`NetOp::IsUnknown`] is always rejected with [`Fail::Rejected`] in 2-state Btor2.
+//!   [`NetOp::IsUnknown`] is governed by [`crate::Options::isunknown_mode`]
+//!   (default [`crate::IsUnknownMode::Reject`]).
 //! - Partial undriven slices compare against the parent signal's full declared
 //!   width so `[3:0]` of an 8-bit signal is never mislabeled as the whole signal.
 
@@ -23,9 +24,15 @@ use sv_netlist::{CheckKind, ClockSpec, FreeKind, MemId, NetOp, Netlist, ValueId,
 use sv_semantic::{BitState, CVal, PropKind, SampledKind};
 
 use crate::{
-    bits, bits_x_as_one, check_label, symbol, Btor2AbstractionInput, Btor2XSource, CaseEqMode, Fail, NonResettableInit,
-    Writer,
+    bits, bits_x_as_one, check_label, symbol, Btor2AbstractionInput, Btor2XSource, CaseEqMode, Fail, IsUnknownMode,
+    NonResettableInit, Writer,
 };
+
+/// Returns `true` for synthetic monitor states synthesized by SVA or formal coverage compilation
+/// (never part of the user RTL datapath).
+fn is_sva_monitor_state(st: &sv_netlist::State) -> bool {
+    st.name.rsplit_once('.').is_some_and(|(_, leaf)| leaf.starts_with("_sva_") || leaf.starts_with("_cov_post_reset_"))
+}
 
 /// Classification of statically reachable `X`/`Z` constant bits in a netlist operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,6 +443,7 @@ impl Writer<'_> {
                     CaseEqDecision::Reject(msg) => return self.rejected_value(id, msg),
                 }
             }
+            ValueKind::Op { op: NetOp::IsUnknown, .. } => self.lower_isunknown(id)?,
             ValueKind::Op { op, args } => {
                 let mut a = Vec::with_capacity(args.len());
                 for x in args {
@@ -609,9 +617,7 @@ impl Writer<'_> {
                 let one = self.num(32, 1);
                 self.cmp("ulte", c, one)
             }
-            IsUnknown => {
-                return self.rejected_value(cur_id, "$isunknown (X and Z are not modelled: values are two-state)");
-            }
+            IsUnknown => self.lower_isunknown(cur_id)?,
         })
     }
 
@@ -725,8 +731,15 @@ impl Writer<'_> {
                 }
             });
         }
-        // On both edges, history moves only at this function's own clock edge.
-        let gate = match (self.fire(clock)?, gate) {
+        // On both edges, multi-clock waves, FreeAsync, or `iff`-gated clocks, history moves at
+        // this function's own clock edge. When `Options::reset` holds reset active for the first
+        // `r.steps` steps (`early == 1`), treat reset steps as active capture steps even when the
+        // domain's clock edge does not fire on that step so post-reset `$past`/`$stable`/`$rose`/
+        // `$fell` observe the cycle-0 reset value instead of stale `0`/free initial state.
+        // An explicit IEEE 1800-2023 §16.9.3 gating expression (`$past(x, n, en)`) is still
+        // respected via `(fire | early) & gate`.
+        let clk_fire = self.fire(clock)?.map(|f| self.or_reset_early(f));
+        let gate = match (clk_fire, gate) {
             (Some(f), Some(g)) => Some(self.bin("and", f, g)),
             (Some(f), None) => Some(f),
             (None, g) => g,
@@ -918,6 +931,46 @@ impl Writer<'_> {
         s
     }
 
+    /// Lazily allocates the shared `<prefix>_step` counter (`init 0`, saturating at `r.steps`)
+    /// and returns `ult(step, r.steps)` (true during reset steps `0..r.steps`, false after),
+    /// or `None` when [`crate::Options::reset`] is unset or has `steps == 0`.
+    pub(crate) fn reset_early(&mut self) -> Option<u32> {
+        let r = self.opts.reset?;
+        if r.steps == 0 {
+            return None;
+        }
+        if let Some(early) = self.reset_early {
+            return Some(early);
+        }
+        let w = (32 - r.steps.leading_zeros()).max(1);
+        let zero = self.num(w, 0);
+        let step = self.state(w, &format!("{}_step", self.opts.name_prefix));
+        let srt = self.sort(w);
+        self.line(format!("init {srt} {step} {zero}"));
+        let last = self.num(w, u64::from(r.steps));
+        let early = self.cmp("ult", step, last);
+        let one = self.num(w, 1);
+        let up = self.bin("add", step, one);
+        let next = self.ite(early, up, step);
+        self.pending.push((srt, step, next));
+        self.reset_early = Some(early);
+        Some(early)
+    }
+
+    /// Returns `or(fire, reset_early)` (cached per `fire` node) when [`Self::reset_early`]
+    /// is active, or `fire` unchanged otherwise.
+    pub(crate) fn or_reset_early(&mut self, fire: u32) -> u32 {
+        let Some(early) = self.reset_early() else {
+            return fire;
+        };
+        if let Some(&cached) = self.fire_or_early.get(&fire) {
+            return cached;
+        }
+        let combined = self.bin("or", fire, early);
+        self.fire_or_early.insert(fire, combined);
+        combined
+    }
+
     /// Emits initialization metadata for state `sidx` (`node`, symbol `sym`):
     /// - Known initial value (or [`NonResettableInit::Zero`]/[`NonResettableInit::One`]):
     ///   emits `init <sort> <node> <const>`.
@@ -1018,30 +1071,219 @@ impl Writer<'_> {
         )
     }
 
+    /// Returns `true` when `id` is reachable from SVA checks/liveness/monitor states and
+    /// does not feed any RTL datapath, output, RTL state, memory write, or reset condition.
+    pub(crate) fn is_sva_only_isunknown(&self, id: ValueId) -> bool {
+        self.sva_only_isunknown.get(id.0 as usize).copied().unwrap_or(false)
+    }
+
+    /// Returns `true` when `id` is a `NetOp::IsUnknown` node that lowers directly to
+    /// constant `1'b0` under [`crate::Options::effective_isunknown_mode`] without reading
+    /// its operand.
+    pub(crate) fn is_folded_isunknown(&self, id: ValueId) -> bool {
+        matches!(&self.nl.value(id).kind, ValueKind::Op { op: NetOp::IsUnknown, .. })
+            && match self.opts.effective_isunknown_mode() {
+                IsUnknownMode::AlwaysFalse => true,
+                IsUnknownMode::SvaTwoStateKnown => self.is_sva_only_isunknown(id),
+                IsUnknownMode::Reject => false,
+            }
+    }
+
+    /// Lowers a `NetOp::IsUnknown` node according to [`crate::Options::effective_isunknown_mode`].
+    fn lower_isunknown(&mut self, cur_id: ValueId) -> Result<u32, Fail> {
+        match self.opts.effective_isunknown_mode() {
+            IsUnknownMode::AlwaysFalse => Ok(self.num(1, 0)),
+            IsUnknownMode::SvaTwoStateKnown if self.is_sva_only_isunknown(cur_id) => {
+                self.sva_isunknown_lowered += 1;
+                Ok(self.num(1, 0))
+            }
+            IsUnknownMode::SvaTwoStateKnown => self
+                .rejected_value(cur_id, "$isunknown in RTL datapath (X and Z are not modelled: values are two-state)"),
+            IsUnknownMode::Reject => {
+                self.rejected_value(cur_id, "$isunknown (X and Z are not modelled: values are two-state)")
+            }
+        }
+    }
+
     /// Computes the mask of netlist [`ValueId`]s reachable from active Btor2 roots
     /// (primary/undriven inputs, outputs, non-cut states, emitted checks, liveness,
-    /// reset, read memories' write ports, and traces when `trace_outputs` is enabled).
-    /// Dead/unobserved value nodes and operands of short-circuited `CaseEq`/`CaseNeq`
-    /// nodes are excluded so they do not eagerly fail or emit spurious free X inputs.
-    fn live_values(&self, trace_outputs: bool) -> Vec<bool> {
+    /// reset, read memories' write ports, and traces when `trace_outputs` is enabled),
+    /// and populates [`Writer::sva_only_isunknown`] distinguishing SVA-only cones from RTL
+    /// datapath cones. Dead/unobserved value nodes and operands of short-circuited
+    /// `CaseEq`/`CaseNeq` or folded `IsUnknown` nodes are excluded so they do not eagerly
+    /// fail or emit spurious free X inputs.
+    fn live_values(&mut self, trace_outputs: bool) -> Vec<bool> {
         let nl = self.nl;
         let n = nl.values.len();
-        let mut live = vec![false; n];
-        let mut live_mems = vec![false; nl.memories.len()];
-        let mut stack: Vec<ValueId> = Vec::new();
-        let mark = |id: ValueId, live: &mut [bool], stack: &mut Vec<ValueId>| {
+        let mark = |id: ValueId, visited: &mut [bool], stack: &mut Vec<ValueId>| {
             let idx = id.0 as usize;
-            if idx < live.len() && !live[idx] {
-                live[idx] = true;
+            if idx < visited.len() && !visited[idx] {
+                visited[idx] = true;
                 stack.push(id);
             }
         };
-        let mark_clk = |c: ClockSpec, live: &mut [bool], stack: &mut Vec<ValueId>| {
-            mark(c.signal, live, stack);
+        let mark_clk = |c: ClockSpec, visited: &mut [bool], stack: &mut Vec<ValueId>| {
+            mark(c.signal, visited, stack);
             if let Some(iff) = c.iff {
-                mark(iff, live, stack);
+                mark(iff, visited, stack);
             }
         };
+        let mark_state = |st: &sv_netlist::State, visited: &mut [bool], stack: &mut Vec<ValueId>| {
+            mark(st.out, visited, stack);
+            mark(st.next, visited, stack);
+            if let Some(c) = st.clock {
+                mark_clk(c, visited, stack);
+            }
+            if let Some(en) = st.latch_enable {
+                mark(en, visited, stack);
+            }
+            if let Some(ar) = &st.async_reset {
+                mark(ar.signal, visited, stack);
+                mark(ar.value, visited, stack);
+            }
+        };
+        let mark_mem_writes =
+            |midx: usize, marked_mems: &mut [bool], rtl_live: &mut [bool], rtl_stack: &mut Vec<ValueId>| {
+                if midx < marked_mems.len() && !marked_mems[midx] {
+                    marked_mems[midx] = true;
+                    for wp in &nl.memories[midx].writes {
+                        mark(wp.addr, rtl_live, rtl_stack);
+                        mark(wp.data, rtl_live, rtl_stack);
+                        mark(wp.enable, rtl_live, rtl_stack);
+                        if let Some(c) = wp.clock {
+                            mark_clk(c, rtl_live, rtl_stack);
+                        }
+                    }
+                }
+            };
+
+        // Pass 1: classify RTL-datapath reachability vs SVA-only reachability.
+        let mut rtl_live = vec![false; n];
+        let mut sva_live = vec![false; n];
+        let mut trace_live = vec![false; n];
+        let mut rtl_stack: Vec<ValueId> = Vec::new();
+        let mut sva_stack: Vec<ValueId> = Vec::new();
+        let mut trace_stack: Vec<ValueId> = Vec::new();
+        let mut marked_mems = vec![false; nl.memories.len()];
+
+        for o in &nl.outputs {
+            mark(o.value, &mut rtl_live, &mut rtl_stack);
+        }
+        for st in &nl.states {
+            if self.cut(&st.name) {
+                continue;
+            }
+            if is_sva_monitor_state(st) {
+                mark_state(st, &mut sva_live, &mut sva_stack);
+            } else {
+                mark_state(st, &mut rtl_live, &mut rtl_stack);
+            }
+        }
+        if let Some(r) = self.opts.reset {
+            mark(r.value, &mut rtl_live, &mut rtl_stack);
+        }
+        for c in &nl.checks {
+            mark(c.enable, &mut sva_live, &mut sva_stack);
+            mark(c.expr, &mut sva_live, &mut sva_stack);
+            if let Some(clk) = c.clock {
+                mark_clk(clk, &mut sva_live, &mut sva_stack);
+            }
+        }
+        for l in &nl.liveness {
+            mark(l.signal, &mut sva_live, &mut sva_stack);
+            mark_clk(l.clock, &mut sva_live, &mut sva_stack);
+        }
+        if trace_outputs {
+            for t in &nl.traces {
+                mark(t.value, &mut trace_live, &mut trace_stack);
+            }
+        }
+
+        let step_cone = |id: ValueId,
+                         visited: &mut [bool],
+                         stack: &mut Vec<ValueId>,
+                         marked_mems: &mut [bool],
+                         rtl_live: &mut [bool],
+                         rtl_stack: &mut Vec<ValueId>| {
+            if self.is_folded_case_eq(id) {
+                return;
+            }
+            match &nl.value(id).kind {
+                ValueKind::MemRead { mem, addr } => {
+                    mark(*addr, visited, stack);
+                    mark_mem_writes(mem.0 as usize, marked_mems, rtl_live, rtl_stack);
+                }
+                ValueKind::Sampled(si) => {
+                    let s = &nl.sampled[*si];
+                    mark(s.expr, visited, stack);
+                    if let Some(c) = s.clock {
+                        mark_clk(c, visited, stack);
+                    }
+                    if let Some(g) = s.gate {
+                        mark(g, visited, stack);
+                    }
+                }
+                ValueKind::ClockEdge(c) => mark_clk(*c, visited, stack),
+                ValueKind::Op { args, .. } => {
+                    for &a in args {
+                        mark(a, visited, stack);
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        loop {
+            let mut progressed = false;
+            while let Some(id) = rtl_stack.pop() {
+                progressed = true;
+                if self.is_folded_case_eq(id) {
+                    continue;
+                }
+                match &nl.value(id).kind {
+                    ValueKind::MemRead { mem, addr } => {
+                        mark(*addr, &mut rtl_live, &mut rtl_stack);
+                        mark_mem_writes(mem.0 as usize, &mut marked_mems, &mut rtl_live, &mut rtl_stack);
+                    }
+                    ValueKind::Sampled(si) => {
+                        let s = &nl.sampled[*si];
+                        mark(s.expr, &mut rtl_live, &mut rtl_stack);
+                        if let Some(c) = s.clock {
+                            mark_clk(c, &mut rtl_live, &mut rtl_stack);
+                        }
+                        if let Some(g) = s.gate {
+                            mark(g, &mut rtl_live, &mut rtl_stack);
+                        }
+                    }
+                    ValueKind::ClockEdge(c) => mark_clk(*c, &mut rtl_live, &mut rtl_stack),
+                    ValueKind::Op { args, .. } => {
+                        for &a in args {
+                            mark(a, &mut rtl_live, &mut rtl_stack);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            while let Some(id) = sva_stack.pop() {
+                progressed = true;
+                step_cone(id, &mut sva_live, &mut sva_stack, &mut marked_mems, &mut rtl_live, &mut rtl_stack);
+            }
+            while let Some(id) = trace_stack.pop() {
+                progressed = true;
+                step_cone(id, &mut trace_live, &mut trace_stack, &mut marked_mems, &mut rtl_live, &mut rtl_stack);
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        self.sva_only_isunknown = (0..n).map(|i| !rtl_live[i] && sva_live[i]).collect();
+
+        // Pass 2: exact emission liveness, skipping operands of folded `CaseEq`/`CaseNeq`
+        // and folded `IsUnknown` nodes so they do not emit spurious free X inputs.
+        let mut live = vec![false; n];
+        let mut live_mems = vec![false; nl.memories.len()];
+        let mut stack: Vec<ValueId> = Vec::new();
 
         for (i, v) in nl.values.iter().enumerate() {
             if matches!(v.kind, ValueKind::Input(_) | ValueKind::Undriven(_)) {
@@ -1055,18 +1297,7 @@ impl Writer<'_> {
             if self.cut(&st.name) {
                 continue;
             }
-            mark(st.out, &mut live, &mut stack);
-            mark(st.next, &mut live, &mut stack);
-            if let Some(c) = st.clock {
-                mark_clk(c, &mut live, &mut stack);
-            }
-            if let Some(en) = st.latch_enable {
-                mark(en, &mut live, &mut stack);
-            }
-            if let Some(ar) = &st.async_reset {
-                mark(ar.signal, &mut live, &mut stack);
-                mark(ar.value, &mut live, &mut stack);
-            }
+            mark_state(st, &mut live, &mut stack);
         }
         for c in &nl.checks {
             if c.kind == CheckKind::Cover && !self.opts.covers {
@@ -1092,8 +1323,7 @@ impl Writer<'_> {
         }
 
         while let Some(id) = stack.pop() {
-            if self.is_folded_case_eq(id) {
-                // Short-circuited `CaseEq`/`CaseNeq` does not consume its operands.
+            if self.is_folded_case_eq(id) || self.is_folded_isunknown(id) {
                 continue;
             }
             match &nl.value(id).kind {
@@ -1333,22 +1563,11 @@ impl Writer<'_> {
             let on = self.bool(on);
             let off = self.un("not", on);
             let name = format!("{}_reset", self.opts.name_prefix);
-            if r.steps == 0 {
-                self.constraint(off, Some(&name));
-            } else {
-                let w = (32 - r.steps.leading_zeros()).max(1);
-                let zero = self.num(w, 0);
-                let step = self.state(w, &format!("{}_step", self.opts.name_prefix));
-                let srt = self.sort(w);
-                self.line(format!("init {srt} {step} {zero}"));
-                let last = self.num(w, u64::from(r.steps));
-                let early = self.cmp("ult", step, last);
-                let one = self.num(w, 1);
-                let up = self.bin("add", step, one);
-                let next = self.ite(early, up, step);
-                self.pending.push((srt, step, next));
+            if let Some(early) = self.reset_early() {
                 let held = self.ite(early, on, off);
                 self.constraint(held, Some(&name));
+            } else {
+                self.constraint(off, Some(&name));
             }
         }
         // Liveness: a `justice` line that a trace hitting it infinitely often witnesses, or
@@ -1390,6 +1609,12 @@ impl Writer<'_> {
                 self.line(body);
                 bads += 1;
             }
+        }
+        if self.sva_isunknown_lowered > 0 {
+            self.notes.push(format!(
+                "{} $isunknown() call(s) in SVA properties lowered as 1'b0 in 2-state mode",
+                self.sva_isunknown_lowered
+            ));
         }
         if covers_left_out > 0 {
             self.notes.push(format!("{covers_left_out} cover(s) in the RTL are not written (see Options::covers)"));

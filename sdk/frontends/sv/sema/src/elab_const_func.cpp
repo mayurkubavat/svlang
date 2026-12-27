@@ -94,6 +94,7 @@ ResolvedType StructFieldToType(const ResolvedStructField& sf) {
   rt.four_state = sf.four_state;
   rt.is_union = sf.is_union;
   rt.packed_elem_width = sf.packed_elem_width;
+  rt.packed_elem_signed_mask = sf.packed_elem_signed_mask;
   rt.packed_dims = sf.packed_dims;
   rt.struct_fields = sf.sub_fields;
   return rt;
@@ -1848,7 +1849,8 @@ Result<ConstValue> EvalElabAssignPattern(
     Logic4 out = Logic4::Zero(target_type->width, target_type->is_signed);
     ResolvedType elem_rt;
     elem_rt.width = ew;
-    elem_rt.is_signed = target_type->is_signed;
+    elem_rt.is_signed = (target_type->packed_elem_signed_mask & 1ULL) != 0u;
+    elem_rt.packed_elem_signed_mask = target_type->packed_elem_signed_mask >> 1u;
     elem_rt.is_packed = target_type->is_packed;
     elem_rt.four_state = target_type->four_state;
     elem_rt.struct_fields = target_type->struct_fields;
@@ -1876,7 +1878,7 @@ Result<ConstValue> EvalElabAssignPattern(
       if (item.key.has_value() && *item.key == "default" && item.value != nullptr) {
         SV_ASSIGN_OR_RETURN(ConstValue dv, eval_elem(*item.value));
         for (uint32_t idx = 0; idx < count; ++idx) {
-          PackConstValueToBits(out, dv, idx * ew, ew, target_type->is_signed);
+          PackConstValueToBits(out, dv, idx * ew, ew, elem_rt.is_signed);
         }
         break;
       }
@@ -1901,7 +1903,7 @@ Result<ConstValue> EvalElabAssignPattern(
               }
               SV_ASSIGN_OR_RETURN(ConstValue ev, eval_elem(*el));
               const uint32_t elem_slot = count - 1u - static_cast<uint32_t>(pos_idx);
-              PackConstValueToBits(out, ev, elem_slot * ew, ew, target_type->is_signed);
+              PackConstValueToBits(out, ev, elem_slot * ew, ew, elem_rt.is_signed);
               ++pos_idx;
             }
           }
@@ -1935,7 +1937,7 @@ Result<ConstValue> EvalElabAssignPattern(
       }
       SV_ASSIGN_OR_RETURN(ConstValue ev, eval_elem(*item.value));
       if (elem_slot.has_value()) {
-        PackConstValueToBits(out, ev, *elem_slot * ew, ew, target_type->is_signed);
+        PackConstValueToBits(out, ev, *elem_slot * ew, ew, elem_rt.is_signed);
       }
     }
     return ConstValue{std::move(out)};

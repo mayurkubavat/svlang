@@ -2592,6 +2592,8 @@ class Elaborator {
                 rt.is_packed = matched->is_packed;
                 rt.four_state = matched->four_state;
                 rt.packed_elem_width = matched->packed_elem_width;
+                rt.packed_elem_signed_mask = matched->packed_elem_signed_mask;
+                rt.packed_dims = matched->packed_dims;
                 rt.struct_fields = matched->sub_fields;
                 rt.unpacked_dims = matched->unpacked_dims;
               } else {
@@ -2962,6 +2964,7 @@ class Elaborator {
           }
         }
       }
+      const size_t added_dims = new_packed_dims.size();
       new_packed_dims.insert(new_packed_dims.end(), rt.packed_dims.begin(), rt.packed_dims.end());
       rt.packed_dims = std::move(new_packed_dims);
       rt.width = std::max<uint32_t>(1, packed_mult);
@@ -2970,6 +2973,17 @@ class Elaborator {
       rt.lsb = multi_packed ? 0 : first_lsb;
       if (multi_packed && first_span > 0) {
         rt.packed_elem_width = rt.width / first_span;
+      }
+      if (dt.kind == BaseTypeKind::kLogic || dt.kind == BaseTypeKind::kBit) {
+        rt.packed_elem_signed_mask = 0;
+      } else if (added_dims > 0u) {
+        const bool elem_was_signed = rt.is_signed;
+        uint64_t next_mask = (added_dims < 64u) ? (rt.packed_elem_signed_mask << added_dims) : 0u;
+        if (elem_was_signed && added_dims <= 64u) {
+          next_mask |= (uint64_t{1} << (added_dims - 1u));
+        }
+        rt.packed_elem_signed_mask = next_mask;
+        rt.is_signed = (dt.kind == BaseTypeKind::kNamed) ? dt.is_signed : false;
       }
       if (rt.kind == BaseTypeKind::kEnum) {
         rt.kind = rt.four_state ? BaseTypeKind::kLogic : BaseTypeKind::kBit;

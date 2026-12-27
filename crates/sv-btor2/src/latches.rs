@@ -85,7 +85,7 @@ impl Writer<'_> {
             stack.push((v, true));
             match &nl.value(v).kind {
                 ValueKind::Op { args, .. } => {
-                    if !self.is_folded_case_eq(v) {
+                    if !self.is_folded_case_eq(v) && !self.is_folded_isunknown(v) {
                         stack.extend(args.iter().map(|a| (*a, false)));
                     }
                 }

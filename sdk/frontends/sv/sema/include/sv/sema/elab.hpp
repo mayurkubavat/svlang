@@ -114,6 +114,8 @@ struct ResolvedStructField {
   bool is_union = false;
   uint32_t tag_index = 0;          ///< Member tag index for `union tagged`.
   uint32_t packed_elem_width = 0;  ///< Non-zero for multi-dim packed arrays (`[3:0][7:0]`).
+  /// Bit `d` is 1 iff indexing `d+1` outer packed dims yields a signed element (IEEE §7.4.1).
+  uint64_t packed_elem_signed_mask = 0;
   /// Resolved `(msb, lsb)` per packed dimension, outer to inner.
   std::vector<std::pair<int32_t, int32_t>> packed_dims;
   std::vector<ResolvedStructField> sub_fields;     ///< Non-empty for nested structs/unions.
@@ -157,6 +159,8 @@ struct ResolvedType {
   /// Tag lsb.
   uint32_t tag_lsb = 0;
   uint32_t packed_elem_width = 0;  ///< Non-zero for multi-dim packed vectors (`logic [3:0][7:0]`).
+  /// Bit `d` is 1 iff indexing `d+1` outer packed dims yields a signed element (IEEE §7.4.1).
+  uint64_t packed_elem_signed_mask = 0;
   std::vector<std::pair<int32_t, int32_t>>
       packed_dims;  ///< Resolved `(msb, lsb)` per packed dimension, outer to inner.
   std::string

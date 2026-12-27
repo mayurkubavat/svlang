@@ -103,8 +103,8 @@ use sv_semantic::{
 };
 
 use crate::ir::{
-    AsyncReset, Check, CheckKind, ClockSpec, Edge, FreeKind, Liveness, NetOp, Netlist, SampledNode, State, StateId,
-    UndrivenSlice, ValueId, ValueKind, ValueNode,
+    AsyncReset, Check, CheckKind, ClockSpec, Edge, FreeKind, IsUnknownMode, Liveness, NetOp, Netlist, SampledNode,
+    State, StateId, UndrivenSlice, ValueId, ValueKind, ValueNode,
 };
 
 /// Longest property, in clock ticks from its first boolean to its last, that is compiled.
@@ -140,6 +140,24 @@ pub struct PropertyOptions {
     /// `$countbits` as matching `0` bits when lowering external properties (mirroring
     /// [`crate::LowerConfig::isunknown_is_false`]).
     pub isunknown_is_false: bool,
+    /// Tri-state `$isunknown` policy when lowering external properties
+    /// ([`IsUnknownMode::Reject`], [`IsUnknownMode::SvaTwoStateKnown`], or
+    /// [`IsUnknownMode::AlwaysFalse`]). Defaults to [`IsUnknownMode::Reject`]; when left at
+    /// `Reject` and legacy [`Self::isunknown_is_false`] is `true`, [`Self::effective_isunknown_mode`]
+    /// returns [`IsUnknownMode::AlwaysFalse`].
+    pub isunknown_mode: IsUnknownMode,
+}
+
+impl PropertyOptions {
+    /// Effective `$isunknown` lowering policy for external properties, combining
+    /// [`Self::isunknown_mode`] with legacy [`Self::isunknown_is_false`].
+    #[must_use]
+    pub const fn effective_isunknown_mode(&self) -> IsUnknownMode {
+        match self.isunknown_mode {
+            IsUnknownMode::Reject if self.isunknown_is_false => IsUnknownMode::AlwaysFalse,
+            other => other,
+        }
+    }
 }
 
 /// [`PropertyOptions::skip_cycles`] for the properties on one clock and edge.
@@ -1933,7 +1951,7 @@ impl Netlist {
                     pr,
                     plan,
                     false,
-                    opts.isunknown_is_false,
+                    opts.effective_isunknown_mode(),
                 ) {
                     Ok((pairs, clocked_pairs)) => {
                         let at = self.prop_expr_values.len();

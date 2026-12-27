@@ -93,6 +93,7 @@ void MixStructField(uint64_t& seed, const ResolvedStructField& sf) noexcept {
   MixBool(seed, sf.is_union);
   MixU64(seed, sf.tag_index);
   MixU64(seed, sf.packed_elem_width);
+  MixU64(seed, sf.packed_elem_signed_mask);
   MixU64(seed, sf.packed_dims.size());
   for (const auto& [hi, lo] : sf.packed_dims) {
     MixU64(seed, (static_cast<uint64_t>(static_cast<uint32_t>(hi)) << 32u) |
@@ -134,6 +135,7 @@ void MixResolvedType(uint64_t& seed, const ResolvedType& rt) noexcept {
   MixU64(seed, rt.tag_width);
   MixU64(seed, rt.tag_lsb);
   MixU64(seed, rt.packed_elem_width);
+  MixU64(seed, rt.packed_elem_signed_mask);
   MixU64(seed, rt.packed_dims.size());
   for (const auto& [hi, lo] : rt.packed_dims) {
     MixU64(seed, (static_cast<uint64_t>(static_cast<uint32_t>(hi)) << 32u) |

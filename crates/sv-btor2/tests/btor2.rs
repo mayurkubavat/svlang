@@ -3055,3 +3055,562 @@ fn stateful_sva_counter_and_multiclock_unbounded_liveness_emit_btor2() {
         m_mc.btor2
     );
 }
+
+#[test]
+fn past_and_sampled_values_latch_reset_cycle_across_clock_modes() {
+    // Helper: exhaustively verify that for any initial value of uninitialized (`Free`) states,
+    // `bad_hits()` stays empty across the simulated trace and constraints hold.
+    let init_free_states = |btor: &str, sim: &mut BtorSim, fill: u64| {
+        let inited: HashSet<u64> = btor
+            .lines()
+            .filter_map(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                if w.get(1).copied() == Some("init") {
+                    w.get(3).and_then(|s| s.parse().ok())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (&sid, val) in sim.state_vals.iter_mut() {
+            if !inited.contains(&sid) {
+                *val = fill & BtorSim::mask(sim.state_w[&sid]);
+            }
+        }
+    };
+
+    // 1. Single-clock `!$past(rst) |-> $stable(cfg)` + `$fell(rst)` with `Options::reset` (`steps = 1`),
+    //    checked under both `NonResettableInit::Free` and `NonResettableInit::Zero`.
+    let mut sc_nl = netlist(
+        "module sc_rst(input logic clk, rst, output logic [3:0] cfg);\n\
+           always_ff @(posedge clk) if (rst) cfg <= 4'hA; else cfg <= 4'hA;\n\
+           p_stable: assert property (@(posedge clk) disable iff (rst) !$past(rst) |-> $stable(cfg));\n\
+           p_fell:   assert property (@(posedge clk) disable iff (rst) $past(rst) |-> $fell(rst));\n\
+         endmodule\n",
+    );
+    let _ = sc_nl.compile_properties(&sv_netlist::PropertyOptions::default());
+    let rst_val = sc_nl.inputs.iter().find(|p| p.name == "rst").unwrap().value;
+    for nr_init in [sv_btor2::NonResettableInit::Free, sv_btor2::NonResettableInit::Zero] {
+        let mut opts = Options::default();
+        opts.reset = Some(Reset { value: rst_val, steps: 1 });
+        opts.non_resettable_init = nr_init;
+        opts.trace_outputs = true;
+        let m = write(&sc_nl, &opts).unwrap();
+        well_formed(&m.btor2);
+        assert_eq!(
+            lines(&m.btor2, "state").iter().filter(|l| l.ends_with(" svlang_step")).count(),
+            1,
+            "must emit exactly one shared svlang_step state:\n{}",
+            m.btor2
+        );
+        for fill in [0u64, u64::MAX] {
+            let mut sim = BtorSim::new(&m.btor2);
+            init_free_states(&m.btor2, &mut sim, fill);
+            // t = 0 (reset step): rst = 1
+            sim.eval(&[("sc_rst.clk", 0), ("sc_rst.rst", 1)]);
+            assert!(sim.constraints_ok());
+            assert!(sim.bad_hits().is_empty(), "t=0 bad: {:?}", sim.bad_hits());
+            sim.step();
+            // t = 1 (first post-reset cycle): rst = 0, $past(rst) MUST be 1, $fell(rst) == 1
+            sim.eval(&[("sc_rst.clk", 0), ("sc_rst.rst", 0)]);
+            assert!(sim.constraints_ok());
+            assert!(sim.bad_hits().is_empty(), "t=1 false CEX (nr={nr_init:?}, fill={fill}): {:?}", sim.bad_hits());
+            sim.step();
+            // t = 2: rst = 0, $past(rst) == 0, cfg == 4'hA == $past(cfg)
+            sim.eval(&[("sc_rst.clk", 0), ("sc_rst.rst", 0)]);
+            assert!(sim.constraints_ok());
+            assert!(sim.bad_hits().is_empty(), "t=2 bad: {:?}", sim.bad_hits());
+        }
+    }
+
+    // 2. Dual-edge / half-cycle (`both_edges = true`): `negedge clk` does NOT fire at t = 0
+    //    (half_period = 1, phase = 0 -> rise at t = 0, fall at t = 1). Immediate assertions
+    //    on `negedge clk` MUST observe `$past(rst) == 1` and `$fell(rst) == 1` at depth 1 (t = 1),
+    //    preventing false depth-1 CEX on `!$past(rst) -> $stable(cfg)` for both `Free` and `Zero`.
+    let dual_nl = netlist(
+        "module dual_rst(input logic clk, rst, output logic [3:0] cfg, output logic p_rst_neg);\n\
+           always_ff @(posedge clk or posedge rst) if (rst) cfg <= 4'h5; else cfg <= 4'h5;\n\
+           always_ff @(negedge clk) p_rst_neg <= $past(rst);\n\
+           always @(negedge clk) if (!rst && !$past(rst)) a_neg_stab: assert ($stable(cfg));\n\
+           always @(negedge clk) if (!rst && $past(rst))  a_neg_fell: assert ($fell(rst));\n\
+         endmodule\n",
+    );
+    let dual_rst = dual_nl.inputs.iter().find(|p| p.name == "rst").unwrap().value;
+    for nr_init in [sv_btor2::NonResettableInit::Free, sv_btor2::NonResettableInit::Zero] {
+        let mut opts = Options::default();
+        opts.both_edges = true;
+        opts.reset = Some(Reset { value: dual_rst, steps: 1 });
+        opts.non_resettable_init = nr_init;
+        opts.trace_outputs = true;
+        let m = write(&dual_nl, &opts).unwrap();
+        well_formed(&m.btor2);
+        assert_eq!(
+            lines(&m.btor2, "state").iter().filter(|l| l.ends_with(" svlang_step")).count(),
+            1,
+            "duplicate svlang_step in half-cycle model:\n{}",
+            m.btor2
+        );
+        // Deduplication check: all three `$past(rst)` / `$fell(rst)` on `negedge clk` share one past register.
+        let past_states: Vec<&str> = lines(&m.btor2, "state").into_iter().filter(|l| l.contains("_past_")).collect();
+        assert_eq!(past_states.len(), 2, "expected 1 past(rst) + 1 past(cfg):\n{}", m.btor2);
+
+        for fill in [0u64, u64::MAX] {
+            let mut sim = BtorSim::new(&m.btor2);
+            init_free_states(&m.btor2, &mut sim, fill);
+            // t = 0: clk = 0 (rise fires, fall = 0), rst = 1 (early = 1 -> negedge past captures rst = 1)
+            sim.eval(&[("dual_rst.clk", 0), ("dual_rst.rst", 1)]);
+            assert!(sim.constraints_ok());
+            assert!(sim.bad_hits().is_empty());
+            sim.step();
+            // t = 1: clk = 1 (fall fires!), rst = 0 -> $past(rst) MUST be 1, so p_rst_neg captures 1 and no bad fires
+            sim.eval(&[("dual_rst.clk", 1), ("dual_rst.rst", 0)]);
+            assert!(sim.constraints_ok());
+            assert!(sim.bad_hits().is_empty(), "depth-1 false CEX on negedge (nr={nr_init:?}): {:?}", sim.bad_hits());
+            sim.step();
+            // t = 2: clk = 0 (rise), rst = 0 -> p_rst_neg now holds the value captured at t = 1 (`1`)
+            sim.eval(&[("dual_rst.clk", 0), ("dual_rst.rst", 0)]);
+            assert!(sim.constraints_ok());
+            assert_eq!(sim.out("dual_rst.p_rst_neg"), 1, "$past(rst) at depth 1 must be 1");
+            sim.step();
+            // t = 3: clk = 1 (2nd negedge), rst = 0 -> $past(rst) == 0, cfg == 5 == $past(cfg)
+            sim.eval(&[("dual_rst.clk", 1), ("dual_rst.rst", 0)]);
+            assert!(sim.constraints_ok());
+            assert!(sim.bad_hits().is_empty(), "t=3 bad: {:?}", sim.bad_hits());
+            sim.step();
+            // t = 4: observe p_rst_neg captured at t = 3 (`0`)
+            sim.eval(&[("dual_rst.clk", 0), ("dual_rst.rst", 0)]);
+            assert_eq!(sim.out("dual_rst.p_rst_neg"), 0, "$past(rst) on 2nd post-reset negedge must be 0");
+        }
+    }
+
+    // 3. Multi-clock (`clk_fast` half_period=1, `clk_slow` half_period=2, phase=0 -> HalfCycle where
+    //    `clk_slow` rises at t = 1, not t = 0; and phase=1 -> FullPeriod period=2, offset=1):
+    //    with `r.steps = 1`, `$past(rst)` and `$rose(en)` on `clk_slow` capture cycle-0 reset values
+    //    so depth 1 (t = 1, first `clk_slow` edge) has `$past(rst) == 1`.
+    let mc_nl = netlist(
+        "module mc_rst(input logic clk_fast, clk_slow, rst, en, output logic [3:0] cfg_s, output logic saw_rst, saw_rose);\n\
+           logic q_f;\n\
+           always_ff @(posedge clk_fast) q_f <= rst;\n\
+           always_ff @(posedge clk_slow or posedge rst) if (rst) cfg_s <= 4'hC; else cfg_s <= 4'hC;\n\
+           always_ff @(posedge clk_slow) begin\n\
+             saw_rst  <= $past(rst);\n\
+             saw_rose <= $rose(en);\n\
+           end\n\
+           always @(posedge clk_slow) if (!rst && !$past(rst)) a_slow_stab: assert ($stable(cfg_s));\n\
+         endmodule\n",
+    );
+    let mc_rst = mc_nl.inputs.iter().find(|p| p.name == "rst").unwrap().value;
+    for phase_slow in [0u32, 1u32] {
+        let mut mc_opts = Options::default();
+        mc_opts.clocks = vec![
+            Clock { input: "clk_fast".into(), half_period: 1, phase: 0 },
+            Clock { input: "clk_slow".into(), half_period: 2, phase: phase_slow },
+        ];
+        mc_opts.reset = Some(Reset { value: mc_rst, steps: 1 });
+        mc_opts.non_resettable_init = sv_btor2::NonResettableInit::Free;
+        let m_mc = write(&mc_nl, &mc_opts).unwrap();
+        well_formed(&m_mc.btor2);
+        assert_eq!(lines(&m_mc.btor2, "state").iter().filter(|l| l.ends_with(" svlang_step")).count(), 1);
+        for fill in [0u64, u64::MAX] {
+            let mut sim = BtorSim::new(&m_mc.btor2);
+            init_free_states(&m_mc.btor2, &mut sim, fill);
+            // t = 0: rst = 1, en = 0 (clk_slow does not fire, but early = 1 shifts rst=1 and en=0)
+            sim.eval(&[("mc_rst.clk_fast", 0), ("mc_rst.clk_slow", 0), ("mc_rst.rst", 1), ("mc_rst.en", 0)]);
+            assert!(sim.constraints_ok(), "phase={phase_slow} t=0 constraint failed");
+            assert!(sim.bad_hits().is_empty());
+            sim.step();
+            // t = 1: clk_slow fires, rst = 0, en = 1 -> $past(rst) == 1, $rose(en) == 1
+            sim.eval(&[("mc_rst.clk_fast", 1), ("mc_rst.clk_slow", 0), ("mc_rst.rst", 0), ("mc_rst.en", 1)]);
+            assert!(sim.constraints_ok(), "phase={phase_slow} t=1 constraint failed");
+            assert!(
+                sim.bad_hits().is_empty(),
+                "multi-clock depth-1 false CEX (phase={phase_slow}): {:?}",
+                sim.bad_hits()
+            );
+            sim.step();
+            sim.eval(&[("mc_rst.clk_fast", 0), ("mc_rst.clk_slow", 1), ("mc_rst.rst", 0), ("mc_rst.en", 1)]);
+            assert_eq!(sim.out("mc_rst.saw_rst"), 1);
+            assert_eq!(sim.out("mc_rst.saw_rose"), 1);
+        }
+    }
+
+    // 4. `FreeAsync` clock domain where `tick_clk_b == 0` on reset step t = 0 and `tick_clk_b == 1` at t = 1.
+    let fa_nl = netlist(
+        "module fa_rst(input logic clk_a, clk_b, rst, output logic [3:0] cfg_b, output logic past_r);\n\
+           logic qa;\n\
+           always_ff @(posedge clk_a) qa <= rst;\n\
+           always_ff @(posedge clk_b or posedge rst) if (rst) cfg_b <= 4'h7; else cfg_b <= 4'h7;\n\
+           always_ff @(posedge clk_b) past_r <= $past(rst);\n\
+           always @(posedge clk_b) if (!rst && !$past(rst)) a_fb: assert ($stable(cfg_b));\n\
+         endmodule\n",
+    );
+    let fa_rst = fa_nl.inputs.iter().find(|p| p.name == "rst").unwrap().value;
+    let mut fa_opts = Options::default();
+    fa_opts.async_clock_groups = vec![vec!["clk_a".into()], vec!["clk_b".into()]];
+    fa_opts.reset = Some(Reset { value: fa_rst, steps: 1 });
+    fa_opts.non_resettable_init = sv_btor2::NonResettableInit::Free;
+    let m_fa = write(&fa_nl, &fa_opts).unwrap();
+    well_formed(&m_fa.btor2);
+    for fill in [0u64, u64::MAX] {
+        let mut sim = BtorSim::new(&m_fa.btor2);
+        init_free_states(&m_fa.btor2, &mut sim, fill);
+        // t = 0: only clk_a ticks; clk_b does NOT tick, yet early = 1 latches rst = 1 for clk_b!
+        sim.eval(&[("fa_rst.rst", 1), ("svlang_tick_clk_a", 1), ("svlang_tick_clk_b", 0)]);
+        assert!(sim.constraints_ok());
+        sim.step();
+        // t = 1: clk_b ticks for the first time with rst = 0 -> $past(rst) MUST be 1
+        sim.eval(&[("fa_rst.rst", 0), ("svlang_tick_clk_a", 0), ("svlang_tick_clk_b", 1)]);
+        assert!(sim.constraints_ok());
+        assert!(sim.bad_hits().is_empty(), "FreeAsync depth-1 false CEX: {:?}", sim.bad_hits());
+        sim.step();
+        sim.eval(&[("fa_rst.rst", 0), ("svlang_tick_clk_a", 1), ("svlang_tick_clk_b", 0)]);
+        assert_eq!(sim.out("fa_rst.past_r"), 1);
+    }
+
+    // 5. Gated / computed clock (`g = clk & en`) with `Options::reset` (`steps = 2`):
+    //    `past_computed` MUST advance strictly on `edge` (matching `always_ff @(posedge g)`)
+    //    and NOT force-shift when `edge == 0` during reset, keeping `$past(p)` synchronized with `r`.
+    let mut cc_nl = netlist(
+        "module gclk_sync(input logic clk, en, rst, input logic [3:0] p, output logic [3:0] r);\n\
+           wire g = clk & en;\n\
+           always_ff @(posedge g) r <= p;\n\
+           p_sync: assert property (@(posedge g) disable iff (rst) r == $past(p));\n\
+         endmodule\n",
+    );
+    let _ = cc_nl.compile_properties(&sv_netlist::PropertyOptions::default());
+    let cc_rst = cc_nl.inputs.iter().find(|p| p.name == "rst").unwrap().value;
+    let mut cc_opts = Options::default();
+    cc_opts.clocks = vec![Clock { input: "clk".into(), half_period: 1, phase: 0 }];
+    cc_opts.reset = Some(Reset { value: cc_rst, steps: 2 });
+    cc_opts.non_resettable_init = sv_btor2::NonResettableInit::Free;
+    cc_opts.trace_outputs = true;
+    let m_cc = write(&cc_nl, &cc_opts).unwrap();
+    well_formed(&m_cc.btor2);
+    assert_eq!(lines(&m_cc.btor2, "state").iter().filter(|l| l.ends_with(" svlang_step")).count(), 1);
+    for fill in [0u64, u64::MAX] {
+        let mut sim = BtorSim::new(&m_cc.btor2);
+        init_free_states(&m_cc.btor2, &mut sim, fill);
+        let trace = [
+            // (clk, en, rst, p)
+            (0, 1, 1, 0xA), // t=0 (early=1): g=0, edge=0
+            (1, 1, 1, 0x0), // t=1 (early=1): g=1, edge=1 -> r & $past(p) both latch 0xA
+            (0, 0, 0, 0x3), // t=2 (early=0): g=0, edge=0 -> both r & $past(p) MUST hold 0xA (no force-shift to 0x0!)
+            (1, 0, 0, 0x7), // t=3 (early=0): g=0, edge=0 (gated off)
+            (0, 1, 0, 0xB), // t=4 (early=0): g=0, edge=0 -> r == $past(p) == 0xA
+            (1, 1, 0, 0xC), // t=5 (early=0): g=1, edge=1 -> checks t=4 (0xA == 0xA), latches 0xB
+            (0, 1, 0, 0xD), // t=6: g=0, edge=0 -> r == $past(p) == 0xB
+            (1, 1, 0, 0xE), // t=7: g=1, edge=1 -> checks t=6 (0xB == 0xB), latches 0xD
+        ];
+        for (step_idx, &(clk, en, rst, p)) in trace.iter().enumerate() {
+            sim.eval(&[("gclk_sync.clk", clk), ("gclk_sync.en", en), ("gclk_sync.rst", rst), ("gclk_sync.p", p)]);
+            assert!(sim.constraints_ok(), "step {step_idx} constraint failed");
+            assert!(
+                sim.bad_hits().is_empty(),
+                "gated-clock r == $past(p) desynchronized at step {step_idx} (fill={fill}): {:?}",
+                sim.bad_hits()
+            );
+            sim.step();
+        }
+    }
+
+    // 6. Depth > 1 (`$past(rst, 2)`) across `r.steps = 2` AND explicit user gate `$past(d, 1, en)`:
+    //    `en == 0` during reset must NOT clobber gated history, while `en == 1` captures cycle 0.
+    let d2_nl = netlist(
+        "module d2_rst(input logic clk, rst, en, input logic [3:0] d, output logic p2_rst, output logic [3:0] pg_d);\n\
+           logic q_pos;\n\
+           always_ff @(posedge clk) q_pos <= rst;\n\
+           always_ff @(negedge clk) begin\n\
+             p2_rst <= $past(rst, 2);\n\
+             pg_d   <= $past(d, 1, en);\n\
+           end\n\
+         endmodule\n",
+    );
+    let d2_rst = d2_nl.inputs.iter().find(|p| p.name == "rst").unwrap().value;
+    let mut d2_opts = Options::default();
+    d2_opts.both_edges = true;
+    d2_opts.reset = Some(Reset { value: d2_rst, steps: 2 });
+    d2_opts.non_resettable_init = sv_btor2::NonResettableInit::Zero;
+    let m_d2 = write(&d2_nl, &d2_opts).unwrap();
+    well_formed(&m_d2.btor2);
+    let mut sim = BtorSim::new(&m_d2.btor2);
+    // t = 0 (early=1): rst=1, en=0, d=4'hE -> p2 stage1 captures rst(0)=1; gated past ignores d because en=0
+    sim.eval(&[("d2_rst.clk", 0), ("d2_rst.rst", 1), ("d2_rst.en", 0), ("d2_rst.d", 0xE)]);
+    assert!(sim.constraints_ok());
+    sim.step();
+    // t = 1 (early=1, negedge fires): rst=1, en=0, d=4'hF -> p2 stage2 captures stage1=1; gated past still 0
+    sim.eval(&[("d2_rst.clk", 1), ("d2_rst.rst", 1), ("d2_rst.en", 0), ("d2_rst.d", 0xF)]);
+    assert!(sim.constraints_ok());
+    sim.step();
+    // t = 2 (early=0, posedge): rst=0, en=1, d=4'h7 (negedge=0 -> holds)
+    sim.eval(&[("d2_rst.clk", 0), ("d2_rst.rst", 0), ("d2_rst.en", 1), ("d2_rst.d", 0x7)]);
+    assert!(sim.constraints_ok());
+    sim.step();
+    // t = 3 (early=0, negedge): rst=0 -> $past(rst, 2) MUST be 1 (from t=0), gated $past(d, 1, en) still 0!
+    sim.eval(&[("d2_rst.clk", 1), ("d2_rst.rst", 0), ("d2_rst.en", 1), ("d2_rst.d", 0x3)]);
+    assert!(sim.constraints_ok());
+    sim.step();
+    sim.eval(&[("d2_rst.clk", 0), ("d2_rst.rst", 0), ("d2_rst.en", 0), ("d2_rst.d", 0x0)]);
+    assert_eq!(sim.out("d2_rst.p2_rst"), 1, "$past(rst, 2) must carry reset value across r.steps=2");
+    assert_eq!(sim.out("d2_rst.pg_d"), 0, "explicit $past(d, 1, en) with en=0 during reset must not capture d");
+
+    // Verify r.steps == 0 still emits no svlang_step state.
+    let mut z_opts = Options::default();
+    z_opts.both_edges = true;
+    z_opts.reset = Some(Reset { value: dual_rst, steps: 0 });
+    let m_z = write(&dual_nl, &z_opts).unwrap();
+    well_formed(&m_z.btor2);
+    assert!(!lines(&m_z.btor2, "state").iter().any(|l| l.ends_with(" svlang_step")));
+}
+
+#[test]
+fn isunknown_mode_tristate_sva_only_rtl_rejection_and_external_properties() {
+    let lower_4s = |src: &str| {
+        let tree = sv_syntax::parse_source(src, "unk.sv", Default::default());
+        let mut nl =
+            lower_trees(&[tree], &[], &[], &LowerConfig { allow_four_state_ops: true, ..LowerConfig::default() })
+                .unwrap_netlist();
+        let _ = nl.compile_properties(&sv_netlist::PropertyOptions::default());
+        nl
+    };
+
+    // 1. SVA-only `$isunknown()` across assert/assume/cover/immediate/wire-helper/until properties.
+    let sva_src = "module unk_sva(input logic clk, rst, sel, input logic [3:0] sig, output logic q);\n\
+                     always_ff @(posedge clk) if (rst) q <= 1'b0; else q <= sig[0];\n\
+                     wire is_x = $isunknown(sig);\n\
+                     a_prop:   assert property (@(posedge clk) disable iff (rst) !is_x);\n\
+                     m_prop:   assume property (@(posedge clk) !$isunknown(sig));\n\
+                     c_prop:   cover  property (@(posedge clk) !$isunknown(sel ? 4'bxxxx : sig));\n\
+                     u_prop:   assert property (@(posedge clk) disable iff (rst) (!$isunknown(q)) |-> (q == q) until rst);\n\
+                     always @(posedge clk) if (!rst) a_imm: assert (!$isunknown(q));\n\
+                   endmodule\n";
+    let nl_sva = lower_4s(sva_src);
+
+    // Default `IsUnknownMode::Reject` fails closed.
+    let err_rej = write(&nl_sva, &Options::default()).unwrap_err();
+    assert!(matches!(err_rej, Fail::Rejected(ref s) if s.contains("$isunknown")), "{err_rej}");
+
+    // `IsUnknownMode::SvaTwoStateKnown` lowers all SVA-only `$isunknown()` calls to 1'b0,
+    // emits the diagnostic note, works even with `trace_outputs = true`, and emits zero free X inputs.
+    let mut sva_opts = Options::default();
+    sva_opts.isunknown_mode = sv_btor2::IsUnknownMode::SvaTwoStateKnown;
+    sva_opts.covers = true;
+    sva_opts.trace_outputs = true;
+    let m_sva = write(&nl_sva, &sva_opts).unwrap();
+    well_formed(&m_sva.btor2);
+    assert!(
+        m_sva
+            .notes
+            .iter()
+            .any(|n| n.contains("$isunknown() call(s) in SVA properties lowered as 1'b0 in 2-state mode")),
+        "missing SvaTwoStateKnown note: {:?}",
+        m_sva.notes
+    );
+    assert!(
+        m_sva.x_sources.x_const_inputs.is_empty(),
+        "folded SVA $isunknown(sel ? 4'bxxxx : sig) must not leak free X inputs: {:?}",
+        m_sva.x_sources.x_const_inputs
+    );
+    let mut sim = BtorSim::new(&m_sva.btor2);
+    sim.eval(&[("unk_sva.clk", 0), ("unk_sva.rst", 0), ("unk_sva.sel", 1), ("unk_sva.sig", 0xA)]);
+    assert!(sim.constraints_ok(), "assume property (!$isunknown(sig)) must evaluate to true");
+    assert_eq!(sim.out("unk_sva.is_x"), 0, "wire helper is_x must lower to 1'b0");
+    // Only the cover (`c_prop`, lowered as `bad` when `covers = true`) is hit; no assertion fails.
+    assert_eq!(sim.bad_hits(), vec!["unk_sva.c_prop".to_string()]);
+
+    // Also works when `sv-netlist` itself is lowered with `allow_four_state_ops = false`
+    // and `LowerConfig::isunknown_mode = IsUnknownMode::SvaTwoStateKnown`.
+    let tree_2s = sv_syntax::parse_source(sva_src, "unk2s.sv", Default::default());
+    let mut nl_2s = lower_trees(
+        &[tree_2s],
+        &[],
+        &[],
+        &LowerConfig { isunknown_mode: sv_netlist::IsUnknownMode::SvaTwoStateKnown, ..LowerConfig::default() },
+    )
+    .unwrap_netlist();
+    let _ = nl_2s.compile_properties(&sv_netlist::PropertyOptions::default());
+    let m_2s = write(&nl_2s, &sva_opts).unwrap();
+    well_formed(&m_2s.btor2);
+    assert!(
+        m_2s.notes.iter().any(|n| n.contains("$isunknown() call(s) in SVA properties lowered as 1'b0 in 2-state mode")),
+        "{:?}",
+        m_2s.notes
+    );
+
+    // 2. RTL datapath `$isunknown()` STILL rejects under `SvaTwoStateKnown`:
+    //    (a) combinational output, (b) sequential register, (c) shared wire feeding both output and SVA.
+    let rtl_out_nl = lower_4s(
+        "module unk_out(input logic [3:0] a, output logic out);\n\
+           assign out = $isunknown(a);\n\
+         endmodule\n",
+    );
+    let err_out = write(&rtl_out_nl, &sva_opts).unwrap_err();
+    assert!(matches!(err_out, Fail::Rejected(ref s) if s.contains("RTL datapath")), "{err_out}");
+
+    let rtl_ff_nl = lower_4s(
+        "module unk_ff(input logic clk, input logic [3:0] d);\n\
+           logic q;\n\
+           always_ff @(posedge clk) q <= $isunknown(d);\n\
+         endmodule\n",
+    );
+    let err_ff = write(&rtl_ff_nl, &sva_opts).unwrap_err();
+    assert!(matches!(err_ff, Fail::Rejected(ref s) if s.contains("RTL datapath")), "{err_ff}");
+
+    let shared_nl = lower_4s(
+        "module unk_shared(input logic clk, input logic [3:0] a, output logic out);\n\
+           wire u = $isunknown(a);\n\
+           assign out = u;\n\
+           p_sh: assert property (@(posedge clk) !u);\n\
+         endmodule\n",
+    );
+    let err_sh = write(&shared_nl, &sva_opts).unwrap_err();
+    assert!(matches!(err_sh, Fail::Rejected(ref s) if s.contains("RTL datapath")), "{err_sh}");
+
+    // Dead non-SVA wire observed via `trace_outputs = true` is NOT SVA-only, so it still rejects.
+    let trace_only_nl = lower_4s(
+        "module unk_tr(input logic [3:0] a, output logic y);\n\
+           logic dead_u;\n\
+           assign dead_u = $isunknown(a);\n\
+           assign y = a[0];\n\
+         endmodule\n",
+    );
+    let err_tr = write(&trace_only_nl, &sva_opts).unwrap_err();
+    assert!(matches!(err_tr, Fail::Rejected(ref s) if s.contains("RTL datapath")), "{err_tr}");
+
+    // 3. `AlwaysFalse` and legacy `isunknown_is_false = true` lower `$isunknown()` everywhere to 1'b0.
+    let mut always_opts = Options::default();
+    always_opts.isunknown_mode = sv_btor2::IsUnknownMode::AlwaysFalse;
+    always_opts.trace_outputs = true;
+    let m_af = write(&rtl_out_nl, &always_opts).unwrap();
+    well_formed(&m_af.btor2);
+    let mut sim_af = BtorSim::new(&m_af.btor2);
+    sim_af.eval(&[("unk_out.a", 0xF)]);
+    assert_eq!(sim_af.out("unk_out.out"), 0);
+
+    let mut legacy_opts = Options::default();
+    legacy_opts.isunknown_is_false = true;
+    legacy_opts.trace_outputs = true;
+    let m_leg = write(&rtl_out_nl, &legacy_opts).unwrap();
+    well_formed(&m_leg.btor2);
+    let mut sim_leg = BtorSim::new(&m_leg.btor2);
+    sim_leg.eval(&[("unk_out.a", 0xF)]);
+    assert_eq!(sim_leg.out("unk_out.out"), 0);
+
+    // 4. External properties honor `PropertyOptions::isunknown_mode` (`Reject`, `SvaTwoStateKnown`, `AlwaysFalse`).
+    let ext_rtl = "module ext_m(input logic clk, input logic [3:0] a);\n\
+                     logic [3:0] r;\n\
+                     always_ff @(posedge clk) r <= a;\n\
+                   endmodule\n";
+    let trees = vec![sv_syntax::parse_source(ext_rtl, "ext_m.sv", Default::default())];
+    let elab = sv_semantic::elaborate_with_options(&trees, &["ext_m".to_string()], &[], &[]);
+    assert!(elab.diags.is_empty(), "{:?}", elab.diags);
+    let ext_tree = sv_syntax::parse_source(
+        "module __ext; assert property (@(posedge clk) !$isunknown(r)); endmodule",
+        "<ext>",
+        Default::default(),
+    );
+    let ca_node =
+        ext_tree.preorder().into_iter().find(|&n| ext_tree.kind(n) == sv_syntax::SyntaxKind::ConcurrentAssert).unwrap();
+    let mut arena = sv_semantic::ExprArena::new();
+    let mut binder = sv_semantic::SvaBinder::new(&trees, &elab.design, &mut arena).with_extra_tree(&ext_tree);
+    let prop = binder.bind_concurrent_assert(trees.len(), ca_node, elab.design.tops[0], "", &[], None).unwrap();
+    let ext = [sv_netlist::ExternalProperty { arena: &arena, property: &prop, name: "ext_m.p_ext_unk".into() }];
+
+    let mut nl_ext = sv_netlist::lower_design(&trees, &elab.design, &LowerConfig::default()).unwrap_netlist();
+    let mut popts = sv_netlist::PropertyOptions::default();
+    popts.isunknown_mode = sv_netlist::IsUnknownMode::SvaTwoStateKnown;
+    let res = nl_ext.compile_external_properties_with_trees(&trees, &elab.design, &ext, &popts);
+    assert!(res[0].is_ok(), "SvaTwoStateKnown external property failed: {:?}", res[0]);
+    // Rejected under default `Options::default()` (`Reject`), accepted with note under `SvaTwoStateKnown`.
+    assert!(matches!(write(&nl_ext, &Options::default()), Err(Fail::Rejected(_))));
+    let m_ext = write(&nl_ext, &sva_opts).unwrap();
+    well_formed(&m_ext.btor2);
+    assert!(lines(&m_ext.btor2, "bad").iter().any(|l| l.ends_with(" ext_m.p_ext_unk")));
+    assert!(
+        m_ext
+            .notes
+            .iter()
+            .any(|n| n.contains("1 $isunknown() call(s) in SVA properties lowered as 1'b0 in 2-state mode")),
+        "{:?}",
+        m_ext.notes
+    );
+
+    // 5. Regression: internal wire helper feeding a `cover property` must NOT falsely reject
+    //    under `SvaTwoStateKnown` when `covers = false && trace_outputs = true`.
+    let cov_helper_nl = lower_4s(
+        "module unk_cov_helper(input logic clk, input logic [3:0] sig);\n\
+           wire is_x = $isunknown(sig);\n\
+           c_only: cover property (@(posedge clk) !is_x);\n\
+         endmodule\n",
+    );
+    let mut sva_nocov_trace = Options::default();
+    sva_nocov_trace.isunknown_mode = sv_btor2::IsUnknownMode::SvaTwoStateKnown;
+    sva_nocov_trace.covers = false;
+    sva_nocov_trace.trace_outputs = true;
+    let m_ch = write(&cov_helper_nl, &sva_nocov_trace).unwrap();
+    well_formed(&m_ch.btor2);
+    assert!(lines(&m_ch.btor2, "bad").is_empty(), "cover should stay omitted when covers=false");
+    let mut sim_ch = BtorSim::new(&m_ch.btor2);
+    sim_ch.eval(&[("unk_cov_helper.clk", 0), ("unk_cov_helper.sig", 0x5)]);
+    assert_eq!(sim_ch.out("unk_cov_helper.is_x"), 0);
+
+    // 6. Regression: constant-X `$isunknown(4'b10x0)` must not bypass 2-state modes via `expr.cval`:
+    //    (a) `SvaTwoStateKnown` + `allow_four_state_ops = false` rejects RTL `assign y = $isunknown(4'b10x0);`,
+    //    (b) `AlwaysFalse` lowers RTL `assign y = $isunknown(4'b10x0);` to `1'b0`,
+    //    (c) `SvaTwoStateKnown` lowers SVA `assert property (@(posedge clk) !$isunknown(4'b10x0));` cleanly to `1'b0`.
+    let const_rtl_src = "module unk_const_rtl(output logic y);\n\
+                           assign y = $isunknown(4'b10x0);\n\
+                         endmodule\n";
+    let nl_const_sva_mode = lower_trees(
+        &[sv_syntax::parse_source(const_rtl_src, "ucr.sv", Default::default())],
+        &[],
+        &[],
+        &LowerConfig { isunknown_mode: sv_netlist::IsUnknownMode::SvaTwoStateKnown, ..LowerConfig::default() },
+    )
+    .unwrap_netlist();
+    let err_cr = write(&nl_const_sva_mode, &sva_opts).unwrap_err();
+    assert!(matches!(err_cr, Fail::Rejected(ref s) if s.contains("RTL datapath")), "{err_cr}");
+
+    let nl_const_af = lower_trees(
+        &[sv_syntax::parse_source(const_rtl_src, "ucaf.sv", Default::default())],
+        &[],
+        &[],
+        &LowerConfig { isunknown_mode: sv_netlist::IsUnknownMode::AlwaysFalse, ..LowerConfig::default() },
+    )
+    .unwrap_netlist();
+    let mut trace_only_opts = Options::default();
+    trace_only_opts.trace_outputs = true;
+    let m_caf = write(&nl_const_af, &trace_only_opts).unwrap();
+    well_formed(&m_caf.btor2);
+    let mut sim_caf = BtorSim::new(&m_caf.btor2);
+    sim_caf.eval(&[]);
+    assert_eq!(sim_caf.out("unk_const_rtl.y"), 0, "AlwaysFalse must lower $isunknown(4'b10x0) to 1'b0");
+
+    let const_sva_src = "module unk_const_sva(input logic clk);\n\
+                           p_const_x: assert property (@(posedge clk) !$isunknown(4'b10x0));\n\
+                         endmodule\n";
+    let mut nl_const_sva = lower_trees(
+        &[sv_syntax::parse_source(const_sva_src, "ucs.sv", Default::default())],
+        &[],
+        &[],
+        &LowerConfig { isunknown_mode: sv_netlist::IsUnknownMode::SvaTwoStateKnown, ..LowerConfig::default() },
+    )
+    .unwrap_netlist();
+    let _ = nl_const_sva.compile_properties(&sv_netlist::PropertyOptions::default());
+    let m_cs = write(&nl_const_sva, &sva_opts).unwrap();
+    well_formed(&m_cs.btor2);
+    assert!(
+        m_cs.x_sources.x_const_inputs.is_empty(),
+        "folded SVA $isunknown(4'b10x0) must not emit free X inputs: {:?}",
+        m_cs.x_sources.x_const_inputs
+    );
+    assert!(
+        m_cs.notes
+            .iter()
+            .any(|n| n.contains("1 $isunknown() call(s) in SVA properties lowered as 1'b0 in 2-state mode")),
+        "{:?}",
+        m_cs.notes
+    );
+    let mut sim_cs = BtorSim::new(&m_cs.btor2);
+    sim_cs.eval(&[("unk_const_sva.clk", 0)]);
+    assert!(sim_cs.bad_hits().is_empty(), "assert (!$isunknown(4'b10x0)) must hold under SvaTwoStateKnown");
+}

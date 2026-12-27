@@ -54,9 +54,10 @@ pub use sv_yosys as yosys;
 pub use sv_lexer::{EditionDescriptor, EditionPolicy, KeywordVersion, LrmFeature};
 pub use sv_netlist::{
     build_sec_miter, lower_dual_rail, AbstractionEntry, AbstractionKind, AbstractionManifest, ClockDomainId,
-    ClockDomainInfo, CrossingKind, DomainAnalysis, DomainCrossing, DualRailConfig, InjectedMetastability, LowerConfig,
-    LowerOutcome, MemoryAbstractMode, MetastabilityConfig, MetastabilityInjectionReport, Netlist, NetlistDiag,
-    ResetDomainId, ResetDomainInfo, RetimingStateMap, SecComparisonMode, SecMiterConfig, SecMiterResult,
+    ClockDomainInfo, CrossingKind, DomainAnalysis, DomainCrossing, DualRailConfig, InjectedMetastability,
+    IsUnknownMode, LowerConfig, LowerOutcome, MemoryAbstractMode, MetastabilityConfig, MetastabilityInjectionReport,
+    Netlist, NetlistDiag, ResetDomainId, ResetDomainInfo, RetimingStateMap, SecComparisonMode, SecMiterConfig,
+    SecMiterResult,
 };
 pub use sv_preprocessor::{
     encrypt_protect_envelope, redact_protected_message, ProtectEncoding, ProtectEnvelopeInfo, ProtectErrorHandling,

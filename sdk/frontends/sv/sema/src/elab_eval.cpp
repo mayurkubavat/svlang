@@ -99,6 +99,7 @@ ResolvedType StructFieldAsResolvedType(const ResolvedStructField& sf) {
   rt.four_state = sf.four_state;
   rt.is_union = sf.is_union;
   rt.packed_elem_width = sf.packed_elem_width;
+  rt.packed_elem_signed_mask = sf.packed_elem_signed_mask;
   rt.packed_dims = sf.packed_dims;
   rt.struct_fields = sf.sub_fields;
   return rt;
@@ -2321,7 +2322,8 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               }
               return ConstValue{Logic4::FromU64(32, total_bits, true)};
             }
-            if (id->name == "$sformatf" && !node.args.empty() && node.args[0] != nullptr) {
+            if ((id->name == "$sformatf" || id->name == "$psprintf") && !node.args.empty() &&
+                node.args[0] != nullptr) {
               constexpr size_t kMaxSformatfLen = 1u << 17u;
               SV_ASSIGN_OR_RETURN(
                   ConstValue fcv,
@@ -2332,9 +2334,9 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               } else if (const auto* lv = std::get_if<Logic4>(&fcv); lv != nullptr) {
                 fmt_storage = UnpackLogic4ToStringElab(*lv);
               } else {
-                return std::unexpected(
-                    Error::Make(ErrorCode::kElaboration,
-                                "$sformatf format argument must be a constant string", e.loc));
+                return std::unexpected(Error::Make(
+                    ErrorCode::kElaboration,
+                    sv::Format("{} format argument must be a constant string", id->name), e.loc));
               }
               const std::string& fstr = fmt_storage;
               std::string out;
@@ -2343,9 +2345,9 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                 if (fstr[i] != '%' || i + 1u >= fstr.size()) {
                   out.push_back(fstr[i]);
                   if (out.size() > kMaxSformatfLen) {
-                    return std::unexpected(
-                        Error::Make(ErrorCode::kInvalidWidth,
-                                    "constant $sformatf output exceeds maximum size", e.loc));
+                    return std::unexpected(Error::Make(
+                        ErrorCode::kInvalidWidth,
+                        sv::Format("constant {} output exceeds maximum size", id->name), e.loc));
                   }
                   continue;
                 }
@@ -2370,9 +2372,10 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                   has_width = true;
                   const auto digit = static_cast<size_t>(fstr[i] - '0');
                   if (min_width > (kMaxSformatfLen - digit) / 10u) {
-                    return std::unexpected(
-                        Error::Make(ErrorCode::kInvalidWidth,
-                                    "constant $sformatf field width exceeds maximum size", e.loc));
+                    return std::unexpected(Error::Make(
+                        ErrorCode::kInvalidWidth,
+                        sv::Format("constant {} field width exceeds maximum size", id->name),
+                        e.loc));
                   }
                   min_width = min_width * 10u + digit;
                   ++i;
@@ -2384,9 +2387,9 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                   }
                 }
                 if (i >= fstr.size() || ai >= node.args.size() || node.args[ai] == nullptr) {
-                  return std::unexpected(
-                      Error::Make(ErrorCode::kElaboration,
-                                  "invalid $sformatf specifier in constant expression", e.loc));
+                  return std::unexpected(Error::Make(
+                      ErrorCode::kElaboration,
+                      sv::Format("invalid {} specifier in constant expression", id->name), e.loc));
                 }
                 const char sp =
                     static_cast<char>(std::tolower(static_cast<unsigned char>(fstr[i])));
@@ -2509,9 +2512,9 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                   } else if (const auto* lv = std::get_if<Logic4>(&acv)) {
                     out += UnpackLogic4ToStringElab(*lv);
                   } else {
-                    return std::unexpected(
-                        Error::Make(ErrorCode::kElaboration,
-                                    "non-string argument for %s in constant $sformatf", e.loc));
+                    return std::unexpected(Error::Make(
+                        ErrorCode::kElaboration,
+                        sv::Format("non-string argument for %s in constant {}", id->name), e.loc));
                   }
                 } else if (sp == 'c') {
                   SV_ASSIGN_OR_RETURN(Logic4 lv, ExpectLogicConst(std::move(acv), e.loc));
@@ -2539,20 +2542,20 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                 } else if (sp == 'f' || sp == 'g') {
                   const auto dv = ConstValueToDoubleElab(acv);
                   if (!dv.has_value()) {
-                    return std::unexpected(
-                        Error::Make(ErrorCode::kElaboration,
-                                    "invalid numeric argument in constant $sformatf", e.loc));
+                    return std::unexpected(Error::Make(
+                        ErrorCode::kElaboration,
+                        sv::Format("invalid numeric argument in constant {}", id->name), e.loc));
                   }
                   out += sv::Format("{}", *dv);
                 } else {
-                  return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                                     "unsupported specifier in constant $sformatf",
-                                                     e.loc));
+                  return std::unexpected(Error::Make(
+                      ErrorCode::kElaboration,
+                      sv::Format("unsupported specifier in constant {}", id->name), e.loc));
                 }
                 if (out.size() > kMaxSformatfLen) {
-                  return std::unexpected(
-                      Error::Make(ErrorCode::kInvalidWidth,
-                                  "constant $sformatf output exceeds maximum size", e.loc));
+                  return std::unexpected(Error::Make(
+                      ErrorCode::kInvalidWidth,
+                      sv::Format("constant {} output exceeds maximum size", id->name), e.loc));
                 }
               }
               return ConstValue{std::move(out)};
@@ -2778,6 +2781,7 @@ Result<ResolvedType> ResolveStructOrUnionElab(
           .is_union = ft.is_union,
           .tag_index = 0,
           .packed_elem_width = ft.packed_elem_width,
+          .packed_elem_signed_mask = ft.packed_elem_signed_mask,
           .packed_dims = ft.packed_dims,
           .sub_fields = ft.struct_fields,
           .unpacked_dims = std::move(field_udims[i]),
@@ -2822,6 +2826,7 @@ Result<ResolvedType> ResolveStructOrUnionElab(
           .is_union = ft.is_union,
           .tag_index = static_cast<uint32_t>(i),
           .packed_elem_width = ft.packed_elem_width,
+          .packed_elem_signed_mask = ft.packed_elem_signed_mask,
           .packed_dims = ft.packed_dims,
           .sub_fields = ft.struct_fields,
           .unpacked_dims = std::move(field_udims[i]),
@@ -2852,6 +2857,7 @@ Result<ResolvedType> ResolveStructOrUnionElab(
         .is_union = ft.is_union,
         .tag_index = 0,
         .packed_elem_width = ft.packed_elem_width,
+        .packed_elem_signed_mask = ft.packed_elem_signed_mask,
         .packed_dims = ft.packed_dims,
         .sub_fields = ft.struct_fields,
         .unpacked_dims = std::move(field_udims[i]),
@@ -3056,6 +3062,7 @@ Result<ResolvedType> ResolveDataTypeElab(
         }
       }
     }
+    const size_t added_dims = new_packed_dims.size();
     for (const auto& existing : rt.packed_dims) {
       new_packed_dims.push_back(existing);
     }
@@ -3066,6 +3073,17 @@ Result<ResolvedType> ResolveDataTypeElab(
     rt.lsb = multi_packed ? 0 : first_lsb;
     if (multi_packed && first_span > 0) {
       rt.packed_elem_width = rt.width / first_span;
+    }
+    if (dt.kind == BaseTypeKind::kLogic || dt.kind == BaseTypeKind::kBit) {
+      rt.packed_elem_signed_mask = 0;
+    } else if (added_dims > 0u) {
+      const bool elem_was_signed = rt.is_signed;
+      uint64_t next_mask = (added_dims < 64u) ? (rt.packed_elem_signed_mask << added_dims) : 0u;
+      if (elem_was_signed && added_dims <= 64u) {
+        next_mask |= (uint64_t{1} << (added_dims - 1u));
+      }
+      rt.packed_elem_signed_mask = next_mask;
+      rt.is_signed = (dt.kind == BaseTypeKind::kNamed) ? dt.is_signed : false;
     }
     if (rt.kind == BaseTypeKind::kEnum) {
       rt.kind = rt.four_state ? BaseTypeKind::kLogic : BaseTypeKind::kBit;
@@ -3322,10 +3340,12 @@ std::optional<PackedSliceRef> TryResolvePackedSlice(
         cur.bit_lsb += elem_pos * static_cast<int64_t>(elem_w);
       }
       cur.sub_type.packed_dims.erase(cur.sub_type.packed_dims.begin());
+      const bool elem_signed = (cur.sub_type.packed_elem_signed_mask & 1ULL) != 0u;
+      cur.sub_type.packed_elem_signed_mask >>= 1u;
       cur.width = elem_w;
-      cur.is_signed = false;
+      cur.is_signed = elem_signed;
       cur.sub_type.width = elem_w;
-      cur.sub_type.is_signed = false;
+      cur.sub_type.is_signed = elem_signed;
       if (!cur.sub_type.packed_dims.empty()) {
         const auto [n_msb, n_lsb] = cur.sub_type.packed_dims.front();
         const uint32_t n_span = std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(n_msb, n_lsb));
@@ -3358,6 +3378,7 @@ std::optional<PackedSliceRef> TryResolvePackedSlice(
     cur.sub_type.lsb = 0;
     cur.sub_type.is_signed = false;
     cur.sub_type.packed_elem_width = 0u;
+    cur.sub_type.packed_elem_signed_mask = 0u;
     cur.sub_type.struct_fields.clear();
     return cur;
   }
@@ -3438,6 +3459,7 @@ std::optional<PackedSliceRef> TryResolvePackedSlice(
     } else {
       cur.sub_type.struct_fields.clear();
       cur.sub_type.packed_elem_width = 0u;
+      cur.sub_type.packed_elem_signed_mask = 0u;
     }
     cur.sub_type.msb = static_cast<int32_t>(slice_w - 1u);
     cur.sub_type.lsb = 0;
@@ -4602,9 +4624,10 @@ InferredExprTypeElab InferExprTypeWithUnpackedElab(
       };
       return bt;
     }
-    const bool has_sub_elem = !bt.type.packed_dims.empty() &&
-                              (bt.type.packed_dims.size() > 1u || bt.type.packed_elem_width > 0u ||
-                               !bt.type.struct_fields.empty());
+    const bool has_sub_elem =
+        !bt.type.packed_dims.empty() &&
+        (bt.type.packed_dims.size() > 1u || bt.type.packed_elem_width > 0u ||
+         !bt.type.struct_fields.empty() || bt.type.packed_elem_signed_mask != 0u);
     if (has_sub_elem) {
       const auto [d_msb, d_lsb] = bt.type.packed_dims.front();
       const uint32_t d_span = std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(d_msb, d_lsb));
@@ -4619,7 +4642,8 @@ InferredExprTypeElab InferExprTypeWithUnpackedElab(
       sub.msb = static_cast<int32_t>(sub.width - 1u);
       sub.lsb = 0;
       sub.is_signed = false;
-      sub.packed_elem_width = elem_w;
+      sub.packed_elem_width =
+          (sub.packed_dims.size() > 1u || !sub.struct_fields.empty() || elem_w > 1u) ? elem_w : 0u;
       return InferredExprTypeElab{.type = std::move(sub), .unpacked_dims = {}};
     }
     return InferredExprTypeElab{.type = make_vec(span, false, bt.type.four_state),
@@ -4634,19 +4658,22 @@ InferredExprTypeElab InferExprTypeWithUnpackedElab(
       bt.unpacked_dims.erase(bt.unpacked_dims.begin());
       return bt;
     }
-    const bool has_sub_elem = !bt.type.packed_dims.empty() &&
-                              (bt.type.packed_dims.size() > 1u || bt.type.packed_elem_width > 0u ||
-                               !bt.type.struct_fields.empty());
+    const bool has_sub_elem =
+        !bt.type.packed_dims.empty() &&
+        (bt.type.packed_dims.size() > 1u || bt.type.packed_elem_width > 0u ||
+         !bt.type.struct_fields.empty() || bt.type.packed_elem_signed_mask != 0u);
     if (has_sub_elem) {
       const auto [d_msb, d_lsb] = bt.type.packed_dims.front();
       const uint32_t d_span = std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(d_msb, d_lsb));
       const uint32_t elem_w = bt.type.packed_elem_width > 0u
                                   ? bt.type.packed_elem_width
                                   : std::max<uint32_t>(1u, bt.type.width / d_span);
+      const bool elem_signed = (bt.type.packed_elem_signed_mask & 1ULL) != 0u;
       ResolvedType sub = std::move(bt.type);
       sub.packed_dims.erase(sub.packed_dims.begin());
+      sub.packed_elem_signed_mask >>= 1u;
       sub.width = elem_w;
-      sub.is_signed = false;
+      sub.is_signed = elem_signed;
       if (!sub.packed_dims.empty()) {
         const auto [n_msb, n_lsb] = sub.packed_dims.front();
         const uint32_t n_span = std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(n_msb, n_lsb));

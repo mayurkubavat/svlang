@@ -1170,6 +1170,199 @@ endmodule
   }
 }
 
+// =============================================================================
+// 12. Signed packed-array element mask (IEEE §7.4.1) & constant `$psprintf`
+// =============================================================================
+void TestSignedPackedArrayElemMaskAndPsprintf() {
+  const std::string src = R"(
+module top #(
+  parameter int ID = 7,
+  parameter string TAG = $psprintf("u_%0d_%02x", ID, 8'h2a)
+);
+  typedef logic signed [7:0] s8_t;
+  typedef bit signed bit_t;
+
+  s8_t [3:0] a;
+  s8_t [1:0][3:0] b;
+  logic signed [3:0][7:0] c;
+  int [3:0] ia;
+  byte [3:0] ba;
+  struct packed signed { logic [7:0] x; } [3:0] sa;
+  bit_t [3:0] s1a;
+
+  type(a[0]) t_a0;
+  type(a[2:1]) t_a_slice;
+  type(a[2:1][0]) t_a_slice0;
+  type(b[0]) t_b0;
+  type(b[0][1]) t_b01;
+  type(ia[0]) t_ia0;
+  type(ba[0]) t_ba0;
+  type(sa[0]) t_sa0;
+  type(s1a[0]) t_s1a0;
+  type(s1a[2:1][0]) t_s1a_slice0;
+
+  localparam s8_t [3:0] LP_A = '{8'shf0, 8'sh05, -8'sd16, 8'sh01};
+  localparam bit LP_ELEM_NEG = (0 >= LP_A[1]);
+  localparam bit LP_SLICE_ELEM_NEG = (0 >= LP_A[2:1][0]);
+
+  logic sink;
+  initial begin
+    sink = (a[0] < 0) ^ (a[2:1][0] < 0) ^ (c[0] < 0) ^
+           (ia[0] < 0) ^ (sa[0] < 0) ^ (s1a[0] < 0) ^ (s1a[2:1][0] < 0);
+  end
+endmodule
+)";
+  sv::syntax::SourceManager sm;
+  auto cu = ParseOne(sm, "packed_elem_signed.sv", src);
+  EXPECT_TRUE(cu.has_value());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top";
+  opts.sources = &sm;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  if (!elab.has_value() || elab->roots.empty()) {
+    return;
+  }
+  const auto& root = elab->roots[0];
+  auto find_sig = [&](std::string_view name) -> const sv::sema::ElaboratedSignal* {
+    for (const auto& s : root.Signals()) {
+      if (s.name == name) {
+        return &s;
+      }
+    }
+    return nullptr;
+  };
+
+  // Parameter `$psprintf`
+  const auto* tag_p = root.FindParam("TAG");
+  EXPECT_TRUE(tag_p != nullptr && std::holds_alternative<std::string>(*tag_p));
+  if (tag_p != nullptr && std::holds_alternative<std::string>(*tag_p)) {
+    EXPECT_EQ(std::get<std::string>(*tag_p), "u_7_2a");
+  }
+  const auto* lp_neg = root.FindParam("LP_ELEM_NEG");
+  EXPECT_TRUE(lp_neg != nullptr && std::holds_alternative<sv::Logic4>(*lp_neg) &&
+              std::get<sv::Logic4>(*lp_neg).ToU64().value_or(0) == 1u);
+  const auto* lp_sneg = root.FindParam("LP_SLICE_ELEM_NEG");
+  EXPECT_TRUE(lp_sneg != nullptr && std::holds_alternative<sv::Logic4>(*lp_sneg) &&
+              std::get<sv::Logic4>(*lp_sneg).ToU64().value_or(0) == 1u);
+
+  // Outer packed arrays of signed elements must be unsigned with mask bit set.
+  if (const auto* s = find_sig("ia")) {
+    EXPECT_TRUE(!s->type.is_signed);
+    EXPECT_EQ(s->type.packed_elem_signed_mask, 1ULL);
+  } else {
+    EXPECT_TRUE(false);
+  }
+  if (const auto* s = find_sig("ba")) {
+    EXPECT_TRUE(!s->type.is_signed);
+    EXPECT_EQ(s->type.packed_elem_signed_mask, 1ULL);
+  } else {
+    EXPECT_TRUE(false);
+  }
+  if (const auto* s = find_sig("sa")) {
+    EXPECT_TRUE(!s->type.is_signed);
+    EXPECT_EQ(s->type.packed_elem_signed_mask, 1ULL);
+  } else {
+    EXPECT_TRUE(false);
+  }
+  if (const auto* s = find_sig("s1a")) {
+    EXPECT_TRUE(!s->type.is_signed);
+    EXPECT_EQ(s->type.packed_elem_signed_mask, 1ULL);
+  } else {
+    EXPECT_TRUE(false);
+  }
+  if (const auto* s = find_sig("c")) {
+    EXPECT_TRUE(s->type.is_signed);
+    EXPECT_EQ(s->type.packed_elem_signed_mask, 0ULL);
+  } else {
+    EXPECT_TRUE(false);
+  }
+
+  // `type(...)` checks via InferExprTypeWithUnpackedElab
+  auto check_sig = [&](std::string_view n, uint32_t w, bool sgn, uint64_t mask) {
+    const auto* s = find_sig(n);
+    EXPECT_TRUE(s != nullptr);
+    if (s != nullptr) {
+      EXPECT_EQ(s->type.width, w);
+      EXPECT_EQ(s->type.is_signed, sgn);
+      EXPECT_EQ(s->type.packed_elem_signed_mask, mask);
+    }
+  };
+  check_sig("t_a0", 8u, true, 0ULL);
+  check_sig("t_a_slice", 16u, false, 1ULL);
+  check_sig("t_a_slice0", 8u, true, 0ULL);
+  check_sig("t_b0", 32u, false, 1ULL);
+  check_sig("t_b01", 8u, true, 0ULL);
+  check_sig("t_ia0", 32u, true, 0ULL);
+  check_sig("t_ba0", 8u, true, 0ULL);
+  check_sig("t_sa0", 8u, true, 0ULL);
+  check_sig("t_s1a0", 1u, true, 0ULL);
+  check_sig("t_s1a_slice0", 1u, true, 0ULL);
+
+  // TypeResolver::TypeOf checks on IndexExpr / SliceExpr
+  const sv::sema::DesignIndex index = sv::sema::DesignIndex::Build(*cu);
+  const sv::sema::TypeResolver resolver(index);
+  const sv::sema::ModuleSymbol* top_sym = index.FindModule("top");
+  EXPECT_TRUE(top_sym != nullptr);
+  if (top_sym != nullptr) {
+    const sv::sema::ScopeContext mctx = resolver.MakeModuleScope(top_sym->id);
+    auto find_lt_lhs = [&](auto&& self, const sv::syntax::Expr* e,
+                           std::vector<const sv::syntax::Expr*>& out) -> void {
+      if (e == nullptr)
+        return;
+      if (const auto* bin = std::get_if<sv::syntax::BinaryExpr>(&e->node)) {
+        if (bin->op == sv::syntax::BinaryOp::kLt) {
+          out.push_back(bin->lhs.get());
+          return;
+        }
+        self(self, bin->lhs.get(), out);
+        self(self, bin->rhs.get(), out);
+      }
+    };
+    std::vector<const sv::syntax::Expr*> exprs;
+    for (const auto& mi : cu->modules[0].items) {
+      if (const auto* proc = std::get_if<sv::syntax::ProcessDecl>(&mi.node); proc && proc->body) {
+        if (const auto* blk = std::get_if<sv::syntax::BlockStmt>(&proc->body->node)) {
+          for (const auto& st : blk->stmts) {
+            if (const auto* as = std::get_if<sv::syntax::AssignStmt>(&st->node); as && as->rhs) {
+              find_lt_lhs(find_lt_lhs, as->rhs.get(), exprs);
+            }
+          }
+        }
+      }
+    }
+    EXPECT_EQ(exprs.size(), 7u);
+    if (exprs.size() == 7u) {
+      // a[0], a[2:1][0], c[0], ia[0], sa[0], s1a[0], s1a[2:1][0]
+      const std::pair<uint32_t, bool> expected[7] = {
+          {8u, true}, {8u, true}, {8u, false}, {32u, true}, {8u, true}, {1u, true}, {1u, true},
+      };
+      for (size_t i = 0; i < 7u; ++i) {
+        const auto tr = resolver.TypeOf(*exprs[i], mctx);
+        EXPECT_TRUE(tr.is_valid);
+        EXPECT_EQ(tr.type.width, expected[i].first);
+        EXPECT_EQ(tr.type.is_signed, expected[i].second);
+      }
+    }
+  }
+
+  // Diagnostic for invalid `$psprintf` should report `$psprintf`, not `$sformatf`.
+  const std::string bad_psprintf = R"(
+module top;
+  localparam string BAD = $psprintf("%q", 1);
+endmodule
+)";
+  auto bad_res = ParseAndElab(bad_psprintf, "top");
+  EXPECT_TRUE(!bad_res.has_value());
+  if (!bad_res.has_value()) {
+    EXPECT_TRUE(bad_res.error().message.find("$psprintf") != std::string::npos);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1184,11 +1377,12 @@ int main() {
   TestTaggedUnionAndMatchesPatternSema();
   TestStreamingSliceDynArrayQueueAndStructs();
   TestArrayLocatorOrderingAndReductionWithClause();
+  TestSignedPackedArrayElemMaskAndPsprintf();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "sv_sva_timescale_types_test: %d failure(s)\n", g_failures);
     return 1;
   }
-  std::printf("sv_sva_timescale_types_test: all 11 suites PASSED\n");
+  std::printf("sv_sva_timescale_types_test: all 12 suites PASSED\n");
   return 0;
 }

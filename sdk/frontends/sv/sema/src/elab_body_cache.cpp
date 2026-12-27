@@ -83,6 +83,7 @@ void HashStructField(uint64_t& seed, const ResolvedStructField& sf) noexcept {
   HashMixU64(seed, flags);
   HashMixU64(seed, static_cast<uint64_t>(sf.tag_index));
   HashMixU64(seed, static_cast<uint64_t>(sf.packed_elem_width));
+  HashMixU64(seed, sf.packed_elem_signed_mask);
   HashMixU64(seed, static_cast<uint64_t>(sf.packed_dims.size()));
   for (const auto& [hi, lo] : sf.packed_dims) {
     HashMixU64(seed, (static_cast<uint64_t>(static_cast<uint32_t>(hi)) << 32u) |
@@ -122,6 +123,7 @@ void HashResolvedType(uint64_t& seed, const ResolvedType& rt) noexcept {
   HashMixU64(seed, static_cast<uint64_t>(rt.tag_width));
   HashMixU64(seed, static_cast<uint64_t>(rt.tag_lsb));
   HashMixU64(seed, static_cast<uint64_t>(rt.packed_elem_width));
+  HashMixU64(seed, rt.packed_elem_signed_mask);
   HashMixU64(seed, static_cast<uint64_t>(rt.packed_dims.size()));
   for (const auto& [hi, lo] : rt.packed_dims) {
     HashMixU64(seed, (static_cast<uint64_t>(static_cast<uint32_t>(hi)) << 32u) |
@@ -178,7 +180,8 @@ void HashResolvedType(uint64_t& seed, const ResolvedType& rt) noexcept {
       a.is_signed != b.is_signed || a.is_packed != b.is_packed || a.four_state != b.four_state ||
       a.is_real != b.is_real || a.is_shortreal != b.is_shortreal || a.is_string != b.is_string ||
       a.is_void != b.is_void || a.is_union != b.is_union || a.tag_index != b.tag_index ||
-      a.packed_elem_width != b.packed_elem_width || a.packed_dims != b.packed_dims ||
+      a.packed_elem_width != b.packed_elem_width ||
+      a.packed_elem_signed_mask != b.packed_elem_signed_mask || a.packed_dims != b.packed_dims ||
       a.sub_fields.size() != b.sub_fields.size() ||
       a.unpacked_dims.size() != b.unpacked_dims.size()) {
     return false;
@@ -209,9 +212,9 @@ void HashResolvedType(uint64_t& seed, const ResolvedType& rt) noexcept {
       a.nettype_resolve_pkg != b.nettype_resolve_pkg || a.is_union != b.is_union ||
       a.is_tagged_union != b.is_tagged_union || a.tag_width != b.tag_width ||
       a.tag_lsb != b.tag_lsb || a.packed_elem_width != b.packed_elem_width ||
-      a.packed_dims != b.packed_dims || a.unpacked_dims.size() != b.unpacked_dims.size() ||
-      a.type_name != b.type_name || a.modport_name != b.modport_name ||
-      a.struct_fields.size() != b.struct_fields.size() ||
+      a.packed_elem_signed_mask != b.packed_elem_signed_mask || a.packed_dims != b.packed_dims ||
+      a.unpacked_dims.size() != b.unpacked_dims.size() || a.type_name != b.type_name ||
+      a.modport_name != b.modport_name || a.struct_fields.size() != b.struct_fields.size() ||
       a.enum_members.size() != b.enum_members.size()) {
     return false;
   }

@@ -724,10 +724,10 @@ pub(crate) fn lower_external_property_on_netlist(
     arena: &ExprArena,
     prop: &BoundProperty,
     allow_four_state_ops: bool,
-    isunknown_is_false: bool,
+    isunknown_mode: crate::ir::IsUnknownMode,
 ) -> Result<Vec<(ExprId, ValueId)>, Vec<NetlistDiag>> {
     let (pairs, _) =
-        lower_external_property_with_clocked(nl, trees, design, arena, prop, allow_four_state_ops, isunknown_is_false)?;
+        lower_external_property_with_clocked(nl, trees, design, arena, prop, allow_four_state_ops, isunknown_mode)?;
     Ok(pairs)
 }
 
@@ -738,9 +738,9 @@ pub(crate) fn lower_external_property_with_clocked(
     arena: &ExprArena,
     prop: &BoundProperty,
     allow_four_state_ops: bool,
-    isunknown_is_false: bool,
+    isunknown_mode: crate::ir::IsUnknownMode,
 ) -> Result<ExternalPropValues, Vec<NetlistDiag>> {
-    lower_external_property_with_plan(nl, trees, design, arena, prop, None, allow_four_state_ops, isunknown_is_false)
+    lower_external_property_with_plan(nl, trees, design, arena, prop, None, allow_four_state_ops, isunknown_mode)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -752,7 +752,7 @@ pub(crate) fn lower_external_property_with_plan(
     prop: &BoundProperty,
     pre_stateful_plan: Option<&crate::sva_locals::StatefulLocalPlan>,
     allow_four_state_ops: bool,
-    isunknown_is_false: bool,
+    isunknown_mode: crate::ir::IsUnknownMode,
 ) -> Result<ExternalPropValues, Vec<NetlistDiag>> {
     let mut builder = NetBuilder::from_netlist(nl);
     builder.preserve_four_state_mux = allow_four_state_ops;
@@ -833,7 +833,7 @@ pub(crate) fn lower_external_property_with_plan(
         }
     }
 
-    let config = LowerConfig { allow_four_state_ops, isunknown_is_false, ..LowerConfig::default() };
+    let config = LowerConfig { allow_four_state_ops, isunknown_mode, ..LowerConfig::default() };
     let empty_syms = FxMap::default();
     let mut owned_arena;
     let mut owned_prop;

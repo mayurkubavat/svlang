@@ -102,6 +102,7 @@ ResolvedType StructFieldToResolvedType(const ResolvedStructField& sf) {
     rt.is_packed = sf.is_packed;
     rt.four_state = sf.four_state;
     rt.packed_elem_width = sf.packed_elem_width;
+    rt.packed_elem_signed_mask = sf.packed_elem_signed_mask;
     rt.packed_dims = sf.packed_dims;
     rt.struct_fields = sf.sub_fields;
     return rt;
@@ -110,11 +111,11 @@ ResolvedType StructFieldToResolvedType(const ResolvedStructField& sf) {
   rt.width = sf.width;
   rt.msb = sf.width > 0u ? static_cast<int32_t>(sf.width - 1u) : 0;
   rt.packed_elem_width = sf.packed_elem_width;
+  rt.packed_elem_signed_mask = sf.packed_elem_signed_mask;
   rt.packed_dims = sf.packed_dims;
   rt.is_signed = sf.is_signed;
   rt.is_packed = sf.is_packed;
   rt.four_state = sf.four_state;
-  rt.packed_elem_width = sf.packed_elem_width;
   return rt;
 }
 
@@ -486,6 +487,7 @@ TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataT
             .tag_index =
                 (dt.kind == syntax::BaseTypeKind::kUnionTagged) ? static_cast<uint32_t>(i) : 0u,
             .packed_elem_width = ft.packed_elem_width,
+            .packed_elem_signed_mask = ft.packed_elem_signed_mask,
             .packed_dims = ft.packed_dims,
             .sub_fields = ft.struct_fields});
       }
@@ -602,6 +604,7 @@ TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataT
       }
     }
     if (!new_packed_dims.empty()) {
+      const size_t added_dims = new_packed_dims.size();
       for (const auto& existing : rt.packed_dims) {
         new_packed_dims.push_back(existing);
       }
@@ -612,6 +615,17 @@ TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataT
       }
       rt.msb = first_msb;
       rt.lsb = first_lsb;
+      if (dt.kind == syntax::BaseTypeKind::kLogic || dt.kind == syntax::BaseTypeKind::kBit) {
+        rt.packed_elem_signed_mask = 0;
+      } else {
+        const bool elem_was_signed = rt.is_signed;
+        uint64_t next_mask = (added_dims < 64u) ? (rt.packed_elem_signed_mask << added_dims) : 0u;
+        if (elem_was_signed && added_dims <= 64u) {
+          next_mask |= (uint64_t{1} << (added_dims - 1u));
+        }
+        rt.packed_elem_signed_mask = next_mask;
+        rt.is_signed = (dt.kind == syntax::BaseTypeKind::kNamed) ? dt.is_signed : false;
+      }
       if (rt.kind == syntax::BaseTypeKind::kEnum) {
         rt.kind = rt.four_state ? syntax::BaseTypeKind::kLogic : syntax::BaseTypeKind::kBit;
         rt.enum_members.clear();

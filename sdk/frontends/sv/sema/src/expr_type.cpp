@@ -317,16 +317,47 @@ ExprTypeResult TypeResolver::TypeOf(const syntax::Expr& expr, const ScopeContext
             out.is_lvalue = true;
             return out;
           }
+          const bool elem_signed = (base_res.type.packed_elem_signed_mask & 1ULL) != 0u;
           if (base_res.type.packed_dims.size() > 1u) {
+            const auto [d_msb, d_lsb] = base_res.type.packed_dims.front();
+            const uint32_t d_span =
+                std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(d_msb, d_lsb));
+            const uint32_t elem_w = base_res.type.packed_elem_width > 0u
+                                        ? base_res.type.packed_elem_width
+                                        : std::max<uint32_t>(1u, base_res.type.width / d_span);
             base_res.type.packed_dims.erase(base_res.type.packed_dims.begin());
-            uint32_t w = 1;
-            for (const auto& [hi, lo] : base_res.type.packed_dims) {
-              w *= sv::base::ClampedRangeSpan(hi, lo);
-            }
-            base_res.type.width = w;
-            base_res.type.msb = base_res.type.packed_dims.front().first;
-            base_res.type.lsb = base_res.type.packed_dims.front().second;
-            base_res.type.is_signed = false;
+            base_res.type.packed_elem_signed_mask >>= 1u;
+            base_res.type.width = elem_w;
+            const auto [n_msb, n_lsb] = base_res.type.packed_dims.front();
+            const uint32_t n_span =
+                std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(n_msb, n_lsb));
+            const bool still_multi = base_res.type.packed_dims.size() > 1u ||
+                                     !base_res.type.struct_fields.empty() || elem_w > n_span;
+            base_res.type.msb = still_multi ? static_cast<int32_t>(elem_w - 1u) : n_msb;
+            base_res.type.lsb = still_multi ? 0 : n_lsb;
+            base_res.type.packed_elem_width =
+                still_multi ? std::max<uint32_t>(1u, elem_w / n_span) : 0u;
+            base_res.type.is_signed = elem_signed;
+            base_res.type_name = FormatResolvedType(base_res.type);
+            base_res.is_lvalue = true;
+            return base_res;
+          }
+          if (base_res.type.packed_dims.size() == 1u &&
+              (base_res.type.packed_elem_width > 0u || !base_res.type.struct_fields.empty() ||
+               elem_signed)) {
+            const auto [d_msb, d_lsb] = base_res.type.packed_dims.front();
+            const uint32_t d_span =
+                std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(d_msb, d_lsb));
+            const uint32_t elem_w = base_res.type.packed_elem_width > 0u
+                                        ? base_res.type.packed_elem_width
+                                        : std::max<uint32_t>(1u, base_res.type.width / d_span);
+            base_res.type.packed_dims.clear();
+            base_res.type.packed_elem_signed_mask >>= 1u;
+            base_res.type.width = elem_w;
+            base_res.type.msb = static_cast<int32_t>(elem_w > 0u ? elem_w - 1u : 0u);
+            base_res.type.lsb = 0;
+            base_res.type.packed_elem_width = 0u;
+            base_res.type.is_signed = elem_signed;
             base_res.type_name = FormatResolvedType(base_res.type);
             base_res.is_lvalue = true;
             return base_res;
@@ -355,6 +386,31 @@ ExprTypeResult TypeResolver::TypeOf(const syntax::Expr& expr, const ScopeContext
                        *rhs_v > 0) {
               w = static_cast<uint32_t>(*rhs_v);
             }
+          }
+          const bool has_sub_elem =
+              !base_res.type.packed_dims.empty() &&
+              (base_res.type.packed_dims.size() > 1u || base_res.type.packed_elem_width > 0u ||
+               !base_res.type.struct_fields.empty() || base_res.type.packed_elem_signed_mask != 0u);
+          if (has_sub_elem) {
+            const auto [d_msb, d_lsb] = base_res.type.packed_dims.front();
+            const uint32_t d_span =
+                std::max<uint32_t>(1u, sv::base::ClampedRangeSpan(d_msb, d_lsb));
+            const uint32_t elem_w = base_res.type.packed_elem_width > 0u
+                                        ? base_res.type.packed_elem_width
+                                        : std::max<uint32_t>(1u, base_res.type.width / d_span);
+            base_res.type.packed_dims.front() = {static_cast<int32_t>(w > 0u ? w - 1u : 0u), 0};
+            const uint64_t wide = static_cast<uint64_t>(w) * static_cast<uint64_t>(elem_w);
+            base_res.type.width = static_cast<uint32_t>(
+                std::clamp<uint64_t>(wide, 1u, std::numeric_limits<uint32_t>::max()));
+            base_res.type.msb = static_cast<int32_t>(base_res.type.width - 1u);
+            base_res.type.lsb = 0;
+            base_res.type.is_signed = false;
+            base_res.type.packed_elem_width = (base_res.type.packed_dims.size() > 1u ||
+                                               !base_res.type.struct_fields.empty() || elem_w > 1u)
+                                                  ? elem_w
+                                                  : 0u;
+            base_res.type_name = FormatResolvedType(base_res.type);
+            return base_res;
           }
           ExprTypeResult out = MakeExprResult(MakeSimpleExprType(
               base_res.type.four_state ? syntax::BaseTypeKind::kLogic : syntax::BaseTypeKind::kBit,

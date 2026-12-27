@@ -153,7 +153,15 @@ impl Netlist {
         prop: &BoundProperty,
         allow_four_state_ops: bool,
     ) -> Result<Vec<(ExprId, ValueId)>, Vec<NetlistDiag>> {
-        crate::lower::lower_external_property_on_netlist(self, &[], design, arena, prop, allow_four_state_ops, false)
+        crate::lower::lower_external_property_on_netlist(
+            self,
+            &[],
+            design,
+            arena,
+            prop,
+            allow_four_state_ops,
+            crate::ir::IsUnknownMode::Reject,
+        )
     }
 
     /// Like [`Self::lower_external_property`], additionally accepting the parsed CST `trees`
@@ -166,7 +174,15 @@ impl Netlist {
         prop: &BoundProperty,
         allow_four_state_ops: bool,
     ) -> Result<Vec<(ExprId, ValueId)>, Vec<NetlistDiag>> {
-        crate::lower::lower_external_property_on_netlist(self, trees, design, arena, prop, allow_four_state_ops, false)
+        crate::lower::lower_external_property_on_netlist(
+            self,
+            trees,
+            design,
+            arena,
+            prop,
+            allow_four_state_ops,
+            crate::ir::IsUnknownMode::Reject,
+        )
     }
 
     /// Like [`Self::lower_external_property_with_trees`], additionally accepting
@@ -188,7 +204,7 @@ impl Netlist {
             arena,
             prop,
             allow_four_state_ops,
-            isunknown_is_false,
+            if isunknown_is_false { crate::ir::IsUnknownMode::AlwaysFalse } else { crate::ir::IsUnknownMode::Reject },
         )
     }
 

@@ -1059,6 +1059,7 @@ class SpecDiscoverer {
     if (new_packed_dims.empty()) {
       return;
     }
+    const size_t added_dims = new_packed_dims.size();
     if (rt.packed_dims.empty() &&
         (rt.kind == BaseTypeKind::kLogic || rt.kind == BaseTypeKind::kBit) &&
         (rt.width > 1u || rt.msb != 0 || rt.lsb != 0)) {
@@ -1075,6 +1076,17 @@ class SpecDiscoverer {
     rt.lsb = multi_packed ? 0 : first_lsb;
     if (multi_packed && first_span > 0u) {
       rt.packed_elem_width = rt.width / first_span;
+    }
+    if (dt.kind == BaseTypeKind::kLogic || dt.kind == BaseTypeKind::kBit) {
+      rt.packed_elem_signed_mask = 0;
+    } else {
+      const bool elem_was_signed = rt.is_signed;
+      uint64_t next_mask = (added_dims < 64u) ? (rt.packed_elem_signed_mask << added_dims) : 0u;
+      if (elem_was_signed && added_dims <= 64u) {
+        next_mask |= (uint64_t{1} << (added_dims - 1u));
+      }
+      rt.packed_elem_signed_mask = next_mask;
+      rt.is_signed = (dt.kind == BaseTypeKind::kNamed) ? dt.is_signed : false;
     }
     if (rt.kind == BaseTypeKind::kEnum) {
       rt.kind = rt.four_state ? BaseTypeKind::kLogic : BaseTypeKind::kBit;

@@ -741,7 +741,9 @@ impl Writer<'_> {
 
     /// Lowers `$past(v, depth)` on a computed clock with edge `edge` and optional `gate`.
     /// Initializes history states to `0` iff `zero_init` is `true` (IEEE 1800-2023 §16.9.3
-    /// 2-state default or [`crate::Options::zero_init`]).
+    /// 2-state default or [`crate::Options::zero_init`]). History advances strictly on `edge`
+    /// (matching [`Self::computed_register`]) so gated/computed clocks stay synchronized with
+    /// their clocked registers across reset steps.
     pub(crate) fn past_computed(&mut self, v: u32, gate: Option<u32>, depth: u32, edge: u32, zero_init: bool) -> u32 {
         let mut shift = edge;
         if let Some(g) = gate {

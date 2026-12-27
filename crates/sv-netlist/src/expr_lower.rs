@@ -21,8 +21,8 @@ use sv_syntax::NodeId;
 
 use crate::builder::{BuildKind, NetBuilder};
 use crate::ir::{
-    BranchOrigin, ClockSpec, DecisionModifier, Edge, FreeKind, LowerConfig, MemId, NetOp, SampledNode, UndrivenSlice,
-    ValueId,
+    BranchOrigin, ClockSpec, DecisionModifier, Edge, FreeKind, IsUnknownMode, LowerConfig, MemId, NetOp, SampledNode,
+    UndrivenSlice, ValueId,
 };
 
 /// Static storage shape allocated for an elaborated [`SymbolId`].
@@ -201,14 +201,15 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
         let expr = self.arena.get(id);
         let loc = expr.loc;
 
-        if !self.config.allow_four_state_ops && !self.config.isunknown_is_false {
+        if !self.config.allow_four_state_ops && self.config.effective_isunknown_mode() == IsUnknownMode::Reject {
             if let Some(uloc) = expr_has_isunknown(self.arena, id) {
                 builder.unsup(uloc, "$isunknown requires allow_four_state_ops");
                 return None;
             }
         }
         if let Some(cv) = &expr.cval {
-            if expr.ty.is_packed() {
+            if expr.ty.is_packed() && (self.config.allow_four_state_ops || expr_has_isunknown(self.arena, id).is_none())
+            {
                 let four = expr.ty.is_four_state();
                 return Some(ObjVal::Packed(builder.alloc_const(cv.clone(), four, loc)));
             }
@@ -635,12 +636,34 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
                         Some(ObjVal::Packed(builder.alloc_op(NetOp::OneHot0, vec![a0], 1, false, false, loc)))
                     }
                     SysFunc::IsUnknown => {
-                        if !self.config.allow_four_state_ops && self.config.isunknown_is_false {
-                            return Some(ObjVal::Packed(builder.alloc_const(CVal::new(1, false, 0), false, loc)));
-                        }
                         if !self.config.allow_four_state_ops {
-                            builder.unsup(loc, "$isunknown requires allow_four_state_ops");
-                            return None;
+                            match self.config.effective_isunknown_mode() {
+                                IsUnknownMode::Reject => {
+                                    builder.unsup(loc, "$isunknown requires allow_four_state_ops");
+                                    return None;
+                                }
+                                IsUnknownMode::AlwaysFalse => {
+                                    return Some(ObjVal::Packed(builder.alloc_const(
+                                        CVal::new(1, false, 0),
+                                        false,
+                                        loc,
+                                    )));
+                                }
+                                IsUnknownMode::SvaTwoStateKnown => {
+                                    // Emit an unfolded `NetOp::IsUnknown` so `sv-btor2` decides
+                                    // SVA-only lowering vs RTL-datapath rejection even when `a0`
+                                    // is a constant containing X/Z bits (avoiding `alloc_op`'s
+                                    // 4-state `fold_unary_op` shortcut).
+                                    return Some(ObjVal::Packed(builder.alloc_raw(
+                                        1,
+                                        false,
+                                        false,
+                                        BuildKind::Op { op: NetOp::IsUnknown, args: vec![a0] },
+                                        None,
+                                        loc,
+                                    )));
+                                }
+                            }
                         }
                         Some(ObjVal::Packed(builder.alloc_op(NetOp::IsUnknown, vec![a0], 1, false, false, loc)))
                     }
@@ -821,7 +844,7 @@ impl<'a, F: FuncInliner> ExprLowerer<'a, F> {
         }
 
         if !self.config.allow_four_state_ops {
-            if (want_x || want_z) && !self.config.isunknown_is_false {
+            if (want_x || want_z) && self.config.effective_isunknown_mode() != IsUnknownMode::AlwaysFalse {
                 builder.unsup(loc, "$countbits with x/z control bit requires allow_four_state_ops");
                 return None;
             }

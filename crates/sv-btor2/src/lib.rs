@@ -35,8 +35,9 @@
 //! - **Four-state values:** X/Z constant bits and undriven slices become free
 //!   inputs (tracked in [`Model::x_sources`]) unless [`Options::x_is_zero`] is
 //!   set. Explicit 4-state `===`/`!==` is governed by [`Options::case_eq_mode`]
-//!   (default [`CaseEqMode::Reject`]); `$isunknown` is rejected with
-//!   [`Fail::Rejected`] unless lowered first via `sv_netlist::lower_dual_rail`.
+//!   (default [`CaseEqMode::Reject`]); `$isunknown` is governed by
+//!   [`Options::isunknown_mode`] (default [`IsUnknownMode::Reject`], unless lowered first
+//!   via `sv_netlist::lower_dual_rail`).
 //! - **Properties:** immediate checks and compiled concurrent checks emit `bad`
 //!   / `constraint` / `justice` / `fair` lines. Uncompiled concurrent assumptions
 //!   are rejected with [`Fail::Unsupported`] so the model is never weakened.
@@ -65,6 +66,7 @@ mod latches;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+pub use sv_netlist::IsUnknownMode;
 use sv_netlist::{FreeKind, Netlist, ValueId, ValueKind};
 use sv_semantic::{BitState, CVal, Loc};
 
@@ -259,6 +261,15 @@ pub struct Options {
     /// Policy for lowering 4-state `===` / `!==` ([`sv_netlist::NetOp::CaseEq`] /
     /// [`sv_netlist::NetOp::CaseNeq`]). Defaults to [`CaseEqMode::Reject`].
     pub case_eq_mode: CaseEqMode,
+    /// Policy for lowering 4-state `$isunknown(...)` ([`sv_netlist::NetOp::IsUnknown`]) in
+    /// two-state Btor2. Defaults to [`IsUnknownMode::Reject`]; when left at `Reject` and
+    /// legacy [`Self::isunknown_is_false`] is `true`, [`Self::effective_isunknown_mode`]
+    /// returns [`IsUnknownMode::AlwaysFalse`].
+    pub isunknown_mode: IsUnknownMode,
+    /// Legacy alias for [`IsUnknownMode::AlwaysFalse`]: when `true` and
+    /// [`Self::isunknown_mode`] is [`IsUnknownMode::Reject`], lowers every `$isunknown(...)`
+    /// node to constant `1'b0`. Off by default.
+    pub isunknown_is_false: bool,
     /// When `true`, registers with asynchronous reset (`always_ff @(posedge clk or posedge/negedge arst)`)
     /// apply their asynchronous reset transparently within the same model step (`out = ite(on, reset_val, state)`),
     /// matching physical asynchronous reset assertion without a 1-step delay. Backing state nodes
@@ -314,6 +325,8 @@ impl Default for Options {
             x_is_zero: std::env::var("SVLANG_BTOR2_X_IS_ZERO").is_ok_and(|v| v == "1"),
             metastability_injection: false,
             case_eq_mode: CaseEqMode::Reject,
+            isunknown_mode: IsUnknownMode::Reject,
+            isunknown_is_false: false,
             transparent_async_reset: false,
         }
     }
@@ -326,6 +339,16 @@ impl Options {
     pub const fn effective_non_resettable_init(&self) -> NonResettableInit {
         match self.non_resettable_init {
             NonResettableInit::Free if self.zero_init => NonResettableInit::Zero,
+            other => other,
+        }
+    }
+
+    /// Effective `$isunknown` lowering policy, combining [`Self::isunknown_mode`] with
+    /// legacy [`Self::isunknown_is_false`].
+    #[must_use]
+    pub const fn effective_isunknown_mode(&self) -> IsUnknownMode {
+        match self.isunknown_mode {
+            IsUnknownMode::Reject if self.isunknown_is_false => IsUnknownMode::AlwaysFalse,
             other => other,
         }
     }
@@ -547,6 +570,16 @@ pub(crate) struct Writer<'n> {
     pub(crate) latch_open: HashSet<usize>,
     /// Lazily allocated 1-bit `<prefix>_init_step` state (`init 1`, `next 0`) for cycle-0 constraints.
     pub(crate) init_step: Option<u32>,
+    /// Lazily allocated 1-bit `ult(<prefix>_step, r.steps)` node shared by the reset constraint
+    /// and sampled-value history capture when [`Options::reset`] has `steps > 0`.
+    pub(crate) reset_early: Option<u32>,
+    /// Cached `or(fire, reset_early)` nodes keyed by clock-firing Btor2 node ID.
+    pub(crate) fire_or_early: HashMap<u32, u32>,
+    /// Per-[`ValueId`] mask (`true` iff reachable from SVA checks/liveness/monitor states and
+    /// NOT feeding any RTL datapath, output, RTL state, memory write, or reset condition).
+    pub(crate) sva_only_isunknown: Vec<bool>,
+    /// Count of SVA-only `$isunknown()` nodes lowered to `1'b0` under [`IsUnknownMode::SvaTwoStateKnown`].
+    pub(crate) sva_isunknown_lowered: usize,
     pub(crate) names: HashMap<String, u32>,
     /// Free inputs made for X and Z constant bits so far.
     pub(crate) unknowns: u32,
@@ -832,6 +865,10 @@ impl<'n> Writer<'n> {
             clock_before: HashMap::new(),
             latch_open: Default::default(),
             init_step: None,
+            reset_early: None,
+            fire_or_early: HashMap::new(),
+            sva_only_isunknown: Vec::new(),
+            sva_isunknown_lowered: 0,
             names: HashMap::new(),
             unknowns: 0,
             node_symbols: HashMap::new(),
