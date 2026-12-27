@@ -9,6 +9,8 @@
 //!   disjunctions (`if (!arst_n || sclr)`) so only the async event triggers
 //!   [`crate::AsyncReset`] while the synchronous clear remains gated by the clock.
 
+use std::collections::HashSet;
+
 use sv_semantic::{BinaryOp, ExprArena, ExprId, ExprKind, Loc, UnaryOp};
 use sv_syntax::{NodeId, SyntaxKind, Tree};
 
@@ -200,63 +202,29 @@ fn reset_targets_overlap(a: &ResetTarget, b: &ResetTarget) -> bool {
     is_ancestor(a, b) || is_ancestor(b, a)
 }
 
-fn expr_mentions_reset_target(arena: &ExprArena, eid: ExprId, target: &ResetTarget) -> bool {
-    if let Some(nt) = extract_root_symbol(arena, eid) {
-        if reset_targets_overlap(&nt, target) {
+fn expr_mentions_reset_target(arena: &ExprArena, root: ExprId, target: &ResetTarget) -> bool {
+    let mut visited: HashSet<ExprId> = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(eid) = stack.pop() {
+        if !visited.insert(eid) {
+            continue;
+        }
+        let expr = arena.get(eid);
+        if let Some(nt) = extract_root_symbol(arena, eid) {
+            if reset_targets_overlap(&nt, target) {
+                return true;
+            }
+            if let ExprKind::BitSelect { index, .. } = &expr.kind {
+                stack.push(*index);
+            }
+            continue;
+        }
+        if matches!(&expr.kind, ExprKind::FuncCall { callee_inst: Some(_), .. }) {
             return true;
         }
-        if let ExprKind::BitSelect { index, .. } = &arena.get(eid).kind {
-            return expr_mentions_reset_target(arena, *index, target);
-        }
-        return false;
+        expr.kind.for_each_child(|c| stack.push(c));
     }
-    match &arena.get(eid).kind {
-        ExprKind::Symbol(_) | ExprKind::Local(_) | ExprKind::Const(_) | ExprKind::UnbasedUnsized(_) => false,
-        ExprKind::Unary { arg, .. }
-        | ExprKind::Replicate { expr: arg, .. }
-        | ExprKind::Member { base: arg, .. }
-        | ExprKind::PartSelect { base: arg, .. }
-        | ExprKind::Resize { arg, .. }
-        | ExprKind::CastSign { arg, .. }
-        | ExprKind::CastFourState { arg, .. } => expr_mentions_reset_target(arena, *arg, target),
-        ExprKind::Binary { lhs, rhs, .. }
-        | ExprKind::BitSelect { base: lhs, index: rhs, .. }
-        | ExprKind::IndexedPartSelect { base: lhs, base_idx: rhs, .. }
-        | ExprKind::ArrayIndex { base: lhs, index: rhs, .. } => {
-            expr_mentions_reset_target(arena, *lhs, target) || expr_mentions_reset_target(arena, *rhs, target)
-        }
-        ExprKind::Cond { cond, then_val, else_val } => {
-            expr_mentions_reset_target(arena, *cond, target)
-                || expr_mentions_reset_target(arena, *then_val, target)
-                || expr_mentions_reset_target(arena, *else_val, target)
-        }
-        ExprKind::Inside { expr, items } => {
-            expr_mentions_reset_target(arena, *expr, target)
-                || items.iter().any(|it| match it {
-                    sv_semantic::InsideItem::Single(x) => expr_mentions_reset_target(arena, *x, target),
-                    sv_semantic::InsideItem::Range(lo, hi) => {
-                        expr_mentions_reset_target(arena, *lo, target) || expr_mentions_reset_target(arena, *hi, target)
-                    }
-                })
-        }
-        ExprKind::Concat(args) | ExprKind::SysCall { args, .. } => {
-            args.iter().any(|a| expr_mentions_reset_target(arena, *a, target))
-        }
-        ExprKind::Sampled { expr, gate, clock, .. } => {
-            expr_mentions_reset_target(arena, *expr, target)
-                || gate.is_some_and(|g| expr_mentions_reset_target(arena, g, target))
-                || clock.is_some_and(|c| expr_mentions_reset_target(arena, c, target))
-        }
-        ExprKind::FuncCall { callee_inst, args, .. } => {
-            callee_inst.is_some() || args.iter().any(|a| expr_mentions_reset_target(arena, *a, target))
-        }
-        ExprKind::AssignPattern(entries) => entries.iter().any(|(_, x)| expr_mentions_reset_target(arena, *x, target)),
-        ExprKind::Tagged { value, .. } => value.is_some_and(|v| expr_mentions_reset_target(arena, v, target)),
-        ExprKind::Matches { expr, guard, .. } => {
-            expr_mentions_reset_target(arena, *expr, target)
-                || guard.is_some_and(|g| expr_mentions_reset_target(arena, g, target))
-        }
-    }
+    false
 }
 
 pub(super) fn match_async_reset_event(

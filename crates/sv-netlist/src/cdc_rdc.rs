@@ -169,34 +169,12 @@ fn collect_fanin_states(nl: &Netlist, root: ValueId) -> Vec<StateId> {
         if !visited.insert(vid.0) {
             continue;
         }
-        match &nl.value(vid).kind {
-            ValueKind::StateOut(sid) => {
-                if seen_states.insert(*sid) {
-                    states.push(*sid);
-                }
+        if let ValueKind::StateOut(sid) = nl.value(vid).kind {
+            if seen_states.insert(sid) {
+                states.push(sid);
             }
-            ValueKind::Op { args, .. } => {
-                for &a in args.iter().rev() {
-                    stack.push(a);
-                }
-            }
-            ValueKind::MemRead { addr, .. } => {
-                stack.push(*addr);
-            }
-            ValueKind::Sampled(si) => {
-                let sn = &nl.sampled[*si];
-                stack.push(sn.expr);
-                if let Some(g) = sn.gate {
-                    stack.push(g);
-                }
-            }
-            ValueKind::ClockEdge(clk) => {
-                stack.push(clk.signal);
-                if let Some(iff) = clk.iff {
-                    stack.push(iff);
-                }
-            }
-            ValueKind::Input(_) | ValueKind::Const(_) | ValueKind::Undriven(_) => {}
+        } else {
+            nl.for_each_value_operand(vid, false, |a| stack.push(a));
         }
     }
     states.sort_by_key(|s| s.0);

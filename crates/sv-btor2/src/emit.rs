@@ -1208,28 +1208,9 @@ impl Writer<'_> {
             if self.is_folded_case_eq(id) {
                 return;
             }
-            match &nl.value(id).kind {
-                ValueKind::MemRead { mem, addr } => {
-                    mark(*addr, visited, stack);
-                    mark_mem_writes(mem.0 as usize, marked_mems, rtl_live, rtl_stack);
-                }
-                ValueKind::Sampled(si) => {
-                    let s = &nl.sampled[*si];
-                    mark(s.expr, visited, stack);
-                    if let Some(c) = s.clock {
-                        mark_clk(c, visited, stack);
-                    }
-                    if let Some(g) = s.gate {
-                        mark(g, visited, stack);
-                    }
-                }
-                ValueKind::ClockEdge(c) => mark_clk(*c, visited, stack),
-                ValueKind::Op { args, .. } => {
-                    for &a in args {
-                        mark(a, visited, stack);
-                    }
-                }
-                _ => {}
+            nl.for_each_value_operand(id, true, |op| mark(op, visited, stack));
+            if let ValueKind::MemRead { mem, .. } = nl.value(id).kind {
+                mark_mem_writes(mem.0 as usize, marked_mems, rtl_live, rtl_stack);
             }
         };
 
@@ -1240,28 +1221,9 @@ impl Writer<'_> {
                 if self.is_folded_case_eq(id) {
                     continue;
                 }
-                match &nl.value(id).kind {
-                    ValueKind::MemRead { mem, addr } => {
-                        mark(*addr, &mut rtl_live, &mut rtl_stack);
-                        mark_mem_writes(mem.0 as usize, &mut marked_mems, &mut rtl_live, &mut rtl_stack);
-                    }
-                    ValueKind::Sampled(si) => {
-                        let s = &nl.sampled[*si];
-                        mark(s.expr, &mut rtl_live, &mut rtl_stack);
-                        if let Some(c) = s.clock {
-                            mark_clk(c, &mut rtl_live, &mut rtl_stack);
-                        }
-                        if let Some(g) = s.gate {
-                            mark(g, &mut rtl_live, &mut rtl_stack);
-                        }
-                    }
-                    ValueKind::ClockEdge(c) => mark_clk(*c, &mut rtl_live, &mut rtl_stack),
-                    ValueKind::Op { args, .. } => {
-                        for &a in args {
-                            mark(a, &mut rtl_live, &mut rtl_stack);
-                        }
-                    }
-                    _ => {}
+                nl.for_each_value_operand(id, true, |op| mark(op, &mut rtl_live, &mut rtl_stack));
+                if let ValueKind::MemRead { mem, .. } = nl.value(id).kind {
+                    mark_mem_writes(mem.0 as usize, &mut marked_mems, &mut rtl_live, &mut rtl_stack);
                 }
             }
             while let Some(id) = sva_stack.pop() {
@@ -1326,39 +1288,9 @@ impl Writer<'_> {
             if self.is_folded_case_eq(id) || self.is_folded_isunknown(id) {
                 continue;
             }
-            match &nl.value(id).kind {
-                ValueKind::MemRead { mem, addr } => {
-                    mark(*addr, &mut live, &mut stack);
-                    let midx = mem.0 as usize;
-                    if midx < live_mems.len() && !live_mems[midx] {
-                        live_mems[midx] = true;
-                        for wp in &nl.memories[midx].writes {
-                            mark(wp.addr, &mut live, &mut stack);
-                            mark(wp.data, &mut live, &mut stack);
-                            mark(wp.enable, &mut live, &mut stack);
-                            if let Some(c) = wp.clock {
-                                mark_clk(c, &mut live, &mut stack);
-                            }
-                        }
-                    }
-                }
-                ValueKind::Sampled(si) => {
-                    let s = &nl.sampled[*si];
-                    mark(s.expr, &mut live, &mut stack);
-                    if let Some(c) = s.clock {
-                        mark_clk(c, &mut live, &mut stack);
-                    }
-                    if let Some(g) = s.gate {
-                        mark(g, &mut live, &mut stack);
-                    }
-                }
-                ValueKind::ClockEdge(c) => mark_clk(*c, &mut live, &mut stack),
-                ValueKind::Op { args, .. } => {
-                    for &a in args {
-                        mark(a, &mut live, &mut stack);
-                    }
-                }
-                _ => {}
+            nl.for_each_value_operand(id, true, |op| mark(op, &mut live, &mut stack));
+            if let ValueKind::MemRead { mem, .. } = nl.value(id).kind {
+                mark_mem_writes(mem.0 as usize, &mut live_mems, &mut live, &mut stack);
             }
         }
 

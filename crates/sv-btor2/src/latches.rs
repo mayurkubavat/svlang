@@ -83,25 +83,8 @@ impl Writer<'_> {
                 continue;
             }
             stack.push((v, true));
-            match &nl.value(v).kind {
-                ValueKind::Op { args, .. } => {
-                    if !self.is_folded_case_eq(v) && !self.is_folded_isunknown(v) {
-                        stack.extend(args.iter().map(|a| (*a, false)));
-                    }
-                }
-                ValueKind::MemRead { addr, .. } => stack.push((*addr, false)),
-                ValueKind::Sampled(i) => {
-                    let s = &nl.sampled[*i];
-                    stack.push((s.expr, false));
-                    stack.extend(s.gate.map(|g| (g, false)));
-                }
-                ValueKind::ClockEdge(c) => {
-                    stack.push((c.signal, false));
-                    if let Some(iff) = c.iff {
-                        stack.push((iff, false));
-                    }
-                }
-                ValueKind::Input(_) | ValueKind::Const(_) | ValueKind::StateOut(_) | ValueKind::Undriven(_) => {}
+            if !self.is_folded_case_eq(v) && !self.is_folded_isunknown(v) {
+                nl.for_each_value_operand(v, false, |a| stack.push((a, false)));
             }
         }
         order

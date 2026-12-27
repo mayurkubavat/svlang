@@ -16,11 +16,10 @@ NEW_FILE_CAP = 1500
 
 # Remaining legacy Rust source files >= 1,500 LOC with their exact non-increasing ceilings.
 GRANDFATHERED_MAX_LOC: dict[str, int] = {
-    "crates/sv-preprocessor/src/lib.rs": 3827,
     "crates/sv-checks/src/checks.rs": 3300,
     "crates/sv-expr/src/expr/mod.rs": 3135,
     "crates/sv-semantic/src/builder.rs": 2298,
-    "crates/sv-netlist/src/sva.rs": 2280,
+    "crates/sv-netlist/src/sva.rs": 2269,
     "crates/sv-netlist/src/sva_locals.rs": 2114,
     "crates/sv-ir/src/elab_ir.rs": 2035,
     "crates/sv-semantic/src/types.rs": 2033,
@@ -28,8 +27,8 @@ GRANDFATHERED_MAX_LOC: dict[str, int] = {
     "crates/sv-netlist/src/lower/mod.rs": 1966,
     "crates/sv-netlist/src/dual_rail.rs": 1812,
     "crates/sv-netlist/src/proc/mod.rs": 1665,
-    "crates/sv-btor2/src/emit.rs": 1660,
     "crates/sv-syntax/src/grammar.rs": 1609,
+    "crates/sv-btor2/src/emit.rs": 1592,
     "crates/sv-netlist/src/proc/stmt.rs": 1578,
     "crates/sv-netlist/src/ir_passes.rs": 1562,
     "crates/sv-semantic/src/library.rs": 1546,

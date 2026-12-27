@@ -1030,26 +1030,15 @@ impl Netlist {
                 continue;
             }
             deps.clear();
-            let mut own = 0;
-            match &self.values[i].kind {
-                ValueKind::Op { args, .. } => deps.extend(args.iter().map(|a| a.0 as usize)),
-                ValueKind::MemRead { addr, .. } => deps.push(addr.0 as usize),
-                ValueKind::Sampled(si) => {
-                    let s = &self.sampled[*si];
-                    own = match s.kind {
-                        SampledKind::Sampled => 0,
-                        SampledKind::Past => s.depth,
-                        _ => 1,
-                    };
-                    deps.push(s.expr.0 as usize);
-                    deps.extend(s.gate.map(|g| g.0 as usize));
-                }
-                ValueKind::ClockEdge(clk) => {
-                    deps.push(clk.signal.0 as usize);
-                    deps.extend(clk.iff.map(|i| i.0 as usize));
-                }
-                ValueKind::Input(_) | ValueKind::Const(_) | ValueKind::StateOut(_) | ValueKind::Undriven(_) => {}
-            }
+            let own = match &self.values[i].kind {
+                ValueKind::Sampled(si) => match self.sampled[*si].kind {
+                    SampledKind::Sampled => 0,
+                    SampledKind::Past => self.sampled[*si].depth,
+                    _ => 1,
+                },
+                _ => 0,
+            };
+            self.for_each_value_operand(ValueId(i as u32), false, |a| deps.push(a.0 as usize));
             if !open[i] {
                 open[i] = true;
                 let before = stack.len();
