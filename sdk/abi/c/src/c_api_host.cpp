@@ -293,6 +293,8 @@ struct ElaboratedSnapshotBundle {
 
   SV_RETURN_IF_ERROR(s.CheckCancelled(op_name));
   auto unit_res = sv::syntax::ParseTokens(*pp_res, {}, &bundle->sources);
+  // Release flat token stream before elaboration to avoid retaining tokens at peak RAM.
+  std::vector<sv::syntax::Token>{}.swap(pp_res->tokens);
   if (!unit_res.has_value()) {
     sv::Error err = std::move(unit_res).error();
     if (err.code != sv::ErrorCode::kCancelled) {

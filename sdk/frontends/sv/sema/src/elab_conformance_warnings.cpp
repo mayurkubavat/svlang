@@ -134,7 +134,7 @@ std::optional<uint32_t> ParsePlainDecimalU32(std::string_view s) noexcept {
 
 const ElaboratedSignal* LookupParentSignal(
     std::string_view name,
-    const std::unordered_map<std::string, const ElaboratedSignal*>& parent_sigs,
+    const std::unordered_map<std::string_view, const ElaboratedSignal*>& parent_sigs,
     std::string_view gen_prefix) {
   if (!gen_prefix.empty()) {
     std::string scoped;
@@ -146,7 +146,7 @@ const ElaboratedSignal* LookupParentSignal(
       return sit->second;
     }
   }
-  if (const auto sit = parent_sigs.find(std::string(name)); sit != parent_sigs.end()) {
+  if (const auto sit = parent_sigs.find(name); sit != parent_sigs.end()) {
     return sit->second;
   }
   return nullptr;
@@ -162,7 +162,7 @@ struct PortExprPackedShape {
 };
 
 std::optional<PortExprPackedShape> InferPortConnPackedShape(
-    const Expr* e, const std::unordered_map<std::string, const ElaboratedSignal*>& parent_sigs,
+    const Expr* e, const std::unordered_map<std::string_view, const ElaboratedSignal*>& parent_sigs,
     std::string_view gen_prefix) {
   if (e == nullptr) {
     return std::nullopt;
@@ -290,7 +290,7 @@ std::optional<PortExprPackedShape> InferPortConnPackedShape(
 }
 
 std::optional<uint32_t> InferPortConnExprWidth(
-    const Expr* e, const std::unordered_map<std::string, const ElaboratedSignal*>& parent_sigs,
+    const Expr* e, const std::unordered_map<std::string_view, const ElaboratedSignal*>& parent_sigs,
     std::string_view gen_prefix) {
   if (e == nullptr) {
     return std::nullopt;
@@ -367,7 +367,7 @@ std::optional<uint32_t> InferPortConnExprWidth(
 
 void CheckChildPortWidthMismatches(
     const ElaboratedInstance& parent, const ElaboratedInstance& child,
-    const std::unordered_map<std::string, const ElaboratedSignal*>& parent_sigs,
+    const std::unordered_map<std::string_view, const ElaboratedSignal*>& parent_sigs,
     const EmitConformanceWarningFn& emit_warning,
     std::unordered_set<std::string>& reported_port_warns) {
   if (!emit_warning || child.inst_ast == nullptr || child.decl == nullptr ||
@@ -653,35 +653,85 @@ Status ValidateDefaultNettypeNoneInstance(const ElaboratedInstance& inst,
   return OkStatus();
 }
 
+struct CheckedChildPortKey {
+  const CanonicalInstanceBody* parent_body = nullptr;
+  size_t child_idx = 0;
+  const CanonicalInstanceBody* child_body = nullptr;
+
+  bool operator==(const CheckedChildPortKey&) const noexcept = default;
+};
+
+struct CheckedChildPortKeyHash {
+  size_t operator()(const CheckedChildPortKey& k) const noexcept {
+    size_t h = std::hash<const void*>{}(k.parent_body);
+    h ^= std::hash<size_t>{}(k.child_idx) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= std::hash<const void*>{}(k.child_body) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+using CheckedChildPortSet = std::unordered_set<CheckedChildPortKey, CheckedChildPortKeyHash>;
+
 Status ValidateInstanceConformanceSemanticsRec(
     const ElaboratedInstance& inst, const EmitConformanceErrorFn& emit_error,
     const EmitConformanceWarningFn& emit_warning, std::string_view default_nettype,
     const EmitConformanceCodedErrorFn& emit_coded,
     std::unordered_set<const CanonicalInstanceBody*>& validated_bodies,
-    std::unordered_set<std::string>& reported_port_warns) {
+    std::unordered_set<std::string>& reported_port_warns,
+    CheckedChildPortSet& checked_child_port_widths) {
   const CanonicalInstanceBody* body_ptr = inst.canonical_body.get();
   const bool same_children =
       (body_ptr != nullptr && inst.children.size() == body_ptr->child_specs.size());
 
-  std::unordered_map<std::string, const ElaboratedSignal*> parent_sigs;
-  if (emit_warning && !inst.children.empty()) {
-    parent_sigs.reserve(inst.Ports().size() + inst.Signals().size());
-    for (const ElaboratedSignal& p : inst.Ports()) {
-      parent_sigs.insert_or_assign(p.name, &p);
+  std::unordered_map<std::string_view, const ElaboratedSignal*> parent_sigs;
+  bool parent_sigs_built = false;
+  auto ensure_parent_sigs =
+      [&]() -> const std::unordered_map<std::string_view, const ElaboratedSignal*>& {
+    if (!parent_sigs_built) {
+      parent_sigs_built = true;
+      parent_sigs.reserve(inst.Ports().size() + inst.Signals().size());
+      for (const ElaboratedSignal& p : inst.Ports()) {
+        parent_sigs.insert_or_assign(p.name, &p);
+      }
+      for (const ElaboratedSignal& s : inst.Signals()) {
+        parent_sigs.insert_or_assign(s.name, &s);
+      }
     }
-    for (const ElaboratedSignal& s : inst.Signals()) {
-      parent_sigs.insert_or_assign(s.name, &s);
+    return parent_sigs;
+  };
+
+  auto check_child_port_widths = [&](size_t child_idx, const ElaboratedInstance& child) {
+    if (!emit_warning || child.inst_ast == nullptr || child.decl == nullptr ||
+        child.decl->is_primitive || child.is_interface || child.is_checker ||
+        child.array_elem_index.has_value()) {
+      return;
     }
-  }
+    const CanonicalInstanceBody* child_body_ptr = child.canonical_body.get();
+    const bool can_cache = same_children && body_ptr != nullptr && child_body_ptr != nullptr &&
+                           !child.is_bind &&
+                           child.inst_ast == body_ptr->child_specs[child_idx].inst_ast &&
+                           child.inst_name == body_ptr->child_specs[child_idx].inst_name;
+    if (can_cache) {
+      const CheckedChildPortKey key{
+          .parent_body = body_ptr,
+          .child_idx = child_idx,
+          .child_body = child_body_ptr,
+      };
+      if (!checked_child_port_widths.insert(key).second) {
+        return;
+      }
+    }
+    CheckChildPortWidthMismatches(inst, child, ensure_parent_sigs(), emit_warning,
+                                  reported_port_warns);
+  };
 
   if (same_children && validated_bodies.contains(body_ptr)) {
-    for (const ElaboratedInstance& child : inst.children) {
-      if (emit_warning) {
-        CheckChildPortWidthMismatches(inst, child, parent_sigs, emit_warning, reported_port_warns);
-      }
+    for (size_t ci = 0; ci < inst.children.size(); ++ci) {
+      const ElaboratedInstance& child = inst.children[ci];
+      check_child_port_widths(ci, child);
       SV_RETURN_IF_ERROR(ValidateInstanceConformanceSemanticsRec(
           child, emit_error, emit_warning, default_nettype, emit_coded, validated_bodies,
-          reported_port_warns));
+          reported_port_warns, checked_child_port_widths));
     }
     return OkStatus();
   }
@@ -760,7 +810,8 @@ Status ValidateInstanceConformanceSemanticsRec(
   }
 
   // Clause 29: User-Defined Primitive (UDP) terminal UDNT check.
-  for (const ElaboratedInstance& child : inst.children) {
+  for (size_t ci = 0; ci < inst.children.size(); ++ci) {
+    const ElaboratedInstance& child = inst.children[ci];
     if (child.decl != nullptr && child.decl->is_primitive && child.inst_ast != nullptr) {
       for (const NamedConn& nc : child.inst_ast->port_conns) {
         const IdentExpr* id = BareIdentOf(nc.expr.get());
@@ -777,12 +828,10 @@ Status ValidateInstanceConformanceSemanticsRec(
         }
       }
     }
-    if (emit_warning) {
-      CheckChildPortWidthMismatches(inst, child, parent_sigs, emit_warning, reported_port_warns);
-    }
-    SV_RETURN_IF_ERROR(
-        ValidateInstanceConformanceSemanticsRec(child, emit_error, emit_warning, default_nettype,
-                                                emit_coded, validated_bodies, reported_port_warns));
+    check_child_port_widths(ci, child);
+    SV_RETURN_IF_ERROR(ValidateInstanceConformanceSemanticsRec(
+        child, emit_error, emit_warning, default_nettype, emit_coded, validated_bodies,
+        reported_port_warns, checked_child_port_widths));
   }
 
   // IEEE 1800-2023 §23.9: Warn when a procedural local variable shadows a module-level signal/port.
@@ -1025,8 +1074,10 @@ Status ValidateInstanceConformanceSemantics(const ElaboratedInstance& inst,
                        });
   std::unordered_set<const CanonicalInstanceBody*> validated_bodies;
   std::unordered_set<std::string> reported_port_warns;
+  CheckedChildPortSet checked_child_port_widths;
   return ValidateInstanceConformanceSemanticsRec(inst, emit_error, emit_warning, default_nettype,
-                                                 coded_fn, validated_bodies, reported_port_warns);
+                                                 coded_fn, validated_bodies, reported_port_warns,
+                                                 checked_child_port_widths);
 }
 
 }  // namespace sv::sema::detail

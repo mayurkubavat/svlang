@@ -140,26 +140,129 @@ void CollectMatchingTargetPaths(const ElaboratedInstance& inst, const PendingBin
   }
 }
 
-ElaboratedInstance* FindInstanceByPath(ElaboratedInstance& inst, std::string_view path) {
-  if (inst.full_path == path) {
-    return &inst;
-  }
-  for (ElaboratedInstance& child : inst.children) {
-    if (ElaboratedInstance* found = FindInstanceByPath(child, path); found != nullptr) {
-      return found;
-    }
-  }
-  return nullptr;
-}
+struct BindChildIndexCache {
+  // Maps parent `full_path` -> (child `inst_name` -> index in `parent.children`).
+  // Existing indices remain valid when `children.push_back(...)` appends newly bound children;
+  // newly appended children are indexed incrementally when `indexed_count < children.size()`.
+  struct Entry {
+    std::unordered_map<std::string, size_t> by_name;
+    size_t indexed_count = 0;
+    bool has_dotted_names = false;
+  };
+  std::unordered_map<std::string, Entry> parents;
 
-ElaboratedInstance* FindInstanceInRoots(std::vector<ElaboratedInstance>& roots,
-                                        std::string_view path) {
+  Entry& Sync(const ElaboratedInstance& parent) {
+    Entry& entry = parents[parent.full_path];
+    if (entry.indexed_count < parent.children.size()) {
+      entry.by_name.reserve(parent.children.size());
+      for (size_t i = entry.indexed_count; i < parent.children.size(); ++i) {
+        const std::string& cname = parent.children[i].inst_name;
+        entry.by_name.emplace(cname, i);
+        if (cname.find('.') != std::string::npos) {
+          entry.has_dotted_names = true;
+        }
+      }
+      entry.indexed_count = parent.children.size();
+    }
+    return entry;
+  }
+};
+
+ElaboratedInstance* ResolveInstanceByPathSegments(std::vector<ElaboratedInstance>& roots,
+                                                  std::string_view path,
+                                                  BindChildIndexCache* cache = nullptr) {
+  if (path.empty() || path.back() == '.') {
+    return nullptr;
+  }
+  const size_t first_dot = path.find('.');
+  const std::string_view root_seg =
+      (first_dot == std::string_view::npos) ? path : path.substr(0, first_dot);
+  ElaboratedInstance* cur = nullptr;
   for (ElaboratedInstance& root : roots) {
-    if (ElaboratedInstance* found = FindInstanceByPath(root, path); found != nullptr) {
-      return found;
+    if (root.full_path == root_seg) {
+      cur = &root;
+      break;
     }
   }
-  return nullptr;
+  if (cur == nullptr) {
+    return nullptr;
+  }
+  if (first_dot == std::string_view::npos) {
+    return cur;
+  }
+
+  std::string_view rem = path.substr(first_dot + 1u);
+  constexpr size_t kChildIndexThreshold = 32u;
+  while (!rem.empty()) {
+    const size_t next_dot = rem.find('.');
+    const std::string_view seg =
+        (next_dot == std::string_view::npos) ? rem : rem.substr(0, next_dot);
+    ElaboratedInstance* next = nullptr;
+    size_t matched_len = 0;
+
+    if (cache != nullptr && cur->children.size() >= kChildIndexThreshold) {
+      BindChildIndexCache::Entry& entry = cache->Sync(*cur);
+      if (const auto it = entry.by_name.find(std::string(seg)); it != entry.by_name.end()) {
+        if (next_dot == std::string_view::npos) {
+          return &cur->children[it->second];
+        }
+        next = &cur->children[it->second];
+        matched_len = seg.size();
+      } else if (entry.has_dotted_names && next_dot != std::string_view::npos) {
+        // Generate-prefixed child instance names (e.g., `g[0].u_sub`, `g[0].u_sub[1]`) contain
+        // one or more `.` separators inside `child.inst_name`.
+        size_t pos = next_dot;
+        for (;;) {
+          const size_t next_sep = rem.find('.', pos + 1u);
+          const std::string_view prefix =
+              (next_sep == std::string_view::npos) ? rem : rem.substr(0, next_sep);
+          if (const auto pit = entry.by_name.find(std::string(prefix));
+              pit != entry.by_name.end()) {
+            if (next_sep == std::string_view::npos) {
+              return &cur->children[pit->second];
+            }
+            next = &cur->children[pit->second];
+            matched_len = prefix.size();
+            break;
+          }
+          if (next_sep == std::string_view::npos) {
+            break;
+          }
+          pos = next_sep;
+        }
+      }
+    } else {
+      for (ElaboratedInstance& child : cur->children) {
+        if (child.inst_name == seg) {
+          if (next_dot == std::string_view::npos) {
+            return &child;
+          }
+          next = &child;
+          matched_len = seg.size();
+          break;
+        }
+        // Handle generate-prefixed child instance names (e.g., `g[0].u_sub` or `g[0].u_sub[1]`)
+        // where `child.inst_name` itself contains one or more `.` separators.
+        if (child.inst_name.size() > seg.size() && rem.starts_with(child.inst_name)) {
+          if (rem.size() == child.inst_name.size()) {
+            return &child;
+          }
+          if (rem[child.inst_name.size()] == '.') {
+            next = &child;
+            matched_len = child.inst_name.size();
+            break;
+          }
+        }
+      }
+    }
+
+    if (next == nullptr) {
+      return nullptr;
+    }
+    cur = next;
+    rem.remove_prefix(matched_len + 1u);
+  }
+  return cur;
 }
 
 bool HasModportOnInterface(const ModuleDecl& iface, std::string_view mp_name) {
@@ -762,6 +865,7 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
     return OkStatus();
   }
 
+  BindChildIndexCache child_index_cache;
   for (const PendingBind& pb : all_binds) {
     const BindDecl& bd = *pb.decl;
     const auto mit = modules.find(bd.inst.module_type);
@@ -783,9 +887,43 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
                                   modules.contains(pb.resolved_target);
 
     // Collect full paths of all matching targets before mutating `children`.
+    // For instance-targeted binds we resolve candidate paths directly in O(depth) instead of
+    // scanning the entire hierarchy, falling back to suffix search only for `$unit`-level
+    // relative instance targets.
     std::vector<std::string> target_paths;
-    for (const ElaboratedInstance& root : design.roots) {
-      CollectMatchingTargetPaths(root, pb, is_module_target, target_paths);
+    if (!is_module_target) {
+      auto try_add_direct = [&](std::string_view cand) {
+        if (const ElaboratedInstance* hit =
+                ResolveInstanceByPathSegments(design.roots, cand, &child_index_cache);
+            hit != nullptr) {
+          if (std::ranges::find(target_paths, hit->full_path) == target_paths.end()) {
+            target_paths.push_back(hit->full_path);
+          }
+        }
+      };
+      try_add_direct(pb.resolved_target);
+      if (!pb.enclosing_path.empty()) {
+        std::string_view gp = pb.gen_prefix;
+        for (;;) {
+          const std::string cand =
+              gp.empty() ? (pb.enclosing_path + "." + pb.resolved_target)
+                         : (pb.enclosing_path + "." + std::string(gp) + "." + pb.resolved_target);
+          try_add_direct(cand);
+          if (gp.empty()) {
+            break;
+          }
+          const size_t dot = gp.rfind('.');
+          gp = (dot == std::string_view::npos) ? std::string_view{} : gp.substr(0, dot);
+        }
+      } else if (target_paths.empty()) {
+        for (const ElaboratedInstance& root : design.roots) {
+          CollectMatchingTargetPaths(root, pb, /*is_module_target=*/false, target_paths);
+        }
+      }
+    } else {
+      for (const ElaboratedInstance& root : design.roots) {
+        CollectMatchingTargetPaths(root, pb, /*is_module_target=*/true, target_paths);
+      }
     }
     if (target_paths.empty()) {
       return std::unexpected(Error::Make(
@@ -795,7 +933,8 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
     }
 
     for (const std::string& tpath : target_paths) {
-      ElaboratedInstance* target = FindInstanceInRoots(design.roots, tpath);
+      ElaboratedInstance* target =
+          ResolveInstanceByPathSegments(design.roots, tpath, &child_index_cache);
       if (target == nullptr) {
         continue;
       }

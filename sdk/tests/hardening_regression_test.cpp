@@ -3950,6 +3950,265 @@ endmodule
   }
 }
 
+void TestPhase2StreamACompileElabWins() {
+  // 1. Non-error diagnostics (`$warning`/`$info`) must NOT disable intra-run `InstanceBodyCache`
+  //    across repeated identical module instances, while never poisoning cross-run
+  //    `PartitionedElabCache` (even on `body_cache_` hits like `u1`..`u3`).
+  {
+    const std::string src = R"sv(
+module warn_leaf #(parameter int W = 8) (
+  input  logic [W-1:0] a,
+  output logic [W-1:0] y
+);
+  $warning("warn_leaf width=%0d", W);
+  $info("warn_leaf info=%0d", W);
+  assign y = a;
+endmodule
+
+module top_body_cache_warn (
+  input  logic [7:0] in0, in1, in2, in3,
+  output logic [7:0] out0, out1, out2, out3
+);
+  warn_leaf #(.W(8)) u0 (.a(in0), .y(out0));
+  warn_leaf #(.W(8)) u1 (.a(in1), .y(out1));
+  warn_leaf #(.W(8)) u2 (.a(in2), .y(out2));
+  warn_leaf #(.W(8)) u3 (.a(in3), .y(out3));
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "body_cache_warn.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags;
+      sv::sema::PartitionedElabCache part_cache;
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_body_cache_warn";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      opts.partition_cache = &part_cache;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      bool saw_warn = false;
+      bool saw_note = false;
+      for (const sv::Diagnostic& d : diags.Diagnostics()) {
+        if (d.code == sv::DiagnosticCode::kElabSeverityTask) {
+          if (d.severity == sv::DiagnosticSeverity::kWarning) {
+            saw_warn = true;
+          } else if (d.severity == sv::DiagnosticSeverity::kNote) {
+            saw_note = true;
+          }
+        }
+      }
+      EXPECT_TRUE(saw_warn);
+      EXPECT_TRUE(saw_note);
+      if (elab.has_value() && !elab->roots.empty()) {
+        EXPECT_TRUE(elab->canonical_body_hits >= 3u);
+        const auto& children = elab->roots[0].children;
+        EXPECT_TRUE(children.size() == 4u);
+        if (children.size() == 4u) {
+          const auto* b0 = children[0].canonical_body.get();
+          EXPECT_TRUE(b0 != nullptr);
+          EXPECT_TRUE(children[1].canonical_body.get() == b0);
+          EXPECT_TRUE(children[2].canonical_body.get() == b0);
+          EXPECT_TRUE(children[3].canonical_body.get() == b0);
+        }
+      }
+
+      // Second elaboration with the same `PartitionedElabCache` must NOT silently swallow
+      // diagnostics from warning-bearing partitions (even for `u1`..`u3` that hit `body_cache_`),
+      // so cross-run policy tightening like `-Werror` still observes them.
+      EXPECT_TRUE(part_cache.Size() == 0u);
+      sv::DiagnosticBag diags2;
+      sv::DiagnosticFilter werror_filter;
+      werror_filter.warnings_as_errors = true;
+      diags2.SetFilter(werror_filter);
+      opts.diagnostics = &diags2;
+      auto elab2 = sv::sema::Elaborate(*cu, opts);
+      (void)elab2;
+      EXPECT_TRUE(diags2.HasErrors());
+    }
+  }
+
+  // 2. `defparam` changing a child port width on 1 of 2 identical parent instances must still
+  //    trigger `kWarnPortWidthMismatch` (`W3507`) even though both parents share `canonical_body`.
+  {
+    const std::string src = R"sv(
+module leaf_w #(parameter int W = 8) (
+  input logic [W-1:0] d
+);
+endmodule
+
+module mid_w;
+  logic [7:0] bus;
+  leaf_w #(.W(8)) u_l (.d(bus));
+endmodule
+
+module top_defparam_width;
+  mid_w u_m0 ();
+  mid_w u_m1 ();
+  defparam top_defparam_width.u_m1.u_l.W = 16;
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "defparam_width_warn.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags;
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_defparam_width";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value() && !elab->roots.empty()) {
+        const auto& root = elab->roots[0];
+        EXPECT_TRUE(root.children.size() == 2u);
+        if (root.children.size() == 2u) {
+          EXPECT_TRUE(root.children[0].canonical_body.get() ==
+                      root.children[1].canonical_body.get());
+          EXPECT_TRUE(root.children[0].children.size() == 1u);
+          EXPECT_TRUE(root.children[1].children.size() == 1u);
+          if (root.children[0].children.size() == 1u && root.children[1].children.size() == 1u) {
+            EXPECT_TRUE(root.children[0].children[0].canonical_body.get() !=
+                        root.children[1].children[0].canonical_body.get());
+          }
+        }
+      }
+      bool saw_port_width_warn = false;
+      for (const sv::Diagnostic& d : diags.Diagnostics()) {
+        if (d.code == sv::DiagnosticCode::kWarnPortWidthMismatch) {
+          saw_port_width_warn = true;
+        }
+      }
+      EXPECT_TRUE(saw_port_width_warn);
+    }
+  }
+
+  // 3. Multi-instance module-targeted `bind`, instance-array `bind` (`u_sub[1]`), generate-prefix
+  //    `bind`, wide fanout array `bind` (>= 32 children), chained `bind` targeting an instance
+  //    created by an earlier `bind`, and >8 port binding indexing.
+  {
+    const std::string src = R"sv(
+module sub_b #(parameter int ID = 0) (
+  input logic clk,
+  input logic p0, p1, p2, p3, p4, p5, p6, p7, p8, p9
+);
+endmodule
+
+module mon_a #(parameter int TAG = 0) (
+  input logic clk
+);
+endmodule
+
+module mon_b #(parameter int TAG = 0) (
+  input logic clk
+);
+endmodule
+
+module top_bind_paths (
+  input logic clk
+);
+  logic s0, s1, s2, s3, s4, s5, s6, s7, s8, s9;
+  sub_b #(.ID(1)) u_sub [0:2] (
+    .clk(clk), .p0(s0), .p1(s1), .p2(s2), .p3(s3), .p4(s4),
+    .p5(s5), .p6(s6), .p7(s7), .p8(s8), .p9(s9)
+  );
+  sub_b #(.ID(2)) u_big [0:39] (
+    .clk(clk), .p0(s0), .p1(s1), .p2(s2), .p3(s3), .p4(s4),
+    .p5(s5), .p6(s6), .p7(s7), .p8(s8), .p9(s9)
+  );
+  generate
+    for (genvar i = 0; i < 2; ++i) begin : g_blk
+      sub_b #(.ID(10 + i)) u_g (
+        .clk(clk), .p0(s0), .p1(s1), .p2(s2), .p3(s3), .p4(s4),
+        .p5(s5), .p6(s6), .p7(s7), .p8(s8), .p9(s9)
+      );
+    end
+  endgenerate
+
+  bind sub_b mon_a #(.TAG(1)) u_mon_all (.clk(clk));
+  bind top_bind_paths.u_sub[1] mon_b #(.TAG(2)) u_mon_arr1 (.clk(clk));
+  bind top_bind_paths.g_blk[0].u_g mon_b #(.TAG(3)) u_mon_g0 (.clk(clk));
+  bind top_bind_paths.u_sub[1].u_mon_all mon_b #(.TAG(4)) u_mon_chained (.clk(clk));
+  bind top_bind_paths.u_big[37] mon_b #(.TAG(5)) u_mon_big37 (.clk(clk));
+  bind top_bind_paths.u_big[37].u_mon_all mon_b #(.TAG(6)) u_mon_big37_chain (.clk(clk));
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "bind_path_segments.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags;
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_bind_paths";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value() && !elab->roots.empty()) {
+        auto find_inst = [](const sv::sema::ElaboratedInstance& root,
+                            std::string_view full_path) -> const sv::sema::ElaboratedInstance* {
+          auto dfs = [&](const sv::sema::ElaboratedInstance& cur,
+                         auto& self) -> const sv::sema::ElaboratedInstance* {
+            if (cur.full_path == full_path) {
+              return &cur;
+            }
+            for (const auto& ch : cur.children) {
+              if (const auto* f = self(ch, self); f != nullptr) {
+                return f;
+              }
+            }
+            return nullptr;
+          };
+          return dfs(root, dfs);
+        };
+        auto check_tag = [&](std::string_view path, int64_t expected_tag) {
+          const auto* inst = find_inst(elab->roots[0], path);
+          EXPECT_TRUE(inst != nullptr);
+          if (inst != nullptr) {
+            EXPECT_TRUE(inst->is_bind);
+            const auto* pv = inst->FindParam("TAG");
+            EXPECT_TRUE(pv != nullptr);
+            if (pv != nullptr) {
+              if (const auto* lv = std::get_if<sv::Logic4>(pv); lv != nullptr) {
+                const auto u = lv->Resize(64, lv->IsSigned()).ToU64();
+                EXPECT_TRUE(u.has_value() && static_cast<int64_t>(*u) == expected_tag);
+              } else {
+                EXPECT_TRUE(false);
+              }
+            }
+          }
+        };
+
+        // Module-targeted bind attached to all 45 `sub_b` instances.
+        check_tag("top_bind_paths.u_sub[0].u_mon_all", 1);
+        check_tag("top_bind_paths.u_sub[1].u_mon_all", 1);
+        check_tag("top_bind_paths.u_sub[2].u_mon_all", 1);
+        check_tag("top_bind_paths.g_blk[0].u_g.u_mon_all", 1);
+        check_tag("top_bind_paths.g_blk[1].u_g.u_mon_all", 1);
+        check_tag("top_bind_paths.u_big[37].u_mon_all", 1);
+
+        // Instance-array, generate-prefix, wide-array, and chained binds.
+        check_tag("top_bind_paths.u_sub[1].u_mon_arr1", 2);
+        check_tag("top_bind_paths.g_blk[0].u_g.u_mon_g0", 3);
+        check_tag("top_bind_paths.u_sub[1].u_mon_all.u_mon_chained", 4);
+        check_tag("top_bind_paths.u_big[37].u_mon_big37", 5);
+        check_tag("top_bind_paths.u_big[37].u_mon_all.u_mon_big37_chain", 6);
+
+        // Verify indexed >8-port bindings resolved cleanly on `u_sub[0]`.
+        const auto* sub0 = find_inst(elab->roots[0], "top_bind_paths.u_sub[0]");
+        EXPECT_TRUE(sub0 != nullptr);
+        if (sub0 != nullptr) {
+          EXPECT_TRUE(sub0->port_bindings.size() == 11u);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3979,6 +4238,7 @@ int main() {
   TestLegacyCompatRelaxations();
   TestConstFuncBudgetDepthAndWidthWraparound();
   TestGenerateScopedEnums();
+  TestPhase2StreamACompileElabWins();
   if (g_failures != 0) {
     std::fprintf(stderr, "hardening_regression_test: %d failure(s)\n", g_failures);
     return 1;

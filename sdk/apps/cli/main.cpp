@@ -651,6 +651,8 @@ int main(int argc, char** argv) {
   std::optional<sv::sema::ElaboratedDesign> elaborated;
   if (pp_out.has_value() && !diags.HasErrors()) {
     auto parsed = sv::syntax::ParseTokens(*pp_out, flags, &sources, &diags);
+    // Release flat token stream before elaboration/netlist lowering to cut peak RAM.
+    std::vector<sv::syntax::Token>{}.swap(pp_out->tokens);
     if (parsed.has_value() && !diags.HasErrors()) {
       parsed_unit = std::move(*parsed);
       elab_opts.sources = &sources;

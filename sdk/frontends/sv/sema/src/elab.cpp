@@ -1118,7 +1118,7 @@ class Elaborator {
       const std::unordered_map<std::string, ResolvedType>* type_overrides = nullptr,
       const std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>*
           aggregate_overrides = nullptr,
-      uint64_t boundary_interface_hash = 0) {
+      uint64_t boundary_interface_hash = 0, bool* out_subtree_had_diags = nullptr) {
     if (depth > opts_.max_hierarchy_depth) {
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration,
@@ -1177,16 +1177,23 @@ class Elaborator {
                                                 array_overrides, aggregate_overrides);
     std::shared_ptr<const CanonicalInstanceBody> body = body_cache_.Lookup(cache_key);
     if (body == nullptr) {
-      const size_t diags_before =
+      const size_t body_diags_before =
           (opts_.diagnostics != nullptr) ? opts_.diagnostics->Diagnostics().size() : 0u;
+      const size_t errs_before =
+          (opts_.diagnostics != nullptr) ? opts_.diagnostics->ErrorCount() : 0u;
       SV_ASSIGN_OR_RETURN(CanonicalInstanceBody elaborated_body,
                           ElaborateCanonicalBody(mod, overrides, array_overrides, type_overrides,
                                                  aggregate_overrides));
       body = std::make_shared<const CanonicalInstanceBody>(std::move(elaborated_body));
-      if (opts_.diagnostics == nullptr || opts_.diagnostics->Diagnostics().size() == diags_before) {
+      if (opts_.diagnostics != nullptr &&
+          opts_.diagnostics->Diagnostics().size() != body_diags_before) {
+        bodies_with_diags_.insert(body.get());
+      }
+      if (opts_.diagnostics == nullptr || opts_.diagnostics->ErrorCount() == errs_before) {
         body_cache_.Insert(std::move(cache_key), body);
       }
     }
+    bool subtree_had_diags = bodies_with_diags_.contains(body.get());
 
     ElaboratedInstance out = detail::MaterializeInstanceFromBody(body, std::move(inst_name),
                                                                  std::move(full_path), inst_ast);
@@ -1197,6 +1204,7 @@ class Elaborator {
       RegisterDefparam(dp, out.full_path, body->child_specs);
     }
 
+    ParentPortBindingIndex parent_binding_index;
     for (const CanonicalChildSpec& spec : body->child_specs) {
       const std::string cpath = out.full_path + "." + spec.inst_name;
       const std::string orig_mod_name =
@@ -1235,10 +1243,14 @@ class Elaborator {
               ? detail::ComputeInterfaceBoundaryHash(spec.inst_ast, body->child_specs, modules_,
                                                      out.Ports(), out.Signals())
               : 0ULL;
+      bool child_had_diags = false;
       auto child =
           ElaborateModule(*effective_child_mod, spec.inst_name, cpath, *child_ov_ptr, spec.inst_ast,
                           depth + 1, &spec.array_overrides, &spec.type_overrides,
-                          &spec.aggregate_overrides, child_boundary_hash);
+                          &spec.aggregate_overrides, child_boundary_hash, &child_had_diags);
+      if (child_had_diags) {
+        subtree_had_diags = true;
+      }
       if (child_liblist.has_value()) {
         liblist_stack_.pop_back();
       }
@@ -1252,17 +1264,24 @@ class Elaborator {
       child->gen_ctx = spec.gen_ctx;
       child->array_elem_index = spec.array_elem_index;
       child->array_total_elems = spec.array_total_elems;
-      if (auto pst = PopulateAndValidatePortBindings(out, *child); !pst.has_value()) {
+      if (auto pst = PopulateAndValidatePortBindings(out, *child, parent_binding_index);
+          !pst.has_value()) {
         if (!Recovering()) {
           return std::unexpected(std::move(pst).error());
         }
         RecordElabError(DiagnosticCode::kElabGeneral, pst.error());
       }
       out.children.push_back(std::move(*child));
+      parent_binding_index.RecordChild(out.children.back());
     }
-    if (use_partition_cache && body->defparams.empty() &&
-        (opts_.diagnostics == nullptr ||
-         opts_.diagnostics->Diagnostics().size() == elab_diags_before)) {
+    if (opts_.diagnostics != nullptr &&
+        opts_.diagnostics->Diagnostics().size() != elab_diags_before) {
+      subtree_had_diags = true;
+    }
+    if (out_subtree_had_diags != nullptr) {
+      *out_subtree_had_diags = subtree_had_diags;
+    }
+    if (use_partition_cache && body->defparams.empty() && !subtree_had_diags) {
       ElaboratedInstance snapshot = out;
       snapshot.inst_ast = nullptr;
       snapshot.port_bindings.clear();
@@ -4775,32 +4794,69 @@ class Elaborator {
     return OkStatus();
   }
 
-  Status PopulateAndValidatePortBindings(const ElaboratedInstance& parent,
-                                         ElaboratedInstance& child) {
-    if (child.inst_ast == nullptr || child.decl == nullptr || child.decl->is_primitive ||
-        child.is_interface || child.is_checker) {
-      return OkStatus();
-    }
-    const auto find_parent_sig = [&](std::string_view name,
-                                     std::string_view gp) -> const ElaboratedSignal* {
-      auto lookup_in_vec = [](const std::vector<ElaboratedSignal>& vec,
-                              std::string_view key) -> const ElaboratedSignal* {
-        for (const ElaboratedSignal& s : vec) {
-          if (s.name == key) {
-            return &s;
+  struct ParentPortBindingIndex {
+    bool initialized = false;
+    std::unordered_map<std::string_view, const ElaboratedSignal*> sig_by_name;
+    std::unordered_map<std::string_view, const ElaboratedSignal*> port_by_name;
+    std::unordered_set<std::string_view> iface_array_names;
+    std::unordered_map<std::string_view, const InstanceArrayInfo*> inst_array_by_base;
+    std::unordered_set<std::string> iface_child_names;
+
+    void EnsureInitialized(const ElaboratedInstance& parent) {
+      if (initialized) {
+        return;
+      }
+      initialized = true;
+      sig_by_name.reserve(parent.Signals().size());
+      for (const ElaboratedSignal& s : parent.Signals()) {
+        sig_by_name.emplace(s.name, &s);
+      }
+      port_by_name.reserve(parent.Ports().size());
+      for (const ElaboratedSignal& p : parent.Ports()) {
+        port_by_name.emplace(p.name, &p);
+      }
+      if (!parent.InstanceArrays().empty()) {
+        inst_array_by_base.reserve(parent.InstanceArrays().size());
+        for (const InstanceArrayInfo& arr : parent.InstanceArrays()) {
+          inst_array_by_base.emplace(arr.base_name, &arr);
+          if (arr.is_interface) {
+            iface_array_names.insert(arr.base_name);
           }
         }
-        return nullptr;
-      };
+      }
+    }
+
+    void RecordChild(const ElaboratedInstance& ch) {
+      if (!ch.is_interface) {
+        return;
+      }
+      iface_child_names.insert(ch.inst_name);
+      size_t br = ch.inst_name.find('[');
+      while (br != std::string::npos) {
+        iface_child_names.insert(ch.inst_name.substr(0, br));
+        br = ch.inst_name.find('[', br + 1u);
+      }
+    }
+
+    [[nodiscard]] const ElaboratedSignal* FindSignalOrPort(std::string_view name,
+                                                           std::string_view gp) const {
       std::string_view cur_gp = gp;
+      std::string key_buf;
       for (;;) {
-        const std::string key =
-            cur_gp.empty() ? std::string(name) : (std::string(cur_gp) + "." + std::string(name));
-        if (const auto* s = lookup_in_vec(parent.Signals(), key); s != nullptr) {
-          return s;
+        std::string_view key = name;
+        if (!cur_gp.empty()) {
+          key_buf.clear();
+          key_buf.reserve(cur_gp.size() + 1u + name.size());
+          key_buf.append(cur_gp);
+          key_buf.push_back('.');
+          key_buf.append(name);
+          key = key_buf;
         }
-        if (const auto* p = lookup_in_vec(parent.Ports(), key); p != nullptr) {
-          return p;
+        if (const auto sit = sig_by_name.find(key); sit != sig_by_name.end()) {
+          return sit->second;
+        }
+        if (const auto pit = port_by_name.find(key); pit != port_by_name.end()) {
+          return pit->second;
         }
         if (cur_gp.empty()) {
           break;
@@ -4809,21 +4865,34 @@ class Elaborator {
         cur_gp = (dot == std::string_view::npos) ? std::string_view{} : cur_gp.substr(0, dot);
       }
       return nullptr;
-    };
-    const auto is_parent_iface = [&](std::string_view name) -> bool {
-      for (const ElaboratedInstance& ch : parent.children) {
-        if (ch.is_interface &&
-            (ch.inst_name == name || ch.inst_name.starts_with(std::string(name) + "["))) {
-          return true;
-        }
+    }
+
+    [[nodiscard]] bool IsInterface(std::string_view name) const {
+      if (iface_array_names.contains(name)) {
+        return true;
       }
-      for (const InstanceArrayInfo& arr : parent.InstanceArrays()) {
-        if (arr.is_interface && arr.base_name == name) {
-          return true;
-        }
+      if (!iface_child_names.empty() && iface_child_names.contains(std::string(name))) {
+        return true;
       }
       return false;
-    };
+    }
+
+    [[nodiscard]] const InstanceArrayInfo* FindInstanceArray(std::string_view base_name) const {
+      if (const auto it = inst_array_by_base.find(base_name); it != inst_array_by_base.end()) {
+        return it->second;
+      }
+      return nullptr;
+    }
+  };
+
+  Status PopulateAndValidatePortBindings(const ElaboratedInstance& parent,
+                                         ElaboratedInstance& child,
+                                         ParentPortBindingIndex& parent_index) {
+    if (child.inst_ast == nullptr || child.decl == nullptr || child.decl->is_primitive ||
+        child.is_interface || child.is_checker || child.Ports().empty()) {
+      return OkStatus();
+    }
+    parent_index.EnsureInitialized(parent);
 
     const std::string_view gen_prefix =
         (child.gen_ctx != nullptr) ? std::string_view(child.gen_ctx->prefix) : std::string_view{};
@@ -4833,50 +4902,81 @@ class Elaborator {
     std::optional<uint32_t> pos_from_right;
     if (child.array_elem_index.has_value() && child.array_total_elems > 1u) {
       const int32_t idx = *child.array_elem_index;
-      std::string base_name = child.inst_name;
-      if (const size_t br = base_name.rfind('['); br != std::string::npos) {
-        base_name.resize(br);
+      std::string_view base_name = child.inst_name;
+      if (const size_t br = base_name.rfind('['); br != std::string_view::npos) {
+        base_name = base_name.substr(0, br);
       }
-      for (const InstanceArrayInfo& arr : parent.InstanceArrays()) {
-        if (arr.base_name == base_name) {
-          pos_from_right =
-              static_cast<uint32_t>(arr.left >= arr.right ? (idx - arr.right) : (arr.right - idx));
-          break;
-        }
-      }
-      if (!pos_from_right.has_value()) {
+      if (const InstanceArrayInfo* arr = parent_index.FindInstanceArray(base_name);
+          arr != nullptr) {
+        pos_from_right = static_cast<uint32_t>(arr->left >= arr->right ? (idx - arr->right)
+                                                                       : (arr->right - idx));
+      } else {
         pos_from_right = static_cast<uint32_t>(idx >= 0 ? idx : 0);
       }
     }
 
     const auto& conns = child.inst_ast->port_conns;
     const NamedConn* wildcard_conn = nullptr;
-    for (const NamedConn& nc : conns) {
-      if (nc.is_wildcard) {
-        wildcard_conn = &nc;
-        break;
+    const bool use_conn_index = (conns.size() > 8u);
+    std::unordered_map<std::string_view, size_t> named_conn_idx;
+    std::vector<size_t> pos_conn_idx;
+    if (use_conn_index) {
+      named_conn_idx.reserve(conns.size());
+      for (size_t i = 0; i < conns.size(); ++i) {
+        const NamedConn& nc = conns[i];
+        if (nc.is_wildcard) {
+          if (wildcard_conn == nullptr) {
+            wildcard_conn = &nc;
+          }
+          continue;
+        }
+        if (!nc.port_name.empty()) {
+          named_conn_idx.emplace(nc.port_name, i);
+        } else {
+          pos_conn_idx.push_back(i);
+        }
+      }
+    } else {
+      for (const NamedConn& nc : conns) {
+        if (nc.is_wildcard) {
+          wildcard_conn = &nc;
+          break;
+        }
       }
     }
 
     for (size_t pidx = 0; pidx < child.Ports().size(); ++pidx) {
       const ElaboratedSignal& port = child.Ports()[pidx];
       const NamedConn* matched = nullptr;
-      size_t pos_cursor = 0;
-      for (const NamedConn& nc : conns) {
-        if (nc.is_wildcard) {
-          continue;
+      if (use_conn_index) {
+        size_t best_idx = conns.size();
+        if (const auto nit = named_conn_idx.find(port.name); nit != named_conn_idx.end()) {
+          best_idx = nit->second;
         }
-        if (!nc.port_name.empty()) {
-          if (nc.port_name == port.name) {
-            matched = &nc;
-            break;
+        if (pidx < pos_conn_idx.size() && pos_conn_idx[pidx] < best_idx) {
+          best_idx = pos_conn_idx[pidx];
+        }
+        if (best_idx < conns.size()) {
+          matched = &conns[best_idx];
+        }
+      } else {
+        size_t pos_cursor = 0;
+        for (const NamedConn& nc : conns) {
+          if (nc.is_wildcard) {
+            continue;
           }
-        } else {
-          if (pos_cursor == pidx) {
-            matched = &nc;
-            break;
+          if (!nc.port_name.empty()) {
+            if (nc.port_name == port.name) {
+              matched = &nc;
+              break;
+            }
+          } else {
+            if (pos_cursor == pidx) {
+              matched = &nc;
+              break;
+            }
+            ++pos_cursor;
           }
-          ++pos_cursor;
         }
       }
       if (matched == nullptr) {
@@ -4896,10 +4996,10 @@ class Elaborator {
       const ElaboratedSignal* psig = nullptr;
       const Expr* expr = matched->expr.get();
       if (binding.is_implicit) {
-        psig = find_parent_sig(port.name, gen_prefix);
+        psig = parent_index.FindSignalOrPort(port.name, gen_prefix);
         if (psig != nullptr) {
           binding.parent_signal_name = psig->name;
-        } else if (is_implicit_named && !is_parent_iface(port.name) &&
+        } else if (is_implicit_named && !parent_index.IsInterface(port.name) &&
                    port.type.kind != BaseTypeKind::kVirtualInterface &&
                    port.type.kind != BaseTypeKind::kNamed) {
           return std::unexpected(Error::Make(
@@ -4911,7 +5011,7 @@ class Elaborator {
       } else if (expr != nullptr) {
         if (const auto* id = std::get_if<IdentExpr>(&expr->node);
             id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
-          psig = find_parent_sig(id->name, gen_prefix);
+          psig = parent_index.FindSignalOrPort(id->name, gen_prefix);
           if (psig != nullptr) {
             binding.parent_signal_name = psig->name;
           }
@@ -5441,6 +5541,7 @@ class Elaborator {
   std::unordered_set<std::string> cli_hier_override_keys_;
   std::unordered_set<uint64_t> emitted_defparam_locs_;
   InstanceBodyCache body_cache_;
+  std::unordered_set<const CanonicalInstanceBody*> bodies_with_diags_;
   size_t partition_hits_ = 0;
   size_t partition_misses_ = 0;
   size_t partition_invalidations_ = 0;

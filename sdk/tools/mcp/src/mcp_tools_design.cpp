@@ -191,13 +191,14 @@ void McpServer::RegisterDesignTools() {
                 syntax::PreprocessOptions pp_opts;
                 pp_opts.diagnostics = &diags;
                 syntax::Preprocessor pp(sm, pp_opts);
-                SV_ASSIGN_OR_RETURN(const syntax::PreprocessOutput pp_out,
-                                    pp.PreprocessFiles(fids));
+                SV_ASSIGN_OR_RETURN(syntax::PreprocessOutput pp_out, pp.PreprocessFiles(fids));
                 SV_RETURN_IF_ERROR(cancel.Check("design_build_graph"));
 
                 syntax::FeatureFlags flags{.enable_crv = true, .enable_coverage = true};
                 SV_ASSIGN_OR_RETURN(const syntax::CompilationUnit unit,
                                     syntax::ParseTokens(pp_out, flags, &sm, &diags));
+                // Release flat token stream before elaboration/netlist lowering to cut peak RAM.
+                std::vector<syntax::Token>{}.swap(pp_out.tokens);
                 SV_RETURN_IF_ERROR(cancel.Check("design_build_graph"));
 
                 sema::ElaborateOptions elab_opts;
