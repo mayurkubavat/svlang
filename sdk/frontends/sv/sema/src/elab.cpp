@@ -1792,6 +1792,49 @@ class Elaborator {
       const std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>*
           body_aggregate_overrides = nullptr,
       const std::unordered_set<const ModuleItem*>* skip_items = nullptr) {
+    std::vector<const SubprogramDecl*> local_gen_funcs;
+    if (gen_ctx != nullptr) {
+      for (const ModuleItem& item : items) {
+        if (skip_items != nullptr && skip_items->contains(&item)) {
+          continue;
+        }
+        if (const auto* sub = std::get_if<SubprogramDecl>(&item.node);
+            sub != nullptr && !sub->is_task) {
+          env.Functions().insert_or_assign(sub->name, sub);
+          local_gen_funcs.push_back(sub);
+        }
+      }
+    }
+    auto bind_inline_enums = [&](const ResolvedType& base_rt,
+                                 const std::vector<std::pair<std::string, Logic4>>& inline_enums) {
+      if (inline_enums.empty()) {
+        return;
+      }
+      ResolvedType lit_rt;
+      if (gen_ctx != nullptr) {
+        if (base_rt.kind == BaseTypeKind::kEnum) {
+          lit_rt = base_rt;
+          lit_rt.unpacked_dims.clear();
+        } else {
+          const Logic4& sample = inline_enums.front().second;
+          lit_rt.kind = BaseTypeKind::kEnum;
+          lit_rt.width = sample.Width();
+          lit_rt.msb = (lit_rt.width > 0u) ? static_cast<int32_t>(lit_rt.width - 1u) : 0;
+          lit_rt.lsb = 0;
+          lit_rt.is_signed = sample.IsSigned();
+          lit_rt.is_packed = true;
+          lit_rt.four_state = base_rt.four_state;
+          lit_rt.enum_members = inline_enums;
+        }
+      }
+      for (const auto& [ename, eval] : inline_enums) {
+        env.Enums().insert_or_assign(ename, eval);
+        if (gen_ctx != nullptr) {
+          gen_ctx->params.insert_or_assign(ename, ConstValue{eval});
+          gen_ctx->param_types.insert_or_assign(ename, lit_rt);
+        }
+      }
+    };
     uint32_t gen_construct_num = 0;
     for (const ModuleItem& item : items) {
       if (skip_items != nullptr && skip_items->contains(&item)) {
@@ -1804,7 +1847,13 @@ class Elaborator {
               if (skip_imports) {
                 return OkStatus();
               }
-              return ApplyImport(node, env);
+              SV_RETURN_IF_ERROR(ApplyImport(node, env));
+              if (gen_ctx != nullptr && node.symbol_name == "*" && !local_gen_funcs.empty()) {
+                for (const SubprogramDecl* sub : local_gen_funcs) {
+                  env.Functions().insert_or_assign(sub->name, sub);
+                }
+              }
+              return OkStatus();
             } else if constexpr (std::is_same_v<T, NonAnsiPortRef>) {
               return OkStatus();
             } else if constexpr (std::is_same_v<T, ParamDecl>) {
@@ -1869,9 +1918,7 @@ class Elaborator {
                 rt.nettype_resolve_pkg = node.nettype_resolve_pkg;
               }
               if (node.type.kind == BaseTypeKind::kEnum) {
-                for (const auto& [ename, eval] : inline_enums) {
-                  env.Enums().insert_or_assign(ename, eval);
-                }
+                bind_inline_enums(rt, inline_enums);
               }
               env.Typedefs().insert_or_assign(node.name, std::move(rt));
               return OkStatus();
@@ -1879,9 +1926,7 @@ class Elaborator {
               std::vector<std::pair<std::string, Logic4>> inline_enums;
               SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(node.type, env, &inline_enums));
               if (node.type.kind == BaseTypeKind::kEnum) {
-                for (const auto& [ename, eval] : inline_enums) {
-                  env.Enums().insert_or_assign(ename, eval);
-                }
+                bind_inline_enums(rt, inline_enums);
               }
               std::vector<ResolvedUnpackedDim> udims;
               SV_RETURN_IF_ERROR(ResolveUnpackedDims(node.unpacked_dims, env, udims));
@@ -1956,15 +2001,38 @@ class Elaborator {
               for (const std::string& ti : node.target_instances) {
                 ab.resolved_instances.push_back(SubstituteBindPathParams(ti, env));
               }
-              // Capture module + all enclosing generate-scope parameters without copying `$unit`.
+              // Walk enclosing generate scopes and the module scope innermost-to-outermost
+              // (stopping before `$unit`) so inner parameters, imports, and generate-local enums
+              // always shadow outer bindings without leaking outer `param_types` onto inner
+              // untyped localparams.
               for (const ScopeEnv* cur = &env; cur != nullptr && cur->parent != nullptr;
                    cur = cur->parent) {
+                const auto* r = cur->RareOrNull();
                 for (const auto& [k, v] : cur->params) {
-                  ab.bind_params.try_emplace(k, v);
+                  if (ab.bind_params.try_emplace(k, v).second && r != nullptr) {
+                    if (const auto ptit = r->param_types.find(k); ptit != r->param_types.end()) {
+                      ab.bind_param_types.try_emplace(k, ptit->second);
+                    }
+                  }
                 }
-                if (const auto* r = cur->RareOrNull(); r != nullptr) {
-                  for (const auto& [k, v] : r->param_types) {
-                    ab.bind_param_types.try_emplace(k, v);
+                if (r != nullptr && cur->parent->parent != nullptr) {
+                  for (const auto& [ename, eval] : r->enums) {
+                    if (ab.bind_params.try_emplace(ename, ConstValue{eval}).second &&
+                        gen_ctx != nullptr) {
+                      if (const auto ptit = gen_ctx->param_types.find(ename);
+                          ptit != gen_ctx->param_types.end() &&
+                          ptit->second.kind == BaseTypeKind::kEnum &&
+                          ptit->second.width == eval.Width() &&
+                          ptit->second.is_signed == eval.IsSigned()) {
+                        const auto gpit = gen_ctx->params.find(ename);
+                        const auto* glv = (gpit != gen_ctx->params.end())
+                                              ? std::get_if<Logic4>(&gpit->second)
+                                              : nullptr;
+                        if (glv != nullptr && *glv == eval) {
+                          ab.bind_param_types.try_emplace(ename, ptit->second);
+                        }
+                      }
+                    }
                   }
                 }
               }

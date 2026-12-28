@@ -14,6 +14,7 @@
 #include "sv/base/json.hpp"
 #include "sv/base/logic4.hpp"
 #include "sv/base/range_span.hpp"
+#include "sv/ir_rtl/lower.hpp"
 #include "sv/kdb/kdb.hpp"
 #include "sv/lint/linter.hpp"
 #include "sv/lsp/server.hpp"
@@ -3342,6 +3343,613 @@ endmodule
   }
 }
 
+void TestGenerateScopedEnums() {
+  auto find_gen_param_i64 = [](const sv::sema::GenerateContext* gctx,
+                               std::string_view name) -> std::optional<int64_t> {
+    if (gctx == nullptr) {
+      return std::nullopt;
+    }
+    const auto it = gctx->params.find(std::string(name));
+    if (it == gctx->params.end()) {
+      return std::nullopt;
+    }
+    const auto* lv = std::get_if<sv::Logic4>(&it->second);
+    if (lv == nullptr) {
+      return std::nullopt;
+    }
+    const auto u = lv->Resize(64, lv->IsSigned()).ToU64();
+    if (!u.has_value()) {
+      return std::nullopt;
+    }
+    return static_cast<int64_t>(*u);
+  };
+
+  auto check_enum_param_type = [](const sv::sema::GenerateContext* gctx, std::string_view name,
+                                  uint32_t expected_width, bool expected_signed) {
+    EXPECT_TRUE(gctx != nullptr);
+    if (gctx == nullptr) {
+      return;
+    }
+    const auto it = gctx->param_types.find(std::string(name));
+    EXPECT_TRUE(it != gctx->param_types.end());
+    if (it != gctx->param_types.end()) {
+      EXPECT_TRUE(it->second.kind == sv::syntax::BaseTypeKind::kEnum);
+      EXPECT_TRUE(it->second.width == expected_width);
+      EXPECT_TRUE(it->second.is_signed == expected_signed);
+    }
+  };
+
+  // 1. `typedef enum { S0, S1 } st_e;` inside `if (COND) begin : g_blk ... end` used in
+  //    `localparam`, `assign`, `always_comb`, and a generate-local function, with an untaken
+  //    branch that must not leak enum literals.
+  {
+    const std::string src = R"sv(
+module top_gen_typedef_enum #(parameter int COND = 1) (
+  input logic sel,
+  output logic [31:0] y_assign,
+  output logic [31:0] y_comb
+);
+  if (COND) begin : g_blk
+    typedef enum { S0, S1 } st_e;
+    function automatic st_e next_st(input st_e cur);
+      return (cur == S0) ? S1 : S0;
+    endfunction
+    localparam int LP_SUM = S0 + S1;
+    localparam st_e LP_VAL = S1;
+    localparam st_e LP_FN = next_st(S0);
+    assign y_assign = sel ? S1 : S0;
+    always_comb begin
+      if (sel) begin
+        y_comb = S1;
+      end else begin
+        y_comb = S0;
+      end
+    end
+  end else begin : g_untaken
+    typedef enum { S0 = 99, DEAD_ENUM = 42 } dead_e;
+  end
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "gen_typedef_enum.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags;
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_gen_typedef_enum";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value() && !elab->roots.empty()) {
+        const sv::sema::ElaboratedInstance& root = elab->roots[0];
+        // Generate-scoped enum literals must not leak into module scope.
+        EXPECT_TRUE(root.FindEnumConstant("S0") == nullptr);
+        EXPECT_TRUE(root.FindEnumConstant("S1") == nullptr);
+        EXPECT_TRUE(root.FindEnumConstant("DEAD_ENUM") == nullptr);
+        EXPECT_TRUE(root.FindParam("S0") == nullptr);
+
+        auto verify_gblk = [&](const sv::sema::GenerateContext* gctx) {
+          EXPECT_TRUE(gctx != nullptr);
+          if (gctx == nullptr) {
+            return;
+          }
+          EXPECT_TRUE(gctx->prefix == "g_blk");
+          EXPECT_TRUE(find_gen_param_i64(gctx, "S0") == std::optional<int64_t>{0});
+          EXPECT_TRUE(find_gen_param_i64(gctx, "S1") == std::optional<int64_t>{1});
+          EXPECT_TRUE(find_gen_param_i64(gctx, "LP_SUM") == std::optional<int64_t>{1});
+          EXPECT_TRUE(find_gen_param_i64(gctx, "LP_VAL") == std::optional<int64_t>{1});
+          EXPECT_TRUE(find_gen_param_i64(gctx, "LP_FN") == std::optional<int64_t>{1});
+          EXPECT_TRUE(!gctx->params.contains("DEAD_ENUM"));
+          check_enum_param_type(gctx, "S0", 32u, true);
+          check_enum_param_type(gctx, "S1", 32u, true);
+        };
+
+        EXPECT_TRUE(root.AssignGenCtxs().size() == 1u);
+        if (!root.AssignGenCtxs().empty()) {
+          verify_gblk(root.AssignGenCtxs()[0].get());
+        }
+        EXPECT_TRUE(root.ProcessGenCtxs().size() == 1u);
+        if (!root.ProcessGenCtxs().empty()) {
+          verify_gblk(root.ProcessGenCtxs()[0].get());
+        }
+        EXPECT_TRUE(root.SubprogramGenCtxs().size() == 1u);
+        if (!root.SubprogramGenCtxs().empty()) {
+          verify_gblk(root.SubprogramGenCtxs()[0].get());
+        }
+
+        sv::DiagnosticBag rtl_diags;
+        auto nl = sv::ir_rtl::LowerToNetlist(*elab, {}, &rtl_diags);
+        EXPECT_TRUE(nl.has_value());
+        EXPECT_TRUE(!rtl_diags.HasErrors());
+      }
+    }
+  }
+
+  // 2. `enum logic [1:0] { A = g + 1, B } v;` inside `for (genvar g = 0; g < 2; g++)` with
+  //    a `genvar`-dependent value and a nested `if` generate block.
+  {
+    const std::string src = R"sv(
+module top_gen_for_enum (
+  input logic [1:0] sel,
+  output logic [1:0] out_a [0:1],
+  output logic [1:0] out_inner
+);
+  for (genvar g = 0; g < 2; g++) begin : g_lane
+    enum logic [1:0] { A = g + 1, B } v;
+    enum logic [1:0] { K0 = 2'd1, K1 = 2'd2 } w;
+    localparam logic [1:0] LP_A = A;
+    localparam logic [1:0] LP_B = B;
+    assign v = sel[g] ? B : A;
+    assign w = sel[g] ? K1 : K0;
+    assign out_a[g] = v;
+    if (g == 1) begin : g_hi
+      typedef enum logic [1:0] { INNER = 2'd3 } inner_e;
+      localparam logic [1:0] LP_INHERITED_A = A;
+      localparam logic [1:0] LP_INHERITED_B = B;
+      localparam logic [1:0] LP_INNER = INNER;
+      assign out_inner = sel[1] ? INNER : A;
+    end else begin : g_lo
+      localparam logic [1:0] LP_LO_A = A;
+      localparam logic [1:0] LP_LO_K = K1;
+      logic [1:0] tmp_lo;
+      assign tmp_lo = A;
+    end
+  end
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "gen_for_enum.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags;
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_gen_for_enum";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value() && !elab->roots.empty()) {
+        const sv::sema::ElaboratedInstance& root = elab->roots[0];
+        EXPECT_TRUE(root.FindEnumConstant("A") == nullptr);
+        EXPECT_TRUE(root.FindEnumConstant("B") == nullptr);
+        EXPECT_TRUE(root.FindEnumConstant("INNER") == nullptr);
+
+        auto find_ctx_by_prefix = [&](std::string_view pfx) -> const sv::sema::GenerateContext* {
+          for (const auto& gctx : root.AssignGenCtxs()) {
+            if (gctx != nullptr && gctx->prefix == pfx) {
+              return gctx.get();
+            }
+          }
+          return nullptr;
+        };
+
+        const sv::sema::GenerateContext* lane0 = find_ctx_by_prefix("g_lane[0]");
+        const sv::sema::GenerateContext* lane1 = find_ctx_by_prefix("g_lane[1]");
+        const sv::sema::GenerateContext* lane0_lo = find_ctx_by_prefix("g_lane[0].g_lo");
+        const sv::sema::GenerateContext* lane1_hi = find_ctx_by_prefix("g_lane[1].g_hi");
+        EXPECT_TRUE(lane0 != nullptr);
+        EXPECT_TRUE(lane1 != nullptr);
+        EXPECT_TRUE(lane0_lo != nullptr);
+        EXPECT_TRUE(lane1_hi != nullptr);
+
+        if (lane0 != nullptr) {
+          EXPECT_TRUE(find_gen_param_i64(lane0, "A") == std::optional<int64_t>{1});
+          EXPECT_TRUE(find_gen_param_i64(lane0, "B") == std::optional<int64_t>{2});
+          EXPECT_TRUE(find_gen_param_i64(lane0, "K0") == std::optional<int64_t>{1});
+          EXPECT_TRUE(find_gen_param_i64(lane0, "K1") == std::optional<int64_t>{2});
+          EXPECT_TRUE(find_gen_param_i64(lane0, "LP_A") == std::optional<int64_t>{1});
+          EXPECT_TRUE(find_gen_param_i64(lane0, "LP_B") == std::optional<int64_t>{2});
+          EXPECT_TRUE(!lane0->params.contains("INNER"));
+          check_enum_param_type(lane0, "A", 2u, false);
+          check_enum_param_type(lane0, "B", 2u, false);
+        }
+        if (lane1 != nullptr) {
+          EXPECT_TRUE(find_gen_param_i64(lane1, "A") == std::optional<int64_t>{2});
+          EXPECT_TRUE(find_gen_param_i64(lane1, "B") == std::optional<int64_t>{3});
+          EXPECT_TRUE(find_gen_param_i64(lane1, "LP_A") == std::optional<int64_t>{2});
+          EXPECT_TRUE(find_gen_param_i64(lane1, "LP_B") == std::optional<int64_t>{3});
+          EXPECT_TRUE(!lane1->params.contains("INNER"));
+          check_enum_param_type(lane1, "A", 2u, false);
+          check_enum_param_type(lane1, "B", 2u, false);
+        }
+        if (lane0_lo != nullptr) {
+          EXPECT_TRUE(find_gen_param_i64(lane0_lo, "A") == std::optional<int64_t>{1});
+          EXPECT_TRUE(find_gen_param_i64(lane0_lo, "LP_LO_A") == std::optional<int64_t>{1});
+          EXPECT_TRUE(find_gen_param_i64(lane0_lo, "LP_LO_K") == std::optional<int64_t>{2});
+          EXPECT_TRUE(!lane0_lo->params.contains("INNER"));
+        }
+        if (lane1_hi != nullptr) {
+          EXPECT_TRUE(find_gen_param_i64(lane1_hi, "A") == std::optional<int64_t>{2});
+          EXPECT_TRUE(find_gen_param_i64(lane1_hi, "B") == std::optional<int64_t>{3});
+          EXPECT_TRUE(find_gen_param_i64(lane1_hi, "INNER") == std::optional<int64_t>{3});
+          EXPECT_TRUE(find_gen_param_i64(lane1_hi, "LP_INHERITED_A") == std::optional<int64_t>{2});
+          EXPECT_TRUE(find_gen_param_i64(lane1_hi, "LP_INHERITED_B") == std::optional<int64_t>{3});
+          EXPECT_TRUE(find_gen_param_i64(lane1_hi, "LP_INNER") == std::optional<int64_t>{3});
+          check_enum_param_type(lane1_hi, "INNER", 2u, false);
+        }
+
+        sv::DiagnosticBag rtl_diags;
+        auto nl = sv::ir_rtl::LowerToNetlist(*elab, {}, &rtl_diags);
+        EXPECT_TRUE(nl.has_value());
+        EXPECT_TRUE(!rtl_diags.HasErrors());
+      }
+    }
+  }
+
+  // 3. Sibling generate blocks declaring different values for the same enum literal name
+  //    (`S0 = 1` vs `S0 = 2`) without collision/leakage, including `bind` parameter overrides
+  //    and shadowing an outer module `localparam S0 = 99`.
+  {
+    const std::string src = R"sv(
+module bind_chk #(parameter int VAL = 0) ();
+endmodule
+
+module sub_tgt ();
+endmodule
+
+module top_gen_sibling_enums (
+  output logic [3:0] y_left,
+  output logic [3:0] y_right
+);
+  localparam int S0 = 99;
+  sub_tgt u_l ();
+  sub_tgt u_r ();
+
+  if (1) begin : g_left
+    typedef enum logic [3:0] { S0 = 4'd1, S1 = 4'd5 } st_e;
+    localparam logic [3:0] LP_S0 = S0;
+    assign y_left = S0;
+    bind u_l bind_chk #(.VAL(S0)) u_chk_l ();
+  end
+
+  if (1) begin : g_right
+    typedef enum logic [3:0] { S0 = 4'd2, S1 = 4'd6 } st_e;
+    localparam logic [3:0] LP_S0 = S0;
+    assign y_right = S0;
+    bind u_r bind_chk #(.VAL(S0)) u_chk_r ();
+  end
+
+  localparam int CHECK_OUTER_S0 = S0;
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "gen_sibling_enums.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags;
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_gen_sibling_enums";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value() && !elab->roots.empty()) {
+        const sv::sema::ElaboratedInstance& root = elab->roots[0];
+        EXPECT_TRUE(root.FindEnumConstant("S0") == nullptr);
+        EXPECT_TRUE(root.FindEnumConstant("S1") == nullptr);
+
+        auto inst_param_i64 = [](const sv::sema::ElaboratedInstance* inst,
+                                 std::string_view pname) -> std::optional<int64_t> {
+          if (inst == nullptr) {
+            return std::nullopt;
+          }
+          const auto* pv = inst->FindParam(std::string(pname));
+          if (pv == nullptr) {
+            return std::nullopt;
+          }
+          const auto* lv = std::get_if<sv::Logic4>(pv);
+          if (lv == nullptr) {
+            return std::nullopt;
+          }
+          const auto u = lv->Resize(64, lv->IsSigned()).ToU64();
+          return u.has_value() ? std::optional<int64_t>{static_cast<int64_t>(*u)} : std::nullopt;
+        };
+
+        EXPECT_TRUE(inst_param_i64(&root, "S0") == std::optional<int64_t>{99});
+        EXPECT_TRUE(inst_param_i64(&root, "CHECK_OUTER_S0") == std::optional<int64_t>{99});
+
+        const sv::sema::GenerateContext* left_ctx = nullptr;
+        const sv::sema::GenerateContext* right_ctx = nullptr;
+        for (const auto& gctx : root.AssignGenCtxs()) {
+          if (gctx != nullptr && gctx->prefix == "g_left") {
+            left_ctx = gctx.get();
+          } else if (gctx != nullptr && gctx->prefix == "g_right") {
+            right_ctx = gctx.get();
+          }
+        }
+        EXPECT_TRUE(left_ctx != nullptr);
+        EXPECT_TRUE(right_ctx != nullptr);
+        if (left_ctx != nullptr) {
+          EXPECT_TRUE(find_gen_param_i64(left_ctx, "S0") == std::optional<int64_t>{1});
+          EXPECT_TRUE(find_gen_param_i64(left_ctx, "S1") == std::optional<int64_t>{5});
+          EXPECT_TRUE(find_gen_param_i64(left_ctx, "LP_S0") == std::optional<int64_t>{1});
+          check_enum_param_type(left_ctx, "S0", 4u, false);
+        }
+        if (right_ctx != nullptr) {
+          EXPECT_TRUE(find_gen_param_i64(right_ctx, "S0") == std::optional<int64_t>{2});
+          EXPECT_TRUE(find_gen_param_i64(right_ctx, "S1") == std::optional<int64_t>{6});
+          EXPECT_TRUE(find_gen_param_i64(right_ctx, "LP_S0") == std::optional<int64_t>{2});
+          check_enum_param_type(right_ctx, "S0", 4u, false);
+        }
+
+        // Verify bound checker instances received distinct generate-scoped enum values.
+        const sv::sema::ElaboratedInstance* chk_l = nullptr;
+        const sv::sema::ElaboratedInstance* chk_r = nullptr;
+        std::vector<const sv::sema::ElaboratedInstance*> stack{&root};
+        while (!stack.empty()) {
+          const auto* cur = stack.back();
+          stack.pop_back();
+          if (cur->inst_name == "u_chk_l") {
+            chk_l = cur;
+          } else if (cur->inst_name == "u_chk_r") {
+            chk_r = cur;
+          }
+          for (const auto& c : cur->children) {
+            stack.push_back(&c);
+          }
+        }
+        EXPECT_TRUE(chk_l != nullptr);
+        EXPECT_TRUE(chk_r != nullptr);
+        EXPECT_TRUE(inst_param_i64(chk_l, "VAL") == std::optional<int64_t>{1});
+        EXPECT_TRUE(inst_param_i64(chk_r, "VAL") == std::optional<int64_t>{2});
+
+        sv::DiagnosticBag rtl_diags;
+        auto nl = sv::ir_rtl::LowerToNetlist(*elab, {}, &rtl_diags);
+        EXPECT_TRUE(nl.has_value());
+        EXPECT_TRUE(!rtl_diags.HasErrors());
+      }
+    }
+  }
+
+  // 4. Generate-local function must continue to shadow wildcard `import util_pkg::*;` per
+  //    IEEE 1800-2023 §26.3 both before and after its lexical declaration, while non-shadowed
+  //    package functions remain visible.
+  {
+    const std::string src = R"sv(
+package util_pkg;
+  function automatic int f();
+    return 1;
+  endfunction
+  function automatic int g();
+    return 7;
+  endfunction
+endpackage
+
+module top_gen_func_shadow_wildcard (
+  output logic [31:0] y
+);
+  if (1) begin : g_fn
+    import util_pkg::*;
+    localparam int Y = f();
+    localparam int Z = g();
+    function automatic int f();
+      return 2;
+    endfunction
+    localparam int Y_AFTER = f();
+    assign y = Y + Z + Y_AFTER;
+  end
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "gen_func_shadow_wildcard.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags;
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_gen_func_shadow_wildcard";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value() && !elab->roots.empty()) {
+        const sv::sema::ElaboratedInstance& root = elab->roots[0];
+        EXPECT_TRUE(root.AssignGenCtxs().size() == 1u);
+        if (!root.AssignGenCtxs().empty() && root.AssignGenCtxs()[0] != nullptr) {
+          const sv::sema::GenerateContext* gctx = root.AssignGenCtxs()[0].get();
+          EXPECT_TRUE(gctx->prefix == "g_fn");
+          EXPECT_TRUE(find_gen_param_i64(gctx, "Y") == std::optional<int64_t>{2});
+          EXPECT_TRUE(find_gen_param_i64(gctx, "Y_AFTER") == std::optional<int64_t>{2});
+          EXPECT_TRUE(find_gen_param_i64(gctx, "Z") == std::optional<int64_t>{7});
+        }
+        sv::DiagnosticBag rtl_diags;
+        auto nl = sv::ir_rtl::LowerToNetlist(*elab, {}, &rtl_diags);
+        EXPECT_TRUE(nl.has_value());
+        EXPECT_TRUE(!rtl_diags.HasErrors());
+      }
+    }
+  }
+
+  // 5. Nested generate `bind` must resolve innermost-wins across imports and untyped localparams:
+  //    inner `import p_inner::*;` (`P = 42`) shadows outer `localparam int P = 1`, and inner
+  //    untyped `localparam Q = 55` does not inherit outer `logic [3:0] Q`'s type.
+  {
+    const std::string src = R"sv(
+package p_inner;
+  localparam int P = 42;
+endpackage
+
+module bind_chk_nested #(parameter int VAL = 0) ();
+endmodule
+
+module sub_tgt_nested ();
+endmodule
+
+module top_gen_nested_bind_import;
+  sub_tgt_nested u_t ();
+  if (1) begin : g_outer
+    localparam int P = 1;
+    localparam logic [3:0] Q = 4'd3;
+    if (1) begin : g_inner
+      import p_inner::*;
+      localparam Q = 55;
+      bind u_t bind_chk_nested #(.VAL(P)) u_chk ();
+      bind u_t bind_chk_nested #(.VAL(Q)) u_chk_q ();
+    end
+  end
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "gen_nested_bind_import.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags;
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_gen_nested_bind_import";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value() && !elab->roots.empty()) {
+        const sv::sema::ElaboratedInstance& root = elab->roots[0];
+        auto inst_param_i64 = [](const sv::sema::ElaboratedInstance* inst,
+                                 std::string_view pname) -> std::optional<int64_t> {
+          if (inst == nullptr) {
+            return std::nullopt;
+          }
+          const auto* pv = inst->FindParam(std::string(pname));
+          if (pv == nullptr) {
+            return std::nullopt;
+          }
+          const auto* lv = std::get_if<sv::Logic4>(pv);
+          if (lv == nullptr) {
+            return std::nullopt;
+          }
+          const auto u = lv->Resize(64, lv->IsSigned()).ToU64();
+          return u.has_value() ? std::optional<int64_t>{static_cast<int64_t>(*u)} : std::nullopt;
+        };
+
+        const sv::sema::ElaboratedInstance* chk_p = nullptr;
+        const sv::sema::ElaboratedInstance* chk_q = nullptr;
+        std::vector<const sv::sema::ElaboratedInstance*> stack{&root};
+        while (!stack.empty()) {
+          const auto* cur = stack.back();
+          stack.pop_back();
+          if (cur->inst_name == "u_chk") {
+            chk_p = cur;
+          } else if (cur->inst_name == "u_chk_q") {
+            chk_q = cur;
+          }
+          for (const auto& c : cur->children) {
+            stack.push_back(&c);
+          }
+        }
+        EXPECT_TRUE(chk_p != nullptr);
+        EXPECT_TRUE(chk_q != nullptr);
+        EXPECT_TRUE(inst_param_i64(chk_p, "VAL") == std::optional<int64_t>{42});
+        EXPECT_TRUE(inst_param_i64(chk_q, "VAL") == std::optional<int64_t>{55});
+        for (const auto& ab : root.ActiveBinds()) {
+          EXPECT_TRUE(!ab.bind_param_types.contains("Q"));
+        }
+      }
+    }
+  }
+
+  // 6. Packed array of enum (`enum logic [1:0] { E0 = 2'd1, E1 = 2'd2 } [1:0] pa;`) and unpacked
+  //    array of enum (`enum logic [1:0] { U0 = 2'd1, U1 = 2'd2 } ua[2];`) inside a generate block
+  //    must bind scalar 2-bit enum literals in `GenerateContext` without leaking to module scope.
+  {
+    const std::string src = R"sv(
+module top_gen_array_enums (
+  input logic sel,
+  output logic [1:0] y_pa,
+  output logic [1:0] y_ua
+);
+  if (1) begin : g_arr
+    enum logic [1:0] { E0 = 2'd1, E1 = 2'd2 } [1:0] pa;
+    enum logic [1:0] { U0 = 2'd1, U1 = 2'd2 } ua[2];
+    localparam logic [1:0] LP_E0 = E0;
+    localparam logic [1:0] LP_E1 = E1;
+    localparam logic [1:0] LP_U0 = U0;
+    localparam logic [1:0] LP_U1 = U1;
+    assign pa[0] = sel ? E1 : E0;
+    assign pa[1] = E0;
+    assign ua[0] = sel ? U1 : U0;
+    assign ua[1] = U0;
+    assign y_pa = pa[0];
+    assign y_ua = ua[0];
+  end
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "gen_array_enums.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags;
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_gen_array_enums";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value() && !elab->roots.empty()) {
+        const sv::sema::ElaboratedInstance& root = elab->roots[0];
+        EXPECT_TRUE(root.FindEnumConstant("E0") == nullptr);
+        EXPECT_TRUE(root.FindEnumConstant("E1") == nullptr);
+        EXPECT_TRUE(root.FindEnumConstant("U0") == nullptr);
+        EXPECT_TRUE(root.FindEnumConstant("U1") == nullptr);
+
+        const sv::sema::GenerateContext* gctx = nullptr;
+        for (const auto& ctx : root.AssignGenCtxs()) {
+          if (ctx != nullptr && ctx->prefix == "g_arr") {
+            gctx = ctx.get();
+            break;
+          }
+        }
+        EXPECT_TRUE(gctx != nullptr);
+        if (gctx != nullptr) {
+          EXPECT_TRUE(find_gen_param_i64(gctx, "E0") == std::optional<int64_t>{1});
+          EXPECT_TRUE(find_gen_param_i64(gctx, "E1") == std::optional<int64_t>{2});
+          EXPECT_TRUE(find_gen_param_i64(gctx, "U0") == std::optional<int64_t>{1});
+          EXPECT_TRUE(find_gen_param_i64(gctx, "U1") == std::optional<int64_t>{2});
+          EXPECT_TRUE(find_gen_param_i64(gctx, "LP_E0") == std::optional<int64_t>{1});
+          EXPECT_TRUE(find_gen_param_i64(gctx, "LP_E1") == std::optional<int64_t>{2});
+          EXPECT_TRUE(find_gen_param_i64(gctx, "LP_U0") == std::optional<int64_t>{1});
+          EXPECT_TRUE(find_gen_param_i64(gctx, "LP_U1") == std::optional<int64_t>{2});
+          check_enum_param_type(gctx, "E0", 2u, false);
+          check_enum_param_type(gctx, "E1", 2u, false);
+          check_enum_param_type(gctx, "U0", 2u, false);
+          check_enum_param_type(gctx, "U1", 2u, false);
+          if (const auto it = gctx->param_types.find("E0"); it != gctx->param_types.end()) {
+            EXPECT_TRUE(it->second.packed_dims.empty());
+            EXPECT_TRUE(it->second.unpacked_dims.empty());
+          }
+          if (const auto it = gctx->param_types.find("U0"); it != gctx->param_types.end()) {
+            EXPECT_TRUE(it->second.unpacked_dims.empty());
+          }
+        }
+
+        bool found_pa = false;
+        bool found_ua = false;
+        for (const auto& s : root.Signals()) {
+          if (s.name == "g_arr.pa") {
+            found_pa = true;
+            EXPECT_TRUE(s.type.width == 4u);
+            EXPECT_TRUE(s.unpacked_dims.empty());
+          } else if (s.name == "g_arr.ua") {
+            found_ua = true;
+            EXPECT_TRUE(s.type.width == 2u);
+            EXPECT_TRUE(s.unpacked_dims.size() == 1u);
+          }
+        }
+        EXPECT_TRUE(found_pa);
+        EXPECT_TRUE(found_ua);
+
+        sv::DiagnosticBag rtl_diags;
+        auto nl = sv::ir_rtl::LowerToNetlist(*elab, {}, &rtl_diags);
+        EXPECT_TRUE(nl.has_value());
+        EXPECT_TRUE(!rtl_diags.HasErrors());
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3370,6 +3978,7 @@ int main() {
   TestPkgEnumVarImportAndMethods();
   TestLegacyCompatRelaxations();
   TestConstFuncBudgetDepthAndWidthWraparound();
+  TestGenerateScopedEnums();
   if (g_failures != 0) {
     std::fprintf(stderr, "hardening_regression_test: %d failure(s)\n", g_failures);
     return 1;
