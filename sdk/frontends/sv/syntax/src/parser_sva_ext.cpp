@@ -36,9 +36,9 @@ namespace sv::syntax::detail {
 
 namespace {
 
-bool IsSvaPropStartKw(const Token& t) noexcept {
+bool IsSvaPropOnlyStartKw(const Token& t) noexcept {
   if (t.Is(TokenKind::kKwAlways) || t.Is(TokenKind::kKwNot) || t.Is(TokenKind::kKwIf) ||
-      t.Is(TokenKind::kKwDisable) || t.Is(TokenKind::kAt)) {
+      t.Is(TokenKind::kKwDisable)) {
     return true;
   }
   if (!t.Is(TokenKind::kIdent)) {
@@ -50,12 +50,32 @@ bool IsSvaPropStartKw(const Token& t) noexcept {
          t.text == "strong" || t.text == "weak";
 }
 
+bool IsSvaPropStartKw(const Token& t) noexcept {
+  return t.Is(TokenKind::kAt) || IsSvaPropOnlyStartKw(t);
+}
+
 bool IsSvaUntilKw(const Token& t) noexcept {
   if (!t.Is(TokenKind::kIdent)) {
     return false;
   }
   return t.text == "until" || t.text == "s_until" || t.text == "until_with" ||
          t.text == "s_until_with";
+}
+
+SvaPropExpr::Kind SvaUntilOrImpliesKind(std::string_view kw) noexcept {
+  if (kw == "s_until") {
+    return SvaPropExpr::Kind::kSUntil;
+  }
+  if (kw == "until_with") {
+    return SvaPropExpr::Kind::kUntilWith;
+  }
+  if (kw == "s_until_with") {
+    return SvaPropExpr::Kind::kSUntilWith;
+  }
+  if (kw == "implies") {
+    return SvaPropExpr::Kind::kImplies;
+  }
+  return SvaPropExpr::Kind::kUntil;
 }
 
 bool IsExprContinuationAfterParen(const Token& t, const Token& next) noexcept {
@@ -83,6 +103,33 @@ std::optional<uint32_t> TryExtractSvaLiteralU32(const Expr* e) noexcept {
     }
   }
   return std::nullopt;
+}
+
+bool IsBareSequenceProp(const SvaPropExpr& p) noexcept {
+  return p.kind == SvaPropExpr::Kind::kSequence && !p.is_strong && !p.has_explicit_strength &&
+         p.seq != nullptr;
+}
+
+SvaPropExprPtr MakePropAndOrFold(SvaPropExprPtr lhs, SvaPropExprPtr rhs, SvaPropExpr::Kind pkind,
+                                 SvaSeqExpr::Kind skind, SourceLoc loc) {
+  if (IsBareSequenceProp(*lhs) && IsBareSequenceProp(*rhs)) {
+    auto seq = std::make_unique<SvaSeqExpr>();
+    seq->kind = skind;
+    seq->lhs = std::move(lhs->seq);
+    seq->rhs = std::move(rhs->seq);
+    seq->loc = loc;
+    auto p = std::make_unique<SvaPropExpr>();
+    p->kind = SvaPropExpr::Kind::kSequence;
+    p->seq = std::move(seq);
+    p->loc = loc;
+    return p;
+  }
+  auto p = std::make_unique<SvaPropExpr>();
+  p->kind = pkind;
+  p->lhs = std::move(lhs);
+  p->rhs = std::move(rhs);
+  p->loc = loc;
+  return p;
 }
 
 }  // namespace
@@ -200,13 +247,21 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqExpr() {
 
 Result<SvaSeqExprPtr> Parser::ParseSvaSeqOr() {
   SV_ASSIGN_OR_RETURN(SvaSeqExprPtr lhs, ParseSvaSeqAnd());
-  while (Match(TokenKind::kKwOr)) {
-    const SourceLoc loc = tokens_[pos_ - 1].loc;
-    SV_ASSIGN_OR_RETURN(SvaSeqExprPtr rhs, ParseSvaSeqAnd());
+  while (Check(TokenKind::kKwOr)) {
+    SpeculativeCheckpoint cp(*this);
+    const SourceLoc loc = Advance().loc;
+    if (IsSvaPropOnlyStartKw(Peek())) {
+      break;
+    }
+    auto rhs = ParseSvaSeqAnd();
+    if (!rhs.has_value() || Check(TokenKind::kKwAnd)) {
+      break;
+    }
+    cp.Commit();
     auto node = std::make_unique<SvaSeqExpr>();
     node->kind = SvaSeqExpr::Kind::kOr;
     node->lhs = std::move(lhs);
-    node->rhs = std::move(rhs);
+    node->rhs = std::move(*rhs);
     node->loc = loc;
     lhs = std::move(node);
   }
@@ -215,13 +270,21 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqOr() {
 
 Result<SvaSeqExprPtr> Parser::ParseSvaSeqAnd() {
   SV_ASSIGN_OR_RETURN(SvaSeqExprPtr lhs, ParseSvaSeqIntersect());
-  while (Match(TokenKind::kKwAnd)) {
-    const SourceLoc loc = tokens_[pos_ - 1].loc;
-    SV_ASSIGN_OR_RETURN(SvaSeqExprPtr rhs, ParseSvaSeqIntersect());
+  while (Check(TokenKind::kKwAnd)) {
+    SpeculativeCheckpoint cp(*this);
+    const SourceLoc loc = Advance().loc;
+    if (IsSvaPropOnlyStartKw(Peek())) {
+      break;
+    }
+    auto rhs = ParseSvaSeqIntersect();
+    if (!rhs.has_value()) {
+      break;
+    }
+    cp.Commit();
     auto node = std::make_unique<SvaSeqExpr>();
     node->kind = SvaSeqExpr::Kind::kAnd;
     node->lhs = std::move(lhs);
-    node->rhs = std::move(rhs);
+    node->rhs = std::move(*rhs);
     node->loc = loc;
     lhs = std::move(node);
   }
@@ -431,31 +494,22 @@ Result<SvaSeqExprPtr> Parser::FinishSvaSeqFromAtom(SvaSeqExprPtr atom) {
     node->loc = loc;
     lhs = std::move(node);
   }
-  while (Match(TokenKind::kKwAnd)) {
-    const SourceLoc loc = tokens_[pos_ - 1].loc;
-    SV_ASSIGN_OR_RETURN(SvaSeqExprPtr rhs, ParseSvaSeqIntersect());
-    auto node = std::make_unique<SvaSeqExpr>();
-    node->kind = SvaSeqExpr::Kind::kAnd;
-    node->lhs = std::move(lhs);
-    node->rhs = std::move(rhs);
-    node->loc = loc;
-    lhs = std::move(node);
-  }
-  while (Match(TokenKind::kKwOr)) {
-    const SourceLoc loc = tokens_[pos_ - 1].loc;
-    SV_ASSIGN_OR_RETURN(SvaSeqExprPtr rhs, ParseSvaSeqAnd());
-    auto node = std::make_unique<SvaSeqExpr>();
-    node->kind = SvaSeqExpr::Kind::kOr;
-    node->lhs = std::move(lhs);
-    node->rhs = std::move(rhs);
-    node->loc = loc;
-    lhs = std::move(node);
-  }
+  // Stop at `intersect`: property-context callers let `ParseSvaPropAnd()` / `ParseSvaPropOr()`
+  // own `and`/`or` at IEEE 1800-2023 Table 16-1 precedence and fold bare sequences back.
   return lhs;
 }
 
 Result<SvaSeqExprPtr> Parser::ParseSvaSeqAtom() {
   const SourceLoc loc = Peek().loc;
+  // Guard against misparsing contextual-ident SVA property operators (`s_eventually`, `strong`,
+  // `weak`, `nexttime`, `s_nexttime`, `eventually`, `s_always`, `accept_on`, etc.) as ordinary
+  // identifiers or `CallExpr`s inside sequence expressions.
+  if (IsSvaPropOnlyStartKw(Peek())) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kCompile,
+        sv::Format("property operator '{}' cannot appear as a sequence expression", Peek().text),
+        loc));
+  }
   if (Match(TokenKind::kAt)) {
     // IEEE 1800-2023 §16.13 multi-clock sequence expression `@(event) seq`.
     SV_ASSIGN_OR_RETURN(EventControl ev, ParseEventControl());
@@ -468,6 +522,17 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqAtom() {
     return clk_node;
   }
   if (Check(TokenKind::kLParen)) {
+    size_t lp = 1;
+    while (pos_ + lp < tokens_.size() && Peek(lp).Is(TokenKind::kLParen)) {
+      ++lp;
+    }
+    if (IsSvaPropOnlyStartKw(Peek(lp))) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kCompile,
+                      sv::Format("property operator '{}' cannot appear as a sequence expression",
+                                 Peek(lp).text),
+                      Peek(lp).loc));
+    }
     SpeculativeCheckpoint cp(*this);
     Advance();  // '('
     auto inner_res = ParseSvaSeqExpr();
@@ -576,7 +641,14 @@ Result<SvaSeqExprPtr> Parser::ParseSvaSeqAtom() {
   return node;
 }
 
-Result<SvaPropExprPtr> Parser::ParseSvaPropExpr() {
+bool Parser::IsSvaLowPrecPrefixStart() const noexcept {
+  return Check(TokenKind::kAt) || Check(TokenKind::kKwAlways) || Check(TokenKind::kKwIf) ||
+         CheckIdentKw("accept_on") || CheckIdentKw("reject_on") || CheckIdentKw("sync_accept_on") ||
+         CheckIdentKw("sync_reject_on") || CheckIdentKw("s_always") ||
+         CheckIdentKw("s_eventually") || CheckIdentKw("eventually");
+}
+
+Result<SvaPropExprPtr> Parser::ParseSvaLowPrecPrefixProp() {
   const SourceLoc loc = Peek().loc;
 
   if (Match(TokenKind::kAt)) {
@@ -639,22 +711,6 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropExpr() {
     return p;
   }
 
-  if (CheckIdentKw("nexttime") || CheckIdentKw("s_nexttime")) {
-    const bool is_strong = (Advance().text == "s_nexttime");
-    auto p = std::make_unique<SvaPropExpr>();
-    p->kind = is_strong ? SvaPropExpr::Kind::kSNexttime : SvaPropExpr::Kind::kNexttime;
-    p->is_strong = is_strong;
-    p->loc = loc;
-    if (Match(TokenKind::kLBracket)) {
-      p->has_range = true;
-      SV_RETURN_IF_ERROR(
-          ParseSvaRangeBounds(p->range_min, p->range_max, p->range_min_expr, p->range_max_expr));
-      SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
-    }
-    SV_ASSIGN_OR_RETURN(p->lhs, ParseSvaPropExpr());
-    return p;
-  }
-
   if (CheckIdentKw("s_eventually") || CheckIdentKw("eventually")) {
     const bool is_strong = (Advance().text == "s_eventually");
     auto p = std::make_unique<SvaPropExpr>();
@@ -671,37 +727,60 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropExpr() {
     return p;
   }
 
-  if (Match(TokenKind::kKwIf)) {
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
-    SV_ASSIGN_OR_RETURN(ExprPtr cond, ParseExpr());
-    SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
-    SV_ASSIGN_OR_RETURN(SvaPropExprPtr then_p, ParseSvaPropExpr());
-    SvaPropExprPtr else_p;
-    if (Match(TokenKind::kKwElse)) {
-      SV_ASSIGN_OR_RETURN(else_p, ParseSvaPropExpr());
-    }
-    auto p = std::make_unique<SvaPropExpr>();
-    p->kind = SvaPropExpr::Kind::kIfElse;
-    p->cond = std::move(cond);
-    p->lhs = std::move(then_p);
-    p->rhs = std::move(else_p);
-    p->loc = loc;
-    return p;
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kKwIf, "'if'"));
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+  SV_ASSIGN_OR_RETURN(ExprPtr cond, ParseExpr());
+  SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  SV_ASSIGN_OR_RETURN(SvaPropExprPtr then_p, ParseSvaPropExpr());
+  SvaPropExprPtr else_p;
+  if (Match(TokenKind::kKwElse)) {
+    SV_ASSIGN_OR_RETURN(else_p, ParseSvaPropExpr());
   }
-
-  return ParseSvaPropImplies();
+  auto p = std::make_unique<SvaPropExpr>();
+  p->kind = SvaPropExpr::Kind::kIfElse;
+  p->cond = std::move(cond);
+  p->lhs = std::move(then_p);
+  p->rhs = std::move(else_p);
+  p->loc = loc;
+  return p;
 }
 
-Result<SvaPropExprPtr> Parser::ParseSvaPropImplies() {
+// IEEE 1800-2023 Table 16-1 property operator precedence (lowest -> highest):
+//   1. Prefix low-precedence forms: `@`, `accept_on`/`reject_on`/`sync_*`, `always`/`s_always`,
+//      `eventually`/`s_eventually`, `if-else`
+//   2. Implication / followed-by (right-assoc): `|->`, `|=>`, `#-#`, `#=#`
+//   3. Until / implies (right-assoc): `until`, `s_until`, `until_with`, `s_until_with`, `implies`
+//   4. Equivalence (right-assoc): `iff`
+//   5. Disjunction (left-assoc): `or`
+//   6. Conjunction (left-assoc): `and`
+//   7. Prefix high-precedence unary: `not`, `nexttime`, `s_nexttime`
+//   8. Primary: `strong(seq)`, `weak(seq)`, `(prop)`, or `sequence_expr`
+Result<SvaPropExprPtr> Parser::ParseSvaPropExpr() {
+  if (IsSvaLowPrecPrefixStart()) {
+    return ParseSvaLowPrecPrefixProp();
+  }
+  return ParseSvaPropImpl();
+}
+
+Result<SvaPropExprPtr> Parser::ParseSvaPropImpl() {
+  SV_ASSIGN_OR_RETURN(SvaPropExprPtr lhs, ParseSvaPropUntilImplies());
+  if (IsBareSequenceProp(*lhs) &&
+      (Check(TokenKind::kPipeArrow) || Check(TokenKind::kPipeEqArrow) || IsSvaFollowedBy())) {
+    return FinishSvaPropImpl(std::move(lhs->seq), lhs->loc);
+  }
+  return lhs;
+}
+
+Result<SvaPropExprPtr> Parser::ParseSvaPropUntilImplies() {
   SV_ASSIGN_OR_RETURN(SvaPropExprPtr lhs, ParseSvaPropIff());
-  if (CheckIdentKw("implies")) {
-    const SourceLoc loc = Advance().loc;
-    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropExpr());
+  if (IsSvaUntilKw(Peek()) || CheckIdentKw("implies")) {
+    const Token op_tok = Advance();
+    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropUntilImplies());
     auto p = std::make_unique<SvaPropExpr>();
-    p->kind = SvaPropExpr::Kind::kImplies;
+    p->kind = SvaUntilOrImpliesKind(op_tok.text);
     p->lhs = std::move(lhs);
     p->rhs = std::move(rhs);
-    p->loc = loc;
+    p->loc = op_tok.loc;
     return p;
   }
   return lhs;
@@ -709,15 +788,15 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropImplies() {
 
 Result<SvaPropExprPtr> Parser::ParseSvaPropIff() {
   SV_ASSIGN_OR_RETURN(SvaPropExprPtr lhs, ParseSvaPropOr());
-  while (Match(TokenKind::kKwIff)) {
+  if (Match(TokenKind::kKwIff)) {
     const SourceLoc loc = tokens_[pos_ - 1].loc;
-    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropOr());
+    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropIff());
     auto p = std::make_unique<SvaPropExpr>();
     p->kind = SvaPropExpr::Kind::kIff;
     p->lhs = std::move(lhs);
     p->rhs = std::move(rhs);
     p->loc = loc;
-    lhs = std::move(p);
+    return p;
   }
   return lhs;
 }
@@ -727,36 +806,28 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropOr() {
   while (Match(TokenKind::kKwOr)) {
     const SourceLoc loc = tokens_[pos_ - 1].loc;
     SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropAnd());
-    auto p = std::make_unique<SvaPropExpr>();
-    p->kind = SvaPropExpr::Kind::kOr;
-    p->lhs = std::move(lhs);
-    p->rhs = std::move(rhs);
-    p->loc = loc;
-    lhs = std::move(p);
+    lhs = MakePropAndOrFold(std::move(lhs), std::move(rhs), SvaPropExpr::Kind::kOr,
+                            SvaSeqExpr::Kind::kOr, loc);
   }
   return lhs;
 }
 
 Result<SvaPropExprPtr> Parser::ParseSvaPropAnd() {
-  SV_ASSIGN_OR_RETURN(SvaPropExprPtr lhs, ParseSvaPropImpl());
+  SV_ASSIGN_OR_RETURN(SvaPropExprPtr lhs, ParseSvaPropUnary());
   while (Match(TokenKind::kKwAnd)) {
     const SourceLoc loc = tokens_[pos_ - 1].loc;
-    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropImpl());
-    auto p = std::make_unique<SvaPropExpr>();
-    p->kind = SvaPropExpr::Kind::kAnd;
-    p->lhs = std::move(lhs);
-    p->rhs = std::move(rhs);
-    p->loc = loc;
-    lhs = std::move(p);
+    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropUnary());
+    lhs = MakePropAndOrFold(std::move(lhs), std::move(rhs), SvaPropExpr::Kind::kAnd,
+                            SvaSeqExpr::Kind::kAnd, loc);
   }
   return lhs;
 }
 
-Result<SvaPropExprPtr> Parser::ParseSvaPropImpl() {
+Result<SvaPropExprPtr> Parser::ParseSvaPropUnary() {
   const SourceLoc loc = Peek().loc;
 
   if (Match(TokenKind::kKwNot)) {
-    SV_ASSIGN_OR_RETURN(SvaPropExprPtr sub, ParseSvaPropImpl());
+    SV_ASSIGN_OR_RETURN(SvaPropExprPtr sub, ParseSvaPropUnary());
     auto p = std::make_unique<SvaPropExpr>();
     p->kind = SvaPropExpr::Kind::kNot;
     p->lhs = std::move(sub);
@@ -776,9 +847,21 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropImpl() {
           ParseSvaRangeBounds(p->range_min, p->range_max, p->range_min_expr, p->range_max_expr));
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
     }
-    SV_ASSIGN_OR_RETURN(p->lhs, ParseSvaPropImpl());
+    SV_ASSIGN_OR_RETURN(p->lhs, ParseSvaPropUnary());
     return p;
   }
+
+  // Allow low-precedence prefix property forms on the RHS of higher-precedence binary/unary
+  // operators (e.g., `a and always b`, `a and s_eventually b`, `a until always b`).
+  if (IsSvaLowPrecPrefixStart()) {
+    return ParseSvaLowPrecPrefixProp();
+  }
+
+  return ParseSvaPropPrimary();
+}
+
+Result<SvaPropExprPtr> Parser::ParseSvaPropPrimary() {
+  const SourceLoc loc = Peek().loc;
 
   if (CheckIdentKw("strong") || CheckIdentKw("weak")) {
     const bool is_strong = (Advance().text == "strong");
@@ -788,12 +871,14 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropImpl() {
     auto p = std::make_unique<SvaPropExpr>();
     p->kind = SvaPropExpr::Kind::kSequence;
     p->is_strong = is_strong;
+    p->has_explicit_strength = true;
     p->seq = std::move(s);
     p->loc = loc;
     return p;
   }
 
-  // Handle parenthesized property expression `(always p)`, `(req |-> ack)`, `(a s_until b)`, etc.
+  // Handle parenthesized property expression `(always p)`, `((a |-> b))`,
+  // `((a |-> b) and (c |-> d))`, `((a) and (c |-> d))`, `(a and s_eventually b)`, etc.
   if (Check(TokenKind::kLParen)) {
     size_t lp = 1;
     while (pos_ + lp < tokens_.size() && Peek(lp).Is(TokenKind::kLParen)) {
@@ -803,30 +888,21 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropImpl() {
       Advance();  // '('
       SV_ASSIGN_OR_RETURN(SvaPropExprPtr inner, ParseSvaPropExpr());
       SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
-      // Allow trailing `until` / `s_until` / `until_with` / `s_until_with` on parenthesized prop.
-      if (IsSvaUntilKw(Peek())) {
-        const std::string ukw = Advance().text;
-        SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropExpr());
-        auto up = std::make_unique<SvaPropExpr>();
-        if (ukw == "s_until") {
-          up->kind = SvaPropExpr::Kind::kSUntil;
-        } else if (ukw == "until_with") {
-          up->kind = SvaPropExpr::Kind::kUntilWith;
-        } else if (ukw == "s_until_with") {
-          up->kind = SvaPropExpr::Kind::kSUntilWith;
-        } else {
-          up->kind = SvaPropExpr::Kind::kUntil;
-        }
-        up->lhs = std::move(inner);
-        up->rhs = std::move(rhs);
-        up->loc = loc;
-        return up;
-      }
       return inner;
     }
 
     // Speculatively parse the inner sequence once and reuse `try_seq` directly without rolling
     // back and re-parsing (avoids exponential re-parse on nested parenthesized SVA expressions).
+    std::optional<Error> best_err;
+    size_t best_err_pos = 0;
+    auto record_err = [&](Error err, size_t err_pos) {
+      if (!best_err.has_value() || err_pos > best_err_pos) {
+        best_err = std::move(err);
+        best_err_pos = err_pos;
+      }
+    };
+
+    bool fallthrough_to_seq = false;
     {
       SpeculativeCheckpoint cp(*this);
       Advance();  // '('
@@ -835,30 +911,13 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropImpl() {
       if (try_seq.has_value()) {
         const bool is_paren_prop = Check(TokenKind::kPipeArrow) || Check(TokenKind::kPipeEqArrow) ||
                                    IsSvaFollowedBy() || IsSvaUntilKw(Peek()) ||
-                                   CheckIdentKw("implies") || Check(TokenKind::kKwIff);
+                                   CheckIdentKw("implies") || Check(TokenKind::kKwIff) ||
+                                   Check(TokenKind::kKwAnd) || Check(TokenKind::kKwOr);
         if (is_paren_prop) {
           cp.Commit();
           SV_ASSIGN_OR_RETURN(SvaPropExprPtr inner,
                               FinishSvaPropFromSeq(std::move(*try_seq), inner_loc));
           SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
-          if (IsSvaUntilKw(Peek())) {
-            const std::string ukw = Advance().text;
-            SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropExpr());
-            auto up = std::make_unique<SvaPropExpr>();
-            if (ukw == "s_until") {
-              up->kind = SvaPropExpr::Kind::kSUntil;
-            } else if (ukw == "until_with") {
-              up->kind = SvaPropExpr::Kind::kUntilWith;
-            } else if (ukw == "s_until_with") {
-              up->kind = SvaPropExpr::Kind::kSUntilWith;
-            } else {
-              up->kind = SvaPropExpr::Kind::kUntil;
-            }
-            up->lhs = std::move(inner);
-            up->rhs = std::move(rhs);
-            up->loc = loc;
-            return up;
-          }
           return inner;
         }
         if (Check(TokenKind::kRParen)) {
@@ -867,16 +926,56 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropImpl() {
             Advance();  // ')'
             cp.Commit();
             SV_ASSIGN_OR_RETURN(SvaSeqExprPtr seq, FinishSvaSeqFromAtom(std::move(*try_seq)));
-            return FinishSvaPropImpl(std::move(seq), loc);
+            auto p = std::make_unique<SvaPropExpr>();
+            p->kind = SvaPropExpr::Kind::kSequence;
+            p->seq = std::move(seq);
+            p->loc = loc;
+            return p;
           }
+          // Boolean expression continues after `)` (e.g. `(a) && b`).
+          fallthrough_to_seq = true;
+        } else if (Check(TokenKind::kComma)) {
+          // Sequence local-variable match item `(seq, v = expr)`.
+          fallthrough_to_seq = true;
+        } else {
+          record_err(Error::Make(ErrorCode::kCompile,
+                                 sv::Format("expected ')', got '{}'", Peek().text), Peek().loc),
+                     pos_);
         }
+      } else {
+        record_err(std::move(try_seq).error(), pos_);
+      }
+    }
+
+    // Fall back to parsing a general parenthesized property expression when the speculative
+    // sequence parse failed or did not reach `)` (e.g. `((a |-> b))`, `((a |-> b) and (c |-> d))`).
+    if (!fallthrough_to_seq) {
+      SpeculativeCheckpoint prop_cp(*this);
+      Advance();  // '('
+      auto inner_prop = ParseSvaPropExpr();
+      if (inner_prop.has_value()) {
+        auto rp = Expect(TokenKind::kRParen, "')'");
+        if (rp.has_value()) {
+          prop_cp.Commit();
+          return inner_prop;
+        }
+        record_err(std::move(rp).error(), pos_);
+      } else {
+        record_err(std::move(inner_prop).error(), pos_);
+      }
+      prop_cp.Rollback();
+      if (best_err.has_value()) {
+        return std::unexpected(std::move(*best_err));
       }
     }
   }
 
-  // Otherwise parse a sequence expression, then check for `|->`, `|=>`, or `until*`.
-  SV_ASSIGN_OR_RETURN(SvaSeqExprPtr seq, ParseSvaSeqExpr());
-  return FinishSvaPropImpl(std::move(seq), loc);
+  SV_ASSIGN_OR_RETURN(SvaSeqExprPtr seq, ParseSvaSeqIntersect());
+  auto p = std::make_unique<SvaPropExpr>();
+  p->kind = SvaPropExpr::Kind::kSequence;
+  p->seq = std::move(seq);
+  p->loc = loc;
+  return p;
 }
 
 Result<SvaPropExprPtr> Parser::FinishSvaPropImpl(SvaSeqExprPtr seq, SourceLoc loc) {
@@ -920,54 +1019,30 @@ Result<SvaPropExprPtr> Parser::FinishSvaPropImpl(SvaSeqExprPtr seq, SourceLoc lo
   base->kind = SvaPropExpr::Kind::kSequence;
   base->seq = std::move(seq);
   base->loc = loc;
-
-  if (IsSvaUntilKw(Peek())) {
-    const std::string ukw = Advance().text;
-    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropExpr());
-    auto up = std::make_unique<SvaPropExpr>();
-    if (ukw == "s_until") {
-      up->kind = SvaPropExpr::Kind::kSUntil;
-    } else if (ukw == "until_with") {
-      up->kind = SvaPropExpr::Kind::kUntilWith;
-    } else if (ukw == "s_until_with") {
-      up->kind = SvaPropExpr::Kind::kSUntilWith;
-    } else {
-      up->kind = SvaPropExpr::Kind::kUntil;
-    }
-    up->lhs = std::move(base);
-    up->rhs = std::move(rhs);
-    up->loc = loc;
-    return up;
-  }
-
   return base;
 }
 
 Result<SvaPropExprPtr> Parser::FinishSvaPropFromSeq(SvaSeqExprPtr seq, SourceLoc loc) {
-  SV_ASSIGN_OR_RETURN(SvaPropExprPtr lhs, FinishSvaPropImpl(std::move(seq), loc));
+  auto lhs = std::make_unique<SvaPropExpr>();
+  lhs->kind = SvaPropExpr::Kind::kSequence;
+  lhs->seq = std::move(seq);
+  lhs->loc = loc;
+
   while (Match(TokenKind::kKwAnd)) {
     const SourceLoc op_loc = tokens_[pos_ - 1].loc;
-    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropImpl());
-    auto p = std::make_unique<SvaPropExpr>();
-    p->kind = SvaPropExpr::Kind::kAnd;
-    p->lhs = std::move(lhs);
-    p->rhs = std::move(rhs);
-    p->loc = op_loc;
-    lhs = std::move(p);
+    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropUnary());
+    lhs = MakePropAndOrFold(std::move(lhs), std::move(rhs), SvaPropExpr::Kind::kAnd,
+                            SvaSeqExpr::Kind::kAnd, op_loc);
   }
   while (Match(TokenKind::kKwOr)) {
     const SourceLoc op_loc = tokens_[pos_ - 1].loc;
     SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropAnd());
-    auto p = std::make_unique<SvaPropExpr>();
-    p->kind = SvaPropExpr::Kind::kOr;
-    p->lhs = std::move(lhs);
-    p->rhs = std::move(rhs);
-    p->loc = op_loc;
-    lhs = std::move(p);
+    lhs = MakePropAndOrFold(std::move(lhs), std::move(rhs), SvaPropExpr::Kind::kOr,
+                            SvaSeqExpr::Kind::kOr, op_loc);
   }
-  while (Match(TokenKind::kKwIff)) {
+  if (Match(TokenKind::kKwIff)) {
     const SourceLoc op_loc = tokens_[pos_ - 1].loc;
-    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropOr());
+    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropIff());
     auto p = std::make_unique<SvaPropExpr>();
     p->kind = SvaPropExpr::Kind::kIff;
     p->lhs = std::move(lhs);
@@ -975,15 +1050,19 @@ Result<SvaPropExprPtr> Parser::FinishSvaPropFromSeq(SvaSeqExprPtr seq, SourceLoc
     p->loc = op_loc;
     lhs = std::move(p);
   }
-  if (CheckIdentKw("implies")) {
-    const SourceLoc op_loc = Advance().loc;
-    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropExpr());
+  if (IsSvaUntilKw(Peek()) || CheckIdentKw("implies")) {
+    const Token op_tok = Advance();
+    SV_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropUntilImplies());
     auto p = std::make_unique<SvaPropExpr>();
-    p->kind = SvaPropExpr::Kind::kImplies;
+    p->kind = SvaUntilOrImpliesKind(op_tok.text);
     p->lhs = std::move(lhs);
     p->rhs = std::move(rhs);
-    p->loc = op_loc;
-    return p;
+    p->loc = op_tok.loc;
+    lhs = std::move(p);
+  }
+  if (IsBareSequenceProp(*lhs) &&
+      (Check(TokenKind::kPipeArrow) || Check(TokenKind::kPipeEqArrow) || IsSvaFollowedBy())) {
+    return FinishSvaPropImpl(std::move(lhs->seq), lhs->loc);
   }
   return lhs;
 }

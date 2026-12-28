@@ -139,8 +139,11 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
           }
           return {.width = 32u, .is_signed = true};
         } else if constexpr (std::is_same_v<T, UnaryExpr>) {
-          if (node.op == UnaryOp::kPlus || node.op == UnaryOp::kMinus ||
-              node.op == UnaryOp::kBitNot) {
+          if (node.operand != nullptr &&
+              (node.op == UnaryOp::kPlus || node.op == UnaryOp::kMinus ||
+               node.op == UnaryOp::kBitNot || node.op == UnaryOp::kPreInc ||
+               node.op == UnaryOp::kPostInc || node.op == UnaryOp::kPreDec ||
+               node.op == UnaryOp::kPostDec)) {
             return InferConstType(*node.operand, env, pkg_envs);
           }
           return {.width = 1u, .is_signed = false};

@@ -1088,6 +1088,7 @@ using namespace sv::syntax;
   auto out = std::make_unique<SvaPropExpr>();
   out->kind = prop->kind;
   out->is_strong = prop->is_strong;
+  out->has_explicit_strength = prop->has_explicit_strength;
   out->has_range = prop->has_range;
   out->range_min = prop->range_min;
   out->range_max = prop->range_max;

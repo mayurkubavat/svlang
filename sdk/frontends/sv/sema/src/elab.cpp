@@ -149,6 +149,7 @@ class Elaborator {
     design.timescale = unit_.timescale;
     unit_scope_.timescale = EffectiveUnitTimescale();
     unit_scope_.max_const_func_steps = opts_.max_const_func_steps;
+    unit_scope_.max_const_func_depth = opts_.max_const_func_depth;
     const size_t errs_before =
         (opts_.diagnostics != nullptr) ? opts_.diagnostics->ErrorCount() : 0u;
 
@@ -174,6 +175,7 @@ class Elaborator {
     // modules, and $unit.
     ScopeEnv std_env;
     std_env.max_const_func_steps = opts_.max_const_func_steps;
+    std_env.max_const_func_depth = opts_.max_const_func_depth;
     pkg_envs_.emplace("std", std::move(std_env));
     const bool has_user_upf_pkg =
         std::ranges::any_of(unit_.packages, [](const PackageDecl& p) { return p.name == "UPF"; });
@@ -283,6 +285,7 @@ class Elaborator {
       ScopeEnv iso_env;
       iso_env.timescale = EffectiveUnitTimescale();
       iso_env.max_const_func_steps = opts_.max_const_func_steps;
+      iso_env.max_const_func_depth = opts_.max_const_func_depth;
       for (const ModuleItem& item : file_items) {
         if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {
           std::vector<std::pair<std::string, Logic4>> inline_enums;
@@ -807,6 +810,8 @@ class Elaborator {
     export_env.timescale = unit_ts;
     internal_env.max_const_func_steps = opts_.max_const_func_steps;
     export_env.max_const_func_steps = opts_.max_const_func_steps;
+    internal_env.max_const_func_depth = opts_.max_const_func_depth;
+    export_env.max_const_func_depth = opts_.max_const_func_depth;
     std::vector<ImportDecl> pkg_imports;
     for (const ModuleItem& item : pkg.items) {
       if (const auto* sub = std::get_if<SubprogramDecl>(&item.node);

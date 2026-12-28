@@ -1729,6 +1729,18 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               sv::Format("member select '.{}' evaluated to a non-scalar aggregate", node.member),
               e.loc));
         } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+          if (node.op == UnaryOp::kPreInc || node.op == UnaryOp::kPostInc ||
+              node.op == UnaryOp::kPreDec || node.op == UnaryOp::kPostDec) {
+            if (mut_env == nullptr || node.operand == nullptr) {
+              return std::unexpected(Error::Make(
+                  ErrorCode::kElaboration,
+                  "increment/decrement is only allowed on mutable variables in constant functions",
+                  e.loc));
+            }
+            SV_ASSIGN_OR_RETURN(
+                Logic4 val, EvalConstIncDecElab(node.op, *node.operand, *mut_env, pkg_envs, e.loc));
+            return ConstValue{std::move(val)};
+          }
           const bool ctx_det = (node.op == UnaryOp::kPlus || node.op == UnaryOp::kMinus ||
                                 node.op == UnaryOp::kBitNot);
           if (ctx_det) {
@@ -1908,8 +1920,10 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           return ConstValue{
               EvalConstBinaryLogic(node.op, a.Resize(eff_w, sg), b.Resize(eff_w, sg))};
         } else if constexpr (std::is_same_v<T, TernaryExpr>) {
-          SV_ASSIGN_OR_RETURN(Logic4 c,
-                              ExpectLogicConst(EvalElabConst(*node.cond, env, pkg_envs), e.loc));
+          SV_ASSIGN_OR_RETURN(
+              Logic4 c, ExpectLogicConst(EvalElabConst(*node.cond, env, pkg_envs, std::nullopt,
+                                                       std::nullopt, mut_env),
+                                         e.loc));
           const ConstTypeInfo ti = InferConstType(*node.then_expr, env, pkg_envs);
           const ConstTypeInfo ei = InferConstType(*node.else_expr, env, pkg_envs);
           const uint32_t w = std::max({ctx_width.value_or(0u), ti.width, ei.width});
@@ -1917,7 +1931,7 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           if (c.IsTrue() || c.IsKnown()) {
             SV_ASSIGN_OR_RETURN(ConstValue res,
                                 EvalElabConst(c.IsTrue() ? *node.then_expr : *node.else_expr, env,
-                                              pkg_envs, w, sg));
+                                              pkg_envs, w, sg, mut_env));
             if (auto* lv = std::get_if<Logic4>(&res); lv != nullptr) {
               *lv = lv->Resize(std::max(w, lv->Width()), sg);
             }
@@ -2710,7 +2724,7 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               }
               return ConstValue{std::move(out)};
             }
-            return EvalElabConstFuncCall(node, *id, env, pkg_envs, e.loc);
+            return EvalElabConstFuncCall(node, *id, env, pkg_envs, e.loc, 0, mut_env);
           }
           if (const auto* mem = std::get_if<MemberExpr>(&node.callee->node); mem != nullptr) {
             SV_ASSIGN_OR_RETURN(AggregateConstValue res,
@@ -2726,11 +2740,13 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               ErrorCode::kElaboration, "unsupported function call in constant expression", e.loc));
         } else if constexpr (std::is_same_v<T, CastExpr>) {
           if (node.target_type == "const") {
-            return EvalElabConst(*node.operand, env, pkg_envs, ctx_width, ctx_signed);
+            return EvalElabConst(*node.operand, env, pkg_envs, ctx_width, ctx_signed, mut_env);
           }
           if (node.target_type == "real" || (node.target_data_type != nullptr &&
                                              node.target_data_type->kind == BaseTypeKind::kReal)) {
-            SV_ASSIGN_OR_RETURN(ConstValue inner, EvalElabConst(*node.operand, env, pkg_envs));
+            SV_ASSIGN_OR_RETURN(
+                ConstValue inner,
+                EvalElabConst(*node.operand, env, pkg_envs, std::nullopt, std::nullopt, mut_env));
             return ConstValue{ConstToDoubleTwoState(inner).value_or(0.0)};
           }
           std::optional<uint32_t> target_w;
@@ -2811,8 +2827,8 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
             SV_ASSIGN_OR_RETURN(const int64_t w, EvalElabConstI64(*node.width_expr, env, pkg_envs));
             target_w = static_cast<uint32_t>(std::max<int64_t>(1, w));
           }
-          SV_ASSIGN_OR_RETURN(ConstValue inner,
-                              EvalElabConst(*node.operand, env, pkg_envs, target_w));
+          SV_ASSIGN_OR_RETURN(ConstValue inner, EvalElabConst(*node.operand, env, pkg_envs,
+                                                              target_w, std::nullopt, mut_env));
           if (auto* lv = std::get_if<Logic4>(&inner); lv != nullptr) {
             const uint32_t w = target_w.value_or(lv->Width());
             const bool sg = target_sg.value_or(lv->IsSigned());
@@ -3956,7 +3972,7 @@ Result<AggregateConstValue> EvalElabAggregateConst(
                                                                std::nullopt, mut_env));
               return FromConstValue(std::move(cv));
             }
-            return EvalElabConstFuncCallAggregate(node, *id, env, pkg_envs, e.loc);
+            return EvalElabConstFuncCallAggregate(node, *id, env, pkg_envs, e.loc, 0, mut_env);
           }
           return std::unexpected(Error::Make(
               ErrorCode::kElaboration, "unsupported function call in constant expression", e.loc));

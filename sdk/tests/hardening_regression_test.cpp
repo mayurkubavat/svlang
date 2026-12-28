@@ -3025,6 +3025,323 @@ endmodule
   }
 }
 
+void TestConstFuncBudgetDepthAndWidthWraparound() {
+  // 1. Direct unbounded recursion aborts cleanly via `max_const_func_depth` (no stack overflow).
+  {
+    sv::syntax::SourceManager sm;
+    const std::string src = R"sv(
+module top_direct_rec;
+  function automatic int inf_rec(input int n);
+    return inf_rec(n + 1);
+  endfunction
+  localparam int R = inf_rec(0);
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "direct_rec.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags;
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_direct_rec";
+      opts.max_const_func_depth = 16u;
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(!elab.has_value() || diags.HasErrors());
+    }
+  }
+
+  // 2. Mutual recursion aborts cleanly via `max_const_func_depth` (no stack overflow).
+  {
+    sv::syntax::SourceManager sm;
+    const std::string src = R"sv(
+module top_mutual_rec;
+  function automatic int ping(input int n);
+    return pong(n + 1);
+  endfunction
+  function automatic int pong(input int n);
+    return ping(n + 1);
+  endfunction
+  localparam int R = ping(0);
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "mutual_rec.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags;
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_mutual_rec";
+      opts.max_const_func_depth = 16u;
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(!elab.has_value() || diags.HasErrors());
+    }
+  }
+
+  // 3. Branching recursion shares a single step budget across the entire evaluation tree,
+  //    so `max_const_func_steps` cannot be bypassed by shallow per-frame step counts.
+  {
+    sv::syntax::SourceManager sm;
+    const std::string src = R"sv(
+module top_branch_steps;
+  function automatic int fib(input int n);
+    if (n <= 1) begin
+      return n;
+    end
+    return fib(n - 1) + fib(n - 2);
+  endfunction
+  localparam int F12 = fib(12);
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "branch_steps.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      // Generous step budget succeeds (`fib(12) == 144`).
+      sv::DiagnosticBag diags_ok;
+      sv::sema::ElaborateOptions opts_ok;
+      opts_ok.top_module = "top_branch_steps";
+      opts_ok.max_const_func_depth = 32u;
+      opts_ok.max_const_func_steps = 100000u;
+      opts_ok.sources = &sm;
+      opts_ok.diagnostics = &diags_ok;
+      auto elab_ok = sv::sema::Elaborate(*cu, opts_ok);
+      EXPECT_TRUE(elab_ok.has_value());
+      EXPECT_TRUE(!diags_ok.HasErrors());
+      if (elab_ok.has_value() && !elab_ok->roots.empty()) {
+        const auto* v = elab_ok->roots[0].FindParam("F12");
+        EXPECT_TRUE(v != nullptr);
+        if (v != nullptr) {
+          const auto* lv = std::get_if<sv::Logic4>(v);
+          EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{144u});
+        }
+      }
+
+      // Tight shared step budget aborts even though depth (12) < max_depth (32) and each frame
+      // executes at most 3 statements.
+      sv::DiagnosticBag diags_tight;
+      sv::sema::ElaborateOptions opts_tight;
+      opts_tight.top_module = "top_branch_steps";
+      opts_tight.max_const_func_depth = 32u;
+      opts_tight.max_const_func_steps = 50u;
+      opts_tight.sources = &sm;
+      opts_tight.diagnostics = &diags_tight;
+      auto elab_tight = sv::sema::Elaborate(*cu, opts_tight);
+      EXPECT_TRUE(!elab_tight.has_value() || diags_tight.HasErrors());
+    }
+  }
+
+  // 4. Width-aware `i++` / `i--` wraparound and 2-state masking on `bit [3:0]` locals & exprs.
+  {
+    sv::syntax::SourceManager sm;
+    const std::string src = R"sv(
+module top_inc_wrap;
+  function automatic bit [3:0] test_inc_wrap();
+    bit [3:0] i = 4'd15;
+    i++;
+    return i;
+  endfunction
+
+  function automatic bit [3:0] test_dec_wrap();
+    bit [3:0] i = 4'd0;
+    i--;
+    return i;
+  endfunction
+
+  function automatic int test_expr_inc();
+    bit [3:0] i = 4'd15;
+    bit [3:0] a;
+    bit [3:0] b;
+    a = i++;
+    b = ++i;
+    return int'(a) * 16 + int'(b);
+  endfunction
+
+  function automatic bit [3:0] test_two_state_mask();
+    bit [3:0] x = 4'b10x1;
+    return x;
+  endfunction
+
+  localparam int INC_W = test_inc_wrap();
+  localparam int DEC_W = test_dec_wrap();
+  localparam int EXPR_W = test_expr_inc();
+  localparam int TWO_ST = test_two_state_mask();
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "inc_wrap.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags;
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_inc_wrap";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value() && !elab->roots.empty()) {
+        auto check_u64 = [&](std::string_view p, uint64_t exp) {
+          const auto* v = elab->roots[0].FindParam(std::string(p));
+          EXPECT_TRUE(v != nullptr);
+          if (v != nullptr) {
+            const auto* lv = std::get_if<sv::Logic4>(v);
+            EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{exp});
+          }
+        };
+        check_u64("INC_W", 0u);
+        check_u64("DEC_W", 15u);
+        // a = 15 (post-inc wraps i to 0), b = 1 (pre-inc wraps 0 to 1) => 15*16 + 1 = 241.
+        check_u64("EXPR_W", 241u);
+        // 4'b10x1 masked to 2-state => 4'b1001 == 9.
+        check_u64("TWO_ST", 9u);
+      }
+    }
+  }
+
+  // 5. `InferConstType` signedness/width propagation for `++`/`--` and `mut_env` forwarding
+  //    through `CastExpr`, `TernaryExpr`, and constant function call arguments.
+  {
+    sv::syntax::SourceManager sm;
+    const std::string src = R"sv(
+module top_inc_signed_and_mut;
+  function automatic int test_signed_cmp();
+    int i = -1;
+    return (i++) < 0;
+  endfunction
+
+  function automatic int test_byte_add();
+    byte b = -1;
+    int x = (b++) + 0;
+    return x;
+  endfunction
+
+  function automatic int test_ashr();
+    int i = -2;
+    return (i++) >>> 1;
+  endfunction
+
+  function automatic int test_cast_mut();
+    bit [3:0] i = 4'd15;
+    int a = int'(i++);
+    int b = const'(i++);
+    return a * 100 + b * 10 + int'(i);
+  endfunction
+
+  function automatic int test_ternary_mut(input bit cond);
+    int i = 10;
+    int j = 20;
+    int r = cond ? i++ : j++;
+    return r * 10000 + i * 100 + j;
+  endfunction
+
+  function automatic int helper(input int v);
+    return v * 3;
+  endfunction
+
+  function automatic int test_call_arg_mut();
+    int i = 5;
+    int r = helper(i++);
+    return r * 10 + i;
+  endfunction
+
+  localparam int P_CMP = test_signed_cmp();
+  localparam int P_BYTE = test_byte_add();
+  localparam int P_ASHR = test_ashr();
+  localparam int P_CAST = test_cast_mut();
+  localparam int P_TERN_T = test_ternary_mut(1'b1);
+  localparam int P_TERN_F = test_ternary_mut(1'b0);
+  localparam int P_CALL = test_call_arg_mut();
+endmodule
+)sv";
+    auto cu = sv::syntax::ParseSourceString(sm, "inc_signed_mut.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    if (cu.has_value()) {
+      sv::DiagnosticBag diags;
+      sv::sema::ElaborateOptions opts;
+      opts.top_module = "top_inc_signed_and_mut";
+      opts.sources = &sm;
+      opts.diagnostics = &diags;
+      auto elab = sv::sema::Elaborate(*cu, opts);
+      EXPECT_TRUE(elab.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (elab.has_value() && !elab->roots.empty()) {
+        auto check_i64 = [&](std::string_view p, int64_t exp) {
+          const auto* v = elab->roots[0].FindParam(std::string(p));
+          EXPECT_TRUE(v != nullptr);
+          if (v != nullptr) {
+            const auto* lv = std::get_if<sv::Logic4>(v);
+            EXPECT_TRUE(lv != nullptr);
+            if (lv != nullptr) {
+              const auto u = lv->Resize(64, lv->IsSigned()).ToU64();
+              EXPECT_TRUE(u.has_value() && static_cast<int64_t>(*u) == exp);
+            }
+          }
+        };
+        check_i64("P_CMP", 1);
+        check_i64("P_BYTE", -1);
+        check_i64("P_ASHR", -1);
+        // a = 15 (i wraps to 0), b = 0 (i becomes 1), final i = 1 => 1500 + 0 + 1 = 1501.
+        check_i64("P_CAST", 1501);
+        // cond=1: r=10, i=11, j=20 => 101120.
+        check_i64("P_TERN_T", 101120);
+        // cond=0: r=20, i=10, j=21 => 201021.
+        check_i64("P_TERN_F", 201021);
+        // helper(5) = 15, i = 6 => 156.
+        check_i64("P_CALL", 156);
+      }
+    }
+  }
+
+  // 6. Negative tests: `pkg::P++`, `LOCALPARAM++`, and `ENUM_LIT++` must be rejected cleanly.
+  {
+    const std::pair<const char*, const char*> neg_cases[] = {
+        {"pkg_param_inc.sv", R"sv(
+package p_ro;
+  localparam int P = 1;
+endpackage
+module top_ro;
+  function automatic int f();
+    return p_ro::P++;
+  endfunction
+  localparam int R = f();
+endmodule
+)sv"},
+        {"localparam_inc.sv", R"sv(
+module top_ro;
+  localparam int LP = 2;
+  function automatic int f();
+    return LP++;
+  endfunction
+  localparam int R = f();
+endmodule
+)sv"},
+        {"enum_lit_inc.sv", R"sv(
+module top_ro;
+  typedef enum int { E0 = 0, E1 = 1 } e_t;
+  function automatic int f();
+    return E0++;
+  endfunction
+  localparam int R = f();
+endmodule
+)sv"},
+    };
+    for (const auto& [fname, src] : neg_cases) {
+      sv::syntax::SourceManager sm;
+      auto cu = sv::syntax::ParseSourceString(sm, fname, src);
+      EXPECT_TRUE(cu.has_value());
+      if (cu.has_value()) {
+        sv::DiagnosticBag diags;
+        sv::sema::ElaborateOptions opts;
+        opts.top_module = "top_ro";
+        opts.sources = &sm;
+        opts.diagnostics = &diags;
+        auto elab = sv::sema::Elaborate(*cu, opts);
+        EXPECT_TRUE(!elab.has_value() || diags.HasErrors());
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3052,6 +3369,7 @@ int main() {
   TestNamedTypeParamArrayOverrides();
   TestPkgEnumVarImportAndMethods();
   TestLegacyCompatRelaxations();
+  TestConstFuncBudgetDepthAndWidthWraparound();
   if (g_failures != 0) {
     std::fprintf(stderr, "hardening_regression_test: %d failure(s)\n", g_failures);
     return 1;

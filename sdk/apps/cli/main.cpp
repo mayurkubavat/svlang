@@ -51,6 +51,8 @@ void PrintUsage() {
       "  --max-generate-iters <N>  Maximum iterations per generate-for loop (default 65536)\n"
       "  --max-const-func-steps <N> Maximum statement steps per constant function (default "
       "1048576)\n"
+      "  --max-const-func-depth <N> Maximum recursion depth per constant function (default 32, max "
+      "1024)\n"
       "  -vcs-compat, --vcs-compat Enable legacy syntax compatibility mode\n"
       "  --netlist              Lower to word-level RTL netlist and dump (for `check`)\n"
       "  --blast-memories <N>   Blast memories with depth <= N to flip-flops\n"
@@ -242,6 +244,28 @@ int main(int argc, char** argv) {
         return static_cast<int>(sv::ExitCode::kUsage);
       }
       elab_opts.max_const_func_steps = static_cast<uint32_t>(parsed);
+    } else if (arg == "--max-const-func-depth" || arg.starts_with("--max-const-func-depth=")) {
+      constexpr uint32_t kMaxSafeConstFuncDepth = 1024u;
+      std::string_view val_sv;
+      if (arg == "--max-const-func-depth") {
+        if (i + 1 >= argc) {
+          std::fprintf(stderr, "error: --max-const-func-depth requires a positive integer value\n");
+          return static_cast<int>(sv::ExitCode::kUsage);
+        }
+        val_sv = argv[++i];
+      } else {
+        val_sv = arg.substr(23);
+      }
+      uint64_t parsed = 0;
+      const auto [ptr, ec] = std::from_chars(val_sv.data(), val_sv.data() + val_sv.size(), parsed);
+      if (val_sv.empty() || ec != std::errc{} || ptr != val_sv.data() + val_sv.size() ||
+          parsed == 0u || parsed > kMaxSafeConstFuncDepth) {
+        std::fprintf(stderr,
+                     "error: invalid --max-const-func-depth value '%.*s' (expected 1..%u)\n",
+                     static_cast<int>(val_sv.size()), val_sv.data(), kMaxSafeConstFuncDepth);
+        return static_cast<int>(sv::ExitCode::kUsage);
+      }
+      elab_opts.max_const_func_depth = static_cast<uint32_t>(parsed);
     } else if (arg == "-vcs-compat" || arg == "--vcs-compat") {
       pp_opts.vcs_compat_ops = true;
       elab_opts.vcs_compat = true;

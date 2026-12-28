@@ -41,6 +41,15 @@ struct TransparentStringHash {
 template <typename V>
 using ScopeMap = std::unordered_map<std::string, V, TransparentStringHash, std::equal_to<>>;
 
+/// Shared recursion-depth and statement-step budget threaded across nested constant-function
+/// evaluations within one top-level constant evaluation tree.
+struct ConstEvalBudget {
+  uint32_t depth = 0;
+  uint32_t max_depth = 32;
+  uint32_t steps = 0;
+  uint32_t max_steps = 1048576;
+};
+
 struct ElabScopeEnv {
   /// Lazily allocated cold symbol maps so lightweight child scopes (generate branches/loops,
   /// canonical-body cache hits, constant function frames) stay compact and avoid constructing
@@ -74,6 +83,13 @@ struct ElabScopeEnv {
   /// Configurable statement step cap for constant function evaluation (inherited via `parent`).
   std::optional<uint32_t> max_const_func_steps;
 
+  /// Configurable nested call depth cap for constant function evaluation (inherited via `parent`).
+  std::optional<uint32_t> max_const_func_depth;
+
+  /// Active shared budget for the current constant-evaluation tree (non-owning, inherited via
+  /// `parent`).
+  ConstEvalBudget* const_eval_budget = nullptr;
+
   std::unordered_map<std::string, ConstValue> params;
 
   ElabScopeEnv() = default;
@@ -82,6 +98,8 @@ struct ElabScopeEnv {
       : parent(other.parent),
         timescale(other.timescale),
         max_const_func_steps(other.max_const_func_steps),
+        max_const_func_depth(other.max_const_func_depth),
+        const_eval_budget(other.const_eval_budget),
         params(other.params),
         rare_(other.rare_ ? std::make_unique<RareMaps>(*other.rare_) : nullptr) {}
   ElabScopeEnv& operator=(const ElabScopeEnv& other) {
@@ -89,6 +107,8 @@ struct ElabScopeEnv {
       parent = other.parent;
       timescale = other.timescale;
       max_const_func_steps = other.max_const_func_steps;
+      max_const_func_depth = other.max_const_func_depth;
+      const_eval_budget = other.const_eval_budget;
       params = other.params;
       rare_ = other.rare_ ? std::make_unique<RareMaps>(*other.rare_) : nullptr;
     }
@@ -142,6 +162,24 @@ struct ElabScopeEnv {
       }
     }
     return 1048576u;
+  }
+
+  [[nodiscard]] uint32_t FindMaxConstFuncDepth() const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (cur->max_const_func_depth.has_value()) {
+        return *cur->max_const_func_depth;
+      }
+    }
+    return 32u;
+  }
+
+  [[nodiscard]] ConstEvalBudget* FindConstEvalBudget() const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (cur->const_eval_budget != nullptr) {
+        return cur->const_eval_budget;
+      }
+    }
+    return nullptr;
   }
 
   [[nodiscard]] const ConstValue* FindParam(const std::string& name) const noexcept {
@@ -366,17 +404,22 @@ struct PackedSliceRef {
     const Expr& e, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
 
+/// Evaluates width- and signedness-aware `++`/`--` on a mutable constant-function lvalue.
+[[nodiscard]] Result<Logic4> EvalConstIncDecElab(
+    UnaryOp op, const Expr& operand, ElabScopeEnv& mut_env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc);
+
 /// Evaluates IEEE 1800-2023 §13.4.3 constant function calls during elaboration.
 [[nodiscard]] Result<ConstValue> EvalElabConstFuncCall(
     const CallExpr& call, const IdentExpr& callee_id, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc,
-    uint32_t depth = 0);
+    uint32_t depth = 0, ElabScopeEnv* mut_env = nullptr);
 
 /// Evaluates IEEE 1800-2023 §13.4.3 constant function calls returning scalar or aggregate values.
 [[nodiscard]] Result<AggregateConstValue> EvalElabConstFuncCallAggregate(
     const CallExpr& call, const IdentExpr& callee_id, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc,
-    uint32_t depth = 0);
+    uint32_t depth = 0, ElabScopeEnv* mut_env = nullptr);
 
 /// Evaluates constant assignment patterns (`'{...}`) against an optional resolved type.
 [[nodiscard]] Result<ConstValue> EvalElabAssignPattern(

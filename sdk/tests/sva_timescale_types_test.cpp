@@ -1363,6 +1363,277 @@ endmodule
   }
 }
 
+// =============================================================================
+// 13. IEEE §16.12 Table 16-1 SVA Precedence, Nested-Paren Fallback & Keyword Guard
+// =============================================================================
+void TestSvaPrecedenceNestedParenAndKeywordGuard() {
+  const std::string src = R"sv(
+module m_sva_prec (
+  input logic clk,
+  input logic a,
+  input logic b,
+  input logic c,
+  input logic d
+);
+  p_dbl_impl:   assert property (@(posedge clk) ((a |-> b)));
+  p_and_impls:  assert property (@(posedge clk) ((a |-> b) and (c |-> d)));
+  p_seq_and_im: assert property (@(posedge clk) ((a) and (c |-> d)));
+  p_bare_and_i: assert property (@(posedge clk) a and (b |-> c));
+  p_and_not:    assert property (@(posedge clk) a and not b);
+  p_and_alw:    assert property (@(posedge clk) a and always b);
+  p_and_sev:    assert property (@(posedge clk) (a and s_eventually b));
+  p_and_sevp:   assert property (@(posedge clk) (a and s_eventually(b)));
+  p_and_strp:   assert property (@(posedge clk) (a and strong(b)));
+  p_str_until:  assert property (@(posedge clk) strong(a) until b);
+  p_not_until:  assert property (@(posedge clk) not a until b);
+  p_and_until:  assert property (@(posedge clk) (a |-> b) and c until d);
+  p_iff_rassoc: assert property (@(posedge clk) a iff b iff c);
+  p_seq_and_im2:assert property (@(posedge clk) a and b |-> c);
+  p_seq_or_im:  assert property (@(posedge clk) a or b |-> c);
+  p_seq_and_d:  assert property (@(posedge clk) a and b ##1 c |-> d);
+  p_pseq_and_d: assert property (@(posedge clk) ((a and b) ##1 c) |-> d);
+  p_or_and_im:  assert property (@(posedge clk) a or b and (c |-> d));
+  p_not_and:    assert property (@(posedge clk) not a and b);
+  p_not_or:     assert property (@(posedge clk) not a or b);
+  p_nxt_and:    assert property (@(posedge clk) nexttime a and b);
+  p_snxt_or:    assert property (@(posedge clk) s_nexttime a or b);
+  p_im_and_or:  assert property (@(posedge clk) (a |-> b) and c or d);
+  p_im_and_and: assert property (@(posedge clk) (a |-> b) and c and d);
+  p_and_weak:   assert property (@(posedge clk) a and weak(b));
+endmodule
+)sv";
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "sva_prec.sv", src, {}, {}, &diags);
+  if (!cu.has_value()) {
+    std::fprintf(stderr, "  ParseSourceString error: %s (line %u)\n", cu.error().message.c_str(),
+                 cu.error().loc.line);
+  }
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value() || cu->modules.empty()) {
+    return;
+  }
+
+  using Kind = sv::syntax::SvaPropExpr::Kind;
+  using SeqKind = sv::syntax::SvaSeqExpr::Kind;
+  auto find_prop = [&](std::string_view label) -> const sv::syntax::SvaPropExpr* {
+    for (const auto& item : cu->modules[0].items) {
+      if (const auto* ca = std::get_if<sv::syntax::ConcurrentAssertDecl>(&item.node);
+          ca != nullptr && ca->label == label) {
+        return ca->prop.root_prop.get();
+      }
+    }
+    return nullptr;
+  };
+
+  // ((a |-> b))
+  if (const auto* p = find_prop("p_dbl_impl"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kOverlapImpl);
+  }
+
+  // ((a |-> b) and (c |-> d))
+  if (const auto* p = find_prop("p_and_impls"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kAnd);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kOverlapImpl);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kOverlapImpl);
+  }
+
+  // ((a) and (c |-> d))
+  if (const auto* p = find_prop("p_seq_and_im"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kAnd);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kSequence);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kOverlapImpl);
+  }
+
+  // a and (b |-> c)
+  if (const auto* p = find_prop("p_bare_and_i"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kAnd);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kSequence);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kOverlapImpl);
+  }
+
+  // a and not b
+  if (const auto* p = find_prop("p_and_not"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kAnd);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kSequence);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kNot);
+  }
+
+  // a and always b
+  if (const auto* p = find_prop("p_and_alw"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kAnd);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kSequence);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kAlways);
+  }
+
+  // (a and s_eventually b)
+  if (const auto* p = find_prop("p_and_sev"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kAnd);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kSequence);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kSEventually);
+  }
+
+  // (a and s_eventually(b)) — must NOT be misparsed as CallExpr("s_eventually", b)!
+  if (const auto* p = find_prop("p_and_sevp"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kAnd);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kSequence);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kSEventually);
+    if (p->rhs != nullptr && p->rhs->lhs != nullptr) {
+      EXPECT_EQ(p->rhs->lhs->kind, Kind::kSequence);
+      EXPECT_TRUE(p->rhs->lhs->seq != nullptr && p->rhs->lhs->seq->kind == SeqKind::kBool &&
+                  p->rhs->lhs->seq->expr != nullptr);
+      if (p->rhs->lhs->seq != nullptr && p->rhs->lhs->seq->expr != nullptr) {
+        EXPECT_TRUE(!std::holds_alternative<sv::syntax::CallExpr>(p->rhs->lhs->seq->expr->node));
+        const auto* id = std::get_if<sv::syntax::IdentExpr>(&p->rhs->lhs->seq->expr->node);
+        EXPECT_TRUE(id != nullptr && id->name == "b");
+      }
+    }
+  }
+
+  // (a and strong(b)) — must NOT be misparsed as CallExpr("strong", b)!
+  if (const auto* p = find_prop("p_and_strp"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kAnd);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kSequence && p->rhs->is_strong);
+    if (p->rhs != nullptr && p->rhs->seq != nullptr && p->rhs->seq->expr != nullptr) {
+      EXPECT_TRUE(!std::holds_alternative<sv::syntax::CallExpr>(p->rhs->seq->expr->node));
+    }
+  }
+
+  // strong(a) until b
+  if (const auto* p = find_prop("p_str_until"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kUntil);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kSequence && p->lhs->is_strong);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kSequence);
+  }
+
+  // not a until b  ==>  (not a) until b
+  if (const auto* p = find_prop("p_not_until"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kUntil);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kNot);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kSequence);
+  }
+
+  // (a |-> b) and c until d  ==>  ((a |-> b) and c) until d
+  if (const auto* p = find_prop("p_and_until"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kUntil);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kAnd);
+    if (p->lhs != nullptr) {
+      EXPECT_TRUE(p->lhs->lhs != nullptr && p->lhs->lhs->kind == Kind::kOverlapImpl);
+      EXPECT_TRUE(p->lhs->rhs != nullptr && p->lhs->rhs->kind == Kind::kSequence);
+    }
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kSequence);
+  }
+
+  // a iff b iff c  ==>  a iff (b iff c) (right-associative per IEEE Table 16-1)
+  if (const auto* p = find_prop("p_iff_rassoc"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kIff);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kSequence);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kIff);
+  }
+
+  // a and b |-> c  ==>  (a and b) |-> c (sequence `and` binds tighter than `|->`)
+  if (const auto* p = find_prop("p_seq_and_im2"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kOverlapImpl);
+    EXPECT_TRUE(p->seq != nullptr && p->seq->kind == SeqKind::kAnd);
+  }
+
+  // a or b and (c |-> d)  ==>  a or (b and (c |-> d))
+  if (const auto* p = find_prop("p_or_and_im"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kOr);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kSequence);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kAnd);
+    if (p->rhs != nullptr) {
+      EXPECT_TRUE(p->rhs->rhs != nullptr && p->rhs->rhs->kind == Kind::kOverlapImpl);
+    }
+  }
+
+  // a or b |-> c  ==>  (a or b) |-> c
+  if (const auto* p = find_prop("p_seq_or_im"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kOverlapImpl);
+    EXPECT_TRUE(p->seq != nullptr && p->seq->kind == SeqKind::kOr);
+  }
+
+  // a and b ##1 c |-> d  ==>  (a and (b ##1 c)) |-> d
+  if (const auto* p = find_prop("p_seq_and_d"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kOverlapImpl);
+    EXPECT_TRUE(p->seq != nullptr && p->seq->kind == SeqKind::kAnd);
+    if (p->seq != nullptr) {
+      EXPECT_TRUE(p->seq->lhs != nullptr && p->seq->lhs->kind == SeqKind::kBool);
+      EXPECT_TRUE(p->seq->rhs != nullptr && p->seq->rhs->kind == SeqKind::kConcat);
+    }
+  }
+
+  // ((a and b) ##1 c) |-> d
+  if (const auto* p = find_prop("p_pseq_and_d"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kOverlapImpl);
+    EXPECT_TRUE(p->seq != nullptr && p->seq->kind == SeqKind::kConcat);
+    if (p->seq != nullptr) {
+      EXPECT_TRUE(p->seq->lhs != nullptr && p->seq->lhs->kind == SeqKind::kAnd);
+      EXPECT_TRUE(p->seq->rhs != nullptr && p->seq->rhs->kind == SeqKind::kBool);
+    }
+  }
+
+  // not a and b  ==>  (not a) and b  (NOT `not (a and b)`)
+  if (const auto* p = find_prop("p_not_and"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kAnd);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kNot);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kSequence);
+  }
+
+  // not a or b  ==>  (not a) or b
+  if (const auto* p = find_prop("p_not_or"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kOr);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kNot);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kSequence);
+  }
+
+  // nexttime a and b  ==>  (nexttime a) and b
+  if (const auto* p = find_prop("p_nxt_and"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kAnd);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kNexttime);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kSequence);
+  }
+
+  // s_nexttime a or b  ==>  (s_nexttime a) or b
+  if (const auto* p = find_prop("p_snxt_or"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kOr);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kSNexttime);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kSequence);
+  }
+
+  // (a |-> b) and c or d  ==>  ((a |-> b) and c) or d
+  if (const auto* p = find_prop("p_im_and_or"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kOr);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kAnd);
+    if (p->lhs != nullptr) {
+      EXPECT_TRUE(p->lhs->lhs != nullptr && p->lhs->lhs->kind == Kind::kOverlapImpl);
+      EXPECT_TRUE(p->lhs->rhs != nullptr && p->lhs->rhs->kind == Kind::kSequence);
+    }
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kSequence);
+  }
+
+  // (a |-> b) and c and d  ==>  ((a |-> b) and c) and d (left-associative)
+  if (const auto* p = find_prop("p_im_and_and"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kAnd);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kAnd);
+    if (p->lhs != nullptr) {
+      EXPECT_TRUE(p->lhs->lhs != nullptr && p->lhs->lhs->kind == Kind::kOverlapImpl);
+      EXPECT_TRUE(p->lhs->rhs != nullptr && p->lhs->rhs->kind == Kind::kSequence);
+    }
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kSequence);
+  }
+
+  // a and weak(b) — explicit `weak(...)` wrapper must not fold into `SvaSeqExpr::kAnd`
+  if (const auto* p = find_prop("p_and_weak"); EXPECT_TRUE(p != nullptr), p != nullptr) {
+    EXPECT_EQ(p->kind, Kind::kAnd);
+    EXPECT_TRUE(p->lhs != nullptr && p->lhs->kind == Kind::kSequence &&
+                !p->lhs->has_explicit_strength);
+    EXPECT_TRUE(p->rhs != nullptr && p->rhs->kind == Kind::kSequence &&
+                p->rhs->has_explicit_strength && !p->rhs->is_strong);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1378,11 +1649,12 @@ int main() {
   TestStreamingSliceDynArrayQueueAndStructs();
   TestArrayLocatorOrderingAndReductionWithClause();
   TestSignedPackedArrayElemMaskAndPsprintf();
+  TestSvaPrecedenceNestedParenAndKeywordGuard();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "sv_sva_timescale_types_test: %d failure(s)\n", g_failures);
     return 1;
   }
-  std::printf("sv_sva_timescale_types_test: all 12 suites PASSED\n");
+  std::printf("sv_sva_timescale_types_test: all 13 suites PASSED\n");
   return 0;
 }

@@ -26,9 +26,6 @@ using sv::syntax::NetKind;
 
 namespace {
 
-constexpr uint32_t kMaxConstFuncDepth = 32;
-constexpr uint32_t kDefaultMaxConstFuncSteps = 1048576;
-
 /// IEEE 1800-2023 §6.12.2 real-to-integral rounding (nearest integer, halfway away from zero),
 /// guarded against NaN, Inf, and int64 overflow.
 [[nodiscard]] std::optional<int64_t> RoundDoubleToI64(double d) noexcept {
@@ -405,13 +402,28 @@ enum class FlowKind : uint8_t { kNormal, kReturn, kBreak, kContinue };
 struct ConstExecState {
   ElabScopeEnv env;
   const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs;
-  uint32_t depth = 0;
-  uint32_t steps = 0;
-  uint32_t max_steps = kDefaultMaxConstFuncSteps;
+  ConstEvalBudget* budget = nullptr;
   FlowKind flow = FlowKind::kNormal;
   std::optional<ResolvedType> ret_type;
   std::optional<AggregateConstValue> ret_val;
 };
+
+const ResolvedType* FindAggregateRootType(const Expr& lhs, const ElabScopeEnv& env) noexcept {
+  const Expr* cur = &lhs;
+  while (cur != nullptr) {
+    if (const auto* id = std::get_if<IdentExpr>(&cur->node); id != nullptr) {
+      return env.FindParamType(id->name);
+    }
+    if (const auto* mem = std::get_if<MemberExpr>(&cur->node); mem != nullptr) {
+      cur = mem->base.get();
+    } else if (const auto* idx = std::get_if<IndexExpr>(&cur->node); idx != nullptr) {
+      cur = idx->base.get();
+    } else {
+      break;
+    }
+  }
+  return nullptr;
+}
 
 Status ExecConstStmt(const Stmt& stmt, ConstExecState& st);
 
@@ -606,28 +618,22 @@ Status AssignConstLvalue(const Expr& lhs, const Expr& rhs, std::optional<BinaryO
       SV_ASSIGN_OR_RETURN(const int64_t cur, EvalConstCondI64(lhs, st));
       SV_ASSIGN_OR_RETURN(const int64_t rhs_i, EvalConstCondI64(rhs, st));
       SV_ASSIGN_OR_RETURN(const int64_t nv, ApplyCompoundI64(*compound_op, cur, rhs_i));
-      const ResolvedType* target_rt = nullptr;
-      if (const auto* r = st.env.RareOrNull(); r != nullptr && !r->param_types.empty()) {
-        if (const auto ptit = r->param_types.find(id->name); ptit != r->param_types.end()) {
-          target_rt = &ptit->second;
-        }
-      }
+      const ResolvedType* target_rt = st.env.FindParamType(id->name);
       const uint32_t w = (target_rt != nullptr && target_rt->is_packed && target_rt->width > 0u)
                              ? target_rt->width
                              : 64u;
       const bool sg = (target_rt != nullptr && target_rt->is_packed) ? target_rt->is_signed : true;
-      st.env.params.insert_or_assign(id->name, Logic4::FromI64(w, nv, sg));
+      Logic4 res = Logic4::FromI64(w, nv, sg);
+      if (target_rt != nullptr && !target_rt->four_state) {
+        res = res.ToTwoState();
+      }
+      st.env.params.insert_or_assign(id->name, std::move(res));
       return OkStatus();
     }
     const auto* rare = st.env.RareOrNull();
     const bool existing_agg = rare != nullptr && !rare->aggregate_params.empty() &&
                               rare->aggregate_params.contains(id->name);
-    const ResolvedType* target_rt = nullptr;
-    if (rare != nullptr && !rare->param_types.empty()) {
-      if (const auto ptit = rare->param_types.find(id->name); ptit != rare->param_types.end()) {
-        target_rt = &ptit->second;
-      }
-    }
+    const ResolvedType* target_rt = st.env.FindParamType(id->name);
     if (existing_agg || std::holds_alternative<AssignPatternExpr>(rhs.node)) {
       SV_ASSIGN_OR_RETURN(
           AggregateConstValue rv,
@@ -684,6 +690,10 @@ Status AssignConstLvalue(const Expr& lhs, const Expr& rhs, std::optional<BinaryO
             }
             rhs_lv = *rlv;
           }
+          const ResolvedType* root_rt = st.env.FindParamType(pslice->root_name);
+          if (!pslice->sub_type.four_state || (root_rt != nullptr && !root_rt->four_state)) {
+            rhs_lv = rhs_lv.ToTwoState();
+          }
           PatchPackedBits(*dst_lv, rhs_lv, pslice->bit_lsb, pslice->width, pslice->oob);
           return OkStatus();
         }
@@ -696,18 +706,46 @@ Status AssignConstLvalue(const Expr& lhs, const Expr& rhs, std::optional<BinaryO
   if (std::holds_alternative<MemberExpr>(lhs.node) || std::holds_alternative<IndexExpr>(lhs.node)) {
     SV_ASSIGN_OR_RETURN(AggregateConstValue * slot,
                         ResolveAggregateLvalueElab(lhs, st.env, st.pkg_envs));
+    std::optional<ResolvedType> slot_rt;
+    if (FindAggregateRootType(lhs, st.env) != nullptr) {
+      const InferredExprTypeElab inf = InferExprTypeWithUnpackedElab(lhs, st.env, st.pkg_envs);
+      if (inf.unpacked_dims.empty() && inf.type.is_packed && inf.type.width > 0u) {
+        slot_rt = inf.type;
+      }
+    }
     if (compound_op.has_value()) {
       int64_t cur = 0;
-      if (const auto* lv = slot->AsLogic(); lv != nullptr && lv->IsKnown()) {
-        cur = static_cast<int64_t>(lv->Resize(64, lv->IsSigned()).ToU64().value_or(0));
+      uint32_t w = 64u;
+      bool sg = true;
+      bool four_state = true;
+      if (const auto* lv = slot->AsLogic(); lv != nullptr) {
+        w = lv->Width();
+        sg = lv->IsSigned();
+        if (lv->IsKnown()) {
+          cur = static_cast<int64_t>(lv->Resize(64, lv->IsSigned()).ToU64().value_or(0));
+        }
+      }
+      if (slot_rt.has_value()) {
+        w = slot_rt->width;
+        sg = slot_rt->is_signed;
+        four_state = slot_rt->four_state;
       }
       SV_ASSIGN_OR_RETURN(const int64_t rhs_i, EvalConstCondI64(rhs, st));
       SV_ASSIGN_OR_RETURN(const int64_t nv, ApplyCompoundI64(*compound_op, cur, rhs_i));
-      *slot = AggregateConstValue::MakeLogic(Logic4::FromI64(64, nv, true));
+      Logic4 res = Logic4::FromI64(w, nv, sg);
+      if (!four_state) {
+        res = res.ToTwoState();
+      }
+      *slot = AggregateConstValue::MakeLogic(std::move(res));
       return OkStatus();
     }
-    SV_ASSIGN_OR_RETURN(AggregateConstValue rv, EvalElabAggregateConst(rhs, st.env, st.pkg_envs,
-                                                                       nullptr, nullptr, &st.env));
+    SV_ASSIGN_OR_RETURN(
+        AggregateConstValue rv,
+        EvalElabAggregateConst(rhs, st.env, st.pkg_envs,
+                               slot_rt.has_value() ? &(*slot_rt) : nullptr, nullptr, &st.env));
+    if (slot_rt.has_value() && rv.IsScalar()) {
+      rv = CoerceScalarAggregate(std::move(rv), &(*slot_rt));
+    }
     *slot = std::move(rv);
     return OkStatus();
   }
@@ -720,11 +758,13 @@ Status ExecConstStmt(const Stmt& stmt, ConstExecState& st) {
   if (st.flow != FlowKind::kNormal) {
     return OkStatus();
   }
-  if (st.steps >= st.max_steps) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kElaboration, "constant function exceeded step limit", stmt.loc));
+  if (st.budget != nullptr) {
+    if (st.budget->steps >= st.budget->max_steps) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "constant function exceeded step limit", stmt.loc));
+    }
+    ++st.budget->steps;
   }
-  ++st.steps;
   return std::visit(
       [&](const auto& node) -> Status {
         using T = std::decay_t<decltype(node)>;
@@ -760,24 +800,11 @@ Status ExecConstStmt(const Stmt& stmt, ConstExecState& st) {
             if (u->operand != nullptr &&
                 (u->op == UnaryOp::kPreInc || u->op == UnaryOp::kPostInc ||
                  u->op == UnaryOp::kPreDec || u->op == UnaryOp::kPostDec)) {
-              const int64_t delta =
-                  (u->op == UnaryOp::kPreInc || u->op == UnaryOp::kPostInc) ? 1 : -1;
-              if (const auto* id = std::get_if<IdentExpr>(&u->operand->node); id != nullptr) {
-                SV_ASSIGN_OR_RETURN(const int64_t cur, EvalConstCondI64(*u->operand, st));
-                st.env.params.insert_or_assign(id->name, Logic4::FromI64(64, cur + delta, true));
-                return OkStatus();
-              }
-              if (std::holds_alternative<MemberExpr>(u->operand->node) ||
-                  std::holds_alternative<IndexExpr>(u->operand->node)) {
-                SV_ASSIGN_OR_RETURN(AggregateConstValue * slot,
-                                    ResolveAggregateLvalueElab(*u->operand, st.env, st.pkg_envs));
-                int64_t cur = 0;
-                if (const auto* lv = slot->AsLogic(); lv != nullptr && lv->IsKnown()) {
-                  cur = static_cast<int64_t>(lv->Resize(64, lv->IsSigned()).ToU64().value_or(0));
-                }
-                *slot = AggregateConstValue::MakeLogic(Logic4::FromI64(64, cur + delta, true));
-                return OkStatus();
-              }
+              SV_ASSIGN_OR_RETURN(
+                  Logic4 ignored_val,
+                  EvalConstIncDecElab(u->op, *u->operand, st.env, st.pkg_envs, stmt.loc));
+              (void)ignored_val;
+              return OkStatus();
             }
           }
           if (const auto* call = std::get_if<CallExpr>(&node.expr->node);
@@ -1173,13 +1200,141 @@ Status ExecConstStmt(const Stmt& stmt, ConstExecState& st) {
 
 }  // namespace
 
+Result<Logic4> EvalConstIncDecElab(UnaryOp op, const Expr& operand, ElabScopeEnv& mut_env,
+                                   const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
+                                   SourceLoc loc) {
+  const bool is_inc = (op == UnaryOp::kPreInc || op == UnaryOp::kPostInc);
+  const bool is_pre = (op == UnaryOp::kPreInc || op == UnaryOp::kPreDec);
+  auto step_logic = [is_inc](const Logic4& cur, uint32_t w, bool sg, bool four_state) -> Logic4 {
+    const uint32_t eff_w = std::max<uint32_t>(1u, w);
+    const Logic4 base = cur.Resize(eff_w, cur.IsSigned()).Resize(eff_w, sg);
+    const Logic4 one = Logic4::FromU64(eff_w, 1u, sg);
+    Logic4 next = is_inc ? base.Add(one) : base.Sub(one);
+    if (!four_state) {
+      next = next.ToTwoState();
+    }
+    return next;
+  };
+
+  if (const auto* id = std::get_if<IdentExpr>(&operand.node); id != nullptr) {
+    if (!id->package_scope.empty() || !mut_env.params.contains(id->name)) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration,
+          sv::Format("cannot increment/decrement non-mutable identifier '{}'", id->name), loc));
+    }
+    const ResolvedType* target_rt = mut_env.FindParamType(id->name);
+    SV_ASSIGN_OR_RETURN(ConstValue cur_cv, EvalElabConst(operand, mut_env, pkg_envs, std::nullopt,
+                                                         std::nullopt, &mut_env));
+    const auto* cur_lv = std::get_if<Logic4>(&cur_cv);
+    if (cur_lv == nullptr) {
+      return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                         "increment/decrement requires integral operand", loc));
+    }
+    const uint32_t w = (target_rt != nullptr && target_rt->is_packed && target_rt->width > 0u)
+                           ? target_rt->width
+                           : cur_lv->Width();
+    const bool sg =
+        (target_rt != nullptr && target_rt->is_packed) ? target_rt->is_signed : cur_lv->IsSigned();
+    const bool four_state = (target_rt != nullptr) ? target_rt->four_state : true;
+    const uint32_t eff_w = std::max<uint32_t>(1u, w);
+    Logic4 old_val = cur_lv->Resize(eff_w, cur_lv->IsSigned()).Resize(eff_w, sg);
+    if (!four_state) {
+      old_val = old_val.ToTwoState();
+    }
+    Logic4 next_val = step_logic(old_val, eff_w, sg, four_state);
+    mut_env.params.insert_or_assign(id->name, next_val);
+    return is_pre ? next_val : old_val;
+  }
+
+  if (std::holds_alternative<MemberExpr>(operand.node) ||
+      std::holds_alternative<IndexExpr>(operand.node) ||
+      std::holds_alternative<SliceExpr>(operand.node)) {
+    if (auto pslice =
+            TryResolvePackedSlice(operand, mut_env, pkg_envs, /*require_value=*/true, &mut_env);
+        pslice.has_value() && pslice->root_pkg.empty()) {
+      if (const auto pit = mut_env.params.find(pslice->root_name); pit != mut_env.params.end()) {
+        if (auto* dst_lv = std::get_if<Logic4>(&pit->second); dst_lv != nullptr) {
+          const ResolvedType* root_rt = mut_env.FindParamType(pslice->root_name);
+          const bool four_state =
+              pslice->sub_type.four_state && (root_rt == nullptr || root_rt->four_state);
+          const uint32_t eff_w = std::max<uint32_t>(1u, pslice->width);
+          Logic4 old_val =
+              (pslice->oob || pslice->bit_lsb < 0)
+                  ? Logic4::AllX(eff_w, pslice->is_signed)
+                  : ExtractBitsAt(*dst_lv, static_cast<uint32_t>(pslice->bit_lsb), eff_w)
+                        .Resize(eff_w, pslice->is_signed);
+          if (!four_state) {
+            old_val = old_val.ToTwoState();
+          }
+          Logic4 next_val = step_logic(old_val, eff_w, pslice->is_signed, four_state);
+          PatchPackedBits(*dst_lv, next_val, pslice->bit_lsb, eff_w, pslice->oob);
+          return is_pre ? next_val : old_val;
+        }
+      }
+    }
+  }
+
+  if (std::holds_alternative<MemberExpr>(operand.node) ||
+      std::holds_alternative<IndexExpr>(operand.node)) {
+    SV_ASSIGN_OR_RETURN(AggregateConstValue * slot,
+                        ResolveAggregateLvalueElab(operand, mut_env, pkg_envs));
+    const auto* cur_lv = slot->AsLogic();
+    if (cur_lv == nullptr) {
+      return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                         "increment/decrement requires integral operand", loc));
+    }
+    uint32_t w = cur_lv->Width();
+    bool sg = cur_lv->IsSigned();
+    bool four_state = true;
+    if (FindAggregateRootType(operand, mut_env) != nullptr) {
+      const InferredExprTypeElab inf = InferExprTypeWithUnpackedElab(operand, mut_env, pkg_envs);
+      if (inf.unpacked_dims.empty() && inf.type.is_packed && inf.type.width > 0u) {
+        w = inf.type.width;
+        sg = inf.type.is_signed;
+        four_state = inf.type.four_state;
+      }
+    }
+    const uint32_t eff_w = std::max<uint32_t>(1u, w);
+    Logic4 old_val = cur_lv->Resize(eff_w, cur_lv->IsSigned()).Resize(eff_w, sg);
+    if (!four_state) {
+      old_val = old_val.ToTwoState();
+    }
+    Logic4 next_val = step_logic(old_val, eff_w, sg, four_state);
+    *slot = AggregateConstValue::MakeLogic(next_val);
+    return is_pre ? next_val : old_val;
+  }
+
+  return std::unexpected(
+      Error::Make(ErrorCode::kElaboration,
+                  "unsupported operand for increment/decrement in constant function", loc));
+}
+
 Result<AggregateConstValue> EvalElabConstFuncCallAggregate(
     const CallExpr& call, const IdentExpr& callee_id, const ElabScopeEnv& env,
-    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc, uint32_t depth) {
-  if (depth >= kMaxConstFuncDepth) {
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc, uint32_t depth,
+    ElabScopeEnv* mut_env) {
+  ConstEvalBudget local_budget{
+      .depth = depth,
+      .max_depth = env.FindMaxConstFuncDepth(),
+      .steps = 0,
+      .max_steps = env.FindMaxConstFuncSteps(),
+  };
+  ConstEvalBudget* budget = env.FindConstEvalBudget();
+  if (budget == nullptr) {
+    budget = &local_budget;
+  }
+  if (budget->depth >= budget->max_depth) {
     return std::unexpected(
         Error::Make(ErrorCode::kElaboration, "constant function recursion depth exceeded", loc));
   }
+  struct DepthGuard {
+    uint32_t& d;
+    explicit DepthGuard(uint32_t& depth_ref) noexcept : d(depth_ref) { ++d; }
+    ~DepthGuard() noexcept { --d; }
+    DepthGuard(const DepthGuard&) = delete;
+    DepthGuard& operator=(const DepthGuard&) = delete;
+  } depth_guard(budget->depth);
+
   const ElabScopeEnv* lookup = &env;
   if (!callee_id.package_scope.empty()) {
     const auto pit = pkg_envs.find(callee_id.package_scope);
@@ -1198,12 +1353,15 @@ Result<AggregateConstValue> EvalElabConstFuncCallAggregate(
         sv::Format("unsupported function call '{}' in constant expression", callee_id.name), loc));
   }
   const SubprogramDecl& fn = *fn_ptr;
-  const uint32_t max_steps = env.FindMaxConstFuncSteps();
-  ConstExecState st{.env = ElabScopeEnv(lookup),
-                    .pkg_envs = pkg_envs,
-                    .depth = depth + 1,
-                    .max_steps = max_steps};
-  st.env.max_const_func_steps = max_steps;
+  ConstExecState st{.env = ElabScopeEnv(lookup), .pkg_envs = pkg_envs, .budget = budget};
+  st.env.max_const_func_steps = budget->max_steps;
+  st.env.max_const_func_depth = budget->max_depth;
+  st.env.const_eval_budget = budget;
+
+  ElabScopeEnv arg_env(&env);
+  arg_env.max_const_func_steps = budget->max_steps;
+  arg_env.max_const_func_depth = budget->max_depth;
+  arg_env.const_eval_budget = budget;
 
   // Bind formal parameters (positional, named, or default; scalar or aggregate).
   for (size_t i = 0; i < fn.args.size(); ++i) {
@@ -1220,8 +1378,10 @@ Result<AggregateConstValue> EvalElabConstFuncCallAggregate(
         break;
       }
     }
+    bool from_default = false;
     if (arg_expr == nullptr) {
       arg_expr = formal.default_value.get();
+      from_default = true;
     }
 
     ResolvedType formal_rt;
@@ -1249,8 +1409,9 @@ Result<AggregateConstValue> EvalElabConstFuncCallAggregate(
     if (arg_expr != nullptr) {
       SV_ASSIGN_OR_RETURN(
           AggregateConstValue av,
-          EvalElabAggregateConst(*arg_expr, env, pkg_envs, has_formal_rt ? &formal_rt : nullptr,
-                                 formal_udims.empty() ? nullptr : &formal_udims));
+          EvalElabAggregateConst(*arg_expr, arg_env, pkg_envs, has_formal_rt ? &formal_rt : nullptr,
+                                 formal_udims.empty() ? nullptr : &formal_udims,
+                                 from_default ? nullptr : mut_env));
       if (!av.IsScalar()) {
         st.env.AggregateParams().insert_or_assign(formal.name, std::move(av));
       } else {
@@ -1323,9 +1484,11 @@ Result<AggregateConstValue> EvalElabConstFuncCallAggregate(
 
 Result<ConstValue> EvalElabConstFuncCall(
     const CallExpr& call, const IdentExpr& callee_id, const ElabScopeEnv& env,
-    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc, uint32_t depth) {
-  SV_ASSIGN_OR_RETURN(AggregateConstValue res,
-                      EvalElabConstFuncCallAggregate(call, callee_id, env, pkg_envs, loc, depth));
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, SourceLoc loc, uint32_t depth,
+    ElabScopeEnv* mut_env) {
+  SV_ASSIGN_OR_RETURN(
+      AggregateConstValue res,
+      EvalElabConstFuncCallAggregate(call, callee_id, env, pkg_envs, loc, depth, mut_env));
   if (auto scalar = ToConstValue(res); scalar.has_value()) {
     return std::move(*scalar);
   }

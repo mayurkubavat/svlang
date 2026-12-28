@@ -1848,6 +1848,8 @@ struct SvaPropExpr {
   Kind kind = Kind::kSequence;
   /// Flag indicating whether is strong.
   bool is_strong = false;
+  /// Flag indicating explicit `strong(...)` or `weak(...)` wrapper.
+  bool has_explicit_strength = false;
   /// Flag indicating whether has range.
   bool has_range = false;
   /// Range min.
