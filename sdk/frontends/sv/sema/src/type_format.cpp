@@ -511,6 +511,10 @@ std::string FormatDataType(const syntax::DataType& dt) {
         out.append(dt.package_name);
         out.append("::");
       }
+      if (!dt.scope_segments.empty()) {
+        out.append(FormatScopeChain(dt.scope_segments));
+        out.append("::");
+      }
       out.append(dt.type_name);
       out.append(FormatClassParamArgs(dt.class_param_args));
       if (!dt.modport_name.empty()) {

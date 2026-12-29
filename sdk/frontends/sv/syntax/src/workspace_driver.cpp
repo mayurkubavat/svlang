@@ -177,6 +177,7 @@ namespace {
                          (dt.is_type_op ? 16ULL : 0ULL);
   seed = sv::query::HashCombine(seed, flags);
   seed = HashCombineStr(seed, dt.package_name);
+  seed = HashScopeChainSignature(seed, dt.scope_segments);
   seed = HashCombineStr(seed, dt.type_name);
   seed = HashCombineStr(seed, dt.modport_name);
   seed = HashClassParamArgsSignature(seed, dt.class_param_args);
@@ -386,12 +387,113 @@ void AddUniqueName(std::vector<std::string>& out, std::unordered_set<std::string
 }
 
 void CollectDataTypePkgRefs(const DataType& dt, std::vector<std::string>& imported_pkgs,
+                            std::unordered_set<std::string>& seen);
+
+void CollectExprPkgRefs(const Expr* expr, std::vector<std::string>& imported_pkgs,
+                        std::unordered_set<std::string>& seen) {
+  if (expr == nullptr) {
+    return;
+  }
+  auto collect_scope_chain = [&](const std::vector<ScopeSegment>& chain) {
+    if (!chain.empty() && chain.front().param_args.empty()) {
+      AddUniqueName(imported_pkgs, seen, chain.front().name);
+    }
+    for (const ScopeSegment& seg : chain) {
+      for (const ClassParamArg& arg : seg.param_args) {
+        if (arg.type_val != nullptr) {
+          CollectDataTypePkgRefs(*arg.type_val, imported_pkgs, seen);
+        }
+        CollectExprPkgRefs(arg.expr_val.get(), imported_pkgs, seen);
+      }
+    }
+  };
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, IdentExpr>) {
+          AddUniqueName(imported_pkgs, seen, node.package_scope);
+          collect_scope_chain(node.scope_chain);
+        } else if constexpr (std::is_same_v<T, MemberExpr>) {
+          CollectExprPkgRefs(node.base.get(), imported_pkgs, seen);
+        } else if constexpr (std::is_same_v<T, IndexExpr>) {
+          CollectExprPkgRefs(node.base.get(), imported_pkgs, seen);
+          CollectExprPkgRefs(node.index.get(), imported_pkgs, seen);
+        } else if constexpr (std::is_same_v<T, SliceExpr>) {
+          CollectExprPkgRefs(node.base.get(), imported_pkgs, seen);
+          CollectExprPkgRefs(node.lhs.get(), imported_pkgs, seen);
+          CollectExprPkgRefs(node.rhs.get(), imported_pkgs, seen);
+        } else if constexpr (std::is_same_v<T, ConcatExpr>) {
+          for (const ExprPtr& el : node.elements) {
+            CollectExprPkgRefs(el.get(), imported_pkgs, seen);
+          }
+        } else if constexpr (std::is_same_v<T, ReplicateExpr>) {
+          CollectExprPkgRefs(node.count.get(), imported_pkgs, seen);
+          for (const ExprPtr& el : node.elements) {
+            CollectExprPkgRefs(el.get(), imported_pkgs, seen);
+          }
+        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+          CollectExprPkgRefs(node.operand.get(), imported_pkgs, seen);
+        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+          CollectExprPkgRefs(node.lhs.get(), imported_pkgs, seen);
+          CollectExprPkgRefs(node.rhs.get(), imported_pkgs, seen);
+        } else if constexpr (std::is_same_v<T, TernaryExpr>) {
+          CollectExprPkgRefs(node.cond.get(), imported_pkgs, seen);
+          CollectExprPkgRefs(node.then_expr.get(), imported_pkgs, seen);
+          CollectExprPkgRefs(node.else_expr.get(), imported_pkgs, seen);
+        } else if constexpr (std::is_same_v<T, CallExpr>) {
+          CollectExprPkgRefs(node.callee.get(), imported_pkgs, seen);
+          for (const ExprPtr& a : node.args) {
+            CollectExprPkgRefs(a.get(), imported_pkgs, seen);
+          }
+        } else if constexpr (std::is_same_v<T, CastExpr>) {
+          AddUniqueName(imported_pkgs, seen, node.package_scope);
+          collect_scope_chain(node.scope_chain);
+          if (node.target_data_type != nullptr) {
+            CollectDataTypePkgRefs(*node.target_data_type, imported_pkgs, seen);
+          }
+          CollectExprPkgRefs(node.width_expr.get(), imported_pkgs, seen);
+          CollectExprPkgRefs(node.operand.get(), imported_pkgs, seen);
+        } else if constexpr (std::is_same_v<T, AssignPatternExpr>) {
+          AddUniqueName(imported_pkgs, seen, node.package_scope);
+          collect_scope_chain(node.scope_chain);
+          if (node.target_data_type != nullptr) {
+            CollectDataTypePkgRefs(*node.target_data_type, imported_pkgs, seen);
+          }
+          CollectExprPkgRefs(node.size_expr.get(), imported_pkgs, seen);
+          for (const PatternItem& it : node.items) {
+            CollectExprPkgRefs(it.key_expr.get(), imported_pkgs, seen);
+            CollectExprPkgRefs(it.value.get(), imported_pkgs, seen);
+          }
+        } else if constexpr (std::is_same_v<T, TypeArgExpr>) {
+          if (node.type != nullptr) {
+            CollectDataTypePkgRefs(*node.type, imported_pkgs, seen);
+          }
+        } else if constexpr (std::is_same_v<T, TypeOpExpr>) {
+          if (node.data_type != nullptr) {
+            CollectDataTypePkgRefs(*node.data_type, imported_pkgs, seen);
+          }
+          CollectExprPkgRefs(node.expr.get(), imported_pkgs, seen);
+        }
+      },
+      expr->node);
+}
+
+void CollectDataTypePkgRefs(const DataType& dt, std::vector<std::string>& imported_pkgs,
                             std::unordered_set<std::string>& seen) {
   AddUniqueName(imported_pkgs, seen, dt.package_name);
+  for (const ScopeSegment& seg : dt.scope_segments) {
+    for (const ClassParamArg& arg : seg.param_args) {
+      if (arg.type_val != nullptr) {
+        CollectDataTypePkgRefs(*arg.type_val, imported_pkgs, seen);
+      }
+      CollectExprPkgRefs(arg.expr_val.get(), imported_pkgs, seen);
+    }
+  }
   for (const ClassParamArg& arg : dt.class_param_args) {
     if (arg.type_val != nullptr) {
       CollectDataTypePkgRefs(*arg.type_val, imported_pkgs, seen);
     }
+    CollectExprPkgRefs(arg.expr_val.get(), imported_pkgs, seen);
   }
   for (const StructFieldDecl& f : dt.struct_fields) {
     if (f.type != nullptr) {

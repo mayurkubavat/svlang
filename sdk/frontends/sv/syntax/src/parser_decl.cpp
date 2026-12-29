@@ -975,16 +975,18 @@ Result<DataType> Parser::ParseDataType() {
     case TokenKind::kIdent: {
       dt.kind = BaseTypeKind::kNamed;
       std::string cur = Advance().text;
-      // Support `pkg::type_t`, `C#(8)::vec_t`, and `pkg::C#(8)::vec_t`.
+      // Support `pkg::type_t`, `C#(8)::vec_t`, `pkg::C#(8)::vec_t`, `pkg::C::vec_t`,
+      // `Outer#(4)::Inner::t`, and `Outer#(4)::Inner#(8)::t`.
       while (true) {
         if (Check(TokenKind::kHash) && Peek(1).Is(TokenKind::kLParen)) {
           std::vector<ClassParamArg> seg_args;
           Advance();  // '#'
           SV_RETURN_IF_ERROR(ParseClassParamArgs(seg_args));
           if (Match(TokenKind::kDoubleColon)) {
-            if (dt.package_name.empty()) {
-              dt.package_name = std::move(cur);
-            }
+            dt.scope_segments.push_back(ScopeSegment{
+                .name = std::move(cur),
+                .param_args = std::move(seg_args),
+            });
             SV_ASSIGN_OR_RETURN(cur, ExpectIdent("scoped type name"));
             continue;
           }
@@ -992,8 +994,10 @@ Result<DataType> Parser::ParseDataType() {
           break;
         }
         if (Match(TokenKind::kDoubleColon)) {
-          if (dt.package_name.empty()) {
+          if (dt.package_name.empty() && dt.scope_segments.empty()) {
             dt.package_name = std::move(cur);
+          } else {
+            dt.scope_segments.push_back(ScopeSegment{.name = std::move(cur)});
           }
           SV_ASSIGN_OR_RETURN(cur, ExpectIdent("scoped type name"));
           continue;
@@ -1001,9 +1005,10 @@ Result<DataType> Parser::ParseDataType() {
         break;
       }
       dt.type_name = std::move(cur);
-      if ((dt.package_name == "std" && dt.type_name == "weak_reference") ||
-          (dt.package_name.empty() && dt.type_name == "weak_reference" &&
-           !dt.class_param_args.empty())) {
+      if ((dt.package_name == "std" && dt.scope_segments.empty() &&
+           dt.type_name == "weak_reference") ||
+          (dt.package_name.empty() && dt.scope_segments.empty() &&
+           dt.type_name == "weak_reference" && !dt.class_param_args.empty())) {
         SV_RETURN_IF_ERROR(RequireFeature(LrmFeature::kSv2023WeakReference,
                                           "'weak_reference' built-in class", dt.loc));
       }
