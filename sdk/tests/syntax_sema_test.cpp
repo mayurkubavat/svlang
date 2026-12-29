@@ -4020,6 +4020,166 @@ endmodule
   }
 }
 
+void TestMacroStringificationWithTokenPasting() {
+  const std::string src = R"sv(
+`define PFX_SFX(ARG) `"prefix_``ARG``_suffix`"
+`define BARE_PASTE(ARG) `"``ARG```"
+`define ESC_QUOTE_PASTE(ARG) `"msg `\`"``ARG```\`"`"
+`define EMBED_QUOTE_PASTE(ARG) `"msg "``ARG``" end`"
+`define PASTE(a, b) a``b
+`define STR(x) `"x`"
+`define PLAIN_NO_EXPAND(ARG) "``ARG``"
+
+module m_stringify_paste;
+  localparam string S0 = `PFX_SFX(my_sig);
+  localparam string S1 = `BARE_PASTE(val_42);
+  localparam string S2 = `ESC_QUOTE_PASTE(sig_a);
+  localparam string S3 = `EMBED_QUOTE_PASTE(sig_b);
+  localparam string S4 = `STR(`PASTE(foo, bar));
+  localparam string S5 = `STR(left``right);
+  localparam string S6 = `PLAIN_NO_EXPAND(hello);
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  const uint32_t fid = sm.AddBuffer("macro_stringify_paste.sv", src);
+  sv::syntax::PreprocessOptions pp_opts;
+  pp_opts.diagnostics = &diags;
+  sv::syntax::Preprocessor pp(sm, pp_opts);
+  auto out = pp.PreprocessFiles({fid});
+  EXPECT_TRUE(out.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!out.has_value()) {
+    return;
+  }
+
+  std::vector<std::string> str_toks;
+  for (const sv::syntax::Token& tok : out->tokens) {
+    if (tok.Is(sv::syntax::TokenKind::kStringLiteral)) {
+      str_toks.push_back(tok.text);
+    }
+  }
+  EXPECT_TRUE(str_toks.size() == 7u);
+  if (str_toks.size() == 7u) {
+    EXPECT_TRUE(str_toks[0] == "prefix_my_sig_suffix");
+    EXPECT_TRUE(str_toks[1] == "val_42");
+    EXPECT_TRUE(str_toks[2] == "msg \"sig_a\"");
+    EXPECT_TRUE(str_toks[3] == "msg \"sig_b\" end");
+    EXPECT_TRUE(str_toks[4] == "foobar");
+    EXPECT_TRUE(str_toks[5] == "leftright");
+    // Negative guard (IEEE 1800-2023 §22.5.1): plain `"``ARG``"` outside `" ... `" must NOT expand.
+    EXPECT_TRUE(str_toks[6] == "``ARG``");
+  }
+
+  auto cu = sv::syntax::ParseTokens(*out, {}, &sm, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+
+  // Parity for \n/\t escapes adjacent to formal parameters, triple-quoted strings with embedded `"`,
+  // nested `"..."` macros/args, and `apply_bindings` substituting inside `"x`" args.
+  {
+    const std::string parity_src = R"sv(
+`define FMT(n) `"line1\n n`"
+`define FMT_T(t, ARG) `"col1\t ARG\t t`"
+`define FMT_EMBED(n, t, ARG) `"hdr "a\nb\tARG\t" n t`"
+`define TQ_OBJ """say "hi" ok"""
+`define WRAP_TQ `"tq=`TQ_OBJ`"
+`define INNER_Q `"hello`"
+`define OUTER_Q `"wrapped `INNER_Q`"
+`define STR(x) `"x`"
+`define ID(y) y
+`define OUTER_BIND(x) `"`ID(`"x`")`"
+
+module m_stringify_parity;
+  localparam string E0 = `FMT(42);
+  localparam string E1 = `FMT_T(end, val);
+  localparam string E2 = `FMT_EMBED(1, 2, ok);
+  localparam string E3 = `WRAP_TQ;
+  localparam string E4 = `STR("""say "hi" ok""");
+  localparam string E5 = `OUTER_Q;
+  localparam string E6 = `STR(`"hello`");
+  localparam string E7 = `OUTER_BIND(val);
+endmodule
+)sv";
+    sv::syntax::SourceManager psm;
+    sv::DiagnosticBag pdiags;
+    const uint32_t pfid = psm.AddBuffer("macro_stringify_parity.sv", parity_src);
+    sv::syntax::PreprocessOptions popts;
+    popts.diagnostics = &pdiags;
+    sv::syntax::Preprocessor ppp(psm, popts);
+    auto pout = ppp.PreprocessFiles({pfid});
+    EXPECT_TRUE(pout.has_value());
+    EXPECT_TRUE(!pdiags.HasErrors());
+    if (pout.has_value()) {
+      std::vector<std::string> pstrs;
+      for (const sv::syntax::Token& tok : pout->tokens) {
+        if (tok.Is(sv::syntax::TokenKind::kStringLiteral)) {
+          pstrs.push_back(tok.text);
+        }
+      }
+      EXPECT_TRUE(pstrs.size() == 8u);
+      if (pstrs.size() == 8u) {
+        EXPECT_TRUE(pstrs[0] == "line1\n 42");
+        EXPECT_TRUE(pstrs[1] == "col1\t val\t end");
+        EXPECT_TRUE(pstrs[2] == "hdr \"a\nb\tok\t\" 1 2");
+        EXPECT_TRUE(pstrs[3] == "tq=\"\"\"say \"hi\" ok\"\"\"");
+        EXPECT_TRUE(pstrs[4] == "\"\"\"say \"hi\" ok\"\"\"");
+        EXPECT_TRUE(pstrs[5] == "wrapped \"hello\"");
+        EXPECT_TRUE(pstrs[6] == "\"hello\"");
+        EXPECT_TRUE(pstrs[7] == "\"val\"");
+      }
+      auto pcu = sv::syntax::ParseTokens(*pout, {}, &psm, &pdiags);
+      EXPECT_TRUE(pcu.has_value());
+      EXPECT_TRUE(!pdiags.HasErrors());
+    }
+  }
+
+  // Guard checks: direct recursion, mutual recursion, depth limit, and exponential apply_bindings
+  // byte-limit inside `" ... `" must fail cleanly with diagnostics.
+  auto expect_pp_error = [](std::string_view test_src, std::string_view expected_substr,
+                            sv::syntax::PreprocessOptions opts = {}) {
+    sv::syntax::SourceManager esm;
+    const uint32_t efid = esm.AddBuffer("macro_err.sv", std::string(test_src));
+    sv::syntax::Preprocessor epp(esm, std::move(opts));
+    auto eout = epp.PreprocessFiles({efid});
+    EXPECT_TRUE(!eout.has_value());
+    if (!eout.has_value()) {
+      EXPECT_TRUE(eout.error().message.find(expected_substr) != std::string::npos);
+    }
+  };
+
+  expect_pp_error("`define REC `\"`REC`\"\nlocalparam string S = `REC;\n",
+                  "recursive macro expansion");
+  expect_pp_error("`define REC `REC\n`define STR(x) `\"x`\"\nlocalparam string S = `STR(`REC);\n",
+                  "recursive macro expansion");
+  expect_pp_error(
+      "`define A `B\n`define B `A\n`define STR(x) `\"x`\"\nlocalparam string S = `STR(`A);\n",
+      "recursive macro expansion");
+  expect_pp_error(
+      "`define A `B\n`define B `A\n`define WRAP `\"`A`\"\nlocalparam string S = `WRAP;\n",
+      "recursive macro expansion");
+  {
+    sv::syntax::PreprocessOptions dopts;
+    dopts.max_macro_depth = 3;
+    expect_pp_error(
+        "`define D0 x\n`define D1 `D0\n`define D2 `D1\n`define D3 `D2\n`define D4 `D3\n"
+        "`define WRAP `\"`D4`\"\nlocalparam string S = `WRAP;\n",
+        "macro expansion depth exceeded", dopts);
+  }
+  {
+    sv::syntax::PreprocessOptions bopts;
+    bopts.max_expanded_bytes = 256;
+    expect_pp_error(
+        "`define B0(x) `\"x x x x`\"\n"
+        "`define B1(x) `\"`B0(x x x x)`\"\n"
+        "`define B2(x) `\"`B1(x x x x)`\"\n"
+        "`define B3(x) `\"`B2(x x x x)`\"\n"
+        "localparam string S = `B3(abcdefghij);\n",
+        "exceeds 256 bytes limit", bopts);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4060,6 +4220,7 @@ int main() {
   TestStickyTypeParamResetInParamPortLists();
   TestUnqualifiedForwardTypedef();
   TestChainedScopeQualifiersInForeach();
+  TestMacroStringificationWithTokenPasting();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

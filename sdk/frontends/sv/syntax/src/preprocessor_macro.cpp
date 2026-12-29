@@ -27,8 +27,49 @@ namespace pp_detail {
 std::string ReadLogicalLine(std::string_view s, size_t& pos) {
   std::string line;
   bool in_str = false;
+  bool in_macro_str = false;
   while (pos < s.size()) {
     const char c = s[pos];
+    if (in_macro_str) {
+      if (c == '`' && pos + 3 < s.size() && s[pos + 1] == '\\' && s[pos + 2] == '`' &&
+          s[pos + 3] == '"') {
+        line.append(s.substr(pos, 4));
+        pos += 4;
+        continue;
+      }
+      if (c == '`' && pos + 2 < s.size() && s[pos + 1] == '\\' && s[pos + 2] == '"') {
+        line.append(s.substr(pos, 3));
+        pos += 3;
+        continue;
+      }
+      if (c == '`' && pos + 1 < s.size() && s[pos + 1] == '`') {
+        line.append("``");
+        pos += 2;
+        continue;
+      }
+      if (c == '`' && pos + 1 < s.size() && s[pos + 1] == '"') {
+        in_macro_str = false;
+        line.append("`\"");
+        pos += 2;
+        continue;
+      }
+      if (c == '\\') {
+        size_t look = pos + 1;
+        while (look < s.size() && (s[look] == ' ' || s[look] == '\t' || s[look] == '\r')) {
+          ++look;
+        }
+        if (look < s.size() && s[look] == '\n') {
+          pos = look + 1;
+          continue;
+        }
+      }
+      if (c == '\n') {
+        ++pos;
+        break;
+      }
+      line.push_back(s[pos++]);
+      continue;
+    }
     if (in_str) {
       if (c == '\\') {
         if (pos + 1 < s.size() && s[pos + 1] == '\n') {
@@ -56,6 +97,12 @@ std::string ReadLogicalLine(std::string_view s, size_t& pos) {
       }
       line.push_back(c);
       ++pos;
+      continue;
+    }
+    if (c == '`' && pos + 1 < s.size() && s[pos + 1] == '"') {
+      in_macro_str = true;
+      line.append("`\"");
+      pos += 2;
       continue;
     }
     if (c == '"') {
@@ -218,6 +265,131 @@ void SkipDefineParamWs(std::string_view text, size_t& pos, bool allow_multiline)
     }
     break;
   }
+}
+
+bool ParseMacroCallArgs(std::string_view text, size_t& pos, std::vector<std::string>& args_out,
+                        bool zero_params) {
+  args_out.clear();
+  size_t p = pos;
+  while (p < text.size()) {
+    if (std::isspace(static_cast<unsigned char>(text[p])) != 0) {
+      ++p;
+    } else if (text[p] == '/' && p + 1 < text.size() && text[p + 1] == '/') {
+      while (p < text.size() && text[p] != '\n') {
+        ++p;
+      }
+    } else if (text[p] == '/' && p + 1 < text.size() && text[p + 1] == '*') {
+      p += 2;
+      while (p + 1 < text.size() && (text[p] != '*' || text[p + 1] != '/')) {
+        ++p;
+      }
+      p = (p + 1 < text.size()) ? (p + 2) : text.size();
+    } else {
+      break;
+    }
+  }
+  if (p >= text.size() || text[p] != '(') {
+    return false;
+  }
+  ++p;
+  int paren_depth = 1;
+  int brace_depth = 0;
+  int bracket_depth = 0;
+  std::string cur;
+  bool in_str = false;
+  bool in_macro_str = false;
+  while (p < text.size() && paren_depth > 0) {
+    const char ch = text[p++];
+    if (in_macro_str) {
+      cur.push_back(ch);
+      if (ch == '`' && p + 2 < text.size() && text[p] == '\\' && text[p + 1] == '`' &&
+          text[p + 2] == '"') {
+        cur.append(text.substr(p, 3));
+        p += 3;
+      } else if (ch == '`' && p + 1 < text.size() && text[p] == '\\' && text[p + 1] == '"') {
+        cur.append(text.substr(p, 2));
+        p += 2;
+      } else if (ch == '`' && p < text.size() && text[p] == '`') {
+        cur.push_back(text[p++]);
+      } else if (ch == '`' && p < text.size() && text[p] == '"') {
+        cur.push_back(text[p++]);
+        in_macro_str = false;
+      }
+      continue;
+    }
+    if (in_str) {
+      cur.push_back(ch);
+      if (ch == '\\' && p < text.size()) {
+        cur.push_back(text[p++]);
+      } else if (ch == '"') {
+        in_str = false;
+      }
+      continue;
+    }
+    if (ch == '/' && p < text.size() && text[p] == '/') {
+      ++p;
+      while (p < text.size() && text[p] != '\n') {
+        ++p;
+      }
+      cur.push_back(' ');
+      continue;
+    }
+    if (ch == '/' && p < text.size() && text[p] == '*') {
+      ++p;
+      while (p + 1 < text.size() && (text[p] != '*' || text[p + 1] != '/')) {
+        ++p;
+      }
+      p = (p + 1 < text.size()) ? (p + 2) : text.size();
+      cur.push_back(' ');
+      continue;
+    }
+    if (ch == '`' && p < text.size() && text[p] == '"') {
+      in_macro_str = true;
+      cur.push_back(ch);
+      cur.push_back(text[p++]);
+    } else if (ch == '"') {
+      in_str = true;
+      cur.push_back(ch);
+    } else if (ch == '(') {
+      ++paren_depth;
+      cur.push_back(ch);
+    } else if (ch == ')') {
+      --paren_depth;
+      if (paren_depth == 0) {
+        if (!(zero_params && args_out.empty() && Trim(cur).empty())) {
+          args_out.emplace_back(Trim(cur));
+        }
+        break;
+      }
+      cur.push_back(ch);
+    } else if (ch == '{') {
+      ++brace_depth;
+      cur.push_back(ch);
+    } else if (ch == '}') {
+      if (brace_depth > 0) {
+        --brace_depth;
+      }
+      cur.push_back(ch);
+    } else if (ch == '[') {
+      ++bracket_depth;
+      cur.push_back(ch);
+    } else if (ch == ']') {
+      if (bracket_depth > 0) {
+        --bracket_depth;
+      }
+      cur.push_back(ch);
+    } else if (ch == ',' && paren_depth == 1 && brace_depth == 0 && bracket_depth == 0) {
+      args_out.emplace_back(Trim(cur));
+      cur.clear();
+    } else {
+      cur.push_back(ch);
+    }
+  }
+  if (paren_depth != 0) {
+    return false;
+  }
+  pos = p;
+  return true;
 }
 
 }  // namespace
@@ -457,164 +629,461 @@ Status Preprocessor::ParseTimescale(std::string_view text, size_t& pos, SourceLo
 Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
                                                   const std::vector<std::string>& args,
                                                   SourceLoc call_loc) const {
-  const MacroDef& def = compiled.def;
-  using Binding = std::pair<std::string_view, std::string_view>;
-  std::array<Binding, 16> small_bindings{};
-  std::vector<Binding> heap_bindings;
-  size_t binding_count = 0;
-
-  auto add_binding = [&](std::string_view param, std::string_view val) {
-    if (binding_count < small_bindings.size()) {
-      small_bindings[binding_count++] = {param, val};
-    } else {
-      if (heap_bindings.empty()) {
-        heap_bindings.assign(small_bindings.begin(), small_bindings.end());
-      }
-      heap_bindings.emplace_back(param, val);
-      ++binding_count;
-    }
-  };
-  auto find_binding = [&](std::string_view word) noexcept -> std::optional<std::string_view> {
-    if (heap_bindings.empty()) {
-      for (size_t k = 0; k < binding_count; ++k) {
-        if (small_bindings[k].first == word) {
-          return small_bindings[k].second;
-        }
-      }
-    } else {
-      for (const auto& [param, val] : heap_bindings) {
-        if (param == word) {
-          return val;
-        }
-      }
-    }
-    return std::nullopt;
-  };
-
-  if (def.function_like) {
-    if (args.size() > def.params.size()) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kCompile,
-                      sv::Format("macro '`{}' expects at most {} arguments, got {}", def.name,
-                                 def.params.size(), args.size()),
-                      call_loc));
-    }
-    for (size_t i = 0; i < def.params.size(); ++i) {
-      if (i < args.size() && !args[i].empty()) {
-        add_binding(def.params[i], args[i]);
-      } else if (i < def.defaults.size() && def.defaults[i].has_value()) {
-        const std::optional<std::string>& dflt = def.defaults[i];
-        if (dflt.has_value()) {
-          add_binding(def.params[i], *dflt);
-        }
-      } else if (i < args.size()) {
-        add_binding(def.params[i], std::string_view{});
-      } else {
-        return std::unexpected(Error::Make(ErrorCode::kCompile,
-                                           sv::Format("macro '`{}' expects {} arguments, got {}",
-                                                      def.name, def.params.size(), args.size()),
-                                           call_loc));
-      }
-    }
-  } else if (!compiled.has_backtick) {
-    return def.body;
+  if (!compiled.def.function_like && !compiled.has_backtick) {
+    return compiled.def.body;
   }
 
-  // Replace identifier tokens matching parameters, strip ` `` ` token-pasting,
-  // turn `` `" `` into `"` and `` `\`" `` into `\"`, expand nested macros inside
-  // `` `" ... `" `` stringification (e.g. Accellera `UVM_VERSION_STRING`), and
-  // preserve plain `"..."` literals without formal-parameter substitution (IEEE 1800 §22.5.1).
-  std::string out;
-  out.reserve(def.body.size() + 32);
-  size_t i = 0;
-  bool in_plain_str = false;
-  bool in_macro_str = false;
-  const std::string_view body = def.body;
-  while (i < body.size()) {
-    if (in_plain_str) {
-      const char ch = body[i++];
-      out.push_back(ch);
-      if (ch == '\\' && i < body.size()) {
-        out.push_back(body[i++]);
-      } else if (ch == '"') {
-        in_plain_str = false;
-      }
-      continue;
-    }
-    if (body[i] == '`' && i + 3 < body.size() && body[i + 1] == '\\' && body[i + 2] == '`' &&
-        body[i + 3] == '"') {
-      out.push_back('\\');
-      out.push_back('"');
-      i += 4;
-      continue;
-    }
-    if (body[i] == '`' && i + 2 < body.size() && body[i + 1] == '\\' && body[i + 2] == '"') {
-      out.push_back('\\');
-      out.push_back('"');
-      i += 3;
-      continue;
-    }
-    if (body[i] == '`' && i + 1 < body.size() && body[i + 1] == '`') {
-      i += 2;
-      continue;
-    }
-    if (body[i] == '`' && i + 1 < body.size() && body[i + 1] == '"') {
-      in_macro_str = !in_macro_str;
-      out.push_back('"');
-      i += 2;
-      continue;
-    }
-    if (in_macro_str && body[i] == '`' && i + 1 < body.size() && IsIdentStart(body[i + 1])) {
-      size_t mpos = i + 1;
-      while (mpos < body.size() && IsIdentCont(body[mpos])) {
-        ++mpos;
-      }
-      const std::string_view mname = body.substr(i + 1, mpos - (i + 1));
-      if (const auto mit = macros_.find(mname); mit != macros_.end() &&
-                                                !mit->second->def.function_like &&
-                                                mit->second->def.name != def.name) {
-        auto sub = SubstituteMacro(*mit->second, {}, call_loc);
-        if (sub.has_value()) {
-          out += *sub;
-          i = mpos;
-          continue;
+  struct MacroSubstitutor {
+    const decltype(macros_)& macros;
+    const PreprocessOptions& options;
+    const std::vector<std::string>& outer_active;
+    SourceLoc call_loc;
+    std::vector<std::string_view> local_active;
+
+    struct ActiveGuard {
+      std::vector<std::string_view>& stack;
+      bool active;
+      ActiveGuard(std::vector<std::string_view>& s, bool enabled, std::string_view name)
+          : stack(s), active(enabled) {
+        if (active) {
+          stack.push_back(name);
         }
       }
-    }
-    if (body[i] == '"' && !in_macro_str) {
-      in_plain_str = true;
-      out.push_back('"');
-      ++i;
-      continue;
-    }
-    if (IsIdentStart(body[i])) {
-      const size_t start = i;
-      while (i < body.size() && IsIdentCont(body[i])) {
-        ++i;
+      ~ActiveGuard() noexcept {
+        if (active) {
+          stack.pop_back();
+        }
       }
-      const std::string_view word = body.substr(start, i - start);
-      if (const auto bound = find_binding(word); bound.has_value()) {
-        out.append(*bound);
-      } else {
-        out.append(word);
+      ActiveGuard(const ActiveGuard&) = delete;
+      ActiveGuard& operator=(const ActiveGuard&) = delete;
+    };
+
+    [[nodiscard]] bool IsActiveMacro(std::string_view name) const noexcept {
+      for (const std::string& active : outer_active) {
+        if (active == name) {
+          return true;
+        }
       }
-      if (options_.max_expanded_bytes > 0 && out.size() > options_.max_expanded_bytes) {
+      for (const std::string_view active : local_active) {
+        if (active == name) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    [[nodiscard]] Status CheckSize(size_t sz, std::string_view macro_name) const {
+      if (options.max_expanded_bytes > 0 && sz > options.max_expanded_bytes) {
         return std::unexpected(Error::Make(ErrorCode::kCompile,
                                            sv::Format("expanded macro '`{}' exceeds {} bytes limit",
-                                                      def.name, options_.max_expanded_bytes),
+                                                      macro_name, options.max_expanded_bytes),
                                            call_loc));
       }
-      continue;
+      return OkStatus();
     }
-    out.push_back(body[i++]);
-    if (options_.max_expanded_bytes > 0 && out.size() > options_.max_expanded_bytes) {
-      return std::unexpected(Error::Make(ErrorCode::kCompile,
-                                         sv::Format("expanded macro '`{}' exceeds {} bytes limit",
-                                                    def.name, options_.max_expanded_bytes),
-                                         call_loc));
+
+    [[nodiscard]] Status ExpandNestedInMacroStr(const CompiledMacro& target, std::string_view mname,
+                                                const std::vector<std::string>& sub_args,
+                                                std::string& out, std::string_view owner_name,
+                                                uint32_t depth) {
+      if (depth >= options.max_macro_depth) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kCompile,
+                        sv::Format("macro expansion depth exceeded for '`{}'", mname), call_loc));
+      }
+      if (target.self_referencing && IsActiveMacro(mname)) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kCompile,
+                        sv::Format("recursive macro expansion detected for '`{}'", mname),
+                        call_loc));
+      }
+      ActiveGuard guard(local_active, target.self_referencing, mname);
+      auto sub = Substitute(target, sub_args, depth + 1);
+      if (!sub.has_value()) {
+        return std::unexpected(sub.error());
+      }
+      return AppendInMacroStr(*sub, out, owner_name, depth + 1);
     }
+
+    [[nodiscard]] Status AppendInMacroStr(std::string_view text, std::string& out,
+                                          std::string_view owner_name, uint32_t depth) {
+      bool in_arg_str = false;
+      size_t p = 0;
+      while (p < text.size()) {
+        SV_RETURN_IF_ERROR(CheckSize(out.size(), owner_name));
+        if (in_arg_str) {
+          if (text[p] == '\\' && p + 1 < text.size()) {
+            out.push_back(text[p]);
+            out.push_back(text[p + 1]);
+            p += 2;
+            continue;
+          }
+          if (text[p] == '"') {
+            in_arg_str = false;
+            out.append("\\\"");
+            ++p;
+            continue;
+          }
+          out.push_back(text[p++]);
+          continue;
+        }
+        if (text[p] == '"' && p + 2 < text.size() && text[p + 1] == '"' && text[p + 2] == '"') {
+          out.append("\\\"\\\"\\\"");
+          p += 3;
+          while (p < text.size()) {
+            SV_RETURN_IF_ERROR(CheckSize(out.size(), owner_name));
+            if (text[p] == '\\' && p + 1 < text.size()) {
+              out.push_back(text[p]);
+              out.push_back(text[p + 1]);
+              p += 2;
+            } else if (text[p] == '"' && p + 2 < text.size() && text[p + 1] == '"' &&
+                       text[p + 2] == '"') {
+              out.append("\\\"\\\"\\\"");
+              p += 3;
+              break;
+            } else if (text[p] == '"') {
+              out.append("\\\"");
+              ++p;
+            } else {
+              out.push_back(text[p++]);
+            }
+          }
+          continue;
+        }
+        if (text[p] == '"') {
+          in_arg_str = true;
+          out.append("\\\"");
+          ++p;
+          continue;
+        }
+        if (text[p] == '`' && p + 3 < text.size() && text[p + 1] == '\\' &&
+            text[p + 2] == '`' && text[p + 3] == '"') {
+          out.append("\\\"");
+          p += 4;
+          continue;
+        }
+        if (text[p] == '`' && p + 2 < text.size() && text[p + 1] == '\\' && text[p + 2] == '"') {
+          out.append("\\\"");
+          p += 3;
+          continue;
+        }
+        if (text[p] == '`' && p + 1 < text.size() && text[p + 1] == '`') {
+          p += 2;
+          continue;
+        }
+        if (text[p] == '`' && p + 1 < text.size() && text[p + 1] == '"') {
+          out.append("\\\"");
+          p += 2;
+          continue;
+        }
+        if (text[p] == '\\' && p + 1 < text.size() && text[p + 1] != '`') {
+          out.push_back(text[p]);
+          out.push_back(text[p + 1]);
+          p += 2;
+          continue;
+        }
+        if (text[p] == '`' && p + 1 < text.size() && IsIdentStart(text[p + 1])) {
+          size_t mpos = p + 1;
+          while (mpos < text.size() && IsIdentCont(text[mpos])) {
+            ++mpos;
+          }
+          const std::string_view mname = text.substr(p + 1, mpos - (p + 1));
+          if (const auto mit = macros.find(mname); mit != macros.end()) {
+            const CompiledMacro& target = *mit->second;
+            if (!target.def.function_like) {
+              SV_RETURN_IF_ERROR(
+                  ExpandNestedInMacroStr(target, mname, {}, out, owner_name, depth));
+              p = mpos;
+              continue;
+            }
+            size_t after_args = mpos;
+            std::vector<std::string> sub_args;
+            if (ParseMacroCallArgs(text, after_args, sub_args, target.def.params.empty())) {
+              SV_RETURN_IF_ERROR(
+                  ExpandNestedInMacroStr(target, mname, sub_args, out, owner_name, depth));
+              p = after_args;
+              continue;
+            }
+          }
+        }
+        out.push_back(text[p++]);
+      }
+      return CheckSize(out.size(), owner_name);
+    }
+
+    [[nodiscard]] Result<std::string> Substitute(const CompiledMacro& c,
+                                                 const std::vector<std::string>& a,
+                                                 uint32_t depth) {
+      const MacroDef& def = c.def;
+      using Binding = std::pair<std::string_view, std::string_view>;
+      std::array<Binding, 16> small_bindings{};
+      std::vector<Binding> heap_bindings;
+      size_t binding_count = 0;
+
+      auto add_binding = [&](std::string_view param, std::string_view val) {
+        if (binding_count < small_bindings.size()) {
+          small_bindings[binding_count++] = {param, val};
+        } else {
+          if (heap_bindings.empty()) {
+            heap_bindings.assign(small_bindings.begin(), small_bindings.end());
+          }
+          heap_bindings.emplace_back(param, val);
+          ++binding_count;
+        }
+      };
+      auto find_binding = [&](std::string_view word) noexcept -> std::optional<std::string_view> {
+        if (heap_bindings.empty()) {
+          for (size_t k = 0; k < binding_count; ++k) {
+            if (small_bindings[k].first == word) {
+              return small_bindings[k].second;
+            }
+          }
+        } else {
+          for (const auto& [param, val] : heap_bindings) {
+            if (param == word) {
+              return val;
+            }
+          }
+        }
+        return std::nullopt;
+      };
+      auto apply_bindings = [&](std::string_view raw) -> Result<std::string> {
+        if (binding_count == 0) {
+          SV_RETURN_IF_ERROR(CheckSize(raw.size(), def.name));
+          return std::string(raw);
+        }
+        std::string res;
+        res.reserve(raw.size());
+        bool in_s = false;
+        bool in_ms = false;
+        size_t k = 0;
+        while (k < raw.size()) {
+          if (in_s) {
+            const char ch = raw[k++];
+            res.push_back(ch);
+            if (ch == '\\' && k < raw.size()) {
+              res.push_back(raw[k++]);
+            } else if (ch == '"') {
+              in_s = false;
+            }
+            SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
+            continue;
+          }
+          if (raw[k] == '`' && k + 3 < raw.size() && raw[k + 1] == '\\' && raw[k + 2] == '`' &&
+              raw[k + 3] == '"') {
+            res.append(raw.substr(k, 4));
+            k += 4;
+            SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
+            continue;
+          }
+          if (raw[k] == '`' && k + 2 < raw.size() && raw[k + 1] == '\\' && raw[k + 2] == '"') {
+            res.append(raw.substr(k, 3));
+            k += 3;
+            SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
+            continue;
+          }
+          if (raw[k] == '`' && k + 1 < raw.size() && raw[k + 1] == '`') {
+            k += 2;
+            continue;
+          }
+          if (raw[k] == '`' && k + 1 < raw.size() && raw[k + 1] == '"') {
+            in_ms = !in_ms;
+            res.append("`\"");
+            k += 2;
+            SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
+            continue;
+          }
+          if (in_ms && raw[k] == '\\' && k + 1 < raw.size() && raw[k + 1] != '`') {
+            res.push_back(raw[k]);
+            res.push_back(raw[k + 1]);
+            k += 2;
+            SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
+            continue;
+          }
+          if (raw[k] == '"' && !in_ms) {
+            in_s = true;
+            res.push_back(raw[k++]);
+            SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
+            continue;
+          }
+          if (IsIdentStart(raw[k])) {
+            const size_t st = k;
+            while (k < raw.size() && IsIdentCont(raw[k])) {
+              ++k;
+            }
+            const std::string_view w = raw.substr(st, k - st);
+            if (const auto b = find_binding(w); b.has_value()) {
+              res.append(*b);
+            } else {
+              res.append(w);
+            }
+            SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
+            continue;
+          }
+          res.push_back(raw[k++]);
+          SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
+        }
+        return res;
+      };
+
+      if (def.function_like) {
+        if (a.size() > def.params.size()) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kCompile,
+                          sv::Format("macro '`{}' expects at most {} arguments, got {}", def.name,
+                                     def.params.size(), a.size()),
+                          call_loc));
+        }
+        for (size_t idx = 0; idx < def.params.size(); ++idx) {
+          if (idx < a.size() && !a[idx].empty()) {
+            add_binding(def.params[idx], a[idx]);
+          } else if (idx < def.defaults.size() && def.defaults[idx].has_value()) {
+            add_binding(def.params[idx], *def.defaults[idx]);
+          } else if (idx < a.size()) {
+            add_binding(def.params[idx], std::string_view{});
+          } else {
+            return std::unexpected(
+                Error::Make(ErrorCode::kCompile,
+                            sv::Format("macro '`{}' expects {} arguments, got {}", def.name,
+                                       def.params.size(), a.size()),
+                            call_loc));
+          }
+        }
+      } else if (!c.has_backtick) {
+        return def.body;
+      }
+
+      // Replace identifier tokens matching parameters, strip ` `` ` token-pasting,
+      // turn `` `" `` into `"` and `` `\`" `` into `\"`, escape embedded plain `"`
+      // inside `` `" ... `" ``, expand nested macros inside `` `" ... `" ``, and
+      // preserve plain `"..."` literals outside `` `" ... `" `` without substitution
+      // (IEEE 1800-2023 §22.5.1).
+      std::string out;
+      out.reserve(def.body.size() + 32);
+      size_t i = 0;
+      bool in_plain_str = false;
+      bool in_macro_str = false;
+      const std::string_view body = def.body;
+      while (i < body.size()) {
+        if (in_plain_str) {
+          const char ch = body[i++];
+          out.push_back(ch);
+          if (ch == '\\' && i < body.size()) {
+            out.push_back(body[i++]);
+          } else if (ch == '"') {
+            in_plain_str = false;
+          }
+          continue;
+        }
+        if (body[i] == '`' && i + 3 < body.size() && body[i + 1] == '\\' && body[i + 2] == '`' &&
+            body[i + 3] == '"') {
+          out.append("\\\"");
+          i += 4;
+          continue;
+        }
+        if (body[i] == '`' && i + 2 < body.size() && body[i + 1] == '\\' && body[i + 2] == '"') {
+          out.append("\\\"");
+          i += 3;
+          continue;
+        }
+        if (body[i] == '`' && i + 1 < body.size() && body[i + 1] == '`') {
+          i += 2;
+          continue;
+        }
+        if (body[i] == '`' && i + 1 < body.size() && body[i + 1] == '"') {
+          in_macro_str = !in_macro_str;
+          out.push_back('"');
+          i += 2;
+          continue;
+        }
+        if (in_macro_str && body[i] == '`' && i + 1 < body.size() && IsIdentStart(body[i + 1])) {
+          size_t mpos = i + 1;
+          while (mpos < body.size() && IsIdentCont(body[mpos])) {
+            ++mpos;
+          }
+          const std::string_view mname = body.substr(i + 1, mpos - (i + 1));
+          if (const auto mit = macros.find(mname); mit != macros.end()) {
+            const CompiledMacro& target = *mit->second;
+            if (!target.def.function_like) {
+              SV_RETURN_IF_ERROR(
+                  ExpandNestedInMacroStr(target, mname, {}, out, def.name, depth));
+              i = mpos;
+              continue;
+            }
+            size_t after_args = mpos;
+            std::vector<std::string> sub_args;
+            if (ParseMacroCallArgs(body, after_args, sub_args, target.def.params.empty())) {
+              size_t total_arg_bytes = 0;
+              for (std::string& sa : sub_args) {
+                auto bound_arg = apply_bindings(sa);
+                if (!bound_arg.has_value()) {
+                  return std::unexpected(bound_arg.error());
+                }
+                sa = std::move(*bound_arg);
+                total_arg_bytes += sa.size();
+                SV_RETURN_IF_ERROR(CheckSize(total_arg_bytes, def.name));
+              }
+              SV_RETURN_IF_ERROR(
+                  ExpandNestedInMacroStr(target, mname, sub_args, out, def.name, depth));
+              i = after_args;
+              continue;
+            }
+          }
+        }
+        if (in_macro_str && body[i] == '\\' && i + 1 < body.size() && body[i + 1] != '`') {
+          out.push_back(body[i]);
+          out.push_back(body[i + 1]);
+          i += 2;
+          SV_RETURN_IF_ERROR(CheckSize(out.size(), def.name));
+          continue;
+        }
+        if (in_macro_str && body[i] == '"') {
+          out.append("\\\"");
+          ++i;
+          continue;
+        }
+        if (body[i] == '"' && !in_macro_str) {
+          in_plain_str = true;
+          out.push_back('"');
+          ++i;
+          continue;
+        }
+        if (IsIdentStart(body[i])) {
+          const size_t start = i;
+          while (i < body.size() && IsIdentCont(body[i])) {
+            ++i;
+          }
+          const std::string_view word = body.substr(start, i - start);
+          if (const auto bound = find_binding(word); bound.has_value()) {
+            if (in_macro_str) {
+              SV_RETURN_IF_ERROR(AppendInMacroStr(*bound, out, def.name, depth));
+            } else {
+              out.append(*bound);
+            }
+          } else {
+            out.append(word);
+          }
+          SV_RETURN_IF_ERROR(CheckSize(out.size(), def.name));
+          continue;
+        }
+        out.push_back(body[i++]);
+        SV_RETURN_IF_ERROR(CheckSize(out.size(), def.name));
+      }
+      return out;
+    }
+  };
+
+  MacroSubstitutor substitutor{
+      .macros = macros_,
+      .options = options_,
+      .outer_active = active_macros_,
+      .call_loc = call_loc,
+      .local_active = {},
+  };
+  if (compiled.self_referencing) {
+    substitutor.local_active.push_back(compiled.def.name);
   }
-  return out;
+  return substitutor.Substitute(compiled, args, 0);
 }
 
 }  // namespace sv::syntax

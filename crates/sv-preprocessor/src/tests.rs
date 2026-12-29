@@ -1098,3 +1098,62 @@ fn mfcu_run_sources_matches_append_and_preserves_stringify_ws() {
     assert!(mfcu_texts.contains(&"\"lead   foo      bar\""));
     assert!(mfcu_texts.contains(&"\"alpha       beta\""));
 }
+
+#[test]
+fn macro_stringification_with_token_pasting_and_plain_string_guard() {
+    let src = concat!(
+        "`define PFX_SFX(ARG) `\"prefix_``ARG``_suffix`\"\n",
+        "`define BARE_PASTE(ARG) `\"``ARG```\"\n",
+        "`define ESC_QUOTE_PASTE(ARG) `\"msg `\\`\"``ARG```\\`\"`\"\n",
+        "`define EMBED_QUOTE_PASTE(ARG) `\"msg \"``ARG``\" end`\"\n",
+        "`define PASTE(a, b) a``b\n",
+        "`define STR(x) `\"x`\"\n",
+        "`define PLAIN_NO_EXPAND(ARG) \"``ARG``\"\n",
+        "localparam string s0 = `PFX_SFX(my_sig);\n",
+        "localparam string s1 = `BARE_PASTE(val_42);\n",
+        "localparam string s2 = `ESC_QUOTE_PASTE(sig_a);\n",
+        "localparam string s3 = `EMBED_QUOTE_PASTE(sig_b);\n",
+        "localparam string s4 = `STR(`PASTE(foo, bar));\n",
+        "localparam string s5 = `STR(left``right);\n",
+        "localparam string s6 = `PLAIN_NO_EXPAND(hello);\n",
+    );
+    let toks = pp(src);
+    assert!(toks.contains(&"\"prefix_my_sig_suffix\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"val_42\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"msg \\\"sig_a\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"msg \\\"sig_b\\\" end\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"foobar\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"leftright\"".to_string()), "toks={toks:?}");
+    // Negative guard (IEEE 1800-2023 §22.5.1): plain `"``ARG``"` outside `" ... `" must NOT expand.
+    assert!(toks.contains(&"\"``ARG``\"".to_string()), "toks={toks:?}");
+    assert!(!toks.contains(&"\"hello\"".to_string()), "toks={toks:?}");
+}
+
+#[test]
+fn macro_stringification_escapes_and_triple_quote_macro_quote_parity() {
+    let src = concat!(
+        "`define FMT(n) `\"line1\\n n`\"\n",
+        "`define FMT_T(t, ARG) `\"col1\\t ARG\\t t`\"\n",
+        "`define FMT_EMBED(n, t, ARG) `\"hdr \"a\\nb\\tARG\\t\" n t`\"\n",
+        "`define TQ_OBJ \"\"\"say \"hi\" ok\"\"\"\n",
+        "`define WRAP_TQ `\"tq=`TQ_OBJ`\"\n",
+        "`define INNER_Q `\"hello`\"\n",
+        "`define OUTER_Q `\"wrapped `INNER_Q`\"\n",
+        "`define STR(x) `\"x`\"\n",
+        "localparam string e0 = `FMT(42);\n",
+        "localparam string e1 = `FMT_T(end, val);\n",
+        "localparam string e2 = `FMT_EMBED(1, 2, ok);\n",
+        "localparam string e3 = `WRAP_TQ;\n",
+        "localparam string e4 = `STR(\"\"\"say \"hi\" ok\"\"\");\n",
+        "localparam string e5 = `OUTER_Q;\n",
+        "localparam string e6 = `STR(`\"hello`\");\n",
+    );
+    let toks = pp(src);
+    assert!(toks.contains(&"\"line1\\n 42\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"col1\\t val\\t end\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"hdr \\\"a\\nb\\tok\\t\\\" 1 2\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"tq=\\\"\\\"\\\"say \\\"hi\\\" ok\\\"\\\"\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"\\\"\\\"\\\"say \\\"hi\\\" ok\\\"\\\"\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"wrapped \\\"hello\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"\\\"hello\\\"\"".to_string()), "toks={toks:?}");
+}

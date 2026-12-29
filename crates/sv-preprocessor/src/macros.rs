@@ -322,6 +322,9 @@ impl Preprocessor {
             }
             *step_budget -= 1;
             prot = self.merge_protected_region(prot, t.protected_region);
+            if t.kind == Kind::MacroPaste {
+                continue;
+            }
             if i > 0 {
                 let ws = t.ws.as_str(&self.sources);
                 if *byte_budget < ws.len() {
@@ -331,7 +334,28 @@ impl Preprocessor {
                 s.push_str(ws);
             }
             match t.kind {
-                Kind::MacroPaste => {}
+                Kind::MacroEscapedQuote | Kind::MacroQuote => {
+                    if *byte_budget < 2 {
+                        return Err(ObjectTextErr::BudgetExceeded);
+                    }
+                    *byte_budget -= 2;
+                    s.push_str("\\\"");
+                }
+                Kind::TripleQuotedString if t.text.len() >= 6 => {
+                    if !push_escaped_triple_quoted(&mut s, &t.text[3..t.text.len() - 3], byte_budget) {
+                        return Err(ObjectTextErr::BudgetExceeded);
+                    }
+                }
+                Kind::StringLiteral if t.text.len() >= 2 => {
+                    let extra = t.text.len() + 2;
+                    if *byte_budget < extra {
+                        return Err(ObjectTextErr::BudgetExceeded);
+                    }
+                    *byte_budget -= extra;
+                    s.push_str("\\\"");
+                    s.push_str(&t.text[1..t.text.len() - 1]);
+                    s.push_str("\\\"");
+                }
                 Kind::Directive => {
                     let (sub, sub_prot) = self.object_text(&t.text[1..], depth + 1, step_budget, byte_budget)?;
                     prot = self.merge_protected_region(prot, sub_prot);
@@ -398,26 +422,202 @@ impl Preprocessor {
                             return false;
                         }
                         *steps -= 1;
-                        let extra = ws.len() + a.text.len() + 6;
-                        if *bytes < extra {
+                        if *bytes < ws.len() {
                             return false;
                         }
-                        *bytes -= extra;
+                        *bytes -= ws.len();
                         s.push_str(ws);
                         match a.kind {
-                            Kind::MacroEscapedQuote => s.push_str("\\\""),
+                            Kind::MacroPaste => true,
+                            Kind::MacroEscapedQuote | Kind::MacroQuote => {
+                                if *bytes < 2 {
+                                    return false;
+                                }
+                                *bytes -= 2;
+                                s.push_str("\\\"");
+                                true
+                            }
                             Kind::TripleQuotedString if a.text.len() >= 6 => {
-                                s.push_str("\\\"\\\"\\\"");
-                                s.push_str(&a.text[3..a.text.len() - 3]);
-                                s.push_str("\\\"\\\"\\\"");
+                                push_escaped_triple_quoted(s, &a.text[3..a.text.len() - 3], bytes)
                             }
                             Kind::StringLiteral if a.text.len() >= 2 => {
+                                let extra = a.text.len() + 2;
+                                if *bytes < extra {
+                                    return false;
+                                }
+                                *bytes -= extra;
                                 s.push_str("\\\"");
                                 s.push_str(&a.text[1..a.text.len() - 1]);
                                 s.push_str("\\\"");
+                                true
                             }
-                            _ => s.push_str(&a.text),
+                            _ => {
+                                if *bytes < a.text.len() {
+                                    return false;
+                                }
+                                *bytes -= a.text.len();
+                                s.push_str(&a.text);
+                                true
+                            }
                         }
+                    };
+                    let push_arg = |s: &mut String,
+                                    first_ws: &str,
+                                    arg_toks: &[T],
+                                    prot: &mut Option<u32>,
+                                    steps: &mut usize,
+                                    bytes: &mut usize|
+                     -> bool {
+                        if arg_toks.is_empty() {
+                            if *bytes < first_ws.len() {
+                                return false;
+                            }
+                            *bytes -= first_ws.len();
+                            s.push_str(first_ws);
+                            return true;
+                        }
+                        for (n, a) in arg_toks.iter().enumerate() {
+                            *prot = self.merge_protected_region(*prot, a.protected_region);
+                            if a.kind == Kind::MacroPaste {
+                                if *steps == 0 {
+                                    return false;
+                                }
+                                *steps -= 1;
+                                if n == 0 && !first_ws.is_empty() {
+                                    if *bytes < first_ws.len() {
+                                        return false;
+                                    }
+                                    *bytes -= first_ws.len();
+                                    s.push_str(first_ws);
+                                }
+                                continue;
+                            }
+                            let ws_str = if n == 0 { first_ws } else { a.ws.as_str(&self.sources) };
+                            if !push(s, ws_str, a, steps, bytes) {
+                                return false;
+                            }
+                        }
+                        true
+                    };
+                    let push_embedded_str = |s: &mut String,
+                                             ws: &str,
+                                             inner: &str,
+                                             delim: &str,
+                                             prot: &mut Option<u32>,
+                                             steps: &mut usize,
+                                             bytes: &mut usize|
+                     -> bool {
+                        let header = ws.len() + delim.len() * 2;
+                        if *bytes < header {
+                            return false;
+                        }
+                        *bytes -= header;
+                        s.push_str(ws);
+                        s.push_str(delim);
+                        let raw = inner.as_bytes();
+                        let mut p = 0;
+                        while p < raw.len() {
+                            if inner[p..].starts_with("`\\`\"") {
+                                if *steps == 0 || *bytes < 2 {
+                                    return false;
+                                }
+                                *steps -= 1;
+                                *bytes -= 2;
+                                s.push_str("\\\"");
+                                p += 4;
+                                continue;
+                            }
+                            if inner[p..].starts_with("`\\\"") {
+                                if *steps == 0 || *bytes < 2 {
+                                    return false;
+                                }
+                                *steps -= 1;
+                                *bytes -= 2;
+                                s.push_str("\\\"");
+                                p += 3;
+                                continue;
+                            }
+                            if inner[p..].starts_with("``") {
+                                if *steps == 0 {
+                                    return false;
+                                }
+                                *steps -= 1;
+                                p += 2;
+                                continue;
+                            }
+                            if raw[p] == b'`' && p + 1 < raw.len() && is_ident_start_byte(raw[p + 1]) {
+                                let mut mpos = p + 1;
+                                while mpos < raw.len() && is_ident_cont_byte(raw[mpos]) {
+                                    mpos += 1;
+                                }
+                                let mname = &inner[p + 1..mpos];
+                                match self.object_text(mname, 0, steps, bytes) {
+                                    Ok((obj, obj_prot)) => {
+                                        *prot = self.merge_protected_region(*prot, obj_prot);
+                                        s.push_str(&obj);
+                                    }
+                                    Err(ObjectTextErr::BudgetExceeded) => return false,
+                                    Err(ObjectTextErr::NotObject) => {
+                                        let slice = &inner[p..mpos];
+                                        if *bytes < slice.len() {
+                                            return false;
+                                        }
+                                        *bytes -= slice.len();
+                                        s.push_str(slice);
+                                    }
+                                }
+                                p = mpos;
+                                continue;
+                            }
+                            if raw[p] == b'"' {
+                                if *bytes < 2 {
+                                    return false;
+                                }
+                                *bytes -= 2;
+                                s.push_str("\\\"");
+                                p += 1;
+                                continue;
+                            }
+                            if raw[p] == b'\\' && p + 1 < raw.len() {
+                                let next_len = inner[p + 1..].chars().next().map_or(1, char::len_utf8);
+                                let slice = &inner[p..p + 1 + next_len];
+                                if *bytes < slice.len() {
+                                    return false;
+                                }
+                                *bytes -= slice.len();
+                                s.push_str(slice);
+                                p += 1 + next_len;
+                                continue;
+                            }
+                            if is_ident_start_byte(raw[p]) {
+                                let start = p;
+                                while p < raw.len() && is_ident_cont_byte(raw[p]) {
+                                    p += 1;
+                                }
+                                let word = &inner[start..p];
+                                if let Some(k) = param(word) {
+                                    if !push_arg(s, "", &args[k], prot, steps, bytes) {
+                                        return false;
+                                    }
+                                } else {
+                                    if *bytes < word.len() {
+                                        return false;
+                                    }
+                                    *bytes -= word.len();
+                                    s.push_str(word);
+                                }
+                                continue;
+                            }
+                            let ch = inner[p..].chars().next().unwrap();
+                            let ch_len = ch.len_utf8();
+                            if *bytes < ch_len {
+                                return false;
+                            }
+                            *bytes -= ch_len;
+                            s.push(ch);
+                            p += ch_len;
+                        }
+                        s.push_str(delim);
                         true
                     };
                     let t_ws = t.ws.as_str(&self.sources);
@@ -429,22 +629,41 @@ impl Preprocessor {
                         quote_prot = self.merge_protected_region(quote_prot, b.protected_region);
                         match param(&b.text) {
                             Some(k) if b.kind == Kind::Identifier || b.kind == Kind::Keyword => {
-                                if args[k].is_empty() {
-                                    if quote_bytes < b_ws.len() {
-                                        return None;
-                                    }
-                                    quote_bytes -= b_ws.len();
-                                    s.push_str(b_ws);
-                                }
-                                for (n, a) in args[k].iter().enumerate() {
-                                    quote_prot = self.merge_protected_region(quote_prot, a.protected_region);
-                                    let ws_str = if n == 0 { b_ws } else { a.ws.as_str(&self.sources) };
-                                    if !push(&mut s, ws_str, a, &mut quote_steps, &mut quote_bytes) {
-                                        return None;
-                                    }
+                                if !push_arg(&mut s, b_ws, &args[k], &mut quote_prot, &mut quote_steps, &mut quote_bytes)
+                                {
+                                    return None;
                                 }
                             }
                             _ if b.kind == Kind::MacroPaste => {}
+                            // Plain `"` or `"""` embedded inside `` `" ... `" ``: the lexer grouped it
+                            // as a string literal, so resolve formal arguments, `` `` `` pastes, and
+                            // nested object macros inside it while escaping the embedded quotes.
+                            _ if b.kind == Kind::StringLiteral && b.text.len() >= 2 => {
+                                if !push_embedded_str(
+                                    &mut s,
+                                    b_ws,
+                                    &b.text[1..b.text.len() - 1],
+                                    "\\\"",
+                                    &mut quote_prot,
+                                    &mut quote_steps,
+                                    &mut quote_bytes,
+                                ) {
+                                    return None;
+                                }
+                            }
+                            _ if b.kind == Kind::TripleQuotedString && b.text.len() >= 6 => {
+                                if !push_embedded_str(
+                                    &mut s,
+                                    b_ws,
+                                    &b.text[3..b.text.len() - 3],
+                                    "\\\"\\\"\\\"",
+                                    &mut quote_prot,
+                                    &mut quote_steps,
+                                    &mut quote_bytes,
+                                ) {
+                                    return None;
+                                }
+                            }
                             // A macro used inside the string expands there.
                             _ if b.kind == Kind::Directive => {
                                 match self.object_text(&b.text[1..], 0, &mut quote_steps, &mut quote_bytes) {
@@ -603,6 +822,54 @@ impl Preprocessor {
         let quote_steps_used = max_tokens.saturating_sub(quote_steps);
         Some((out, quote_steps_used))
     }
+}
+
+fn push_escaped_triple_quoted(s: &mut String, inner: &str, bytes: &mut usize) -> bool {
+    if *bytes < 12 {
+        return false;
+    }
+    *bytes -= 12;
+    s.push_str("\\\"\\\"\\\"");
+    let raw = inner.as_bytes();
+    let mut p = 0;
+    while p < raw.len() {
+        if raw[p] == b'\\' && p + 1 < raw.len() {
+            let next_len = inner[p + 1..].chars().next().map_or(1, char::len_utf8);
+            let slice = &inner[p..p + 1 + next_len];
+            if *bytes < slice.len() {
+                return false;
+            }
+            *bytes -= slice.len();
+            s.push_str(slice);
+            p += 1 + next_len;
+        } else if raw[p] == b'"' {
+            if *bytes < 2 {
+                return false;
+            }
+            *bytes -= 2;
+            s.push_str("\\\"");
+            p += 1;
+        } else {
+            let ch = inner[p..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            if *bytes < ch_len {
+                return false;
+            }
+            *bytes -= ch_len;
+            s.push(ch);
+            p += ch_len;
+        }
+    }
+    s.push_str("\\\"\\\"\\\"");
+    true
+}
+
+fn is_ident_start_byte(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_cont_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
 fn join_arg_tokens(sources: &[Arc<str>], toks: &[T]) -> String {
