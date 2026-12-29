@@ -153,6 +153,24 @@ class Elaborator {
     const size_t errs_before =
         (opts_.diagnostics != nullptr) ? opts_.diagnostics->ErrorCount() : 0u;
 
+    // 0. Pre-index module/interface/program declarations so early package, `$unit`, and
+    //    parameterized class type resolution (e.g., `virtual my_if#(16)`) can inspect interface
+    //    parameter lists before module hierarchy elaboration begins.
+    for (const ModuleDecl& mod : unit_.modules) {
+      const std::string lib = mod.library_name.empty() ? "work" : mod.library_name;
+      const std::string lkey = lib + '\0' + mod.name;
+      if (mod.is_extern) {
+        modules_by_lib_.try_emplace(lkey, &mod);
+        modules_.try_emplace(mod.name, &mod);
+      } else {
+        modules_by_lib_.insert_or_assign(lkey, &mod);
+        if (lib == "work" || !modules_.contains(mod.name)) {
+          modules_.insert_or_assign(mod.name, &mod);
+        }
+      }
+    }
+    design.module_decls = modules_;
+
     // 1. Pre-index all class declarations (including nested classes and isolated `-sfcu` units)
     //    so `ResolveType` inside packages, `$unit`, and modules can inspect class parameter lists.
     known_pkg_names_.insert("std");
@@ -361,21 +379,6 @@ class Elaborator {
       isolated_unit_tables_.push_back(make_unit_tables(iso));
     }
     design.unit_scope = unit_scope_tables_;
-
-    for (const ModuleDecl& mod : unit_.modules) {
-      const std::string lib = mod.library_name.empty() ? "work" : mod.library_name;
-      const std::string lkey = lib + '\0' + mod.name;
-      if (mod.is_extern) {
-        modules_by_lib_.try_emplace(lkey, &mod);
-        modules_.try_emplace(mod.name, &mod);
-      } else {
-        modules_by_lib_.insert_or_assign(lkey, &mod);
-        if (lib == "work" || !modules_.contains(mod.name)) {
-          modules_.insert_or_assign(mod.name, &mod);
-        }
-      }
-    }
-    design.module_decls = modules_;
 
     // Bind package covergroups (classes were pre-indexed above).
     for (const PackageDecl& pkg : unit_.packages) {

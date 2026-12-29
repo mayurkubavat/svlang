@@ -778,6 +778,181 @@ endmodule
   EXPECT_TRUE(checked_fn && checked_task);
 }
 
+void TestEarlyPkgUnitClassVirtualInterfaceCanonicalization() {
+  // Package typedef, `$unit` typedef, and parameterized class defaults all reference
+  // `my_if` declared later in the compilation unit. Because `modules_` must be populated
+  // before package/`$unit`/class pre-indexing, positional `virtual my_if#(16)` and
+  // `virtual my_if#(8)` must canonicalize identically to module-scope `virtual my_if#(.W(16))`.
+  const char* src = R"sv(
+package vif_pkg;
+  typedef virtual my_if#(16) vif16_t;
+  class drv #(type VIF = virtual my_if#(8));
+    VIF bus;
+  endclass
+  typedef drv#() drv_def_t;
+  typedef drv#(virtual my_if#(16)) drv16_t;
+endpackage
+
+typedef virtual my_if#(16) unit_vif16_t;
+class unit_drv #(type VIF = virtual my_if#(8));
+  VIF bus;
+endclass
+typedef unit_drv#() unit_drv_def_t;
+
+interface my_if #(parameter int W = 8, parameter int D = 4);
+  logic [W-1:0] data;
+endinterface
+
+module top_early_vif;
+  import vif_pkg::*;
+  my_if #(.W(16)) u_if16();
+  my_if #(.W(8))  u_if8();
+  virtual my_if #(.W(16)) mod_vif16;
+  virtual my_if #(.W(8))  mod_vif8;
+  drv #() mod_drv_def;
+  drv #(.VIF(virtual my_if #(.W(16)))) mod_drv16;
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "early_vif_canon.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_early_vif";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  // `my_if` must be present in `module_decls` as an interface.
+  const auto mit = elab->module_decls.find("my_if");
+  EXPECT_TRUE(mit != elab->module_decls.end() && mit->second != nullptr &&
+              mit->second->is_interface);
+
+  const auto* top = FindInst(*elab, "top_early_vif");
+  EXPECT_TRUE(top != nullptr);
+  if (top == nullptr) {
+    return;
+  }
+
+  auto find_sig_type = [&](std::string_view name) -> const sv::sema::ResolvedType* {
+    for (const auto& s : top->Signals()) {
+      if (s.name == name) {
+        return &s.type;
+      }
+    }
+    return nullptr;
+  };
+
+  const auto* mod_vif16 = find_sig_type("mod_vif16");
+  const auto* mod_vif8 = find_sig_type("mod_vif8");
+  const auto* mod_drv_def = find_sig_type("mod_drv_def");
+  const auto* mod_drv16 = find_sig_type("mod_drv16");
+  EXPECT_TRUE(mod_vif16 != nullptr && mod_vif8 != nullptr);
+  EXPECT_TRUE(mod_drv_def != nullptr && mod_drv16 != nullptr);
+  if (mod_vif16 == nullptr || mod_vif8 == nullptr || mod_drv_def == nullptr ||
+      mod_drv16 == nullptr) {
+    return;
+  }
+
+  EXPECT_TRUE(mod_vif16->kind == sv::syntax::BaseTypeKind::kVirtualInterface);
+  EXPECT_TRUE(mod_vif16->type_name == "my_if#(.W=16,.D=4)");
+  EXPECT_TRUE(mod_vif8->kind == sv::syntax::BaseTypeKind::kVirtualInterface);
+  EXPECT_TRUE(mod_vif8->type_name == "my_if#(.W=8,.D=4)");
+
+  // Package typedefs (`vif16_t`, `drv_def_t`, `drv16_t`) must match module-scope canonicalization.
+  const auto pkg_it = elab->package_typedefs.find("vif_pkg");
+  EXPECT_TRUE(pkg_it != elab->package_typedefs.end());
+  if (pkg_it != elab->package_typedefs.end()) {
+    const auto& ptds = pkg_it->second;
+    const auto vif16_it = ptds.find("vif16_t");
+    EXPECT_TRUE(vif16_it != ptds.end());
+    if (vif16_it != ptds.end()) {
+      EXPECT_TRUE(vif16_it->second.kind == sv::syntax::BaseTypeKind::kVirtualInterface);
+      EXPECT_TRUE(vif16_it->second.type_name == mod_vif16->type_name);
+    }
+
+    const auto drv_def_it = ptds.find("drv_def_t");
+    EXPECT_TRUE(drv_def_it != ptds.end());
+    if (drv_def_it != ptds.end()) {
+      EXPECT_TRUE(drv_def_it->second.type_name == mod_drv_def->type_name);
+      const auto spec_it = elab->class_specializations.find(drv_def_it->second.type_name);
+      EXPECT_TRUE(spec_it != elab->class_specializations.end());
+      if (spec_it != elab->class_specializations.end()) {
+        EXPECT_TRUE(spec_it->second.args.size() == 1u && spec_it->second.args[0].is_type);
+        if (spec_it->second.args.size() == 1u && spec_it->second.args[0].is_type) {
+          EXPECT_TRUE(spec_it->second.args[0].type_val.kind ==
+                      sv::syntax::BaseTypeKind::kVirtualInterface);
+          EXPECT_TRUE(spec_it->second.args[0].type_val.type_name == mod_vif8->type_name);
+        }
+      }
+    }
+
+    const auto drv16_it = ptds.find("drv16_t");
+    EXPECT_TRUE(drv16_it != ptds.end());
+    if (drv16_it != ptds.end()) {
+      EXPECT_TRUE(drv16_it->second.type_name == mod_drv16->type_name);
+      const auto spec_it = elab->class_specializations.find(drv16_it->second.type_name);
+      EXPECT_TRUE(spec_it != elab->class_specializations.end());
+      if (spec_it != elab->class_specializations.end()) {
+        EXPECT_TRUE(spec_it->second.args.size() == 1u && spec_it->second.args[0].is_type);
+        if (spec_it->second.args.size() == 1u && spec_it->second.args[0].is_type) {
+          EXPECT_TRUE(spec_it->second.args[0].type_val.kind ==
+                      sv::syntax::BaseTypeKind::kVirtualInterface);
+          EXPECT_TRUE(spec_it->second.args[0].type_val.type_name == mod_vif16->type_name);
+        }
+      }
+    }
+  }
+
+  // `$unit` typedefs (`unit_vif16_t`, `unit_drv_def_t`) must also canonicalize identically.
+  EXPECT_TRUE(elab->unit_scope != nullptr);
+  if (elab->unit_scope != nullptr) {
+    const auto& utds = elab->unit_scope->typedefs;
+    const auto uvif_it = utds.find("unit_vif16_t");
+    EXPECT_TRUE(uvif_it != utds.end());
+    if (uvif_it != utds.end()) {
+      EXPECT_TRUE(uvif_it->second.kind == sv::syntax::BaseTypeKind::kVirtualInterface);
+      EXPECT_TRUE(uvif_it->second.type_name == mod_vif16->type_name);
+    }
+
+    const auto udrv_it = utds.find("unit_drv_def_t");
+    EXPECT_TRUE(udrv_it != utds.end());
+    if (udrv_it != utds.end()) {
+      const auto spec_it = elab->class_specializations.find(udrv_it->second.type_name);
+      EXPECT_TRUE(spec_it != elab->class_specializations.end());
+      if (spec_it != elab->class_specializations.end()) {
+        EXPECT_TRUE(spec_it->second.args.size() == 1u && spec_it->second.args[0].is_type);
+        if (spec_it->second.args.size() == 1u && spec_it->second.args[0].is_type) {
+          EXPECT_TRUE(spec_it->second.args[0].type_val.kind ==
+                      sv::syntax::BaseTypeKind::kVirtualInterface);
+          EXPECT_TRUE(spec_it->second.args[0].type_val.type_name == mod_vif8->type_name);
+        }
+      }
+    }
+  }
+
+  // Ensure no uncanonicalized positional fallback (`.p0=`) leaked into class specializations.
+  for (const auto& [mangled, spec] : elab->class_specializations) {
+    EXPECT_TRUE(mangled.find(".p0=") == std::string::npos);
+    for (const auto& arg : spec.args) {
+      if (arg.is_type) {
+        EXPECT_TRUE(arg.type_val.type_name.find(".p0=") == std::string::npos);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -788,6 +963,7 @@ int main() {
   TestShadowingNestedGenBindConstAssocAndSfcuCache();
   TestUnconnectedPortsAndGenerateAliasGenCtx();
   TestLocalImportsAndLocalparamAst();
+  TestEarlyPkgUnitClassVirtualInterfaceCanonicalization();
   if (g_failures != 0) {
     std::fprintf(stderr, "elab_scale_bits_macro_test: %d failure(s)\n", g_failures);
     return 1;
