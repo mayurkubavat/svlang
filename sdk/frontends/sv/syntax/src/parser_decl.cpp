@@ -1081,12 +1081,32 @@ Result<RangeDim> Parser::ParseSingleDim(bool allow_assoc) {
   // Associative array keyed by built-in type (`[int]`, `[string]`, `[logic [7:0]]`).
   // Must NOT trigger for type casts inside ranges like `[int'(W)-1:0]` or `[int unsigned'(W)]`.
   if (allow_assoc && IsBuiltinTypeStart(Peek().kind)) {
+    const size_t start_pos = pos_;
     SpeculativeCheckpoint cp(*this);
     if (auto kt = ParseDataType(); kt.has_value() && Check(TokenKind::kRBracket)) {
+      const size_t end_pos = pos_;
       Advance();  // ']'
       cp.Commit();
       d.kind = RangeDim::Kind::kAssociative;
-      d.assoc_key_type = (kt->kind == BaseTypeKind::kString) ? "string" : "int";
+      if (kt->kind == BaseTypeKind::kString) {
+        d.assoc_key_type = "string";
+      } else {
+        std::string key_str;
+        for (size_t ti = start_pos; ti < end_pos; ++ti) {
+          if (!key_str.empty()) {
+            const char prev = key_str.back();
+            const std::string_view cur = tokens_[ti].text;
+            const bool no_space = prev == '[' || prev == ':' || prev == '-' || prev == '+' ||
+                                  prev == '(' || cur == "]" || cur == ")" || cur == ":" ||
+                                  cur == "::" || cur == "-" || cur == "+";
+            if (!no_space) {
+              key_str.push_back(' ');
+            }
+          }
+          key_str.append(tokens_[ti].text);
+        }
+        d.assoc_key_type = key_str.empty() ? std::string("int") : std::move(key_str);
+      }
       return d;
     }
   }
