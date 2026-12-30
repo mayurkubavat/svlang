@@ -483,7 +483,7 @@ impl<'b, 't> Elab<'b, 't> {
 
     /// Tells the constant evaluator which generate scope `$bits(signal)` is asked from.
     fn set_sig_prefix(&self) {
-        if let Some(top) = self.b.sig_scopes.borrow_mut().last_mut() {
+        if let Some(top) = self.b.eval.sig_scopes.borrow_mut().last_mut() {
             top.prefix = self.cur_gen_prefix();
         }
     }
@@ -507,7 +507,7 @@ impl<'b, 't> Elab<'b, 't> {
         let inst_path = self.design.instances[inst_id.0 as usize].path.clone();
         let full_path = format!("{inst_path}.{rel_path}");
         let loc = self.loc_of(decl);
-        if let Some(top) = self.b.sig_scopes.borrow_mut().last_mut() {
+        if let Some(top) = self.b.eval.sig_scopes.borrow_mut().last_mut() {
             top.types.insert(rel_path.clone(), ty.clone());
         }
         let id = SymbolId(self.design.symbols.len() as u32);
@@ -581,8 +581,8 @@ impl<'b, 't> Elab<'b, 't> {
         }
         let b = self.b;
         let env = self.env();
-        *b.inst.borrow_mut() = vals.clone();
-        let res = match dt {
+        let _inst = b.replace_inst(vals.clone());
+        match dt {
             Some(d) if b.kind(init) == AssignPattern => b.eval_typed(init, Ty::of(d, scope), scope, &env, 0),
             _ => {
                 let two = !ty.is_four_state();
@@ -599,9 +599,7 @@ impl<'b, 't> Elab<'b, 't> {
                     None => c,
                 })
             }
-        };
-        *b.inst.borrow_mut() = Vals::default();
-        res
+        }
     }
 
     /// Counts one copy of a body or generate item.
@@ -1095,9 +1093,9 @@ impl<'b, 't> Elab<'b, 't> {
             }
             self.design_stack.push(inst_id);
             self.gen_stack.push(String::new());
-            self.b.sig_scopes.borrow_mut().push(Default::default());
             self.non_ansi_stack.push(NonAnsiPorts::default());
         }
+        let sig_guard = pushed_design.then(|| self.b.push_sig_scope());
         self.copy(decl);
         let mut eff_over = over.clone();
         for ((inst_p, param_k), ov) in &self.upward_defparams {
@@ -1261,7 +1259,7 @@ impl<'b, 't> Elab<'b, 't> {
             self.non_ansi_stack.pop();
             self.gen_stack.pop();
             self.design_stack.pop();
-            if let Some(ss) = self.b.sig_scopes.borrow_mut().pop() {
+            if let Some(ss) = sig_guard.and_then(FrameGuard::pop) {
                 if let Some(i) = logged_idx {
                     self.inst_log[i].sig_scope = ss;
                 }
@@ -1298,8 +1296,7 @@ fn eval_cli_expr(raw: &str, shape: Option<(u32, bool)>, two_state: bool) -> Opti
     if !crate::names::check(&trees, &scopes).is_empty() {
         return None;
     }
-    let mut b = Builder::new(&trees);
-    b.designs = true;
+    let mut b = Builder::new(&trees).with_collect_config(CollectConfig::designs_only());
     b.collect_names();
     b.collect();
     let p = trees[0].preorder().into_iter().find(|&n| trees[0].kind(n) == ParamDecl)?;

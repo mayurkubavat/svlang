@@ -224,8 +224,8 @@ impl Builder<'_> {
             NameExpr => {
                 let toks = self.toks_of(e);
                 let [n] = toks.as_slice() else { return None };
-                if self.frames.borrow().last().is_some_and(|f| f.contains_key(*n)) {
-                    return self.ftypes.borrow().last()?.get(*n).copied();
+                if self.eval.frames.borrow().last().is_some_and(|f| f.contains_key(*n)) {
+                    return self.eval.ftypes.borrow().last()?.get(*n).copied();
                 }
                 self.const_ty(n, scope, 0)
             }
@@ -408,7 +408,7 @@ impl Builder<'_> {
         // Size-casted assignment pattern: `4'{1'b1, 1'b0, 1'b1, 1'b0}` / `W'{default: 1'b0}`.
         let n = self.eval(target, scope, env, depth + 1)?.i();
         if !(1..=types::MAX_BIT_WIDTH as i128).contains(&n) {
-            self.invalid.set(n <= 0);
+            self.eval.invalid.set(n <= 0);
             return None;
         }
         self.eval_sized_pattern(pattern, n as u32, scope, env, depth + 1)
@@ -992,7 +992,7 @@ impl Builder<'_> {
             return None;
         }
         let new = root.with_bits(lo, &v.cast(w, false));
-        let mut frames = self.frames.borrow_mut();
+        let mut frames = self.eval.frames.borrow_mut();
         let slot = frames.last_mut()?.get_mut(&name)?;
         *slot = new;
         Some(())

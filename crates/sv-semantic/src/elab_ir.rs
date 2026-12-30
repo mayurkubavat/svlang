@@ -435,11 +435,10 @@ impl Builder<'_> {
         if let [tname] = head.as_slice() {
             if let Some(bd) = env.get(*tname) {
                 // Evaluate the argument with the parameter values of the instance it came from.
-                let saved = bd.vals.clone().map(|v| self.inst.replace(v));
-                let base = self.rtl_data_type(bd.node, bd.scope, &bd.env, Some((*tname).to_string()), depth + 1);
-                if let Some(sv) = saved {
-                    *self.inst.borrow_mut() = sv;
-                }
+                let base = {
+                    let _inst = self.maybe_replace_inst(bd.vals.clone());
+                    self.rtl_data_type(bd.node, bd.scope, &bd.env, Some((*tname).to_string()), depth + 1)
+                };
                 let mut wrapped = self.wrap_packed_dims(base, &pdims, scope, env);
                 Self::apply_sign_override(&mut wrapped, &own);
                 return wrapped;
@@ -482,20 +481,22 @@ impl Builder<'_> {
                     let tname = self.name_of(td).map(|x| x.0);
                     let udims: Vec<NodeRef> =
                         self.children(td).into_iter().filter(|c| self.kind(*c) == SyntaxKind::Dim).collect();
-                    let saved_inst = matches!(self.scopes[td_scope].kind, crate::ScopeKind::Class(_))
-                        .then(|| self.inst.replace(crate::elab::Vals::default()));
-                    let base = match self.child(td, SyntaxKind::DataType) {
-                        Some(inner_dt) => self.rtl_data_type(inner_dt, td_scope, &tenv, tname, depth + 1),
-                        None => RtlType::NonSynthesizable(format!(
-                            "unresolved forward typedef '{}'",
-                            tname.unwrap_or_default()
-                        )),
+                    let with_udims = {
+                        let _inst = matches!(self.scopes[td_scope].kind, crate::ScopeKind::Class(_))
+                            .then(|| self.replace_inst(crate::elab::Vals::default()));
+                        let base = match self.child(td, SyntaxKind::DataType) {
+                            Some(inner_dt) => self.rtl_data_type(inner_dt, td_scope, &tenv, tname, depth + 1),
+                            None => RtlType::NonSynthesizable(format!(
+                                "unresolved forward typedef '{}'",
+                                tname.unwrap_or_default()
+                            )),
+                        };
+                        if udims.is_empty() {
+                            base
+                        } else {
+                            self.wrap_unpacked_dims(base, &udims, td_scope, &tenv)
+                        }
                     };
-                    let with_udims =
-                        if udims.is_empty() { base } else { self.wrap_unpacked_dims(base, &udims, td_scope, &tenv) };
-                    if let Some(sv) = saved_inst {
-                        *self.inst.borrow_mut() = sv;
-                    }
                     let mut wrapped = self.wrap_packed_dims(with_udims, &pdims, scope, env);
                     Self::apply_sign_override(&mut wrapped, &own);
                     return wrapped;
@@ -581,12 +582,8 @@ impl Builder<'_> {
                 if let [ident] = toks.as_slice() {
                     // 1. Type parameter in active env.
                     if let Some(bd) = env.get(*ident) {
-                        let saved = bd.vals.clone().map(|v| self.inst.replace(v));
-                        let r = self.rtl_data_type(bd.node, bd.scope, &bd.env, alias, depth + 1);
-                        if let Some(sv) = saved {
-                            *self.inst.borrow_mut() = sv;
-                        }
-                        return r;
+                        let _inst = self.maybe_replace_inst(bd.vals.clone());
+                        return self.rtl_data_type(bd.node, bd.scope, &bd.env, alias, depth + 1);
                     }
                     // 2. Walk lexical scopes for variables, constants, typedefs, type params.
                     let mut cur = Some(scope);
@@ -666,18 +663,14 @@ impl Builder<'_> {
                     if let Some(inner_dt) = self.child(td, SyntaxKind::DataType) {
                         let udims: Vec<NodeRef> =
                             self.children(td).into_iter().filter(|c| self.kind(*c) == SyntaxKind::Dim).collect();
-                        let saved_inst = matches!(self.scopes[td_scope].kind, crate::ScopeKind::Class(_))
-                            .then(|| self.inst.replace(crate::elab::Vals::default()));
+                        let _inst = matches!(self.scopes[td_scope].kind, crate::ScopeKind::Class(_))
+                            .then(|| self.replace_inst(crate::elab::Vals::default()));
                         let base = self.rtl_data_type(inner_dt, td_scope, &tenv, alias, depth + 1);
-                        let out = if udims.is_empty() {
+                        return if udims.is_empty() {
                             base
                         } else {
                             self.wrap_unpacked_dims(base, &udims, td_scope, &tenv)
                         };
-                        if let Some(sv) = saved_inst {
-                            *self.inst.borrow_mut() = sv;
-                        }
-                        return out;
                     }
                 }
                 let toks = self.toks_of(arg);
@@ -860,12 +853,8 @@ impl Builder<'_> {
         let head: Vec<&str> = toks.iter().take_while(|t| **t != "[").copied().collect();
         if let [tname] = head.as_slice() {
             if let Some(bd) = env.get(*tname) {
-                let saved = bd.vals.clone().map(|v| self.inst.replace(v));
-                let r = self.packed_1d_bounds(Some(bd.node), bd.scope, &bd.env, depth + 1);
-                if let Some(sv) = saved {
-                    *self.inst.borrow_mut() = sv;
-                }
-                return r;
+                let _inst = self.maybe_replace_inst(bd.vals.clone());
+                return self.packed_1d_bounds(Some(bd.node), bd.scope, &bd.env, depth + 1);
             }
             if let Some(td) = self.block_typedef(tname, dt) {
                 return self.packed_1d_bounds(self.child(td, SyntaxKind::DataType), scope, env, depth + 1);

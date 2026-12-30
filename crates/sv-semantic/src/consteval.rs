@@ -3,7 +3,7 @@
 //! elements of constant unpacked arrays (`'{1, 2, 3}`).
 //!
 //! A constant function runs on a small interpreter: its arguments and
-//! locals live in a frame on `Builder::frames`, which name lookups in
+//! locals live in a frame on `EvalState::frames`, which name lookups in
 //! `eval` read first. Statements: declarations, assignments (`=`, `op=`,
 //! `++`, `--`), `if`/`else`, blocks, `for`, `while`, `repeat` and
 //! `return`. Anything else gives up (no value), never a wrong one.
@@ -31,7 +31,7 @@ impl Builder<'_> {
         env: &Env,
         depth: usize,
     ) -> Option<CVal> {
-        if depth > types::MAX_EVAL_DEPTH || self.frames.borrow().len() > 16 {
+        if depth > types::MAX_EVAL_DEPTH || self.eval.frames.borrow().len() > 16 {
             return None;
         }
         let decl = self.function_decl(name, scope)?;
@@ -88,16 +88,16 @@ impl Builder<'_> {
             types.insert(String::new(), Ty::of(d, fscope));
         }
         frame.insert(fname.clone(), CVal::int(0));
-        self.frames.borrow_mut().push(frame);
-        self.ftypes.borrow_mut().push(types);
+        let frame_guard = self.push_frame(frame);
+        let _ftypes_guard = self.push_ftypes(types);
         let init_ret = self.fit(CVal::int(0), ret_dt, fscope, env, depth + 1);
-        if let Some(top) = self.frames.borrow_mut().last_mut() {
+        if let Some(top) = self.eval.frames.borrow_mut().last_mut() {
             top.insert(fname.clone(), init_ret);
         }
         let mut steps = 0;
         let flow = self.exec_list(&self.children(body), fscope, env, depth + 1, &mut steps);
-        self.ftypes.borrow_mut().pop();
-        let frame = self.frames.borrow_mut().pop()?;
+        drop(_ftypes_guard);
+        let frame = frame_guard.pop()?;
         let v = match flow? {
             Flow::Return(Some(v)) => v,
             _ => frame.get(&fname)?.clone(),
@@ -163,7 +163,7 @@ impl Builder<'_> {
     }
 
     fn set_local(&self, name: &str, v: CVal) -> Option<()> {
-        let mut frames = self.frames.borrow_mut();
+        let mut frames = self.eval.frames.borrow_mut();
         let f = frames.last_mut()?;
         let old = f.get_mut(name)?;
         *old = v.cast(old.w, old.s);
@@ -171,7 +171,7 @@ impl Builder<'_> {
     }
 
     pub(crate) fn get_local(&self, name: &str) -> Option<CVal> {
-        self.frames.borrow().last()?.get(name).cloned()
+        self.eval.frames.borrow().last()?.get(name).cloned()
     }
 
     fn exec(&self, st: NodeRef, scope: usize, env: &Env, depth: usize, steps: &mut usize) -> Option<Flow> {
@@ -199,9 +199,9 @@ impl Builder<'_> {
                     };
                     let v = self.fit(v, dt, scope, env, depth + 1);
                     if let Some(d) = dt {
-                        self.ftypes.borrow_mut().last_mut()?.insert(n.clone(), Ty::of(d, scope));
+                        self.eval.ftypes.borrow_mut().last_mut()?.insert(n.clone(), Ty::of(d, scope));
                     }
-                    self.frames.borrow_mut().last_mut()?.insert(n, v);
+                    self.eval.frames.borrow_mut().last_mut()?.insert(n, v);
                 }
                 Some(Flow::Next)
             }
@@ -212,7 +212,7 @@ impl Builder<'_> {
             }
             ReturnStmt => match self.children(st).first() {
                 Some(&e) => {
-                    let ret = self.ftypes.borrow().last().and_then(|t| t.get("").copied());
+                    let ret = self.eval.ftypes.borrow().last().and_then(|t| t.get("").copied());
                     Some(Flow::Return(Some(match ret {
                         Some(t) => self.eval_typed(e, t, scope, env, depth + 1)?,
                         None => self.eval(e, scope, env, depth + 1)?,
@@ -320,7 +320,7 @@ impl Builder<'_> {
                     return None;
                 }
                 let name = self.toks_of(lhs).concat();
-                let ty = self.ftypes.borrow().last().and_then(|t| t.get(&name).copied());
+                let ty = self.eval.ftypes.borrow().last().and_then(|t| t.get(&name).copied());
                 let r = match ty {
                     Some(t) if op == "=" => self.eval_typed(rhs, t, scope, env, depth + 1)?,
                     _ => self.eval(rhs, scope, env, depth + 1)?,
@@ -439,7 +439,7 @@ impl Builder<'_> {
             }
             if n == 0 {
                 // Zero replication is legal only beside other operands.
-                self.invalid.set(true);
+                self.eval.invalid.set(true);
                 return None;
             }
             let mut v = inner.clone();
@@ -522,7 +522,7 @@ impl Builder<'_> {
                     self.rtl_data_type(sz, scope, env, None, depth + 1).total_bits().filter(|&b| b >= 1)?
                 } else if let Some(cv) = self.eval(sz, scope, env, depth + 1) {
                     if !cv.known() || cv.i() <= 0 || cv.i() > i128::from(crate::types::MAX_BIT_WIDTH) {
-                        self.invalid.set(true);
+                        self.eval.invalid.set(true);
                         return None;
                     }
                     cv.i() as u32

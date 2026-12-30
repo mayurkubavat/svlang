@@ -41,9 +41,7 @@ impl<'t> TypeOracle<'t> {
     /// Builds the scopes and constant evaluation for `trees` once; every query
     /// after that is read-only (answers are cached).
     pub fn new(trees: &'t [Tree]) -> Self {
-        let mut b = Builder::new(trees);
-        b.designs = true;
-        b.block_consts = true;
+        let mut b = Builder::new(trees).with_collect_config(CollectConfig::designs_and_block_consts());
         b.collect_names();
         b.collect();
         let regions = (0..trees.len()).map(|t| b.scope_map(t)).collect();
@@ -69,7 +67,7 @@ impl<'t> TypeOracle<'t> {
         e.top = tops.to_vec();
         e.run();
         self.instances = std::mem::take(&mut e.inst_log);
-        *self.b.inst.borrow_mut() = Default::default();
+        *self.b.eval.inst.borrow_mut() = Default::default();
     }
 
     /// How many instances [`Self::elaborate`] found.
@@ -115,15 +113,15 @@ impl<'t> TypeOracle<'t> {
     pub fn set_instance(&self, i: Option<usize>) {
         let at = i.and_then(|i| Some((i, *self.b.node_scope.get(&self.instances.get(i)?.decl)?)));
         self.inst.set(at);
-        *self.b.inst.borrow_mut() = match at {
+        *self.b.eval.inst.borrow_mut() = match at {
             Some((i, _)) => self.instances[i].vals.clone(),
             None => Default::default(),
         };
-        *self.b.sig_scopes.borrow_mut() = match at {
+        *self.b.eval.sig_scopes.borrow_mut() = match at {
             Some((i, _)) => vec![self.instances[i].sig_scope.clone()],
             None => Vec::new(),
         };
-        self.b.const_cache.borrow_mut().clear();
+        self.b.cache.const_cache.borrow_mut().clear();
         self.decls.borrow_mut().clear();
         self.values.borrow_mut().clear();
         self.consts.borrow_mut().clear();

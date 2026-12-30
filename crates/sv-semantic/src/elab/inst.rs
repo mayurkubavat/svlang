@@ -244,8 +244,12 @@ impl<'b, 't> Elab<'b, 't> {
             let dims: Vec<NodeRef> = b.children(inst).into_iter().filter(|k| b.kind(*k) == Dim).collect();
             let mut entries: Vec<(String, u32)> = vec![(name.clone(), 0)];
             for dim in dims {
-                *b.inst.borrow_mut() = vals.clone();
-                let Some((l, r)) = b.dim_range(dim, scope, &self.env()) else { return };
+                let Some((l, r)) = ({
+                    let _inst = b.replace_inst(vals.clone());
+                    b.dim_range(dim, scope, &self.env())
+                }) else {
+                    return;
+                };
                 if l.abs_diff(r) > MAX_ITER as u128 {
                     if self.checked.insert(dim) {
                         self.diags.push(crate::names::Diag {
@@ -371,8 +375,12 @@ impl<'b, 't> Elab<'b, 't> {
             let dims: Vec<NodeRef> = b.children(inst).into_iter().filter(|k| b.kind(*k) == Dim).collect();
             let mut names = vec![name.clone()];
             for dim in dims {
-                *b.inst.borrow_mut() = vals.clone();
-                let Some((l, r)) = b.dim_range(dim, scope, &self.env()) else { return };
+                let Some((l, r)) = ({
+                    let _inst = b.replace_inst(vals.clone());
+                    b.dim_range(dim, scope, &self.env())
+                }) else {
+                    return;
+                };
                 if l.abs_diff(r) > MAX_ITER as u128 {
                     if self.checked.insert(dim) {
                         self.diags.push(crate::names::Diag {

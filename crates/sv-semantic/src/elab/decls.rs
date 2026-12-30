@@ -107,7 +107,7 @@ impl<'b, 't> Elab<'b, 't> {
         let Some(&inst_id) = self.design_stack.last() else { return };
         let b = self.b;
         let env = self.env();
-        *b.inst.borrow_mut() = vals.clone();
+        let _inst = b.replace_inst(vals.clone());
         // `parameter type T = logic` names its one type on the declaration itself;
         // `parameter type T = logic, U = int` has a declarator for each.
         let mut decls: Vec<NodeRef> = b.children(p).into_iter().filter(|d| b.kind(*d) == Declarator).collect();
@@ -126,12 +126,9 @@ impl<'b, 't> Elab<'b, 't> {
             let bound_vals = env.get(&name).and_then(|bd| bd.vals.clone());
             let (rty, tp_pbounds) = match &actual_dt {
                 Some((dt_node, dt_scope, dt_env)) => {
-                    let saved = bound_vals.map(|v| b.inst.replace(v));
+                    let _bound_inst = b.maybe_replace_inst(bound_vals);
                     let r = b.rtl_data_type(*dt_node, *dt_scope, dt_env, Some(name.clone()), 0);
                     let pb = b.packed_1d_bounds(Some(*dt_node), *dt_scope, dt_env, 0);
-                    if let Some(sv) = saved {
-                        *b.inst.borrow_mut() = sv;
-                    }
                     (r, pb)
                 }
                 None => {
@@ -241,7 +238,6 @@ impl<'b, 't> Elab<'b, 't> {
             }
             self.design.instances[inst_id.0 as usize].type_params.push((name, rty));
         }
-        *b.inst.borrow_mut() = Vals::default();
     }
 
     pub(super) fn collect_header_ports(&mut self, decl: NodeRef, scope: usize, vals: &Vals) {
@@ -395,10 +391,10 @@ impl<'b, 't> Elab<'b, 't> {
                 cur_net_kw = port_net_kw;
                 explicit_var = has_var;
             }
-            *b.inst.borrow_mut() = vals.clone();
-            let ty = b.rtl_type(cur_dt, Some(d), scope, &env, 0);
-            let pbounds = b.packed_1d_bounds(cur_dt, scope, &env, 0);
-            *b.inst.borrow_mut() = Vals::default();
+            let (ty, pbounds) = {
+                let _inst = b.replace_inst(vals.clone());
+                (b.rtl_type(cur_dt, Some(d), scope, &env, 0), b.packed_1d_bounds(cur_dt, scope, &env, 0))
+            };
             let explicit_dt = cur_dt
                 .and_then(|dn| b.toks_of(dn).first().copied())
                 .is_some_and(|f| !matches!(f, "[" | "signed" | "unsigned"));
@@ -458,10 +454,10 @@ impl<'b, 't> Elab<'b, 't> {
             let net_kw = entry.and_then(|e| e.net_kw.clone());
             let has_var_kw = entry.is_some_and(|e| e.has_var_kw);
             let init = entry.and_then(|e| e.init_node);
-            *b.inst.borrow_mut() = vals.clone();
-            let ty = b.rtl_type(dt, Some(decl_item), scope, &env, 0);
-            let pbounds = b.packed_1d_bounds(dt, scope, &env, 0);
-            *b.inst.borrow_mut() = Vals::default();
+            let (ty, pbounds) = {
+                let _inst = b.replace_inst(vals.clone());
+                (b.rtl_type(dt, Some(decl_item), scope, &env, 0), b.packed_1d_bounds(dt, scope, &env, 0))
+            };
             let explicit_dt = dt
                 .and_then(|dn| b.toks_of(dn).first().copied())
                 .is_some_and(|f| !matches!(f, "[" | "signed" | "unsigned"));
@@ -568,10 +564,10 @@ impl<'b, 't> Elab<'b, 't> {
             {
                 continue;
             }
-            *b.inst.borrow_mut() = vals.clone();
-            let ty = b.rtl_type(dt, Some(d), scope, &env, 0);
-            let pbounds = b.packed_1d_bounds(dt, scope, &env, 0);
-            *b.inst.borrow_mut() = Vals::default();
+            let (ty, pbounds) = {
+                let _inst = b.replace_inst(vals.clone());
+                (b.rtl_type(dt, Some(d), scope, &env, 0), b.packed_1d_bounds(dt, scope, &env, 0))
+            };
             let init = b.children(d).into_iter().find(|k| !matches!(b.kind(*k), Name | Dim));
             let cval = init.and_then(|iv| self.eval_init(iv, dt, &ty, scope, vals));
             let kind = match (net_kw, user_nt) {
@@ -614,81 +610,82 @@ impl<'b, 't> Elab<'b, 't> {
                 continue;
             }
             let Some((name, _)) = b.name_of(d) else { continue };
-            *b.inst.borrow_mut() = vals.clone();
-            let shape = dt.and_then(|t| b.int_shape(t, scope, &empty, 0));
-            let two_state_dt = dt.is_some_and(|t| b.two_state(t));
-            let (text, val) = match over.get(&name).filter(|_| overridable) {
-                Some(o) if o.cli_raw.is_some() => {
-                    if self.uninst == 0 {
-                        for &ci in &o.cli_indices {
-                            self.matched_cli_params.insert(ci);
-                        }
-                    }
-                    let raw = o.cli_raw.as_deref().unwrap_or_default();
-                    match eval_cli_expr(raw, shape, two_state_dt) {
-                        Some((cv, txt)) => (if self.uninst == 0 { Some(txt) } else { None }, Some(cv)),
-                        None => {
-                            if self.uninst == 0 {
-                                self.diags.push(crate::names::Diag {
-                                    tree: d.tree,
-                                    node: d.node,
-                                    message: format!("invalid parameter override for '{name}': '{raw}'"),
-                                });
+            let (text, val) = {
+                let _inst = b.replace_inst(vals.clone());
+                let shape = dt.and_then(|t| b.int_shape(t, scope, &empty, 0));
+                let two_state_dt = dt.is_some_and(|t| b.two_state(t));
+                match over.get(&name).filter(|_| overridable) {
+                    Some(o) if o.cli_raw.is_some() => {
+                        if self.uninst == 0 {
+                            for &ci in &o.cli_indices {
+                                self.matched_cli_params.insert(ci);
                             }
-                            (None, None)
                         }
-                    }
-                }
-                Some(o) => match o.val.clone().filter(|_| shape.is_some() || dt.is_none()) {
-                    Some(v) => {
-                        let v = match shape {
-                            Some((w, s)) => {
-                                *b.inst.borrow_mut() = o.vals.clone();
-                                let c = b.eval_ctx(o.node, w, s, o.scope, &o.env, 0);
-                                *b.inst.borrow_mut() = vals.clone();
-                                c.unwrap_or_else(|| v.cast(w, s))
-                            }
-                            None => v,
-                        };
-                        (Some(v.show()), Some(v))
-                    }
-                    None => {
-                        *b.inst.borrow_mut() = o.vals.clone();
-                        let val = dt.and_then(|t| b.eval_typed(o.node, Ty::of(t, scope), o.scope, &o.env, 0));
-                        let text = match &val {
-                            _ if self.uninst > 0 => None,
-                            Some(v) => Some(v.show()),
-                            None => b.value_text(dt, o.node, o.scope, &o.env),
-                        };
-                        (text, val)
-                    }
-                },
-                None => {
-                    let v = b.children(d).into_iter().find(|c| !matches!(b.kind(*c), Name | Dim));
-                    match v {
-                        Some(v) => {
-                            let text = if self.uninst == 0 { b.value_text(dt, v, scope, &empty) } else { None };
-                            let two = two_state_dt;
-                            let val = match dt {
-                                Some(t) if b.kind(v) == AssignPattern => {
-                                    b.eval_typed(v, Ty::of(t, scope), scope, &empty, 0)
+                        let raw = o.cli_raw.as_deref().unwrap_or_default();
+                        match eval_cli_expr(raw, shape, two_state_dt) {
+                            Some((cv, txt)) => (if self.uninst == 0 { Some(txt) } else { None }, Some(cv)),
+                            None => {
+                                if self.uninst == 0 {
+                                    self.diags.push(crate::names::Diag {
+                                        tree: d.tree,
+                                        node: d.node,
+                                        message: format!("invalid parameter override for '{name}': '{raw}'"),
+                                    });
                                 }
-                                _ => b.eval_xz(v, scope, &empty, two).map(|c| match shape {
-                                    Some((w, s)) if c.w < w => {
-                                        let x = b.eval_ctx(v, w, s, scope, &empty, 0).unwrap_or_else(|| c.cast(w, s));
-                                        if two {
-                                            x.two_state()
-                                        } else {
-                                            x
-                                        }
-                                    }
-                                    Some((w, s)) => c.cast(w, s),
-                                    None => c,
-                                }),
+                                (None, None)
+                            }
+                        }
+                    }
+                    Some(o) => match o.val.clone().filter(|_| shape.is_some() || dt.is_none()) {
+                        Some(v) => {
+                            let v = match shape {
+                                Some((w, s)) => {
+                                    let _o_inst = b.replace_inst(o.vals.clone());
+                                    b.eval_ctx(o.node, w, s, o.scope, &o.env, 0).unwrap_or_else(|| v.cast(w, s))
+                                }
+                                None => v,
+                            };
+                            (Some(v.show()), Some(v))
+                        }
+                        None => {
+                            let _o_inst = b.replace_inst(o.vals.clone());
+                            let val = dt.and_then(|t| b.eval_typed(o.node, Ty::of(t, scope), o.scope, &o.env, 0));
+                            let text = match &val {
+                                _ if self.uninst > 0 => None,
+                                Some(v) => Some(v.show()),
+                                None => b.value_text(dt, o.node, o.scope, &o.env),
                             };
                             (text, val)
                         }
-                        None => (None, None),
+                    },
+                    None => {
+                        let v = b.children(d).into_iter().find(|c| !matches!(b.kind(*c), Name | Dim));
+                        match v {
+                            Some(v) => {
+                                let text = if self.uninst == 0 { b.value_text(dt, v, scope, &empty) } else { None };
+                                let two = two_state_dt;
+                                let val = match dt {
+                                    Some(t) if b.kind(v) == AssignPattern => {
+                                        b.eval_typed(v, Ty::of(t, scope), scope, &empty, 0)
+                                    }
+                                    _ => b.eval_xz(v, scope, &empty, two).map(|c| match shape {
+                                        Some((w, s)) if c.w < w => {
+                                            let x =
+                                                b.eval_ctx(v, w, s, scope, &empty, 0).unwrap_or_else(|| c.cast(w, s));
+                                            if two {
+                                                x.two_state()
+                                            } else {
+                                                x
+                                            }
+                                        }
+                                        Some((w, s)) => c.cast(w, s),
+                                        None => c,
+                                    }),
+                                };
+                                (text, val)
+                            }
+                            None => (None, None),
+                        }
                     }
                 }
             };
@@ -698,16 +695,18 @@ impl<'b, 't> Elab<'b, 't> {
                 }
             }
             if self.uninst == 0 && !path.is_empty() {
-                *b.inst.borrow_mut() = vals.clone();
-                let pty = match dt {
-                    Some(_) => b.rtl_type(dt, Some(d), scope, &empty, 0),
-                    None => match &val {
-                        Some(cv) => RtlType::Integral { width: cv.w.max(1), signed: cv.s, four_state: !cv.known() },
-                        None => RtlType::Integral { width: 32, signed: true, four_state: false },
-                    },
+                let (pty, pbounds) = {
+                    let _inst = b.replace_inst(vals.clone());
+                    let pty = match dt {
+                        Some(_) => b.rtl_type(dt, Some(d), scope, &empty, 0),
+                        None => match &val {
+                            Some(cv) => RtlType::Integral { width: cv.w.max(1), signed: cv.s, four_state: !cv.known() },
+                            None => RtlType::Integral { width: 32, signed: true, four_state: false },
+                        },
+                    };
+                    let pbounds = b.packed_1d_bounds(dt, scope, &empty, 0);
+                    (pty, pbounds)
                 };
-                let pbounds = b.packed_1d_bounds(dt, scope, &empty, 0);
-                *b.inst.borrow_mut() = Vals::default();
                 // The declaration's initializer is the parameter's value only where no
                 // override replaced it; an override with no folded value leaves none.
                 let overridden = overridable && over.get(&name).is_some();
@@ -732,7 +731,6 @@ impl<'b, 't> Elab<'b, 't> {
                     }
                 }
             }
-            *b.inst.borrow_mut() = Vals::default();
             vals.insert(name, val);
         }
     }

@@ -19,15 +19,17 @@ impl<'b, 't> Elab<'b, 't> {
         let b = self.b;
         let Some(dt) = b.child(td, DataType) else { return };
         let env = self.env();
-        *b.inst.borrow_mut() = vals.clone();
-        let udims: Vec<NodeRef> = b.children(td).into_iter().filter(|c| b.kind(*c) == Dim).collect();
-        let resolved = if udims.is_empty() {
-            b.rtl_data_type(dt, scope, &env, Some(tname.to_string()), 0)
-        } else {
-            b.rtl_type(Some(dt), Some(td), scope, &env, 0)
+        let (resolved, pbounds) = {
+            let _inst = b.replace_inst(vals.clone());
+            let udims: Vec<NodeRef> = b.children(td).into_iter().filter(|c| b.kind(*c) == Dim).collect();
+            let resolved = if udims.is_empty() {
+                b.rtl_data_type(dt, scope, &env, Some(tname.to_string()), 0)
+            } else {
+                b.rtl_type(Some(dt), Some(td), scope, &env, 0)
+            };
+            let pbounds = b.packed_1d_bounds(Some(dt), scope, &env, 0);
+            (resolved, pbounds)
         };
-        let pbounds = b.packed_1d_bounds(Some(dt), scope, &env, 0);
-        *b.inst.borrow_mut() = Vals::default();
         let prefix = self.cur_gen_prefix();
         if let Some(pb) = pbounds {
             self.design.instances[inst_id.0 as usize].typedef_bounds.push((prefix.clone(), tname.to_string(), pb));
@@ -332,7 +334,7 @@ impl<'b, 't> Elab<'b, 't> {
         let Some(&inst_id) = self.design_stack.last() else { return };
         let b = self.b;
         let env = self.env();
-        *b.inst.borrow_mut() = vals.clone();
+        let _inst = b.replace_inst(vals.clone());
         let mut stack: Vec<(NodeRef, Option<String>)> =
             b.children(n).into_iter().filter(|c| b.kind(*c) == DataType).map(|c| (c, alias.clone())).collect();
         for c in b.children(n).into_iter().filter(|c| b.kind(*c) == Declarator) {
@@ -360,7 +362,6 @@ impl<'b, 't> Elab<'b, 't> {
                 }
             }
         }
-        *b.inst.borrow_mut() = Vals::default();
     }
 
     pub(super) fn record_modport(&mut self, n: NodeRef) {

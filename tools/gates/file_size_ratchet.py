@@ -18,11 +18,10 @@ NEW_FILE_CAP = 1500
 GRANDFATHERED_MAX_LOC: dict[str, int] = {
     "crates/sv-checks/src/checks.rs": 3300,
     "crates/sv-expr/src/expr/mod.rs": 3135,
-    "crates/sv-semantic/src/builder.rs": 2298,
     "crates/sv-netlist/src/sva.rs": 2269,
     "crates/sv-netlist/src/sva_locals.rs": 2114,
     "crates/sv-ir/src/elab_ir.rs": 2035,
-    "crates/sv-semantic/src/types.rs": 2033,
+    "crates/sv-semantic/src/types.rs": 2022,
     "crates/sv-semantic/src/body.rs": 2007,
     "crates/sv-netlist/src/lower/mod.rs": 1966,
     "crates/sv-netlist/src/dual_rail.rs": 1812,

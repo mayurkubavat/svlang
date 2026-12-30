@@ -5,6 +5,7 @@
 # Build Output & CMake
 build/
 build*/
+!crates/sv-semantic/src/builder/
 cmake-build-*/
 CMakeFiles/
 CMakeCache.txt

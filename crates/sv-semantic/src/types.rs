@@ -92,11 +92,10 @@ impl<'t> Builder<'t> {
             if !segs.is_empty() {
                 if let [(name, None)] = segs.as_slice() {
                     if let Some(bd) = env.get(*name) {
-                        let saved = bd.vals.clone().map(|v| self.inst.replace(v));
-                        let r = self.int_shape(bd.node, bd.scope, &bd.env, depth + 1);
-                        if let Some(sv) = saved {
-                            *self.inst.borrow_mut() = sv;
-                        }
+                        let r = {
+                            let _inst = self.maybe_replace_inst(bd.vals.clone());
+                            self.int_shape(bd.node, bd.scope, &bd.env, depth + 1)
+                        };
                         if let Some((mut w, mut sg)) = r {
                             if own.contains(&"signed") {
                                 sg = true;
@@ -146,12 +145,11 @@ impl<'t> Builder<'t> {
                     if self.child(t, Dim).is_some() {
                         return None;
                     }
-                    let saved_inst = matches!(self.scopes[s].kind, ScopeKind::Class(_))
-                        .then(|| self.inst.replace(crate::elab::Vals::default()));
-                    let inner_res = self.int_shape(inner, s, &tenv, depth + 1);
-                    if let Some(sv) = saved_inst {
-                        *self.inst.borrow_mut() = sv;
-                    }
+                    let inner_res = {
+                        let _inst = matches!(self.scopes[s].kind, ScopeKind::Class(_))
+                            .then(|| self.replace_inst(crate::elab::Vals::default()));
+                        self.int_shape(inner, s, &tenv, depth + 1)
+                    };
                     let (mut w, mut sg) = inner_res?;
                     if own.contains(&"signed") {
                         sg = true;
@@ -433,25 +431,22 @@ impl<'t> Builder<'t> {
 
     /// Evaluates a dimension node to `(left, right)` bounds with an explicit recursion depth budget.
     pub(crate) fn dim_range_depth(&self, d: NodeRef, scope: usize, env: &Env, depth: usize) -> Option<(i128, i128)> {
-        if depth > MAX_EVAL_DEPTH || !self.dim_visiting.borrow_mut().insert(d) {
+        if depth > MAX_EVAL_DEPTH {
             return None;
         }
+        let _visiting = self.enter_dim_visiting(d)?;
         let exprs: Vec<NodeRef> = self.children(d).into_iter().filter(|c| body_is_expr(self.kind(*c))).collect();
         let own = self.own_tokens(d);
-        let out = match exprs.as_slice() {
-            [a, b] if own.contains(&":") => (|| {
-                Some((
-                    dim_bound(self.eval(*a, scope, env, depth + 1)?)?,
-                    dim_bound(self.eval(*b, scope, env, depth + 1)?)?,
-                ))
-            })(),
+        match exprs.as_slice() {
+            [a, b] if own.contains(&":") => Some((
+                dim_bound(self.eval(*a, scope, env, depth + 1)?)?,
+                dim_bound(self.eval(*b, scope, env, depth + 1)?)?,
+            )),
             [n] if !own.contains(&":") => {
                 self.eval(*n, scope, env, depth + 1).and_then(dim_bound).map(|hi| (0, hi - 1))
             }
             _ => None,
-        };
-        self.dim_visiting.borrow_mut().remove(&d);
-        out
+        }
     }
 
     /// A named constant seen from `scope`: a parameter or localparam, with
@@ -467,12 +462,8 @@ impl<'t> Builder<'t> {
     ) -> Option<CVal> {
         let v = match (env.get(name), self.scopes[s].kind) {
             (Some(b), ScopeKind::Class(_)) => {
-                let saved = b.vals.clone().map(|v| self.inst.replace(v));
-                let r = self.eval(b.node, b.scope, &b.env, depth + 1);
-                if let Some(sv) = saved {
-                    *self.inst.borrow_mut() = sv;
-                }
-                r?
+                let _inst = self.maybe_replace_inst(b.vals.clone());
+                self.eval(b.node, b.scope, &b.env, depth + 1)?
             }
             _ => match dt {
                 Some(d) => return self.eval_typed(val?, packed::Ty::of(d, s), s, env, depth + 1),
@@ -492,13 +483,13 @@ impl<'t> Builder<'t> {
                 // Outside a specialization the value is the scope's own.
                 let plain = env.is_empty() && !matches!(self.scopes[s].kind, ScopeKind::Class(_));
                 if plain {
-                    if let Some(v) = self.const_cache.borrow().get(&(s, name.to_string())) {
+                    if let Some(v) = self.cache.const_cache.borrow().get(&(s, name.to_string())) {
                         return v.clone();
                     }
                 }
                 let v = self.const_value(name, s, dt, val, env, depth);
                 if plain {
-                    self.const_cache.borrow_mut().insert((s, name.to_string()), v.clone());
+                    self.cache.const_cache.borrow_mut().insert((s, name.to_string()), v.clone());
                 }
                 return v;
             }
@@ -565,7 +556,7 @@ impl<'t> Builder<'t> {
     /// from `scope`.
     pub(crate) fn enum_typedef(&self, name: &str, scope: usize) -> Option<(NodeRef, usize)> {
         let own = |s: usize| {
-            let m = self.enum_typedefs.borrow().get(&s).cloned();
+            let m = self.cache.enum_typedefs.borrow().get(&s).cloned();
             let m = m.unwrap_or_else(|| {
                 let mut m = HashMap::default();
                 for t in self.scopes[s].typedefs.values().copied() {
@@ -582,7 +573,7 @@ impl<'t> Builder<'t> {
                     }
                 }
                 let m = std::rc::Rc::new(m);
-                self.enum_typedefs.borrow_mut().insert(s, m.clone());
+                self.cache.enum_typedefs.borrow_mut().insert(s, m.clone());
                 m
             });
             m.get(name).copied()
@@ -609,7 +600,7 @@ impl<'t> Builder<'t> {
 
     /// A member of an enum typedef declared in scope `s` itself.
     fn enum_in(&self, name: &str, s: usize, depth: usize) -> Option<CVal> {
-        if let Some(m) = self.enum_cache.borrow().get(&s) {
+        if let Some(m) = self.cache.enum_cache.borrow().get(&s) {
             return m.get(name).cloned();
         }
         let mut all: HashMap<String, CVal> = HashMap::default();
@@ -623,7 +614,7 @@ impl<'t> Builder<'t> {
             }
         }
         let v = all.get(name).cloned();
-        self.enum_cache.borrow_mut().insert(s, std::rc::Rc::new(all));
+        self.cache.enum_cache.borrow_mut().insert(s, std::rc::Rc::new(all));
         v
     }
 
@@ -687,7 +678,7 @@ impl<'t> Builder<'t> {
         }
         match self.kind(e) {
             Literal => {
-                if let Some(v) = self.lit_cache.borrow().get(&e) {
+                if let Some(v) = self.cache.lit_cache.borrow().get(&e) {
                     return v.clone();
                 }
                 let toks = self.toks_of(e);
@@ -703,7 +694,7 @@ impl<'t> Builder<'t> {
                     [lit] if lit.starts_with('"') => string_value(lit),
                     _ => literal(&toks),
                 };
-                self.lit_cache.borrow_mut().insert(e, v.clone());
+                self.cache.lit_cache.borrow_mut().insert(e, v.clone());
                 return v;
             }
             NameExpr => {
@@ -711,7 +702,7 @@ impl<'t> Builder<'t> {
                 if let Some(v) = self.get_local(n) {
                     return Some(v);
                 }
-                let here = self.inst.borrow().get(n).cloned();
+                let here = self.eval.inst.borrow().get(n).cloned();
                 return match here {
                     Some(v) => v,
                     None => self.const_named(n, scope, env, depth + 1),
@@ -789,7 +780,7 @@ impl<'t> Builder<'t> {
                     _ => {
                         let n = self.eval(target, scope, env, depth + 1)?.i();
                         if !(1..=1 << 24).contains(&n) {
-                            self.invalid.set(n <= 0);
+                            self.eval.invalid.set(n <= 0);
                             return None;
                         }
                         Some(a.cast(n as u32, a.s))
@@ -977,7 +968,7 @@ impl<'t> Builder<'t> {
 
     /// The type of a signal of the instance being elaborated, or of a member/element of one.
     pub(crate) fn signal_type(&self, e: NodeRef, scope: usize, env: &Env, depth: usize) -> Option<RtlType> {
-        if self.sig_off.get() > 0 || depth > 64 {
+        if self.eval.sig_off.get() > 0 || depth > 64 {
             return None;
         }
         match self.kind(e) {
@@ -985,7 +976,7 @@ impl<'t> Builder<'t> {
                 let toks = self.toks_of(e);
                 let [name] = toks.as_slice() else { return None };
                 let name = name.strip_prefix('\\').unwrap_or(name);
-                let scopes = self.sig_scopes.borrow();
+                let scopes = self.eval.sig_scopes.borrow();
                 let top = scopes.last()?;
                 // Innermost generate scope first, then outward to the instance.
                 let mut prefix = top.prefix.as_str();
@@ -1257,13 +1248,13 @@ impl<'t> Builder<'t> {
             },
         };
         // A specialization's identity sees typedefs local to a block.
-        if found.is_none() && path.len() == 1 && self.keying.get() {
+        if found.is_none() && path.len() == 1 && self.eval.keying.get() {
             found = self.block_typedef(path[0], dt).map(|t| Found::Typedef(t, scope));
         }
         match found {
             Some(Found::Class(c)) => {
                 let args = self.bind_args(c, dt, scope, env);
-                if self.keying.get() {
+                if self.eval.keying.get() {
                     return self.class_key_at(c, &args, depth + 1);
                 }
                 self.class_string(c, &args, depth + 1)
@@ -1412,10 +1403,8 @@ impl<'t> Builder<'t> {
     /// typedef and parameter resolved (what slang compares, unlike the
     /// printed form, where `C::T` stands for whatever T is bound to).
     pub(crate) fn class_key(&self, c: usize, env: &Env) -> String {
-        let was = self.keying.replace(true);
-        let k = self.class_key_at(c, env, 0);
-        self.keying.set(was);
-        k
+        let _keying = self.enter_keying();
+        self.class_key_at(c, env, 0)
     }
 
     fn class_key_at(&self, c: usize, env: &Env, depth: usize) -> String {
@@ -1701,9 +1690,9 @@ impl<'t> Builder<'t> {
             }
         }
         let two_state = dtype.is_some_and(|d| self.two_state(d));
-        self.invalid.set(false);
+        let _invalid = self.enter_invalid_scope();
         let Some(c) = self.eval_xz(r(v), scope, env, two_state) else {
-            return self.invalid.get().then(|| "<unset>".into());
+            return self.eval.invalid.get().then(|| "<unset>".into());
         };
         let c = match shape {
             Some((w, s)) if c.w < w => {
@@ -1842,11 +1831,11 @@ impl<'t> Builder<'t> {
             return self.enum_string_of(dt, scope, env, alias);
         }
         let key = (dt.tree, dt.node, scope, alias.map(str::to_string));
-        if let Some(v) = self.enum_strings.borrow().get(&key) {
+        if let Some(v) = self.cache.enum_strings.borrow().get(&key) {
             return v.clone();
         }
         let v = self.enum_string_of(dt, scope, env, alias);
-        self.enum_strings.borrow_mut().insert(key, v.clone());
+        self.cache.enum_strings.borrow_mut().insert(key, v.clone());
         v
     }
 

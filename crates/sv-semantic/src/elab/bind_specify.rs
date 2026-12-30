@@ -421,10 +421,8 @@ impl<'b, 't> Elab<'b, 't> {
                             raw_decl.split_once('=').map(|(_, r)| r.trim().to_string()).unwrap_or_default();
                         let val_node = b.children(decl).into_iter().find(|k| !matches!(b.kind(*k), Name | Dim));
                         let cval = if !is_pathpulse {
-                            *b.inst.borrow_mut() = vals.clone();
-                            let v = val_node.and_then(|vn| b.eval(vn, scope, &env, 0));
-                            *b.inst.borrow_mut() = Vals::default();
-                            v
+                            let _inst = b.replace_inst(vals.clone());
+                            val_node.and_then(|vn| b.eval(vn, scope, &env, 0))
                         } else {
                             None
                         };

@@ -111,8 +111,12 @@ impl<'b, 't> Elab<'b, 't> {
             let dims: Vec<NodeRef> = b.children(inst).into_iter().filter(|k| b.kind(*k) == Dim).collect();
             let mut names = vec![name.clone()];
             for dim in dims {
-                *b.inst.borrow_mut() = vals.clone();
-                let Some((l, r)) = b.dim_range(dim, scope, &self.env()) else { return };
+                let Some((l, r)) = ({
+                    let _inst = b.replace_inst(vals.clone());
+                    b.dim_range(dim, scope, &self.env())
+                }) else {
+                    return;
+                };
                 if l.abs_diff(r) > MAX_ITER as u128 {
                     if self.checked.insert(dim) {
                         self.diags.push(crate::names::Diag {
@@ -227,7 +231,7 @@ impl<'b, 't> Elab<'b, 't> {
         }
         self.design_stack.push(inst_id);
         self.gen_stack.push(String::new());
-        self.b.sig_scopes.borrow_mut().push(Default::default());
+        let _sig_guard = self.b.push_sig_scope();
         self.non_ansi_stack.push(NonAnsiPorts::default());
 
         let mut vals = Vals::default();
@@ -246,7 +250,6 @@ impl<'b, 't> Elab<'b, 't> {
         self.non_ansi_stack.pop();
         self.gen_stack.pop();
         self.design_stack.pop();
-        self.b.sig_scopes.borrow_mut().pop();
     }
 
     fn find_parent_inferred_clock(&self, parent_id: InstanceId) -> Option<(usize, NodeId, bool)> {
@@ -464,10 +467,10 @@ impl<'b, 't> Elab<'b, 't> {
                 continue;
             }
 
-            *b.inst.borrow_mut() = vals.clone();
-            let ty = b.rtl_type(cur_dt, Some(d), scope, &env, 0);
-            let pbounds = b.packed_1d_bounds(cur_dt, scope, &env, 0);
-            *b.inst.borrow_mut() = Vals::default();
+            let (ty, pbounds) = {
+                let _inst = b.replace_inst(vals.clone());
+                (b.rtl_type(cur_dt, Some(d), scope, &env, 0), b.packed_1d_bounds(cur_dt, scope, &env, 0))
+            };
             let mut eff_init = init;
             let mut eff_cval = init.and_then(|iv| self.eval_init(iv, cur_dt, &ty, scope, vals));
             if let Some(iv) = init {

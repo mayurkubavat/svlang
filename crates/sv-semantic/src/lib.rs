@@ -454,8 +454,7 @@ pub fn elaborate_with_options(
     params: &[(String, String)],
     black_box_modules: &[String],
 ) -> Elaborated {
-    let mut b = Builder::new(trees);
-    b.designs = true;
+    let mut b = Builder::new(trees).with_collect_config(CollectConfig::designs_only());
     b.collect_names();
     b.collect();
     let mut e = elab::Elab::new(&b);
@@ -473,8 +472,7 @@ pub fn elaborate_with_options(
 /// has none or it is not evaluated.
 pub fn symbol_info(trees: &[Tree], s: &scopes::Scopes) -> (Vec<Option<String>>, Vec<Option<String>>) {
     use scopes::SymKind as K;
-    let mut b = Builder::new(trees);
-    b.designs = true;
+    let mut b = Builder::new(trees).with_collect_config(CollectConfig::designs_only());
     b.collect_names();
     b.collect();
     let empty: Env = Rc::new(HashMap::default());
@@ -607,8 +605,7 @@ pub fn symbol_info(trees: &[Tree], s: &scopes::Scopes) -> (Vec<Option<String>>, 
 /// `tools/oracles/sym_dump.cpp --specs` (with optional `: <type>` and `= <value>`).
 pub fn spec_symbol_lines(trees: &[Tree], s: &scopes::Scopes, with_types: bool, with_values: bool) -> Vec<String> {
     use scopes::SymKind as K;
-    let mut b = Builder::new(trees);
-    b.designs = true;
+    let mut b = Builder::new(trees).with_collect_config(CollectConfig::designs_only());
     b.collect_names();
     b.collect();
     let mut map = vec![b.unit; s.scopes.len()];
@@ -751,8 +748,7 @@ pub fn spec_symbol_lines(trees: &[Tree], s: &scopes::Scopes, with_types: bool, w
 /// class, including the default specialization, keyed by `(tree, class_decl_node)`.
 /// Classes declared inside modules, interfaces, and programs are included.
 pub fn spec_counts(trees: &[Tree]) -> HashMap<(usize, sv_syntax::NodeId), usize> {
-    let mut b = Builder::new(trees);
-    b.designs = true;
+    let mut b = Builder::new(trees).with_collect_config(CollectConfig::designs_only());
     b.collect_names();
     b.collect();
     b.spec_counts.iter().map(|(&c, &n)| ((b.classes[c].node.tree, b.classes[c].node.node), n)).collect()
@@ -769,8 +765,7 @@ impl<'t> SpecModel<'t> {
     /// Collects the declarations of `trees` and the specializations of every
     /// generic class.
     pub fn new(trees: &'t [Tree]) -> Self {
-        let mut b = Builder::new(trees);
-        b.designs = true;
+        let mut b = Builder::new(trees).with_collect_config(CollectConfig::designs_only());
         b.collect_names();
         b.collect();
         let regions = (0..trees.len()).map(|t| b.scope_map(t)).collect();

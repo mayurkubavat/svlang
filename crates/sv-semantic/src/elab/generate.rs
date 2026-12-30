@@ -196,14 +196,15 @@ impl<'b, 't> Elab<'b, 't> {
                         self.branches(k, &mut rest);
                     }
                     self.uninst += 1;
-                    self.b.sig_off.set(self.b.sig_off.get() + 1);
-                    for r in rest {
-                        if Some(r) != item && !chain.contains(&r) {
-                            self.block(r, None, None, ctx, vals, n);
+                    {
+                        let _sig_off = self.b.enter_sig_off();
+                        for r in rest {
+                            if Some(r) != item && !chain.contains(&r) {
+                                self.block(r, None, None, ctx, vals, n);
+                            }
                         }
                     }
                     self.uninst -= 1;
-                    self.b.sig_off.set(self.b.sig_off.get() - 1);
                 }
                 _ => {}
             }
@@ -267,7 +268,7 @@ impl<'b, 't> Elab<'b, 't> {
     }
 
     pub(super) fn eval(&self, e: NodeRef, scope: usize, vals: &Vals) -> Option<CVal> {
-        *self.b.inst.borrow_mut() = vals.clone();
+        let _inst = self.b.replace_inst(vals.clone());
         self.b.eval(e, scope, &self.env(), 0)
     }
 
@@ -390,18 +391,19 @@ impl<'b, 't> Elab<'b, 't> {
         let mut same: Option<Vec<(NodeRef, usize)>> = None;
         let mut skipped = 0;
         for k in 0..MAX_ITER {
-            *self.b.inst.borrow_mut() = Vals::default();
+            *self.b.eval.inst.borrow_mut() = Vals::default();
             v.insert(var.clone(), Some(i.clone()));
             match self.eval(cond, scope, &v) {
                 Some(x) if x.is_true() => {}
                 c if k == 0 && (c.is_some() || self.uninst > 0) => {
-                    *self.b.inst.borrow_mut() = Vals::default();
+                    *self.b.eval.inst.borrow_mut() = Vals::default();
                     v.remove(&var);
                     self.uninst += 1;
-                    self.b.sig_off.set(self.b.sig_off.get() + 1);
-                    self.block(body, None, None, bctx, &v, construct);
+                    {
+                        let _sig_off = self.b.enter_sig_off();
+                        self.block(body, None, None, bctx, &v, construct);
+                    }
                     self.uninst -= 1;
-                    self.b.sig_off.set(self.b.sig_off.get() - 1);
                     break;
                 }
                 _ => break,
