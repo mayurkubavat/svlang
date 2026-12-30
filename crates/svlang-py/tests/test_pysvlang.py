@@ -173,7 +173,7 @@ def test_compile_properties():
         "module cp(input logic clk, a, b);\n"
         " a_next: assert property (@(posedge clk) a |=> b);\n"
         " a_rng: assert property (@(posedge clk) a |-> ##[1:$] b);\n"
-        " a_noclk: assert property (a |-> b);\n"
+        " a_until: assert property (@(posedge clk) a until (b |=> a));\n"
         " c_ab: cover property (@(posedge clk) a ##1 b);\n"
         "endmodule\n"
     )
@@ -181,7 +181,7 @@ def test_compile_properties():
     assert comp.lower_netlist().properties == [
         ("cp.a_next", "assert", False),
         ("cp.a_rng", "assert", False),
-        ("cp.a_noclk", "assert", False),
+        ("cp.a_until", "assert", False),
         ("cp.c_ab", "cover", False),
     ]
     nl = comp.lower_netlist(compile_properties=True)
@@ -190,6 +190,15 @@ def test_compile_properties():
     bad = [line.split()[-1] for line in text.splitlines() if " bad " in line]
     assert bad == ["cp.a_next", "cp.a_rng", "cp.c_ab"]
     assert any(n.startswith("1 concurrent") for n in notes)
+
+
+def test_unclocked_temporal_property_rejected():
+    src = "module cp(input logic a, b);\n a_noclk: assert property (a |-> b);\nendmodule\n"
+    comp = pysvlang.Compilation.from_source(src, "cp.sv")
+    with pytest.raises(pysvlang.LowerError) as info:
+        comp.lower_netlist()
+    assert info.value.unsupported is False
+    assert any("leading clock" in d.message for d in info.value.diagnostics)
 
 
 def test_to_btor2_both_edges():

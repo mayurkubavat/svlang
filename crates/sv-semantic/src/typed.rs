@@ -24,6 +24,9 @@
 //! package that exports anything, a parameterized class and named or
 //! defaulted arguments are not checked.
 
+#[path = "typed_spec_vis/mod.rs"]
+mod spec_vis;
+
 use crate::fx::{FxMap as HashMap, FxSet as HashSet};
 
 use sv_syntax::{Child, NodeId, SyntaxKind, Tree};
@@ -233,6 +236,8 @@ struct Ctx<'a> {
     any_class: HashMap<String, Option<usize>>,
     /// Member visibility (`local` / `protected`) by symbol index.
     vis: HashMap<usize, crate::Visibility>,
+    /// Parameterized-class specialization visibility metadata.
+    spec_vis: spec_vis::SpecVisIndex,
 }
 
 /// Runs this module's checks over every tree of a compile and returns the
@@ -328,6 +333,7 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
             cur = up(parent, a);
         }
     }
+    let spec_vis = spec_vis::SpecVisIndex::build(trees, scopes, &opener, &parents, &any_class);
     let cx = Ctx {
         trees,
         scopes,
@@ -343,6 +349,7 @@ pub fn check(trees: &[Tree], scopes: &Scopes) -> Vec<Diag> {
         parents,
         any_class,
         vis,
+        spec_vis,
     };
     let mut out = Vec::new();
     for (ix, t) in trees.iter().enumerate() {
@@ -583,16 +590,26 @@ impl<'a> Ctx<'a> {
                 if up(parent, n).is_some_and(|p| t.kind(p) == ScopedExpr) {
                     return;
                 }
-                let pkg = t.bare_text(base);
+                let pkg = spec_vis::compact_tokens(t, base);
                 let member = own[1];
-                if member == "new" {
-                    if let Some(Some(cs)) = self.classes.get(&pkg) {
-                        if let Some(v) = self.member_vis(*cs, "new") {
-                            if !self.can_access(ix, t, n, parent, *cs, v) {
-                                err(n, format!("cannot access constructor 'new' of class '{pkg}'"));
+                if let Some((cname, spec_args)) = spec_vis::split_class_spec(&pkg) {
+                    if let Some(&Some(cs)) = self.any_class.get(cname) {
+                        if let Some(msym) = self.class_member_any(cs, member) {
+                            if let Some(&v) = self.vis.get(&msym) {
+                                let decl_cls = self.scopes.symbols[msym].scope;
+                                if !self.can_access_spec(ix, t, n, parent, cs, decl_cls, v, spec_args) {
+                                    let msg = if member == "new" {
+                                        format!("cannot access constructor 'new' of class '{cname}'")
+                                    } else {
+                                        format!("cannot access non-public member '{member}' of class '{cname}'")
+                                    };
+                                    err(n, msg);
+                                }
                             }
                         }
-                        return;
+                        if member == "new" || spec_args.is_some() {
+                            return;
+                        }
                     }
                 }
                 let Some(Some(s)) = self.packages.get(&pkg) else { return };
@@ -618,7 +635,12 @@ impl<'a> Ctx<'a> {
                     return;
                 }
                 let Some(sym) = self.sym_of_name(ix, t, base, parent) else { return };
-                let Some(ty) = self.resolved_type(sym) else { return };
+                let Some(ty) = self.resolved_type(sym) else {
+                    if let Some(raw_ty) = self.raw_handle_type(sym) {
+                        self.check_param_member_vis(ix, n, &raw_ty, member, &mut err);
+                    }
+                    return;
+                };
                 if let Some(ms) = struct_members(&ty) {
                     if !ms.iter().any(|m| m == member) {
                         err(n, format!("no member named '{member}' in '{ty}'"));
@@ -627,7 +649,7 @@ impl<'a> Ctx<'a> {
                 }
                 // Generic class handle `C#(int)` with no base class: check declared members
                 // when the declared type is directly `C#(...)` (not `C#(...)::typedef_t`).
-                if ty.contains("#(") && ty.ends_with(')') && !ty.contains(['{', '$', '[', ' ']) {
+                if let Some((cname, Some(_))) = spec_vis::split_class_spec(&ty) {
                     let sy = &self.scopes.symbols[sym];
                     let is_scoped_typedef = sy.dtype.is_some_and(|dt| {
                         let dtt = &self.trees[sy.tree];
@@ -635,19 +657,17 @@ impl<'a> Ctx<'a> {
                             dtt.token_range(dt).into_iter().map(|i| &*dtt.tokens[i as usize].text).collect();
                         dtoks.iter().rposition(|&x| x == ")").is_some_and(|rp| dtoks[rp + 1..].contains(&"::"))
                     });
-                    if !is_scoped_typedef {
-                        let head = ty.split('#').next().unwrap_or(&ty);
-                        let cname = head.rsplit(['.', ':']).next().unwrap_or(head);
-                        if !matches!(cname, "mailbox" | "weak_reference") {
-                            if let Some(Some(cs)) = self.any_class.get(cname) {
-                                if self.bases.get(cs) == Some(&None) {
-                                    if let Some(ms) = self.members.get(cs) {
-                                        if !ms.contains(&member) && !CLASS_BUILTINS.contains(&member) {
-                                            err(n, format!("no member named '{member}' in class '{cname}'"));
-                                        }
+                    if !is_scoped_typedef && !matches!(cname, "mailbox" | "weak_reference") {
+                        if let Some(Some(cs)) = self.any_class.get(cname) {
+                            if self.bases.get(cs) == Some(&None) {
+                                if let Some(ms) = self.members.get(cs) {
+                                    if !ms.contains(&member) && !CLASS_BUILTINS.contains(&member) {
+                                        err(n, format!("no member named '{member}' in class '{cname}'"));
+                                        return;
                                     }
                                 }
                             }
+                            self.check_param_member_vis(ix, n, &ty, member, &mut err);
                         }
                     }
                     return;
@@ -678,10 +698,11 @@ impl<'a> Ctx<'a> {
                 if matches!(cname, "semaphore" | "mailbox" | "process" | "weak_reference") {
                     return;
                 }
-                let Some(ms) = self.class_members(cname) else { return };
-                if !ms.contains(member) && !CLASS_BUILTINS.contains(&member) {
-                    err(n, format!("no member named '{member}' in class '{cname}'"));
-                    return;
+                if let Some(ms) = self.class_members(cname) {
+                    if !ms.contains(member) && !CLASS_BUILTINS.contains(&member) {
+                        err(n, format!("no member named '{member}' in class '{cname}'"));
+                        return;
+                    }
                 }
                 if let Some(Some(cs)) = self.classes.get(cname) {
                     if let Some(msym) = self.class_member(*cs, member) {
@@ -692,6 +713,8 @@ impl<'a> Ctx<'a> {
                             }
                         }
                     }
+                } else {
+                    self.check_param_member_vis(ix, n, &ty, member, &mut err);
                 }
             }
             NewExpr => {
@@ -1265,41 +1288,7 @@ impl<'a> Ctx<'a> {
         decl_cls: usize,
         v: crate::Visibility,
     ) -> bool {
-        if v == crate::Visibility::Public {
-            return true;
-        }
-        let mut enc_classes = Vec::new();
-        let mut cur = up(parent, at);
-        while let Some(a) = cur {
-            if t.kind(a) == ClassDecl {
-                if let Some(&cs) = self.opener.get(&(ix, a)) {
-                    enc_classes.push(cs);
-                }
-            } else if matches!(t.kind(a), FunctionDecl | TaskDecl | ConstraintDecl) {
-                if let Some(nm) = t.child(a, Name).map(|nm| t.bare_text(nm)) {
-                    if let Some((c_raw, _)) = nm.split_once("::") {
-                        if let Some(Some(cs)) = self.any_class.get(c_raw.trim()) {
-                            let mut sc_opt = Some(*cs);
-                            while let Some(sc) = sc_opt {
-                                if self.scopes.scopes[sc]
-                                    .symbol
-                                    .is_some_and(|y| self.scopes.symbols[y].kind == SymKind::Class)
-                                {
-                                    enc_classes.push(sc);
-                                }
-                                sc_opt = self.scopes.scopes[sc].parent;
-                            }
-                        }
-                    }
-                }
-            }
-            cur = up(parent, a);
-        }
-        match v {
-            crate::Visibility::Public => true,
-            crate::Visibility::Local => enc_classes.contains(&decl_cls),
-            crate::Visibility::Protected => enc_classes.iter().any(|&ec| self.is_subclass_of(ec, decl_cls)),
-        }
+        self.can_access_spec(ix, t, at, parent, decl_cls, decl_cls, v, None)
     }
 
     /// What is wrong with one name of a `solve ... before` list in class

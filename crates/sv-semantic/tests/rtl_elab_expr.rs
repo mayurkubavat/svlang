@@ -1182,3 +1182,79 @@ endmodule
     let res = bad_binder.bind_self(item.tree, rhs);
     assert!(res.is_none() && !bad_binder.diags.is_empty(), "both-untyped comparison must fail closed");
 }
+
+#[test]
+fn shift_bind_with_context_narrower_than_lhs_does_not_truncate_before_shift() {
+    let src = r#"
+module sh_ctx (
+    input  logic        [7:0] a,
+    input  logic signed [7:0] sa,
+    output logic        [3:0] o_const_lshr,
+    output logic        [3:0] o_dyn_lshr,
+    output logic signed [3:0] o_const_ashr,
+    output logic signed [3:0] o_dyn_ashr
+);
+    assign o_const_lshr = 8'hF0 >> 4;
+    assign o_dyn_lshr   = a >> 4;
+    assign o_const_ashr = 8'sb1111_0000 >>> 4;
+    assign o_dyn_ashr   = sa >>> 4;
+endmodule
+"#;
+    let tree = parse_source(src, "sh_ctx.sv", Options::default());
+    assert!(tree.errors.is_empty(), "parse errors: {:?}", tree.errors);
+    let trees = [tree];
+    let elab = elaborate_with_params(&trees, &[], &[]);
+    assert!(elab.diags.is_empty(), "elab diags: {:?}", elab.diags);
+    let top = elab.design.tops[0];
+
+    let mut arena = ExprArena::new();
+    let mut binder = ExprBinder::new(&trees, &elab.design, top, "", &[], &mut arena);
+    let assigns: Vec<_> = elab
+        .design
+        .instance(top)
+        .items
+        .iter()
+        .filter(|i| i.kind == sv_semantic::ElabItemKind::ContinuousAssign)
+        .collect();
+    assert_eq!(assigns.len(), 4);
+
+    // 1. Constant `8'hF0 >> 4` bound with narrower context `width = 4` must fold to `4'hF`, not `4'h0`.
+    let r0 = rhs_of_assign(&trees[assigns[0].tree], assigns[0].node);
+    let e0 = binder.bind_with_context(assigns[0].tree, r0, 4, false).expect("const lshr");
+    assert_eq!(binder.arena.get(e0).cval.as_ref().map(|c| c.i()), Some(0xF));
+
+    // 2. Dynamic `a >> 4` bound with narrower context `width = 4` must keep 8-bit LHS in `BinaryOp::LShr`.
+    let r1 = rhs_of_assign(&trees[assigns[1].tree], assigns[1].node);
+    let e1 = binder.bind_with_context(assigns[1].tree, r1, 4, false).expect("dyn lshr");
+    assert_eq!(binder.arena.get(e1).ty.bit_width(), Some(4));
+    let inner1 = match binder.arena.get(e1).kind {
+        sv_semantic::ExprKind::Resize { arg, .. } => arg,
+        _ => e1,
+    };
+    match binder.arena.get(inner1).kind {
+        sv_semantic::ExprKind::Binary { op: sv_semantic::BinaryOp::LShr, lhs, .. } => {
+            assert_eq!(binder.arena.get(lhs).ty.bit_width(), Some(8), "LHS must not truncate to 4 bits before >> 4");
+        }
+        ref other => panic!("expected LShr inside Resize, got {other:?}"),
+    }
+
+    // 3. Signed constant `8'sb1111_0000 >>> 4` with `(width = 4, signed = true)` must fold to `-1` (`4'sb1111`).
+    let r2 = rhs_of_assign(&trees[assigns[2].tree], assigns[2].node);
+    let e2 = binder.bind_with_context(assigns[2].tree, r2, 4, true).expect("const ashr");
+    assert_eq!(binder.arena.get(e2).cval.as_ref().map(|c| c.i()), Some(-1));
+
+    // 4. Signed dynamic `sa >>> 4` with `(width = 4, signed = true)` must keep 8-bit signed LHS in `BinaryOp::AShr`.
+    let r3 = rhs_of_assign(&trees[assigns[3].tree], assigns[3].node);
+    let e3 = binder.bind_with_context(assigns[3].tree, r3, 4, true).expect("dyn ashr");
+    let inner3 = match binder.arena.get(e3).kind {
+        sv_semantic::ExprKind::Resize { arg, .. } => arg,
+        _ => e3,
+    };
+    match binder.arena.get(inner3).kind {
+        sv_semantic::ExprKind::Binary { op: sv_semantic::BinaryOp::AShr, lhs, .. } => {
+            assert_eq!(binder.arena.get(lhs).ty.bit_width(), Some(8), "signed LHS must stay 8 bits before >>> 4");
+        }
+        ref other => panic!("expected AShr inside Resize, got {other:?}"),
+    }
+    assert!(binder.diags.is_empty(), "unexpected binder diags: {:?}", binder.diags);
+}

@@ -1016,7 +1016,7 @@ impl<'a> ExprBinder<'a> {
             let ls = self.peek_self_shape(tree_idx, lhs_node)?;
             let self_sh = if op_str == "**" { (ls.0, ls.1, true) } else { ls };
             let target = match ctx {
-                Some((cw, cs, c4)) => (cw, cs, c4 || (op_str == "**")),
+                Some((cw, cs, c4)) => (cw.max(self_sh.0), cs, c4 || self_sh.2),
                 None => self_sh,
             };
             let lhs = self.bind_node(tree_idx, lhs_node, Some(target))?;

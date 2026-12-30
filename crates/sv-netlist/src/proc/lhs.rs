@@ -24,7 +24,130 @@ use crate::lower::DesignLowerer;
 
 use super::{LhsRoot, LhsStep, ProcCtx, SlotWriteState, SmallBitSet};
 
+/// Computes the in-bounds physical overlap `(phys_lo, overlap_w, rhs_lo)` for a constant
+/// part-select / indexed part-select starting at `low_idx` across `count` elements of `elem_w` bits.
+pub(crate) fn compute_const_slice_overlap(
+    bounds: (i128, i128),
+    elem_width: u32,
+    base_w: u32,
+    low_idx: i128,
+    count: usize,
+) -> Option<(u32, u32, u32)> {
+    if elem_width == 0 || count == 0 {
+        return None;
+    }
+    let step = if bounds.0 >= bounds.1 { 1i128 } else { -1i128 };
+    let mut first_in_bounds: Option<(usize, u32)> = None;
+    let mut in_bounds_count = 0u32;
+    for k in 0..count {
+        let Some(cur_idx) = (k as i128).checked_mul(step).and_then(|d| low_idx.checked_add(d)) else {
+            continue;
+        };
+        if let Some(off) = sv_semantic::expr::map_bit_offset(cur_idx, bounds, elem_width, base_w) {
+            if first_in_bounds.is_none() {
+                first_in_bounds = Some((k, off));
+            }
+            in_bounds_count = in_bounds_count.checked_add(1)?;
+        }
+    }
+    let (k0, base_lo) = first_in_bounds?;
+    let overlap_w = in_bounds_count.checked_mul(elem_width)?;
+    let rhs_lo = u32::try_from(k0).ok()?.checked_mul(elem_width)?;
+    base_lo.checked_add(overlap_w).is_some_and(|end| end <= base_w).then_some((base_lo, overlap_w, rhs_lo))
+}
+
+fn compose_slice_overlap(
+    (base_slot, b_phys_lo, b_overlap_w, b_rhs_lo): (ObjSlot, u32, u32, u32),
+    (step_phys_lo, step_overlap_w, step_rhs_lo, step_total_w): (u32, u32, u32, u32),
+) -> (ObjSlot, u32, u32, u32, u32) {
+    let inter_start = step_phys_lo.max(b_rhs_lo);
+    let inter_end = (step_phys_lo + step_overlap_w).min(b_rhs_lo + b_overlap_w);
+    if inter_start >= inter_end {
+        return (base_slot, b_phys_lo, 0, 0, step_total_w);
+    }
+    let new_overlap_w = inter_end - inter_start;
+    let new_phys_lo = b_phys_lo + (inter_start - b_rhs_lo);
+    let new_rhs_lo = step_rhs_lo + (inter_start - step_phys_lo);
+    (base_slot, new_phys_lo, new_overlap_w, new_rhs_lo, step_total_w)
+}
+
 impl<'a> DesignLowerer<'a> {
+    /// Recursively resolves a constant LHS slice chain, returning
+    /// `(slot, phys_lo, overlap_w, rhs_lo, slice_total_w)` so nested or partially out-of-bounds
+    /// constant selects (`assign w[6 +: 4][3:2] = ...`, `assign arr[-1 +: 2][11:8] = ...`)
+    /// compose cleanly and drive only in-bounds physical bits.
+    pub(crate) fn resolve_const_lhs_slice_overlap(
+        &mut self,
+        arena: &ExprArena,
+        eid: ExprId,
+        loc: Loc,
+    ) -> Option<(ObjSlot, u32, u32, u32, u32)> {
+        let e = arena.get(eid);
+        match &e.kind {
+            ExprKind::Symbol(sid) => {
+                let slot = self.sym_slots.get(sid)?.clone();
+                let w = e.ty.bit_width().unwrap_or(0);
+                Some((slot, 0, w, 0, w))
+            }
+            ExprKind::Member { base, field, packed_slice } => {
+                let (base_slot, b_phys_lo, b_ow, b_rhs_lo, _) =
+                    self.resolve_const_lhs_slice_overlap(arena, *base, loc)?;
+                if let Some((f_lo, f_w)) = *packed_slice {
+                    return Some(compose_slice_overlap((base_slot, b_phys_lo, b_ow, b_rhs_lo), (f_lo, f_w, 0, f_w)));
+                }
+                if let ObjSlot::Struct(fields) = base_slot {
+                    let (_, fslot) = fields.into_iter().find(|(n, _)| n == field)?;
+                    let w = e.ty.bit_width().unwrap_or(0);
+                    return Some((fslot, 0, w, 0, w));
+                }
+                None
+            }
+            ExprKind::BitSelect { base, index, bounds, elem_width } => {
+                let (base_slot, b_phys_lo, b_ow, b_rhs_lo, b_tot) =
+                    self.resolve_const_lhs_slice_overlap(arena, *base, loc)?;
+                let icv = arena.get(*index).cval.as_ref()?;
+                if !icv.known() {
+                    return None;
+                }
+                let Some(off) = sv_semantic::expr::map_bit_offset(icv.i(), *bounds, *elem_width, b_tot) else {
+                    return Some((base_slot, b_phys_lo, 0, 0, *elem_width));
+                };
+                Some(compose_slice_overlap((base_slot, b_phys_lo, b_ow, b_rhs_lo), (off, *elem_width, 0, *elem_width)))
+            }
+            ExprKind::PartSelect { base, msb, lsb, bounds, elem_width } => {
+                let (base_slot, b_phys_lo, b_ow, b_rhs_lo, b_tot) =
+                    self.resolve_const_lhs_slice_overlap(arena, *base, loc)?;
+                let low = if bounds.0 >= bounds.1 { (*msb).min(*lsb) } else { (*msb).max(*lsb) };
+                let count = ((*msb - *lsb).unsigned_abs() as usize) + 1;
+                let total_w = u32::try_from(count).ok()?.checked_mul(*elem_width)?;
+                let Some((off, ow, rhs_lo)) = compute_const_slice_overlap(*bounds, *elem_width, b_tot, low, count)
+                else {
+                    return Some((base_slot, b_phys_lo, 0, 0, total_w));
+                };
+                Some(compose_slice_overlap((base_slot, b_phys_lo, b_ow, b_rhs_lo), (off, ow, rhs_lo, total_w)))
+            }
+            ExprKind::IndexedPartSelect { base, base_idx, width, ascending, bounds, elem_width } => {
+                let (base_slot, b_phys_lo, b_ow, b_rhs_lo, b_tot) =
+                    self.resolve_const_lhs_slice_overlap(arena, *base, loc)?;
+                let icv = arena.get(*base_idx).cval.as_ref().filter(|c| c.known())?;
+                let span = (width.saturating_sub(1)) as i128;
+                let (lo_sv, hi_sv) = if *ascending { (icv.i(), icv.i() + span) } else { (icv.i() - span, icv.i()) };
+                let low = if bounds.0 >= bounds.1 { lo_sv } else { hi_sv };
+                let total_w = width.checked_mul(*elem_width)?;
+                let Some((off, ow, rhs_lo)) =
+                    compute_const_slice_overlap(*bounds, *elem_width, b_tot, low, *width as usize)
+                else {
+                    return Some((base_slot, b_phys_lo, 0, 0, total_w));
+                };
+                Some(compose_slice_overlap((base_slot, b_phys_lo, b_ow, b_rhs_lo), (off, ow, rhs_lo, total_w)))
+            }
+            ExprKind::ArrayIndex { .. } => {
+                self.resolve_const_lhs_slice(arena, eid, loc).map(|(s, lo, w)| (s, lo, w, 0, w))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn apply_bound_lhs_write(
         &mut self,
         arena: &ExprArena,
@@ -49,24 +172,10 @@ impl<'a> DesignLowerer<'a> {
         loc: Loc,
     ) -> LhsStep {
         let slice_total_w = (count as u32) * elem_width;
-        let step = if bounds.0 >= bounds.1 { 1i128 } else { -1i128 };
-        let mut first_in_bounds: Option<(usize, u32)> = None;
-        let mut in_bounds_count = 0u32;
-        for k in 0..count {
-            let cur_idx = low_idx + (k as i128) * step;
-            if let Some(off) = sv_semantic::expr::map_bit_offset(cur_idx, bounds, elem_width, base_w) {
-                if first_in_bounds.is_none() {
-                    first_in_bounds = Some((k, off));
-                }
-                in_bounds_count += 1;
-            }
-        }
-        if let Some((k0, base_lo)) = first_in_bounds {
-            let overlap_w = in_bounds_count * elem_width;
-            let rhs_lo = (k0 as u32) * elem_width;
-            if base_lo + overlap_w <= base_w {
-                return LhsStep::PackedConstSlice { lo: base_lo, width: overlap_w, slice_total_w, rhs_lo };
-            }
+        if let Some((base_lo, overlap_w, rhs_lo)) =
+            compute_const_slice_overlap(bounds, elem_width, base_w, low_idx, count)
+        {
+            return LhsStep::PackedConstSlice { lo: base_lo, width: overlap_w, slice_total_w, rhs_lo };
         }
         let zero = self.builder.alloc_const(CVal::new(1, false, 0), false, loc);
         LhsStep::PackedDynSlice { in_bounds: zero, bit_lo: zero, slice_w: slice_total_w }
@@ -618,8 +727,13 @@ impl<'a> DesignLowerer<'a> {
         let unconditional = ctx.jump_is_clean(&self.builder);
 
         // Expand multi-lane dynamic indexed part-select (`v[idx +: count] = rhs`) into per-lane writes
-        // so partial out-of-bounds lanes are discarded while in-bounds lanes commit cleanly.
-        if let Some(pi) = steps.iter().position(|st| matches!(st, LhsStep::PackedIndexedSlice { .. })) {
+        // when it is the first dynamic step, so partial out-of-bounds lanes are discarded while
+        // in-bounds lanes commit cleanly. If a `PackedDynSlice` precedes it, let the outer dynamic
+        // step delegate the suffix to `apply_steps_to_obj_val`.
+        let first_dyn = steps
+            .iter()
+            .position(|st| matches!(st, LhsStep::PackedDynSlice { .. } | LhsStep::PackedIndexedSlice { .. }));
+        if let Some(pi) = first_dyn.filter(|&i| matches!(steps[i], LhsStep::PackedIndexedSlice { .. })) {
             let LhsStep::PackedIndexedSlice { idx_val, idx_signed, bounds, elem_w, count, ascending } =
                 steps[pi].clone()
             else {
@@ -634,7 +748,67 @@ impl<'a> DesignLowerer<'a> {
                 })
                 .unwrap_or(total_w);
             let slice_total_w = count * elem_w;
-            let rhs_sized = self.builder.resize_val(rhs_packed, slice_total_w, false, false, loc);
+            let write_slice_val = if pi + 1 < steps.len() {
+                let mut prefix_val =
+                    ctx.slot_writes.get(&sidx).map_or(placeholder, |sw| if is_nba { sw.next_val } else { sw.cur_val });
+                for st in &steps[..pi] {
+                    if let LhsStep::PackedConstSlice { lo, width, slice_total_w: stw, rhs_lo } = st {
+                        let (_, _, pf) = self.builder.node_shape(prefix_val);
+                        let in_part = self.builder.alloc_op(
+                            NetOp::Slice { hi: lo + width - 1, lo: *lo },
+                            vec![prefix_val],
+                            *width,
+                            false,
+                            pf,
+                            loc,
+                        );
+                        prefix_val = if *rhs_lo == 0 && *width == *stw {
+                            in_part
+                        } else {
+                            let mut parts = Vec::new();
+                            if *rhs_lo + *width < *stw {
+                                let hw = *stw - (*rhs_lo + *width);
+                                let pad = if pf { CVal::all_x(hw, false) } else { CVal::new(hw, false, 0) };
+                                parts.push(self.builder.alloc_const(pad, pf, loc));
+                            }
+                            parts.push(in_part);
+                            if *rhs_lo > 0 {
+                                let pad = if pf { CVal::all_x(*rhs_lo, false) } else { CVal::new(*rhs_lo, false, 0) };
+                                parts.push(self.builder.alloc_const(pad, pf, loc));
+                            }
+                            self.builder.alloc_op(NetOp::Concat, parts, *stw, false, pf, loc)
+                        };
+                    }
+                }
+                let old_sub = lower_dynamic_packed_slice(
+                    &mut self.builder,
+                    prefix_val,
+                    idx_val,
+                    idx_signed,
+                    bounds,
+                    elem_w,
+                    count,
+                    ascending,
+                    false,
+                    s_four,
+                    loc,
+                );
+                let sub_ty = RtlType::Integral { width: slice_total_w, signed: false, four_state: s_four };
+                let one = self.builder.alloc_const(CVal::new(1, false, 1), false, loc);
+                self.apply_steps_to_obj_val(
+                    ObjVal::Packed(old_sub),
+                    &steps[pi + 1..],
+                    ObjVal::Packed(rhs_packed),
+                    one,
+                    &sub_ty,
+                    loc,
+                )
+                .as_packed()
+                .unwrap_or(old_sub)
+            } else {
+                rhs_packed
+            };
+            let rhs_sized = self.builder.resize_val(write_slice_val, slice_total_w, false, false, loc);
             let (_, _, rf) = self.builder.node_shape(rhs_sized);
             let (iw, _, if4) = self.builder.node_shape(idx_val);
             let calc_w = iw.max(32).max(proc_addr_bits(prefix_w)) + 2;
@@ -663,10 +837,9 @@ impl<'a> DesignLowerer<'a> {
                     rf,
                     loc,
                 );
-                let mut lane_steps = Vec::with_capacity(steps.len());
+                let mut lane_steps = Vec::with_capacity(pi + 1);
                 lane_steps.extend_from_slice(&steps[..pi]);
                 lane_steps.push(LhsStep::PackedDynSlice { in_bounds: in_b_k, bit_lo: bit_lo_k, slice_w: elem_w });
-                lane_steps.extend_from_slice(&steps[pi + 1..]);
                 self.write_packed_slot(sidx, &lane_steps, rhs_k, is_nba, reach, ctx, loc);
             }
             return;

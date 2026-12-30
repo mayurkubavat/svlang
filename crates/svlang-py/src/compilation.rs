@@ -313,4 +313,38 @@ mod tests {
         let guard = shared.locator.lock().unwrap();
         assert_eq!(guard.files(), &["", "m.sv"]);
     }
+
+    #[test]
+    fn compile_properties_and_unclocked_temporal_rejection() {
+        let src = "\
+module cp(input logic clk, a, b);
+ a_next: assert property (@(posedge clk) a |=> b);
+ a_rng: assert property (@(posedge clk) a |-> ##[1:$] b);
+ a_until: assert property (@(posedge clk) a until (b |=> a));
+ c_ab: cover property (@(posedge clk) a ##1 b);
+endmodule
+";
+        let comp = svlang::Compilation::from_source("cp.sv", src);
+        let cfg = svlang::LowerConfig::default();
+        let mut nl = comp.lower_netlist(&cfg).unwrap_netlist();
+        assert_eq!(nl.properties.len(), 4);
+        assert!(nl.property_checks.iter().all(|c| c.is_none()));
+        nl.compile_properties(&svlang::netlist::PropertyOptions::default());
+        let done: Vec<bool> = (0..nl.properties.len())
+            .map(|i| {
+                nl.property_checks.get(i).is_some_and(Option::is_some)
+                    || nl.property_liveness.get(i).is_some_and(Option::is_some)
+            })
+            .collect();
+        assert_eq!(done, vec![true, true, false, true]);
+
+        let bad_src = "module cp(input logic a, b);\n a_noclk: assert property (a |-> b);\nendmodule\n";
+        let bad_comp = svlang::Compilation::from_source("cp.sv", bad_src);
+        match bad_comp.lower_netlist(&cfg) {
+            svlang::LowerOutcome::Error(diags) => {
+                assert!(diags.iter().any(|d| d.message.contains("leading clock")), "diags={diags:?}");
+            }
+            other => panic!("expected LowerOutcome::Error for unclocked `a |-> b`, got {other:?}"),
+        }
+    }
 }

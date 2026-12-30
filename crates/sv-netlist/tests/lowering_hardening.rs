@@ -1510,3 +1510,110 @@ endmodule
     let oob_cv = sim.out_cval("o_oob");
     assert!(!oob_cv.known(), "unit_oob() must preserve 4-state logic type and fold OOB to X, got {oob_cv:?}");
 }
+
+#[test]
+fn partial_oob_dynamic_and_const_indexed_part_select_writes() {
+    let src = r#"
+module partial_oob_idx_wr (
+    input  integer            idx,
+    input  logic        [1:0] row,
+    input  logic        [3:0] nib,
+    output logic        [7:0] wv_plus,
+    output logic        [7:0] wv_minus,
+    output logic        [0:7] asc_plus,
+    output logic [3:0][7:0]   mod_nested,
+    output logic        [7:0] cont_w
+);
+    assign cont_w[6 +: 4]  = 4'b1101;
+    assign cont_w[5:2]     = 4'b1010;
+    assign cont_w[-2 +: 4] = 4'b1011;
+
+    always_comb begin
+        wv_plus = 8'b1010_0101;
+        wv_plus[idx +: 4] = 4'b1101;
+
+        wv_minus = 8'b1010_0101;
+        wv_minus[idx -: 4] = 4'b1011;
+
+        asc_plus = 8'b1010_0101;
+        asc_plus[idx +: 4] = 4'b1101;
+
+        mod_nested = 32'h11_22_33_44;
+        mod_nested[row +: 2][3:0] = nib;
+    end
+endmodule
+"#;
+    let cfg = LowerConfig { allow_four_state_ops: true, ..LowerConfig::default() };
+    let nl = expect_lowered(lower_src_cfg(src, &[], &cfg));
+    let mut sim = NetlistSim::new(&nl);
+
+    // Continuous partial-OOB assigns: [7:6]=2'b01, [5:2]=4'b1010, [1:0]=2'b10 -> 8'b0110_1010 = 0x6A.
+    sim.set_u("idx", 6);
+    sim.set_u("row", 1);
+    sim.set_u("nib", 0x5);
+    assert_eq!(sim.out_i("cont_w"), 0b0110_1010, "continuous partial OOB indexed part-selects");
+
+    // idx = 6:
+    //   wv_plus[6 +: 4] writes wv_plus[7:6] = 2'b01 -> 8'b01_100101 = 0x65.
+    //   wv_minus[6 -: 4] writes wv_minus[6:3] = 4'b1011 -> 8'b1_1011_101 = 0xDD.
+    //   asc_plus[6 +: 4] on [0:7] writes asc_plus[6]=1 (phys bit 1), asc_plus[7]=1 (phys bit 0) -> 8'b1010_0111 = 0xA7.
+    assert_eq!(sim.out_i("wv_plus"), 0b0110_0101, "wv_plus[6 +: 4] partial OOB high");
+    assert_eq!(sim.out_i("wv_minus"), 0b1101_1101, "wv_minus[6 -: 4] in-bounds");
+    assert_eq!(sim.out_i("asc_plus"), 0b1010_0111, "asc_plus[6 +: 4] partial OOB ascending");
+    // Nested module-signal write: mod_nested[1 +: 2][3:0] = 4'h5 -> only byte 1 [3:0] changes!
+    assert_eq!(sim.out_i("mod_nested") as u32, 0x11_22_35_44, "nested module-signal PackedIndexedSlice");
+
+    // idx = -2:
+    //   wv_plus[-2 +: 4] writes wv_plus[1:0] = rhs[3:2] = 2'b11 -> 8'b1010_0111 = 0xA7.
+    //   wv_minus[-2 -: 4] is completely OOB [-2:-5] -> untouched 8'b1010_0101 = 0xA5.
+    //   asc_plus[-2 +: 4] writes asc_plus[0]=rhs[1]=0 (phys 7), asc_plus[1]=rhs[0]=1 (phys 6) -> 8'b0110_0101 = 0x65.
+    sim.set_cval("idx", CVal::new(32, true, -2));
+    sim.set_u("row", 3);
+    sim.set_u("nib", 0x9);
+    assert_eq!(sim.out_i("wv_plus"), 0b1010_0111, "wv_plus[-2 +: 4] partial OOB low");
+    assert_eq!(sim.out_i("wv_minus"), 0b1010_0101, "wv_minus[-2 -: 4] full OOB no-op");
+    assert_eq!(sim.out_i("asc_plus"), 0b0110_0101, "asc_plus[-2 +: 4] partial OOB low ascending");
+    assert_eq!(sim.out_i("mod_nested") as u32, 0x19_22_33_44, "nested module-signal partial OOB row=3");
+
+    // idx = 1 for `-:`: wv_minus[1 -: 4] writes wv_minus[1:0] = rhs[3:2] = 2'b10 -> 8'b1010_0110 = 0xA6.
+    sim.set_cval("idx", CVal::new(32, true, 1));
+    assert_eq!(sim.out_i("wv_minus"), 0b1010_0110, "wv_minus[1 -: 4] partial OOB low");
+
+    // idx = 9 for `-:`: wv_minus[9 -: 4] writes wv_minus[7:6] = rhs[1:0] = 2'b11 -> 8'b1110_0101 = 0xE5.
+    sim.set_cval("idx", CVal::new(32, true, 9));
+    assert_eq!(sim.out_i("wv_minus"), 0b1110_0101, "wv_minus[9 -: 4] partial OOB high");
+
+    // Unknown X index must be a complete no-op with zero X corruption.
+    sim.set_cval("idx", CVal::all_x(32, true));
+    assert_eq!(sim.out_cval("wv_plus"), CVal::new(8, false, 0b1010_0101), "X index must not corrupt wv_plus");
+    assert_eq!(sim.out_cval("wv_minus"), CVal::new(8, false, 0b1010_0101), "X index must not corrupt wv_minus");
+}
+
+#[test]
+fn nested_partial_oob_continuous_assign_slices() {
+    let src = r#"
+module nested_oob_cont (
+    output logic [7:0]      w,
+    output logic [1:0][7:0] arr
+);
+    // Out-of-bounds nested selects on `w[6 +: 4]` must be no-ops (never panic in add_driver).
+    assign w[6 +: 4][3:2] = 2'b11;
+    assign w[6 +: 4][2]   = 1'b1;
+    // Partially in-bounds nested select `w[6 +: 4][2:1]` drives only w[7] = RHS[0] = 1'b1.
+    assign w[6 +: 4][2:1] = 2'b01;
+    // In-bounds nested bit-select `w[6 +: 4][0]` drives w[6] = 1'b0.
+    assign w[6 +: 4][0]   = 1'b0;
+    assign w[5:0]         = 6'b10_0101;
+
+    // `arr[-1 +: 2]` maps virtual [15:8] -> arr[0][7:0], virtual [7:0] -> OOB(-1).
+    // `[11:8]` lies completely in bounds and must drive arr[0][3:0] = 4'h5.
+    assign arr[-1 +: 2][11:8] = 4'h5;
+    assign arr[0][7:4]        = 4'hA;
+    assign arr[1]             = 8'h3C;
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let mut sim = NetlistSim::new(&nl);
+    assert_eq!(sim.out_i("w"), 0b1010_0101, "nested partial-OOB continuous assigns on w");
+    assert_eq!(sim.out_i("arr") as u32, 0x3C_A5, "nested partial-OOB continuous assign arr[-1 +: 2][11:8]");
+}

@@ -1233,11 +1233,28 @@ impl<'a> DesignLowerer<'a> {
             }
             _ => {
                 // Constant bit-select / part-select / member chain on a signal (`assign w[3:0] = a;`, `assign s.field = b;`)!
-                if let Some((slot, bit_lo, bit_w)) = self.resolve_const_lhs_slice(arena, lhs_eid, loc) {
+                if let Some((slot, bit_lo, bit_w, rhs_lo, slice_total_w)) =
+                    self.resolve_const_lhs_slice_overlap(arena, lhs_eid, loc)
+                {
                     if let ObjSlot::Packed(sidx) = slot {
-                        if let Some(rv) = rhs_val.as_packed() {
-                            let resized = self.builder.resize_val(rv, bit_w, false, false, loc);
-                            self.slots[sidx].add_driver(bit_lo, bit_lo + bit_w - 1, resized, kind, loc);
+                        if bit_w > 0 {
+                            if let Some(rv) = rhs_val.as_packed() {
+                                let resized = self.builder.resize_val(rv, slice_total_w, false, false, loc);
+                                let (_, _, rf) = self.builder.node_shape(resized);
+                                let drv = if rhs_lo == 0 && bit_w == slice_total_w {
+                                    resized
+                                } else {
+                                    self.builder.alloc_op(
+                                        NetOp::Slice { hi: rhs_lo + bit_w - 1, lo: rhs_lo },
+                                        vec![resized],
+                                        bit_w,
+                                        false,
+                                        rf,
+                                        loc,
+                                    )
+                                };
+                                self.slots[sidx].add_driver(bit_lo, bit_lo + bit_w - 1, drv, kind, loc);
+                            }
                         }
                     } else if bit_lo == 0 {
                         self.drive_obj_slot(&slot, rhs_val, kind, loc);
@@ -1380,7 +1397,7 @@ impl<'a> DesignLowerer<'a> {
         }
     }
 
-    pub(super) fn resolve_const_lhs_slice(
+    pub(crate) fn resolve_const_lhs_slice(
         &mut self,
         arena: &ExprArena,
         eid: ExprId,
@@ -1412,14 +1429,14 @@ impl<'a> DesignLowerer<'a> {
                     return None;
                 }
                 let off = sv_semantic::expr::map_bit_offset(icv.i(), *bounds, *elem_width, base_w)?;
-                Some((base_slot, base_lo + off, *elem_width))
+                (off.checked_add(*elem_width)? <= base_w).then_some((base_slot, base_lo + off, *elem_width))
             }
             ExprKind::PartSelect { base, msb, lsb, bounds, elem_width } => {
                 let (base_slot, base_lo, base_w) = self.resolve_const_lhs_slice(arena, *base, _loc)?;
                 let low_idx = if bounds.0 >= bounds.1 { (*msb).min(*lsb) } else { (*msb).max(*lsb) };
-                let count = (((*msb - *lsb).unsigned_abs() as u32) + 1) * (*elem_width);
+                let count = (((*msb - *lsb).unsigned_abs() as u32) + 1).checked_mul(*elem_width)?;
                 let off = sv_semantic::expr::map_bit_offset(low_idx, *bounds, *elem_width, base_w)?;
-                Some((base_slot, base_lo + off, count))
+                (off.checked_add(count)? <= base_w).then_some((base_slot, base_lo + off, count))
             }
             ExprKind::IndexedPartSelect { base, base_idx, width, ascending, bounds, elem_width } => {
                 let (base_slot, base_lo, base_w) = self.resolve_const_lhs_slice(arena, *base, _loc)?;
@@ -1430,8 +1447,9 @@ impl<'a> DesignLowerer<'a> {
                 let span = (width.saturating_sub(1)) as i128;
                 let (lo_sv, hi_sv) = if *ascending { (icv.i(), icv.i() + span) } else { (icv.i() - span, icv.i()) };
                 let phys_idx = if bounds.0 >= bounds.1 { lo_sv } else { hi_sv };
+                let count = width.checked_mul(*elem_width)?;
                 let off = sv_semantic::expr::map_bit_offset(phys_idx, *bounds, *elem_width, base_w)?;
-                Some((base_slot, base_lo + off, (*width) * (*elem_width)))
+                (off.checked_add(count)? <= base_w).then_some((base_slot, base_lo + off, count))
             }
             ExprKind::ArrayIndex { base, index, dim } => {
                 let (base_slot, _, _) = self.resolve_const_lhs_slice(arena, *base, _loc)?;
