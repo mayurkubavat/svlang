@@ -962,6 +962,13 @@ impl<'a> DesignLowerer<'a> {
             self.builder.err(loc, format!("undeclared task or function '{}'", t.bare_text(callee_node).trim()));
             return;
         };
+        if sub_kind == ElabItemKind::DpiImport {
+            let what = sv_semantic::expr::dpi_import_kind(&self.trees[sub_tree], sub_node);
+            let raw = t.bare_text(callee_node);
+            let target = raw.trim().strip_prefix('\\').unwrap_or(raw.trim());
+            self.builder.unsup(loc, format!("DPI-C import {what} '{target}' is not supported in RTL/formal lowering"));
+            return;
+        }
         let name = subroutine_decl_name(&self.trees[sub_tree], sub_node).unwrap_or_default();
         let callee = (sub_tree, sub_node);
         if self.call_stack.contains(&callee) {

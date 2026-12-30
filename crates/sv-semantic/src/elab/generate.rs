@@ -110,6 +110,7 @@ impl<'b, 't> Elab<'b, 't> {
                 DefaultDisable => self.push_item(ElabItemKind::DefaultDisable, c, vals),
                 FunctionDecl => self.push_item(ElabItemKind::FunctionDecl, c, vals),
                 TaskDecl => self.push_item(ElabItemKind::TaskDecl, c, vals),
+                DpiImport => self.push_item(ElabItemKind::DpiImport, c, vals),
                 SequenceDecl => self.push_item(ElabItemKind::SequenceDecl, c, vals),
                 PropertyDecl => self.push_item(ElabItemKind::PropertyDecl, c, vals),
                 LetDecl => self.push_item(ElabItemKind::LetDecl, c, vals),

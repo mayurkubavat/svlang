@@ -209,8 +209,8 @@ impl<'b, 't> Elab<'b, 't> {
                             }
                         }
                     }
-                    ParamDecl | TypedefDecl | DataDecl | FunctionDecl | TaskDecl | LetDecl | SequenceDecl
-                    | PropertyDecl
+                    ParamDecl | TypedefDecl | DataDecl | FunctionDecl | TaskDecl | DpiImport | LetDecl
+                    | SequenceDecl | PropertyDecl
                         if name == "$unit" =>
                     {
                         self.populate_pkg_item(&mut out, c, scope_idx, &empty);
@@ -301,7 +301,7 @@ impl<'b, 't> Elab<'b, 't> {
                     }
                 }
             }
-            FunctionDecl | TaskDecl | LetDecl | SequenceDecl | PropertyDecl => {
+            FunctionDecl | TaskDecl | DpiImport | LetDecl | SequenceDecl | PropertyDecl => {
                 if let Some(n) = b.child(item, Name) {
                     let toks = b.toks_of(n);
                     if !toks.contains(&"::") {
@@ -310,6 +310,7 @@ impl<'b, 't> Elab<'b, 't> {
                             let kind = match b.kind(item) {
                                 FunctionDecl => ElabItemKind::FunctionDecl,
                                 TaskDecl => ElabItemKind::TaskDecl,
+                                DpiImport => ElabItemKind::DpiImport,
                                 LetDecl => ElabItemKind::LetDecl,
                                 SequenceDecl => ElabItemKind::SequenceDecl,
                                 _ => ElabItemKind::PropertyDecl,

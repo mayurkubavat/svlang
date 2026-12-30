@@ -539,7 +539,7 @@ impl<'b, 't> Elab<'b, 't> {
         }
         let Some(&inst_id) = self.design_stack.last() else { return };
         let scope_prefix = self.cur_gen_prefix();
-        if matches!(kind, ElabItemKind::FunctionDecl | ElabItemKind::TaskDecl) {
+        if kind.is_subroutine() {
             if let Some(n) = self.b.child(r, Name) {
                 let toks = self.b.toks_of(n);
                 if !toks.contains(&"::") {

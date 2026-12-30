@@ -874,73 +874,75 @@ fn prescan_proc_node(
                     if let Some((sub_kind, sub_tree, sub_decl, sub_inst_opt, sub_prefix)) =
                         resolve_call_target_in_scope(trees, design, inst_id, scope_prefix, t, callee_n)
                     {
-                        let sub_inst = sub_inst_opt.unwrap_or(inst_id);
-                        let is_task = sub_kind == ElabItemKind::TaskDecl;
-                        let formals = sv_semantic::expr::extract_subroutine_formals(&trees[sub_tree], sub_decl);
-                        if let Some(al) = t.child(node, SyntaxKind::ArgList) {
-                            let args: Vec<NodeId> = t
-                                .children(al)
-                                .filter(|&c| t.kind(c) != SyntaxKind::Attribute)
-                                .filter_map(|c| {
-                                    if t.kind(c) == SyntaxKind::Arg {
-                                        t.children(c).find(|&k| t.kind(k) != SyntaxKind::Attribute)
-                                    } else {
-                                        Some(c)
-                                    }
-                                })
-                                .collect();
-                            for (idx, &arg_n) in args.iter().enumerate() {
-                                if let Some(f) = formals.get(idx) {
-                                    if f.dir != PortDir::Input {
-                                        let write_mode = if matches!(mode, ProcScanMode::Clocked(_)) {
-                                            ProcScanMode::Comb
+                        if sub_kind != ElabItemKind::DpiImport {
+                            let sub_inst = sub_inst_opt.unwrap_or(inst_id);
+                            let is_task = sub_kind == ElabItemKind::TaskDecl;
+                            let formals = sv_semantic::expr::extract_subroutine_formals(&trees[sub_tree], sub_decl);
+                            if let Some(al) = t.child(node, SyntaxKind::ArgList) {
+                                let args: Vec<NodeId> = t
+                                    .children(al)
+                                    .filter(|&c| t.kind(c) != SyntaxKind::Attribute)
+                                    .filter_map(|c| {
+                                        if t.kind(c) == SyntaxKind::Arg {
+                                            t.children(c).find(|&k| t.kind(k) != SyntaxKind::Attribute)
                                         } else {
-                                            mode
-                                        };
-                                        record_proc_lhs_write(
+                                            Some(c)
+                                        }
+                                    })
+                                    .collect();
+                                for (idx, &arg_n) in args.iter().enumerate() {
+                                    if let Some(f) = formals.get(idx) {
+                                        if f.dir != PortDir::Input {
+                                            let write_mode = if matches!(mode, ProcScanMode::Clocked(_)) {
+                                                ProcScanMode::Comb
+                                            } else {
+                                                mode
+                                            };
+                                            record_proc_lhs_write(
+                                                trees,
+                                                design,
+                                                inst_id,
+                                                scope_prefix,
+                                                locals,
+                                                t,
+                                                arg_n,
+                                                false,
+                                                write_mode,
+                                                candidates,
+                                                disqualified,
+                                                clocked_writers,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if visited_subs.insert((sub_tree, sub_decl)) {
+                                let mut sub_locals: FxSet<String> = formals.into_iter().map(|f| f.name).collect();
+                                let sub_mode = if is_task { mode } else { ProcScanMode::Comb };
+                                for c in trees[sub_tree].children(sub_decl) {
+                                    if !matches!(
+                                        trees[sub_tree].kind(c),
+                                        SyntaxKind::PortList | SyntaxKind::Name | SyntaxKind::DataType
+                                    ) {
+                                        prescan_proc_node(
                                             trees,
                                             design,
-                                            inst_id,
-                                            scope_prefix,
-                                            locals,
-                                            t,
-                                            arg_n,
-                                            false,
-                                            write_mode,
+                                            sub_inst,
+                                            &sub_prefix,
+                                            sub_tree,
+                                            c,
+                                            None,
+                                            sub_mode,
+                                            &mut sub_locals,
+                                            visited_subs,
                                             candidates,
                                             disqualified,
                                             clocked_writers,
                                         );
                                     }
                                 }
+                                visited_subs.remove(&(sub_tree, sub_decl));
                             }
-                        }
-                        if visited_subs.insert((sub_tree, sub_decl)) {
-                            let mut sub_locals: FxSet<String> = formals.into_iter().map(|f| f.name).collect();
-                            let sub_mode = if is_task { mode } else { ProcScanMode::Comb };
-                            for c in trees[sub_tree].children(sub_decl) {
-                                if !matches!(
-                                    trees[sub_tree].kind(c),
-                                    SyntaxKind::PortList | SyntaxKind::Name | SyntaxKind::DataType
-                                ) {
-                                    prescan_proc_node(
-                                        trees,
-                                        design,
-                                        sub_inst,
-                                        &sub_prefix,
-                                        sub_tree,
-                                        c,
-                                        None,
-                                        sub_mode,
-                                        &mut sub_locals,
-                                        visited_subs,
-                                        candidates,
-                                        disqualified,
-                                        clocked_writers,
-                                    );
-                                }
-                            }
-                            visited_subs.remove(&(sub_tree, sub_decl));
                         }
                     }
                 }

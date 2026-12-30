@@ -1853,7 +1853,7 @@ pub(crate) fn resolve_call_target_in_scope(
             let mut pfx = target_pfx;
             loop {
                 for item in &inst.items {
-                    if matches!(item.kind, ElabItemKind::TaskDecl | ElabItemKind::FunctionDecl)
+                    if item.kind.is_subroutine()
                         && item.scope_prefix == pfx
                         && sv_semantic::expr::subroutine_decl_name(&trees[item.tree], item.node).as_deref()
                             == Some(name)

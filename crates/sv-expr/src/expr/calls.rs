@@ -52,47 +52,56 @@ impl<'a> ExprBinder<'a> {
         // Hierarchical function call (`u0.fn(x)`, `top.fn(x)`, `$root.top.fn(x)`, `g[0].fn(x)`).
         if t.kind(callee_node) == SyntaxKind::MemberExpr {
             if let Some(hier_path) = self.eval_hier_path(tree_idx, callee_node) {
-                if let Some((ElabItemKind::FunctionDecl, fn_tree, fn_node, fn_inst, fn_scope_prefix)) =
-                    self.design.resolve_hierarchical_subroutine(self.inst_id, self.scope_prefix, &hier_path)
-                {
-                    let formals = extract_subroutine_formals(self.tree(fn_tree), fn_node);
-                    let formal_names: Vec<&str> = formals.iter().map(|f| f.name.as_str()).collect();
-                    let callee_desc = format!("function '{hier_path}'");
-                    let mapped = resolve_call_arg_map(&slots, &formal_names, &callee_desc, loc, &mut self.diags)?;
-                    let mut bound_args = Vec::with_capacity(formals.len());
-                    for (i, formal) in formals.iter().enumerate() {
-                        let fty = self.resolve_subroutine_dtype(
-                            fn_tree,
-                            formal.dtype,
-                            formal.decl,
-                            fn_inst,
-                            &fn_scope_prefix,
-                        )?;
-                        if let Some(arg_n) = mapped[i] {
-                            let b = self.bind_assigned(tree_idx, arg_n, &fty)?;
-                            bound_args.push(b);
-                        } else if let Some(def_n) = formal.default_expr {
-                            let b = self.bind_assigned(fn_tree, def_n, &fty)?;
-                            bound_args.push(b);
-                        } else {
-                            self.err(loc, format!("missing argument '{}' in call to '{hier_path}'", formal.name));
-                            return None;
-                        }
+                match self.design.resolve_hierarchical_subroutine(self.inst_id, self.scope_prefix, &hier_path) {
+                    Some((ElabItemKind::DpiImport, fn_tree, fn_node, _, _)) => {
+                        let what = dpi_import_kind(self.tree(fn_tree), fn_node);
+                        self.unsup(
+                            loc,
+                            format!("DPI-C import {what} '{hier_path}' is not supported in RTL/formal lowering"),
+                        );
+                        return None;
                     }
-                    let ret_ty = self.resolve_function_return_type(fn_tree, fn_node, fn_inst, &fn_scope_prefix)?;
-                    let id = self.arena.alloc(
-                        ExprKind::FuncCall {
-                            callee: (fn_tree, fn_node),
-                            callee_inst: fn_inst,
-                            callee_scope_prefix: fn_scope_prefix,
-                            name: hier_path,
-                            args: bound_args,
-                        },
-                        ret_ty,
-                        None,
-                        loc,
-                    );
-                    return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
+                    Some((ElabItemKind::FunctionDecl, fn_tree, fn_node, fn_inst, fn_scope_prefix)) => {
+                        let formals = extract_subroutine_formals(self.tree(fn_tree), fn_node);
+                        let formal_names: Vec<&str> = formals.iter().map(|f| f.name.as_str()).collect();
+                        let callee_desc = format!("function '{hier_path}'");
+                        let mapped = resolve_call_arg_map(&slots, &formal_names, &callee_desc, loc, &mut self.diags)?;
+                        let mut bound_args = Vec::with_capacity(formals.len());
+                        for (i, formal) in formals.iter().enumerate() {
+                            let fty = self.resolve_subroutine_dtype(
+                                fn_tree,
+                                formal.dtype,
+                                formal.decl,
+                                fn_inst,
+                                &fn_scope_prefix,
+                            )?;
+                            if let Some(arg_n) = mapped[i] {
+                                let b = self.bind_assigned(tree_idx, arg_n, &fty)?;
+                                bound_args.push(b);
+                            } else if let Some(def_n) = formal.default_expr {
+                                let b = self.bind_assigned(fn_tree, def_n, &fty)?;
+                                bound_args.push(b);
+                            } else {
+                                self.err(loc, format!("missing argument '{}' in call to '{hier_path}'", formal.name));
+                                return None;
+                            }
+                        }
+                        let ret_ty = self.resolve_function_return_type(fn_tree, fn_node, fn_inst, &fn_scope_prefix)?;
+                        let id = self.arena.alloc(
+                            ExprKind::FuncCall {
+                                callee: (fn_tree, fn_node),
+                                callee_inst: fn_inst,
+                                callee_scope_prefix: fn_scope_prefix,
+                                name: hier_path,
+                                args: bound_args,
+                            },
+                            ret_ty,
+                            None,
+                            loc,
+                        );
+                        return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -131,15 +140,21 @@ impl<'a> ExprBinder<'a> {
 
         // User-defined `function` call (in current instance/generate scope, package import, or `$unit`).
         let resolved = match (&pkg, enclosing_package(self.tree(tree_idx), node)) {
-            (None, Some(home)) => match self.design.resolve_subroutine_in_package(&home, &callee_name) {
-                Some((ElabItemKind::FunctionDecl, tr, nd, inst_opt, sp)) => Some((tr, nd, inst_opt, sp)),
-                _ => None,
-            },
-            _ => self.resolve_function(pkg.as_deref(), &callee_name),
+            (None, Some(home)) => self.design.resolve_subroutine_in_package(&home, &callee_name),
+            _ => self.design.resolve_subroutine(self.inst_id, self.scope_prefix, pkg.as_deref(), &callee_name),
         };
-        let Some((fn_tree, fn_node, fn_inst, fn_scope_prefix)) = resolved else {
-            self.err(loc, format!("undeclared function '{callee_name}'"));
-            return None;
+        let (fn_tree, fn_node, fn_inst, fn_scope_prefix) = match resolved {
+            Some((ElabItemKind::FunctionDecl, tr, nd, inst_opt, sp)) => (tr, nd, inst_opt, sp),
+            Some((ElabItemKind::DpiImport, tr, nd, _, _)) => {
+                let what = dpi_import_kind(self.tree(tr), nd);
+                let target = pkg.as_deref().map_or_else(|| callee_name.clone(), |p| format!("{p}::{callee_name}"));
+                self.unsup(loc, format!("DPI-C import {what} '{target}' is not supported in RTL/formal lowering"));
+                return None;
+            }
+            _ => {
+                self.err(loc, format!("undeclared function '{callee_name}'"));
+                return None;
+            }
         };
 
         // Determine return type and formal port types of `fn_node`.
@@ -200,13 +215,6 @@ impl<'a> ExprBinder<'a> {
             }
         }
         Some((self.bind_self(tree_idx, c_node)?, None))
-    }
-
-    fn resolve_function(&self, pkg: Option<&str>, name: &str) -> Option<(usize, NodeId, Option<InstanceId>, String)> {
-        match self.design.resolve_subroutine(self.inst_id, self.scope_prefix, pkg, name) {
-            Some((ElabItemKind::FunctionDecl, tr, nd, inst_opt, sp)) => Some((tr, nd, inst_opt, sp)),
-            _ => None,
-        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -1166,7 +1174,16 @@ pub fn enclosing_package(t: &Tree, node: NodeId) -> Option<String> {
     })
 }
 
-/// Returns the unqualified name of a `FunctionDecl` or `TaskDecl`.
+/// Returns `"task"` or `"function"` for a `DpiImport` CST node.
+pub fn dpi_import_kind(t: &Tree, decl: NodeId) -> &'static str {
+    if t.own_token_texts(decl).any(|tok| tok == "task") {
+        "task"
+    } else {
+        "function"
+    }
+}
+
+/// Returns the unqualified name of a `FunctionDecl`, `TaskDecl`, or `DpiImport`.
 pub fn subroutine_decl_name(t: &Tree, decl: NodeId) -> Option<String> {
     let n = t.child(decl, SyntaxKind::Name)?;
     let last = *t.token_range(n).last()?;

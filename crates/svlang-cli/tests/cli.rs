@@ -383,3 +383,38 @@ fn check_json_with_dialect_emits_valid_json() {
     assert!(out.contains("\"line\": 2, \"column\": 14, \"stage\": \"parser\", \"severity\": \"error\""), "{out}");
     assert!(!out.contains("errors "), "must not emit plain-text oracle footer in --json mode: {out}");
 }
+
+#[test]
+fn dpi_import_check_accepts_and_netlist_reports_explicit_unsupported() {
+    let src = "\
+package p;
+  import \"DPI-C\" c_impl = function int sv_fn(input int x);
+endpackage
+
+module top (input int a, output int y);
+  import p::*;
+  assign y = sv_fn(a);
+endmodule
+";
+    let (_, f) = source("dpi-cli", "dpi.sv", src);
+    let path = f.to_str().unwrap();
+
+    // Non-netlist `svlang check` accepts valid DPI-C SV with 0 errors.
+    let o_chk = svlang(&["check", path]);
+    assert_eq!(o_chk.status.code(), Some(0), "stdout={} stderr={}", stdout(&o_chk), stderr(&o_chk));
+    assert_eq!(stdout(&o_chk), "0 error(s), 0 warning(s)\n");
+
+    // `svlang netlist` fails closed (rc=1) naming DPI-C (never "undeclared function").
+    let o_nl = svlang(&["netlist", path]);
+    assert_eq!(o_nl.status.code(), Some(1), "stdout={} stderr={}", stdout(&o_nl), stderr(&o_nl));
+    let err = stderr(&o_nl);
+    assert!(err.contains("DPI-C import function 'sv_fn'"), "stderr={err}");
+    assert!(!err.contains("undeclared"), "stderr={err}");
+
+    // `svlang check --netlist` also fails closed (rc=1) with explicit DPI-C diagnostic.
+    let o_chk_nl = svlang(&["check", "--netlist", path]);
+    assert_eq!(o_chk_nl.status.code(), Some(1), "stdout={} stderr={}", stdout(&o_chk_nl), stderr(&o_chk_nl));
+    let out = stdout(&o_chk_nl);
+    assert!(out.contains("DPI-C import function 'sv_fn'"), "stdout={out}");
+    assert!(!out.contains("undeclared"), "stdout={out}");
+}

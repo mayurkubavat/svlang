@@ -426,6 +426,15 @@ pub enum ElabItemKind {
     NetAlias,
     /// `specify ... endspecify` timing block (IEEE 1800-2023 Clauses 30-31).
     SpecifyBlock,
+    /// `import "DPI-C" ... function|task ...;` (IEEE 1800-2023 Clause 35).
+    DpiImport,
+}
+
+impl ElabItemKind {
+    /// Returns `true` for callable subroutine declarations (`function`, `task`, or `import "DPI-C"`).
+    pub const fn is_subroutine(self) -> bool {
+        matches!(self, Self::FunctionDecl | Self::TaskDecl | Self::DpiImport)
+    }
 }
 
 /// IEEE 1800-2023 §28.11 drive strength level (8-level strength lattice for 0 and 1).
@@ -1325,9 +1334,7 @@ impl ElaboratedDesign {
             self.package_scope(p).and_then(|s| {
                 s.subroutines
                     .iter()
-                    .find(|(nm, k, _, _, _)| {
-                        matches!(k, ElabItemKind::FunctionDecl | ElabItemKind::TaskDecl) && nm == name
-                    })
+                    .find(|(nm, k, _, _, _)| k.is_subroutine() && nm == name)
                     .map(|(_, k, t, n, _)| (*k, *t, *n, None, String::new()))
             })
         };
@@ -1568,12 +1575,12 @@ impl ElaboratedDesign {
         pkg: Option<&str>,
         name: &str,
     ) -> Option<(ElabItemKind, usize, NodeId, Option<InstanceId>, String)> {
-        let is_sub = |k: ElabItemKind| matches!(k, ElabItemKind::FunctionDecl | ElabItemKind::TaskDecl);
         let inst = self.instance(inst_id);
         let unit_sc = self.unit_scope_for(inst.def_node.0);
         if let Some(pkg_name) = pkg {
             let p = if pkg_name == "$unit" { unit_sc } else { self.packages.get(pkg_name)? };
-            if let Some((_, k, t, n, _)) = p.subroutines.iter().find(|(nm, k, _, _, _)| is_sub(*k) && nm == name) {
+            if let Some((_, k, t, n, _)) = p.subroutines.iter().find(|(nm, k, _, _, _)| k.is_subroutine() && nm == name)
+            {
                 return Some((*k, *t, *n, None, String::new()));
             }
             return None;
@@ -1588,7 +1595,7 @@ impl ElaboratedDesign {
                 if sp == prefix && imp_item.as_deref().is_none_or(|x| x == name) {
                     if let Some(p) = self.packages.get(imp_pkg) {
                         if let Some((_, k, t, n, _)) =
-                            p.subroutines.iter().find(|(nm, k, _, _, _)| is_sub(*k) && nm == name)
+                            p.subroutines.iter().find(|(nm, k, _, _, _)| k.is_subroutine() && nm == name)
                         {
                             return Some((*k, *t, *n, None, String::new()));
                         }
@@ -1603,14 +1610,16 @@ impl ElaboratedDesign {
                 None => "",
             };
         }
-        if let Some((_, k, t, n, _)) = unit_sc.subroutines.iter().find(|(nm, k, _, _, _)| is_sub(*k) && nm == name) {
+        if let Some((_, k, t, n, _)) =
+            unit_sc.subroutines.iter().find(|(nm, k, _, _, _)| k.is_subroutine() && nm == name)
+        {
             return Some((*k, *t, *n, None, String::new()));
         }
         for (imp_pkg, imp_item) in &unit_sc.imports {
             if imp_item.as_deref().is_none_or(|x| x == name) {
                 if let Some(p) = self.packages.get(imp_pkg) {
                     if let Some((_, k, t, n, _)) =
-                        p.subroutines.iter().find(|(nm, k, _, _, _)| is_sub(*k) && nm == name)
+                        p.subroutines.iter().find(|(nm, k, _, _, _)| k.is_subroutine() && nm == name)
                     {
                         return Some((*k, *t, *n, None, String::new()));
                     }

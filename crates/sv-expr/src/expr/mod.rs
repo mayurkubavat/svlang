@@ -25,8 +25,8 @@ mod patterns;
 mod select;
 
 pub use calls::{
-    enclosing_package, extract_subroutine_formals, parse_arg_list_slots, resolve_call_arg_map, resolve_interface_port,
-    subroutine_decl_name, CallArgSlot, SubroutineFormal,
+    dpi_import_kind, enclosing_package, extract_subroutine_formals, parse_arg_list_slots, resolve_call_arg_map,
+    resolve_interface_port, subroutine_decl_name, CallArgSlot, SubroutineFormal,
 };
 pub use ir::{
     cval_nonneg_u32, is_streaming_concat_node, map_bit_offset, BinaryOp, BoundExpr, ExprArena, ExprDiag, ExprId,
