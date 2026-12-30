@@ -66,9 +66,15 @@ namespace {
   // Iterative DP / two-pointer-safe DP table (`(pat.size()+1) x (str.size()+1)` -> linear space).
   const size_t m = pat.size();
   const size_t n = str.size();
+  if (n == std::numeric_limits<size_t>::max()) {
+    return false;
+  }
   // Use a compact two-row DP to guarantee O(M*N) worst-case time without backtracking blowup.
   std::vector<uint8_t> prev(n + 1u, 0u);
   std::vector<uint8_t> curr(n + 1u, 0u);
+  if (prev.empty()) {
+    return false;
+  }
   prev[0] = 1u;
 
   size_t i = 0;
