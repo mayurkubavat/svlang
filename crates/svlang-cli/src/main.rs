@@ -178,7 +178,7 @@ fn compile(o: &Opts) -> Result<Compilation, Usage> {
     d.compile().map_err(|e| Usage(e.to_string()))
 }
 
-fn diagnostics_json(diags: &[Diagnostic]) -> String {
+pub(crate) fn diagnostics_json(diags: &[Diagnostic]) -> String {
     let mut out = String::from("[");
     for (i, d) in diags.iter().enumerate() {
         let stage = match d.stage {

@@ -826,14 +826,14 @@ impl<'a> ExprBinder<'a> {
             [a, b] => {
                 let ea = self.bind_self(tree_idx, *a)?;
                 let eb = self.bind_self(tree_idx, *b)?;
-                let ca = self.arena.get(ea).cval.as_ref().filter(|c| c.known())?;
-                let cb = self.arena.get(eb).cval.as_ref().filter(|c| c.known())?;
-                Some((ca.v.to_i128()?, cb.v.to_i128()?))
+                let ca = self.arena.get(ea).cval.as_ref()?;
+                let cb = self.arena.get(eb).cval.as_ref()?;
+                Some((ca.to_i128()?, cb.to_i128()?))
             }
             [n] => {
                 let en = self.bind_self(tree_idx, *n)?;
-                let cn = self.arena.get(en).cval.as_ref().filter(|c| c.known())?;
-                let sz = cn.v.to_i128()?;
+                let cn = self.arena.get(en).cval.as_ref()?;
+                let sz = cn.to_i128()?;
                 (sz > 0).then_some((0, sz - 1))
             }
             _ => None,

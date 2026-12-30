@@ -186,6 +186,7 @@ impl<'b, 't> Elab<'b, 't> {
             name: name.to_string(),
             imports: b.scopes[scope_idx].imports.clone(),
             params: Vec::new(),
+            param_bounds: Vec::new(),
             enum_consts: Vec::new(),
             typedefs: Vec::new(),
             typedef_bounds: Vec::new(),
@@ -263,6 +264,9 @@ impl<'b, 't> Elab<'b, 't> {
                             Some(_) => b.rtl_type(dt, Some(d), scope_idx, empty, 0),
                             None => RtlType::Integral { width: cv.w.max(1), signed: cv.s, four_state: !cv.known() },
                         };
+                        if let Some(pb) = b.packed_1d_bounds(dt, scope_idx, empty, 0) {
+                            out.param_bounds.push((pname.clone(), pb));
+                        }
                         let loc = self.loc_of(d);
                         out.params.push((pname, cv, pty, loc));
                     }

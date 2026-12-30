@@ -352,3 +352,34 @@ fn case_eq_mode_cli_and_stages_btor2_location() {
     let o_bad = svlang(&["btor2", "--case-eq-mode", "bogus", path]);
     assert_eq!(o_bad.status.code(), Some(2));
 }
+
+#[test]
+fn check_json_with_dialect_emits_valid_json() {
+    let (_, clean) = source("json-dialect-clean", "cnt.sv", COUNTER);
+    let clean_p = clean.to_str().unwrap();
+
+    for args in [
+        &["check", "--json", "--dialect", "any", clean_p][..],
+        &["check", "--dialect", "vcs", "--json", clean_p][..],
+        &["check", "--json", "--dialect", "xcelium", clean_p][..],
+    ] {
+        let o = svlang(args);
+        assert_eq!(o.status.code(), Some(0), "args={args:?} stderr={}", stderr(&o));
+        assert_eq!(stdout(&o), "[]\n", "args={args:?}");
+    }
+
+    // Without `--json`, oracle mode keeps emitting `errors 0`.
+    let o_oracle = svlang(&["check", "--dialect", "any", clean_p]);
+    assert_eq!(o_oracle.status.code(), Some(0), "stderr={}", stderr(&o_oracle));
+    assert_eq!(stdout(&o_oracle), "errors 0\n");
+
+    // Syntax error with `--json --dialect any` emits a JSON diagnostic array and exits 1.
+    let (_, bad) = source("json-dialect-bad", "bad.sv", "module bad;\n  assign x = ;\nendmodule\n");
+    let bad_p = bad.to_str().unwrap();
+    let o_bad = svlang(&["check", "--json", "--dialect", "any", bad_p]);
+    assert_eq!(o_bad.status.code(), Some(1), "stderr={}", stderr(&o_bad));
+    let out = stdout(&o_bad);
+    assert!(out.starts_with("[\n  {\"file\": \"") && out.ends_with("}\n]\n"), "{out}");
+    assert!(out.contains("\"line\": 2, \"column\": 14, \"stage\": \"parser\", \"severity\": \"error\""), "{out}");
+    assert!(!out.contains("errors "), "must not emit plain-text oracle footer in --json mode: {out}");
+}

@@ -16,10 +16,13 @@
 //!   signature/type extraction.
 //! - `patterns`: Assignment patterns (`'{...}`), `tagged` union expressions,
 //!   and `matches` / `&&&` pattern bindings.
+//! - `select`: Bit-select, part-select, indexed part-select (`+:`/`-:`), and
+//!   declared packed-bounds resolution.
 
 mod calls;
 mod ir;
 mod patterns;
+mod select;
 
 pub use calls::{
     enclosing_package, extract_subroutine_formals, parse_arg_list_slots, resolve_call_arg_map, resolve_interface_port,
@@ -41,7 +44,7 @@ use crate::Locator;
 use sv_ir::cval::{range_len_u32, BitState, CVal, MAX_ARRAY_ELEMS, MAX_BIT_WIDTH};
 use sv_ir::Loc;
 
-use ir::{cval_pos_u32, fill_cval, slice_cval_bounds, types_assignment_compatible, StreamEntry};
+use ir::{cval_pos_u32, fill_cval, types_assignment_compatible, StreamEntry};
 
 /// Context-aware IEEE 1800 §11.6 / §11.8 expression binder for one elaborated scope.
 pub struct ExprBinder<'a> {
@@ -371,7 +374,7 @@ impl<'a> ExprBinder<'a> {
         let saved_diags = self.diags.len();
         let bound_opt = self.bind_node(tree_idx, node, None);
         let res = bound_opt.and_then(|id| self.arena.get(id).ty.integral_shape());
-        self.arena.exprs.truncate(saved_len);
+        self.arena.truncate(saved_len);
         if bound_opt.is_some() {
             self.diags.truncate(saved_diags);
         }
@@ -556,6 +559,9 @@ impl<'a> ExprBinder<'a> {
                 return None;
             }
             let id = self.arena.alloc(ExprKind::Local(lb.id), lb.ty.clone(), lb.cval, loc);
+            if let Some(b) = lb.packed_bounds {
+                self.arena.set_packed_bounds(id, b);
+            }
             return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
         }
 
@@ -565,7 +571,11 @@ impl<'a> ExprBinder<'a> {
         if let Some(pkg) = enclosing_package(self.tree(tree_idx), node) {
             if let Some((cv, ty)) = self.design.resolve_const_in_package(&pkg, ident) {
                 let (cv, ty) = (cv.clone(), ty.clone());
+                let pbounds = self.design.resolve_const_bounds_in_package(&pkg, ident);
                 let id = self.arena.alloc(ExprKind::Const(cv.clone()), ty, Some(cv), loc);
+                if let Some(b) = pbounds {
+                    self.arena.set_packed_bounds(id, b);
+                }
                 return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
             }
             if let Some((ty, tr, nd)) = self.design.resolve_scoped_array_param(&pkg, ident) {
@@ -586,7 +596,37 @@ impl<'a> ExprBinder<'a> {
                 if matches!(sym.kind, SymbolKind::Param { .. } | SymbolKind::Genvar) {
                     let ty = sym.ty.clone();
                     let val = sym.cval.clone().unwrap_or(cv);
+                    let pbounds = sym.packed_bounds;
                     let id = self.arena.alloc(ExprKind::Const(val.clone()), ty, Some(val), loc);
+                    if let Some(b) = pbounds {
+                        self.arena.set_packed_bounds(id, b);
+                    }
+                    return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
+                }
+            }
+            // Check `$unit` scope (e.g. `$unit`-level `let` expansion referencing a `$unit`
+            // parameter) so declared `RtlType` (including `four_state`) and `packed_bounds`
+            // are preserved.
+            let unit_sc = self.design.unit_scope_for(tree_idx);
+            if let Some((_, ucv, uty, _)) = unit_sc.params.iter().find(|(n, _, _, _)| n == ident) {
+                if *ucv == cv {
+                    let (val, ty) = (ucv.clone(), uty.clone());
+                    let pbounds = unit_sc.param_bounds.iter().find(|(n, _)| n == ident).map(|(_, b)| *b);
+                    let id = self.arena.alloc(ExprKind::Const(val.clone()), ty, Some(val), loc);
+                    if let Some(b) = pbounds {
+                        self.arena.set_packed_bounds(id, b);
+                    }
+                    return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
+                }
+            }
+            if let Some((ucv, uty)) = self.design.resolve_scoped_const("$unit", ident) {
+                if *ucv == cv {
+                    let (val, ty) = (ucv.clone(), uty.clone());
+                    let pbounds = self.design.resolve_scoped_const_bounds("$unit", ident);
+                    let id = self.arena.alloc(ExprKind::Const(val.clone()), ty, Some(val), loc);
+                    if let Some(b) = pbounds {
+                        self.arena.set_packed_bounds(id, b);
+                    }
                     return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
                 }
             }
@@ -613,7 +653,11 @@ impl<'a> ExprBinder<'a> {
         if let Some((cv, ty)) = self.design.resolve_imported_const(self.inst_id, self.scope_prefix, ident) {
             let cv = cv.clone();
             let ty = ty.clone();
+            let pbounds = self.design.resolve_imported_const_bounds(self.inst_id, self.scope_prefix, ident);
             let id = self.arena.alloc(ExprKind::Const(cv.clone()), ty, Some(cv), loc);
+            if let Some(b) = pbounds {
+                self.arena.set_packed_bounds(id, b);
+            }
             return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
         }
 
@@ -639,9 +683,14 @@ impl<'a> ExprBinder<'a> {
             return None;
         }
         let ty = sym.ty.clone();
+        let pbounds = sym.packed_bounds;
         let id = match (&sym.kind, &sym.cval) {
             (SymbolKind::Param { .. } | SymbolKind::Genvar, Some(cv)) if ty.is_packed() => {
-                self.arena.alloc(ExprKind::Const(cv.clone()), ty, Some(cv.clone()), loc)
+                let id = self.arena.alloc(ExprKind::Const(cv.clone()), ty, Some(cv.clone()), loc);
+                if let Some(b) = pbounds {
+                    self.arena.set_packed_bounds(id, b);
+                }
+                id
             }
             _ => self.arena.alloc(ExprKind::Symbol(sid), ty, None, loc),
         };
@@ -690,7 +739,11 @@ impl<'a> ExprBinder<'a> {
             if let Some((cv, ty)) = self.design.resolve_scoped_const(pkg, clean_ident) {
                 let cv = cv.clone();
                 let ty = ty.clone();
+                let pbounds = self.design.resolve_scoped_const_bounds(pkg, clean_ident);
                 let id = self.arena.alloc(ExprKind::Const(cv.clone()), ty, Some(cv), loc);
+                if let Some(b) = pbounds {
+                    self.arena.set_packed_bounds(id, b);
+                }
                 return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
             }
             if let Some((ty, tr, nd)) = self.design.resolve_scoped_array_param(pkg, clean_ident) {
@@ -2287,11 +2340,11 @@ impl<'a> ExprBinder<'a> {
             return None;
         };
         if count != 0 {
-            self.arena.exprs.truncate(saved_len);
+            self.arena.truncate(saved_len);
             return Some(false);
         }
         self.validate_zero_rep_concat(tree_idx, kids[1])?;
-        self.arena.exprs.truncate(saved_len);
+        self.arena.truncate(saved_len);
         Some(true)
     }
 
@@ -2333,205 +2386,6 @@ impl<'a> ExprBinder<'a> {
             }
         }
         Some(())
-    }
-
-    fn base_packed_bounds(&self, base_id: ExprId) -> (i128, i128) {
-        let be = self.arena.get(base_id);
-        match &be.ty {
-            RtlType::PackedArray { left, right, .. } => (*left, *right),
-            _ => {
-                // Unwrap nested unpacked `ArrayIndex` chains (`arr[i][j]`) when indexing into
-                // a leaf `Integral` element so `logic [63:6] arr [0:3]` preserves `(63, 6)`.
-                let mut root_id = base_id;
-                if matches!(be.ty, RtlType::Integral { .. }) {
-                    while let ExprKind::ArrayIndex { base, .. } = self.arena.get(root_id).kind {
-                        root_id = base;
-                    }
-                }
-                let re = self.arena.get(root_id);
-                if let ExprKind::Symbol(sid) = re.kind {
-                    if let Some(b) = self.design.symbol(sid).packed_bounds {
-                        return b;
-                    }
-                }
-                // A struct or union member is indexed against the range it is declared with.
-                if let ExprKind::Member { base, field, .. } = &re.kind {
-                    if let Some(b) = self.arena.get(*base).ty.packed_field(field).and_then(|f| f.bounds) {
-                        return b;
-                    }
-                }
-                if let ExprKind::Local(lid) = re.kind {
-                    for lb in self.locals.values() {
-                        if lb.id == lid {
-                            if let Some(b) = lb.packed_bounds {
-                                return b;
-                            }
-                        }
-                    }
-                }
-                let w = be.ty.bit_width().unwrap_or(1);
-                ((w.saturating_sub(1)) as i128, 0)
-            }
-        }
-    }
-
-    fn bind_select(
-        &mut self,
-        tree_idx: usize,
-        node: NodeId,
-        kids: &[NodeId],
-        ctx: Option<(u32, bool, bool)>,
-        loc: Loc,
-    ) -> Option<ExprId> {
-        let base_node = *kids.first()?;
-        let base = self.bind_self(tree_idx, base_node)?;
-        let base_ty = self.arena.get(base).ty.clone();
-        let own: Vec<&str> = self.tree(tree_idx).own_token_texts(node).collect();
-
-        // Unpacked array element index (`mem[idx]`).
-        if let RtlType::UnpackedArray { elem, dims } = &base_ty {
-            if own.iter().any(|tok| matches!(*tok, ":" | "+:" | "-:")) {
-                self.unsup(loc, "unpacked array slice is not yet supported in RTL netlist lowering");
-                return None;
-            }
-            let idx_node = *kids.get(1)?;
-            let index = self.bind_self(tree_idx, idx_node)?;
-            let dim = *dims.first().unwrap_or(&(0, 0));
-            let res_ty = if dims.len() > 1 {
-                RtlType::UnpackedArray { elem: elem.clone(), dims: dims[1..].to_vec() }
-            } else {
-                (**elem).clone()
-            };
-            let id = self.arena.alloc(ExprKind::ArrayIndex { base, index, dim }, res_ty, None, loc);
-            return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
-        }
-
-        let Some((bw, _, four)) = base_ty.integral_shape() else {
-            self.err(loc, "cannot bit-select or part-select non-packed value");
-            return None;
-        };
-        let bounds = self.base_packed_bounds(base);
-        let (elem_ty, elem_w) = match &base_ty {
-            RtlType::PackedArray { elem, .. } => ((**elem).clone(), elem.bit_width().unwrap_or(1)),
-            _ => (RtlType::Integral { width: 1, signed: false, four_state: four }, 1),
-        };
-
-        // Single bit-select or packed-array element select (`base[i]`).
-        if !own.iter().any(|tok| matches!(*tok, ":" | "+:" | "-:")) {
-            let idx_node = *kids.get(1)?;
-            let index = self.bind_self(tree_idx, idx_node)?;
-            let cval = match (&self.arena.get(base).cval, &self.arena.get(index).cval) {
-                (Some(bc), Some(ic)) => {
-                    if !ic.known() {
-                        Some(if four {
-                            CVal::all_x(elem_w, elem_ty.is_signed())
-                        } else {
-                            CVal::new(elem_w, elem_ty.is_signed(), 0)
-                        })
-                    } else {
-                        match ic.v.to_i128().and_then(|idx| map_bit_offset(idx, bounds, elem_w, bw)) {
-                            Some(bit_lo) => Some(bc.slice(bit_lo, elem_w, elem_ty.is_signed())),
-                            None => Some(if four {
-                                CVal::all_x(elem_w, elem_ty.is_signed())
-                            } else {
-                                CVal::new(elem_w, elem_ty.is_signed(), 0)
-                            }),
-                        }
-                    }
-                }
-                _ => None,
-            };
-            let id =
-                self.arena.alloc(ExprKind::BitSelect { base, index, bounds, elem_width: elem_w }, elem_ty, cval, loc);
-            return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
-        }
-
-        // Constant part-select (`base[msb:lsb]`).
-        if own.contains(&":") {
-            let msb_expr = self.bind_self(tree_idx, *kids.get(1)?)?;
-            let lsb_expr = self.bind_self(tree_idx, *kids.get(2)?)?;
-            let (Some(mc), Some(lc)) = (&self.arena.get(msb_expr).cval, &self.arena.get(lsb_expr).cval) else {
-                self.err(loc, "part-select bounds '[msb:lsb]' must be constant expressions (use '+:' or '-:' for variable part-selects)");
-                return None;
-            };
-            if !mc.known() || !lc.known() {
-                self.err(loc, "part-select bounds '[msb:lsb]' cannot contain x or z bits");
-                return None;
-            }
-            let (Some(msb), Some(lsb)) = (mc.v.to_i128(), lc.v.to_i128()) else {
-                self.err(loc, "part-select bounds '[msb:lsb]' exceed supported integer range");
-                return None;
-            };
-            // The bounds run the way the declaration does (IEEE 1800 11.5.1): `a[0:3]` of
-            // `logic [3:0] a` is an error, not `a[3:0]` written backwards.
-            if (bounds.0 > bounds.1 && msb < lsb) || (bounds.0 < bounds.1 && msb > lsb) {
-                self.err(
-                    loc,
-                    format!("part-select [{msb}:{lsb}] is reversed: the range is declared [{}:{}]", bounds.0, bounds.1),
-                );
-                return None;
-            }
-            let Some(count) = range_len_u32(msb, lsb, MAX_BIT_WIDTH) else {
-                self.err(loc, "part-select width exceeds maximum bit width");
-                return None;
-            };
-            let Some(out_w) = count.checked_mul(elem_w).filter(|w| (1..=MAX_BIT_WIDTH).contains(w)) else {
-                self.err(loc, "part-select bit width exceeds maximum limit");
-                return None;
-            };
-            let cval =
-                self.arena.get(base).cval.as_ref().map(|bc| slice_cval_bounds(bc, msb, lsb, bounds, elem_w, bw, four));
-            let id = self.arena.alloc(
-                ExprKind::PartSelect { base, msb, lsb, bounds, elem_width: elem_w },
-                RtlType::Integral { width: out_w, signed: false, four_state: four },
-                cval,
-                loc,
-            );
-            return Some(self.apply_ctx(id, ctx, ctx.is_some(), loc));
-        }
-
-        // Indexed part-select (`base[idx +: width]` or `base[idx -: width]`).
-        let ascending = own.contains(&"+:");
-        let base_idx = self.bind_self(tree_idx, *kids.get(1)?)?;
-        let w_expr = self.bind_self(tree_idx, *kids.get(2)?)?;
-        let Some(wc) = self.arena.get(w_expr).cval.clone() else {
-            self.err(loc, "indexed part-select width must be a constant expression");
-            return None;
-        };
-        let Some(count) = cval_pos_u32(&wc, MAX_BIT_WIDTH) else {
-            self.err(loc, "indexed part-select width must be a positive constant within maximum bit width");
-            return None;
-        };
-        let Some(out_w) = count.checked_mul(elem_w).filter(|w| (1..=MAX_BIT_WIDTH).contains(w)) else {
-            self.err(loc, "indexed part-select bit width exceeds maximum limit");
-            return None;
-        };
-        let cval = match (&self.arena.get(base).cval, &self.arena.get(base_idx).cval) {
-            (Some(bc), Some(ic)) if ic.known() => {
-                if let Some(start) = ic.v.to_i128() {
-                    let span = (count as i128) - 1;
-                    let end_opt = if ascending { start.checked_add(span) } else { start.checked_sub(span) };
-                    end_opt.map(|end| {
-                        let (msb, lsb) = if bounds.0 >= bounds.1 {
-                            (start.max(end), start.min(end))
-                        } else {
-                            (start.min(end), start.max(end))
-                        };
-                        slice_cval_bounds(bc, msb, lsb, bounds, elem_w, bw, four)
-                    })
-                } else {
-                    Some(if four { CVal::all_x(out_w, false) } else { CVal::new(out_w, false, 0) })
-                }
-            }
-            _ => None,
-        };
-        let id = self.arena.alloc(
-            ExprKind::IndexedPartSelect { base, base_idx, width: count, ascending, bounds, elem_width: elem_w },
-            RtlType::Integral { width: out_w, signed: false, four_state: four },
-            cval,
-            loc,
-        );
-        Some(self.apply_ctx(id, ctx, ctx.is_some(), loc))
     }
 
     fn bind_member(
@@ -2699,7 +2553,7 @@ impl<'a> ExprBinder<'a> {
             }
         }
         // Roll back speculative `base_node` attempt and resolve as hierarchical / interface instance path (`u0.sig`, `g[0].x`, `bus_i.sig`).
-        self.arena.exprs.truncate(saved_len);
+        self.arena.truncate(saved_len);
         self.diags.truncate(saved_diags);
 
         if let Some(hier_path) = self.eval_hier_path(tree_idx, node) {

@@ -268,6 +268,16 @@ impl CVal {
         self.v.low_i128()
     }
 
+    /// Exact `i128` value of a known constant, sign-extended when `self.s` is `true`
+    /// and zero-extended when `self.s` is `false`. Returns `None` if any bit is
+    /// unknown (`x`/`z`) or the value exceeds `i128` range.
+    pub fn to_i128(&self) -> Option<i128> {
+        if !self.known() {
+            return None;
+        }
+        self.v.trunc(self.w.max(1), self.s).to_i128()
+    }
+
     /// Returns `true` when at least one bit is known `1` under IEEE 1800 condition truth rules.
     pub fn is_true(&self) -> bool {
         self.truth() == Some(true)

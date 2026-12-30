@@ -947,6 +947,9 @@ pub struct PackageScope {
     pub imports: Vec<(String, Option<String>)>,
     /// Value parameters and `localparam`s `(name, value, ty, loc)`.
     pub params: Vec<(String, CVal, RtlType, Loc)>,
+    /// 1-D packed vector bounds `(left, right)` for value parameters and `localparam`s
+    /// whose declared type has explicit single-dimension packed bounds (e.g. `localparam logic [3:-4] V`).
+    pub param_bounds: Vec<(String, (i128, i128))>,
     /// Enumerator constants `(name, value, enum_ty)`.
     pub enum_consts: Vec<(String, CVal, RtlType)>,
     /// Typedef aliases `(name, resolved_ty)`.
@@ -1278,7 +1281,7 @@ impl ElaboratedDesign {
         self.sym_by_path.get(path).copied()
     }
 
-    fn package_scope(&self, pkg_name: &str) -> Option<&PackageScope> {
+    pub(crate) fn package_scope(&self, pkg_name: &str) -> Option<&PackageScope> {
         if pkg_name == "$unit" {
             Some(&self.unit_scope)
         } else {
@@ -1309,29 +1312,6 @@ impl ElaboratedDesign {
             }
         }
         own("$unit")
-    }
-
-    /// 1-D packed vector bounds `(left, right)` of a typedef as code inside package `pkg_name`
-    /// sees it (mirroring [`Self::resolve_type_in_package`] without leaking across shadowing).
-    pub fn resolve_type_bounds_in_package(&self, pkg_name: &str, name: &str) -> Option<(i128, i128)> {
-        let own = |p: &'_ str| -> Option<Option<(i128, i128)>> {
-            let sc = self.package_scope(p)?;
-            if sc.typedefs.iter().any(|(n, _)| n == name) {
-                return Some(sc.typedef_bounds.iter().find(|(n, _)| n == name).map(|(_, b)| *b));
-            }
-            None
-        };
-        if let Some(found) = own(pkg_name) {
-            return found;
-        }
-        for (imp_pkg, item) in &self.package_scope(pkg_name)?.imports {
-            if item.as_deref().is_none_or(|x| x == name) && imp_pkg != pkg_name {
-                if let Some(found) = own(imp_pkg) {
-                    return found;
-                }
-            }
-        }
-        own("$unit").flatten()
     }
 
     /// A function or task as code inside package `pkg_name` sees it

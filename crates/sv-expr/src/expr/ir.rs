@@ -8,7 +8,7 @@
 //! coercions so downstream passes (netlist lowering, SVA binding) never have to
 //! re-derive width or signedness propagation.
 
-use sv_fxhash::FxSet;
+use sv_fxhash::{FxMap, FxSet};
 use sv_syntax::{NodeId, SyntaxKind, Tree};
 
 use crate::elab_ir::{InstanceId, RtlType, SymbolId};
@@ -517,12 +517,32 @@ pub struct LocalBinding {
 pub struct ExprArena {
     /// Dense table of bound expressions (`ExprId(i)` -> `exprs[i]`).
     pub exprs: Vec<BoundExpr>,
+    /// Optional explicit 1-D packed vector bounds `(left, right)` attached to bound expressions
+    /// (such as constant packed `parameter`/`localparam` vectors whose `ExprKind::Const` would
+    /// otherwise lose non-`[W-1:0]` declaration bounds).
+    packed_bounds: FxMap<ExprId, (i128, i128)>,
 }
 
 impl ExprArena {
     /// Creates an empty [`ExprArena`].
     pub fn new() -> Self {
-        Self { exprs: Vec::new() }
+        Self { exprs: Vec::new(), packed_bounds: FxMap::default() }
+    }
+
+    /// Records explicit 1-D packed vector bounds `(left, right)` for `id`.
+    pub fn set_packed_bounds(&mut self, id: ExprId, bounds: (i128, i128)) {
+        self.packed_bounds.insert(id, bounds);
+    }
+
+    /// Returns explicit 1-D packed vector bounds `(left, right)` attached to `id`, if any.
+    pub fn packed_bounds(&self, id: ExprId) -> Option<(i128, i128)> {
+        self.packed_bounds.get(&id).copied()
+    }
+
+    /// Truncates the arena back to `len` entries, clearing any attached packed bounds at or past `len`.
+    pub fn truncate(&mut self, len: usize) {
+        self.exprs.truncate(len);
+        self.packed_bounds.retain(|id, _| (id.0 as usize) < len);
     }
 
     /// Borrows a [`BoundExpr`] by [`ExprId`].
@@ -593,6 +613,7 @@ impl ExprArena {
     /// Allocates a [`BoundExpr`] in the arena and returns its [`ExprId`].
     pub fn alloc(&mut self, kind: ExprKind, ty: RtlType, cval: Option<CVal>, loc: Loc) -> ExprId {
         let id = ExprId(self.exprs.len() as u32);
+        self.packed_bounds.remove(&id);
         self.exprs.push(BoundExpr { id, kind, ty, cval, loc });
         id
     }
@@ -811,10 +832,7 @@ pub(super) fn total_type_bits(ty: &RtlType) -> Option<u64> {
 
 #[doc(hidden)]
 pub fn cval_nonneg_u32(cv: &CVal, max_val: u32) -> Option<u32> {
-    if !cv.known() {
-        return None;
-    }
-    let v = cv.v.to_i128()?;
+    let v = cv.to_i128()?;
     let u = u32::try_from(v).ok()?;
     (u <= max_val).then_some(u)
 }
@@ -1129,5 +1147,38 @@ mod tests {
         assert_eq!(count, 41);
         assert!(arena.any_subexpr(cur, |e| matches!(e.kind, ExprKind::Local(LocalId(7)))));
         assert!(!arena.any_subexpr(cur, |e| matches!(e.kind, ExprKind::Local(LocalId(99)))));
+    }
+
+    #[test]
+    fn arena_packed_bounds_and_cval_signed_unsigned_indices() {
+        let mut arena = ExprArena::new();
+        let loc = Loc::default();
+        let ty = u8_ty();
+
+        let id0 = arena.alloc(ExprKind::Const(CVal::new(8, false, 0xA5)), ty.clone(), None, loc);
+        arena.set_packed_bounds(id0, (3, -4));
+        assert_eq!(arena.packed_bounds(id0), Some((3, -4)));
+
+        let id1 = arena.alloc(ExprKind::Const(CVal::new(8, false, 0x5A)), ty.clone(), None, loc);
+        arena.set_packed_bounds(id1, (-4, 3));
+        assert_eq!(arena.packed_bounds(id1), Some((-4, 3)));
+
+        // Truncation must drop rolled-back bounds so re-allocated IDs never inherit stale ranges.
+        arena.truncate(1);
+        assert_eq!(arena.packed_bounds(id0), Some((3, -4)));
+        assert_eq!(arena.packed_bounds(id1), None);
+        let id1_new = arena.alloc(ExprKind::Const(CVal::new(8, false, 0)), ty, None, loc);
+        assert_eq!(id1_new, id1);
+        assert_eq!(arena.packed_bounds(id1_new), None);
+
+        // Signed negative vs unsigned positive index conversion (IEEE 1800-2023 §11.5.1).
+        assert_eq!(CVal::parse_literal("-1").unwrap().to_i128(), Some(-1));
+        assert_eq!(CVal::parse_literal("32'shffff_ffff").unwrap().to_i128(), Some(-1));
+        assert_eq!(CVal::parse_literal("4'shf").unwrap().to_i128(), Some(-1));
+        assert_eq!(CVal::parse_literal("64'shffff_ffff_ffff_ffff").unwrap().to_i128(), Some(-1));
+        assert_eq!(CVal::parse_literal("4'hf").unwrap().to_i128(), Some(15));
+        assert_eq!(CVal::parse_literal("32'hffff_ffff").unwrap().to_i128(), Some(4_294_967_295));
+        assert_eq!(CVal::parse_literal("128'hffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff").unwrap().to_i128(), None);
+        assert_eq!(CVal::all_x(4, true).to_i128(), None);
     }
 }

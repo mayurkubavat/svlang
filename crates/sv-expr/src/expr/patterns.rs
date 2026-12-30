@@ -320,7 +320,7 @@ impl<'a> ExprBinder<'a> {
                 }
             }
         }
-        self.arena.exprs.truncate(saved_exprs);
+        self.arena.truncate(saved_exprs);
         self.diags.truncate(saved_diags);
         None
     }

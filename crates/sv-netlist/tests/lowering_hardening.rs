@@ -1341,3 +1341,172 @@ endmodule
         "mixing '=' and '<=' in always_ff must still be rejected as Error"
     );
 }
+
+#[test]
+fn packed_param_bounds_and_signed_unsigned_constant_selects() {
+    let src = r#"
+package p_vec;
+    localparam logic [3:-4] PKG_DESC = 8'hA5;
+    localparam logic [-4:3] PKG_ASC  = 8'hA5;
+
+    function automatic logic [1:0] pkg_fn_slice();
+        return PKG_DESC[0:-1];
+    endfunction
+endpackage
+
+localparam logic [3:-4] UNIT_DESC = 8'hA5;
+
+module m (
+    input  logic signed [3:0] dyn_idx,
+    output logic [1:0] o1,
+    output logic [1:0] o2,
+    output logic       o3,
+    output logic [1:0] o4,
+    output logic [1:0] o_desc_minus_colon,
+    output logic       o_desc_msb,
+    output logic       o_desc_lsb,
+    output logic [3:0] o_asc_hi,
+    output logic [3:0] o_asc_lo,
+    output logic       o_asc_neg1,
+    output logic       o_asc_neg2,
+    output logic [1:0] o_asc_plus_colon,
+    output logic [1:0] o_asc_minus_colon,
+    output logic [3:0] o_asc07_hi,
+    output logic [2:0] o_asc07_plus,
+    output logic [2:0] o_asc07_minus,
+    output logic [1:0] o_pkg_scoped,
+    output logic [1:0] o_pkg_imp,
+    output logic [1:0] o_pkg_fn,
+    output logic [1:0] o_unit,
+    output logic [1:0] o_td,
+    output logic [1:0] o_imp_dt,
+    output logic       o_sh_neg,
+    output logic       o_s4_neg,
+    output logic       o_u4_in_u16,
+    output logic       o_u4_oob_v,
+    output logic       o_dyn_param,
+    output logic signed [31:0] o_left,
+    output logic signed [31:0] o_right,
+    output logic signed [31:0] o_asc_left,
+    output logic signed [31:0] o_asc_right
+);
+    import p_vec::*;
+
+    typedef logic [3:-4] desc_vec_t;
+    localparam logic [3:-4] V   = 8'hA5; // 8'b1010_0101 -> [3:0]=1010, [-1:-4]=0101
+    localparam logic [-4:3] A   = 8'hA5; // 8'b1010_0101 -> [-4:-1]=1010, [0:3]=0101
+    localparam logic [0:7]  B   = 8'hA5; // 8'b1010_0101 -> [0:3]=1010, [4:7]=0101
+    localparam desc_vec_t   TV  = 8'hA5;
+    localparam [3:-4]       IV  = 8'hA5;
+    localparam logic [15:0] U16 = 16'h8001;
+    localparam logic signed [3:0] S_NEG1 = -1;
+
+    assign o1                 = V[0:-1];
+    assign o2                 = V[-1:-2];
+    assign o3                 = V[-1];
+    assign o4                 = V[-1 +: 2];
+    assign o_desc_minus_colon = V[0 -: 2];
+    assign o_desc_msb         = V[3];
+    assign o_desc_lsb         = V[-4];
+
+    assign o_asc_hi           = A[-4:-1];
+    assign o_asc_lo           = A[0:3];
+    assign o_asc_neg1         = A[-1];
+    assign o_asc_neg2         = A[-2];
+    assign o_asc_plus_colon   = A[-1 +: 2];
+    assign o_asc_minus_colon  = A[-1 -: 2];
+
+    assign o_asc07_hi         = B[0:3];
+    assign o_asc07_plus       = B[2 +: 3];
+    assign o_asc07_minus      = B[4 -: 3];
+
+    assign o_pkg_scoped       = p_vec::PKG_DESC[0:-1];
+    assign o_pkg_imp          = PKG_ASC[-1 -: 2];
+    assign o_pkg_fn           = p_vec::pkg_fn_slice();
+    assign o_unit             = UNIT_DESC[-1:-2];
+    assign o_td               = TV[-1:-2];
+    assign o_imp_dt           = IV[-1:-2];
+
+    assign o_sh_neg           = V[32'shffff_ffff];
+    assign o_s4_neg           = V[S_NEG1];
+    assign o_u4_in_u16        = U16[4'hF];
+    assign o_u4_oob_v         = V[4'hF];
+    assign o_dyn_param        = V[dyn_idx];
+
+    assign o_left             = $left(V);
+    assign o_right            = $right(V);
+    assign o_asc_left         = $left(A);
+    assign o_asc_right        = $right(A);
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let mut sim = NetlistSim::new(&nl);
+
+    // Core descending [3:-4] repro checks (8'hA5 = 8'b1010_0101)
+    assert_eq!(sim.out_i("o1"), 0b00, "V[0:-1]");
+    assert_eq!(sim.out_i("o2"), 0b01, "V[-1:-2]");
+    assert_eq!(sim.out_i("o3"), 0b0, "V[-1]");
+    assert_eq!(sim.out_i("o4"), 0b00, "V[-1 +: 2]");
+    assert_eq!(sim.out_i("o_desc_minus_colon"), 0b00, "V[0 -: 2]");
+    assert_eq!(sim.out_i("o_desc_msb"), 1, "V[3]");
+    assert_eq!(sim.out_i("o_desc_lsb"), 1, "V[-4]");
+
+    // Ascending [-4:3] and [0:7] packed parameters
+    assert_eq!(sim.out_i("o_asc_hi"), 0xA, "A[-4:-1]");
+    assert_eq!(sim.out_i("o_asc_lo"), 0x5, "A[0:3]");
+    assert_eq!(sim.out_i("o_asc_neg1"), 0, "A[-1]");
+    assert_eq!(sim.out_i("o_asc_neg2"), 1, "A[-2]");
+    assert_eq!(sim.out_i("o_asc_plus_colon"), 0b00, "A[-1 +: 2] = A[-1:0]");
+    assert_eq!(sim.out_i("o_asc_minus_colon"), 0b10, "A[-1 -: 2] = A[-2:-1]");
+    assert_eq!(sim.out_i("o_asc07_hi"), 0xA, "B[0:3]");
+    assert_eq!(sim.out_i("o_asc07_plus"), 0b100, "B[2 +: 3] = B[2:4]");
+    assert_eq!(sim.out_i("o_asc07_minus"), 0b100, "B[4 -: 3] = B[2:4]");
+
+    // Package, imported, $unit, typedef, and implicit-type ranged parameters
+    assert_eq!(sim.out_i("o_pkg_scoped"), 0b00, "p_vec::PKG_DESC[0:-1]");
+    assert_eq!(sim.out_i("o_pkg_imp"), 0b10, "PKG_ASC[-1 -: 2]");
+    assert_eq!(sim.out_i("o_pkg_fn"), 0b00, "pkg_fn_slice()");
+    assert_eq!(sim.out_i("o_unit"), 0b01, "UNIT_DESC[-1:-2]");
+    assert_eq!(sim.out_i("o_td"), 0b01, "typedef-backed TV[-1:-2]");
+    assert_eq!(sim.out_i("o_imp_dt"), 0b01, "implicit-type IV[-1:-2]");
+
+    // Signed negative vs unsigned positive indices (4'hF == +15, NOT -1)
+    assert_eq!(sim.out_i("o_sh_neg"), 0, "V[32'shffff_ffff] == V[-1]");
+    assert_eq!(sim.out_i("o_s4_neg"), 0, "V[S_NEG1] == V[-1]");
+    assert_eq!(sim.out_i("o_u4_in_u16"), 1, "U16[4'hF] == U16[15]");
+    let oob_cv = sim.out_cval("o_u4_oob_v");
+    assert!(!oob_cv.known(), "V[4'hF] (+15) must be out-of-bounds X on [3:-4], got {oob_cv:?}");
+
+    // Array query system functions on packed parameters
+    assert_eq!(sim.out_i("o_left"), 3);
+    assert_eq!(sim.out_i("o_right"), -4);
+    assert_eq!(sim.out_i("o_asc_left"), -4);
+    assert_eq!(sim.out_i("o_asc_right"), 3);
+
+    // Dynamic signed index into packed parameter
+    for (idx, exp) in [(3i128, 1), (2, 0), (1, 1), (0, 0), (-1, 0), (-2, 1), (-3, 0), (-4, 1)] {
+        sim.set_u("dyn_idx", idx);
+        assert_eq!(sim.out_i("o_dyn_param"), exp, "V[{idx}] dynamic");
+    }
+}
+
+#[test]
+fn unit_let_preserves_unit_packed_param_bounds_and_four_state() {
+    let src = r#"
+localparam logic [3:-4] UNIT_DESC = 8'hA5;
+let unit_slice() = UNIT_DESC[0:-1];
+let unit_oob() = UNIT_DESC[4'hF];
+module m (
+    output logic [1:0] o,
+    output logic       o_oob
+);
+    assign o     = unit_slice();
+    assign o_oob = unit_oob();
+endmodule
+"#;
+    let nl = expect_lowered(lower_src(src));
+    let mut sim = NetlistSim::new(&nl);
+    assert_eq!(sim.out_i("o"), 0b00, "unit_slice() must fold UNIT_DESC[0:-1] to 2'b00");
+    let oob_cv = sim.out_cval("o_oob");
+    assert!(!oob_cv.known(), "unit_oob() must preserve 4-state logic type and fold OOB to X, got {oob_cv:?}");
+}

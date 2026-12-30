@@ -17,6 +17,7 @@ use sv_fxhash as fx;
 pub mod cval;
 pub mod elab_ir;
 pub mod loc;
+mod pkg_bounds;
 pub mod type_info;
 
 pub use cval::{BitState, CVal};

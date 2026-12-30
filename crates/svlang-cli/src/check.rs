@@ -4,15 +4,9 @@
 
 use std::process::ExitCode;
 
-use svlang::source::{Dialect, FileList, ProcessEnv, Severity};
+use svlang::source::{Dialect, FileList, ProcessEnv, Severity as SourceSeverity};
 use svlang::syntax::{Options, Tree};
-
-struct Diag {
-    file: String,
-    line: u32,
-    column: u32,
-    message: String,
-}
+use svlang::{Diagnostic, DiagnosticStage, Severity};
 
 /// Returns `true` when `args` asks for one of the oracle / gate inspection
 /// modes (`--dump`, `--symbols`, `--netlist`, `--quiet`, `--dialect`, ...).
@@ -35,9 +29,10 @@ pub fn is_oracle_mode(args: &[String]) -> bool {
 }
 
 /// Executes `svlang check` in oracle / gate inspection mode (`--dump`, `--cst`,
-/// `--symbols`, `--hier`, `--netlist`, `--dialect`, `--quiet`).
+/// `--symbols`, `--hier`, `--netlist`, `--dialect`, `--quiet`, `--json`).
 pub fn run_oracle(raw_args: &[String]) -> ExitCode {
     let mut dialect = Dialect::Any;
+    let mut json = false;
     let (mut dump, mut quiet, mut symbols, mut types, mut values) = (false, false, false, false, false);
     let mut specs = false;
     let mut cst = false;
@@ -54,6 +49,7 @@ pub fn run_oracle(raw_args: &[String]) -> ExitCode {
     let mut it = raw_args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--json" => json = true,
             "--dump" => dump = true,
             "--cst" => cst = true,
             "--quiet" => quiet = true,
@@ -116,13 +112,19 @@ pub fn run_oracle(raw_args: &[String]) -> ExitCode {
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
     let list = FileList::read_args(&args, &cwd, dialect, &ProcessEnv);
-    let mut diags = Vec::new();
+    let mut diags: Vec<Diagnostic> = Vec::new();
     for d in &list.diagnostics {
-        if d.severity == Severity::Error {
-            diags.push(Diag {
+        let severity = match d.severity {
+            SourceSeverity::Error => Severity::Error,
+            SourceSeverity::Warning => Severity::Warning,
+        };
+        if json || severity == Severity::Error {
+            diags.push(Diagnostic {
                 file: d.origin.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
                 line: d.origin.line,
                 column: 0,
+                stage: DiagnosticStage::FileList,
+                severity,
                 message: d.message.clone(),
             });
         }
@@ -163,42 +165,43 @@ pub fn run_oracle(raw_args: &[String]) -> ExitCode {
     let comp = svlang::Compilation::from_trees_with_tops(trees, tops).with_params(params);
     let (checked, elab) = comp.check();
     let hier_lines = elab.hierarchy;
-    for d in checked {
-        diags.push(Diag { file: d.file, line: d.line, column: d.column, message: d.message });
-    }
-    if !quiet {
+    diags.extend(checked);
+    if !quiet && !json {
         for d in &diags {
             println!("{}:{}:{}: error: {}", d.file, d.line, d.column, d.message);
         }
     }
-    if dump {
-        for t in comp.trees() {
-            print_dump(t);
+    if !json {
+        if dump {
+            for t in comp.trees() {
+                print_dump(t);
+            }
+        }
+        if cst {
+            for t in comp.trees() {
+                print_cst(t, t.root, 0);
+            }
+        }
+        if hier {
+            for l in hier_lines {
+                println!("{l}");
+            }
+        } else if symbols {
+            let scopes = comp.scopes();
+            let (tys, vals) =
+                if types || values { svlang::semantic::symbol_info(comp.trees(), &scopes) } else { Default::default() };
+            let mut lines = scopes.dump_full(types.then_some(tys.as_slice()), values.then_some(vals.as_slice()));
+            if specs {
+                lines.extend(svlang::semantic::spec_symbol_lines(comp.trees(), &scopes, types, values));
+                lines.sort();
+            }
+            for l in lines {
+                println!("{l}");
+            }
         }
     }
-    if cst {
-        for t in comp.trees() {
-            print_cst(t, t.root, 0);
-        }
-    }
-    if hier {
-        for l in hier_lines {
-            println!("{l}");
-        }
-    } else if symbols {
-        let scopes = comp.scopes();
-        let (tys, vals) =
-            if types || values { svlang::semantic::symbol_info(comp.trees(), &scopes) } else { Default::default() };
-        let mut lines = scopes.dump_full(types.then_some(tys.as_slice()), values.then_some(vals.as_slice()));
-        if specs {
-            lines.extend(svlang::semantic::spec_symbol_lines(comp.trees(), &scopes, types, values));
-            lines.sort();
-        }
-        for l in lines {
-            println!("{l}");
-        }
-    }
-    if emit_netlist && diags.is_empty() {
+    let has_errors = diags.iter().any(|d| d.severity == Severity::Error);
+    if emit_netlist && !has_errors {
         let cfg = svlang::LowerConfig {
             top: None,
             blast_memories_up_to: blast_memories,
@@ -211,23 +214,42 @@ pub fn run_oracle(raw_args: &[String]) -> ExitCode {
         };
         match comp.lower_netlist(&cfg) {
             svlang::LowerOutcome::Lowered(nl) => {
-                print!("{}", nl.dump());
+                if !json {
+                    print!("{}", nl.dump());
+                }
             }
             svlang::LowerOutcome::Unsupported(ds) | svlang::LowerOutcome::Error(ds) => {
                 for d in ds {
-                    if !quiet {
+                    if !quiet && !json {
                         println!("{d}");
                     }
-                    diags.push(Diag { file: d.file, line: d.loc.line, column: d.loc.column, message: d.message });
+                    diags.push(Diagnostic {
+                        file: d.file,
+                        line: d.loc.line,
+                        column: d.loc.column,
+                        stage: DiagnosticStage::Semantic,
+                        severity: Severity::Error,
+                        message: d.message,
+                    });
                 }
             }
         }
     }
-    println!("errors {}", diags.len());
-    if diags.is_empty() {
-        ExitCode::SUCCESS
+    if json {
+        print!("{}", crate::diagnostics_json(&diags));
+        let errors = diags.iter().filter(|d| d.severity == Severity::Error).count();
+        if errors == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
     } else {
-        ExitCode::from(1)
+        println!("errors {}", diags.len());
+        if diags.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
     }
 }
 
