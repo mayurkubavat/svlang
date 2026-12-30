@@ -953,6 +953,68 @@ endmodule
   }
 }
 
+void TestVifSpecScannerScopeSegments() {
+  const char* src = R"sv(
+interface my_if #(parameter int W = 8, parameter int D = 4);
+  logic [W-1:0] data;
+endinterface
+
+class drv #(type VIF = virtual my_if#(8));
+  typedef VIF vif_t;
+endclass
+
+module top_vif_seg;
+  my_if #(.W(16)) u_if16();
+  drv#(virtual my_if#(16))::vif_t v16;
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "vif_scope_seg.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_vif_seg";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  const auto* top = FindInst(*elab, "top_vif_seg");
+  EXPECT_TRUE(top != nullptr);
+  if (top != nullptr) {
+    bool found_v16 = false;
+    for (const auto& s : top->Signals()) {
+      if (s.name == "v16") {
+        found_v16 = true;
+        EXPECT_TRUE(s.type.kind == sv::syntax::BaseTypeKind::kVirtualInterface);
+        EXPECT_TRUE(s.type.type_name == "my_if#(.W=16,.D=4)");
+      }
+    }
+    EXPECT_TRUE(found_v16);
+  }
+
+  bool found_drv16_spec = false;
+  for (const auto& [mangled, spec] : elab->class_specializations) {
+    EXPECT_TRUE(mangled.find(".p0=") == std::string::npos);
+    if (spec.base_class_name == "drv" && spec.args.size() == 1u && spec.args[0].is_type &&
+        spec.args[0].type_val.kind == sv::syntax::BaseTypeKind::kVirtualInterface &&
+        spec.args[0].type_val.type_name == "my_if#(.W=16,.D=4)") {
+      found_drv16_spec = true;
+    }
+  }
+  EXPECT_TRUE(found_drv16_spec);
+}
+
 }  // namespace
 
 int main() {
@@ -964,6 +1026,7 @@ int main() {
   TestUnconnectedPortsAndGenerateAliasGenCtx();
   TestLocalImportsAndLocalparamAst();
   TestEarlyPkgUnitClassVirtualInterfaceCanonicalization();
+  TestVifSpecScannerScopeSegments();
   if (g_failures != 0) {
     std::fprintf(stderr, "elab_scale_bits_macro_test: %d failure(s)\n", g_failures);
     return 1;

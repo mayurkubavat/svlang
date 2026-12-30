@@ -4076,8 +4076,8 @@ endmodule
   EXPECT_TRUE(cu.has_value());
   EXPECT_TRUE(!diags.HasErrors());
 
-  // Parity for \n/\t escapes adjacent to formal parameters, triple-quoted strings with embedded `"`,
-  // nested `"..."` macros/args, and `apply_bindings` substituting inside `"x`" args.
+  // Parity for \n/\t escapes adjacent to formal parameters, triple-quoted strings with embedded
+  // `"`, nested `"..."` macros/args, and `apply_bindings` substituting inside `"x`" args.
   {
     const std::string parity_src = R"sv(
 `define FMT(n) `"line1\n n`"
@@ -4090,6 +4090,14 @@ endmodule
 `define STR(x) `"x`"
 `define ID(y) y
 `define OUTER_BIND(x) `"`ID(`"x`")`"
+`define OUTER_PLAIN_Q(x) `"`ID("x")`"
+`define OUTER_ESC(n) `"`ID(a\n n)`"
+`define OUTER_PLAIN_ESC(n) `"`ID("a\n n")`"
+`define OUTER_PASTE0 `"`ID(a``b)`"
+`define TQ_MQ(x) `""""a `"x`" b"""`"
+`define TQ_MQ_LIT `""""a `" b"""`"
+`define FOO bar
+`define TQ_NEST `""""a `FOO b"""`"
 
 module m_stringify_parity;
   localparam string E0 = `FMT(42);
@@ -4100,6 +4108,18 @@ module m_stringify_parity;
   localparam string E5 = `OUTER_Q;
   localparam string E6 = `STR(`"hello`");
   localparam string E7 = `OUTER_BIND(val);
+  localparam string E8 = `OUTER_PLAIN_Q(val);
+  localparam string E9 = `OUTER_ESC(42);
+  localparam string E10 = `OUTER_PLAIN_ESC(42);
+  localparam string E11 = `STR(`"a, b`");
+  localparam string E12 = `OUTER_PLAIN_Q("hi");
+  localparam string E13 = `OUTER_PLAIN_Q(`"hi`");
+  localparam string E14 = `OUTER_PASTE0;
+  localparam string E15 = `TQ_MQ(hi);
+  localparam string E16 = `TQ_MQ_LIT;
+  localparam string E17 = `STR("a``b");
+  localparam string E18 = `STR("""a `"hi`" b""");
+  localparam string E19 = `TQ_NEST;
 endmodule
 )sv";
     sv::syntax::SourceManager psm;
@@ -4118,8 +4138,8 @@ endmodule
           pstrs.push_back(tok.text);
         }
       }
-      EXPECT_TRUE(pstrs.size() == 8u);
-      if (pstrs.size() == 8u) {
+      EXPECT_TRUE(pstrs.size() == 20u);
+      if (pstrs.size() == 20u) {
         EXPECT_TRUE(pstrs[0] == "line1\n 42");
         EXPECT_TRUE(pstrs[1] == "col1\t val\t end");
         EXPECT_TRUE(pstrs[2] == "hdr \"a\nb\tok\t\" 1 2");
@@ -4128,6 +4148,18 @@ endmodule
         EXPECT_TRUE(pstrs[5] == "wrapped \"hello\"");
         EXPECT_TRUE(pstrs[6] == "\"hello\"");
         EXPECT_TRUE(pstrs[7] == "\"val\"");
+        EXPECT_TRUE(pstrs[8] == "\"val\"");
+        EXPECT_TRUE(pstrs[9] == "a\n 42");
+        EXPECT_TRUE(pstrs[10] == "\"a\n 42\"");
+        EXPECT_TRUE(pstrs[11] == "\"a, b\"");
+        EXPECT_TRUE(pstrs[12] == "\"\"hi\"\"");
+        EXPECT_TRUE(pstrs[13] == "\"\"hi\"\"");
+        EXPECT_TRUE(pstrs[14] == "ab");
+        EXPECT_TRUE(pstrs[15] == "\"\"\"a \"hi\" b\"\"\"");
+        EXPECT_TRUE(pstrs[16] == "\"\"\"a \" b\"\"\"");
+        EXPECT_TRUE(pstrs[17] == "\"a``b\"");
+        EXPECT_TRUE(pstrs[18] == "\"\"\"a \"hi\" b\"\"\"");
+        EXPECT_TRUE(pstrs[19] == "\"\"\"a bar b\"\"\"");
       }
       auto pcu = sv::syntax::ParseTokens(*pout, {}, &psm, &pdiags);
       EXPECT_TRUE(pcu.has_value());
@@ -4160,12 +4192,36 @@ endmodule
       "`define A `B\n`define B `A\n`define WRAP `\"`A`\"\nlocalparam string S = `WRAP;\n",
       "recursive macro expansion");
   {
+    sv::syntax::PreprocessOptions bopts;
+    bopts.max_expanded_bytes = 6;
+    expect_pp_error(
+        "`define QBIG `\"`\\`\"`\\`\"`\\`\"`\\`\"`\"\n"
+        "localparam string S = `QBIG;\n",
+        "exceeds 6 bytes limit", bopts);
+  }
+  {
     sv::syntax::PreprocessOptions dopts;
     dopts.max_macro_depth = 3;
     expect_pp_error(
         "`define D0 x\n`define D1 `D0\n`define D2 `D1\n`define D3 `D2\n`define D4 `D3\n"
         "`define WRAP `\"`D4`\"\nlocalparam string S = `WRAP;\n",
         "macro expansion depth exceeded", dopts);
+  }
+  {
+    std::string dag = "`define E0(x)\n";
+    for (int k = 1; k <= 25; ++k) {
+      dag += "`define E" + std::to_string(k) + "(x) `E" + std::to_string(k - 1) + "(x)`E" +
+             std::to_string(k - 1) + "(x)\n";
+    }
+    sv::syntax::PreprocessOptions eopts;
+    eopts.max_macro_expansions = 1024;
+    expect_pp_error(dag + "`define TOP(x) `\"`E25(x)`\"\nlocalparam string S = `TOP(a);\n",
+                    "macro expansion limit (1024) exceeded", eopts);
+    sv::syntax::PreprocessOptions eopts2;
+    eopts2.max_macro_expansions = 1024;
+    expect_pp_error(
+        dag + "`define TOP2(x) `\"\"\"\"`E25(x)\"\"\"`\"\nlocalparam string S = `TOP2(a);\n",
+        "macro expansion limit (1024) exceeded", eopts2);
   }
   {
     sv::syntax::PreprocessOptions bopts;

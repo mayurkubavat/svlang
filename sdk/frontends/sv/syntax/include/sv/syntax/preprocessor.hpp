@@ -212,8 +212,7 @@ class Preprocessor {
                              SourceLoc loc, uint32_t include_depth, uint32_t macro_depth,
                              pp_detail::TokenChunkBuffer& out);
   Result<std::string> SubstituteMacro(const CompiledMacro& compiled,
-                                      const std::vector<std::string>& args,
-                                      SourceLoc call_loc) const;
+                                      const std::vector<std::string>& args, SourceLoc call_loc);
   void ResetMetadata() noexcept;
   void RecordMacroDef(const MacroDef& def);
   void RecordMacroRef(std::string_view name, SourceLoc call_loc, SourceLoc call_end_loc,

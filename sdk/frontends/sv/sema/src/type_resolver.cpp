@@ -358,11 +358,7 @@ std::unordered_map<std::string, ResolvedType> TypeResolver::BindClassTypeArgs(
       bindings.insert_or_assign(pname, ResolveDataType(*arg.type_val, ctx));
     } else if (arg.expr_val != nullptr) {
       if (const auto* id = std::get_if<syntax::IdentExpr>(&arg.expr_val->node); id != nullptr) {
-        syntax::DataType dt;
-        dt.kind = syntax::BaseTypeKind::kNamed;
-        dt.type_name = id->name;
-        dt.package_name = id->package_scope;
-        bindings.insert_or_assign(pname, ResolveDataType(dt, ctx));
+        bindings.insert_or_assign(pname, ResolveIdentTypeImpl(*id, ctx, 0u));
       }
     }
   }
@@ -372,6 +368,254 @@ std::unordered_map<std::string, ResolvedType> TypeResolver::BindClassTypeArgs(
 ResolvedType TypeResolver::ResolveDataType(const syntax::DataType& dt,
                                            const ScopeContext& ctx) const {
   return ResolveDataTypeImpl(dt, ctx, 0u).type;
+}
+
+ResolvedType TypeResolver::ResolveIdentTypeImpl(const syntax::IdentExpr& id,
+                                                const ScopeContext& ctx, uint32_t depth) const {
+  if (id.scope_chain.empty()) {
+    syntax::DataType ndt;
+    ndt.kind = syntax::BaseTypeKind::kNamed;
+    ndt.type_name = id.name;
+    ndt.package_name = id.package_scope;
+    return ResolveDataTypeImpl(ndt, ctx, depth).type;
+  }
+  std::string_view raw_pkg;
+  std::span<const syntax::ScopeSegment> raw_segs = id.scope_chain;
+  auto is_pkg_seg = [&](std::string_view name) {
+    return index_.FindPackage(name) != nullptr || name == "std" || name == "$unit";
+  };
+  if (raw_segs.size() == 1u && raw_segs[0].param_args.empty() && is_pkg_seg(raw_segs[0].name)) {
+    syntax::DataType ndt;
+    ndt.kind = syntax::BaseTypeKind::kNamed;
+    ndt.type_name = id.name;
+    ndt.package_name = raw_segs[0].name;
+    return ResolveDataTypeImpl(ndt, ctx, depth).type;
+  }
+  if (raw_segs[0].param_args.empty() && is_pkg_seg(raw_segs[0].name)) {
+    raw_pkg = raw_segs[0].name;
+    raw_segs = raw_segs.subspan(1u);
+  }
+  return ResolveClassScopedChainImpl(raw_pkg, raw_segs, id.name, {}, syntax::NetKind::kNone, {}, {},
+                                     id.name, ctx, depth)
+      .type;
+}
+
+TypeResolver::FullTypeInfo TypeResolver::ResolveClassScopedChainImpl(
+    std::string_view raw_pkg_name, std::span<const syntax::ScopeSegment> raw_segments,
+    std::string_view member_name, std::span<const syntax::ClassParamArg> member_param_args,
+    syntax::NetKind net_kind, syntax::DriveStrengthSpec drive_strength,
+    syntax::ChargeStrength charge_strength, std::string_view fallback_type_name,
+    const ScopeContext& ctx, uint32_t depth) const {
+  FullTypeInfo info;
+  ResolvedType& rt = info.type;
+  rt.kind = syntax::BaseTypeKind::kNamed;
+  rt.net_kind = net_kind;
+  rt.drive_strength = drive_strength;
+  rt.charge_strength = charge_strength;
+  rt.type_name = std::string(member_name);
+  if (depth >= 16u) {
+    rt.width = 64;
+    rt.is_packed = false;
+    rt.four_state = false;
+    rt.type_name = std::string(fallback_type_name);
+    info.type_name = FormatResolvedType(rt);
+    return info;
+  }
+
+  std::string pkg_prefix;
+  struct SegRef {
+    std::string_view name;
+    std::span<const syntax::ClassParamArg> args;
+  };
+  std::vector<SegRef> segs;
+  segs.reserve(raw_segments.size() + 1u);
+  if (!raw_pkg_name.empty()) {
+    if (index_.FindPackage(raw_pkg_name) != nullptr || raw_pkg_name == "std" ||
+        raw_pkg_name == "$unit") {
+      pkg_prefix = std::string(raw_pkg_name);
+    } else {
+      segs.push_back(SegRef{.name = raw_pkg_name, .args = {}});
+    }
+  }
+  for (const syntax::ScopeSegment& s : raw_segments) {
+    segs.push_back(SegRef{.name = s.name, .args = s.param_args});
+  }
+
+  std::string cur_qual = pkg_prefix;
+  const ClassSymbol* cur_cls = nullptr;
+  ScopeContext cls_ctx;
+  std::unordered_map<std::string, int64_t> val_bindings;
+  std::unordered_map<std::string, ResolvedType> last_own_type_params;
+  bool chain_ok = !segs.empty();
+
+  for (size_t si = 0; si < segs.size(); ++si) {
+    if (!cur_qual.empty()) {
+      cur_qual.append("::");
+    }
+    cur_qual.append(segs[si].name);
+    const ClassSymbol* next_cls = nullptr;
+    if (cur_cls != nullptr) {
+      const ClassMemberResult nmem =
+          index_.FindMember(cur_cls->id, segs[si].name, /*include_inherited=*/false);
+      if (nmem.kind == ClassMemberResult::Kind::kNestedClass) {
+        next_cls = nmem.nested_class;
+      }
+    }
+    if (next_cls == nullptr) {
+      next_cls = index_.FindClass(cur_qual, ctx);
+    }
+    if (next_cls == nullptr) {
+      chain_ok = false;
+      break;
+    }
+    cur_cls = next_cls;
+    auto prev_type_bindings = std::move(cls_ctx.type_param_bindings);
+    cls_ctx = MakeClassScope(cur_cls->id);
+    cls_ctx.type_param_bindings = std::move(prev_type_bindings);
+    last_own_type_params.clear();
+
+    if (cur_cls->decl != nullptr) {
+      const auto& params = cur_cls->decl->params;
+      std::vector<const syntax::ClassParamArg*> override_by_idx(params.size(), nullptr);
+      for (size_t i = 0; i < segs[si].args.size(); ++i) {
+        const syntax::ClassParamArg& arg = segs[si].args[i];
+        if (!arg.param_name.empty()) {
+          for (size_t j = 0; j < params.size(); ++j) {
+            if (params[j].name == arg.param_name) {
+              if (arg.type_val != nullptr || arg.expr_val != nullptr) {
+                override_by_idx[j] = &arg;
+              }
+              break;
+            }
+          }
+        } else if (i < params.size()) {
+          override_by_idx[i] = &arg;
+        }
+      }
+      // Phase 1: Evaluate explicit caller overrides in caller's `ctx` before activating
+      // `val_guard` for `cur_cls` (supports self-nested `Box#(Box#(T)::elem_t)::elem_t`).
+      std::vector<std::optional<ResolvedType>> explicit_types(params.size());
+      std::vector<std::optional<int64_t>> explicit_vals(params.size());
+      for (size_t j = 0; j < params.size(); ++j) {
+        const syntax::ClassParamArg* arg = override_by_idx[j];
+        if (arg == nullptr) {
+          continue;
+        }
+        if (params[j].is_type_param) {
+          if (arg->is_type && arg->type_val != nullptr) {
+            explicit_types[j] = ResolveDataTypeImpl(*arg->type_val, ctx, depth + 1u).type;
+          } else if (arg->expr_val != nullptr) {
+            if (const auto* id = std::get_if<syntax::IdentExpr>(&arg->expr_val->node);
+                id != nullptr) {
+              explicit_types[j] = ResolveIdentTypeImpl(*id, ctx, depth + 1u);
+            }
+          }
+        } else if (arg->expr_val != nullptr) {
+          explicit_vals[j] = TryEvalConstInt(*arg->expr_val, ctx, depth + 1u);
+        }
+      }
+
+      // Phase 2: Bind overrides, defaults, and localparams in `cur_cls`'s scope.
+      const ScopedClassValParams val_guard(cur_cls->id, &val_bindings);
+      for (size_t j = 0; j < params.size(); ++j) {
+        const syntax::ParamDecl& p = params[j];
+        if (p.is_type_param) {
+          if (explicit_types[j].has_value()) {
+            cls_ctx.type_param_bindings.insert_or_assign(p.name, *explicit_types[j]);
+            last_own_type_params.insert_or_assign(p.name, *explicit_types[j]);
+          } else if (p.has_default_type) {
+            ResolvedType def_t = ResolveDataTypeImpl(p.type, cls_ctx, depth + 1u).type;
+            cls_ctx.type_param_bindings.insert_or_assign(p.name, def_t);
+            last_own_type_params.insert_or_assign(p.name, std::move(def_t));
+          }
+        } else {
+          if (explicit_vals[j].has_value()) {
+            val_bindings.insert_or_assign(p.name, *explicit_vals[j]);
+          } else if (p.default_value != nullptr) {
+            if (const auto dv = TryEvalConstInt(*p.default_value, cls_ctx, depth + 1u);
+                dv.has_value()) {
+              val_bindings.insert_or_assign(p.name, *dv);
+            }
+          }
+        }
+      }
+      for (const syntax::ParamDecl& lp : cur_cls->decl->local_params) {
+        if (lp.is_type_param) {
+          ResolvedType lpt = ResolveDataTypeImpl(lp.type, cls_ctx, depth + 1u).type;
+          cls_ctx.type_param_bindings.insert_or_assign(lp.name, lpt);
+          last_own_type_params.insert_or_assign(lp.name, std::move(lpt));
+        } else if (lp.default_value != nullptr) {
+          if (const auto lv = TryEvalConstInt(*lp.default_value, cls_ctx, depth + 1u);
+              lv.has_value()) {
+            val_bindings.insert_or_assign(lp.name, *lv);
+          }
+        }
+      }
+      if (si + 1u < segs.size()) {
+        for (const syntax::TypedefDecl& td : cur_cls->decl->typedefs) {
+          FullTypeInfo tdi = ResolveDataTypeImpl(td.type, cls_ctx, depth + 1u);
+          cls_ctx.type_param_bindings.insert_or_assign(td.name, std::move(tdi.type));
+        }
+      }
+    }
+  }
+
+  if (chain_ok && cur_cls != nullptr) {
+    const ScopedClassValParams val_guard(cur_cls->id, &val_bindings);
+    if (const auto tpit = last_own_type_params.find(std::string(member_name));
+        tpit != last_own_type_params.end()) {
+      rt = tpit->second;
+      if (net_kind != syntax::NetKind::kNone) {
+        rt.net_kind = net_kind;
+        rt.drive_strength = drive_strength;
+        rt.charge_strength = charge_strength;
+      }
+      info.type_name = FormatResolvedType(rt);
+      return info;
+    }
+    const ClassMemberResult mem =
+        index_.FindMember(cur_cls->id, member_name, /*include_inherited=*/true);
+    if (mem.kind == ClassMemberResult::Kind::kTypedef && mem.typedef_sym != nullptr &&
+        mem.typedef_sym->decl != nullptr) {
+      FullTypeInfo inner = ResolveDataTypeImpl(mem.typedef_sym->decl->type, cls_ctx, depth + 1u);
+      for (const syntax::RangeDim& ud : mem.typedef_sym->decl->unpacked_dims) {
+        inner.unpacked_dims.push_back(ResolveUnpackedDim(ud, cls_ctx));
+      }
+      if (net_kind != syntax::NetKind::kNone) {
+        inner.type.net_kind = net_kind;
+      }
+      if (inner.type.type_name.empty() ||
+          mem.typedef_sym->decl->type.kind == syntax::BaseTypeKind::kStructPacked ||
+          mem.typedef_sym->decl->type.kind == syntax::BaseTypeKind::kUnionPacked ||
+          mem.typedef_sym->decl->type.kind == syntax::BaseTypeKind::kUnionTagged ||
+          mem.typedef_sym->decl->type.kind == syntax::BaseTypeKind::kEnum) {
+        inner.type.type_name = mem.typedef_sym->name;
+        inner.ast_type = &mem.typedef_sym->decl->type;
+      }
+      rt = std::move(inner.type);
+      info.unpacked_dims = std::move(inner.unpacked_dims);
+      info.class_sym = inner.class_sym;
+      info.ast_type = inner.ast_type;
+      info.type_name = FormatResolvedType(rt);
+      return info;
+    }
+    if (mem.kind == ClassMemberResult::Kind::kNestedClass && mem.nested_class != nullptr) {
+      rt.kind = syntax::BaseTypeKind::kNamed;
+      rt.width = 64;
+      rt.is_packed = false;
+      rt.four_state = false;
+      rt.type_name = EffectiveClassTypeName(*mem.nested_class, member_param_args);
+      info.class_sym = mem.nested_class;
+      info.type_name = FormatResolvedType(rt);
+      return info;
+    }
+  }
+  rt.width = 64;
+  rt.is_packed = false;
+  rt.four_state = false;
+  rt.type_name = std::string(fallback_type_name);
+  info.type_name = FormatResolvedType(rt);
+  return info;
 }
 
 TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataType& dt,
@@ -531,211 +775,13 @@ TypeResolver::FullTypeInfo TypeResolver::ResolveDataTypeImpl(const syntax::DataT
     }
     case syntax::BaseTypeKind::kNamed: {
       if (!dt.scope_segments.empty()) {
-        std::string pkg_prefix;
-        struct SegRef {
-          std::string_view name;
-          std::span<const syntax::ClassParamArg> args;
-        };
-        std::vector<SegRef> segs;
-        segs.reserve(dt.scope_segments.size() + 1u);
-        if (!dt.package_name.empty()) {
-          if (index_.FindPackage(dt.package_name) != nullptr || dt.package_name == "std" ||
-              dt.package_name == "$unit") {
-            pkg_prefix = std::string(dt.package_name);
-          } else {
-            segs.push_back(SegRef{.name = dt.package_name, .args = {}});
-          }
-        }
-        for (const syntax::ScopeSegment& s : dt.scope_segments) {
-          segs.push_back(SegRef{.name = s.name, .args = s.param_args});
-        }
-
-        std::string cur_qual = pkg_prefix;
-        const ClassSymbol* cur_cls = nullptr;
-        ScopeContext cls_ctx;
-        std::unordered_map<std::string, int64_t> val_bindings;
-        std::unordered_map<std::string, ResolvedType> last_own_type_params;
-        bool chain_ok = !segs.empty();
-
-        for (size_t si = 0; si < segs.size(); ++si) {
-          if (!cur_qual.empty()) {
-            cur_qual.append("::");
-          }
-          cur_qual.append(segs[si].name);
-          const ClassSymbol* next_cls = nullptr;
-          if (cur_cls != nullptr) {
-            const ClassMemberResult nmem =
-                index_.FindMember(cur_cls->id, segs[si].name, /*include_inherited=*/false);
-            if (nmem.kind == ClassMemberResult::Kind::kNestedClass) {
-              next_cls = nmem.nested_class;
-            }
-          }
-          if (next_cls == nullptr) {
-            next_cls = index_.FindClass(cur_qual, ctx);
-          }
-          if (next_cls == nullptr) {
-            chain_ok = false;
-            break;
-          }
-          cur_cls = next_cls;
-          auto prev_type_bindings = std::move(cls_ctx.type_param_bindings);
-          cls_ctx = MakeClassScope(cur_cls->id);
-          cls_ctx.type_param_bindings = std::move(prev_type_bindings);
-          last_own_type_params.clear();
-
-          if (cur_cls->decl != nullptr) {
-            const auto& params = cur_cls->decl->params;
-            std::vector<const syntax::ClassParamArg*> override_by_idx(params.size(), nullptr);
-            for (size_t i = 0; i < segs[si].args.size(); ++i) {
-              const syntax::ClassParamArg& arg = segs[si].args[i];
-              if (!arg.param_name.empty()) {
-                for (size_t j = 0; j < params.size(); ++j) {
-                  if (params[j].name == arg.param_name) {
-                    if (arg.type_val != nullptr || arg.expr_val != nullptr) {
-                      override_by_idx[j] = &arg;
-                    }
-                    break;
-                  }
-                }
-              } else if (i < params.size()) {
-                override_by_idx[i] = &arg;
-              }
-            }
-            // Phase 1: Evaluate explicit caller overrides in caller's `ctx` before activating
-            // `val_guard` for `cur_cls` (supports self-nested `Box#(Box#(T)::elem_t)::elem_t`).
-            std::vector<std::optional<ResolvedType>> explicit_types(params.size());
-            std::vector<std::optional<int64_t>> explicit_vals(params.size());
-            for (size_t j = 0; j < params.size(); ++j) {
-              const syntax::ClassParamArg* arg = override_by_idx[j];
-              if (arg == nullptr) {
-                continue;
-              }
-              if (params[j].is_type_param) {
-                if (arg->is_type && arg->type_val != nullptr) {
-                  explicit_types[j] = ResolveDataTypeImpl(*arg->type_val, ctx, depth + 1u).type;
-                } else if (arg->expr_val != nullptr) {
-                  if (const auto* id = std::get_if<syntax::IdentExpr>(&arg->expr_val->node);
-                      id != nullptr) {
-                    syntax::DataType ndt;
-                    ndt.kind = syntax::BaseTypeKind::kNamed;
-                    ndt.type_name = id->name;
-                    if (!id->scope_chain.empty()) {
-                      for (const syntax::ScopeSegment& seg : id->scope_chain) {
-                        if (ndt.package_name.empty() && ndt.scope_segments.empty() &&
-                            seg.param_args.empty()) {
-                          ndt.package_name = seg.name;
-                        } else {
-                          ndt.scope_segments.push_back(syntax::ScopeSegment{.name = seg.name});
-                        }
-                      }
-                    } else {
-                      ndt.package_name = id->package_scope;
-                    }
-                    explicit_types[j] = ResolveDataTypeImpl(ndt, ctx, depth + 1u).type;
-                  }
-                }
-              } else if (arg->expr_val != nullptr) {
-                explicit_vals[j] = TryEvalConstInt(*arg->expr_val, ctx, depth + 1u);
-              }
-            }
-
-            // Phase 2: Bind overrides, defaults, and localparams in `cur_cls`'s scope.
-            const ScopedClassValParams val_guard(cur_cls->id, &val_bindings);
-            for (size_t j = 0; j < params.size(); ++j) {
-              const syntax::ParamDecl& p = params[j];
-              if (p.is_type_param) {
-                if (explicit_types[j].has_value()) {
-                  cls_ctx.type_param_bindings.insert_or_assign(p.name, *explicit_types[j]);
-                  last_own_type_params.insert_or_assign(p.name, *explicit_types[j]);
-                } else if (p.has_default_type) {
-                  ResolvedType def_t = ResolveDataTypeImpl(p.type, cls_ctx, depth + 1u).type;
-                  cls_ctx.type_param_bindings.insert_or_assign(p.name, def_t);
-                  last_own_type_params.insert_or_assign(p.name, std::move(def_t));
-                }
-              } else {
-                if (explicit_vals[j].has_value()) {
-                  val_bindings.insert_or_assign(p.name, *explicit_vals[j]);
-                } else if (p.default_value != nullptr) {
-                  if (const auto dv = TryEvalConstInt(*p.default_value, cls_ctx, depth + 1u);
-                      dv.has_value()) {
-                    val_bindings.insert_or_assign(p.name, *dv);
-                  }
-                }
-              }
-            }
-            for (const syntax::ParamDecl& lp : cur_cls->decl->local_params) {
-              if (lp.is_type_param) {
-                ResolvedType lpt = ResolveDataTypeImpl(lp.type, cls_ctx, depth + 1u).type;
-                cls_ctx.type_param_bindings.insert_or_assign(lp.name, lpt);
-                last_own_type_params.insert_or_assign(lp.name, std::move(lpt));
-              } else if (lp.default_value != nullptr) {
-                if (const auto lv = TryEvalConstInt(*lp.default_value, cls_ctx, depth + 1u);
-                    lv.has_value()) {
-                  val_bindings.insert_or_assign(lp.name, *lv);
-                }
-              }
-            }
-            if (si + 1u < segs.size()) {
-              for (const syntax::TypedefDecl& td : cur_cls->decl->typedefs) {
-                FullTypeInfo tdi = ResolveDataTypeImpl(td.type, cls_ctx, depth + 1u);
-                cls_ctx.type_param_bindings.insert_or_assign(td.name, std::move(tdi.type));
-              }
-            }
-          }
-        }
-
-        if (chain_ok && cur_cls != nullptr) {
-          const ScopedClassValParams val_guard(cur_cls->id, &val_bindings);
-          if (const auto tpit = last_own_type_params.find(dt.type_name);
-              tpit != last_own_type_params.end()) {
-            rt = tpit->second;
-            if (dt.net_kind != syntax::NetKind::kNone) {
-              rt.net_kind = dt.net_kind;
-              rt.drive_strength = dt.drive_strength;
-              rt.charge_strength = dt.charge_strength;
-            }
-            break;
-          }
-          const ClassMemberResult mem =
-              index_.FindMember(cur_cls->id, dt.type_name, /*include_inherited=*/true);
-          if (mem.kind == ClassMemberResult::Kind::kTypedef && mem.typedef_sym != nullptr &&
-              mem.typedef_sym->decl != nullptr) {
-            FullTypeInfo inner =
-                ResolveDataTypeImpl(mem.typedef_sym->decl->type, cls_ctx, depth + 1u);
-            for (const syntax::RangeDim& ud : mem.typedef_sym->decl->unpacked_dims) {
-              inner.unpacked_dims.push_back(ResolveUnpackedDim(ud, cls_ctx));
-            }
-            if (dt.net_kind != syntax::NetKind::kNone) {
-              inner.type.net_kind = dt.net_kind;
-            }
-            if (inner.type.type_name.empty() ||
-                mem.typedef_sym->decl->type.kind == syntax::BaseTypeKind::kStructPacked ||
-                mem.typedef_sym->decl->type.kind == syntax::BaseTypeKind::kUnionPacked ||
-                mem.typedef_sym->decl->type.kind == syntax::BaseTypeKind::kUnionTagged ||
-                mem.typedef_sym->decl->type.kind == syntax::BaseTypeKind::kEnum) {
-              inner.type.type_name = mem.typedef_sym->name;
-              inner.ast_type = &mem.typedef_sym->decl->type;
-            }
-            rt = std::move(inner.type);
-            info.unpacked_dims = std::move(inner.unpacked_dims);
-            info.class_sym = inner.class_sym;
-            info.ast_type = inner.ast_type;
-            break;
-          }
-          if (mem.kind == ClassMemberResult::Kind::kNestedClass && mem.nested_class != nullptr) {
-            rt.kind = syntax::BaseTypeKind::kNamed;
-            rt.width = 64;
-            rt.is_packed = false;
-            rt.four_state = false;
-            rt.type_name = EffectiveClassTypeName(*mem.nested_class, dt.class_param_args);
-            info.class_sym = mem.nested_class;
-            break;
-          }
-        }
-        rt.width = 64;
-        rt.is_packed = false;
-        rt.four_state = false;
-        rt.type_name = FormatDataType(dt);
+        FullTypeInfo scoped = ResolveClassScopedChainImpl(
+            dt.package_name, dt.scope_segments, dt.type_name, dt.class_param_args, dt.net_kind,
+            dt.drive_strength, dt.charge_strength, FormatDataType(dt), ctx, depth);
+        rt = std::move(scoped.type);
+        info.unpacked_dims = std::move(scoped.unpacked_dims);
+        info.class_sym = scoped.class_sym;
+        info.ast_type = scoped.ast_type;
         break;
       }
 

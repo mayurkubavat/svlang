@@ -297,6 +297,7 @@ bool ParseMacroCallArgs(std::string_view text, size_t& pos, std::vector<std::str
   int bracket_depth = 0;
   std::string cur;
   bool in_str = false;
+  bool in_triple_str = false;
   bool in_macro_str = false;
   while (p < text.size() && paren_depth > 0) {
     const char ch = text[p++];
@@ -314,6 +315,17 @@ bool ParseMacroCallArgs(std::string_view text, size_t& pos, std::vector<std::str
       } else if (ch == '`' && p < text.size() && text[p] == '"') {
         cur.push_back(text[p++]);
         in_macro_str = false;
+      }
+      continue;
+    }
+    if (in_triple_str) {
+      cur.push_back(ch);
+      if (ch == '\\' && p < text.size()) {
+        cur.push_back(text[p++]);
+      } else if (ch == '"' && p + 1 < text.size() && text[p] == '"' && text[p + 1] == '"') {
+        cur.push_back(text[p++]);
+        cur.push_back(text[p++]);
+        in_triple_str = false;
       }
       continue;
     }
@@ -346,6 +358,11 @@ bool ParseMacroCallArgs(std::string_view text, size_t& pos, std::vector<std::str
     if (ch == '`' && p < text.size() && text[p] == '"') {
       in_macro_str = true;
       cur.push_back(ch);
+      cur.push_back(text[p++]);
+    } else if (ch == '"' && p + 1 < text.size() && text[p] == '"' && text[p + 1] == '"') {
+      in_triple_str = true;
+      cur.push_back(ch);
+      cur.push_back(text[p++]);
       cur.push_back(text[p++]);
     } else if (ch == '"') {
       in_str = true;
@@ -628,7 +645,7 @@ Status Preprocessor::ParseTimescale(std::string_view text, size_t& pos, SourceLo
 
 Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
                                                   const std::vector<std::string>& args,
-                                                  SourceLoc call_loc) const {
+                                                  SourceLoc call_loc) {
   if (!compiled.def.function_like && !compiled.has_backtick) {
     return compiled.def.body;
   }
@@ -638,6 +655,7 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
     const PreprocessOptions& options;
     const std::vector<std::string>& outer_active;
     SourceLoc call_loc;
+    uint64_t& expansion_count;
     std::vector<std::string_view> local_active;
 
     struct ActiveGuard {
@@ -691,11 +709,18 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
             Error::Make(ErrorCode::kCompile,
                         sv::Format("macro expansion depth exceeded for '`{}'", mname), call_loc));
       }
-      if (target.self_referencing && IsActiveMacro(mname)) {
+      if (options.max_macro_expansions > 0 && expansion_count >= options.max_macro_expansions) {
         return std::unexpected(
             Error::Make(ErrorCode::kCompile,
-                        sv::Format("recursive macro expansion detected for '`{}'", mname),
+                        sv::Format("macro expansion limit ({}) exceeded at '`{}'",
+                                   options.max_macro_expansions, mname),
                         call_loc));
+      }
+      ++expansion_count;
+      if (target.self_referencing && IsActiveMacro(mname)) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kCompile, sv::Format("recursive macro expansion detected for '`{}'", mname),
+            call_loc));
       }
       ActiveGuard guard(local_active, target.self_referencing, mname);
       auto sub = Substitute(target, sub_args, depth + 1);
@@ -712,6 +737,22 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
       while (p < text.size()) {
         SV_RETURN_IF_ERROR(CheckSize(out.size(), owner_name));
         if (in_arg_str) {
+          if (text[p] == '`' && p + 3 < text.size() && text[p + 1] == '\\' && text[p + 2] == '`' &&
+              text[p + 3] == '"') {
+            out.append("\\\"");
+            p += 4;
+            continue;
+          }
+          if (text[p] == '`' && p + 2 < text.size() && text[p + 1] == '\\' && text[p + 2] == '"') {
+            out.append("\\\"");
+            p += 3;
+            continue;
+          }
+          if (text[p] == '`' && p + 1 < text.size() && text[p + 1] == '"') {
+            out.append("\\\"");
+            p += 2;
+            continue;
+          }
           if (text[p] == '\\' && p + 1 < text.size()) {
             out.push_back(text[p]);
             out.push_back(text[p + 1]);
@@ -732,7 +773,18 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
           p += 3;
           while (p < text.size()) {
             SV_RETURN_IF_ERROR(CheckSize(out.size(), owner_name));
-            if (text[p] == '\\' && p + 1 < text.size()) {
+            if (text[p] == '`' && p + 3 < text.size() && text[p + 1] == '\\' &&
+                text[p + 2] == '`' && text[p + 3] == '"') {
+              out.append("\\\"");
+              p += 4;
+            } else if (text[p] == '`' && p + 2 < text.size() && text[p + 1] == '\\' &&
+                       text[p + 2] == '"') {
+              out.append("\\\"");
+              p += 3;
+            } else if (text[p] == '`' && p + 1 < text.size() && text[p + 1] == '"') {
+              out.append("\\\"");
+              p += 2;
+            } else if (text[p] == '\\' && p + 1 < text.size()) {
               out.push_back(text[p]);
               out.push_back(text[p + 1]);
               p += 2;
@@ -756,8 +808,8 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
           ++p;
           continue;
         }
-        if (text[p] == '`' && p + 3 < text.size() && text[p + 1] == '\\' &&
-            text[p + 2] == '`' && text[p + 3] == '"') {
+        if (text[p] == '`' && p + 3 < text.size() && text[p + 1] == '\\' && text[p + 2] == '`' &&
+            text[p + 3] == '"') {
           out.append("\\\"");
           p += 4;
           continue;
@@ -791,8 +843,7 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
           if (const auto mit = macros.find(mname); mit != macros.end()) {
             const CompiledMacro& target = *mit->second;
             if (!target.def.function_like) {
-              SV_RETURN_IF_ERROR(
-                  ExpandNestedInMacroStr(target, mname, {}, out, owner_name, depth));
+              SV_RETURN_IF_ERROR(ExpandNestedInMacroStr(target, mname, {}, out, owner_name, depth));
               p = mpos;
               continue;
             }
@@ -848,27 +899,17 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
         return std::nullopt;
       };
       auto apply_bindings = [&](std::string_view raw) -> Result<std::string> {
-        if (binding_count == 0) {
+        if (binding_count == 0 && raw.find("``") == std::string_view::npos) {
           SV_RETURN_IF_ERROR(CheckSize(raw.size(), def.name));
           return std::string(raw);
         }
+        // `apply_bindings` is only called for nested macro call arguments inside `` `" ... `" ``,
+        // where plain `"` does not suppress parameter substitution and `\<non-backtick>` escapes
+        // (such as `\n`, `\t`, `\\`) must be preserved intact before identifier lookup.
         std::string res;
         res.reserve(raw.size());
-        bool in_s = false;
-        bool in_ms = false;
         size_t k = 0;
         while (k < raw.size()) {
-          if (in_s) {
-            const char ch = raw[k++];
-            res.push_back(ch);
-            if (ch == '\\' && k < raw.size()) {
-              res.push_back(raw[k++]);
-            } else if (ch == '"') {
-              in_s = false;
-            }
-            SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
-            continue;
-          }
           if (raw[k] == '`' && k + 3 < raw.size() && raw[k + 1] == '\\' && raw[k + 2] == '`' &&
               raw[k + 3] == '"') {
             res.append(raw.substr(k, 4));
@@ -887,22 +928,15 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
             continue;
           }
           if (raw[k] == '`' && k + 1 < raw.size() && raw[k + 1] == '"') {
-            in_ms = !in_ms;
             res.append("`\"");
             k += 2;
             SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
             continue;
           }
-          if (in_ms && raw[k] == '\\' && k + 1 < raw.size() && raw[k + 1] != '`') {
+          if (raw[k] == '\\' && k + 1 < raw.size() && raw[k + 1] != '`') {
             res.push_back(raw[k]);
             res.push_back(raw[k + 1]);
             k += 2;
-            SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
-            continue;
-          }
-          if (raw[k] == '"' && !in_ms) {
-            in_s = true;
-            res.push_back(raw[k++]);
             SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
             continue;
           }
@@ -923,6 +957,7 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
           res.push_back(raw[k++]);
           SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
         }
+        SV_RETURN_IF_ERROR(CheckSize(res.size(), def.name));
         return res;
       };
 
@@ -964,6 +999,40 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
       bool in_plain_str = false;
       bool in_macro_str = false;
       const std::string_view body = def.body;
+      auto try_expand_nested_at = [&](size_t& pos) -> Result<bool> {
+        size_t mpos = pos + 1;
+        while (mpos < body.size() && IsIdentCont(body[mpos])) {
+          ++mpos;
+        }
+        const std::string_view mname = body.substr(pos + 1, mpos - (pos + 1));
+        if (const auto mit = macros.find(mname); mit != macros.end()) {
+          const CompiledMacro& target = *mit->second;
+          if (!target.def.function_like) {
+            SV_RETURN_IF_ERROR(ExpandNestedInMacroStr(target, mname, {}, out, def.name, depth));
+            pos = mpos;
+            return true;
+          }
+          size_t after_args = mpos;
+          std::vector<std::string> sub_args;
+          if (ParseMacroCallArgs(body, after_args, sub_args, target.def.params.empty())) {
+            size_t total_arg_bytes = 0;
+            for (std::string& sa : sub_args) {
+              auto bound_arg = apply_bindings(sa);
+              if (!bound_arg.has_value()) {
+                return std::unexpected(bound_arg.error());
+              }
+              sa = std::move(*bound_arg);
+              total_arg_bytes += sa.size();
+              SV_RETURN_IF_ERROR(CheckSize(total_arg_bytes, def.name));
+            }
+            SV_RETURN_IF_ERROR(
+                ExpandNestedInMacroStr(target, mname, sub_args, out, def.name, depth));
+            pos = after_args;
+            return true;
+          }
+        }
+        return false;
+      };
       while (i < body.size()) {
         if (in_plain_str) {
           const char ch = body[i++];
@@ -997,37 +1066,9 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
           continue;
         }
         if (in_macro_str && body[i] == '`' && i + 1 < body.size() && IsIdentStart(body[i + 1])) {
-          size_t mpos = i + 1;
-          while (mpos < body.size() && IsIdentCont(body[mpos])) {
-            ++mpos;
-          }
-          const std::string_view mname = body.substr(i + 1, mpos - (i + 1));
-          if (const auto mit = macros.find(mname); mit != macros.end()) {
-            const CompiledMacro& target = *mit->second;
-            if (!target.def.function_like) {
-              SV_RETURN_IF_ERROR(
-                  ExpandNestedInMacroStr(target, mname, {}, out, def.name, depth));
-              i = mpos;
-              continue;
-            }
-            size_t after_args = mpos;
-            std::vector<std::string> sub_args;
-            if (ParseMacroCallArgs(body, after_args, sub_args, target.def.params.empty())) {
-              size_t total_arg_bytes = 0;
-              for (std::string& sa : sub_args) {
-                auto bound_arg = apply_bindings(sa);
-                if (!bound_arg.has_value()) {
-                  return std::unexpected(bound_arg.error());
-                }
-                sa = std::move(*bound_arg);
-                total_arg_bytes += sa.size();
-                SV_RETURN_IF_ERROR(CheckSize(total_arg_bytes, def.name));
-              }
-              SV_RETURN_IF_ERROR(
-                  ExpandNestedInMacroStr(target, mname, sub_args, out, def.name, depth));
-              i = after_args;
-              continue;
-            }
+          SV_ASSIGN_OR_RETURN(const bool expanded, try_expand_nested_at(i));
+          if (expanded) {
+            continue;
           }
         }
         if (in_macro_str && body[i] == '\\' && i + 1 < body.size() && body[i + 1] != '`') {
@@ -1035,6 +1076,61 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
           out.push_back(body[i + 1]);
           i += 2;
           SV_RETURN_IF_ERROR(CheckSize(out.size(), def.name));
+          continue;
+        }
+        if (in_macro_str && body[i] == '"' && i + 2 < body.size() && body[i + 1] == '"' &&
+            body[i + 2] == '"') {
+          out.append("\\\"\\\"\\\"");
+          i += 3;
+          SV_RETURN_IF_ERROR(CheckSize(out.size(), def.name));
+          while (i < body.size()) {
+            if (body[i] == '"' && i + 2 < body.size() && body[i + 1] == '"' && body[i + 2] == '"') {
+              out.append("\\\"\\\"\\\"");
+              i += 3;
+              SV_RETURN_IF_ERROR(CheckSize(out.size(), def.name));
+              break;
+            }
+            if (body[i] == '`' && i + 3 < body.size() && body[i + 1] == '\\' &&
+                body[i + 2] == '`' && body[i + 3] == '"') {
+              out.append("\\\"");
+              i += 4;
+            } else if (body[i] == '`' && i + 2 < body.size() && body[i + 1] == '\\' &&
+                       body[i + 2] == '"') {
+              out.append("\\\"");
+              i += 3;
+            } else if (body[i] == '`' && i + 1 < body.size() && body[i + 1] == '`') {
+              i += 2;
+            } else if (body[i] == '`' && i + 1 < body.size() && body[i + 1] == '"') {
+              out.append("\\\"");
+              i += 2;
+            } else if (body[i] == '`' && i + 1 < body.size() && IsIdentStart(body[i + 1])) {
+              SV_ASSIGN_OR_RETURN(const bool expanded, try_expand_nested_at(i));
+              if (!expanded) {
+                out.push_back(body[i++]);
+              }
+            } else if (body[i] == '\\' && i + 1 < body.size() && body[i + 1] != '`') {
+              out.push_back(body[i]);
+              out.push_back(body[i + 1]);
+              i += 2;
+            } else if (body[i] == '"') {
+              out.append("\\\"");
+              ++i;
+            } else if (IsIdentStart(body[i])) {
+              const size_t start = i;
+              while (i < body.size() && IsIdentCont(body[i])) {
+                ++i;
+              }
+              const std::string_view word = body.substr(start, i - start);
+              if (const auto bound = find_binding(word); bound.has_value()) {
+                SV_RETURN_IF_ERROR(AppendInMacroStr(*bound, out, def.name, depth));
+              } else {
+                out.append(word);
+              }
+            } else {
+              out.push_back(body[i++]);
+            }
+            SV_RETURN_IF_ERROR(CheckSize(out.size(), def.name));
+          }
           continue;
         }
         if (in_macro_str && body[i] == '"') {
@@ -1069,6 +1165,7 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
         out.push_back(body[i++]);
         SV_RETURN_IF_ERROR(CheckSize(out.size(), def.name));
       }
+      SV_RETURN_IF_ERROR(CheckSize(out.size(), def.name));
       return out;
     }
   };
@@ -1078,6 +1175,7 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
       .options = options_,
       .outer_active = active_macros_,
       .call_loc = call_loc,
+      .expansion_count = macro_expansion_count_,
       .local_active = {},
   };
   if (compiled.self_referencing) {

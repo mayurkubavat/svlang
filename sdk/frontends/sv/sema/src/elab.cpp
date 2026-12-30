@@ -2598,11 +2598,8 @@ class Elaborator {
                       }
                     }
                     if (cp.is_type_param) {
-                      DataType named_dt;
-                      named_dt.kind = BaseTypeKind::kNamed;
-                      named_dt.type_name = id_type_name;
-                      named_dt.package_name = pkg_scope;
-                      SV_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(named_dt, env));
+                      SV_ASSIGN_OR_RETURN(ResolvedType rt,
+                                          ResolveIdentTypeInElab(*ov_id, ov_expr->loc, env));
                       child_type_overrides.insert_or_assign(target_name, rt);
                       child_preview_env.Typedefs().insert_or_assign(target_name, std::move(rt));
                       return OkStatus();
@@ -2860,22 +2857,8 @@ class Elaborator {
           SV_ASSIGN_OR_RETURN(pre_eval_types[j], ResolveType(*arg->type_val, env));
         } else if (arg->expr_val != nullptr) {
           if (const auto* id = std::get_if<IdentExpr>(&arg->expr_val->node); id != nullptr) {
-            DataType named_dt;
-            named_dt.kind = BaseTypeKind::kNamed;
-            named_dt.type_name = id->name;
-            if (!id->scope_chain.empty()) {
-              for (const ScopeSegment& seg : id->scope_chain) {
-                if (named_dt.package_name.empty() && named_dt.scope_segments.empty() &&
-                    seg.param_args.empty()) {
-                  named_dt.package_name = seg.name;
-                } else {
-                  named_dt.scope_segments.push_back(ScopeSegment{.name = seg.name});
-                }
-              }
-            } else {
-              named_dt.package_name = id->package_scope;
-            }
-            SV_ASSIGN_OR_RETURN(pre_eval_types[j], ResolveType(named_dt, env));
+            SV_ASSIGN_OR_RETURN(pre_eval_types[j],
+                                ResolveIdentTypeInElab(*id, arg->expr_val->loc, env));
           } else {
             return false;
           }
@@ -2903,8 +2886,7 @@ class Elaborator {
       out_cls_env.parent = &env;
     }
     std::string owner_pkg_name;
-    if (const auto pnit = all_class_pkg_names_.find(cls_decl);
-        pnit != all_class_pkg_names_.end()) {
+    if (const auto pnit = all_class_pkg_names_.find(cls_decl); pnit != all_class_pkg_names_.end()) {
       owner_pkg_name = pnit->second;
     }
     struct ScopedOwnerPkg {
@@ -2954,10 +2936,9 @@ class Elaborator {
           return detail::EvalElabAssignPattern(*pat, has_explicit_type ? &prt : nullptr, eval_env,
                                                pkg_envs_, expr.loc);
         }
-        const std::optional<uint32_t> ctx_w =
-            (has_explicit_type && prt.is_packed && prt.width > 0u)
-                ? std::optional<uint32_t>{prt.width}
-                : std::nullopt;
+        const std::optional<uint32_t> ctx_w = (has_explicit_type && prt.is_packed && prt.width > 0u)
+                                                  ? std::optional<uint32_t>{prt.width}
+                                                  : std::nullopt;
         return detail::EvalElabConst(expr, eval_env, pkg_envs_, ctx_w, std::nullopt);
       }();
       if (!cv.has_value()) {
@@ -3103,11 +3084,71 @@ class Elaborator {
     return false;
   }
 
+  Result<ResolvedType> ResolveIdentTypeInElab(const IdentExpr& id, SourceLoc loc,
+                                              const ScopeEnv& env) {
+    DataType named_dt;
+    named_dt.kind = BaseTypeKind::kNamed;
+    named_dt.type_name = id.name;
+    named_dt.loc = loc;
+    if (id.scope_chain.empty()) {
+      named_dt.package_name = id.package_scope;
+      return ResolveType(named_dt, env);
+    }
+    // `id.scope_chain` is the full authoritative chain (`id.package_scope` duplicates
+    // `scope_chain[0].name` when `scope_chain.size() == 1` and unparameterized).
+    std::string_view raw_pkg;
+    std::span<const ScopeSegment> raw_segs = id.scope_chain;
+    auto is_pkg_seg = [&](std::string_view name) {
+      return pkg_envs_.contains(std::string(name)) || IsKnownPackageName(name) || name == "$unit";
+    };
+    if (raw_segs.size() == 1u && raw_segs[0].param_args.empty() && is_pkg_seg(raw_segs[0].name)) {
+      named_dt.package_name = raw_segs[0].name;
+      return ResolveType(named_dt, env);
+    }
+    if (raw_segs[0].param_args.empty() && is_pkg_seg(raw_segs[0].name)) {
+      raw_pkg = raw_segs[0].name;
+      raw_segs = raw_segs.subspan(1u);
+    }
+    std::string pkg_qual;
+    std::string cur_qual;
+    std::vector<ScopeEnv> seg_envs;
+    ResolvedType scoped_rt;
+    SV_ASSIGN_OR_RETURN(const bool found_scoped,
+                        ResolveClassScopedChainInElab(named_dt, raw_pkg, raw_segs, env, scoped_rt,
+                                                      &pkg_qual, &cur_qual, &seg_envs));
+    if (found_scoped) {
+      return scoped_rt;
+    }
+    ResolvedType rt;
+    rt.kind = BaseTypeKind::kNamed;
+    rt.type_name = id.name;
+    rt.width = 64;
+    rt.four_state = false;
+    const std::string nested_name =
+        cur_qual.empty() ? std::string(id.name) : (cur_qual + "::" + std::string(id.name));
+    auto [base_key, nested_decl] = FindClassDeclInElab(nested_name, pkg_qual, &env);
+    if (nested_decl != nullptr && base_key != id.name) {
+      rt.type_name = base_key;
+    }
+    if (nested_decl != nullptr && !nested_decl->params.empty()) {
+      ScopeEnv cls_default_env;
+      std::string mangled;
+      const ScopeEnv* enc_env = !seg_envs.empty() ? &seg_envs.back() : nullptr;
+      SV_ASSIGN_OR_RETURN(const bool ok, SpecializeClassInElab(base_key, nested_decl, {}, env, loc,
+                                                               cls_default_env, mangled, enc_env));
+      if (ok) {
+        rt.type_name = std::move(mangled);
+      }
+    }
+    return rt;
+  }
+
   Result<bool> ResolveClassScopedChainInElab(const DataType& dt, std::string_view raw_pkg_name,
                                              std::span<const ScopeSegment> raw_segments,
                                              const ScopeEnv& env, ResolvedType& out_rt,
                                              std::string* out_pkg_qual = nullptr,
-                                             std::string* out_cur_qual = nullptr) {
+                                             std::string* out_cur_qual = nullptr,
+                                             std::vector<ScopeEnv>* out_seg_envs = nullptr) {
     if (resolve_type_depth_ >= 32u) {
       return false;
     }
@@ -3135,10 +3176,16 @@ class Elaborator {
       *out_pkg_qual = std::string(pkg_qual);
     }
     if (segs.empty()) {
+      if (out_seg_envs != nullptr) {
+        out_seg_envs->clear();
+      }
       return false;
     }
 
-    std::vector<ScopeEnv> seg_envs(segs.size());
+    std::vector<ScopeEnv> local_seg_envs;
+    std::vector<ScopeEnv>& seg_envs = (out_seg_envs != nullptr) ? *out_seg_envs : local_seg_envs;
+    seg_envs.clear();
+    seg_envs.resize(segs.size());
     std::string cur_qual;
     const ClassDecl* prev_cls = nullptr;
     for (size_t si = 0; si < segs.size(); ++si) {
@@ -3159,6 +3206,7 @@ class Elaborator {
         }
       }
       if (cls_decl == nullptr) {
+        seg_envs.clear();
         return false;
       }
       const ScopeEnv* enc_env = (si > 0u) ? &seg_envs[si - 1u] : nullptr;
@@ -3168,6 +3216,7 @@ class Elaborator {
                             SpecializeClassInElab(base_key, cls_decl, *segs[si].args, env, dt.loc,
                                                   seg_envs[si], mangled, enc_env));
         if (!ok) {
+          seg_envs.clear();
           return false;
         }
       } else {
@@ -3198,6 +3247,7 @@ class Elaborator {
       } pkg_guard(active_pkg_name_, owner_pkg_name);
 
       if (!resolving_class_defaults_.insert(cls_decl).second) {
+        seg_envs.clear();
         return false;
       }
       struct DefaultGuard {
@@ -3385,28 +3435,28 @@ class Elaborator {
         if (!dt.scope_segments.empty()) {
           std::string pkg_qual;
           std::string cur_qual;
+          std::vector<ScopeEnv> seg_envs;
           if (dt.class_param_args.empty()) {
             SV_ASSIGN_OR_RETURN(
                 const bool found_scoped,
                 ResolveClassScopedChainInElab(dt, dt.package_name, dt.scope_segments, env, rt,
-                                              &pkg_qual, &cur_qual));
+                                              &pkg_qual, &cur_qual, &seg_envs));
             if (found_scoped) {
               break;
             }
           } else {
             ResolvedType dummy_rt;
-            SV_ASSIGN_OR_RETURN(
-                const bool ignored,
-                ResolveClassScopedChainInElab(dt, dt.package_name, dt.scope_segments, env, dummy_rt,
-                                              &pkg_qual, &cur_qual));
+            SV_ASSIGN_OR_RETURN(const bool ignored, ResolveClassScopedChainInElab(
+                                                        dt, dt.package_name, dt.scope_segments, env,
+                                                        dummy_rt, &pkg_qual, &cur_qual, &seg_envs));
             (void)ignored;
           }
           // Not a typedef in the last scope segment: treat as nested class `cur_qual::type_name`.
           rt.width = 64;
           rt.four_state = false;
-          const std::string nested_name =
-              cur_qual.empty() ? std::string(dt.type_name)
-                               : (cur_qual + "::" + std::string(dt.type_name));
+          const std::string nested_name = cur_qual.empty()
+                                              ? std::string(dt.type_name)
+                                              : (cur_qual + "::" + std::string(dt.type_name));
           auto [base_key, cls_decl] = FindClassDeclInElab(nested_name, pkg_qual, &env);
           if (cls_decl != nullptr && base_key != dt.type_name) {
             rt.type_name = base_key;
@@ -3416,9 +3466,10 @@ class Elaborator {
           if (has_param_class) {
             ScopeEnv cls_default_env;
             std::string mangled;
+            const ScopeEnv* enc_env = !seg_envs.empty() ? &seg_envs.back() : nullptr;
             SV_ASSIGN_OR_RETURN(const bool ok,
                                 SpecializeClassInElab(base_key, cls_decl, dt.class_param_args, env,
-                                                      dt.loc, cls_default_env, mangled));
+                                                      dt.loc, cls_default_env, mangled, enc_env));
             if (ok) {
               rt.type_name = std::move(mangled);
             }
@@ -3427,14 +3478,23 @@ class Elaborator {
           }
           break;
         }
-        if (dt.class_param_args.empty() && !dt.package_name.empty() &&
-            dt.package_name != "$unit" && !pkg_envs_.contains(dt.package_name) &&
-            !IsKnownPackageName(dt.package_name)) {
-          SV_ASSIGN_OR_RETURN(
-              const bool found_scoped,
-              ResolveClassScopedChainInElab(dt, dt.package_name, {}, env, rt));
-          if (found_scoped) {
-            break;
+        std::vector<ScopeEnv> pkg_class_seg_envs;
+        if (!dt.package_name.empty() && dt.package_name != "$unit" &&
+            !pkg_envs_.contains(dt.package_name) && !IsKnownPackageName(dt.package_name)) {
+          if (dt.class_param_args.empty()) {
+            SV_ASSIGN_OR_RETURN(
+                const bool found_scoped,
+                ResolveClassScopedChainInElab(dt, dt.package_name, {}, env, rt, nullptr, nullptr,
+                                              &pkg_class_seg_envs));
+            if (found_scoped) {
+              break;
+            }
+          } else {
+            ResolvedType dummy_rt;
+            SV_ASSIGN_OR_RETURN(const bool ignored, ResolveClassScopedChainInElab(
+                                                        dt, dt.package_name, {}, env, dummy_rt,
+                                                        nullptr, nullptr, &pkg_class_seg_envs));
+            (void)ignored;
           }
         }
         const ScopeEnv* lookup = &env;
@@ -3535,9 +3595,11 @@ class Elaborator {
             if (has_param_class) {
               ScopeEnv cls_default_env;
               std::string mangled;
-              SV_ASSIGN_OR_RETURN(const bool ok,
-                                  SpecializeClassInElab(base_key, cls_decl, dt.class_param_args,
-                                                        env, dt.loc, cls_default_env, mangled));
+              const ScopeEnv* enc_env =
+                  !pkg_class_seg_envs.empty() ? &pkg_class_seg_envs.back() : nullptr;
+              SV_ASSIGN_OR_RETURN(
+                  const bool ok, SpecializeClassInElab(base_key, cls_decl, dt.class_param_args, env,
+                                                       dt.loc, cls_default_env, mangled, enc_env));
               if (ok) {
                 rt.type_name = std::move(mangled);
               }
@@ -3574,12 +3636,9 @@ class Elaborator {
                     }
                   } else if (const auto* id = std::get_if<IdentExpr>(&arg.expr_val->node);
                              id != nullptr) {
-                    DataType named_dt;
-                    named_dt.kind = BaseTypeKind::kNamed;
-                    named_dt.type_name = id->name;
-                    named_dt.package_name = id->package_scope;
                     sa.is_type = true;
-                    SV_ASSIGN_OR_RETURN(sa.type_val, ResolveType(named_dt, env));
+                    SV_ASSIGN_OR_RETURN(sa.type_val,
+                                        ResolveIdentTypeInElab(*id, arg.expr_val->loc, env));
                   }
                 }
                 spec.args.push_back(std::move(sa));

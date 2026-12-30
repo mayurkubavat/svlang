@@ -1163,13 +1163,21 @@ class SpecDiscoverer {
     return false;
   }
 
-  std::optional<ResolvedType> ResolveClassScopedChain(
-      std::string_view raw_pkg_name, std::span<const ScopeSegment> raw_segments,
-      std::string_view member_name, const SubstEnv& senv, uint32_t depth) {
-    if (depth >= 32u) {
-      return std::nullopt;
-    }
+  struct ScopedChainResult {
     std::string_view pkg_qual;
+    std::string cur_qual;
+    SubstEnv env;
+    const ClassDecl* last_cls = nullptr;
+    bool has_env = false;
+  };
+
+  ScopedChainResult WalkScopedClassChain(std::string_view raw_pkg_name,
+                                         std::span<const ScopeSegment> raw_segments,
+                                         const SubstEnv& senv, uint32_t depth) {
+    ScopedChainResult res;
+    if (depth >= 32u) {
+      return res;
+    }
     struct SegRef {
       std::string_view name;
       const std::vector<ClassParamArg>* args = nullptr;
@@ -1179,7 +1187,7 @@ class SpecDiscoverer {
     segs.reserve(raw_segments.size() + 1u);
     if (!raw_pkg_name.empty()) {
       if (IsKnownPackageName(raw_pkg_name) || raw_pkg_name == "$unit") {
-        pkg_qual = raw_pkg_name;
+        res.pkg_qual = raw_pkg_name;
       } else {
         segs.push_back(SegRef{.name = raw_pkg_name, .args = &kEmptyArgs});
       }
@@ -1189,26 +1197,35 @@ class SpecDiscoverer {
       segs.push_back(SegRef{.name = s.name, .args = &sargs});
     }
     if (segs.empty()) {
-      return std::nullopt;
+      return res;
     }
 
-    std::string cur_qual;
-    SubstEnv cur_env;
-    const ClassDecl* last_cls = nullptr;
     for (size_t si = 0; si < segs.size(); ++si) {
-      if (!cur_qual.empty()) {
-        cur_qual.append("::");
+      if (!res.cur_qual.empty()) {
+        res.cur_qual.append("::");
       }
-      cur_qual.append(segs[si].name);
-      const ClassDecl* scls = FindClassDecl(cur_qual, pkg_qual, &senv);
+      res.cur_qual.append(segs[si].name);
+      const SubstEnv* enc_ptr = res.has_env ? &res.env : nullptr;
+      const ClassDecl* scls = FindClassDecl(res.cur_qual, res.pkg_qual, &senv);
+      if (scls == nullptr && res.last_cls != nullptr) {
+        for (const ClassDecl& nested : res.last_cls->nested_classes) {
+          if (nested.name == segs[si].name) {
+            scls = &nested;
+            break;
+          }
+        }
+      }
       if (scls == nullptr) {
-        return std::nullopt;
+        if (!segs[si].args->empty()) {
+          (void)RegisterSpec(res.cur_qual, *segs[si].args, senv, res.pkg_qual, enc_ptr);
+        }
+        res.last_cls = nullptr;
+        return res;
       }
       SubstEnv next_env;
-      const SubstEnv* enc_ptr = (si > 0u) ? &cur_env : nullptr;
       if (!scls->params.empty()) {
         const std::string mangled =
-            RegisterSpec(cur_qual, *segs[si].args, senv, pkg_qual, enc_ptr);
+            RegisterSpec(res.cur_qual, *segs[si].args, senv, res.pkg_qual, enc_ptr);
         if (const auto sit = specs_.find(mangled); sit != specs_.end()) {
           next_env = BuildSubstEnv(*scls, sit->second, enc_ptr);
         } else {
@@ -1260,22 +1277,30 @@ class SpecDiscoverer {
         } lguard{resolving_defaults_, scls};
         BindClassLocalMembers(*scls, next_env, depth + 1u);
       }
-      cur_env = std::move(next_env);
-      last_cls = scls;
+      res.env = std::move(next_env);
+      res.last_cls = scls;
+      res.has_env = true;
     }
+    return res;
+  }
 
-    if (last_cls == nullptr) {
+  std::optional<ResolvedType> ResolveClassScopedChain(std::string_view raw_pkg_name,
+                                                      std::span<const ScopeSegment> raw_segments,
+                                                      std::string_view member_name,
+                                                      const SubstEnv& senv, uint32_t depth) {
+    ScopedChainResult chain = WalkScopedClassChain(raw_pkg_name, raw_segments, senv, depth);
+    if (chain.last_cls == nullptr) {
       return std::nullopt;
     }
     bool is_own_type_member = false;
-    for (const ParamDecl& p : last_cls->params) {
+    for (const ParamDecl& p : chain.last_cls->params) {
       if (p.is_type_param && p.name == member_name) {
         is_own_type_member = true;
         break;
       }
     }
     if (!is_own_type_member) {
-      for (const ParamDecl& lp : last_cls->local_params) {
+      for (const ParamDecl& lp : chain.last_cls->local_params) {
         if (lp.is_type_param && lp.name == member_name) {
           is_own_type_member = true;
           break;
@@ -1283,7 +1308,7 @@ class SpecDiscoverer {
       }
     }
     if (!is_own_type_member) {
-      for (const TypedefDecl& td : last_cls->typedefs) {
+      for (const TypedefDecl& td : chain.last_cls->typedefs) {
         if (td.name == member_name) {
           is_own_type_member = true;
           break;
@@ -1293,8 +1318,8 @@ class SpecDiscoverer {
     if (!is_own_type_member) {
       return std::nullopt;
     }
-    if (const auto tit = cur_env.type_params.find(std::string(member_name));
-        tit != cur_env.type_params.end()) {
+    if (const auto tit = chain.env.type_params.find(std::string(member_name));
+        tit != chain.env.type_params.end()) {
       return tit->second;
     }
     return std::nullopt;
@@ -1340,8 +1365,8 @@ class SpecDiscoverer {
           }
         }
         if (!IsKnownPackageName(dt.package_name) && dt.package_name != "$unit") {
-          if (auto resolved = ResolveClassScopedChain(dt.package_name, {}, dt.type_name, senv,
-                                                      depth);
+          if (auto resolved =
+                  ResolveClassScopedChain(dt.package_name, {}, dt.type_name, senv, depth);
               resolved.has_value()) {
             return finalize_named(std::move(*resolved));
           }
@@ -1469,44 +1494,8 @@ class SpecDiscoverer {
 
     if (dt.kind == BaseTypeKind::kNamed) {
       if (!dt.scope_segments.empty()) {
-        std::string_view pkg_qual;
-        std::string cur_qual;
-        if (!dt.package_name.empty()) {
-          if (IsKnownPackageName(dt.package_name) || dt.package_name == "$unit") {
-            pkg_qual = dt.package_name;
-          } else {
-            cur_qual = std::string(dt.package_name);
-            if (const ClassDecl* pcls = FindClassDecl(cur_qual, "", &senv);
-                pcls != nullptr && !pcls->params.empty()) {
-              (void)RegisterSpec(cur_qual, {}, senv, "");
-            }
-          }
-        }
-        for (const ScopeSegment& seg : dt.scope_segments) {
-          if (!cur_qual.empty()) {
-            cur_qual.append("::");
-          }
-          cur_qual.append(seg.name);
-          if (!seg.param_args.empty()) {
-            (void)RegisterSpec(cur_qual, seg.param_args, senv, pkg_qual);
-          } else if (const ClassDecl* scls = FindClassDecl(cur_qual, pkg_qual, &senv);
-                     scls != nullptr && !scls->params.empty()) {
-            (void)RegisterSpec(cur_qual, {}, senv, pkg_qual);
-          }
-        }
-        const std::string nested_name = cur_qual + "::" + std::string(dt.type_name);
-        if (!dt.class_param_args.empty()) {
-          rt.type_name = RegisterSpec(nested_name, dt.class_param_args, senv, pkg_qual);
-        } else {
-          auto [base_key, cls] = FindClassDeclWithKey(nested_name, pkg_qual, &senv);
-          if (cls != nullptr) {
-            if (!cls->params.empty()) {
-              rt.type_name = RegisterSpec(nested_name, {}, senv, pkg_qual);
-            } else if (base_key != dt.type_name) {
-              rt.type_name = std::move(base_key);
-            }
-          }
-        }
+        rt.type_name = ResolveScopedNestedClassHandle(
+            dt.package_name, dt.scope_segments, dt.type_name, dt.class_param_args, senv, depth);
       } else if (!dt.class_param_args.empty()) {
         rt.type_name = RegisterSpec(dt.type_name, dt.class_param_args, senv, dt.package_name);
       } else if (!dt.package_name.empty() || !senv.type_params.contains(dt.type_name)) {
@@ -1524,6 +1513,70 @@ class SpecDiscoverer {
       rt.type_name = FormatVirtualInterfaceTypeName(dt.type_name, dt.class_param_args, modules_,
                                                     eval_env, pkg_envs_);
     }
+    return rt;
+  }
+
+  std::string ResolveScopedNestedClassHandle(std::string_view raw_pkg_name,
+                                             std::span<const ScopeSegment> raw_segments,
+                                             std::string_view member_name,
+                                             const std::vector<ClassParamArg>& member_args,
+                                             const SubstEnv& senv, uint32_t depth = 0u) {
+    ScopedChainResult chain = WalkScopedClassChain(raw_pkg_name, raw_segments, senv, depth);
+    const std::string nested_name = chain.cur_qual.empty()
+                                        ? std::string(member_name)
+                                        : (chain.cur_qual + "::" + std::string(member_name));
+    const SubstEnv* enc_ptr = chain.has_env ? &chain.env : nullptr;
+    if (!member_args.empty()) {
+      return RegisterSpec(nested_name, member_args, senv, chain.pkg_qual, enc_ptr);
+    }
+    auto [base_key, cls] = FindClassDeclWithKey(nested_name, chain.pkg_qual, &senv);
+    if (cls != nullptr) {
+      if (!cls->params.empty()) {
+        return RegisterSpec(nested_name, {}, senv, chain.pkg_qual, enc_ptr);
+      }
+      if (base_key != member_name) {
+        return std::move(base_key);
+      }
+    }
+    return std::string(member_name);
+  }
+
+  ResolvedType ResolveIdentType(const IdentExpr& id, const SubstEnv& senv, uint32_t depth = 0) {
+    if (id.scope_chain.empty()) {
+      DataType ndt;
+      ndt.kind = BaseTypeKind::kNamed;
+      ndt.type_name = id.name;
+      ndt.package_name = id.package_scope;
+      return ResolveSimpleType(ndt, senv, depth);
+    }
+    std::string_view raw_pkg;
+    std::span<const ScopeSegment> raw_segs = id.scope_chain;
+    auto is_pkg_seg = [&](std::string_view name) {
+      return IsKnownPackageName(name) || name == "$unit";
+    };
+    if (raw_segs.size() == 1u && raw_segs[0].param_args.empty() && is_pkg_seg(raw_segs[0].name)) {
+      DataType ndt;
+      ndt.kind = BaseTypeKind::kNamed;
+      ndt.type_name = id.name;
+      ndt.package_name = raw_segs[0].name;
+      return ResolveSimpleType(ndt, senv, depth);
+    }
+    if (raw_segs[0].param_args.empty() && is_pkg_seg(raw_segs[0].name)) {
+      raw_pkg = raw_segs[0].name;
+      raw_segs = raw_segs.subspan(1u);
+    }
+    if (auto resolved = ResolveClassScopedChain(raw_pkg, raw_segs, id.name, senv, depth);
+        resolved.has_value()) {
+      return std::move(*resolved);
+    }
+    static const std::vector<ClassParamArg> kEmptyArgs;
+    ResolvedType rt;
+    rt.kind = BaseTypeKind::kNamed;
+    rt.width = 64;
+    rt.is_packed = false;
+    rt.four_state = false;
+    rt.type_name =
+        ResolveScopedNestedClassHandle(raw_pkg, raw_segs, id.name, kEmptyArgs, senv, depth);
     return rt;
   }
 
@@ -1585,22 +1638,7 @@ class SpecDiscoverer {
           pre_eval_types[j] = ResolveSimpleType(*arg->type_val, senv);
         } else if (arg->expr_val != nullptr) {
           if (const auto* id = std::get_if<IdentExpr>(&arg->expr_val->node); id != nullptr) {
-            DataType ndt;
-            ndt.kind = BaseTypeKind::kNamed;
-            ndt.type_name = id->name;
-            if (!id->scope_chain.empty()) {
-              for (const ScopeSegment& seg : id->scope_chain) {
-                if (ndt.package_name.empty() && ndt.scope_segments.empty() &&
-                    seg.param_args.empty()) {
-                  ndt.package_name = seg.name;
-                } else {
-                  ndt.scope_segments.push_back(ScopeSegment{.name = seg.name});
-                }
-              }
-            } else {
-              ndt.package_name = id->package_scope;
-            }
-            pre_eval_types[j] = ResolveSimpleType(ndt, senv);
+            pre_eval_types[j] = ResolveIdentType(*id, senv);
           } else {
             return base_name;
           }
@@ -1877,52 +1915,17 @@ class SpecDiscoverer {
   void ScanDataType(const DataType& dt, const SubstEnv& senv) {
     if (dt.kind == BaseTypeKind::kNamed) {
       if (!dt.scope_segments.empty()) {
-        std::string_view pkg_qual;
-        std::string cur_qual;
-        SubstEnv enc_env;
-        bool has_enc_env = false;
-        if (!dt.package_name.empty()) {
-          if (IsKnownPackageName(dt.package_name) || dt.package_name == "$unit") {
-            pkg_qual = dt.package_name;
-          } else {
-            cur_qual = std::string(dt.package_name);
-            if (const ClassDecl* pcls = FindClassDecl(cur_qual, "", &senv); pcls != nullptr) {
-              if (!pcls->params.empty()) {
-                const std::string mangled = RegisterSpec(cur_qual, {}, senv, "");
-                if (const auto sit = specs_.find(mangled); sit != specs_.end()) {
-                  enc_env = BuildSubstEnv(*pcls, sit->second);
-                  has_enc_env = true;
-                }
-              }
-            }
-          }
-        }
-        for (const ScopeSegment& seg : dt.scope_segments) {
-          if (!cur_qual.empty()) {
-            cur_qual.append("::");
-          }
-          cur_qual.append(seg.name);
-          const SubstEnv* enc_ptr = has_enc_env ? &enc_env : nullptr;
-          if (const ClassDecl* scls = FindClassDecl(cur_qual, pkg_qual, &senv); scls != nullptr) {
-            if (!seg.param_args.empty() || !scls->params.empty()) {
-              const std::string mangled =
-                  RegisterSpec(cur_qual, seg.param_args, senv, pkg_qual, enc_ptr);
-              if (const auto sit = specs_.find(mangled); sit != specs_.end()) {
-                enc_env = BuildSubstEnv(*scls, sit->second, enc_ptr);
-                has_enc_env = true;
-              }
-            }
-          } else if (!seg.param_args.empty()) {
-            (void)RegisterSpec(cur_qual, seg.param_args, senv, pkg_qual, enc_ptr);
-          }
-        }
-        const std::string nested_name = cur_qual + "::" + std::string(dt.type_name);
-        const SubstEnv* enc_ptr = has_enc_env ? &enc_env : nullptr;
+        ScopedChainResult chain =
+            WalkScopedClassChain(dt.package_name, dt.scope_segments, senv, 0u);
+        const std::string nested_name = chain.cur_qual.empty()
+                                            ? std::string(dt.type_name)
+                                            : (chain.cur_qual + "::" + std::string(dt.type_name));
+        const SubstEnv* enc_ptr = chain.has_env ? &chain.env : nullptr;
         if (!dt.class_param_args.empty()) {
-          (void)RegisterSpec(nested_name, dt.class_param_args, senv, pkg_qual, enc_ptr);
-        } else if (const ClassDecl* ncls = FindClassDecl(nested_name, pkg_qual, &senv);
+          (void)RegisterSpec(nested_name, dt.class_param_args, senv, chain.pkg_qual, enc_ptr);
+        } else if (const ClassDecl* ncls = FindClassDecl(nested_name, chain.pkg_qual, &senv);
                    ncls != nullptr && !ncls->params.empty()) {
-          (void)RegisterSpec(nested_name, {}, senv, pkg_qual, enc_ptr);
+          (void)RegisterSpec(nested_name, {}, senv, chain.pkg_qual, enc_ptr);
         }
       } else if (!dt.class_param_args.empty()) {
         (void)RegisterSpec(dt.type_name, dt.class_param_args, senv, dt.package_name);
@@ -1958,6 +1961,32 @@ class SpecDiscoverer {
     }
   }
 
+  void ScanScopeChain(std::span<const ScopeSegment> scope_chain, const SubstEnv& senv) {
+    if (scope_chain.empty()) {
+      return;
+    }
+    std::string_view raw_pkg;
+    std::span<const ScopeSegment> raw_segs = scope_chain;
+    if (raw_segs[0].param_args.empty() &&
+        (IsKnownPackageName(raw_segs[0].name) || raw_segs[0].name == "$unit")) {
+      raw_pkg = raw_segs[0].name;
+      raw_segs = raw_segs.subspan(1u);
+    }
+    if (!raw_segs.empty()) {
+      (void)WalkScopedClassChain(raw_pkg, raw_segs, senv, 0u);
+    }
+    for (const ScopeSegment& seg : scope_chain) {
+      for (const ClassParamArg& a : seg.param_args) {
+        if (a.type_val != nullptr) {
+          ScanDataType(*a.type_val, senv);
+        }
+        if (a.expr_val != nullptr) {
+          ScanExpr(a.expr_val.get(), senv);
+        }
+      }
+    }
+  }
+
   void ScanExpr(const Expr* e, const SubstEnv& senv) {
     if (e == nullptr) {
       return;
@@ -1966,15 +1995,7 @@ class SpecDiscoverer {
         [&](const auto& node) {
           using T = std::decay_t<decltype(node)>;
           if constexpr (std::is_same_v<T, IdentExpr>) {
-            for (size_t si = 0; si < node.scope_chain.size(); ++si) {
-              const ScopeSegment& seg = node.scope_chain[si];
-              if (!seg.param_args.empty()) {
-                const std::string_view qual = (si > 0u)
-                                                  ? std::string_view(node.scope_chain[si - 1u].name)
-                                                  : std::string_view{};
-                (void)RegisterSpec(seg.name, seg.param_args, senv, qual);
-              }
-            }
+            ScanScopeChain(node.scope_chain, senv);
           } else if constexpr (std::is_same_v<T, MemberExpr>) {
             ScanExpr(node.base.get(), senv);
           } else if constexpr (std::is_same_v<T, IndexExpr>) {
@@ -2016,15 +2037,7 @@ class SpecDiscoverer {
             ScanExpr(node.lhs.get(), senv);
             ScanExpr(node.rhs.get(), senv);
           } else if constexpr (std::is_same_v<T, NewExpr>) {
-            for (size_t si = 0; si < node.scope_chain.size(); ++si) {
-              const ScopeSegment& seg = node.scope_chain[si];
-              if (!seg.param_args.empty()) {
-                const std::string_view qual = (si > 0u)
-                                                  ? std::string_view(node.scope_chain[si - 1u].name)
-                                                  : std::string_view{};
-                (void)RegisterSpec(seg.name, seg.param_args, senv, qual);
-              }
-            }
+            ScanScopeChain(node.scope_chain, senv);
             ScanExpr(node.array_size.get(), senv);
             for (const ExprPtr& a : node.args) {
               ScanExpr(a.get(), senv);

@@ -1338,6 +1338,294 @@ void TestPartitionCacheInvalidationOnScopeParamArgs() {
   EXPECT_TRUE(child_sig_width(*e7, "u_scope", "nested_sig") == 8u);
 }
 
+void TestNestedParamClassHandleEnclosingEnvAndLosslessScopeChain() {
+  const char* src = R"sv(
+package l3_pkg;
+  class Box #(type T = int);
+    typedef T elem_t;
+  endclass
+
+  class Wrap #(type U = logic);
+    typedef U out_t;
+  endclass
+
+  class Outer #(int A = 1);
+    class Inner #(int B = A, int C = A + B);
+      typedef logic [C-1:0] vec_t;
+      vec_t data;
+    endclass
+  endclass
+
+  class Holder #(type H = Outer#(6)::Inner);
+    H handle_field;
+  endclass
+endpackage
+
+module child_mod #(type P = logic);
+  P sig;
+endmodule
+
+module tb_l3_nested;
+  import l3_pkg::*;
+
+  // Nested parameterized class handles preserving enclosing `Outer#(4)` env:
+  // `B` defaults to `A = 4`, `C` defaults to `A + B = 8`.
+  Outer#(4)::Inner h_def;
+  // Overriding `B = 8` must still see enclosing `A = 4` -> `C = 12`.
+  Outer#(4)::Inner#(8) h_ov;
+  // Default `Holder#()` uses `Outer#(6)::Inner` -> `B = 6, C = 12` via SpecDiscoverer.
+  Holder#() h_holder;
+
+  // Parameterized class-scoped typedefs passed as type arguments (IdentExpr::scope_chain):
+  Wrap#(Box#(logic [7:0])::elem_t)::out_t s_box8;
+  Wrap#(Outer#(4)::Inner#(8)::vec_t)::out_t s_nested12;
+  Wrap#(Outer#(4)::Inner)::out_t h_wrapped;
+
+  // Module type parameter override using parameterized class-scoped typedef:
+  child_mod #(.P(Box#(logic [11:0])::elem_t)) u_child();
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "l3_nested_env.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "tb_l3_nested";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value() || elab->roots.empty()) {
+    return;
+  }
+
+  auto find_sig = [&](const sv::sema::ElaboratedInstance& inst,
+                      std::string_view name) -> const sv::sema::ElaboratedSignal* {
+    for (const auto& s : inst.Signals()) {
+      if (s.name == name) {
+        return &s;
+      }
+    }
+    return nullptr;
+  };
+
+  const sv::sema::ElaboratedInstance& top = elab->roots[0];
+  const auto* h_def = find_sig(top, "h_def");
+  const auto* h_ov = find_sig(top, "h_ov");
+  const auto* h_wrapped = find_sig(top, "h_wrapped");
+  const auto* s_box8 = find_sig(top, "s_box8");
+  const auto* s_nested12 = find_sig(top, "s_nested12");
+  EXPECT_TRUE(h_def != nullptr && h_ov != nullptr && h_wrapped != nullptr);
+  EXPECT_TRUE(s_box8 != nullptr && s_nested12 != nullptr);
+  if (h_def != nullptr) {
+    const auto sit = elab->class_specializations.find(h_def->type.type_name);
+    EXPECT_TRUE(sit != elab->class_specializations.end());
+    if (sit != elab->class_specializations.end()) {
+      EXPECT_TRUE(sit->second.args.size() == 2u);
+      if (sit->second.args.size() == 2u) {
+        EXPECT_TRUE(sit->second.args[0].value_val.ToU64() == std::optional<uint64_t>{4u});
+        EXPECT_TRUE(sit->second.args[1].value_val.ToU64() == std::optional<uint64_t>{8u});
+      }
+    }
+  }
+  if (h_ov != nullptr) {
+    const auto sit = elab->class_specializations.find(h_ov->type.type_name);
+    EXPECT_TRUE(sit != elab->class_specializations.end());
+    if (sit != elab->class_specializations.end()) {
+      EXPECT_TRUE(sit->second.args.size() == 2u);
+      if (sit->second.args.size() == 2u) {
+        EXPECT_TRUE(sit->second.args[0].value_val.ToU64() == std::optional<uint64_t>{8u});
+        EXPECT_TRUE(sit->second.args[1].value_val.ToU64() == std::optional<uint64_t>{12u});
+      }
+    }
+  }
+  if (h_wrapped != nullptr && h_def != nullptr) {
+    EXPECT_TRUE(h_wrapped->type.type_name == h_def->type.type_name);
+  }
+  if (s_box8 != nullptr) {
+    EXPECT_TRUE(s_box8->type.width == 8u);
+  }
+  if (s_nested12 != nullptr) {
+    EXPECT_TRUE(s_nested12->type.width == 12u);
+  }
+  // Verify `Holder#()` discovered `Outer::Inner#(6, 12)` via `SpecDiscoverer::ResolveSimpleType`.
+  bool found_inner_6_12 = false;
+  for (const auto& [mangled, spec] : elab->class_specializations) {
+    (void)mangled;
+    if (spec.base_class_name.ends_with("Outer::Inner") && spec.args.size() == 2u &&
+        spec.args[0].value_val.ToU64() == std::optional<uint64_t>{6u} &&
+        spec.args[1].value_val.ToU64() == std::optional<uint64_t>{12u}) {
+      found_inner_6_12 = true;
+    }
+  }
+  EXPECT_TRUE(found_inner_6_12);
+
+  // Verify `u_child.sig` resolved `Box#(logic [11:0])::elem_t` to 12 bits.
+  bool checked_child = false;
+  for (const auto& ch : top.children) {
+    if (ch.inst_name == "u_child") {
+      const auto* csig = find_sig(ch, "sig");
+      EXPECT_TRUE(csig != nullptr && csig->type.width == 12u);
+      checked_child = true;
+    }
+  }
+  EXPECT_TRUE(checked_child);
+
+  // Verify `TypeResolver` also resolves `Wrap#(Box#(logic [7:0])::elem_t)::out_t` and
+  // `Wrap#(Outer#(4)::Inner#(8)::vec_t)::out_t` losslessly through `IdentExpr::scope_chain`.
+  const sv::sema::DesignIndex idx = sv::sema::DesignIndex::Build(*cu);
+  const sv::sema::TypeResolver tr(idx);
+  const sv::sema::ModuleSymbol* top_mod = idx.FindModule("tb_l3_nested");
+  EXPECT_TRUE(top_mod != nullptr);
+  if (top_mod != nullptr) {
+    const sv::sema::ScopeContext mctx = tr.MakeModuleScope(top_mod->id);
+    for (const auto& item : top_mod->decl->items) {
+      const auto* vd = std::get_if<sv::syntax::VarDecl>(&item.node);
+      if (vd == nullptr) {
+        continue;
+      }
+      if (vd->name == "s_box8") {
+        const sv::sema::ResolvedType rt = tr.ResolveDataType(vd->type, mctx);
+        EXPECT_TRUE(rt.width == 8u);
+      } else if (vd->name == "s_nested12") {
+        const sv::sema::ResolvedType rt = tr.ResolveDataType(vd->type, mctx);
+        EXPECT_TRUE(rt.width == 12u);
+      }
+    }
+  }
+}
+
+void TestEnclosingLocalparamsMidClassAndScanExprScopeChain() {
+  const char* src = R"sv(
+package l3_mid_pkg;
+  class Box #(type T = int);
+    typedef T elem_t;
+  endclass
+
+  class Outer #(int A = 1);
+    localparam int LA = A * 2;
+    typedef logic [LA-1:0] outer_t;
+
+    class Inner #(int B = LA, type T = outer_t);
+      static function int get_b();
+        return B;
+      endfunction
+    endclass
+
+    class Mid;
+      localparam int LM = LA + 3;
+      typedef logic [LM-1:0] mid_t;
+
+      class Deep #(int K = LM, type MT = mid_t);
+        static function int get_k();
+          return K;
+        endfunction
+      endclass
+    endclass
+  endclass
+
+  class Carrier #(type U = Outer#(4)::Inner, type V = Outer#(4)::Mid::Deep);
+    U u_fld;
+    V v_fld;
+    function int run();
+      int x;
+      x = Outer#(5)::Mid::Deep#()::get_k();
+      x = x + $bits(Box#(logic [9:0])::elem_t);
+      return x;
+    endfunction
+  endclass
+
+  class ExprCaller #(type T = logic);
+    static function int probe();
+      return $bits(T);
+    endfunction
+  endclass
+endpackage
+
+module tb_l3_mid;
+  import l3_mid_pkg::*;
+  Carrier#() c_inst;
+  int r;
+  initial begin
+    r = Outer#(7)::Inner#()::get_b() + ExprCaller#(Box#(logic [13:0])::elem_t)::probe();
+  end
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "l3_mid_env.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "tb_l3_mid";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  // 1. `Outer#(4)::Inner` (from `Carrier#()` default `U`): LA=8, outer_t=logic[7:0].
+  bool found_inner_8 = false;
+  // 2. `Outer#(4)::Mid::Deep` (from `Carrier#()` default `V`): LA=8, LM=11, mid_t=logic[10:0].
+  bool found_deep_11 = false;
+  // 3. `Outer#(5)::Mid::Deep#()` (from `Carrier::run` `ScanExpr`): LA=10, LM=13, mid_t=logic[12:0].
+  bool found_deep_13 = false;
+  // 4. `Outer#(7)::Inner#()` (from `tb_l3_mid` initial `ScanExpr`): LA=14, outer_t=logic[13:0].
+  bool found_inner_14 = false;
+  // 5. `Box#(logic [13:0])` (from nested `ExprCaller#(Box#(logic [13:0])::elem_t)::probe()`).
+  bool found_box_14 = false;
+
+  for (const auto& [mangled, spec] : elab->class_specializations) {
+    (void)mangled;
+    if (spec.base_class_name.ends_with("Outer::Inner") && spec.args.size() == 2u &&
+        !spec.args[0].is_type && spec.args[1].is_type) {
+      const auto b_val = spec.args[0].value_val.ToU64();
+      const uint32_t t_w = spec.args[1].type_val.width;
+      if (b_val == std::optional<uint64_t>{8u} && t_w == 8u) {
+        found_inner_8 = true;
+      }
+      if (b_val == std::optional<uint64_t>{14u} && t_w == 14u) {
+        found_inner_14 = true;
+      }
+    }
+    if (spec.base_class_name.ends_with("Outer::Mid::Deep") && spec.args.size() == 2u &&
+        !spec.args[0].is_type && spec.args[1].is_type) {
+      const auto k_val = spec.args[0].value_val.ToU64();
+      const uint32_t mt_w = spec.args[1].type_val.width;
+      if (k_val == std::optional<uint64_t>{11u} && mt_w == 11u) {
+        found_deep_11 = true;
+      }
+      if (k_val == std::optional<uint64_t>{13u} && mt_w == 13u) {
+        found_deep_13 = true;
+      }
+    }
+    if (spec.base_class_name.ends_with("Box") && spec.args.size() == 1u && spec.args[0].is_type &&
+        spec.args[0].type_val.width == 14u) {
+      found_box_14 = true;
+    }
+  }
+  EXPECT_TRUE(found_inner_8);
+  EXPECT_TRUE(found_deep_11);
+  EXPECT_TRUE(found_deep_13);
+  EXPECT_TRUE(found_inner_14);
+  EXPECT_TRUE(found_box_14);
+}
+
 }  // namespace
 
 int main() {
@@ -1349,6 +1637,8 @@ int main() {
   TestParameterizedClassScopedTypes();
   TestSelfNestedAndMultiSegmentClassScopes();
   TestPartitionCacheInvalidationOnScopeParamArgs();
+  TestNestedParamClassHandleEnclosingEnvAndLosslessScopeChain();
+  TestEnclosingLocalparamsMidClassAndScanExprScopeChain();
   if (g_failures > 0) {
     std::fprintf(stderr, "sema_oop_type_test: %d failure(s)\n", g_failures);
     return 1;

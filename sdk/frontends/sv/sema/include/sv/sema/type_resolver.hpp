@@ -113,6 +113,14 @@ class TypeResolver {
 
   [[nodiscard]] FullTypeInfo ResolveDataTypeImpl(const syntax::DataType& dt,
                                                  const ScopeContext& ctx, uint32_t depth) const;
+  [[nodiscard]] FullTypeInfo ResolveClassScopedChainImpl(
+      std::string_view raw_pkg_name, std::span<const syntax::ScopeSegment> raw_segments,
+      std::string_view member_name, std::span<const syntax::ClassParamArg> member_param_args,
+      syntax::NetKind net_kind, syntax::DriveStrengthSpec drive_strength,
+      syntax::ChargeStrength charge_strength, std::string_view fallback_type_name,
+      const ScopeContext& ctx, uint32_t depth) const;
+  [[nodiscard]] ResolvedType ResolveIdentTypeImpl(const syntax::IdentExpr& id,
+                                                  const ScopeContext& ctx, uint32_t depth) const;
   [[nodiscard]] FullTypeInfo ResolveVarLikeType(const syntax::DataType& dt,
                                                 std::span<const syntax::RangeDim> unpacked_dims,
                                                 const ScopeContext& ctx) const;
