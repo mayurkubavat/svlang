@@ -234,6 +234,15 @@ struct AstHasher {
     MixStr(seed, dt.modport_name);
     MixStr(seed, dt.package_name);
     NotePackage(dt.package_name);
+    MixU64(seed, dt.scope_segments.size());
+    for (const ScopeSegment& seg : dt.scope_segments) {
+      MixStr(seed, seg.name);
+      NotePackage(seg.name);
+      MixU64(seed, seg.param_args.size());
+      for (const ClassParamArg& a : seg.param_args) {
+        HashClassParamArg(a);
+      }
+    }
     if (dt.kind == BaseTypeKind::kVirtualInterface || dt.kind == BaseTypeKind::kNamed) {
       NoteModule(dt.type_name);
     }
@@ -673,6 +682,57 @@ struct AstHasher {
     }
   }
 
+  void HashClassDecl(const ClassDecl& n) {
+    MixU64(seed, 0xA006ULL);
+    MixStr(seed, n.name);
+    MixStr(seed, n.base_name);
+    MixU64(seed, n.base_param_args.size());
+    for (const ClassParamArg& a : n.base_param_args) {
+      HashClassParamArg(a);
+    }
+    MixBool(seed, n.is_virtual);
+    MixBool(seed, n.is_interface_class);
+    MixU64(seed, n.params.size());
+    for (const ParamDecl& p : n.params) {
+      HashParamDecl(p);
+    }
+    MixU64(seed, n.local_params.size());
+    for (const ParamDecl& lp : n.local_params) {
+      HashParamDecl(lp);
+    }
+    MixU64(seed, n.imports.size());
+    for (const ImportDecl& imp : n.imports) {
+      MixStr(seed, imp.package_name);
+      MixStr(seed, imp.symbol_name);
+      NotePackage(imp.package_name);
+    }
+    MixU64(seed, n.typedefs.size());
+    for (const TypedefDecl& td : n.typedefs) {
+      MixStr(seed, td.name);
+      HashDataType(td.type);
+      MixU64(seed, td.unpacked_dims.size());
+      for (const RangeDim& ud : td.unpacked_dims) {
+        HashRangeDim(ud);
+      }
+    }
+    MixU64(seed, n.fields.size());
+    for (const VarDecl& f : n.fields) {
+      HashVarDecl(f);
+    }
+    MixU64(seed, n.methods.size());
+    for (const SubprogramDecl& m : n.methods) {
+      HashSubprogramDecl(m);
+    }
+    MixU64(seed, n.covergroups.size());
+    for (const CovergroupDecl& cg : n.covergroups) {
+      HashCovergroupDecl(cg);
+    }
+    MixU64(seed, n.nested_classes.size());
+    for (const ClassDecl& nested : n.nested_classes) {
+      HashClassDecl(nested);
+    }
+  }
+
   void HashModuleItem(const ModuleItem& item) {
     MixU64(seed, 0xB000ULL + static_cast<uint64_t>(item.node.index()));
     std::visit(
@@ -792,24 +852,7 @@ struct AstHasher {
               HashExpr(ov.value.get());
             }
           } else if constexpr (std::is_same_v<T, ClassDecl>) {
-            MixStr(seed, n.name);
-            MixStr(seed, n.base_name);
-            MixBool(seed, n.is_virtual);
-            MixBool(seed, n.is_interface_class);
-            for (const ImportDecl& imp : n.imports) {
-              MixStr(seed, imp.package_name);
-              MixStr(seed, imp.symbol_name);
-              NotePackage(imp.package_name);
-            }
-            for (const VarDecl& f : n.fields) {
-              HashVarDecl(f);
-            }
-            for (const SubprogramDecl& m : n.methods) {
-              HashSubprogramDecl(m);
-            }
-            for (const CovergroupDecl& cg : n.covergroups) {
-              HashCovergroupDecl(cg);
-            }
+            HashClassDecl(n);
           } else if constexpr (std::is_same_v<T, CovergroupDecl>) {
             HashCovergroupDecl(n);
           } else if constexpr (std::is_same_v<T, ConcurrentAssertDecl>) {

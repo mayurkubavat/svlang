@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -672,6 +673,959 @@ void TestDeepSpecExpansionBudgetAndNestingGuard() {
   EXPECT_TRUE(found_leaf_target);
 }
 
+void TestParameterizedClassScopedTypes() {
+  constexpr const char* kSrc = R"sv(
+package scope_pkg;
+  class C #(int W = 4);
+    typedef logic [W-1:0] vec_t;
+  endclass
+
+  class Box #(type T = int);
+    typedef T elem_t;
+  endclass
+
+  class Plain;
+    typedef logic [5:0] plain_t;
+  endclass
+endpackage
+
+class LocalC #(int W = 4);
+  typedef logic [W-1:0] vec_t;
+endclass
+
+class Inner #(int W = 8);
+  typedef logic [W-1:0] elem_t;
+endclass
+
+class Outer #(type T = int);
+  typedef T out_t;
+  T payload;
+endclass
+
+class Holder;
+  Outer#(Inner#(6)::elem_t) nested_in_class;
+endclass
+
+module top;
+  // Multi-variable decl exercises Parser::CloneDataType on scope_class_name & scope_param_args.
+  scope_pkg::C#(8)::vec_t a, b;
+  LocalC#(8)::vec_t local_v;
+  scope_pkg::Box#(logic [15:0])::elem_t pkg_elem;
+  scope_pkg::Plain::plain_t plain_v;
+  Outer#(Inner#(4)::elem_t) nested_o;
+  Outer#(Inner#(4)::elem_t)::out_t nested_out;
+
+  initial begin
+    LocalC#(12)::vec_t blk_v;
+    blk_v = '0;
+  end
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  auto parsed = sv::syntax::ParseSourceString(sm, "param_class_scope.sv", kSrc);
+  EXPECT_TRUE(parsed.has_value());
+  if (!parsed.has_value()) {
+    return;
+  }
+
+  // 1. AST & CloneDataType & FormatDataType verification on `module top` declarations.
+  EXPECT_TRUE(parsed->modules.size() == 1u);
+  if (parsed->modules.size() == 1u) {
+    const sv::syntax::VarDecl* var_a = nullptr;
+    const sv::syntax::VarDecl* var_b = nullptr;
+    const sv::syntax::VarDecl* var_local = nullptr;
+    const sv::syntax::VarDecl* var_pkg_elem = nullptr;
+    const sv::syntax::VarDecl* var_plain = nullptr;
+    const sv::syntax::VarDecl* var_nested_o = nullptr;
+    const sv::syntax::VarDecl* var_nested_out = nullptr;
+    for (const auto& item : parsed->modules[0].items) {
+      if (const auto* vd = std::get_if<sv::syntax::VarDecl>(&item.node); vd != nullptr) {
+        if (vd->name == "a")
+          var_a = vd;
+        else if (vd->name == "b")
+          var_b = vd;
+        else if (vd->name == "local_v")
+          var_local = vd;
+        else if (vd->name == "pkg_elem")
+          var_pkg_elem = vd;
+        else if (vd->name == "plain_v")
+          var_plain = vd;
+        else if (vd->name == "nested_o")
+          var_nested_o = vd;
+        else if (vd->name == "nested_out")
+          var_nested_out = vd;
+      }
+    }
+    EXPECT_TRUE(var_a != nullptr && var_b != nullptr && var_local != nullptr &&
+                var_pkg_elem != nullptr && var_plain != nullptr && var_nested_o != nullptr &&
+                var_nested_out != nullptr);
+    if (var_a != nullptr && var_b != nullptr) {
+      EXPECT_TRUE(var_a->type.package_name == "scope_pkg");
+      EXPECT_TRUE(var_a->type.scope_segments.size() == 1u);
+      EXPECT_TRUE(var_a->type.scope_segments[0].name == "C");
+      EXPECT_TRUE(var_a->type.scope_segments[0].param_args.size() == 1u);
+      EXPECT_TRUE(var_a->type.type_name == "vec_t");
+      EXPECT_TRUE(var_a->type.class_param_args.empty());
+      EXPECT_TRUE(sv::sema::FormatDataType(var_a->type) == "scope_pkg::C#(8)::vec_t");
+
+      // Multi-var clone `b` must preserve `scope_segments` and deep-cloned `param_args`.
+      EXPECT_TRUE(var_b->type.package_name == "scope_pkg");
+      EXPECT_TRUE(var_b->type.scope_segments.size() == 1u);
+      EXPECT_TRUE(var_b->type.scope_segments[0].name == "C");
+      EXPECT_TRUE(var_b->type.scope_segments[0].param_args.size() == 1u);
+      EXPECT_TRUE(var_b->type.type_name == "vec_t");
+      EXPECT_TRUE(sv::sema::FormatDataType(var_b->type) == "scope_pkg::C#(8)::vec_t");
+    }
+    if (var_local != nullptr) {
+      EXPECT_TRUE(var_local->type.package_name.empty());
+      EXPECT_TRUE(var_local->type.scope_segments.size() == 1u);
+      EXPECT_TRUE(var_local->type.scope_segments[0].name == "LocalC");
+      EXPECT_TRUE(var_local->type.scope_segments[0].param_args.size() == 1u);
+      EXPECT_TRUE(var_local->type.type_name == "vec_t");
+      EXPECT_TRUE(sv::sema::FormatDataType(var_local->type) == "LocalC#(8)::vec_t");
+    }
+    if (var_pkg_elem != nullptr) {
+      EXPECT_TRUE(var_pkg_elem->type.package_name == "scope_pkg");
+      EXPECT_TRUE(var_pkg_elem->type.scope_segments.size() == 1u);
+      EXPECT_TRUE(var_pkg_elem->type.scope_segments[0].name == "Box");
+      EXPECT_TRUE(var_pkg_elem->type.scope_segments[0].param_args.size() == 1u);
+      EXPECT_TRUE(var_pkg_elem->type.type_name == "elem_t");
+      EXPECT_TRUE(sv::sema::FormatDataType(var_pkg_elem->type) ==
+                  "scope_pkg::Box#(logic [15:0])::elem_t");
+    }
+    if (var_plain != nullptr) {
+      EXPECT_TRUE(var_plain->type.package_name == "scope_pkg");
+      EXPECT_TRUE(var_plain->type.scope_segments.size() == 1u);
+      EXPECT_TRUE(var_plain->type.scope_segments[0].name == "Plain");
+      EXPECT_TRUE(var_plain->type.scope_segments[0].param_args.empty());
+      EXPECT_TRUE(var_plain->type.type_name == "plain_t");
+      EXPECT_TRUE(sv::sema::FormatDataType(var_plain->type) == "scope_pkg::Plain::plain_t");
+    }
+    if (var_nested_o != nullptr) {
+      EXPECT_TRUE(sv::sema::FormatDataType(var_nested_o->type) == "Outer#(Inner#(4)::elem_t)");
+    }
+    if (var_nested_out != nullptr) {
+      EXPECT_TRUE(sv::sema::FormatDataType(var_nested_out->type) ==
+                  "Outer#(Inner#(4)::elem_t)::out_t");
+    }
+
+    // 2. TypeResolver verification.
+    const sv::sema::DesignIndex idx = sv::sema::DesignIndex::Build(*parsed);
+    const sv::sema::TypeResolver tr(idx);
+    const auto* top_mod = idx.FindModule("top");
+    EXPECT_TRUE(top_mod != nullptr);
+    const sv::sema::ScopeContext top_ctx =
+        top_mod != nullptr ? tr.MakeModuleScope(top_mod->id) : sv::sema::ScopeContext{};
+    if (var_a != nullptr) {
+      const auto rt = tr.ResolveDataType(var_a->type, top_ctx);
+      EXPECT_TRUE(rt.kind == sv::syntax::BaseTypeKind::kLogic && rt.width == 8u);
+    }
+    if (var_local != nullptr) {
+      const auto rt = tr.ResolveDataType(var_local->type, top_ctx);
+      EXPECT_TRUE(rt.kind == sv::syntax::BaseTypeKind::kLogic && rt.width == 8u);
+    }
+    if (var_pkg_elem != nullptr) {
+      const auto rt = tr.ResolveDataType(var_pkg_elem->type, top_ctx);
+      EXPECT_TRUE(rt.kind == sv::syntax::BaseTypeKind::kLogic && rt.width == 16u);
+    }
+    if (var_plain != nullptr) {
+      const auto rt = tr.ResolveDataType(var_plain->type, top_ctx);
+      EXPECT_TRUE(rt.kind == sv::syntax::BaseTypeKind::kLogic && rt.width == 6u);
+    }
+    if (var_nested_out != nullptr) {
+      const auto rt = tr.ResolveDataType(var_nested_out->type, top_ctx);
+      EXPECT_TRUE(rt.kind == sv::syntax::BaseTypeKind::kLogic && rt.width == 4u);
+    }
+  }
+
+  // 3. Elaborate specialization discovery + resolved signal widths/types.
+  auto elab = sv::sema::Elaborate(*parsed, {.top_module = "top", .sources = &sm});
+  EXPECT_TRUE(elab.has_value());
+  if (!elab.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(elab->roots.size() == 1u);
+  if (!elab->roots.empty()) {
+    auto find_sig = [&](std::string_view name) -> const sv::sema::ElaboratedSignal* {
+      for (const auto& s : elab->roots[0].Signals()) {
+        if (s.name == name) {
+          return &s;
+        }
+      }
+      return nullptr;
+    };
+    const auto* sa = find_sig("a");
+    const auto* sb = find_sig("b");
+    const auto* sl = find_sig("local_v");
+    const auto* spe = find_sig("pkg_elem");
+    const auto* sp = find_sig("plain_v");
+    const auto* sno = find_sig("nested_out");
+    EXPECT_TRUE(sa != nullptr && sb != nullptr && sl != nullptr && spe != nullptr &&
+                sp != nullptr && sno != nullptr);
+    if (sa != nullptr) {
+      EXPECT_TRUE(sa->type.kind == sv::syntax::BaseTypeKind::kLogic && sa->type.width == 8u);
+    }
+    if (sb != nullptr) {
+      EXPECT_TRUE(sb->type.kind == sv::syntax::BaseTypeKind::kLogic && sb->type.width == 8u);
+    }
+    if (sl != nullptr) {
+      EXPECT_TRUE(sl->type.kind == sv::syntax::BaseTypeKind::kLogic && sl->type.width == 8u);
+    }
+    if (spe != nullptr) {
+      EXPECT_TRUE(spe->type.kind == sv::syntax::BaseTypeKind::kLogic && spe->type.width == 16u);
+    }
+    if (sp != nullptr) {
+      EXPECT_TRUE(sp->type.kind == sv::syntax::BaseTypeKind::kLogic && sp->type.width == 6u);
+    }
+    if (sno != nullptr) {
+      EXPECT_TRUE(sno->type.kind == sv::syntax::BaseTypeKind::kLogic && sno->type.width == 4u);
+    }
+  }
+
+  // Verify discovered class specializations include:
+  //   C#(8), LocalC#(8), LocalC#(12) (from initial block), Box#(logic [15:0]),
+  //   Inner#(4), Outer#(logic [3:0]), Inner#(6), Outer#(logic [5:0]) (from Holder class body).
+  bool found_pkg_c8 = false;
+  bool found_local_c8 = false;
+  bool found_local_c12 = false;
+  bool found_box_16 = false;
+  bool found_inner_4 = false;
+  bool found_outer_4 = false;
+  bool found_inner_6 = false;
+  bool found_outer_6 = false;
+  for (const auto& [_, spec] : elab->class_specializations) {
+    if (spec.base_class_name == "C" && spec.args.size() == 1u && !spec.args[0].is_type &&
+        spec.args[0].value_val.ToU64().value_or(0) == 8u) {
+      found_pkg_c8 = true;
+    }
+    if (spec.base_class_name == "LocalC" && spec.args.size() == 1u && !spec.args[0].is_type) {
+      const uint64_t w = spec.args[0].value_val.ToU64().value_or(0);
+      if (w == 8u)
+        found_local_c8 = true;
+      if (w == 12u)
+        found_local_c12 = true;
+    }
+    if (spec.base_class_name == "Box" && spec.args.size() == 1u && spec.args[0].is_type &&
+        spec.args[0].type_val.kind == sv::syntax::BaseTypeKind::kLogic &&
+        spec.args[0].type_val.width == 16u) {
+      found_box_16 = true;
+    }
+    if (spec.base_class_name == "Inner" && spec.args.size() == 1u && !spec.args[0].is_type) {
+      const uint64_t w = spec.args[0].value_val.ToU64().value_or(0);
+      if (w == 4u)
+        found_inner_4 = true;
+      if (w == 6u)
+        found_inner_6 = true;
+    }
+    if (spec.base_class_name == "Outer" && spec.args.size() == 1u && spec.args[0].is_type &&
+        spec.args[0].type_val.kind == sv::syntax::BaseTypeKind::kLogic) {
+      if (spec.args[0].type_val.width == 4u)
+        found_outer_4 = true;
+      if (spec.args[0].type_val.width == 6u)
+        found_outer_6 = true;
+    }
+  }
+  EXPECT_TRUE(found_pkg_c8);
+  EXPECT_TRUE(found_local_c8);
+  EXPECT_TRUE(found_local_c12);
+  EXPECT_TRUE(found_box_16);
+  EXPECT_TRUE(found_inner_4);
+  EXPECT_TRUE(found_outer_4);
+  EXPECT_TRUE(found_inner_6);
+  EXPECT_TRUE(found_outer_6);
+}
+
+void TestSelfNestedAndMultiSegmentClassScopes() {
+  constexpr const char* kSrc = R"sv(
+class Box #(type T = int);
+  typedef T elem_t;
+  T val;
+endclass
+
+class Wrap #(type T = logic [3:0]);
+  typedef struct packed {
+    T hi;
+    T lo;
+  } pair_t;
+  T item;
+endclass
+
+class SelfHolder;
+  Box#(Box#(logic [9:0])::elem_t) box_in_cls;
+  Wrap#(Wrap#(logic [5:0])::pair_t) wrap_in_cls;
+endclass
+
+class Outer #(int A = 1);
+  typedef logic [A-1:0] outer_t;
+  class Inner #(int B = 2);
+    typedef logic [A+B-1:0] sum_t;
+    typedef logic [B-1:0] inner_t;
+    typedef outer_t copy_outer_t;
+  endclass
+endclass
+
+class MultiHolder;
+  Outer#(3)::Inner#(5)::sum_t in_cls_sum;
+endclass
+
+module top;
+  Box#(Box#(logic [7:0])::elem_t) self_box_handle;
+  Box#(Box#(logic [7:0])::elem_t)::elem_t self_box_elem;
+  Wrap#(Wrap#(logic [7:0])::pair_t)::pair_t double_wrap_pair;
+
+  Outer#(4)::Inner::sum_t ms_def_sum;
+  Outer#(4)::Inner::inner_t ms_def_inner;
+  Outer#(4)::Inner#(8)::sum_t ms_both_sum, ms_both_sum_clone;
+  Outer#(4)::Inner#(8)::inner_t ms_both_inner;
+  Outer#(4)::Inner#(8)::copy_outer_t ms_copy_outer;
+  Outer::Inner#(8)::sum_t ms_outer_def_sum;
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  auto parsed = sv::syntax::ParseSourceString(sm, "self_nested_multi_seg.sv", kSrc);
+  EXPECT_TRUE(parsed.has_value());
+  if (!parsed.has_value()) {
+    return;
+  }
+
+  // 1. AST structure, CloneDataType, FormatDataType, and TypeResolver checks.
+  EXPECT_TRUE(parsed->modules.size() == 1u);
+  if (parsed->modules.size() == 1u) {
+    auto find_var = [&](std::string_view name) -> const sv::syntax::VarDecl* {
+      for (const auto& item : parsed->modules[0].items) {
+        if (const auto* vd = std::get_if<sv::syntax::VarDecl>(&item.node);
+            vd != nullptr && vd->name == name) {
+          return vd;
+        }
+      }
+      return nullptr;
+    };
+    const auto* v_self_elem = find_var("self_box_elem");
+    const auto* v_double_wrap = find_var("double_wrap_pair");
+    const auto* v_def_sum = find_var("ms_def_sum");
+    const auto* v_def_inner = find_var("ms_def_inner");
+    const auto* v_both_sum = find_var("ms_both_sum");
+    const auto* v_both_sum_clone = find_var("ms_both_sum_clone");
+    const auto* v_both_inner = find_var("ms_both_inner");
+    const auto* v_copy_outer = find_var("ms_copy_outer");
+    const auto* v_outer_def_sum = find_var("ms_outer_def_sum");
+    EXPECT_TRUE(v_self_elem != nullptr && v_double_wrap != nullptr && v_def_sum != nullptr &&
+                v_def_inner != nullptr && v_both_sum != nullptr && v_both_sum_clone != nullptr &&
+                v_both_inner != nullptr && v_copy_outer != nullptr && v_outer_def_sum != nullptr);
+
+    if (v_def_sum != nullptr) {
+      EXPECT_TRUE(v_def_sum->type.scope_segments.size() == 2u);
+      EXPECT_TRUE(v_def_sum->type.scope_segments[0].name == "Outer");
+      EXPECT_TRUE(v_def_sum->type.scope_segments[0].param_args.size() == 1u);
+      EXPECT_TRUE(v_def_sum->type.scope_segments[1].name == "Inner");
+      EXPECT_TRUE(v_def_sum->type.scope_segments[1].param_args.empty());
+      EXPECT_TRUE(sv::sema::FormatDataType(v_def_sum->type) == "Outer#(4)::Inner::sum_t");
+    }
+    if (v_both_sum != nullptr && v_both_sum_clone != nullptr) {
+      EXPECT_TRUE(v_both_sum->type.scope_segments.size() == 2u);
+      EXPECT_TRUE(v_both_sum->type.scope_segments[0].name == "Outer");
+      EXPECT_TRUE(v_both_sum->type.scope_segments[0].param_args.size() == 1u);
+      EXPECT_TRUE(v_both_sum->type.scope_segments[1].name == "Inner");
+      EXPECT_TRUE(v_both_sum->type.scope_segments[1].param_args.size() == 1u);
+      EXPECT_TRUE(sv::sema::FormatDataType(v_both_sum->type) == "Outer#(4)::Inner#(8)::sum_t");
+      EXPECT_TRUE(sv::sema::FormatDataType(v_both_sum_clone->type) ==
+                  "Outer#(4)::Inner#(8)::sum_t");
+    }
+    if (v_outer_def_sum != nullptr) {
+      EXPECT_TRUE(sv::sema::FormatDataType(v_outer_def_sum->type) == "Outer::Inner#(8)::sum_t");
+    }
+
+    const sv::sema::DesignIndex idx = sv::sema::DesignIndex::Build(*parsed);
+    const sv::sema::TypeResolver tr(idx);
+    const auto* top_mod = idx.FindModule("top");
+    const sv::sema::ScopeContext top_ctx =
+        top_mod != nullptr ? tr.MakeModuleScope(top_mod->id) : sv::sema::ScopeContext{};
+
+    if (v_self_elem != nullptr) {
+      const auto rt = tr.ResolveDataType(v_self_elem->type, top_ctx);
+      EXPECT_TRUE(rt.kind == sv::syntax::BaseTypeKind::kLogic && rt.width == 8u);
+    }
+    if (v_double_wrap != nullptr) {
+      const auto rt = tr.ResolveDataType(v_double_wrap->type, top_ctx);
+      EXPECT_TRUE(rt.kind == sv::syntax::BaseTypeKind::kStructPacked && rt.width == 32u);
+    }
+    if (v_def_sum != nullptr) {
+      const auto rt = tr.ResolveDataType(v_def_sum->type, top_ctx);
+      EXPECT_TRUE(rt.kind == sv::syntax::BaseTypeKind::kLogic && rt.width == 6u);
+    }
+    if (v_def_inner != nullptr) {
+      const auto rt = tr.ResolveDataType(v_def_inner->type, top_ctx);
+      EXPECT_TRUE(rt.kind == sv::syntax::BaseTypeKind::kLogic && rt.width == 2u);
+    }
+    if (v_both_sum != nullptr) {
+      const auto rt = tr.ResolveDataType(v_both_sum->type, top_ctx);
+      EXPECT_TRUE(rt.kind == sv::syntax::BaseTypeKind::kLogic && rt.width == 12u);
+    }
+    if (v_both_inner != nullptr) {
+      const auto rt = tr.ResolveDataType(v_both_inner->type, top_ctx);
+      EXPECT_TRUE(rt.kind == sv::syntax::BaseTypeKind::kLogic && rt.width == 8u);
+    }
+    if (v_copy_outer != nullptr) {
+      const auto rt = tr.ResolveDataType(v_copy_outer->type, top_ctx);
+      EXPECT_TRUE(rt.kind == sv::syntax::BaseTypeKind::kLogic && rt.width == 4u);
+    }
+    if (v_outer_def_sum != nullptr) {
+      const auto rt = tr.ResolveDataType(v_outer_def_sum->type, top_ctx);
+      EXPECT_TRUE(rt.kind == sv::syntax::BaseTypeKind::kLogic && rt.width == 9u);
+    }
+  }
+
+  // 2. Elaborate resolved signal widths and specialization discovery.
+  auto elab = sv::sema::Elaborate(*parsed, {.top_module = "top", .sources = &sm});
+  EXPECT_TRUE(elab.has_value());
+  if (!elab.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(elab->roots.size() == 1u);
+  if (!elab->roots.empty()) {
+    auto find_sig = [&](std::string_view name) -> const sv::sema::ElaboratedSignal* {
+      for (const auto& s : elab->roots[0].Signals()) {
+        if (s.name == name) {
+          return &s;
+        }
+      }
+      return nullptr;
+    };
+    const auto* s_box_h = find_sig("self_box_handle");
+    const auto* s_box_e = find_sig("self_box_elem");
+    const auto* s_wrap = find_sig("double_wrap_pair");
+    const auto* s_def_sum = find_sig("ms_def_sum");
+    const auto* s_def_inner = find_sig("ms_def_inner");
+    const auto* s_both_sum = find_sig("ms_both_sum");
+    const auto* s_both_sum_clone = find_sig("ms_both_sum_clone");
+    const auto* s_both_inner = find_sig("ms_both_inner");
+    const auto* s_copy_outer = find_sig("ms_copy_outer");
+    const auto* s_outer_def_sum = find_sig("ms_outer_def_sum");
+
+    EXPECT_TRUE(s_box_h != nullptr && s_box_h->type.type_name.find("#(") != std::string::npos);
+    EXPECT_TRUE(s_box_e != nullptr && s_box_e->type.kind == sv::syntax::BaseTypeKind::kLogic &&
+                s_box_e->type.width == 8u);
+    EXPECT_TRUE(s_wrap != nullptr && s_wrap->type.kind == sv::syntax::BaseTypeKind::kStructPacked &&
+                s_wrap->type.width == 32u);
+    EXPECT_TRUE(s_def_sum != nullptr && s_def_sum->type.width == 6u);
+    EXPECT_TRUE(s_def_inner != nullptr && s_def_inner->type.width == 2u);
+    EXPECT_TRUE(s_both_sum != nullptr && s_both_sum->type.width == 12u);
+    EXPECT_TRUE(s_both_sum_clone != nullptr && s_both_sum_clone->type.width == 12u);
+    EXPECT_TRUE(s_both_inner != nullptr && s_both_inner->type.width == 8u);
+    EXPECT_TRUE(s_copy_outer != nullptr && s_copy_outer->type.width == 4u);
+    EXPECT_TRUE(s_outer_def_sum != nullptr && s_outer_def_sum->type.width == 9u);
+  }
+
+  // Verify discovered specializations from both Elaborator and SpecDiscoverer:
+  //   Box#(logic [7:0]), Box#(logic [9:0]), Wrap#(logic [7:0]), Wrap#(struct 16b),
+  //   Wrap#(logic [5:0]), Wrap#(struct 12b), Outer#(4), Outer#(3),
+  //   Outer::Inner#(2), Outer::Inner#(8), Outer::Inner#(5).
+  bool found_box_8 = false;
+  bool found_box_10 = false;
+  bool found_wrap_8 = false;
+  bool found_wrap_16 = false;
+  bool found_wrap_6 = false;
+  bool found_wrap_12 = false;
+  bool found_outer_4 = false;
+  bool found_outer_3 = false;
+  bool found_inner_2 = false;
+  bool found_inner_8 = false;
+  bool found_inner_5 = false;
+  for (const auto& [_, spec] : elab->class_specializations) {
+    if (spec.base_class_name == "Box" && spec.args.size() == 1u && spec.args[0].is_type) {
+      if (spec.args[0].type_val.width == 8u)
+        found_box_8 = true;
+      if (spec.args[0].type_val.width == 10u)
+        found_box_10 = true;
+    }
+    if (spec.base_class_name == "Wrap" && spec.args.size() == 1u && spec.args[0].is_type) {
+      if (spec.args[0].type_val.width == 8u)
+        found_wrap_8 = true;
+      if (spec.args[0].type_val.width == 16u)
+        found_wrap_16 = true;
+      if (spec.args[0].type_val.width == 6u)
+        found_wrap_6 = true;
+      if (spec.args[0].type_val.width == 12u)
+        found_wrap_12 = true;
+    }
+    if (spec.base_class_name == "Outer" && spec.args.size() == 1u && !spec.args[0].is_type) {
+      const uint64_t v = spec.args[0].value_val.ToU64().value_or(0);
+      if (v == 4u)
+        found_outer_4 = true;
+      if (v == 3u)
+        found_outer_3 = true;
+    }
+    if (spec.base_class_name == "Outer::Inner" && spec.args.size() == 1u && !spec.args[0].is_type) {
+      const uint64_t v = spec.args[0].value_val.ToU64().value_or(0);
+      if (v == 2u)
+        found_inner_2 = true;
+      if (v == 8u)
+        found_inner_8 = true;
+      if (v == 5u)
+        found_inner_5 = true;
+    }
+  }
+  EXPECT_TRUE(found_box_8);
+  EXPECT_TRUE(found_box_10);
+  EXPECT_TRUE(found_wrap_8);
+  EXPECT_TRUE(found_wrap_16);
+  EXPECT_TRUE(found_wrap_6);
+  EXPECT_TRUE(found_wrap_12);
+  EXPECT_TRUE(found_outer_4);
+  EXPECT_TRUE(found_outer_3);
+  EXPECT_TRUE(found_inner_2);
+  EXPECT_TRUE(found_inner_8);
+  EXPECT_TRUE(found_inner_5);
+}
+
+void TestPartitionCacheInvalidationOnScopeParamArgs() {
+  auto make_src = [](std::string_view scope_decl, std::string_view other_pkg_width,
+                     std::string_view c_default_w = "4", std::string_view c_typedef_msb = "W-1",
+                     std::string_view nested_typedef_msb = "A+B-1") {
+    return "package other_pkg;\n"
+           "  typedef logic [" +
+           std::string(other_pkg_width) +
+           ":0] t;\n"
+           "endpackage\n"
+           "package cls_pkg;\n"
+           "  class C #(int W = " +
+           std::string(c_default_w) +
+           ");\n"
+           "    typedef logic [" +
+           std::string(c_typedef_msb) +
+           ":0] vec_t;\n"
+           "  endclass\n"
+           "  class D #(int W = 4);\n"
+           "    typedef logic [W*2-1:0] vec_t;\n"
+           "  endclass\n"
+           "  class Box #(type T = int);\n"
+           "    typedef T elem_t;\n"
+           "  endclass\n"
+           "  class Outer #(int A = 1);\n"
+           "    class Inner #(int B = 2);\n"
+           "      typedef logic [" +
+           std::string(nested_typedef_msb) +
+           ":0] sum_t;\n"
+           "    endclass\n"
+           "  endclass\n"
+           "endpackage\n"
+           "module scope_child;\n"
+           "  " +
+           std::string(scope_decl) +
+           " sig;\n"
+           "  cls_pkg::C#()::vec_t def_sig;\n"
+           "  cls_pkg::Outer#(4)::Inner#(2)::sum_t nested_sig;\n"
+           "endmodule\n"
+           "module pkg_child;\n"
+           "  cls_pkg::Box#(other_pkg::t)::elem_t p_sig;\n"
+           "endmodule\n"
+           "module stable_child;\n"
+           "  logic [3:0] keep;\n"
+           "endmodule\n"
+           "module tb_top;\n"
+           "  scope_child u_scope();\n"
+           "  pkg_child u_pkg();\n"
+           "  stable_child u_stable();\n"
+           "endmodule\n";
+  };
+
+  sv::sema::PartitionedElabCache cache;
+  auto run = [&](const std::string& src) {
+    sv::syntax::SourceManager sm;
+    auto cu = sv::syntax::ParseSourceString(sm, "part_scope.sv", src);
+    EXPECT_TRUE(cu.has_value());
+    auto cu_ptr = std::make_shared<sv::syntax::CompilationUnit>(std::move(*cu));
+    return sv::sema::Elaborate(cu_ptr, {.top_module = "tb_top", .partition_cache = &cache});
+  };
+  auto child_sig_width = [](const sv::sema::ElaboratedDesign& d, std::string_view inst,
+                            std::string_view sig) -> uint32_t {
+    if (d.roots.empty()) {
+      return 0u;
+    }
+    for (const auto& ch : d.roots[0].children) {
+      if (ch.inst_name == inst) {
+        for (const auto& s : ch.Signals()) {
+          if (s.name == sig) {
+            return s.type.width;
+          }
+        }
+      }
+    }
+    return 0u;
+  };
+
+  // 1. Cold run: C#(8)::vec_t (8b), C#()::vec_t (4b), Outer#(4)::Inner#(2)::sum_t (6b),
+  //    and Box#(other_pkg::t)::elem_t (8b).
+  auto e1 = run(make_src("cls_pkg::C#(8)::vec_t", "7"));
+  EXPECT_TRUE(e1.has_value());
+  if (!e1.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(e1->partition_cache_hits == 0u);
+  EXPECT_TRUE(child_sig_width(*e1, "u_scope", "sig") == 8u);
+  EXPECT_TRUE(child_sig_width(*e1, "u_scope", "def_sig") == 4u);
+  EXPECT_TRUE(child_sig_width(*e1, "u_scope", "nested_sig") == 6u);
+  EXPECT_TRUE(child_sig_width(*e1, "u_pkg", "p_sig") == 8u);
+
+  // 2. Edit scope_param_args: C#(8)::vec_t -> C#(16)::vec_t. Must invalidate `u_scope` (and root)
+  //    while hitting cache for `u_pkg` and `u_stable`.
+  auto e2 = run(make_src("cls_pkg::C#(16)::vec_t", "7"));
+  EXPECT_TRUE(e2.has_value());
+  if (!e2.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(e2->partition_cache_invalidations >= 1u);
+  EXPECT_TRUE(e2->partition_cache_hits >= 2u);
+  EXPECT_TRUE(child_sig_width(*e2, "u_scope", "sig") == 16u);
+  EXPECT_TRUE(child_sig_width(*e2, "u_pkg", "p_sig") == 8u);
+
+  // 3. Edit scope class name with same arg: C#(16)::vec_t -> D#(16)::vec_t (32 bits).
+  auto e3 = run(make_src("cls_pkg::D#(16)::vec_t", "7"));
+  EXPECT_TRUE(e3.has_value());
+  if (!e3.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(e3->partition_cache_invalidations >= 1u);
+  EXPECT_TRUE(e3->partition_cache_hits >= 2u);
+  EXPECT_TRUE(child_sig_width(*e3, "u_scope", "sig") == 32u);
+
+  // 4. Edit referenced package inside scope_param_args (`other_pkg::t`: 8b -> 16b).
+  //    Must invalidate `u_pkg` while hitting cache for `u_scope` and `u_stable`.
+  auto e4 = run(make_src("cls_pkg::D#(16)::vec_t", "15"));
+  EXPECT_TRUE(e4.has_value());
+  if (!e4.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(e4->partition_cache_invalidations >= 1u);
+  EXPECT_TRUE(e4->partition_cache_hits >= 2u);
+  EXPECT_TRUE(child_sig_width(*e4, "u_scope", "sig") == 32u);
+  EXPECT_TRUE(child_sig_width(*e4, "u_pkg", "p_sig") == 16u);
+
+  // 5. Edit `cls_pkg::C`'s typedef body (`W-1` -> `W+1`) with instantiating module unchanged:
+  //    must invalidate `u_scope` (`def_sig`: 4b -> 6b) while `u_stable` stays cached.
+  auto e5 = run(make_src("cls_pkg::D#(16)::vec_t", "15", "4", "W+1", "A+B-1"));
+  EXPECT_TRUE(e5.has_value());
+  if (!e5.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(e5->partition_cache_invalidations >= 1u);
+  EXPECT_TRUE(e5->partition_cache_hits >= 1u);
+  EXPECT_TRUE(child_sig_width(*e5, "u_scope", "def_sig") == 6u);
+
+  // 6. Edit `cls_pkg::C`'s default parameter (`W = 4` -> `W = 10`) with module unchanged:
+  //    must invalidate `u_scope` (`def_sig`: 6b -> 12b) while `u_stable` stays cached.
+  auto e6 = run(make_src("cls_pkg::D#(16)::vec_t", "15", "10", "W+1", "A+B-1"));
+  EXPECT_TRUE(e6.has_value());
+  if (!e6.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(e6->partition_cache_invalidations >= 1u);
+  EXPECT_TRUE(e6->partition_cache_hits >= 1u);
+  EXPECT_TRUE(child_sig_width(*e6, "u_scope", "def_sig") == 12u);
+
+  // 7. Edit nested class typedef (`cls_pkg::Outer::Inner::sum_t`: `A+B-1` -> `A+B+1`) with
+  //    module unchanged: must invalidate `u_scope` (`nested_sig`: 6b -> 8b) while `u_stable`
+  //    stays cached.
+  auto e7 = run(make_src("cls_pkg::D#(16)::vec_t", "15", "10", "W+1", "A+B+1"));
+  EXPECT_TRUE(e7.has_value());
+  if (!e7.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(e7->partition_cache_invalidations >= 1u);
+  EXPECT_TRUE(e7->partition_cache_hits >= 1u);
+  EXPECT_TRUE(child_sig_width(*e7, "u_scope", "nested_sig") == 8u);
+}
+
+void TestNestedParamClassHandleEnclosingEnvAndLosslessScopeChain() {
+  const char* src = R"sv(
+package l3_pkg;
+  class Box #(type T = int);
+    typedef T elem_t;
+  endclass
+
+  class Wrap #(type U = logic);
+    typedef U out_t;
+  endclass
+
+  class Outer #(int A = 1);
+    class Inner #(int B = A, int C = A + B);
+      typedef logic [C-1:0] vec_t;
+      vec_t data;
+    endclass
+  endclass
+
+  class Holder #(type H = Outer#(6)::Inner);
+    H handle_field;
+  endclass
+endpackage
+
+module child_mod #(type P = logic);
+  P sig;
+endmodule
+
+module tb_l3_nested;
+  import l3_pkg::*;
+
+  // Nested parameterized class handles preserving enclosing `Outer#(4)` env:
+  // `B` defaults to `A = 4`, `C` defaults to `A + B = 8`.
+  Outer#(4)::Inner h_def;
+  // Overriding `B = 8` must still see enclosing `A = 4` -> `C = 12`.
+  Outer#(4)::Inner#(8) h_ov;
+  // Default `Holder#()` uses `Outer#(6)::Inner` -> `B = 6, C = 12` via SpecDiscoverer.
+  Holder#() h_holder;
+
+  // Parameterized class-scoped typedefs passed as type arguments (IdentExpr::scope_chain):
+  Wrap#(Box#(logic [7:0])::elem_t)::out_t s_box8;
+  Wrap#(Outer#(4)::Inner#(8)::vec_t)::out_t s_nested12;
+  Wrap#(Outer#(4)::Inner)::out_t h_wrapped;
+
+  // Module type parameter override using parameterized class-scoped typedef:
+  child_mod #(.P(Box#(logic [11:0])::elem_t)) u_child();
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "l3_nested_env.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "tb_l3_nested";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value() || elab->roots.empty()) {
+    return;
+  }
+
+  auto find_sig = [&](const sv::sema::ElaboratedInstance& inst,
+                      std::string_view name) -> const sv::sema::ElaboratedSignal* {
+    for (const auto& s : inst.Signals()) {
+      if (s.name == name) {
+        return &s;
+      }
+    }
+    return nullptr;
+  };
+
+  const sv::sema::ElaboratedInstance& top = elab->roots[0];
+  const auto* h_def = find_sig(top, "h_def");
+  const auto* h_ov = find_sig(top, "h_ov");
+  const auto* h_wrapped = find_sig(top, "h_wrapped");
+  const auto* s_box8 = find_sig(top, "s_box8");
+  const auto* s_nested12 = find_sig(top, "s_nested12");
+  EXPECT_TRUE(h_def != nullptr && h_ov != nullptr && h_wrapped != nullptr);
+  EXPECT_TRUE(s_box8 != nullptr && s_nested12 != nullptr);
+  if (h_def != nullptr) {
+    const auto sit = elab->class_specializations.find(h_def->type.type_name);
+    EXPECT_TRUE(sit != elab->class_specializations.end());
+    if (sit != elab->class_specializations.end()) {
+      EXPECT_TRUE(sit->second.args.size() == 2u);
+      if (sit->second.args.size() == 2u) {
+        EXPECT_TRUE(sit->second.args[0].value_val.ToU64() == std::optional<uint64_t>{4u});
+        EXPECT_TRUE(sit->second.args[1].value_val.ToU64() == std::optional<uint64_t>{8u});
+      }
+    }
+  }
+  if (h_ov != nullptr) {
+    const auto sit = elab->class_specializations.find(h_ov->type.type_name);
+    EXPECT_TRUE(sit != elab->class_specializations.end());
+    if (sit != elab->class_specializations.end()) {
+      EXPECT_TRUE(sit->second.args.size() == 2u);
+      if (sit->second.args.size() == 2u) {
+        EXPECT_TRUE(sit->second.args[0].value_val.ToU64() == std::optional<uint64_t>{8u});
+        EXPECT_TRUE(sit->second.args[1].value_val.ToU64() == std::optional<uint64_t>{12u});
+      }
+    }
+  }
+  if (h_wrapped != nullptr && h_def != nullptr) {
+    EXPECT_TRUE(h_wrapped->type.type_name == h_def->type.type_name);
+  }
+  if (s_box8 != nullptr) {
+    EXPECT_TRUE(s_box8->type.width == 8u);
+  }
+  if (s_nested12 != nullptr) {
+    EXPECT_TRUE(s_nested12->type.width == 12u);
+  }
+  // Verify `Holder#()` discovered `Outer::Inner#(6, 12)` via `SpecDiscoverer::ResolveSimpleType`.
+  bool found_inner_6_12 = false;
+  for (const auto& [mangled, spec] : elab->class_specializations) {
+    (void)mangled;
+    if (spec.base_class_name.ends_with("Outer::Inner") && spec.args.size() == 2u &&
+        spec.args[0].value_val.ToU64() == std::optional<uint64_t>{6u} &&
+        spec.args[1].value_val.ToU64() == std::optional<uint64_t>{12u}) {
+      found_inner_6_12 = true;
+    }
+  }
+  EXPECT_TRUE(found_inner_6_12);
+
+  // Verify `u_child.sig` resolved `Box#(logic [11:0])::elem_t` to 12 bits.
+  bool checked_child = false;
+  for (const auto& ch : top.children) {
+    if (ch.inst_name == "u_child") {
+      const auto* csig = find_sig(ch, "sig");
+      EXPECT_TRUE(csig != nullptr && csig->type.width == 12u);
+      checked_child = true;
+    }
+  }
+  EXPECT_TRUE(checked_child);
+
+  // Verify `TypeResolver` also resolves `Wrap#(Box#(logic [7:0])::elem_t)::out_t` and
+  // `Wrap#(Outer#(4)::Inner#(8)::vec_t)::out_t` losslessly through `IdentExpr::scope_chain`.
+  const sv::sema::DesignIndex idx = sv::sema::DesignIndex::Build(*cu);
+  const sv::sema::TypeResolver tr(idx);
+  const sv::sema::ModuleSymbol* top_mod = idx.FindModule("tb_l3_nested");
+  EXPECT_TRUE(top_mod != nullptr);
+  if (top_mod != nullptr) {
+    const sv::sema::ScopeContext mctx = tr.MakeModuleScope(top_mod->id);
+    for (const auto& item : top_mod->decl->items) {
+      const auto* vd = std::get_if<sv::syntax::VarDecl>(&item.node);
+      if (vd == nullptr) {
+        continue;
+      }
+      if (vd->name == "s_box8") {
+        const sv::sema::ResolvedType rt = tr.ResolveDataType(vd->type, mctx);
+        EXPECT_TRUE(rt.width == 8u);
+      } else if (vd->name == "s_nested12") {
+        const sv::sema::ResolvedType rt = tr.ResolveDataType(vd->type, mctx);
+        EXPECT_TRUE(rt.width == 12u);
+      }
+    }
+  }
+}
+
+void TestEnclosingLocalparamsMidClassAndScanExprScopeChain() {
+  const char* src = R"sv(
+package l3_mid_pkg;
+  class Box #(type T = int);
+    typedef T elem_t;
+  endclass
+
+  class Outer #(int A = 1);
+    localparam int LA = A * 2;
+    typedef logic [LA-1:0] outer_t;
+
+    class Inner #(int B = LA, type T = outer_t);
+      static function int get_b();
+        return B;
+      endfunction
+    endclass
+
+    class Mid;
+      localparam int LM = LA + 3;
+      typedef logic [LM-1:0] mid_t;
+
+      class Deep #(int K = LM, type MT = mid_t);
+        static function int get_k();
+          return K;
+        endfunction
+      endclass
+    endclass
+  endclass
+
+  class Carrier #(type U = Outer#(4)::Inner, type V = Outer#(4)::Mid::Deep);
+    U u_fld;
+    V v_fld;
+    function int run();
+      int x;
+      x = Outer#(5)::Mid::Deep#()::get_k();
+      x = x + $bits(Box#(logic [9:0])::elem_t);
+      return x;
+    endfunction
+  endclass
+
+  class ExprCaller #(type T = logic);
+    static function int probe();
+      return $bits(T);
+    endfunction
+  endclass
+endpackage
+
+module tb_l3_mid;
+  import l3_mid_pkg::*;
+  Carrier#() c_inst;
+  int r;
+  initial begin
+    r = Outer#(7)::Inner#()::get_b() + ExprCaller#(Box#(logic [13:0])::elem_t)::probe();
+  end
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "l3_mid_env.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "tb_l3_mid";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  // 1. `Outer#(4)::Inner` (from `Carrier#()` default `U`): LA=8, outer_t=logic[7:0].
+  bool found_inner_8 = false;
+  // 2. `Outer#(4)::Mid::Deep` (from `Carrier#()` default `V`): LA=8, LM=11, mid_t=logic[10:0].
+  bool found_deep_11 = false;
+  // 3. `Outer#(5)::Mid::Deep#()` (from `Carrier::run` `ScanExpr`): LA=10, LM=13, mid_t=logic[12:0].
+  bool found_deep_13 = false;
+  // 4. `Outer#(7)::Inner#()` (from `tb_l3_mid` initial `ScanExpr`): LA=14, outer_t=logic[13:0].
+  bool found_inner_14 = false;
+  // 5. `Box#(logic [13:0])` (from nested `ExprCaller#(Box#(logic [13:0])::elem_t)::probe()`).
+  bool found_box_14 = false;
+
+  for (const auto& [mangled, spec] : elab->class_specializations) {
+    (void)mangled;
+    if (spec.base_class_name.ends_with("Outer::Inner") && spec.args.size() == 2u &&
+        !spec.args[0].is_type && spec.args[1].is_type) {
+      const auto b_val = spec.args[0].value_val.ToU64();
+      const uint32_t t_w = spec.args[1].type_val.width;
+      if (b_val == std::optional<uint64_t>{8u} && t_w == 8u) {
+        found_inner_8 = true;
+      }
+      if (b_val == std::optional<uint64_t>{14u} && t_w == 14u) {
+        found_inner_14 = true;
+      }
+    }
+    if (spec.base_class_name.ends_with("Outer::Mid::Deep") && spec.args.size() == 2u &&
+        !spec.args[0].is_type && spec.args[1].is_type) {
+      const auto k_val = spec.args[0].value_val.ToU64();
+      const uint32_t mt_w = spec.args[1].type_val.width;
+      if (k_val == std::optional<uint64_t>{11u} && mt_w == 11u) {
+        found_deep_11 = true;
+      }
+      if (k_val == std::optional<uint64_t>{13u} && mt_w == 13u) {
+        found_deep_13 = true;
+      }
+    }
+    if (spec.base_class_name.ends_with("Box") && spec.args.size() == 1u && spec.args[0].is_type &&
+        spec.args[0].type_val.width == 14u) {
+      found_box_14 = true;
+    }
+  }
+  EXPECT_TRUE(found_inner_8);
+  EXPECT_TRUE(found_deep_11);
+  EXPECT_TRUE(found_deep_13);
+  EXPECT_TRUE(found_inner_14);
+  EXPECT_TRUE(found_box_14);
+}
+
 }  // namespace
 
 int main() {
@@ -680,6 +1634,11 @@ int main() {
   TestTypeResolverStructsCastsAndCalls();
   TestRealClassSpecBindTypeParamAndModuleLocalparam();
   TestDeepSpecExpansionBudgetAndNestingGuard();
+  TestParameterizedClassScopedTypes();
+  TestSelfNestedAndMultiSegmentClassScopes();
+  TestPartitionCacheInvalidationOnScopeParamArgs();
+  TestNestedParamClassHandleEnclosingEnvAndLosslessScopeChain();
+  TestEnclosingLocalparamsMidClassAndScanExprScopeChain();
   if (g_failures > 0) {
     std::fprintf(stderr, "sema_oop_type_test: %d failure(s)\n", g_failures);
     return 1;

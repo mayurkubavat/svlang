@@ -19,6 +19,15 @@ enum ObjectTextErr {
     BudgetExceeded,
 }
 
+struct QuoteCtx<'a> {
+    use_tok: &'a T,
+    steps: usize,
+    bytes: usize,
+    prot: Option<u32>,
+    active: Vec<String>,
+    depth: u32,
+}
+
 impl Preprocessor {
     // ---- `define ----------------------------------------------------------
 
@@ -46,15 +55,20 @@ impl Preprocessor {
                     self.line_next();
                     let mut toks = Vec::new();
                     let mut depth = 0i32;
+                    let mut in_macro_quote = false;
                     while let Some(t) = self.line_peek() {
-                        let s = &*t.text;
-                        if depth == 0 && (s == "," || s == ")") {
-                            break;
-                        }
-                        if matches!(s, "(" | "[" | "{" | "'{") {
-                            depth += 1;
-                        } else if matches!(s, ")" | "]" | "}") {
-                            depth -= 1;
+                        if t.kind == Kind::MacroQuote {
+                            in_macro_quote = !in_macro_quote;
+                        } else if !in_macro_quote {
+                            let s = &*t.text;
+                            if depth == 0 && (s == "," || s == ")") {
+                                break;
+                            }
+                            if matches!(s, "(" | "[" | "{" | "'{") {
+                                depth += 1;
+                            } else if matches!(s, ")" | "]" | "}") {
+                                depth -= 1;
+                            }
                         }
                         toks.push(self.line_next().unwrap());
                     }
@@ -168,7 +182,8 @@ impl Preprocessor {
         let names: Vec<&str> =
             m.params.as_ref().map(|p| p.iter().map(|(n, _)| n.as_str()).collect()).unwrap_or_default();
         let remaining = self.opts.max_expanded_tokens.saturating_sub(self.expanded_tokens);
-        let Some((mut toks, quote_steps_used)) = self.substitute(use_tok, &m.body, &names, &expanded_args, remaining)
+        let Some((mut toks, quote_steps_used)) =
+            self.substitute(use_tok, name, &m.body, &names, &expanded_args, remaining)
         else {
             self.trip_expansion_budget(use_tok.origin);
             return (call_end_origin, recorded_args);
@@ -272,26 +287,31 @@ impl Preprocessor {
         let mut args = vec![Vec::new()];
         let mut arg_delims = Vec::new();
         let mut depth = 0i32;
+        let mut in_macro_quote = false;
         let rparen_origin;
         loop {
             let Some(t) = self.raw_next() else {
                 self.diag(use_tok.origin, format!("unterminated arguments to macro `{name}"));
                 return None;
             };
-            match &*t.text {
-                ")" if depth == 0 => {
-                    arg_delims.push(t.origin);
-                    rparen_origin = t.origin;
-                    break;
+            if t.kind == Kind::MacroQuote {
+                in_macro_quote = !in_macro_quote;
+            } else if !in_macro_quote {
+                match &*t.text {
+                    ")" if depth == 0 => {
+                        arg_delims.push(t.origin);
+                        rparen_origin = t.origin;
+                        break;
+                    }
+                    "," if depth == 0 => {
+                        arg_delims.push(t.origin);
+                        args.push(Vec::new());
+                        continue;
+                    }
+                    "(" | "[" | "{" | "'{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    _ => {}
                 }
-                "," if depth == 0 => {
-                    arg_delims.push(t.origin);
-                    args.push(Vec::new());
-                    continue;
-                }
-                "(" | "[" | "{" | "'{" => depth += 1,
-                ")" | "]" | "}" => depth -= 1,
-                _ => {}
             }
             args.last_mut().unwrap().push(t);
         }
@@ -322,6 +342,9 @@ impl Preprocessor {
             }
             *step_budget -= 1;
             prot = self.merge_protected_region(prot, t.protected_region);
+            if t.kind == Kind::MacroPaste {
+                continue;
+            }
             if i > 0 {
                 let ws = t.ws.as_str(&self.sources);
                 if *byte_budget < ws.len() {
@@ -331,7 +354,29 @@ impl Preprocessor {
                 s.push_str(ws);
             }
             match t.kind {
-                Kind::MacroPaste => {}
+                Kind::MacroEscapedQuote | Kind::MacroQuote => {
+                    if *byte_budget < 2 {
+                        return Err(ObjectTextErr::BudgetExceeded);
+                    }
+                    *byte_budget -= 2;
+                    s.push_str("\\\"");
+                }
+                Kind::TripleQuotedString if t.text.len() >= 6 => {
+                    if !push_escaped_triple_quoted(&mut s, &t.text[3..t.text.len() - 3], byte_budget) {
+                        return Err(ObjectTextErr::BudgetExceeded);
+                    }
+                }
+                Kind::StringLiteral if t.text.len() >= 2 => {
+                    if *byte_budget < 4 {
+                        return Err(ObjectTextErr::BudgetExceeded);
+                    }
+                    *byte_budget -= 4;
+                    s.push_str("\\\"");
+                    if !push_escaped_str_body(&mut s, &t.text[1..t.text.len() - 1], byte_budget) {
+                        return Err(ObjectTextErr::BudgetExceeded);
+                    }
+                    s.push_str("\\\"");
+                }
                 Kind::Directive => {
                     let (sub, sub_prot) = self.object_text(&t.text[1..], depth + 1, step_budget, byte_budget)?;
                     prot = self.merge_protected_region(prot, sub_prot);
@@ -352,11 +397,315 @@ impl Preprocessor {
     fn substitute(
         &self,
         use_tok: &T,
+        macro_name: &str,
         body: &[T],
         names: &[&str],
         args: &[Vec<T>],
         max_tokens: usize,
     ) -> Option<(Vec<T>, usize)> {
+        let mut ctx = QuoteCtx {
+            use_tok,
+            steps: max_tokens,
+            bytes: max_tokens.saturating_mul(64).max(4096),
+            prot: None,
+            active: vec![macro_name.to_string()],
+            depth: 0,
+        };
+        let out = self.substitute_inner(body, names, args, max_tokens, &mut ctx)?;
+        let quote_steps_used = max_tokens.saturating_sub(ctx.steps);
+        Some((out, quote_steps_used))
+    }
+
+    fn bind_quote_call_arg(
+        &self,
+        raw_arg: &[T],
+        names: &[&str],
+        args: &[Vec<T>],
+        ctx: &mut QuoteCtx<'_>,
+    ) -> Option<Vec<T>> {
+        let param = |s: &str| names.iter().position(|n| *n == s);
+        let mut out = Vec::with_capacity(raw_arg.len());
+        for t in raw_arg {
+            if ctx.steps == 0 {
+                return None;
+            }
+            ctx.steps -= 1;
+            ctx.prot = self.merge_protected_region(ctx.prot, t.protected_region);
+            if t.kind == Kind::MacroPaste {
+                continue;
+            }
+            if matches!(t.kind, Kind::Identifier | Kind::Keyword) {
+                if let Some(k) = param(&t.text) {
+                    for (n, a) in args[k].iter().enumerate() {
+                        if ctx.steps == 0 {
+                            return None;
+                        }
+                        ctx.steps -= 1;
+                        ctx.prot = self.merge_protected_region(ctx.prot, a.protected_region);
+                        let mut c = a.clone();
+                        if n == 0 {
+                            c.ws = t.ws.clone();
+                            c.space_before = t.space_before;
+                        }
+                        out.push(c);
+                    }
+                    continue;
+                }
+            }
+            if (t.kind == Kind::StringLiteral && t.text.len() >= 2)
+                || (t.kind == Kind::TripleQuotedString && t.text.len() >= 6)
+            {
+                let delim = if t.kind == Kind::TripleQuotedString { "\"\"\"" } else { "\"" };
+                let inner = &t.text[delim.len()..t.text.len() - delim.len()];
+                let substituted = self.bind_params_in_str_literal(inner, delim, names, args, ctx)?;
+                let mut c = t.clone();
+                c.text = Arc::from(substituted);
+                out.push(c);
+                continue;
+            }
+            out.push(t.clone());
+        }
+        Some(out)
+    }
+
+    fn bind_params_in_str_literal(
+        &self,
+        inner: &str,
+        delim: &str,
+        names: &[&str],
+        args: &[Vec<T>],
+        ctx: &mut QuoteCtx<'_>,
+    ) -> Option<String> {
+        let param = |s: &str| names.iter().position(|n| *n == s);
+        let delim_bytes = delim.len() * 2;
+        if ctx.bytes < delim_bytes {
+            return None;
+        }
+        ctx.bytes -= delim_bytes;
+        let mut s = String::with_capacity(inner.len() + delim_bytes);
+        s.push_str(delim);
+        let raw = inner.as_bytes();
+        let mut p = 0;
+        while p < raw.len() {
+            if ctx.steps == 0 {
+                return None;
+            }
+            ctx.steps -= 1;
+            if inner[p..].starts_with("`\\`\"") {
+                if ctx.bytes < 4 {
+                    return None;
+                }
+                ctx.bytes -= 4;
+                s.push_str(&inner[p..p + 4]);
+                p += 4;
+                continue;
+            }
+            if inner[p..].starts_with("`\\\"") {
+                if ctx.bytes < 3 {
+                    return None;
+                }
+                ctx.bytes -= 3;
+                s.push_str(&inner[p..p + 3]);
+                p += 3;
+                continue;
+            }
+            if inner[p..].starts_with("``") {
+                p += 2;
+                continue;
+            }
+            if inner[p..].starts_with("`\"") {
+                if ctx.bytes < 2 {
+                    return None;
+                }
+                ctx.bytes -= 2;
+                s.push_str("`\"");
+                p += 2;
+                continue;
+            }
+            if raw[p] == b'\\' && p + 1 < raw.len() && raw[p + 1] != b'`' {
+                let next_len = inner[p + 1..].chars().next().map_or(1, char::len_utf8);
+                let slice = &inner[p..p + 1 + next_len];
+                if ctx.bytes < slice.len() {
+                    return None;
+                }
+                ctx.bytes -= slice.len();
+                s.push_str(slice);
+                p += 1 + next_len;
+                continue;
+            }
+            if is_ident_start_byte(raw[p]) {
+                let start = p;
+                while p < raw.len() && is_ident_cont_byte(raw[p]) {
+                    p += 1;
+                }
+                let word = &inner[start..p];
+                if let Some(k) = param(word) {
+                    for (idx, a) in args[k].iter().enumerate() {
+                        if ctx.steps == 0 {
+                            return None;
+                        }
+                        ctx.steps -= 1;
+                        ctx.prot = self.merge_protected_region(ctx.prot, a.protected_region);
+                        if idx > 0 {
+                            let sep = if !a.ws.is_empty() {
+                                a.ws.as_str(&self.sources)
+                            } else if a.space_before {
+                                " "
+                            } else {
+                                ""
+                            };
+                            if ctx.bytes < sep.len() {
+                                return None;
+                            }
+                            ctx.bytes -= sep.len();
+                            s.push_str(sep);
+                        }
+                        if ctx.bytes < a.text.len() {
+                            return None;
+                        }
+                        ctx.bytes -= a.text.len();
+                        s.push_str(&a.text);
+                    }
+                } else {
+                    if ctx.bytes < word.len() {
+                        return None;
+                    }
+                    ctx.bytes -= word.len();
+                    s.push_str(word);
+                }
+                continue;
+            }
+            let ch = inner[p..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            if ctx.bytes < ch_len {
+                return None;
+            }
+            ctx.bytes -= ch_len;
+            s.push(ch);
+            p += ch_len;
+        }
+        s.push_str(delim);
+        Some(s)
+    }
+
+    fn expand_nested_fn_in_quote(
+        &self,
+        mname: &str,
+        target: &Macro,
+        bound_args: Vec<Vec<T>>,
+        leading_ws: &str,
+        s: &mut String,
+        ctx: &mut QuoteCtx<'_>,
+    ) -> Result<(), ObjectTextErr> {
+        let Some(params) = &target.params else {
+            return Err(ObjectTextErr::NotObject);
+        };
+        if ctx.depth >= 32
+            || ctx.active.iter().any(|a| a == mname)
+            || self.frames.iter().any(|f| f.macro_name.as_deref() == Some(mname))
+        {
+            return Err(ObjectTextErr::NotObject);
+        }
+        if ctx.steps == 0 {
+            return Err(ObjectTextErr::BudgetExceeded);
+        }
+        ctx.steps -= 1;
+        let mut final_args = Vec::with_capacity(params.len());
+        for (k, (_, default)) in params.iter().enumerate() {
+            match bound_args.get(k) {
+                Some(a) if !a.is_empty() => final_args.push(a.clone()),
+                _ => match default {
+                    Some(d) => final_args.push(d.clone()),
+                    None => final_args.push(Vec::new()),
+                },
+            }
+        }
+        let target_names: Vec<&str> = params.iter().map(|(n, _)| n.as_str()).collect();
+        ctx.active.push(mname.to_string());
+        ctx.depth += 1;
+        let sub = self.substitute_inner(&target.body, &target_names, &final_args, ctx.steps, ctx);
+        ctx.depth -= 1;
+        ctx.active.pop();
+        let Some(expanded) = sub else {
+            return Err(ObjectTextErr::BudgetExceeded);
+        };
+        if ctx.steps < expanded.len() {
+            return Err(ObjectTextErr::BudgetExceeded);
+        }
+        ctx.steps -= expanded.len();
+        if ctx.bytes < leading_ws.len() {
+            return Err(ObjectTextErr::BudgetExceeded);
+        }
+        ctx.bytes -= leading_ws.len();
+        s.push_str(leading_ws);
+        ctx.depth += 1;
+        let res = self.stringify_expanded_tokens(&expanded, true, s, ctx);
+        ctx.depth -= 1;
+        res
+    }
+
+    fn stringify_expanded_tokens(
+        &self,
+        tokens: &[T],
+        strip_first_ws: bool,
+        s: &mut String,
+        ctx: &mut QuoteCtx<'_>,
+    ) -> Result<(), ObjectTextErr> {
+        let mut idx = 0;
+        while idx < tokens.len() {
+            let t = &tokens[idx];
+            ctx.prot = self.merge_protected_region(ctx.prot, t.protected_region);
+            let ws = if idx == 0 && strip_first_ws { "" } else { t.ws.as_str(&self.sources) };
+            if t.kind == Kind::Directive {
+                let mname = &t.text[1..];
+                if let Some(target) = self.macros.get(mname) {
+                    if target.params.is_some() {
+                        if let Some((raw_args, next_idx)) = parse_body_call_args(tokens, idx) {
+                            match self.expand_nested_fn_in_quote(mname, target, raw_args, ws, s, ctx) {
+                                Ok(()) => {
+                                    idx = next_idx;
+                                    continue;
+                                }
+                                Err(ObjectTextErr::BudgetExceeded) => return Err(ObjectTextErr::BudgetExceeded),
+                                Err(ObjectTextErr::NotObject) => {}
+                            }
+                        }
+                    } else {
+                        match self.object_text(mname, ctx.depth, &mut ctx.steps, &mut ctx.bytes) {
+                            Ok((obj, obj_prot)) => {
+                                ctx.prot = self.merge_protected_region(ctx.prot, obj_prot);
+                                if ctx.bytes < ws.len() {
+                                    return Err(ObjectTextErr::BudgetExceeded);
+                                }
+                                ctx.bytes -= ws.len();
+                                s.push_str(ws);
+                                s.push_str(&obj);
+                                idx += 1;
+                                continue;
+                            }
+                            Err(ObjectTextErr::BudgetExceeded) => return Err(ObjectTextErr::BudgetExceeded),
+                            Err(ObjectTextErr::NotObject) => {}
+                        }
+                    }
+                }
+            }
+            if !push_quote_token(s, ws, t, &mut ctx.steps, &mut ctx.bytes) {
+                return Err(ObjectTextErr::BudgetExceeded);
+            }
+            idx += 1;
+        }
+        Ok(())
+    }
+
+    fn substitute_inner(
+        &self,
+        body: &[T],
+        names: &[&str],
+        args: &[Vec<T>],
+        max_tokens: usize,
+        ctx: &mut QuoteCtx<'_>,
+    ) -> Option<Vec<T>> {
+        let use_tok = ctx.use_tok;
         let origin = use_tok.origin;
         let mark = |t: &T, space: bool| T {
             origin,
@@ -373,8 +722,6 @@ impl Preprocessor {
         let mut carry: Option<(bool, TokenWs)> = None;
         // `/``* ... *``/`: a comment made by pasting, from where it starts.
         let mut comment_at: Option<usize> = None;
-        let mut quote_steps = max_tokens;
-        let mut quote_bytes = max_tokens.saturating_mul(64).max(4096);
         while i < body.len() {
             if out.len() > max_tokens {
                 return None;
@@ -392,81 +739,265 @@ impl Preprocessor {
                         return None;
                     }
                     let mut s = String::from("\"");
-                    let mut quote_prot = self.merge_protected_region(use_tok.protected_region, t.protected_region);
-                    let push = |s: &mut String, ws: &str, a: &T, steps: &mut usize, bytes: &mut usize| -> bool {
-                        if *steps == 0 {
-                            return false;
-                        }
-                        *steps -= 1;
-                        let extra = ws.len() + a.text.len() + 6;
-                        if *bytes < extra {
-                            return false;
-                        }
-                        *bytes -= extra;
-                        s.push_str(ws);
-                        match a.kind {
-                            Kind::MacroEscapedQuote => s.push_str("\\\""),
-                            Kind::TripleQuotedString if a.text.len() >= 6 => {
-                                s.push_str("\\\"\\\"\\\"");
-                                s.push_str(&a.text[3..a.text.len() - 3]);
-                                s.push_str("\\\"\\\"\\\"");
+                    let saved_prot = ctx.prot;
+                    ctx.prot = self.merge_protected_region(use_tok.protected_region, t.protected_region);
+                    let push_arg = |s: &mut String, first_ws: &str, arg_toks: &[T], ctx: &mut QuoteCtx<'_>| -> bool {
+                        if arg_toks.is_empty() {
+                            if ctx.bytes < first_ws.len() {
+                                return false;
                             }
-                            Kind::StringLiteral if a.text.len() >= 2 => {
-                                s.push_str("\\\"");
-                                s.push_str(&a.text[1..a.text.len() - 1]);
-                                s.push_str("\\\"");
+                            ctx.bytes -= first_ws.len();
+                            s.push_str(first_ws);
+                            return true;
+                        }
+                        for (n, a) in arg_toks.iter().enumerate() {
+                            ctx.prot = self.merge_protected_region(ctx.prot, a.protected_region);
+                            if a.kind == Kind::MacroPaste {
+                                if ctx.steps == 0 {
+                                    return false;
+                                }
+                                ctx.steps -= 1;
+                                if n == 0 && !first_ws.is_empty() {
+                                    if ctx.bytes < first_ws.len() {
+                                        return false;
+                                    }
+                                    ctx.bytes -= first_ws.len();
+                                    s.push_str(first_ws);
+                                }
+                                continue;
                             }
-                            _ => s.push_str(&a.text),
+                            let ws_str = if n == 0 { first_ws } else { a.ws.as_str(&self.sources) };
+                            if !push_quote_token(s, ws_str, a, &mut ctx.steps, &mut ctx.bytes) {
+                                return false;
+                            }
                         }
                         true
                     };
+                    let push_embedded_str =
+                        |s: &mut String, ws: &str, inner: &str, delim: &str, ctx: &mut QuoteCtx<'_>| -> bool {
+                            let header = ws.len() + delim.len() * 2;
+                            if ctx.bytes < header {
+                                return false;
+                            }
+                            ctx.bytes -= header;
+                            s.push_str(ws);
+                            s.push_str(delim);
+                            let raw = inner.as_bytes();
+                            let mut p = 0;
+                            while p < raw.len() {
+                                if ctx.steps == 0 {
+                                    return false;
+                                }
+                                ctx.steps -= 1;
+                                if inner[p..].starts_with("`\\`\"") {
+                                    if ctx.bytes < 2 {
+                                        return false;
+                                    }
+                                    ctx.bytes -= 2;
+                                    s.push_str("\\\"");
+                                    p += 4;
+                                    continue;
+                                }
+                                if inner[p..].starts_with("`\\\"") {
+                                    if ctx.bytes < 2 {
+                                        return false;
+                                    }
+                                    ctx.bytes -= 2;
+                                    s.push_str("\\\"");
+                                    p += 3;
+                                    continue;
+                                }
+                                if inner[p..].starts_with("``") {
+                                    p += 2;
+                                    continue;
+                                }
+                                if inner[p..].starts_with("`\"") {
+                                    if ctx.bytes < 2 {
+                                        return false;
+                                    }
+                                    ctx.bytes -= 2;
+                                    s.push_str("\\\"");
+                                    p += 2;
+                                    continue;
+                                }
+                                if raw[p] == b'`' && p + 1 < raw.len() && is_ident_start_byte(raw[p + 1]) {
+                                    let mut mpos = p + 1;
+                                    while mpos < raw.len() && is_ident_cont_byte(raw[mpos]) {
+                                        mpos += 1;
+                                    }
+                                    let mname = &inner[p + 1..mpos];
+                                    if let Some(target) = self.macros.get(mname) {
+                                        if target.params.is_some() {
+                                            if let Some(after_call) = scan_embedded_macro_call_end(inner, mpos) {
+                                                let call_toks = lex_to_t(
+                                                    &inner[p..after_call],
+                                                    origin.file,
+                                                    true,
+                                                    Some(origin),
+                                                    self.lex_opts(),
+                                                );
+                                                if let Some((raw_args, _)) = parse_body_call_args(&call_toks, 0) {
+                                                    let mut bound_args = Vec::with_capacity(raw_args.len());
+                                                    for ra in &raw_args {
+                                                        let Some(ba) = self.bind_quote_call_arg(ra, names, args, ctx)
+                                                        else {
+                                                            return false;
+                                                        };
+                                                        bound_args.push(ba);
+                                                    }
+                                                    match self.expand_nested_fn_in_quote(
+                                                        mname, target, bound_args, "", s, ctx,
+                                                    ) {
+                                                        Ok(()) => {
+                                                            p = after_call;
+                                                            continue;
+                                                        }
+                                                        Err(ObjectTextErr::BudgetExceeded) => return false,
+                                                        Err(ObjectTextErr::NotObject) => {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    match self.object_text(mname, ctx.depth, &mut ctx.steps, &mut ctx.bytes) {
+                                        Ok((obj, obj_prot)) => {
+                                            ctx.prot = self.merge_protected_region(ctx.prot, obj_prot);
+                                            s.push_str(&obj);
+                                        }
+                                        Err(ObjectTextErr::BudgetExceeded) => return false,
+                                        Err(ObjectTextErr::NotObject) => {
+                                            let slice = &inner[p..mpos];
+                                            if ctx.bytes < slice.len() {
+                                                return false;
+                                            }
+                                            ctx.bytes -= slice.len();
+                                            s.push_str(slice);
+                                        }
+                                    }
+                                    p = mpos;
+                                    continue;
+                                }
+                                if raw[p] == b'"' {
+                                    if ctx.bytes < 2 {
+                                        return false;
+                                    }
+                                    ctx.bytes -= 2;
+                                    s.push_str("\\\"");
+                                    p += 1;
+                                    continue;
+                                }
+                                if raw[p] == b'\\' && p + 1 < raw.len() {
+                                    let next_len = inner[p + 1..].chars().next().map_or(1, char::len_utf8);
+                                    let slice = &inner[p..p + 1 + next_len];
+                                    if ctx.bytes < slice.len() {
+                                        return false;
+                                    }
+                                    ctx.bytes -= slice.len();
+                                    s.push_str(slice);
+                                    p += 1 + next_len;
+                                    continue;
+                                }
+                                if is_ident_start_byte(raw[p]) {
+                                    let start = p;
+                                    while p < raw.len() && is_ident_cont_byte(raw[p]) {
+                                        p += 1;
+                                    }
+                                    let word = &inner[start..p];
+                                    if let Some(k) = param(word) {
+                                        if !push_arg(s, "", &args[k], ctx) {
+                                            return false;
+                                        }
+                                    } else {
+                                        if ctx.bytes < word.len() {
+                                            return false;
+                                        }
+                                        ctx.bytes -= word.len();
+                                        s.push_str(word);
+                                    }
+                                    continue;
+                                }
+                                let ch = inner[p..].chars().next().unwrap();
+                                let ch_len = ch.len_utf8();
+                                if ctx.bytes < ch_len {
+                                    return false;
+                                }
+                                ctx.bytes -= ch_len;
+                                s.push(ch);
+                                p += ch_len;
+                            }
+                            s.push_str(delim);
+                            true
+                        };
                     let t_ws = t.ws.as_str(&self.sources);
                     s.push_str(&t_ws[..t.lc_len as usize]);
                     let mut j = i + 1;
                     while j < body.len() && body[j].kind != Kind::MacroQuote {
                         let b = &body[j];
                         let b_ws = b.ws.as_str(&self.sources);
-                        quote_prot = self.merge_protected_region(quote_prot, b.protected_region);
+                        ctx.prot = self.merge_protected_region(ctx.prot, b.protected_region);
                         match param(&b.text) {
                             Some(k) if b.kind == Kind::Identifier || b.kind == Kind::Keyword => {
-                                if args[k].is_empty() {
-                                    if quote_bytes < b_ws.len() {
-                                        return None;
-                                    }
-                                    quote_bytes -= b_ws.len();
-                                    s.push_str(b_ws);
-                                }
-                                for (n, a) in args[k].iter().enumerate() {
-                                    quote_prot = self.merge_protected_region(quote_prot, a.protected_region);
-                                    let ws_str = if n == 0 { b_ws } else { a.ws.as_str(&self.sources) };
-                                    if !push(&mut s, ws_str, a, &mut quote_steps, &mut quote_bytes) {
-                                        return None;
-                                    }
+                                if !push_arg(&mut s, b_ws, &args[k], ctx) {
+                                    return None;
                                 }
                             }
                             _ if b.kind == Kind::MacroPaste => {}
+                            // Plain `"` or `"""` embedded inside `` `" ... `" ``: the lexer grouped it
+                            // as a string literal, so resolve formal arguments, `` `` `` pastes, and
+                            // nested macros inside it while escaping the embedded quotes.
+                            _ if b.kind == Kind::StringLiteral && b.text.len() >= 2 => {
+                                if !push_embedded_str(&mut s, b_ws, &b.text[1..b.text.len() - 1], "\\\"", ctx) {
+                                    return None;
+                                }
+                            }
+                            _ if b.kind == Kind::TripleQuotedString && b.text.len() >= 6 => {
+                                if !push_embedded_str(&mut s, b_ws, &b.text[3..b.text.len() - 3], "\\\"\\\"\\\"", ctx) {
+                                    return None;
+                                }
+                            }
                             // A macro used inside the string expands there.
                             _ if b.kind == Kind::Directive => {
-                                match self.object_text(&b.text[1..], 0, &mut quote_steps, &mut quote_bytes) {
+                                let mname = &b.text[1..];
+                                if let Some(target) = self.macros.get(mname) {
+                                    if target.params.is_some() {
+                                        if let Some((raw_args, next_j)) = parse_body_call_args(body, j) {
+                                            let mut bound_args = Vec::with_capacity(raw_args.len());
+                                            for ra in &raw_args {
+                                                bound_args.push(self.bind_quote_call_arg(ra, names, args, ctx)?);
+                                            }
+                                            match self
+                                                .expand_nested_fn_in_quote(mname, target, bound_args, b_ws, &mut s, ctx)
+                                            {
+                                                Ok(()) => {
+                                                    j = next_j;
+                                                    continue;
+                                                }
+                                                Err(ObjectTextErr::BudgetExceeded) => return None,
+                                                Err(ObjectTextErr::NotObject) => {}
+                                            }
+                                        }
+                                    }
+                                }
+                                match self.object_text(mname, ctx.depth, &mut ctx.steps, &mut ctx.bytes) {
                                     Ok((obj, obj_prot)) => {
-                                        quote_prot = self.merge_protected_region(quote_prot, obj_prot);
-                                        if quote_bytes < b_ws.len() {
+                                        ctx.prot = self.merge_protected_region(ctx.prot, obj_prot);
+                                        if ctx.bytes < b_ws.len() {
                                             return None;
                                         }
-                                        quote_bytes -= b_ws.len();
+                                        ctx.bytes -= b_ws.len();
                                         s.push_str(b_ws);
                                         s.push_str(&obj);
                                     }
                                     Err(ObjectTextErr::BudgetExceeded) => return None,
                                     Err(ObjectTextErr::NotObject) => {
-                                        if !push(&mut s, b_ws, b, &mut quote_steps, &mut quote_bytes) {
+                                        if !push_quote_token(&mut s, b_ws, b, &mut ctx.steps, &mut ctx.bytes) {
                                             return None;
                                         }
                                     }
                                 }
                             }
                             _ => {
-                                if !push(&mut s, b_ws, b, &mut quote_steps, &mut quote_bytes) {
+                                if !push_quote_token(&mut s, b_ws, b, &mut ctx.steps, &mut ctx.bytes) {
                                     return None;
                                 }
                             }
@@ -474,6 +1005,8 @@ impl Preprocessor {
                         j += 1;
                     }
                     s.push('"');
+                    let quote_prot = ctx.prot;
+                    ctx.prot = saved_prot;
                     out.push(T {
                         kind: Kind::StringLiteral,
                         text: Arc::from(s),
@@ -514,10 +1047,10 @@ impl Preprocessor {
                     let left_len = left.as_ref().map_or(0, |l| l.text.len());
                     let right_len = next.first().map_or(0, |n| n.text.len());
                     let pasted_len = left_len.saturating_add(right_len);
-                    if pasted_len > quote_bytes {
+                    if pasted_len > ctx.bytes {
                         return None;
                     }
-                    quote_bytes -= pasted_len;
+                    ctx.bytes -= pasted_len;
                     let mut glued = String::with_capacity(pasted_len);
                     if let Some(l) = &left {
                         glued.push_str(&l.text);
@@ -600,9 +1133,223 @@ impl Preprocessor {
             }
             i += 1;
         }
-        let quote_steps_used = max_tokens.saturating_sub(quote_steps);
-        Some((out, quote_steps_used))
+        Some(out)
     }
+}
+
+fn push_quote_token(s: &mut String, ws: &str, a: &T, steps: &mut usize, bytes: &mut usize) -> bool {
+    if *steps == 0 {
+        return false;
+    }
+    *steps -= 1;
+    if *bytes < ws.len() {
+        return false;
+    }
+    *bytes -= ws.len();
+    s.push_str(ws);
+    match a.kind {
+        Kind::MacroPaste => true,
+        Kind::MacroEscapedQuote | Kind::MacroQuote => {
+            if *bytes < 2 {
+                return false;
+            }
+            *bytes -= 2;
+            s.push_str("\\\"");
+            true
+        }
+        Kind::TripleQuotedString if a.text.len() >= 6 => {
+            push_escaped_triple_quoted(s, &a.text[3..a.text.len() - 3], bytes)
+        }
+        Kind::StringLiteral if a.text.len() >= 2 => {
+            if *bytes < 4 {
+                return false;
+            }
+            *bytes -= 4;
+            s.push_str("\\\"");
+            if !push_escaped_str_body(s, &a.text[1..a.text.len() - 1], bytes) {
+                return false;
+            }
+            s.push_str("\\\"");
+            true
+        }
+        _ => {
+            if *bytes < a.text.len() {
+                return false;
+            }
+            *bytes -= a.text.len();
+            s.push_str(&a.text);
+            true
+        }
+    }
+}
+
+fn parse_body_call_args(tokens: &[T], start_idx: usize) -> Option<(Vec<Vec<T>>, usize)> {
+    if !tokens.get(start_idx + 1).is_some_and(|t| &*t.text == "(") {
+        return None;
+    }
+    let mut args = vec![Vec::new()];
+    let mut depth = 0i32;
+    let mut in_macro_quote = false;
+    let mut k = start_idx + 2;
+    while k < tokens.len() {
+        let t = &tokens[k];
+        if t.kind == Kind::MacroQuote {
+            in_macro_quote = !in_macro_quote;
+            args.last_mut().unwrap().push(t.clone());
+            k += 1;
+            continue;
+        }
+        if !in_macro_quote {
+            match &*t.text {
+                ")" if depth == 0 => return Some((args, k + 1)),
+                "," if depth == 0 => {
+                    args.push(Vec::new());
+                    k += 1;
+                    continue;
+                }
+                "(" | "[" | "{" | "'{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                _ => {}
+            }
+        }
+        args.last_mut().unwrap().push(t.clone());
+        k += 1;
+    }
+    None
+}
+
+fn scan_embedded_macro_call_end(inner: &str, mut p: usize) -> Option<usize> {
+    let raw = inner.as_bytes();
+    while p < raw.len() && raw[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    if p >= raw.len() || raw[p] != b'(' {
+        return None;
+    }
+    p += 1;
+    let mut depth = 1i32;
+    let mut in_str = false;
+    let mut in_mq = false;
+    while p < raw.len() && depth > 0 {
+        if in_mq {
+            if raw[p..].starts_with(b"`\\`\"") {
+                p += 4;
+            } else if raw[p..].starts_with(b"`\\\"") {
+                p += 3;
+            } else if raw[p..].starts_with(b"``") {
+                p += 2;
+            } else if raw[p..].starts_with(b"`\"") {
+                in_mq = false;
+                p += 2;
+            } else {
+                p += 1;
+            }
+            continue;
+        }
+        if in_str {
+            if raw[p] == b'\\' && p + 1 < raw.len() {
+                p += 2;
+            } else {
+                if raw[p] == b'"' {
+                    in_str = false;
+                }
+                p += 1;
+            }
+            continue;
+        }
+        if raw[p..].starts_with(b"`\"") {
+            in_mq = true;
+            p += 2;
+        } else if raw[p] == b'"' {
+            in_str = true;
+            p += 1;
+        } else if raw[p] == b'(' {
+            depth += 1;
+            p += 1;
+        } else if raw[p] == b')' {
+            depth -= 1;
+            p += 1;
+        } else {
+            p += 1;
+        }
+    }
+    (depth == 0).then_some(p)
+}
+
+fn push_escaped_str_body(s: &mut String, inner: &str, bytes: &mut usize) -> bool {
+    let raw = inner.as_bytes();
+    let mut p = 0;
+    while p < raw.len() {
+        if inner[p..].starts_with("`\\`\"") {
+            if *bytes < 2 {
+                return false;
+            }
+            *bytes -= 2;
+            s.push_str("\\\"");
+            p += 4;
+        } else if inner[p..].starts_with("`\\\"") {
+            if *bytes < 2 {
+                return false;
+            }
+            *bytes -= 2;
+            s.push_str("\\\"");
+            p += 3;
+        } else if inner[p..].starts_with("`\"") {
+            if *bytes < 2 {
+                return false;
+            }
+            *bytes -= 2;
+            s.push_str("\\\"");
+            p += 2;
+        } else if raw[p] == b'\\' && p + 1 < raw.len() {
+            let next_len = inner[p + 1..].chars().next().map_or(1, char::len_utf8);
+            let slice = &inner[p..p + 1 + next_len];
+            if *bytes < slice.len() {
+                return false;
+            }
+            *bytes -= slice.len();
+            s.push_str(slice);
+            p += 1 + next_len;
+        } else if raw[p] == b'"' {
+            if *bytes < 2 {
+                return false;
+            }
+            *bytes -= 2;
+            s.push_str("\\\"");
+            p += 1;
+        } else {
+            let ch = inner[p..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            if *bytes < ch_len {
+                return false;
+            }
+            *bytes -= ch_len;
+            s.push(ch);
+            p += ch_len;
+        }
+    }
+    true
+}
+
+fn push_escaped_triple_quoted(s: &mut String, inner: &str, bytes: &mut usize) -> bool {
+    if *bytes < 12 {
+        return false;
+    }
+    *bytes -= 12;
+    s.push_str("\\\"\\\"\\\"");
+    if !push_escaped_str_body(s, inner, bytes) {
+        return false;
+    }
+    s.push_str("\\\"\\\"\\\"");
+    true
+}
+
+fn is_ident_start_byte(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_cont_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
 fn join_arg_tokens(sources: &[Arc<str>], toks: &[T]) -> String {

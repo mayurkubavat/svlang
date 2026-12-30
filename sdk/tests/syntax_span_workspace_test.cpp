@@ -1088,6 +1088,124 @@ endconfig
   }
 }
 
+void TestWorkspaceScopeParamArgsHashAndPkgDeps() {
+  sv::query::AnalysisHost host;
+  host.SetFile("l3/rtl/other_pkg.sv",
+               "package other_pkg;\n"
+               "  typedef logic [7:0] t;\n"
+               "endpackage\n",
+               sv::Durability::kMedium);
+  host.SetFile("l3/rtl/holder_pkg.sv",
+               "package holder_pkg;\n"
+               "  class C #(int W = 8);\n"
+               "    typedef logic [W-1:0] t;\n"
+               "  endclass\n"
+               "  typedef C#(8)::t word_t;\n"
+               "endpackage\n",
+               sv::Durability::kMedium);
+  host.SetFile("l3/rtl/user_mod.sv",
+               "class Box #(type T = int);\n"
+               "  typedef T elem_t;\n"
+               "endclass\n"
+               "module user_mod(input Box#(other_pkg::t)::elem_t din);\n"
+               "endmodule\n",
+               sv::Durability::kLow);
+
+  sv::query::FilelistResult fl;
+  fl.files = {
+      "l3/rtl/user_mod.sv",
+      "l3/rtl/holder_pkg.sv",
+      "l3/rtl/other_pkg.sv",
+  };
+
+  sv::syntax::WorkspaceDriver driver(host);
+  EXPECT_TRUE(driver.LoadFromFilelist(fl).has_value());
+
+  auto all1 = driver.ParseAll();
+  EXPECT_TRUE(all1.has_value());
+  if (!all1.has_value()) {
+    return;
+  }
+
+  // 1. Package dependency collection traverses `Box#(other_pkg::t)::elem_t`.
+  const auto* user_dep = driver.Graph().GetUnit("l3/rtl/user_mod.sv");
+  EXPECT_TRUE(user_dep != nullptr);
+  if (user_dep != nullptr) {
+    EXPECT_TRUE(ContainsStr(user_dep->imported_packages, "other_pkg"));
+  }
+  const auto affected_other = driver.ApplyFileEdit("l3/rtl/other_pkg.sv",
+                                                   "package other_pkg;\n"
+                                                   "  typedef logic [15:0] t;\n"
+                                                   "endpackage\n",
+                                                   sv::Durability::kMedium);
+  EXPECT_TRUE(ContainsStr(affected_other, "l3/rtl/user_mod.sv"));
+
+  // 2. Interface hash changes when `scope_param_args` changes (`C#(8)::t` vs `C#(16)::t`).
+  const auto* holder_before = driver.Graph().GetUnit("l3/rtl/holder_pkg.sv");
+  EXPECT_TRUE(holder_before != nullptr);
+  const uint64_t hash_before = holder_before != nullptr ? holder_before->interface_hash : 0ULL;
+
+  (void)driver.ApplyFileEdit("l3/rtl/holder_pkg.sv",
+                             "package holder_pkg;\n"
+                             "  class C #(int W = 8);\n"
+                             "    typedef logic [W-1:0] t;\n"
+                             "  endclass\n"
+                             "  typedef C#(16)::t word_t;\n"
+                             "endpackage\n",
+                             sv::Durability::kMedium);
+  auto holder_after = driver.ParseUnit("l3/rtl/holder_pkg.sv");
+  EXPECT_TRUE(holder_after.has_value());
+  if (holder_after.has_value()) {
+    EXPECT_TRUE((*holder_after)->interface_hash != hash_before);
+  }
+
+  // 3. Multi-segment scope_segments interface hash distinguishes per-segment args:
+  //    `Outer#(4)::Inner::t` vs `Outer#(4)::Inner#(8)::t` vs `Outer#(6)::Inner#(8)::t`.
+  (void)driver.ApplyFileEdit("l3/rtl/holder_pkg.sv",
+                             "package holder_pkg;\n"
+                             "  class Outer #(int A = 1);\n"
+                             "    class Inner #(int B = 2);\n"
+                             "      typedef logic [A+B-1:0] t;\n"
+                             "    endclass\n"
+                             "  endclass\n"
+                             "  typedef Outer#(4)::Inner::t word_t;\n"
+                             "endpackage\n",
+                             sv::Durability::kMedium);
+  auto ms1 = driver.ParseUnit("l3/rtl/holder_pkg.sv");
+  EXPECT_TRUE(ms1.has_value());
+  const uint64_t ms_h1 = ms1.has_value() ? (*ms1)->interface_hash : 0ULL;
+
+  (void)driver.ApplyFileEdit("l3/rtl/holder_pkg.sv",
+                             "package holder_pkg;\n"
+                             "  class Outer #(int A = 1);\n"
+                             "    class Inner #(int B = 2);\n"
+                             "      typedef logic [A+B-1:0] t;\n"
+                             "    endclass\n"
+                             "  endclass\n"
+                             "  typedef Outer#(4)::Inner#(8)::t word_t;\n"
+                             "endpackage\n",
+                             sv::Durability::kMedium);
+  auto ms2 = driver.ParseUnit("l3/rtl/holder_pkg.sv");
+  EXPECT_TRUE(ms2.has_value());
+  const uint64_t ms_h2 = ms2.has_value() ? (*ms2)->interface_hash : 0ULL;
+  EXPECT_TRUE(ms_h2 != ms_h1);
+
+  (void)driver.ApplyFileEdit("l3/rtl/holder_pkg.sv",
+                             "package holder_pkg;\n"
+                             "  class Outer #(int A = 1);\n"
+                             "    class Inner #(int B = 2);\n"
+                             "      typedef logic [A+B-1:0] t;\n"
+                             "    endclass\n"
+                             "  endclass\n"
+                             "  typedef Outer#(6)::Inner#(8)::t word_t;\n"
+                             "endpackage\n",
+                             sv::Durability::kMedium);
+  auto ms3 = driver.ParseUnit("l3/rtl/holder_pkg.sv");
+  EXPECT_TRUE(ms3.has_value());
+  const uint64_t ms_h3 = ms3.has_value() ? (*ms3)->interface_hash : 0ULL;
+  EXPECT_TRUE(ms_h3 != ms_h2 && ms_h3 != ms_h1);
+}
+
 }  // namespace
 
 int main() {
@@ -1099,6 +1217,7 @@ int main() {
   TestWorkspaceDriverCancellation();
   TestWorkspaceDriverDependencyStrata();
   TestWave3bLrmEditionCaseQualifierDefparamAndConfig();
+  TestWorkspaceScopeParamArgsHashAndPkgDeps();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d check(s)\n", g_failures);

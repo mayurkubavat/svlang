@@ -1098,3 +1098,149 @@ fn mfcu_run_sources_matches_append_and_preserves_stringify_ws() {
     assert!(mfcu_texts.contains(&"\"lead   foo      bar\""));
     assert!(mfcu_texts.contains(&"\"alpha       beta\""));
 }
+
+#[test]
+fn macro_stringification_with_token_pasting_and_plain_string_guard() {
+    let src = concat!(
+        "`define PFX_SFX(ARG) `\"prefix_``ARG``_suffix`\"\n",
+        "`define BARE_PASTE(ARG) `\"``ARG```\"\n",
+        "`define ESC_QUOTE_PASTE(ARG) `\"msg `\\`\"``ARG```\\`\"`\"\n",
+        "`define EMBED_QUOTE_PASTE(ARG) `\"msg \"``ARG``\" end`\"\n",
+        "`define PASTE(a, b) a``b\n",
+        "`define STR(x) `\"x`\"\n",
+        "`define PLAIN_NO_EXPAND(ARG) \"``ARG``\"\n",
+        "localparam string s0 = `PFX_SFX(my_sig);\n",
+        "localparam string s1 = `BARE_PASTE(val_42);\n",
+        "localparam string s2 = `ESC_QUOTE_PASTE(sig_a);\n",
+        "localparam string s3 = `EMBED_QUOTE_PASTE(sig_b);\n",
+        "localparam string s4 = `STR(`PASTE(foo, bar));\n",
+        "localparam string s5 = `STR(left``right);\n",
+        "localparam string s6 = `PLAIN_NO_EXPAND(hello);\n",
+    );
+    let toks = pp(src);
+    assert!(toks.contains(&"\"prefix_my_sig_suffix\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"val_42\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"msg \\\"sig_a\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"msg \\\"sig_b\\\" end\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"foobar\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"leftright\"".to_string()), "toks={toks:?}");
+    // Negative guard (IEEE 1800-2023 §22.5.1): plain `"``ARG``"` outside `" ... `" must NOT expand.
+    assert!(toks.contains(&"\"``ARG``\"".to_string()), "toks={toks:?}");
+    assert!(!toks.contains(&"\"hello\"".to_string()), "toks={toks:?}");
+}
+
+#[test]
+fn macro_stringification_escapes_and_triple_quote_macro_quote_parity() {
+    let src = concat!(
+        "`define FMT(n) `\"line1\\n n`\"\n",
+        "`define FMT_T(t, ARG) `\"col1\\t ARG\\t t`\"\n",
+        "`define FMT_EMBED(n, t, ARG) `\"hdr \"a\\nb\\tARG\\t\" n t`\"\n",
+        "`define TQ_OBJ \"\"\"say \"hi\" ok\"\"\"\n",
+        "`define WRAP_TQ `\"tq=`TQ_OBJ`\"\n",
+        "`define INNER_Q `\"hello`\"\n",
+        "`define OUTER_Q `\"wrapped `INNER_Q`\"\n",
+        "`define STR(x) `\"x`\"\n",
+        "localparam string e0 = `FMT(42);\n",
+        "localparam string e1 = `FMT_T(end, val);\n",
+        "localparam string e2 = `FMT_EMBED(1, 2, ok);\n",
+        "localparam string e3 = `WRAP_TQ;\n",
+        "localparam string e4 = `STR(\"\"\"say \"hi\" ok\"\"\");\n",
+        "localparam string e5 = `OUTER_Q;\n",
+        "localparam string e6 = `STR(`\"hello`\");\n",
+    );
+    let toks = pp(src);
+    assert!(toks.contains(&"\"line1\\n 42\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"col1\\t val\\t end\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"hdr \\\"a\\nb\\tok\\t\\\" 1 2\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"tq=\\\"\\\"\\\"say \\\"hi\\\" ok\\\"\\\"\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"\\\"\\\"\\\"say \\\"hi\\\" ok\\\"\\\"\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"wrapped \\\"hello\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"\\\"hello\\\"\"".to_string()), "toks={toks:?}");
+}
+
+#[test]
+fn macro_stringification_nested_fn_comma_args_and_triple_quote_parity() {
+    let src = concat!(
+        "`define ID(y) y\n",
+        "`define WRAP(y) `\"[y]`\"\n",
+        "`define STR(x) `\"x`\"\n",
+        "`define OUTER_BIND(x) `\"`ID(`\"x`\")`\"\n",
+        "`define OUTER_PLAIN_Q(x) `\"`ID(\"x\")`\"\n",
+        "`define OUTER_ESC(n) `\"`ID(a\\n n)`\"\n",
+        "`define OUTER_PLAIN_ESC(n) `\"`ID(\"a\\n n\")`\"\n",
+        "`define OUTER_WRAP(x) `\"res=`WRAP(x)`\"\n",
+        "`define OUTER_PASTE0 `\"`ID(a``b)`\"\n",
+        "`define TQ_MQ(x) `\"\"\"\"a `\"x`\" b\"\"\"`\"\n",
+        "`define TQ_MQ_LIT `\"\"\"\"a `\" b\"\"\"`\"\n",
+        "`define FOO bar\n",
+        "`define TQ_NEST `\"\"\"\"a `FOO b\"\"\"`\"\n",
+        "localparam string p0 = `OUTER_BIND(val);\n",
+        "localparam string p1 = `OUTER_PLAIN_Q(val);\n",
+        "localparam string p2 = `OUTER_ESC(42);\n",
+        "localparam string p3 = `OUTER_PLAIN_ESC(42);\n",
+        "localparam string p4 = `OUTER_WRAP(hi);\n",
+        "localparam string p5 = `STR(`\"a, b`\");\n",
+        "localparam string p6 = `TQ_MQ(hi);\n",
+        "localparam string p7 = `TQ_MQ_LIT;\n",
+        "localparam string p8 = `OUTER_PLAIN_Q(\"hi\");\n",
+        "localparam string p9 = `OUTER_PLAIN_Q(`\"hi`\");\n",
+        "localparam string p10 = `OUTER_PASTE0;\n",
+        "localparam string p11 = `STR(\"a``b\");\n",
+        "localparam string p12 = `STR(\"\"\"a `\"hi`\" b\"\"\");\n",
+        "localparam string p13 = `TQ_NEST;\n",
+    );
+    let out = Preprocessor::new(Options::default()).run_source(src, "t.sv");
+    assert!(out.diagnostics.is_empty(), "diags={:?}", out.diagnostics);
+    let toks: Vec<String> = out.tokens.iter().map(|t| t.text.to_string()).collect();
+    assert!(toks.contains(&"\"\\\"val\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"a\\n 42\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"\\\"a\\n 42\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"res=\\\"[hi]\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"\\\"a, b\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"\\\"\\\"\\\"a \\\"hi\\\" b\\\"\\\"\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"\\\"\\\"\\\"a \\\" b\\\"\\\"\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"ab\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"\\\"a``b\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"\\\"\\\"\\\"a bar b\\\"\\\"\\\"\"".to_string()), "toks={toks:?}");
+    // Verify p0 and p1 both produced "\"val\"", p6 and p12 both produced "\"\"\"a \"hi\" b\"\"\"",
+    // and p8 and p9 both produced "\"\"hi\"\"".
+    assert_eq!(toks.iter().filter(|t| t.as_str() == "\"\\\"val\\\"\"").count(), 2, "toks={toks:?}");
+    assert_eq!(toks.iter().filter(|t| t.as_str() == "\"\\\"\\\"hi\\\"\\\"\"").count(), 2, "toks={toks:?}");
+    assert_eq!(
+        toks.iter().filter(|t| t.as_str() == "\"\\\"\\\"\\\"a \\\"hi\\\" b\\\"\\\"\\\"\"").count(),
+        2,
+        "toks={toks:?}"
+    );
+}
+
+#[test]
+fn macro_quote_empty_body_exponential_dag_respects_budget() {
+    let mut src = String::from("`define E0(x)\n");
+    for k in 1..=25 {
+        src.push_str(&format!("`define E{k}(x) `E{}(x)`E{}(x)\n", k - 1, k - 1));
+    }
+    src.push_str("`define TOP(x) `\"`E25(x)`\"\nlocalparam string s = `TOP(a);\n");
+    let opts = Options { max_expanded_tokens: 2048, ..Default::default() };
+    let out = Preprocessor::new(opts).run_source(&src, "empty_dag.sv");
+    assert!(
+        out.diagnostics.iter().any(|d| d.message.contains("macro expansion token budget exceeded")),
+        "expected budget-exceeded diagnostic, got {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn macro_quote_embedded_call_handles_multibyte_utf8() {
+    let src = concat!(
+        "`define ID(x) x\n",
+        "`define M `\"\"\"\"`ID(café)\"\"\"`\"\n",
+        "`define M2 `\"\"\"\"`ID(`\"é`\")\"\"\"`\"\n",
+        "localparam string u0 = `M;\n",
+        "localparam string u1 = `M2;\n",
+    );
+    let out = Preprocessor::new(Options::default()).run_source(src, "utf8_embed.sv");
+    assert!(out.diagnostics.is_empty(), "diags={:?}", out.diagnostics);
+    let toks: Vec<String> = out.tokens.iter().map(|t| t.text.to_string()).collect();
+    assert!(toks.contains(&"\"\\\"\\\"\\\"café\\\"\\\"\\\"\"".to_string()), "toks={toks:?}");
+    assert!(toks.contains(&"\"\\\"\\\"\\\"\\\"é\\\"\\\"\\\"\\\"\"".to_string()), "toks={toks:?}");
+}

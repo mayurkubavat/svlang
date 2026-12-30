@@ -200,6 +200,14 @@ struct ClassParamArg {
   ExprPtr expr_val;
 };
 
+/// Represents `ScopeSegment` (scope segment).
+struct ScopeSegment {
+  /// Identifier name.
+  std::string name;
+  /// Param args.
+  CompactVector<ClassParamArg> param_args;
+};
+
 /// Represents `DataType` (data type).
 struct DataType {
   /// Discriminator kind tag.
@@ -224,7 +232,9 @@ struct DataType {
   SourceLoc loc = SourceLoc::Unknown();
   CompactString type_name;     ///< For `kNamed` or `kVirtualInterface` (interface name).
   CompactString modport_name;  ///< Optional `.modport` on `virtual interface` or interface port.
-  CompactString package_name;  ///< Optional `pkg::type_name`.
+  CompactString package_name;  ///< Optional `pkg::type_name` (or unparameterized 1st prefix).
+  CompactVector<ScopeSegment>
+      scope_segments;  ///< Per-segment `[Outer#(4)::Inner#(8)::...]` class scopes before `::`.
   CompactVector<ClassParamArg> class_param_args;  ///< Parameterized class args `#(T, N)`.
   /// Packed array range dimensions.
   CompactVector<RangeDim> packed_dims;
@@ -312,14 +322,6 @@ struct DollarExpr {};
 struct NullExpr {};
 struct ThisExpr {};
 struct SuperExpr {};
-
-/// Represents `ScopeSegment` (scope segment).
-struct ScopeSegment {
-  /// Identifier name.
-  std::string name;
-  /// Param args.
-  CompactVector<ClassParamArg> param_args;
-};
 
 /// Represents `IdentExpr` (ident expr).
 struct IdentExpr {
@@ -1069,11 +1071,11 @@ struct SubprogramArg {
 /// IEEE 1800-2023 §8.20 / §8.21 / §18.5 override specifiers (`:initial`, `:extends`, `:final`).
 struct OverrideSpecifiers {
   /// Flag indicating whether is initial.
-  bool is_initial = false;
+  bool is_initial : 1 = false;
   /// Flag indicating whether is extends.
-  bool is_extends = false;
+  bool is_extends : 1 = false;
   /// Flag indicating whether is final.
-  bool is_final = false;
+  bool is_final : 1 = false;
 
   /// Equality comparison operator.
   [[nodiscard]] bool operator==(const OverrideSpecifiers&) const noexcept = default;
@@ -1081,28 +1083,6 @@ struct OverrideSpecifiers {
 
 /// Represents `SubprogramDecl` (subprogram decl).
 struct SubprogramDecl {
-  /// True for a `task`; false for a `function`.
-  bool is_task = false;
-  /// True when declared with `automatic` lifetime.
-  bool is_automatic = false;
-  /// Flag indicating whether has explicit static lifetime.
-  bool has_explicit_static_lifetime = false;
-  /// True when declared `virtual`.
-  bool is_virtual = false;
-  /// True when declared `static`.
-  bool is_static = false;
-  /// True when declared `extern`.
-  bool is_extern = false;
-  /// True when declared `pure`.
-  bool is_pure = false;
-  /// True when declared `local`.
-  bool is_local = false;
-  /// True when declared `protected`.
-  bool is_protected = false;
-  bool is_let = false;                ///< True for IEEE 1800-2023 §11.12 `let` declarations.
-  bool has_default_ctor_arg = false;  ///< True for IEEE 1800-2023 §8.17 `function new(default);`.
-  /// Override specs.
-  OverrideSpecifiers override_specs{};
   /// Return type.
   DataType return_type;
   /// Identifier name.
@@ -1121,6 +1101,28 @@ struct SubprogramDecl {
   SourceLoc loc = SourceLoc::Unknown();
   /// Source byte and line/column span.
   SourceSpan span{};
+  /// True for a `task`; false for a `function`.
+  bool is_task : 1 = false;
+  /// True when declared with `automatic` lifetime.
+  bool is_automatic : 1 = false;
+  /// Flag indicating whether has explicit static lifetime.
+  bool has_explicit_static_lifetime : 1 = false;
+  /// True when declared `virtual`.
+  bool is_virtual : 1 = false;
+  /// True when declared `static`.
+  bool is_static : 1 = false;
+  /// True when declared `extern`.
+  bool is_extern : 1 = false;
+  /// True when declared `pure`.
+  bool is_pure : 1 = false;
+  /// True when declared `local`.
+  bool is_local : 1 = false;
+  /// True when declared `protected`.
+  bool is_protected : 1 = false;
+  bool is_let : 1 = false;                ///< True for IEEE 1800-2023 §11.12 `let` declarations.
+  bool has_default_ctor_arg : 1 = false;  ///< True for IEEE 1800-2023 §8.17 `function new(default);`.
+  /// Override specs.
+  OverrideSpecifiers override_specs{};
 
   /// Returns the closing source location of this AST node.
   [[nodiscard]] SourceLoc EndLoc() const noexcept { return span.end; }

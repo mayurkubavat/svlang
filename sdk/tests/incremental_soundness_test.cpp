@@ -196,6 +196,7 @@ using namespace sv::syntax;
   out.type_name = dt.type_name;
   out.modport_name = dt.modport_name;
   out.package_name = dt.package_name;
+  out.scope_segments = CloneScopeChain(dt.scope_segments);
   out.class_param_args = CloneClassParamArgs(dt.class_param_args);
   out.packed_dims = CloneRangeDims(dt.packed_dims);
   out.struct_fields.reserve(dt.struct_fields.size());
@@ -3128,9 +3129,36 @@ void TestRealRtlDifferentialMutations() {
   EXPECT_EQ(CountFindingCode(r5.report, "ANL-LAT-001"), base_latches);
 }
 
+void TestCloneDataTypePreservesScopeSegments() {
+  sv::syntax::DataType dt;
+  dt.kind = sv::syntax::BaseTypeKind::kNamed;
+  dt.type_name = "vec_t";
+  sv::syntax::ScopeSegment seg;
+  seg.name = "C";
+  sv::syntax::ClassParamArg arg;
+  arg.expr_val = std::make_unique<sv::syntax::Expr>();
+  arg.expr_val->node = sv::syntax::IntLiteralExpr{.raw = "16"};
+  seg.param_args.push_back(std::move(arg));
+  dt.scope_segments.push_back(std::move(seg));
+
+  const sv::syntax::DataType cloned = ast_clone::CloneDataType(dt);
+  EXPECT_EQ(cloned.scope_segments.size(), 1u);
+  if (cloned.scope_segments.size() == 1u) {
+    EXPECT_EQ(cloned.scope_segments[0].name, "C");
+    EXPECT_EQ(cloned.scope_segments[0].param_args.size(), 1u);
+    if (cloned.scope_segments[0].param_args.size() == 1u &&
+        cloned.scope_segments[0].param_args[0].expr_val != nullptr) {
+      const auto* lit = std::get_if<sv::syntax::IntLiteralExpr>(
+          &cloned.scope_segments[0].param_args[0].expr_val->node);
+      EXPECT_TRUE(lit != nullptr && lit->raw == "16");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
+  TestCloneDataTypePreservesScopeSegments();
   TestSyntheticSoc28Mutations();
   TestRealRtlDifferentialMutations();
 

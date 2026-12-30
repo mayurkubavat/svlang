@@ -1045,6 +1045,21 @@ DataType Parser::CloneDataType(const DataType& dt) {
   out.modport_name = dt.modport_name;
   out.package_name = dt.package_name;
   out.loc = dt.loc;
+  for (const ScopeSegment& seg : dt.scope_segments) {
+    ScopeSegment cseg;
+    cseg.name = seg.name;
+    for (const ClassParamArg& a : seg.param_args) {
+      ClassParamArg ca;
+      ca.param_name = a.param_name;
+      ca.is_type = a.is_type;
+      if (a.type_val != nullptr) {
+        ca.type_val = std::make_unique<DataType>(CloneDataType(*a.type_val));
+      }
+      ca.expr_val = CloneExprSimple(a.expr_val.get());
+      cseg.param_args.push_back(std::move(ca));
+    }
+    out.scope_segments.push_back(std::move(cseg));
+  }
   for (const ClassParamArg& a : dt.class_param_args) {
     ClassParamArg ca;
     ca.param_name = a.param_name;

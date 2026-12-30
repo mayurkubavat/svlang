@@ -1150,8 +1150,39 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
     int bracket_depth = 0;
     std::string cur;
     bool in_str = false;
+    bool in_triple_str = false;
+    bool in_macro_str = false;
     while (pos < text.size() && paren_depth > 0) {
       const char ch = text[pos++];
+      if (in_macro_str) {
+        cur.push_back(ch);
+        if (ch == '`' && pos + 2 < text.size() && text[pos] == '\\' && text[pos + 1] == '`' &&
+            text[pos + 2] == '"') {
+          cur.append(text.substr(pos, 3));
+          pos += 3;
+        } else if (ch == '`' && pos + 1 < text.size() && text[pos] == '\\' &&
+                   text[pos + 1] == '"') {
+          cur.append(text.substr(pos, 2));
+          pos += 2;
+        } else if (ch == '`' && pos < text.size() && text[pos] == '`') {
+          cur.push_back(text[pos++]);
+        } else if (ch == '`' && pos < text.size() && text[pos] == '"') {
+          cur.push_back(text[pos++]);
+          in_macro_str = false;
+        }
+        continue;
+      }
+      if (in_triple_str) {
+        cur.push_back(ch);
+        if (ch == '\\' && pos < text.size()) {
+          cur.push_back(text[pos++]);
+        } else if (ch == '"' && pos + 1 < text.size() && text[pos] == '"' && text[pos + 1] == '"') {
+          cur.push_back(text[pos++]);
+          cur.push_back(text[pos++]);
+          in_triple_str = false;
+        }
+        continue;
+      }
       if (in_str) {
         cur.push_back(ch);
         if (ch == '\\' && pos < text.size()) {
@@ -1178,7 +1209,16 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
         cur.push_back(' ');
         continue;
       }
-      if (ch == '"') {
+      if (ch == '`' && pos < text.size() && text[pos] == '"') {
+        in_macro_str = true;
+        cur.push_back(ch);
+        cur.push_back(text[pos++]);
+      } else if (ch == '"' && pos + 1 < text.size() && text[pos] == '"' && text[pos + 1] == '"') {
+        in_triple_str = true;
+        cur.push_back(ch);
+        cur.push_back(text[pos++]);
+        cur.push_back(text[pos++]);
+      } else if (ch == '"') {
         in_str = true;
         cur.push_back(ch);
       } else if (ch == '(') {

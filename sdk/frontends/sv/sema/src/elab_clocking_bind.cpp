@@ -533,12 +533,28 @@ class VifSpecScanner {
   }
 
   void ScanDataType(const DataType& dt, const ElabScopeEnv& env) {
+    for (const ScopeSegment& seg : dt.scope_segments) {
+      if (!seg.param_args.empty()) {
+        TryRecordVifSpec(seg.name, seg.param_args, env);
+      }
+      for (const ClassParamArg& a : seg.param_args) {
+        if (a.type_val != nullptr) {
+          ScanDataType(*a.type_val, env);
+        }
+        if (a.expr_val != nullptr) {
+          ScanExpr(a.expr_val.get(), env);
+        }
+      }
+    }
     if (dt.kind == BaseTypeKind::kNamed && !dt.class_param_args.empty()) {
       TryRecordVifSpec(dt.type_name, dt.class_param_args, env);
     }
     for (const ClassParamArg& a : dt.class_param_args) {
       if (a.type_val != nullptr) {
         ScanDataType(*a.type_val, env);
+      }
+      if (a.expr_val != nullptr) {
+        ScanExpr(a.expr_val.get(), env);
       }
     }
   }
@@ -554,6 +570,14 @@ class VifSpecScanner {
             for (const ScopeSegment& seg : node.scope_chain) {
               if (!seg.param_args.empty()) {
                 TryRecordVifSpec(seg.name, seg.param_args, env);
+              }
+              for (const ClassParamArg& a : seg.param_args) {
+                if (a.type_val != nullptr) {
+                  ScanDataType(*a.type_val, env);
+                }
+                if (a.expr_val != nullptr) {
+                  ScanExpr(a.expr_val.get(), env);
+                }
               }
             }
           } else if constexpr (std::is_same_v<T, CallExpr>) {
@@ -655,6 +679,9 @@ class VifSpecScanner {
   }
 
   void ScanClass(const ClassDecl& cls, const ElabScopeEnv& env) {
+    for (const TypedefDecl& td : cls.typedefs) {
+      ScanDataType(td.type, env);
+    }
     for (const VarDecl& f : cls.fields) {
       ScanDataType(f.type, env);
       ScanExpr(f.init.get(), env);
@@ -680,6 +707,8 @@ class VifSpecScanner {
             if constexpr (std::is_same_v<T, VarDecl>) {
               ScanDataType(node.type, env);
               ScanExpr(node.init.get(), env);
+            } else if constexpr (std::is_same_v<T, TypedefDecl>) {
+              ScanDataType(node.type, env);
             } else if constexpr (std::is_same_v<T, ProcessDecl>) {
               ScanStmt(node.body.get(), env);
             } else if constexpr (std::is_same_v<T, SubprogramDecl>) {
