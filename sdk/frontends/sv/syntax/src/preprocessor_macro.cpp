@@ -645,7 +645,8 @@ Status Preprocessor::ParseTimescale(std::string_view text, size_t& pos, SourceLo
 
 Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
                                                   const std::vector<std::string>& args,
-                                                  SourceLoc call_loc) {
+                                                  SourceLoc call_loc, uint32_t initial_depth,
+                                                  DiagnosticCode* out_err_code) {
   if (!compiled.def.function_like && !compiled.has_backtick) {
     return compiled.def.body;
   }
@@ -656,7 +657,15 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
     const std::vector<std::string>& outer_active;
     SourceLoc call_loc;
     uint64_t& expansion_count;
+    DiagnosticCode* out_err_code = nullptr;
     std::vector<std::string_view> local_active;
+
+    [[nodiscard]] Error MakeErr(DiagnosticCode code, std::string msg) const {
+      if (out_err_code != nullptr) {
+        *out_err_code = code;
+      }
+      return Error::Make(ErrorCode::kCompile, std::move(msg), call_loc);
+    }
 
     struct ActiveGuard {
       std::vector<std::string_view>& stack;
@@ -692,10 +701,9 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
 
     [[nodiscard]] Status CheckSize(size_t sz, std::string_view macro_name) const {
       if (options.max_expanded_bytes > 0 && sz > options.max_expanded_bytes) {
-        return std::unexpected(Error::Make(ErrorCode::kCompile,
-                                           sv::Format("expanded macro '`{}' exceeds {} bytes limit",
-                                                      macro_name, options.max_expanded_bytes),
-                                           call_loc));
+        return std::unexpected(MakeErr(DiagnosticCode::kPpMacroDepth,
+                                       sv::Format("expanded macro '`{}' exceeds {} bytes limit",
+                                                  macro_name, options.max_expanded_bytes)));
       }
       return OkStatus();
     }
@@ -706,21 +714,19 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
                                                 uint32_t depth) {
       if (depth >= options.max_macro_depth) {
         return std::unexpected(
-            Error::Make(ErrorCode::kCompile,
-                        sv::Format("macro expansion depth exceeded for '`{}'", mname), call_loc));
+            MakeErr(DiagnosticCode::kPpMacroDepth,
+                    sv::Format("macro expansion depth exceeded for '`{}'", mname)));
       }
       if (options.max_macro_expansions > 0 && expansion_count >= options.max_macro_expansions) {
-        return std::unexpected(
-            Error::Make(ErrorCode::kCompile,
-                        sv::Format("macro expansion limit ({}) exceeded at '`{}'",
-                                   options.max_macro_expansions, mname),
-                        call_loc));
+        return std::unexpected(MakeErr(DiagnosticCode::kPpMacroDepth,
+                                       sv::Format("macro expansion limit ({}) exceeded at '`{}'",
+                                                  options.max_macro_expansions, mname)));
       }
       ++expansion_count;
       if (target.self_referencing && IsActiveMacro(mname)) {
-        return std::unexpected(Error::Make(
-            ErrorCode::kCompile, sv::Format("recursive macro expansion detected for '`{}'", mname),
-            call_loc));
+        return std::unexpected(
+            MakeErr(DiagnosticCode::kPpMacroDepth,
+                    sv::Format("recursive macro expansion detected for '`{}'", mname)));
       }
       ActiveGuard guard(local_active, target.self_referencing, mname);
       auto sub = Substitute(target, sub_args, depth + 1);
@@ -964,10 +970,9 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
       if (def.function_like) {
         if (a.size() > def.params.size()) {
           return std::unexpected(
-              Error::Make(ErrorCode::kCompile,
-                          sv::Format("macro '`{}' expects at most {} arguments, got {}", def.name,
-                                     def.params.size(), a.size()),
-                          call_loc));
+              MakeErr(DiagnosticCode::kPpMacroArgs,
+                      sv::Format("macro '`{}' expects at most {} arguments, got {}", def.name,
+                                 def.params.size(), a.size())));
         }
         for (size_t idx = 0; idx < def.params.size(); ++idx) {
           if (idx < a.size() && !a[idx].empty()) {
@@ -977,11 +982,9 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
           } else if (idx < a.size()) {
             add_binding(def.params[idx], std::string_view{});
           } else {
-            return std::unexpected(
-                Error::Make(ErrorCode::kCompile,
-                            sv::Format("macro '`{}' expects {} arguments, got {}", def.name,
-                                       def.params.size(), a.size()),
-                            call_loc));
+            return std::unexpected(MakeErr(DiagnosticCode::kPpMacroArgs,
+                                           sv::Format("macro '`{}' expects {} arguments, got {}",
+                                                      def.name, def.params.size(), a.size())));
           }
         }
       } else if (!c.has_backtick) {
@@ -1176,12 +1179,13 @@ Result<std::string> Preprocessor::SubstituteMacro(const CompiledMacro& compiled,
       .outer_active = active_macros_,
       .call_loc = call_loc,
       .expansion_count = macro_expansion_count_,
+      .out_err_code = out_err_code,
       .local_active = {},
   };
   if (compiled.self_referencing) {
     substitutor.local_active.push_back(compiled.def.name);
   }
-  return substitutor.Substitute(compiled, args, 0);
+  return substitutor.Substitute(compiled, args, initial_depth);
 }
 
 }  // namespace sv::syntax

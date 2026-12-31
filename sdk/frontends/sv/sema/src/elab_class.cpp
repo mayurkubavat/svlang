@@ -185,14 +185,90 @@ namespace {
 constexpr uint32_t kMaxNestedClassDepth = 32u;
 
 struct SubstEnv {
-  std::unordered_map<std::string, ResolvedType> type_params;
-  std::unordered_map<std::string, Logic4> val_params;
-  std::unordered_map<std::string, std::string> str_params;
-  std::unordered_map<std::string, AggregateConstValue> agg_params;
-  std::unordered_map<std::string, ResolvedType> param_types;
+  /// Incremental `ElabScopeEnv` overlay holding local class/scope bindings (`params` for
+  /// value/string params, `AggregateParams()`, `ParamTypes()`, and `Typedefs()` for type params).
+  /// `overlay.parent` stays `nullptr` at rest and is wired transiently via RAII to the cached
+  /// base `ElabScopeEnv` during constant evaluation, avoiding map copies on every eval call.
+  mutable ElabScopeEnv overlay;
   std::vector<const ElabScopeEnv*> imported_pkgs;
   std::vector<std::string> wildcard_imported_pkg_names;
   std::unordered_map<std::string, std::string> explicit_imported_sym_pkgs;
+
+  SubstEnv() = default;
+  SubstEnv(const SubstEnv& other)
+      : overlay(other.overlay),
+        imported_pkgs(other.imported_pkgs),
+        wildcard_imported_pkg_names(other.wildcard_imported_pkg_names),
+        explicit_imported_sym_pkgs(other.explicit_imported_sym_pkgs) {
+    overlay.parent = nullptr;
+  }
+  SubstEnv& operator=(const SubstEnv& other) {
+    if (this != &other) {
+      overlay = other.overlay;
+      overlay.parent = nullptr;
+      imported_pkgs = other.imported_pkgs;
+      wildcard_imported_pkg_names = other.wildcard_imported_pkg_names;
+      explicit_imported_sym_pkgs = other.explicit_imported_sym_pkgs;
+    }
+    return *this;
+  }
+  SubstEnv(SubstEnv&& other) noexcept
+      : overlay(std::move(other.overlay)),
+        imported_pkgs(std::move(other.imported_pkgs)),
+        wildcard_imported_pkg_names(std::move(other.wildcard_imported_pkg_names)),
+        explicit_imported_sym_pkgs(std::move(other.explicit_imported_sym_pkgs)) {
+    overlay.parent = nullptr;
+  }
+  SubstEnv& operator=(SubstEnv&& other) noexcept {
+    if (this != &other) {
+      overlay = std::move(other.overlay);
+      overlay.parent = nullptr;
+      imported_pkgs = std::move(other.imported_pkgs);
+      wildcard_imported_pkg_names = std::move(other.wildcard_imported_pkg_names);
+      explicit_imported_sym_pkgs = std::move(other.explicit_imported_sym_pkgs);
+    }
+    return *this;
+  }
+
+  void SetTypeParam(const std::string& name, ResolvedType rt) {
+    overlay.Typedefs().insert_or_assign(name, std::move(rt));
+  }
+  void SetValParam(const std::string& name, Logic4 val) {
+    overlay.params.insert_or_assign(name, ConstValue{std::move(val)});
+  }
+  void SetStrParam(const std::string& name, std::string val) {
+    overlay.params.insert_or_assign(name, ConstValue{std::move(val)});
+  }
+  void SetAggParam(const std::string& name, AggregateConstValue val) {
+    overlay.AggregateParams().insert_or_assign(name, std::move(val));
+  }
+  void SetParamType(const std::string& name, ResolvedType rt) {
+    overlay.ParamTypes().insert_or_assign(name, std::move(rt));
+  }
+
+  [[nodiscard]] const ResolvedType* FindTypeParam(const std::string& name) const noexcept {
+    const auto* r = overlay.RareOrNull();
+    if (r == nullptr || r->typedefs.empty()) {
+      return nullptr;
+    }
+    const auto it = r->typedefs.find(name);
+    return (it != r->typedefs.end()) ? &it->second : nullptr;
+  }
+  [[nodiscard]] bool HasTypeParam(const std::string& name) const noexcept {
+    return FindTypeParam(name) != nullptr;
+  }
+  [[nodiscard]] const std::string* FindStrParam(const std::string& name) const noexcept {
+    const auto it = overlay.params.find(name);
+    return (it != overlay.params.end()) ? std::get_if<std::string>(&it->second) : nullptr;
+  }
+  [[nodiscard]] bool HasLocalBindings() const noexcept {
+    if (!overlay.params.empty()) {
+      return true;
+    }
+    const auto* r = overlay.RareOrNull();
+    return r != nullptr &&
+           (!r->aggregate_params.empty() || !r->param_types.empty() || !r->typedefs.empty());
+  }
 };
 
 class SpecDiscoverer {
@@ -351,7 +427,7 @@ class SpecDiscoverer {
         active_pkg_name_.clear();
       }
       const SubstEnv senv = BuildSubstEnv(cls, sit->second);
-      ScanClassBody(cls, senv);
+      ScanClassBody(cls, senv, 0u, mangled);
       active_pkg_env_ = prev_pkg;
       active_pkg_name_ = std::move(prev_pkg_name);
     }
@@ -519,58 +595,122 @@ class SpecDiscoverer {
     }
   }
 
-  static ElabScopeEnv MakeEvalEnv(const SubstEnv& senv, const ElabScopeEnv* parent) {
-    ElabScopeEnv env;
-    env.parent = parent;
-    for (const auto& [k, v] : senv.val_params) {
-      env.params.insert_or_assign(k, v);
+  struct BaseEvalEnvKey {
+    const ElabScopeEnv* active_pkg_env = nullptr;
+    std::vector<const ElabScopeEnv*> imported_pkgs;
+    std::vector<std::pair<std::string, std::string>> explicit_sym_pkgs;
+
+    bool operator==(const BaseEvalEnvKey&) const noexcept = default;
+  };
+
+  struct BaseEvalEnvKeyHash {
+    [[nodiscard]] size_t operator()(const BaseEvalEnvKey& k) const noexcept {
+      auto hash_combine = [](size_t& h, size_t v) noexcept {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
+      };
+      size_t h = std::hash<const ElabScopeEnv*>{}(k.active_pkg_env);
+      for (const ElabScopeEnv* p : k.imported_pkgs) {
+        hash_combine(h, std::hash<const ElabScopeEnv*>{}(p));
+      }
+      for (const auto& [sym, pname] : k.explicit_sym_pkgs) {
+        hash_combine(h, std::hash<std::string_view>{}(sym));
+        hash_combine(h, std::hash<std::string_view>{}(pname));
+      }
+      return h;
     }
-    for (const auto& [k, v] : senv.str_params) {
-      env.params.insert_or_assign(k, v);
+  };
+
+  struct BindingLocalKey {
+    const ClassDecl* cls = nullptr;
+    std::string spec_key;
+
+    bool operator==(const BindingLocalKey&) const noexcept = default;
+  };
+
+  struct BindingLocalKeyHash {
+    [[nodiscard]] size_t operator()(const BindingLocalKey& k) const noexcept {
+      size_t h = std::hash<const ClassDecl*>{}(k.cls);
+      h ^=
+          std::hash<std::string_view>{}(k.spec_key) + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
+      return h;
     }
-    for (const auto& [k, v] : senv.agg_params) {
-      env.AggregateParams().insert_or_assign(k, v);
+  };
+
+  [[nodiscard]] bool MatchesBaseKey(const BaseEvalEnvKey& key,
+                                    const SubstEnv& senv) const noexcept {
+    if (key.active_pkg_env != active_pkg_env_ ||
+        key.imported_pkgs.size() != senv.imported_pkgs.size() ||
+        key.explicit_sym_pkgs.size() != senv.explicit_imported_sym_pkgs.size()) {
+      return false;
     }
-    for (const auto& [k, v] : senv.param_types) {
-      env.ParamTypes().insert_or_assign(k, v);
+    if (key.imported_pkgs != senv.imported_pkgs) {
+      return false;
     }
-    for (const auto& [k, v] : senv.type_params) {
-      env.Typedefs().insert_or_assign(k, v);
+    for (const auto& [sym, pname] : key.explicit_sym_pkgs) {
+      const auto it = senv.explicit_imported_sym_pkgs.find(sym);
+      if (it == senv.explicit_imported_sym_pkgs.end() || it->second != pname) {
+        return false;
+      }
     }
-    return env;
+    return true;
   }
 
-  ElabScopeEnv MakeFullEvalEnv(const SubstEnv& senv) const {
-    ElabScopeEnv env;
-    env.parent = &unit_scope_;
+  [[nodiscard]] const ElabScopeEnv* GetBaseEvalEnv(const SubstEnv& senv) const {
+    if (active_pkg_env_ == nullptr && senv.imported_pkgs.empty() &&
+        senv.explicit_imported_sym_pkgs.empty()) {
+      return &unit_scope_;
+    }
+    if (last_base_key_ != nullptr && MatchesBaseKey(*last_base_key_, senv)) {
+      return last_base_env_;
+    }
+
+    BaseEvalEnvKey key;
+    key.active_pkg_env = active_pkg_env_;
+    key.imported_pkgs = senv.imported_pkgs;
+    if (!senv.explicit_imported_sym_pkgs.empty()) {
+      key.explicit_sym_pkgs.reserve(senv.explicit_imported_sym_pkgs.size());
+      for (const auto& [sym, pname] : senv.explicit_imported_sym_pkgs) {
+        key.explicit_sym_pkgs.emplace_back(sym, pname);
+      }
+      std::ranges::sort(key.explicit_sym_pkgs);
+    }
+
+    if (const auto it = base_eval_env_cache_.find(key); it != base_eval_env_cache_.end()) {
+      last_base_key_ = &it->first;
+      last_base_env_ = it->second.get();
+      return last_base_env_;
+    }
+
+    auto env = std::make_unique<ElabScopeEnv>();
+    env->parent = &unit_scope_;
     auto merge_scope = [&](const ElabScopeEnv* scope, bool as_wildcard_alias) {
       if (scope == nullptr) {
         return;
       }
       for (const auto& [k, v] : scope->params) {
-        env.params.insert_or_assign(k, v);
+        env->params.insert_or_assign(k, v);
       }
       if (const auto* sr = scope->RareOrNull(); sr != nullptr) {
         for (const auto& [k, v] : sr->array_params) {
-          env.ArrayParams().insert_or_assign(k, v);
+          env->ArrayParams().insert_or_assign(k, v);
         }
         for (const auto& [k, v] : sr->aggregate_params) {
-          env.AggregateParams().insert_or_assign(k, v);
+          env->AggregateParams().insert_or_assign(k, v);
         }
         for (const auto& [k, v] : sr->param_types) {
-          env.ParamTypes().insert_or_assign(k, v);
+          env->ParamTypes().insert_or_assign(k, v);
         }
         for (const auto& [k, v] : sr->typedefs) {
-          env.Typedefs().insert_or_assign(k, v);
+          env->Typedefs().insert_or_assign(k, v);
         }
         for (const auto& [k, v] : sr->enums) {
-          env.Enums().insert_or_assign(k, v);
+          env->Enums().insert_or_assign(k, v);
         }
         for (const auto& [k, v] : sr->functions) {
-          env.Functions().insert_or_assign(k, v);
+          env->Functions().insert_or_assign(k, v);
         }
         for (const auto& [k, v] : sr->scoped_const_aliases) {
-          auto& dst = env.ScopedConstAliases();
+          auto& dst = env->ScopedConstAliases();
           if (as_wildcard_alias) {
             const auto existing = dst.find(k);
             if (existing == dst.end() || existing->second.is_wildcard) {
@@ -585,78 +725,62 @@ class SpecDiscoverer {
     for (const ElabScopeEnv* imp : senv.imported_pkgs) {
       merge_scope(imp, /*as_wildcard_alias=*/true);
     }
-    for (const auto& [sym, pname] : senv.explicit_imported_sym_pkgs) {
+    for (const auto& [sym, pname] : key.explicit_sym_pkgs) {
       if (const auto pit = pkg_envs_.find(pname); pit != pkg_envs_.end()) {
         if (const ScopedConstAlias* alias = pit->second.FindScopedConstAlias(sym);
             alias != nullptr) {
-          env.ScopedConstAliases().insert_or_assign(
+          env->ScopedConstAliases().insert_or_assign(
               sym, ScopedConstAlias{alias->target_key, /*is_wildcard=*/false});
         }
       }
     }
     merge_scope(active_pkg_env_, /*as_wildcard_alias=*/false);
-    for (const auto& [k, v] : senv.val_params) {
-      env.params.insert_or_assign(k, v);
+
+    auto [ins_it, _] = base_eval_env_cache_.emplace(std::move(key), std::move(env));
+    last_base_key_ = &ins_it->first;
+    last_base_env_ = ins_it->second.get();
+    return last_base_env_;
+  }
+
+  template <typename Fn>
+  decltype(auto) WithFullEvalEnv(const SubstEnv& senv, Fn&& fn) const {
+    const ElabScopeEnv* base_env = GetBaseEvalEnv(senv);
+    if (!senv.HasLocalBindings()) {
+      return fn(*base_env);
     }
-    for (const auto& [k, v] : senv.str_params) {
-      env.params.insert_or_assign(k, v);
-    }
-    for (const auto& [k, v] : senv.agg_params) {
-      env.AggregateParams().insert_or_assign(k, v);
-    }
-    for (const auto& [k, v] : senv.param_types) {
-      env.ParamTypes().insert_or_assign(k, v);
-    }
-    for (const auto& [k, v] : senv.type_params) {
-      env.Typedefs().insert_or_assign(k, v);
-    }
-    return env;
+    struct ScopedOverlayParent {
+      const ElabScopeEnv*& slot;
+      const ElabScopeEnv* saved;
+      ScopedOverlayParent(const ElabScopeEnv*& s, const ElabScopeEnv* next) noexcept
+          : slot(s), saved(s) {
+        slot = next;
+      }
+      ~ScopedOverlayParent() noexcept { slot = saved; }
+      ScopedOverlayParent(const ScopedOverlayParent&) = delete;
+      ScopedOverlayParent& operator=(const ScopedOverlayParent&) = delete;
+    } overlay_guard(senv.overlay.parent, base_env);
+    return fn(senv.overlay);
   }
 
   Result<int64_t> EvalConstI64(const Expr& e, const SubstEnv& senv) const {
-    auto try_with_parent = [&](const ElabScopeEnv* parent) -> Result<int64_t> {
-      if (senv.val_params.empty() && senv.str_params.empty() && senv.type_params.empty() &&
-          senv.agg_params.empty() && senv.param_types.empty()) {
-        return EvalElabConstI64(e, *parent, pkg_envs_);
-      }
-      const ElabScopeEnv env = MakeEvalEnv(senv, parent);
+    return WithFullEvalEnv(senv, [&](const ElabScopeEnv& env) -> Result<int64_t> {
       return EvalElabConstI64(e, env, pkg_envs_);
-    };
-    if (active_pkg_env_ != nullptr) {
-      if (auto r = try_with_parent(active_pkg_env_); r.has_value()) {
-        return r;
-      }
-    }
-    if (auto r = try_with_parent(&unit_scope_); r.has_value()) {
-      return r;
-    }
-    for (auto it = senv.imported_pkgs.rbegin(); it != senv.imported_pkgs.rend(); ++it) {
-      if (*it != nullptr) {
-        if (auto r = try_with_parent(*it); r.has_value()) {
-          return r;
-        }
-      }
-    }
-    if (!senv.imported_pkgs.empty() || active_pkg_env_ != nullptr) {
-      const ElabScopeEnv full_env = MakeFullEvalEnv(senv);
-      return EvalElabConstI64(e, full_env, pkg_envs_);
-    }
-    return std::unexpected(Error::Make(ErrorCode::kElaboration, "unresolved constant expression"));
+    });
   }
 
   Result<ConstValue> EvalConstVal(const Expr& e, const SubstEnv& senv,
                                   const ResolvedType* target_rt = nullptr) const {
-    const ElabScopeEnv full_env = MakeFullEvalEnv(senv);
-    Result<ConstValue> res = [&]() -> Result<ConstValue> {
-      if (const auto* pat = std::get_if<AssignPatternExpr>(&e.node); pat != nullptr) {
-        return EvalElabAssignPattern(*pat, target_rt, full_env, pkg_envs_, e.loc);
-      }
-      const std::optional<uint32_t> ctx_w =
-          (target_rt != nullptr && target_rt->is_packed && target_rt->width > 0u)
-              ? std::optional<uint32_t>{target_rt->width}
-              : std::nullopt;
-      return EvalElabConst(e, full_env, pkg_envs_, ctx_w, std::nullopt);
-    }();
+    Result<ConstValue> res =
+        WithFullEvalEnv(senv, [&](const ElabScopeEnv& full_env) -> Result<ConstValue> {
+          if (const auto* pat = std::get_if<AssignPatternExpr>(&e.node); pat != nullptr) {
+            return EvalElabAssignPattern(*pat, target_rt, full_env, pkg_envs_, e.loc);
+          }
+          const std::optional<uint32_t> ctx_w =
+              (target_rt != nullptr && target_rt->is_packed && target_rt->width > 0u)
+                  ? std::optional<uint32_t>{target_rt->width}
+                  : std::nullopt;
+          return EvalElabConst(e, full_env, pkg_envs_, ctx_w, std::nullopt);
+        });
     if (!res.has_value()) {
       return res;
     }
@@ -681,8 +805,9 @@ class SpecDiscoverer {
   Result<AggregateConstValue> EvalAggregateVal(
       const Expr& e, const SubstEnv& senv, const ResolvedType* target_rt = nullptr,
       const std::vector<ResolvedUnpackedDim>* target_dims = nullptr) const {
-    const ElabScopeEnv full_env = MakeFullEvalEnv(senv);
-    return EvalElabAggregateConst(e, full_env, pkg_envs_, target_rt, target_dims);
+    return WithFullEvalEnv(senv, [&](const ElabScopeEnv& full_env) -> Result<AggregateConstValue> {
+      return EvalElabAggregateConst(e, full_env, pkg_envs_, target_rt, target_dims);
+    });
   }
 
   bool BindParamToSubstEnv(const ParamDecl& pd, SubstEnv& local_env, uint32_t depth = 0u) {
@@ -691,8 +816,7 @@ class SpecDiscoverer {
     }
     if (pd.is_type_param) {
       if (pd.has_default_type) {
-        local_env.type_params.insert_or_assign(pd.name,
-                                               ResolveSimpleType(pd.type, local_env, depth));
+        local_env.SetTypeParam(pd.name, ResolveSimpleType(pd.type, local_env, depth));
         return true;
       }
       return false;
@@ -704,9 +828,10 @@ class SpecDiscoverer {
     ResolvedType prt = ResolveSimpleType(pd.type, local_env, depth);
     std::vector<ResolvedUnpackedDim> udims;
     if (!pd.unpacked_dims.empty()) {
-      const ElabScopeEnv full_env = MakeFullEvalEnv(local_env);
-      if (auto ur = ResolveUnpackedDimsElab(pd.unpacked_dims, full_env, pkg_envs_);
-          ur.has_value()) {
+      auto ur = WithFullEvalEnv(local_env, [&](const ElabScopeEnv& full_env) {
+        return ResolveUnpackedDimsElab(pd.unpacked_dims, full_env, pkg_envs_);
+      });
+      if (ur.has_value()) {
         udims = std::move(*ur);
       }
     }
@@ -719,33 +844,33 @@ class SpecDiscoverer {
       if (auto agg = EvalAggregateVal(*pd.default_value, local_env, &prt,
                                       udims.empty() ? nullptr : &udims);
           agg.has_value()) {
-        local_env.agg_params.insert_or_assign(pd.name, std::move(*agg));
-        local_env.param_types.insert_or_assign(pd.name, std::move(prt));
+        local_env.SetAggParam(pd.name, std::move(*agg));
+        local_env.SetParamType(pd.name, std::move(prt));
         return true;
       }
       return false;
     }
     if (const auto* sl = std::get_if<StringLiteralExpr>(&pd.default_value->node); sl != nullptr) {
-      local_env.str_params.insert_or_assign(pd.name, sl->value);
+      local_env.SetStrParam(pd.name, sl->value);
       return true;
     }
     if (!has_explicit_type) {
       if (auto agg = EvalAggregateVal(*pd.default_value, local_env, nullptr, nullptr);
           agg.has_value() && !agg->IsScalar()) {
-        local_env.agg_params.insert_or_assign(pd.name, std::move(*agg));
+        local_env.SetAggParam(pd.name, std::move(*agg));
         return true;
       }
     }
     if (auto cv = EvalConstVal(*pd.default_value, local_env, has_explicit_type ? &prt : nullptr);
         cv.has_value()) {
       if (const auto* sv = std::get_if<std::string>(&(*cv)); sv != nullptr) {
-        local_env.str_params.insert_or_assign(pd.name, *sv);
+        local_env.SetStrParam(pd.name, *sv);
         return true;
       }
       if (const auto* lv = std::get_if<Logic4>(&(*cv)); lv != nullptr) {
-        local_env.val_params.insert_or_assign(pd.name, *lv);
+        local_env.SetValParam(pd.name, *lv);
         if (has_explicit_type) {
-          local_env.param_types.insert_or_assign(pd.name, std::move(prt));
+          local_env.SetParamType(pd.name, std::move(prt));
         }
         return true;
       }
@@ -820,17 +945,28 @@ class SpecDiscoverer {
         Logic4 elem_lv = (i == 0u && explicit_lv.has_value())
                              ? *explicit_lv
                              : Logic4::FromI64(width, cur_val, is_signed);
-        local_env.val_params.insert_or_assign(names[i], std::move(elem_lv));
+        local_env.SetValParam(names[i], std::move(elem_lv));
         ++cur_val;
       }
       next_val = cur_val;
     }
   }
 
-  void BindClassLocalMembers(const ClassDecl& cls, SubstEnv& local_env, uint32_t depth = 0u) {
+  void BindClassLocalMembers(const ClassDecl& cls, SubstEnv& local_env, uint32_t depth = 0u,
+                             std::string_view spec_key = {}) {
     if (depth > 32u) {
       return;
     }
+    const BindingLocalKey key{.cls = &cls, .spec_key = std::string(spec_key)};
+    if (!binding_locals_.insert(key).second) {
+      return;
+    }
+    struct BindingLocalGuard {
+      std::unordered_set<BindingLocalKey, BindingLocalKeyHash>& set;
+      const BindingLocalKey& key;
+      ~BindingLocalGuard() { set.erase(key); }
+    } bl_guard{binding_locals_, key};
+
     std::vector<const ParamDecl*> unresolved_local_params;
     for (const ParamDecl& lp : cls.local_params) {
       if (!BindParamToSubstEnv(lp, local_env, depth)) {
@@ -840,15 +976,17 @@ class SpecDiscoverer {
     for (const TypedefDecl& td : cls.typedefs) {
       ResolvedType trt = ResolveSimpleType(td.type, local_env, depth);
       if (!td.unpacked_dims.empty()) {
-        const ElabScopeEnv fenv = MakeFullEvalEnv(local_env);
-        if (auto ur = ResolveUnpackedDimsElab(td.unpacked_dims, fenv, pkg_envs_); ur.has_value()) {
+        auto ur = WithFullEvalEnv(local_env, [&](const ElabScopeEnv& fenv) {
+          return ResolveUnpackedDimsElab(td.unpacked_dims, fenv, pkg_envs_);
+        });
+        if (ur.has_value()) {
           trt.unpacked_dims.insert(trt.unpacked_dims.end(), ur->begin(), ur->end());
         }
       }
       if (td.type.kind == BaseTypeKind::kEnum) {
         BindEnumMembersToSubstEnv(td.type, local_env);
       }
-      local_env.type_params.insert_or_assign(td.name, std::move(trt));
+      local_env.SetTypeParam(td.name, std::move(trt));
     }
     for (const VarDecl& f : cls.fields) {
       if (f.type.kind == BaseTypeKind::kEnum) {
@@ -1162,7 +1300,7 @@ class SpecDiscoverer {
 
   [[nodiscard]] bool IsClassOrTypeParam(std::string_view name, const SubstEnv& senv) const {
     const std::string key(name);
-    if (senv.type_params.contains(key)) {
+    if (senv.HasTypeParam(key)) {
       return true;
     }
     if (classes_.contains(key) || colliding_class_names_.contains(key)) {
@@ -1220,6 +1358,7 @@ class SpecDiscoverer {
       return res;
     }
 
+    std::string cur_spec_key;
     for (size_t si = 0; si < segs.size(); ++si) {
       if (!res.cur_qual.empty()) {
         res.cur_qual.append("::");
@@ -1246,6 +1385,7 @@ class SpecDiscoverer {
       if (!scls->params.empty()) {
         const std::string mangled =
             RegisterSpec(res.cur_qual, *segs[si].args, senv, res.pkg_qual, enc_ptr);
+        cur_spec_key = mangled;
         if (const auto sit = specs_.find(mangled); sit != specs_.end()) {
           next_env = BuildSubstEnv(*scls, sit->second, enc_ptr);
         } else {
@@ -1255,8 +1395,10 @@ class SpecDiscoverer {
             SeedEnclosingClassEnv(*scls, next_env);
           }
           MergeClassImportsIntoEnv(*scls, next_env);
-          for (const ParamDecl& p : scls->params) {
-            (void)BindParamToSubstEnv(p, next_env, depth + 1u);
+          if (!resolving_defaults_.contains(scls)) {
+            for (const ParamDecl& p : scls->params) {
+              (void)BindParamToSubstEnv(p, next_env, depth + 1u);
+            }
           }
         }
       } else {
@@ -1289,14 +1431,7 @@ class SpecDiscoverer {
         }
       } restore{active_pkg_env_, active_pkg_name_, prev_pkg, std::move(prev_pkg_name)};
 
-      if (resolving_defaults_.insert(scls).second) {
-        struct LocalGuard {
-          std::unordered_set<const ClassDecl*>& set;
-          const ClassDecl* ptr;
-          ~LocalGuard() { set.erase(ptr); }
-        } lguard{resolving_defaults_, scls};
-        BindClassLocalMembers(*scls, next_env, depth + 1u);
-      }
+      BindClassLocalMembers(*scls, next_env, depth + 1u, cur_spec_key);
       res.env = std::move(next_env);
       res.last_cls = scls;
       res.has_env = true;
@@ -1338,9 +1473,8 @@ class SpecDiscoverer {
     if (!is_own_type_member) {
       return std::nullopt;
     }
-    if (const auto tit = chain.env.type_params.find(std::string(member_name));
-        tit != chain.env.type_params.end()) {
-      return tit->second;
+    if (const ResolvedType* rt = chain.env.FindTypeParam(std::string(member_name)); rt != nullptr) {
+      return *rt;
     }
     return std::nullopt;
   }
@@ -1392,8 +1526,8 @@ class SpecDiscoverer {
           }
         }
       } else {
-        if (const auto tit = senv.type_params.find(dt.type_name); tit != senv.type_params.end()) {
-          return finalize_named(tit->second);
+        if (const ResolvedType* rt = senv.FindTypeParam(dt.type_name); rt != nullptr) {
+          return finalize_named(*rt);
         }
         if (active_pkg_env_ != nullptr) {
           if (const auto* t = active_pkg_env_->FindTypedef(dt.type_name); t != nullptr) {
@@ -1518,7 +1652,7 @@ class SpecDiscoverer {
             dt.package_name, dt.scope_segments, dt.type_name, dt.class_param_args, senv, depth);
       } else if (!dt.class_param_args.empty()) {
         rt.type_name = RegisterSpec(dt.type_name, dt.class_param_args, senv, dt.package_name);
-      } else if (!dt.package_name.empty() || !senv.type_params.contains(dt.type_name)) {
+      } else if (!dt.package_name.empty() || !senv.HasTypeParam(dt.type_name)) {
         auto [base_key, cls] = FindClassDeclWithKey(dt.type_name, dt.package_name, &senv);
         if (cls != nullptr) {
           if (!cls->params.empty()) {
@@ -1529,9 +1663,10 @@ class SpecDiscoverer {
         }
       }
     } else if (dt.kind == BaseTypeKind::kVirtualInterface && !dt.class_param_args.empty()) {
-      const ElabScopeEnv eval_env = MakeFullEvalEnv(senv);
-      rt.type_name = FormatVirtualInterfaceTypeName(dt.type_name, dt.class_param_args, modules_,
-                                                    eval_env, pkg_envs_);
+      rt.type_name = WithFullEvalEnv(senv, [&](const ElabScopeEnv& eval_env) {
+        return FormatVirtualInterfaceTypeName(dt.type_name, dt.class_param_args, modules_, eval_env,
+                                              pkg_envs_);
+      });
     }
     return rt;
   }
@@ -1726,9 +1861,10 @@ class SpecDiscoverer {
                                    owner_pkg_name);
       out_rt = ResolveSimpleType(pdecl.type, cls_param_env);
       if (!pdecl.unpacked_dims.empty()) {
-        const ElabScopeEnv fenv = MakeFullEvalEnv(cls_param_env);
-        if (auto ur = ResolveUnpackedDimsElab(pdecl.unpacked_dims, fenv, pkg_envs_);
-            ur.has_value()) {
+        auto ur = WithFullEvalEnv(cls_param_env, [&](const ElabScopeEnv& fenv) {
+          return ResolveUnpackedDimsElab(pdecl.unpacked_dims, fenv, pkg_envs_);
+        });
+        if (ur.has_value()) {
           out_udims = std::move(*ur);
         }
       }
@@ -1754,10 +1890,9 @@ class SpecDiscoverer {
         return true;
       }
       if (const auto* id = std::get_if<IdentExpr>(&expr.node); id != nullptr) {
-        if (const auto sit = eval_senv.str_params.find(id->name);
-            sit != eval_senv.str_params.end()) {
+        if (const std::string* sv = eval_senv.FindStrParam(id->name); sv != nullptr) {
           sa.is_string = true;
-          sa.string_val = sit->second;
+          sa.string_val = *sv;
           return true;
         }
       }
@@ -1855,16 +1990,16 @@ class SpecDiscoverer {
 
       // Bind resolved slot into `cls_param_env` for dependent later parameters.
       if (pdecl.is_type_param || sa.is_type) {
-        cls_param_env.type_params.insert_or_assign(pdecl.name, sa.type_val);
+        cls_param_env.SetTypeParam(pdecl.name, sa.type_val);
       } else if (sa.is_string) {
-        cls_param_env.str_params.insert_or_assign(pdecl.name, sa.string_val);
+        cls_param_env.SetStrParam(pdecl.name, sa.string_val);
       } else if (sa.is_aggregate && sa.aggregate_val != nullptr) {
-        cls_param_env.agg_params.insert_or_assign(pdecl.name, *sa.aggregate_val);
-        cls_param_env.param_types.insert_or_assign(pdecl.name, prt);
+        cls_param_env.SetAggParam(pdecl.name, *sa.aggregate_val);
+        cls_param_env.SetParamType(pdecl.name, prt);
       } else {
-        cls_param_env.val_params.insert_or_assign(pdecl.name, sa.value_val);
+        cls_param_env.SetValParam(pdecl.name, sa.value_val);
         if (HasExplicitParamType(pdecl.type)) {
-          cls_param_env.param_types.insert_or_assign(pdecl.name, prt);
+          cls_param_env.SetParamType(pdecl.name, prt);
         }
       }
       resolved_args.push_back(std::move(sa));
@@ -1911,18 +2046,18 @@ class SpecDiscoverer {
       const ParamDecl& p = cls.params[i];
       if (const ClassSpecArg* a = override_by_idx[i]; a != nullptr) {
         if (p.is_type_param || a->is_type) {
-          senv.type_params.insert_or_assign(p.name, a->type_val);
+          senv.SetTypeParam(p.name, a->type_val);
         } else if (a->is_string) {
-          senv.str_params.insert_or_assign(p.name, a->string_val);
+          senv.SetStrParam(p.name, a->string_val);
         } else if (a->is_aggregate && a->aggregate_val != nullptr) {
-          senv.agg_params.insert_or_assign(p.name, *a->aggregate_val);
+          senv.SetAggParam(p.name, *a->aggregate_val);
           if (HasExplicitParamType(p.type)) {
-            senv.param_types.insert_or_assign(p.name, ResolveSimpleType(p.type, senv));
+            senv.SetParamType(p.name, ResolveSimpleType(p.type, senv));
           }
         } else {
-          senv.val_params.insert_or_assign(p.name, a->value_val);
+          senv.SetValParam(p.name, a->value_val);
           if (HasExplicitParamType(p.type)) {
-            senv.param_types.insert_or_assign(p.name, ResolveSimpleType(p.type, senv));
+            senv.SetParamType(p.name, ResolveSimpleType(p.type, senv));
           }
         }
       } else {
@@ -1949,7 +2084,7 @@ class SpecDiscoverer {
         }
       } else if (!dt.class_param_args.empty()) {
         (void)RegisterSpec(dt.type_name, dt.class_param_args, senv, dt.package_name);
-      } else if (!dt.package_name.empty() || !senv.type_params.contains(dt.type_name)) {
+      } else if (!dt.package_name.empty() || !senv.HasTypeParam(dt.type_name)) {
         if (const ClassDecl* cls = FindClassDecl(dt.type_name, dt.package_name, &senv);
             cls != nullptr && !cls->params.empty()) {
           (void)RegisterSpec(dt.type_name, {}, senv, dt.package_name);
@@ -2083,7 +2218,7 @@ class SpecDiscoverer {
             for (const std::unique_ptr<TypedefDecl>& td : node.local_typedefs) {
               if (td != nullptr) {
                 ResolvedType trt = ResolveSimpleType(td->type, local_env);
-                local_env.type_params.insert_or_assign(td->name, std::move(trt));
+                local_env.SetTypeParam(td->name, std::move(trt));
               }
             }
             for (const VarDecl& lv : node.local_vars) {
@@ -2171,7 +2306,7 @@ class SpecDiscoverer {
     }
     for (const TypedefDecl& td : sub.local_typedefs) {
       ResolvedType trt = ResolveSimpleType(td.type, local_env);
-      local_env.type_params.insert_or_assign(td.name, std::move(trt));
+      local_env.SetTypeParam(td.name, std::move(trt));
     }
     for (const VarDecl& lv : sub.local_vars) {
       ScanDataType(lv.type, local_env);
@@ -2182,7 +2317,8 @@ class SpecDiscoverer {
     }
   }
 
-  void ScanClassBody(const ClassDecl& cls, const SubstEnv& senv, uint32_t nested_depth = 0u) {
+  void ScanClassBody(const ClassDecl& cls, const SubstEnv& senv, uint32_t nested_depth = 0u,
+                     std::string_view spec_key = {}) {
     if (nested_depth > kMaxNestedClassDepth) {
       return;
     }
@@ -2206,10 +2342,10 @@ class SpecDiscoverer {
         (void)RegisterSpec(cls.base_name, {}, local_env);
       }
     }
-    BindClassLocalMembers(cls, local_env);
+    BindClassLocalMembers(cls, local_env, 0u, spec_key);
     for (const ClassDecl& nested : cls.nested_classes) {
       if (nested.params.empty()) {
-        ScanClassBody(nested, local_env, nested_depth + 1u);
+        ScanClassBody(nested, local_env, nested_depth + 1u, spec_key);
       }
     }
     for (const VarDecl& f : cls.fields) {
@@ -2249,7 +2385,7 @@ class SpecDiscoverer {
         ScanExpr(vd->init.get(), local_env);
       } else if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {
         ResolvedType trt = ResolveSimpleType(td->type, local_env);
-        local_env.type_params.insert_or_assign(td->name, std::move(trt));
+        local_env.SetTypeParam(td->name, std::move(trt));
       } else if (const auto* proc = std::get_if<ProcessDecl>(&item.node); proc != nullptr) {
         ScanStmt(proc->body.get(), local_env);
       } else if (const auto* sub = std::get_if<SubprogramDecl>(&item.node); sub != nullptr) {
@@ -2294,6 +2430,11 @@ class SpecDiscoverer {
   std::unordered_map<const ClassDecl*, std::vector<const SubprogramDecl*>> out_of_block_methods_;
   std::unordered_set<const SubprogramDecl*> param_class_oob_methods_;
   std::unordered_set<const ClassDecl*> resolving_defaults_;
+  std::unordered_set<BindingLocalKey, BindingLocalKeyHash> binding_locals_;
+  mutable std::unordered_map<BaseEvalEnvKey, std::unique_ptr<ElabScopeEnv>, BaseEvalEnvKeyHash>
+      base_eval_env_cache_;
+  mutable const BaseEvalEnvKey* last_base_key_ = nullptr;
+  mutable const ElabScopeEnv* last_base_env_ = nullptr;
   uint32_t register_spec_depth_ = 0u;
   const ElabScopeEnv* active_pkg_env_ = nullptr;
   std::string active_pkg_name_;

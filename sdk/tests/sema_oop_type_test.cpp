@@ -2163,6 +2163,349 @@ endmodule
   }
 }
 
+void TestBindingLocalsCycleGuardSelfAndMutualTypedefs() {
+  const std::string src = R"sv(
+virtual class BaseObj;
+endclass
+
+class CommonReg #(type R = int, type T = BaseObj);
+  localparam int TAG = 91;
+endclass
+
+class RegNode #(type T = BaseObj);
+  typedef RegNode#(T) this_type;
+  typedef CommonReg#(this_type, T) common_type;
+  localparam int K = common_type::TAG;
+endclass
+
+class LeafItem extends BaseObj;
+  typedef RegNode#(LeafItem) type_id;
+endclass
+
+class SelfNode #(type T = logic [7:0]);
+  typedef SelfNode#(T) this_type;
+  typedef SelfNode#(T)::self_t self_t;
+  localparam int W = $bits(T);
+endclass
+
+class MutA #(type T = logic [7:0]);
+  typedef MutB#(T)::a_t b_t;
+  localparam int WA = $bits(T);
+endclass
+
+class MutB #(type T = logic [7:0]);
+  typedef MutA#(T)::b_t a_t;
+  localparam int WB = $bits(T) + 4;
+endclass
+
+class PlainA;
+  typedef PlainB::t a_t;
+  localparam int PA = 11;
+endclass
+
+class PlainB;
+  typedef PlainA::a_t t;
+  localparam int PB = 22;
+endclass
+
+class BoxRef #(type T = logic [15:0]);
+  typedef T elem_t;
+  typedef BoxRef#(logic [7:0])::elem_t fixed_t;
+endclass
+
+module top_binding_locals_guard;
+  SelfNode#(logic [11:0]) u_self;
+  MutA#(logic [9:0]) u_mut_a;
+  PlainA u_plain_a;
+  RegNode#(LeafItem)::common_type u_common;
+  BoxRef#(logic [15:0])::fixed_t fixed_sig;
+
+  localparam int W_SELF = SelfNode#(logic [11:0])::W;
+  localparam int W_MUT_A = MutA#(logic [9:0])::WA;
+  localparam int W_MUT_B = MutB#(logic [9:0])::WB;
+  localparam int V_PA = PlainA::PA;
+  localparam int V_PB = PlainB::PB;
+  localparam int V_REG_K = LeafItem::type_id::K;
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "binding_locals_guard.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_binding_locals_guard";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value() || elab->roots.empty()) {
+    return;
+  }
+
+  const auto& top = elab->roots[0];
+  auto expect_u64 = [&](const char* name, uint64_t expected) {
+    const auto* pv = top.FindParam(name);
+    EXPECT_TRUE(pv != nullptr);
+    if (pv != nullptr) {
+      const auto* lv = std::get_if<sv::Logic4>(pv);
+      EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{expected});
+    }
+  };
+  expect_u64("W_SELF", 12u);
+  expect_u64("W_MUT_A", 10u);
+  expect_u64("W_MUT_B", 14u);
+  expect_u64("V_PA", 11u);
+  expect_u64("V_PB", 22u);
+  expect_u64("V_REG_K", 91u);
+
+  // Cross-specialization self-reference `BoxRef#(logic [15:0])::fixed_t` must resolve to 8 bits.
+  bool found_fixed_sig = false;
+  for (const auto& s : top.Signals()) {
+    if (s.name == "fixed_sig") {
+      found_fixed_sig = true;
+      EXPECT_TRUE(s.type.width == 8u);
+    }
+  }
+  EXPECT_TRUE(found_fixed_sig);
+
+  // `RegNode#(LeafItem)::common_type` must preserve `this_type = RegNode#(LeafItem)` with zero
+  // default/bare-class decay.
+  std::string reg_leaf_mangled;
+  bool found_common_reg_leaf = false;
+  bool found_decayed_reg = false;
+  for (const auto& [mangled, spec] : elab->class_specializations) {
+    if (spec.base_class_name == "RegNode" && spec.args.size() == 1u && spec.args[0].is_type &&
+        spec.args[0].type_val.type_name == "LeafItem") {
+      reg_leaf_mangled = mangled;
+    }
+    if (spec.base_class_name == "CommonReg") {
+      for (const auto& a : spec.args) {
+        if (a.is_type && (a.type_val.type_name == "RegNode" || a.type_val.type_name == "BaseObj")) {
+          found_decayed_reg = true;
+        }
+      }
+    }
+  }
+  for (const auto& [mangled, spec] : elab->class_specializations) {
+    (void)mangled;
+    if (spec.base_class_name == "CommonReg" && spec.args.size() == 2u && spec.args[0].is_type &&
+        spec.args[1].is_type && !reg_leaf_mangled.empty() &&
+        spec.args[0].type_val.type_name == reg_leaf_mangled &&
+        spec.args[1].type_val.type_name == "LeafItem") {
+      found_common_reg_leaf = true;
+    }
+  }
+  EXPECT_TRUE(!reg_leaf_mangled.empty());
+  EXPECT_TRUE(found_common_reg_leaf);
+  EXPECT_TRUE(!found_decayed_reg);
+}
+
+void TestSpecDiscovererEvalEnvCacheAndOverlayCorrectnessAndScale() {
+  // Part 1: Shadowing, package imports, explicit vs wildcard `scoped_const_aliases`, `$unit`,
+  // and nested parameterized class specializations.
+  {
+    const std::string src = R"sv(
+localparam int UNIT_BASE = 3;
+localparam int SHADOW_W = 5;
+
+class Cfg;
+  localparam int N = 10;
+endclass
+
+package pkg_a;
+  localparam int BASE_A = 12;
+  localparam int SHADOW_W = 16;
+  class Cfg;
+    localparam int N = 20;
+  endclass
+endpackage
+
+package pkg_b;
+  localparam int BASE_B = 4;
+  localparam int SHADOW_W = 24;
+  class Cfg;
+    localparam int N = 30;
+  endclass
+endpackage
+
+package user_pkg;
+  import pkg_a::*;
+  import pkg_b::BASE_B;
+  import pkg_b::Cfg;
+
+  localparam int SHADOW_W = 32;
+
+  class Outer #(int W = SHADOW_W);
+    localparam int OW = W + BASE_A + BASE_B;
+    class Inner #(int M = OW + Cfg::N);
+      typedef logic [M-1:0] data_t;
+    endclass
+  endclass
+endpackage
+
+class UnitHolder #(int K = UNIT_BASE + SHADOW_W);
+  localparam int TOTAL = K + Cfg::N;
+  typedef logic [TOTAL-1:0] udata_t;
+endclass
+
+module top_eval_env_cache;
+  import pkg_a::*;
+  import user_pkg::Outer;
+
+  Outer#()::Inner#()::data_t d_default;
+  Outer#(8)::Inner#()::data_t d_override;
+  Outer#(8)::Inner#(64)::data_t d_inner_ov;
+  UnitHolder#()::udata_t d_unit_def;
+  UnitHolder#(4)::udata_t d_unit_ov;
+endmodule
+)sv";
+
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto cu = sv::syntax::ParseSourceString(sm, "eval_env_cache_correct.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(cu.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (!cu.has_value()) {
+      return;
+    }
+
+    sv::sema::ElaborateOptions opts;
+    opts.top_module = "top_eval_env_cache";
+    opts.sources = &sm;
+    opts.diagnostics = &diags;
+    auto elab = sv::sema::Elaborate(*cu, opts);
+    EXPECT_TRUE(elab.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (!elab.has_value() || elab->roots.empty()) {
+      return;
+    }
+
+    // Check expected bit widths:
+    //   d_default:  W=32 (user_pkg::SHADOW_W), OW=32+12+4=48, M=48+30 (pkg_b::Cfg::N)=78
+    //   d_override: W=8 (overridden param shadows SHADOW_W), OW=8+12+4=24, M=24+30=54
+    //   d_inner_ov: M=64
+    //   d_unit_def: K=3+5=8 ($unit::UNIT_BASE + $unit::SHADOW_W), TOTAL=8+10 ($unit::Cfg::N)=18
+    //   d_unit_ov:  K=4, TOTAL=4+10=14
+    const auto& top = elab->roots[0];
+    uint32_t w_def = 0u;
+    uint32_t w_ov = 0u;
+    uint32_t w_iov = 0u;
+    uint32_t w_udef = 0u;
+    uint32_t w_uov = 0u;
+    for (const auto& s : top.Signals()) {
+      if (s.name == "d_default") {
+        w_def = s.type.width;
+      } else if (s.name == "d_override") {
+        w_ov = s.type.width;
+      } else if (s.name == "d_inner_ov") {
+        w_iov = s.type.width;
+      } else if (s.name == "d_unit_def") {
+        w_udef = s.type.width;
+      } else if (s.name == "d_unit_ov") {
+        w_uov = s.type.width;
+      }
+    }
+    EXPECT_TRUE(w_def == 78u);
+    EXPECT_TRUE(w_ov == 54u);
+    EXPECT_TRUE(w_iov == 64u);
+    EXPECT_TRUE(w_udef == 18u);
+    EXPECT_TRUE(w_uov == 14u);
+
+    // Also verify `SpecDiscoverer` discovered all expected nested & `$unit` specializations
+    // with exact resolved arguments.
+    auto has_spec_int_arg = [&](std::string_view base_suffix, int64_t expected_val) {
+      for (const auto& [mangled, spec] : elab->class_specializations) {
+        (void)mangled;
+        if (spec.base_class_name.ends_with(base_suffix) && spec.args.size() == 1u &&
+            !spec.args[0].is_type && !spec.args[0].is_string && !spec.args[0].is_aggregate &&
+            spec.args[0].value_val.Resize(64, true).ToU64() ==
+                std::optional<uint64_t>{static_cast<uint64_t>(expected_val)}) {
+          return true;
+        }
+      }
+      return false;
+    };
+    EXPECT_TRUE(has_spec_int_arg("Outer", 32));
+    EXPECT_TRUE(has_spec_int_arg("Outer", 8));
+    EXPECT_TRUE(has_spec_int_arg("Inner", 78));
+    EXPECT_TRUE(has_spec_int_arg("Inner", 54));
+    EXPECT_TRUE(has_spec_int_arg("Inner", 64));
+    EXPECT_TRUE(has_spec_int_arg("UnitHolder", 8));
+    EXPECT_TRUE(has_spec_int_arg("UnitHolder", 4));
+  }
+
+  // Part 2: Scale test — large library package (400 symbols) + 200 parameterized class
+  // specializations with dependent parameters and wrapper specializations.
+  {
+    std::string src;
+    src.reserve(32768);
+    src += "package big_lib_pkg;\n";
+    for (int i = 0; i < 400; ++i) {
+      src += "  localparam int LIB_P" + std::to_string(i) + " = " + std::to_string(i + 1) + ";\n";
+    }
+    src += R"sv(
+  class Wrap #(type T = int);
+    typedef T item_t;
+  endclass
+
+  class Entry #(int ID = 0, int W = LIB_P0 + ID);
+    localparam int WIDTH = W + LIB_P1;
+    typedef logic [WIDTH-1:0] vec_t;
+    typedef Wrap#(Entry#(ID, W)) wrap_t;
+  endclass
+endpackage
+
+module top_scale_spec_cache;
+  import big_lib_pkg::*;
+)sv";
+    constexpr int kSpecCount = 200;
+    for (int i = 0; i < kSpecCount; ++i) {
+      src += "  Entry#(" + std::to_string(i) + ")::wrap_t w_" + std::to_string(i) + ";\n";
+    }
+    src += "endmodule\n";
+
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto cu = sv::syntax::ParseSourceString(sm, "eval_env_cache_scale.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(cu.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (!cu.has_value()) {
+      return;
+    }
+
+    sv::sema::ElaborateOptions opts;
+    opts.top_module = "top_scale_spec_cache";
+    opts.sources = &sm;
+    opts.diagnostics = &diags;
+    auto elab = sv::sema::Elaborate(*cu, opts);
+    EXPECT_TRUE(elab.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (!elab.has_value()) {
+      return;
+    }
+
+    size_t entry_specs = 0u;
+    size_t wrap_specs = 0u;
+    for (const auto& [mangled, spec] : elab->class_specializations) {
+      (void)mangled;
+      if (spec.base_class_name == "Entry" || spec.base_class_name == "big_lib_pkg::Entry") {
+        ++entry_specs;
+      } else if (spec.base_class_name == "Wrap" || spec.base_class_name == "big_lib_pkg::Wrap") {
+        ++wrap_specs;
+      }
+    }
+    EXPECT_TRUE(entry_specs == static_cast<size_t>(kSpecCount));
+    EXPECT_TRUE(wrap_specs == static_cast<size_t>(kSpecCount));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2181,6 +2524,8 @@ int main() {
   TestWildcardImportShadowsUnitClassConst();
   TestTypeParamForwardingBodyLocalparamAndClassTypeParamConsts();
   TestNestedClassShadowingAndLocalClassOverPackageScope();
+  TestBindingLocalsCycleGuardSelfAndMutualTypedefs();
+  TestSpecDiscovererEvalEnvCacheAndOverlayCorrectnessAndScale();
   if (g_failures > 0) {
     std::fprintf(stderr, "sema_oop_type_test: %d failure(s)\n", g_failures);
     return 1;

@@ -298,8 +298,12 @@ void SkipProtectedPayload(std::string_view text, size_t& pos, std::string_view s
 /// Scans the body of a `` `" ... `" `` macro-string starting immediately after the opening `` `" ``
 /// until its matching closing `` `" `` (handling `` `\`" ``, `` `\" ``, `` `` ``,
 /// `\<non-backtick>`, and embedded `"""..."""`). When `cur_out != nullptr`, appends every consumed
-/// byte (including the closing `` `" ``) to `*cur_out`. Returns `true` if closed, `false` on EOF.
-bool ScanMacroStringBody(std::string_view text, size_t& pos, std::string* cur_out) {
+/// byte (including the closing `` `" ``) to `*cur_out`. When `stop_at_unescaped_newline` is true,
+/// stops and returns `false` before crossing an unescaped `\n` (used when probing inactive
+/// conditional branches so an unclosed `` `" `` in dead code never swallows a subsequent
+/// `` `endif ``). Returns `true` if closed, `false` on EOF or unescaped newline.
+bool ScanMacroStringBody(std::string_view text, size_t& pos, std::string* cur_out,
+                         bool stop_at_unescaped_newline = false) {
   auto emit_char = [&](char c) {
     if (cur_out != nullptr) {
       cur_out->push_back(c);
@@ -311,6 +315,9 @@ bool ScanMacroStringBody(std::string_view text, size_t& pos, std::string* cur_ou
     }
   };
   while (pos < text.size()) {
+    if (stop_at_unescaped_newline && text[pos] == '\n') {
+      return false;
+    }
     const char ch = text[pos++];
     emit_char(ch);
     if (ch == '`' && pos + 2 < text.size() && text[pos] == '\\' && text[pos + 1] == '`' &&
@@ -326,11 +333,20 @@ bool ScanMacroStringBody(std::string_view text, size_t& pos, std::string* cur_ou
       emit_char(text[pos++]);
       return true;
     } else if (ch == '\\' && pos < text.size() && text[pos] != '`') {
-      emit_char(text[pos++]);
+      if (stop_at_unescaped_newline && text[pos] == '\r' && pos + 1 < text.size() &&
+          text[pos + 1] == '\n') {
+        emit_slice(pos, 2);
+        pos += 2;
+      } else {
+        emit_char(text[pos++]);
+      }
     } else if (ch == '"' && pos + 1 < text.size() && text[pos] == '"' && text[pos + 1] == '"') {
       emit_slice(pos, 2);
       pos += 2;
       while (pos < text.size()) {
+        if (stop_at_unescaped_newline && text[pos] == '\n') {
+          return false;
+        }
         const char tq = text[pos++];
         emit_char(tq);
         if (tq == '"' && pos + 1 < text.size() && text[pos] == '"' && text[pos + 1] == '"') {
@@ -339,7 +355,13 @@ bool ScanMacroStringBody(std::string_view text, size_t& pos, std::string* cur_ou
           break;
         }
         if (tq == '\\' && pos < text.size() && text[pos] != '`') {
-          emit_char(text[pos++]);
+          if (stop_at_unescaped_newline && text[pos] == '\r' && pos + 1 < text.size() &&
+              text[pos + 1] == '\n') {
+            emit_slice(pos, 2);
+            pos += 2;
+          } else {
+            emit_char(text[pos++]);
+          }
         } else if (tq == '`' && pos + 2 < text.size() && text[pos] == '\\' &&
                    text[pos + 1] == '`' && text[pos + 2] == '"') {
           emit_slice(pos, 3);
@@ -865,24 +887,87 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
         name == "default_decay_time" || name == "default_trireg_strength") {
       (void)ReadLogicalLine(text, pos);
     } else if (name.empty() && pos < text.size() && text[pos] == '"') {
-      ++pos;
-    } else if (name.empty() && pos + 1 < text.size() && text[pos] == '\\' &&
-               text[pos + 1] == '"') {
+      ++pos;  // consume opening '"'
+      size_t probe = pos;
+      if (ScanMacroStringBody(text, probe, nullptr, /*stop_at_unescaped_newline=*/true)) {
+        pos = probe;
+      }
+    } else if (name.empty() && pos + 1 < text.size() && text[pos] == '\\' && text[pos + 1] == '"') {
       pos += 2;
     }
     return OkStatus();
   }
 
-  // IEEE 1800-2023 §22.5.1: standalone macro-string delimiter `` `" `` outside a macro body.
+  // Standalone `` `" ... `" `` macro stringification outside macro bodies:
+  // scan to the matching closing `` `" ``, expand escapes/pasting/nested macros via
+  // `SubstituteMacro`, and emit the resulting string literal token(s) at `loc`.
   if (name.empty() && pos < text.size() && text[pos] == '"') {
     ++pos;  // consume '"'
-    if (!ScanMacroStringBody(text, pos, nullptr)) {
+    std::string raw_macro_str = "`\"";
+    if (!ScanMacroStringBody(text, pos, &raw_macro_str)) {
       return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
                         "unterminated macro string literal (`\")", loc, 2);
     }
-    return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
-                      "macro string delimiter (`\") is only valid inside a macro definition", loc,
-                      2);
+    if (macro_depth >= options_.max_macro_depth) {
+      return EmitOrFail(DiagnosticCode::kPpMacroDepth,
+                        "macro expansion depth exceeded at macro string literal (`\")", loc, 2);
+    }
+    CompiledMacro synthetic;
+    synthetic.has_backtick = true;
+    synthetic.self_referencing = false;
+    synthetic.def.name = "<macro_string>";
+    synthetic.def.body = std::move(raw_macro_str);
+    synthetic.def.def_loc = loc;
+    DiagnosticCode sub_err_code = DiagnosticCode::kPpMacroArgs;
+    auto expanded = SubstituteMacro(synthetic, {}, loc, macro_depth, &sub_err_code);
+    if (!expanded.has_value()) {
+      if (sub_err_code == DiagnosticCode::kPpMacroDepth &&
+          expanded.error().message.find("limit") != std::string::npos) {
+        if (!macro_limit_reported_) {
+          macro_limit_reported_ = true;
+          return EmitOrFail(DiagnosticCode::kPpMacroDepth, expanded.error().message, loc, 2);
+        }
+        return OkStatus();
+      }
+      return EmitOrFail(sub_err_code, expanded.error().message, loc, 2);
+    }
+    if (macro_depth == 0) {
+      invocation_expanded_bytes_ = 0;
+    }
+    invocation_expanded_bytes_ += expanded->size();
+    if (options_.max_expanded_bytes > 0 &&
+        invocation_expanded_bytes_ > options_.max_expanded_bytes) {
+      if (!macro_limit_reported_) {
+        macro_limit_reported_ = true;
+        return EmitOrFail(DiagnosticCode::kPpMacroDepth,
+                          sv::Format("expanded macro string literal exceeds {} byte limit",
+                                     options_.max_expanded_bytes),
+                          loc, 2);
+      }
+      return OkStatus();
+    }
+    // Guard a literal trailing backslash immediately before closing `` `" `` (odd backslash
+    // count right before the closing `"`) so the lexer decodes it as a literal `\` rather than
+    // escaping the closing quote.
+    if (expanded->size() >= 2 && expanded->back() == '"') {
+      size_t bs = 0;
+      for (size_t k = expanded->size() - 1; k > 1 && (*expanded)[k - 1] == '\\'; --k) {
+        ++bs;
+      }
+      if ((bs % 2u) == 1u) {
+        expanded->insert(expanded->size() - 1, 1, '\\');
+      }
+    }
+    const uint32_t tok_byte_offset =
+        (!in_macro && file_id != 0) ? (base_offset + static_cast<uint32_t>(directive_pos)) : 0u;
+    LexOptions lex_opts{};
+    lex_opts.vcs_compat_ops = options_.vcs_compat_ops;
+    const LrmEdition kw_edition = keyword_edition_stack_.empty()
+                                      ? options_.edition_policy.default_edition
+                                      : keyword_edition_stack_.back();
+    return pp_detail::LexSnippetInto(*expanded, loc, tok_byte_offset, kw_edition,
+                                     options_.diagnostics, &sources_, current_expansion_id_,
+                                     lex_opts, out);
   }
 
   if (name == "define") {

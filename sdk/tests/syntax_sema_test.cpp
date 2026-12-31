@@ -4574,6 +4574,209 @@ endmodule
   }
 }
 
+void TestStandaloneMacroStringificationOutsideMacro() {
+  // 1. Valid standalone `` `" ... `" `` outside macro bodies: basic text, escaped `` `\`" `` and
+  //    `` `\" `` quotes, `` `` `` token pasting, nested object/function macro expansion, embedded
+  //    plain and triple quotes, empty literal, trailing/single literal backslash.
+  {
+    const std::string src = R"sv(
+`define VAL 42
+`define ADD(a, b) a+b
+module m_standalone_mstr;
+  localparam string S0 = `"hello`";
+  localparam string S1 = `"a`\`"b`";
+  localparam string S2 = `"a`\"b`";
+  localparam string S3 = `"pre``post`";
+  localparam string S4 = `"val=`VAL fn=`ADD(1, 2)`";
+  localparam string S5 = `"say "hi"`";
+  localparam string S6 = `"`";
+  localparam string S7 = `"path\`";
+  localparam string S8 = `"end`\`"`";
+  localparam string S9 = `"\`";
+  localparam string S10 = `""""a `" b"""`";
+endmodule
+)sv";
+
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const uint32_t fid = sm.AddBuffer("standalone_mstr_ok.sv", src);
+    sv::syntax::PreprocessOptions pp_opts;
+    pp_opts.diagnostics = &diags;
+    sv::syntax::Preprocessor pp(sm, pp_opts);
+    auto pp_out = pp.PreprocessFiles({fid});
+    EXPECT_TRUE(pp_out.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (!pp_out.has_value()) {
+      return;
+    }
+
+    auto cu = sv::syntax::ParseTokens(*pp_out, {}, &sm, &diags);
+    EXPECT_TRUE(cu.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (!cu.has_value()) {
+      return;
+    }
+
+    sv::sema::ElaborateOptions eopts;
+    eopts.top_module = "m_standalone_mstr";
+    eopts.sources = &sm;
+    eopts.diagnostics = &diags;
+    auto elab = sv::sema::Elaborate(*cu, eopts);
+    EXPECT_TRUE(elab.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (!elab.has_value() || elab->roots.empty()) {
+      return;
+    }
+
+    const auto& top = elab->roots[0];
+    auto expect_str = [&](const char* name, std::string_view expected) {
+      const auto* pv = top.FindParam(name);
+      EXPECT_TRUE(pv != nullptr);
+      if (pv != nullptr) {
+        const auto* sv_str = std::get_if<std::string>(pv);
+        EXPECT_TRUE(sv_str != nullptr && *sv_str == expected);
+      }
+    };
+    expect_str("S0", "hello");
+    expect_str("S1", "a\"b");
+    expect_str("S2", "a\"b");
+    expect_str("S3", "prepost");
+    expect_str("S4", "val=42 fn=1+2");
+    expect_str("S5", "say \"hi\"");
+    expect_str("S6", "");
+    expect_str("S7", "path\\");
+    expect_str("S8", "end\"");
+    expect_str("S9", "\\");
+    expect_str("S10", "\"\"\"a \" b\"\"\"");
+  }
+
+  // 2. Unterminated standalone `` `" `` reaching EOF must still diagnose `kPpDirectiveSyntax`.
+  {
+    const std::string bad = "module m_bad_mstr;\n  localparam string S = `\"hello `\\`\"\n";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const uint32_t fid = sm.AddBuffer("standalone_mstr_eof.sv", bad);
+    sv::syntax::PreprocessOptions pp_opts;
+    pp_opts.diagnostics = &diags;
+    sv::syntax::Preprocessor pp(sm, pp_opts);
+    (void)pp.PreprocessFiles({fid});
+    EXPECT_TRUE(diags.HasErrors());
+    EXPECT_TRUE(diags.ErrorCount() == 1u);
+    if (!diags.Diagnostics().empty()) {
+      const auto& d = diags.Diagnostics().front();
+      EXPECT_TRUE(d.code == sv::DiagnosticCode::kPpDirectiveSyntax);
+      EXPECT_TRUE(d.message.find("unterminated macro string") != std::string::npos);
+      EXPECT_TRUE(d.span.line == 2u);
+      EXPECT_TRUE(d.span.column == 25u);
+    }
+  }
+
+  // 3. Inactive `` `ifdef `` branches with standalone `` `" ... `" `` (including unpaired plain
+  //    `"`, embedded `` `endif ``, escaped `` `\`" ``, and unclosed `` `" `` in dead code) must
+  //    preserve `cond_stack_` cleanly.
+  {
+    const std::string inactive_src = R"sv(
+module m_inactive_mstr;
+`ifdef OFF
+  localparam string S0 = `"10" wide`";
+`endif
+`ifdef OFF
+  localparam string S1 = `"see `endif below`";
+`endif
+`ifdef OFF
+  localparam string S2 = `"a`\`"b`";
+`endif
+`ifdef OFF
+  localparam string S3 = `"unclosed_in_dead_code
+`endif
+  localparam int ALIVE = 7;
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const uint32_t fid = sm.AddBuffer("standalone_mstr_inactive.sv", inactive_src);
+    sv::syntax::PreprocessOptions pp_opts;
+    pp_opts.diagnostics = &diags;
+    sv::syntax::Preprocessor pp(sm, pp_opts);
+    auto pp_out = pp.PreprocessFiles({fid});
+    EXPECT_TRUE(pp_out.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (pp_out.has_value()) {
+      auto cu = sv::syntax::ParseTokens(*pp_out, {}, &sm, &diags);
+      EXPECT_TRUE(cu.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+      if (cu.has_value()) {
+        sv::sema::ElaborateOptions eopts;
+        eopts.top_module = "m_inactive_mstr";
+        eopts.sources = &sm;
+        eopts.diagnostics = &diags;
+        auto elab = sv::sema::Elaborate(*cu, eopts);
+        EXPECT_TRUE(elab.has_value());
+        EXPECT_TRUE(!diags.HasErrors());
+        if (elab.has_value() && !elab->roots.empty()) {
+          const auto* pv = elab->roots[0].FindParam("ALIVE");
+          EXPECT_TRUE(pv != nullptr);
+          if (pv != nullptr) {
+            const auto* lv = std::get_if<sv::Logic4>(pv);
+            EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{7u});
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Diagnostic classification & budget enforcement inside standalone `` `" ... `" ``:
+  //    recursion, depth limit, expansion/byte limits -> `kPpMacroDepth`;
+  //    wrong macro argument count -> `kPpMacroArgs`.
+  auto expect_standalone_diag = [](std::string_view test_src, sv::DiagnosticCode expected_code,
+                                   std::string_view expected_substr,
+                                   sv::syntax::PreprocessOptions pp_opts = {}) {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const uint32_t fid = sm.AddBuffer("standalone_mstr_diag.sv", std::string(test_src));
+    pp_opts.diagnostics = &diags;
+    sv::syntax::Preprocessor pp(sm, std::move(pp_opts));
+    (void)pp.PreprocessFiles({fid});
+    EXPECT_TRUE(diags.HasErrors());
+    bool matched = false;
+    for (const auto& d : diags.Diagnostics()) {
+      if (d.code == expected_code && d.message.find(expected_substr) != std::string::npos) {
+        matched = true;
+      }
+    }
+    EXPECT_TRUE(matched);
+  };
+
+  expect_standalone_diag("`define REC `REC\nlocalparam string S = `\"`REC`\";\n",
+                         sv::DiagnosticCode::kPpMacroDepth, "recursive macro expansion");
+  expect_standalone_diag("`define ADD(a, b) a+b\nlocalparam string S = `\"`ADD(1)`\";\n",
+                         sv::DiagnosticCode::kPpMacroArgs, "expects 2 arguments, got 1");
+  expect_standalone_diag("`define ADD(a, b) a+b\nlocalparam string S = `\"`ADD(1, 2, 3)`\";\n",
+                         sv::DiagnosticCode::kPpMacroArgs, "expects at most 2 arguments, got 3");
+  {
+    sv::syntax::PreprocessOptions dopts;
+    dopts.max_macro_depth = 2;
+    expect_standalone_diag(
+        "`define D0 ok\n`define D1 `D0\n`define D2 `D1\n`define D3 `D2\n"
+        "localparam string S = `\"`D3`\";\n",
+        sv::DiagnosticCode::kPpMacroDepth, "macro expansion depth exceeded", dopts);
+  }
+  {
+    sv::syntax::PreprocessOptions bopts;
+    bopts.max_expanded_bytes = 8;
+    expect_standalone_diag("localparam string S = `\"0123456789abcdef`\";\n",
+                           sv::DiagnosticCode::kPpMacroDepth, "exceeds 8 bytes limit", bopts);
+  }
+  {
+    sv::syntax::PreprocessOptions eopts;
+    eopts.max_macro_expansions = 4;
+    expect_standalone_diag(
+        "`define E0 x\n`define E1 `E0`E0\n`define E2 `E1`E1\n`define E3 `E2`E2\n"
+        "localparam string S = `\"`E3`\";\n",
+        sv::DiagnosticCode::kPpMacroDepth, "macro expansion limit (4) exceeded", eopts);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4616,6 +4819,7 @@ int main() {
   TestChainedScopeQualifiersInForeach();
   TestMacroStringificationWithTokenPasting();
   TestUnterminatedMacroStringDiagnostic();
+  TestStandaloneMacroStringificationOutsideMacro();
   TestForeachParamClassCallsAndPostfixSlices();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);

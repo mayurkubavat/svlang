@@ -369,6 +369,7 @@ class Elaborator {
       }
       isolated_unit_scopes_.push_back(std::move(iso_env));
     }
+    RecordClassOwnerEnvs(unit_.unit_items, &unit_scope_);
     for (size_t idx = 0; idx < unit_.isolated_unit_items.size(); ++idx) {
       if (idx < isolated_unit_scopes_.size()) {
         RecordClassOwnerEnvs(unit_.isolated_unit_items[idx], &isolated_unit_scopes_[idx]);
@@ -3326,6 +3327,7 @@ class Elaborator {
     seg_envs.clear();
     seg_envs.resize(segs.size());
     std::string cur_qual;
+    std::string cur_spec_key;
     const ClassDecl* prev_cls = nullptr;
     for (size_t si = 0; si < segs.size(); ++si) {
       if (segs[si].args->empty()) {
@@ -3348,6 +3350,7 @@ class Elaborator {
         if (alias != nullptr) {
           if (const ScopeEnv* cached = class_const_table_.Find(alias->target_key);
               cached != nullptr) {
+            cur_spec_key = alias->target_key;
             seg_envs[si] = *cached;
             const auto dit = class_const_decls_.find(alias->target_key);
             prev_cls = (dit != class_const_decls_.end()) ? dit->second : nullptr;
@@ -3411,6 +3414,7 @@ class Elaborator {
           seg_envs.clear();
           return false;
         }
+        cur_spec_key = std::move(mangled);
       } else {
         if (enc_env != nullptr) {
           seg_envs[si].parent = enc_env;
@@ -3438,15 +3442,16 @@ class Elaborator {
         ScopedOwnerPkg& operator=(const ScopedOwnerPkg&) = delete;
       } pkg_guard(active_pkg_name_, owner_pkg_name);
 
-      if (!resolving_class_defaults_.insert(cls_decl).second) {
+      const BindingLocalKey bl_key{.cls = cls_decl, .spec_key = cur_spec_key};
+      if (!binding_class_locals_.insert(bl_key).second) {
         seg_envs.clear();
         return false;
       }
-      struct DefaultGuard {
-        std::unordered_set<const ClassDecl*>& set;
-        const ClassDecl* ptr;
-        ~DefaultGuard() { set.erase(ptr); }
-      } dguard{resolving_class_defaults_, cls_decl};
+      struct BindingLocalGuard {
+        std::unordered_set<BindingLocalKey, BindingLocalKeyHash>& set;
+        const BindingLocalKey& key;
+        ~BindingLocalGuard() { set.erase(key); }
+      } bl_guard{binding_class_locals_, bl_key};
 
       ScopeEnv& cls_env = seg_envs[si];
       for (const ImportDecl& imp : cls_decl->imports) {
@@ -6975,7 +6980,22 @@ class Elaborator {
   std::unordered_set<std::string> unit_top_level_classes_;
   std::unordered_map<const ClassDecl*, const ScopeEnv*> all_class_owner_envs_;
   std::unordered_map<const ClassDecl*, std::string> all_class_pkg_names_;
+  struct BindingLocalKey {
+    const ClassDecl* cls = nullptr;
+    std::string spec_key;
+
+    bool operator==(const BindingLocalKey&) const noexcept = default;
+  };
+  struct BindingLocalKeyHash {
+    [[nodiscard]] size_t operator()(const BindingLocalKey& k) const noexcept {
+      size_t h = std::hash<const ClassDecl*>{}(k.cls);
+      h ^=
+          std::hash<std::string_view>{}(k.spec_key) + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
+      return h;
+    }
+  };
   mutable std::unordered_set<const ClassDecl*> resolving_class_defaults_;
+  mutable std::unordered_set<BindingLocalKey, BindingLocalKeyHash> binding_class_locals_;
   uint32_t resolve_type_depth_ = 0u;
   const ConfigDecl* active_config_ = nullptr;
   std::vector<std::string> default_liblist_;
