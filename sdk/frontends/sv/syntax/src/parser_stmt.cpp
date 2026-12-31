@@ -858,6 +858,19 @@ Status Parser::ParseForeachHeader(ExprPtr& array_expr, std::vector<std::string>&
     array_expr = MakeExpr(ThisExpr{}, arr_start);
   } else if (Match(TokenKind::kKwSuper)) {
     array_expr = MakeExpr(SuperExpr{}, arr_start);
+  } else if (Check(TokenKind::kKwLocal) && Peek(1).Is(TokenKind::kDoubleColon)) {
+    Advance();  // 'local'
+    Advance();  // '::'
+    std::string target;
+    if (Match(TokenKind::kKwThis)) {
+      target = "this";
+    } else {
+      SV_ASSIGN_OR_RETURN(target, ExpectIdent("foreach local:: array"));
+    }
+    IdentExpr id;
+    id.package_scope = "local";
+    id.name = std::move(target);
+    array_expr = MakeExpr(std::move(id), arr_start);
   } else {
     SV_ASSIGN_OR_RETURN(std::string cur_name, ExpectIdent("foreach array"));
     auto param_args_followed_by_scope = [&]() -> bool {
@@ -904,11 +917,32 @@ Status Parser::ParseForeachHeader(ExprPtr& array_expr, std::vector<std::string>&
       SV_ASSIGN_OR_RETURN(std::string mem, ExpectMemberName());
       array_expr =
           MakeExpr(MemberExpr{.base = std::move(array_expr), .member = std::move(mem)}, arr_start);
+      if (Check(TokenKind::kKwWith) && Peek(1).Is(TokenKind::kLParen)) {
+        Advance();  // 'with'
+        CallExpr call;
+        call.callee = std::move(array_expr);
+        SV_RETURN_IF_ERROR(ParseArrayWithClause(call));
+        array_expr = MakeExpr(std::move(call), arr_start);
+      }
+      continue;
+    }
+    if (Match(TokenKind::kLParen)) {
+      CallExpr call;
+      call.callee = std::move(array_expr);
+      SV_RETURN_IF_ERROR(ParseCallArgList(call.args, call.arg_names, /*allow_type_arg=*/false));
+      SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      if (Check(TokenKind::kKwWith) && Peek(1).Is(TokenKind::kLParen)) {
+        Advance();  // 'with'
+        SV_RETURN_IF_ERROR(ParseArrayWithClause(call));
+      }
+      array_expr = MakeExpr(std::move(call), arr_start);
       continue;
     }
     if (Check(TokenKind::kLBracket)) {
-      // Peek past matching `]` — any `[idx]` NOT immediately followed by `)` is part of the
-      // hierarchical/indexed array prefix (e.g., `a[i][j].b[k]` or `a[0][j]`).
+      // Peek past matching `]` — any `[...]` followed by `.` or `[` (i.e., NOT the final
+      // `[loop_vars]` immediately preceding `)`) is an index or slice expression on the
+      // hierarchical/returned array prefix (e.g., `a[i].b[j].c[k]`, `obj.get_2d(1)[0][j]`,
+      // `get_arr()[3:0][i]`, `get_arr()[base +: 4][i]`).
       size_t look = 1;
       int depth = 1;
       while (pos_ + look < tokens_.size() && depth > 0) {
@@ -921,10 +955,30 @@ Status Parser::ParseForeachHeader(ExprPtr& array_expr, std::vector<std::string>&
       }
       if (depth == 0 && (Peek(look).Is(TokenKind::kDot) || Peek(look).Is(TokenKind::kLBracket))) {
         Advance();  // '['
-        SV_ASSIGN_OR_RETURN(ExprPtr idx, ParseExpr());
-        SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
-        array_expr =
-            MakeExpr(IndexExpr{.base = std::move(array_expr), .index = std::move(idx)}, arr_start);
+        SV_ASSIGN_OR_RETURN(ExprPtr first, ParseExpr());
+        if (Match(TokenKind::kColon)) {
+          SV_ASSIGN_OR_RETURN(ExprPtr second, ParseExpr());
+          SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+          array_expr = MakeExpr(SliceExpr{.base = std::move(array_expr),
+                                          .kind = SliceKind::kConstRange,
+                                          .lhs = std::move(first),
+                                          .rhs = std::move(second)},
+                                arr_start);
+        } else if (Match(TokenKind::kPlusColon) || Match(TokenKind::kMinusColon)) {
+          const SliceKind sk = PreviousToken().Is(TokenKind::kPlusColon) ? SliceKind::kIndexedPlus
+                                                                         : SliceKind::kIndexedMinus;
+          SV_ASSIGN_OR_RETURN(ExprPtr width, ParseExpr());
+          SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+          array_expr = MakeExpr(SliceExpr{.base = std::move(array_expr),
+                                          .kind = sk,
+                                          .lhs = std::move(first),
+                                          .rhs = std::move(width)},
+                                arr_start);
+        } else {
+          SV_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+          array_expr = MakeExpr(IndexExpr{.base = std::move(array_expr), .index = std::move(first)},
+                                arr_start);
+        }
         continue;
       }
     }

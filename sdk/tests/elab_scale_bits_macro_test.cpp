@@ -1015,6 +1015,259 @@ endmodule
   EXPECT_TRUE(found_drv16_spec);
 }
 
+void TestBindBitsAggregateOverridesAndHierarchicalBits() {
+  const char* src = R"sv(
+typedef struct packed {
+  logic [7:0] a;
+  logic [3:0] b;
+} packed_cfg_t;
+
+typedef struct {
+  logic [7:0] a;
+  int b;
+} unpacked_cfg_t;
+
+module leaf_dut (
+  input logic [45:0] target_port,
+  input logic [7:0]  aux_port
+);
+  logic [11:0] internal_sig;
+endmodule
+
+module bind_chk #(
+  parameter int W = 1,
+  parameter int W_SIG = 1,
+  parameter packed_cfg_t PCFG = '0,
+  parameter unpacked_cfg_t UCFG = '{a: 8'h00, b: 0}
+) (
+  input logic [W-1:0] target_port,
+  input logic [7:0]   aux_port
+);
+  localparam int OUT_W = W;
+  localparam int OUT_W_SIG = W_SIG;
+  localparam logic [7:0] PCFG_A = PCFG.a;
+  localparam logic [3:0] PCFG_B = PCFG.b;
+  localparam logic [7:0] UCFG_A = UCFG.a;
+  localparam int UCFG_B = UCFG.b;
+endmodule
+
+module arr_chk #(
+  parameter int TBL [0:1] = '{0, 0}
+);
+  localparam int T0 = TBL[0];
+  localparam int T1 = TBL[1];
+endmodule
+
+module sub_wide #(parameter int N = 48);
+  logic [N-1:0] wide_sig;
+endmodule
+
+module hier_reader;
+  localparam int CROSS_W = $bits(top_bind_hier.u_sub.wide_sig);
+endmodule
+
+module hier_chk #(parameter int HW = 1);
+  localparam int OUT_HW = HW;
+endmodule
+
+module top_bind_hier;
+  logic [45:0] p0;
+  logic [7:0]  p1;
+  leaf_dut u_dut (.target_port(p0), .aux_port(p1));
+  leaf_dut u_dut_arr[0:1] (.target_port(p0), .aux_port(p1));
+  sub_wide #(.N(48)) u_sub();
+  hier_reader u_reader();
+
+  localparam int REL_SUB_W = $bits(u_sub.wide_sig);
+  localparam int ABS_SUB_W = $bits(top_bind_hier.u_sub.wide_sig);
+
+  bind u_dut bind_chk #(
+      .W($bits(target_port)),
+      .W_SIG($bits(internal_sig)),
+      .PCFG('{a: 8'hAA, b: 4'h4}),
+      .UCFG('{a: 8'h55, b: 4})
+  ) u_chk (.*);
+
+  bind top_bind_hier hier_chk #(
+      .HW($bits(top_bind_hier.u_sub.wide_sig))
+  ) u_hchk ();
+
+  genvar gi;
+  generate
+    for (gi = 0; gi < 2; gi = gi + 1) begin : g_bind_arr
+      localparam int GEN_TBL [0:1] = '{gi * 10 + 3, gi * 10 + 7};
+      bind u_dut_arr[gi] arr_chk #(.TBL(GEN_TBL)) u_achk ();
+    end
+  endgenerate
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "bind_bits_hier.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_bind_hier";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  const auto* top = FindInst(*elab, "top_bind_hier");
+  ExpectParamU64(top, "REL_SUB_W", 48u);
+  ExpectParamU64(top, "ABS_SUB_W", 48u);
+
+  const auto* reader = FindInst(*elab, "top_bind_hier.u_reader");
+  ExpectParamU64(reader, "CROSS_W", 48u);
+
+  const auto* chk = FindInst(*elab, "top_bind_hier.u_dut.u_chk");
+  EXPECT_TRUE(chk != nullptr && chk->is_bind);
+  ExpectParamU64(chk, "OUT_W", 46u);
+  ExpectParamU64(chk, "OUT_W_SIG", 12u);
+  ExpectParamU64(chk, "PCFG_A", 0xAAu);
+  ExpectParamU64(chk, "PCFG_B", 4u);
+  ExpectParamU64(chk, "UCFG_A", 0x55u);
+  ExpectParamU64(chk, "UCFG_B", 4u);
+
+  const auto* hchk = FindInst(*elab, "top_bind_hier.u_hchk");
+  EXPECT_TRUE(hchk != nullptr && hchk->is_bind);
+  ExpectParamU64(hchk, "OUT_HW", 48u);
+
+  const auto* achk0 = FindInst(*elab, "top_bind_hier.u_dut_arr[0].u_achk");
+  EXPECT_TRUE(achk0 != nullptr && achk0->is_bind);
+  ExpectParamU64(achk0, "T0", 3u);
+  ExpectParamU64(achk0, "T1", 7u);
+
+  const auto* achk1 = FindInst(*elab, "top_bind_hier.u_dut_arr[1].u_achk");
+  EXPECT_TRUE(achk1 != nullptr && achk1->is_bind);
+  ExpectParamU64(achk1, "T0", 13u);
+  ExpectParamU64(achk1, "T1", 17u);
+
+  // Cycle safety: mutually referencing `$bits(...)` across sibling instances must terminate.
+  const char* cyc_src = R"sv(
+module cyc_a;
+  localparam int WA = $bits(cyc_top.u_b.sb);
+  logic [WA-1:0] sa;
+endmodule
+module cyc_b;
+  localparam int WB = $bits(cyc_top.u_a.sa);
+  logic [WB-1:0] sb;
+endmodule
+module cyc_top;
+  cyc_a u_a();
+  cyc_b u_b();
+endmodule
+)sv";
+  sv::syntax::SourceManager cyc_sm;
+  sv::DiagnosticBag cyc_diags;
+  auto cyc_cu = sv::syntax::ParseSourceString(cyc_sm, "cyc_bits.sv", cyc_src, {}, {}, &cyc_diags);
+  EXPECT_TRUE(cyc_cu.has_value());
+  if (cyc_cu.has_value()) {
+    sv::sema::ElaborateOptions cyc_opts;
+    cyc_opts.top_module = "cyc_top";
+    cyc_opts.sources = &cyc_sm;
+    cyc_opts.diagnostics = &cyc_diags;
+    auto cyc_elab = sv::sema::Elaborate(*cyc_cu, cyc_opts);
+    EXPECT_TRUE(cyc_elab.has_value());
+  }
+}
+
+void TestNestedGenerateForSvaDeclGenCtxs() {
+  const char* src = R"sv(
+module sva_nested_gen (
+  input logic clk,
+  input logic [1:0][1:0] req,
+  input logic [1:0][1:0] ack
+);
+  genvar i, j;
+  generate
+    for (i = 0; i < 2; i = i + 1) begin : g_outer
+      for (j = 0; j < 2; j = j + 1) begin : g_inner
+        property p_req_ack;
+          @(posedge clk) req[i][j] |-> ack[i][j];
+        endproperty
+        assert property (p_req_ack);
+      end
+    end
+  endgenerate
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "sva_nested_gen.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "sva_nested_gen";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  const auto* top = FindInst(*elab, "sva_nested_gen");
+  EXPECT_TRUE(top != nullptr);
+  if (top == nullptr) {
+    return;
+  }
+  EXPECT_TRUE(top->SvaDecls().size() == 4u);
+  EXPECT_TRUE(top->SvaDeclGenCtxs().size() == 4u);
+  if (top->SvaDeclGenCtxs().size() != 4u) {
+    return;
+  }
+
+  std::unordered_set<std::string> seen_pairs;
+  for (size_t idx = 0; idx < top->SvaDeclGenCtxs().size(); ++idx) {
+    const auto& ctx = top->SvaDeclGenCtxs()[idx];
+    EXPECT_TRUE(ctx != nullptr);
+    if (ctx == nullptr) {
+      continue;
+    }
+    const auto i_it = ctx->params.find("i");
+    const auto j_it = ctx->params.find("j");
+    EXPECT_TRUE(i_it != ctx->params.end() && j_it != ctx->params.end());
+    if (i_it == ctx->params.end() || j_it == ctx->params.end()) {
+      continue;
+    }
+    const auto* iv = std::get_if<sv::Logic4>(&i_it->second);
+    const auto* jv = std::get_if<sv::Logic4>(&j_it->second);
+    EXPECT_TRUE(iv != nullptr && jv != nullptr);
+    if (iv != nullptr && jv != nullptr) {
+      const auto iu = iv->ToU64();
+      const auto ju = jv->ToU64();
+      EXPECT_TRUE(iu.has_value() && ju.has_value());
+      if (iu.has_value() && ju.has_value()) {
+        const std::string expected_prefix =
+            "g_outer[" + std::to_string(*iu) + "].g_inner[" + std::to_string(*ju) + "]";
+        EXPECT_TRUE(ctx->prefix == expected_prefix);
+        seen_pairs.insert(std::to_string(*iu) + "," + std::to_string(*ju));
+      }
+    }
+  }
+  EXPECT_TRUE(seen_pairs.size() == 4u);
+  EXPECT_TRUE(seen_pairs.contains("0,0"));
+  EXPECT_TRUE(seen_pairs.contains("0,1"));
+  EXPECT_TRUE(seen_pairs.contains("1,0"));
+  EXPECT_TRUE(seen_pairs.contains("1,1"));
+}
+
 }  // namespace
 
 int main() {
@@ -1027,6 +1280,8 @@ int main() {
   TestLocalImportsAndLocalparamAst();
   TestEarlyPkgUnitClassVirtualInterfaceCanonicalization();
   TestVifSpecScannerScopeSegments();
+  TestBindBitsAggregateOverridesAndHierarchicalBits();
+  TestNestedGenerateForSvaDeclGenCtxs();
   if (g_failures != 0) {
     std::fprintf(stderr, "elab_scale_bits_macro_test: %d failure(s)\n", g_failures);
     return 1;

@@ -1626,6 +1626,543 @@ endmodule
   EXPECT_TRUE(found_box_14);
 }
 
+void TestClassConstTableImportsTypedefsAndNamespaceIsolation() {
+  const char* src = R"sv(
+package dup;
+  localparam int V = 100;
+endpackage
+
+package holder;
+  class dup;
+    localparam int V = 200;
+  endclass
+endpackage
+
+package cls_const_pkg;
+  class SimpleCfg;
+    localparam int WIDTH = 24;
+    typedef logic [WIDTH-1:0] word_t;
+    typedef enum int { MODE_A = 11, MODE_B = 22 } mode_e;
+  endclass
+
+  class ParamCfg #(int N = 4);
+    localparam int DOUBLED = N * 2;
+    typedef logic [DOUBLED-1:0] data_t;
+
+    class Inner #(int M = DOUBLED);
+      localparam int SUM = DOUBLED + M;
+      typedef logic [SUM-1:0] wide_t;
+    endclass
+  endclass
+
+  typedef ParamCfg#(8) pcfg8_t;
+endpackage
+
+module mod_wild_import;
+  import cls_const_pkg::*;
+  import holder::*;
+
+  localparam int FROM_WILD_CLS = SimpleCfg::WIDTH;
+  localparam int FROM_WILD_ENUM = SimpleCfg::MODE_B;
+  localparam int FROM_WILD_BITS = $bits(SimpleCfg::word_t);
+  localparam int FROM_PARAM_CLS = ParamCfg#(8)::DOUBLED;
+  localparam int FROM_PARAM_DEF = ParamCfg::DOUBLED;
+  localparam int FROM_NESTED_EXPLICIT = cls_const_pkg::ParamCfg#(8)::Inner#(3)::SUM;
+  localparam int FROM_NESTED_DEFAULT = ParamCfg#(6)::Inner#()::SUM;
+  localparam int FROM_NESTED_BITS = $bits(cls_const_pkg::ParamCfg#(8)::Inner#(3)::wide_t);
+  localparam int PKG_DUP_VAL = dup::V;
+  localparam int CLS_DUP_VAL = holder::dup::V;
+endmodule
+
+module mod_explicit_and_typedef;
+  import cls_const_pkg::SimpleCfg;
+  import cls_const_pkg::pcfg8_t;
+  import holder::dup;
+
+  typedef cls_const_pkg::SimpleCfg scfg_alias1_t;
+  typedef scfg_alias1_t scfg_alias2_t;
+  typedef pcfg8_t p8_alias_t;
+  typedef cls_const_pkg::ParamCfg#(10) p10_t;
+  typedef p10_t p10_alias_t;
+
+  localparam int FROM_EXP_IMPORT = SimpleCfg::WIDTH;
+  localparam int FROM_CHAINED_ALIAS = scfg_alias2_t::WIDTH;
+  localparam int FROM_P8_ALIAS = p8_alias_t::DOUBLED;
+  localparam int FROM_P10_ALIAS = p10_alias_t::DOUBLED;
+  localparam int FROM_P10_INNER = p10_alias_t::Inner#(5)::SUM;
+  localparam int EXP_IMPORT_DUP = dup::V;
+endmodule
+
+module mod_local_shadow;
+  class dup;
+    localparam int V = 300;
+  endclass
+
+  localparam int LOCAL_DUP = dup::V;
+  localparam int HOLDER_DUP = holder::dup::V;
+endmodule
+
+module top_cls_const_iso;
+  mod_wild_import u_wild();
+  mod_explicit_and_typedef u_exp();
+  mod_local_shadow u_loc();
+  localparam int RAW_PKG_DUP = dup::V;
+  localparam int RAW_HOLDER_DUP = holder::dup::V;
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "cls_const_table.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_cls_const_iso";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  auto find_inst = [&](std::string_view path) -> const sv::sema::ElaboratedInstance* {
+    std::vector<const sv::sema::ElaboratedInstance*> stack;
+    for (const auto& r : elab->roots) {
+      stack.push_back(&r);
+    }
+    while (!stack.empty()) {
+      const auto* cur = stack.back();
+      stack.pop_back();
+      if (cur->full_path == path) {
+        return cur;
+      }
+      for (const auto& c : cur->children) {
+        stack.push_back(&c);
+      }
+    }
+    return nullptr;
+  };
+
+  auto expect_param = [&](const sv::sema::ElaboratedInstance* inst, std::string_view name,
+                          uint64_t expected) {
+    EXPECT_TRUE(inst != nullptr);
+    if (inst == nullptr) {
+      return;
+    }
+    const auto* pv = inst->FindParam(std::string(name));
+    EXPECT_TRUE(pv != nullptr);
+    if (pv == nullptr) {
+      return;
+    }
+    const auto* lv = std::get_if<sv::Logic4>(pv);
+    EXPECT_TRUE(lv != nullptr);
+    if (lv != nullptr) {
+      EXPECT_TRUE(lv->ToU64() == std::optional<uint64_t>{expected});
+    }
+  };
+
+  // Package namespace must never be polluted with `"pkg::Cls"` keys.
+  EXPECT_TRUE(elab->package_params.contains("dup"));
+  EXPECT_TRUE(elab->package_params.contains("holder"));
+  EXPECT_TRUE(elab->package_params.contains("cls_const_pkg"));
+  EXPECT_TRUE(!elab->package_params.contains("holder::dup"));
+  EXPECT_TRUE(!elab->package_params.contains("cls_const_pkg::SimpleCfg"));
+
+  const auto* top = find_inst("top_cls_const_iso");
+  expect_param(top, "RAW_PKG_DUP", 100u);
+  expect_param(top, "RAW_HOLDER_DUP", 200u);
+
+  const auto* u_wild = find_inst("top_cls_const_iso.u_wild");
+  expect_param(u_wild, "FROM_WILD_CLS", 24u);
+  expect_param(u_wild, "FROM_WILD_ENUM", 22u);
+  expect_param(u_wild, "FROM_WILD_BITS", 24u);
+  expect_param(u_wild, "FROM_PARAM_CLS", 16u);
+  expect_param(u_wild, "FROM_PARAM_DEF", 8u);
+  expect_param(u_wild, "FROM_NESTED_EXPLICIT", 19u);
+  expect_param(u_wild, "FROM_NESTED_DEFAULT", 24u);
+  expect_param(u_wild, "FROM_NESTED_BITS", 19u);
+  expect_param(u_wild, "PKG_DUP_VAL", 100u);
+  expect_param(u_wild, "CLS_DUP_VAL", 200u);
+
+  const auto* u_exp = find_inst("top_cls_const_iso.u_exp");
+  expect_param(u_exp, "FROM_EXP_IMPORT", 24u);
+  expect_param(u_exp, "FROM_CHAINED_ALIAS", 24u);
+  expect_param(u_exp, "FROM_P8_ALIAS", 16u);
+  expect_param(u_exp, "FROM_P10_ALIAS", 20u);
+  expect_param(u_exp, "FROM_P10_INNER", 25u);
+  expect_param(u_exp, "EXP_IMPORT_DUP", 200u);
+
+  const auto* u_loc = find_inst("top_cls_const_iso.u_loc");
+  expect_param(u_loc, "LOCAL_DUP", 300u);
+  expect_param(u_loc, "HOLDER_DUP", 200u);
+}
+
+void TestSelfReferentialRegistryClassSpecNoDefaultDecay() {
+  const std::string src = R"sv(
+virtual class Base;
+endclass
+
+class Common #(type R = int, type T = Base);
+  localparam int TAG = 77;
+endclass
+
+class Reg #(type T = Base);
+  typedef Reg#(T) this_type;
+  typedef Common#(this_type, T) common_type;
+  localparam int K = common_type::TAG;
+endclass
+
+class C extends Base;
+  typedef Reg#(C) type_id;
+endclass
+
+module top_reg_spec;
+  localparam int V = C::type_id::K;
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "reg_self_typedef.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_reg_spec";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  EXPECT_TRUE(elab->roots.size() == 1u);
+  if (!elab->roots.empty()) {
+    const auto* pv = elab->roots[0].FindParam("V");
+    EXPECT_TRUE(pv != nullptr);
+    if (pv != nullptr) {
+      const auto* lv = std::get_if<sv::Logic4>(pv);
+      EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{77u});
+    }
+  }
+
+  std::string reg_c_mangled;
+  bool found_common_reg_c = false;
+  bool found_bad_spec = false;
+  for (const auto& [mangled, spec] : elab->class_specializations) {
+    for (const sv::sema::ClassSpecArg& a : spec.args) {
+      if (a.is_type && (a.type_val.type_name == "Base" || a.type_val.type_name == "Reg")) {
+        found_bad_spec = true;
+      }
+    }
+    if (spec.base_class_name == "Reg" && spec.args.size() == 1u && spec.args[0].is_type &&
+        spec.args[0].type_val.type_name == "C") {
+      reg_c_mangled = mangled;
+    }
+  }
+  for (const auto& [mangled, spec] : elab->class_specializations) {
+    (void)mangled;
+    if (spec.base_class_name == "Common" && spec.args.size() == 2u && spec.args[0].is_type &&
+        spec.args[1].is_type && !reg_c_mangled.empty() &&
+        spec.args[0].type_val.type_name == reg_c_mangled &&
+        spec.args[1].type_val.type_name == "C") {
+      found_common_reg_c = true;
+    }
+  }
+  EXPECT_TRUE(!reg_c_mangled.empty());
+  EXPECT_TRUE(found_common_reg_c);
+  EXPECT_TRUE(!found_bad_spec);
+}
+
+void TestWildcardImportShadowsUnitClassConst() {
+  const std::string src = R"sv(
+class C;
+  localparam int X = 1;
+endclass
+
+package p;
+  class C;
+    localparam int X = 2;
+  endclass
+endpackage
+
+module top_wild_unit;
+  import p::*;
+  localparam int V = C::X;
+endmodule
+
+module top_unit_direct;
+  localparam int UNIT_V = C::X;
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "wild_unit_shadow.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_wild_unit";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (elab.has_value() && !elab->roots.empty()) {
+    const auto* pv = elab->roots[0].FindParam("V");
+    EXPECT_TRUE(pv != nullptr);
+    if (pv != nullptr) {
+      const auto* lv = std::get_if<sv::Logic4>(pv);
+      EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{2u});
+    }
+  }
+
+  sv::sema::ElaborateOptions opts_unit;
+  opts_unit.top_module = "top_unit_direct";
+  opts_unit.sources = &sm;
+  opts_unit.diagnostics = &diags;
+  auto elab_unit = sv::sema::Elaborate(*cu, opts_unit);
+  EXPECT_TRUE(elab_unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (elab_unit.has_value() && !elab_unit->roots.empty()) {
+    const auto* uv = elab_unit->roots[0].FindParam("UNIT_V");
+    EXPECT_TRUE(uv != nullptr);
+    if (uv != nullptr) {
+      const auto* lv = std::get_if<sv::Logic4>(uv);
+      EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{1u});
+    }
+  }
+}
+
+void TestTypeParamForwardingBodyLocalparamAndClassTypeParamConsts() {
+  const std::string src = R"sv(
+package fwd_cfg_pkg;
+  class Cfg;
+    localparam int W = 16;
+  endclass
+endpackage
+
+class ParamCls #(int N = 4);
+  localparam int PARAM = N * 3;
+endclass
+
+class SizedCfg #(int BITS = 8);
+  localparam int BYTES = BITS / 8;
+endclass
+
+class Holder #(type T = SizedCfg#(8));
+  localparam int N = T::BYTES;
+endclass
+
+module fwd_child #(parameter type T = int);
+  localparam int X = T::W;
+endmodule
+
+module non_ansi_type_child(o);
+  parameter type T = ParamCls#(5);
+  localparam type LT = ParamCls#(6);
+  output logic [T::PARAM-1:0] o;
+  localparam int W_PARAM = T::PARAM;
+  localparam int W_LOCAL = LT::PARAM;
+endmodule
+
+module top_type_const_aliases;
+  class LocalCfg;
+    localparam int W = 24;
+  endclass
+
+  fwd_child #(.T(fwd_cfg_pkg::Cfg)) u_pkg();
+  fwd_child #(.T(LocalCfg)) u_loc();
+
+  typedef ParamCls#(7) p7_t;
+  logic [14:0] o_def;
+  logic [20:0] o_ov;
+  non_ansi_type_child u_na_def(o_def);
+  non_ansi_type_child #(.T(p7_t)) u_na_ov(o_ov);
+
+  localparam type BODY_T = ParamCls#(8);
+  localparam int W_BODY = BODY_T::PARAM;
+
+  if (1) begin : g_blk
+    localparam type GEN_T = ParamCls#(10);
+    logic [GEN_T::PARAM-1:0] gen_bus;
+  end
+
+  localparam int H32 = Holder#(SizedCfg#(32))::N;
+  localparam int HDEF = Holder#()::N;
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "type_const_aliases.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+
+  sv::sema::ElaborateOptions opts;
+  opts.top_module = "top_type_const_aliases";
+  opts.sources = &sm;
+  opts.diagnostics = &diags;
+  auto elab = sv::sema::Elaborate(*cu, opts);
+  EXPECT_TRUE(elab.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!elab.has_value()) {
+    return;
+  }
+
+  auto find_inst = [&](std::string_view path) -> const sv::sema::ElaboratedInstance* {
+    std::vector<const sv::sema::ElaboratedInstance*> stack;
+    for (const auto& r : elab->roots) {
+      stack.push_back(&r);
+    }
+    while (!stack.empty()) {
+      const auto* cur = stack.back();
+      stack.pop_back();
+      if (cur->full_path == path) {
+        return cur;
+      }
+      for (const auto& c : cur->children) {
+        stack.push_back(&c);
+      }
+    }
+    return nullptr;
+  };
+
+  auto expect_param = [&](const sv::sema::ElaboratedInstance* inst, std::string_view name,
+                          uint64_t expected) {
+    EXPECT_TRUE(inst != nullptr);
+    if (inst == nullptr) {
+      return;
+    }
+    const auto* pv = inst->FindParam(std::string(name));
+    EXPECT_TRUE(pv != nullptr);
+    if (pv == nullptr) {
+      return;
+    }
+    const auto* lv = std::get_if<sv::Logic4>(pv);
+    EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{expected});
+  };
+
+  const auto* top = find_inst("top_type_const_aliases");
+  expect_param(top, "W_BODY", 24u);
+  expect_param(top, "H32", 4u);
+  expect_param(top, "HDEF", 1u);
+
+  bool found_gen_bus = false;
+  if (top != nullptr) {
+    for (const auto& sig : top->Signals()) {
+      if (sig.name == "g_blk.gen_bus") {
+        found_gen_bus = true;
+        EXPECT_TRUE(sig.type.width == 30u);
+      }
+    }
+  }
+  EXPECT_TRUE(found_gen_bus);
+
+  expect_param(find_inst("top_type_const_aliases.u_pkg"), "X", 16u);
+  expect_param(find_inst("top_type_const_aliases.u_loc"), "X", 24u);
+
+  const auto* u_na_def = find_inst("top_type_const_aliases.u_na_def");
+  expect_param(u_na_def, "W_PARAM", 15u);
+  expect_param(u_na_def, "W_LOCAL", 18u);
+  EXPECT_TRUE(u_na_def != nullptr && u_na_def->Ports().size() == 1u &&
+              u_na_def->Ports()[0].type.width == 15u);
+  const auto* u_na_ov = find_inst("top_type_const_aliases.u_na_ov");
+  expect_param(u_na_ov, "W_PARAM", 21u);
+  expect_param(u_na_ov, "W_LOCAL", 18u);
+  EXPECT_TRUE(u_na_ov != nullptr && u_na_ov->Ports().size() == 1u &&
+              u_na_ov->Ports()[0].type.width == 21u);
+}
+
+void TestNestedClassShadowingAndLocalClassOverPackageScope() {
+  const char* src = R"(
+package p_nest_shadow;
+  class Inner;
+    typedef logic [31:0] t;
+  endclass
+  class Outer #(int W = 8);
+    class Inner;
+      typedef logic [W-1:0] t;
+    endclass
+  endclass
+endpackage
+
+package dup_scope_pkg;
+  class Inner;
+    localparam int VAL = 100;
+  endclass
+endpackage
+
+module top_nest_shadow;
+  p_nest_shadow::Outer#(8)::Inner::t sig;
+
+  class dup_scope_pkg;
+    class Inner;
+      localparam int VAL = 42;
+    endclass
+  endclass
+
+  localparam int P_LOCAL = dup_scope_pkg::Inner::VAL;
+endmodule
+)";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto cu = sv::syntax::ParseSourceString(sm, "nest_shadow.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(cu.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!cu.has_value()) {
+    return;
+  }
+  sv::sema::ElaborateOptions eopts;
+  eopts.top_module = "top_nest_shadow";
+  eopts.sources = &sm;
+  eopts.diagnostics = &diags;
+  auto des = sv::sema::Elaborate(*cu, eopts);
+  EXPECT_TRUE(des.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!des.has_value()) {
+    return;
+  }
+  EXPECT_TRUE(des->roots.size() == 1u);
+  if (des->roots.empty()) {
+    return;
+  }
+  const auto& top = des->roots[0];
+  bool found_sig = false;
+  for (const auto& s : top.Signals()) {
+    if (s.name == "sig") {
+      found_sig = true;
+      EXPECT_TRUE(s.type.width == 8u);
+    }
+  }
+  EXPECT_TRUE(found_sig);
+  const auto* pv = top.FindParam("P_LOCAL");
+  EXPECT_TRUE(pv != nullptr);
+  if (pv != nullptr) {
+    const auto* lv = std::get_if<sv::Logic4>(pv);
+    EXPECT_TRUE(lv != nullptr && lv->ToU64() == std::optional<uint64_t>{42u});
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1639,6 +2176,11 @@ int main() {
   TestPartitionCacheInvalidationOnScopeParamArgs();
   TestNestedParamClassHandleEnclosingEnvAndLosslessScopeChain();
   TestEnclosingLocalparamsMidClassAndScanExprScopeChain();
+  TestClassConstTableImportsTypedefsAndNamespaceIsolation();
+  TestSelfReferentialRegistryClassSpecNoDefaultDecay();
+  TestWildcardImportShadowsUnitClassConst();
+  TestTypeParamForwardingBodyLocalparamAndClassTypeParamConsts();
+  TestNestedClassShadowingAndLocalClassOverPackageScope();
   if (g_failures > 0) {
     std::fprintf(stderr, "sema_oop_type_test: %d failure(s)\n", g_failures);
     return 1;

@@ -306,6 +306,10 @@ struct ActiveBind {
   std::vector<std::string> resolved_instances;
   /// Bind params.
   std::unordered_map<std::string, ConstValue> bind_params;
+  /// Bind array params captured from enclosing module and generate scopes.
+  std::unordered_map<std::string, std::vector<ConstValue>> bind_array_params;
+  /// Bind aggregate params captured from enclosing module and generate scopes.
+  std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> bind_aggregate_params;
   /// Resolved parameter types captured from enclosing module and generate scopes.
   std::unordered_map<std::string, ResolvedType> bind_param_types;
 };
@@ -530,6 +534,8 @@ struct CanonicalInstanceBody {
   std::vector<BoundTransitionBin> bound_transition_bins;
   /// Sva decls.
   std::vector<const SvaNamedDecl*> sva_decls;
+  /// Generate contexts aligned with `sva_decls`.
+  std::vector<std::shared_ptr<const GenerateContext>> sva_decl_gen_ctxs;
   /// Concurrent asserts.
   std::vector<const ConcurrentAssertDecl*> concurrent_asserts;
   /// Concurrent assert gen ctxs.
@@ -942,6 +948,11 @@ struct ElaboratedInstance {
   /// Named SVA sequence/property declarations on the shared canonical body.
   [[nodiscard]] const std::vector<const SvaNamedDecl*>& SvaDecls() const noexcept {
     return Body().sva_decls;
+  }
+  /// Generate contexts aligned with `SvaDecls()`.
+  [[nodiscard]] const std::vector<std::shared_ptr<const GenerateContext>>& SvaDeclGenCtxs()
+      const noexcept {
+    return Body().sva_decl_gen_ctxs;
   }
   /// Concurrent assertion/assumption/cover directives on the shared canonical body.
   [[nodiscard]] const std::vector<const ConcurrentAssertDecl*>& ConcurrentAsserts() const noexcept {

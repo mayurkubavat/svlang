@@ -295,6 +295,68 @@ void SkipProtectedPayload(std::string_view text, size_t& pos, std::string_view s
   }
 }
 
+/// Scans the body of a `` `" ... `" `` macro-string starting immediately after the opening `` `" ``
+/// until its matching closing `` `" `` (handling `` `\`" ``, `` `\" ``, `` `` ``,
+/// `\<non-backtick>`, and embedded `"""..."""`). When `cur_out != nullptr`, appends every consumed
+/// byte (including the closing `` `" ``) to `*cur_out`. Returns `true` if closed, `false` on EOF.
+bool ScanMacroStringBody(std::string_view text, size_t& pos, std::string* cur_out) {
+  auto emit_char = [&](char c) {
+    if (cur_out != nullptr) {
+      cur_out->push_back(c);
+    }
+  };
+  auto emit_slice = [&](size_t start, size_t len) {
+    if (cur_out != nullptr) {
+      cur_out->append(text.substr(start, len));
+    }
+  };
+  while (pos < text.size()) {
+    const char ch = text[pos++];
+    emit_char(ch);
+    if (ch == '`' && pos + 2 < text.size() && text[pos] == '\\' && text[pos + 1] == '`' &&
+        text[pos + 2] == '"') {
+      emit_slice(pos, 3);
+      pos += 3;
+    } else if (ch == '`' && pos + 1 < text.size() && text[pos] == '\\' && text[pos + 1] == '"') {
+      emit_slice(pos, 2);
+      pos += 2;
+    } else if (ch == '`' && pos < text.size() && text[pos] == '`') {
+      emit_char(text[pos++]);
+    } else if (ch == '`' && pos < text.size() && text[pos] == '"') {
+      emit_char(text[pos++]);
+      return true;
+    } else if (ch == '\\' && pos < text.size() && text[pos] != '`') {
+      emit_char(text[pos++]);
+    } else if (ch == '"' && pos + 1 < text.size() && text[pos] == '"' && text[pos + 1] == '"') {
+      emit_slice(pos, 2);
+      pos += 2;
+      while (pos < text.size()) {
+        const char tq = text[pos++];
+        emit_char(tq);
+        if (tq == '"' && pos + 1 < text.size() && text[pos] == '"' && text[pos + 1] == '"') {
+          emit_slice(pos, 2);
+          pos += 2;
+          break;
+        }
+        if (tq == '\\' && pos < text.size() && text[pos] != '`') {
+          emit_char(text[pos++]);
+        } else if (tq == '`' && pos + 2 < text.size() && text[pos] == '\\' &&
+                   text[pos + 1] == '`' && text[pos + 2] == '"') {
+          emit_slice(pos, 3);
+          pos += 3;
+        } else if (tq == '`' && pos + 1 < text.size() && text[pos] == '\\' &&
+                   text[pos + 1] == '"') {
+          emit_slice(pos, 2);
+          pos += 2;
+        } else if (tq == '`' && pos < text.size() && (text[pos] == '`' || text[pos] == '"')) {
+          emit_char(text[pos++]);
+        }
+      }
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 Preprocessor::Preprocessor(SourceManager& sources, PreprocessOptions options)
@@ -802,8 +864,25 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
         name == "default_nettype" || name == "line" || name == "pragma" || name == "uselib" ||
         name == "default_decay_time" || name == "default_trireg_strength") {
       (void)ReadLogicalLine(text, pos);
+    } else if (name.empty() && pos < text.size() && text[pos] == '"') {
+      ++pos;
+    } else if (name.empty() && pos + 1 < text.size() && text[pos] == '\\' &&
+               text[pos + 1] == '"') {
+      pos += 2;
     }
     return OkStatus();
+  }
+
+  // IEEE 1800-2023 §22.5.1: standalone macro-string delimiter `` `" `` outside a macro body.
+  if (name.empty() && pos < text.size() && text[pos] == '"') {
+    ++pos;  // consume '"'
+    if (!ScanMacroStringBody(text, pos, nullptr)) {
+      return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
+                        "unterminated macro string literal (`\")", loc, 2);
+    }
+    return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
+                      "macro string delimiter (`\") is only valid inside a macro definition", loc,
+                      2);
   }
 
   if (name == "define") {
@@ -1151,27 +1230,8 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
     std::string cur;
     bool in_str = false;
     bool in_triple_str = false;
-    bool in_macro_str = false;
     while (pos < text.size() && paren_depth > 0) {
       const char ch = text[pos++];
-      if (in_macro_str) {
-        cur.push_back(ch);
-        if (ch == '`' && pos + 2 < text.size() && text[pos] == '\\' && text[pos + 1] == '`' &&
-            text[pos + 2] == '"') {
-          cur.append(text.substr(pos, 3));
-          pos += 3;
-        } else if (ch == '`' && pos + 1 < text.size() && text[pos] == '\\' &&
-                   text[pos + 1] == '"') {
-          cur.append(text.substr(pos, 2));
-          pos += 2;
-        } else if (ch == '`' && pos < text.size() && text[pos] == '`') {
-          cur.push_back(text[pos++]);
-        } else if (ch == '`' && pos < text.size() && text[pos] == '"') {
-          cur.push_back(text[pos++]);
-          in_macro_str = false;
-        }
-        continue;
-      }
       if (in_triple_str) {
         cur.push_back(ch);
         if (ch == '\\' && pos < text.size()) {
@@ -1210,9 +1270,19 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
         continue;
       }
       if (ch == '`' && pos < text.size() && text[pos] == '"') {
-        in_macro_str = true;
+        const size_t macro_str_start = pos - 1;
         cur.push_back(ch);
         cur.push_back(text[pos++]);
+        if (!ScanMacroStringBody(text, pos, &cur)) {
+          const SourceLoc macro_str_loc =
+              (!in_macro && file_id != 0)
+                  ? sources_.LookupLoc(file_id,
+                                       base_offset + static_cast<uint32_t>(macro_str_start),
+                                       exp_file, exp_line)
+                  : loc;
+          return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
+                            "unterminated macro string literal (`\")", macro_str_loc, 2);
+        }
       } else if (ch == '"' && pos + 1 < text.size() && text[pos] == '"' && text[pos + 1] == '"') {
         in_triple_str = true;
         cur.push_back(ch);

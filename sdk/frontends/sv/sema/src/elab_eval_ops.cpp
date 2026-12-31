@@ -116,12 +116,8 @@ ConstTypeInfo InferConstType(const Expr& e, const ElabScopeEnv& env,
               node.value.empty() ? 8u : static_cast<uint32_t>(node.value.size() * 8u);
           return {.width = w, .is_signed = false};
         } else if constexpr (std::is_same_v<T, IdentExpr>) {
-          const ElabScopeEnv* lookup = &env;
-          if (!node.package_scope.empty()) {
-            if (const auto pit = pkg_envs.find(node.package_scope); pit != pkg_envs.end()) {
-              lookup = &pit->second;
-            }
-          }
+          const ElabScopeEnv* lookup =
+              ResolveScopedConstEnv(node.package_scope, node.scope_chain, env, pkg_envs);
           for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
             if (!cur->params.empty()) {
               if (const auto pit2 = cur->params.find(node.name); pit2 != cur->params.end()) {

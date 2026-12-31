@@ -125,11 +125,10 @@ std::optional<ResolvedType> TryLookupUnpackedElemPackedType(
   if (id == nullptr) {
     return std::nullopt;
   }
-  const ElabScopeEnv* lookup = &env;
-  if (!id->package_scope.empty()) {
-    if (const auto pit = pkg_envs.find(id->package_scope); pit != pkg_envs.end()) {
-      lookup = &pit->second;
-    }
+  const ElabScopeEnv* lookup =
+      ResolveScopedConstEnv(id->package_scope, id->scope_chain, env, pkg_envs);
+  if (lookup == nullptr) {
+    return std::nullopt;
   }
   if (lookup->FindAggregateParam(id->name) == nullptr &&
       lookup->FindArrayParam(id->name) == nullptr) {
@@ -747,16 +746,17 @@ Status CollectArrayQueryDims(const Expr& arg, const ElabScopeEnv& env,
   if (root_expr != nullptr) {
     if (const auto* tid = std::get_if<IdentExpr>(&root_expr->node); tid != nullptr) {
       const bool is_direct_ident = (root_expr == &arg);
-      const ElabScopeEnv* lookup = &env;
-      if (!tid->package_scope.empty()) {
-        const auto pit = pkg_envs.find(tid->package_scope);
-        if (pit == pkg_envs.end()) {
-          return std::unexpected(Error::Make(
-              ErrorCode::kElaboration,
-              sv::Format("unknown package '{}' in array query function", tid->package_scope),
-              arg.loc));
-        }
-        lookup = &pit->second;
+      const ElabScopeEnv* lookup =
+          ResolveScopedConstEnv(tid->package_scope, tid->scope_chain, env, pkg_envs);
+      if (lookup == nullptr) {
+        const std::string_view scope_label =
+            !tid->package_scope.empty()
+                ? std::string_view(tid->package_scope)
+                : (!tid->scope_chain.empty() ? std::string_view(tid->scope_chain.front().name)
+                                             : std::string_view{});
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            sv::Format("unknown scope '{}' in array query function", scope_label), arg.loc));
       }
       bool found_symbol = false;
       for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
@@ -843,15 +843,13 @@ Status CollectArrayQueryDims(const Expr& arg, const ElabScopeEnv& env,
       }
       bool appended_elem = false;
       if (const auto* rid = std::get_if<IdentExpr>(&root->node); rid != nullptr) {
-        const ElabScopeEnv* lookup = &env;
-        if (!rid->package_scope.empty()) {
-          if (const auto pit = pkg_envs.find(rid->package_scope); pit != pkg_envs.end()) {
-            lookup = &pit->second;
+        const ElabScopeEnv* lookup =
+            ResolveScopedConstEnv(rid->package_scope, rid->scope_chain, env, pkg_envs);
+        if (lookup != nullptr) {
+          if (const ResolvedType* ptv = lookup->FindParamType(rid->name); ptv != nullptr) {
+            AppendPackedDimsFromResolvedType(*ptv, dims);
+            appended_elem = true;
           }
-        }
-        if (const ResolvedType* ptv = lookup->FindParamType(rid->name); ptv != nullptr) {
-          AppendPackedDimsFromResolvedType(*ptv, dims);
-          appended_elem = true;
         }
       } else if (std::holds_alternative<MemberExpr>(root->node)) {
         const InferredExprTypeElab inferred = InferExprTypeWithUnpackedElab(arg, env, pkg_envs);
@@ -916,13 +914,10 @@ bool IsUnboundedExpr(const Expr& e, const ElabScopeEnv& env,
     return true;
   }
   if (const auto* id = std::get_if<IdentExpr>(&e.node); id != nullptr) {
-    const ElabScopeEnv* lookup = &env;
-    if (!id->package_scope.empty()) {
-      const auto pit = pkg_envs.find(id->package_scope);
-      if (pit == pkg_envs.end()) {
-        return false;
-      }
-      lookup = &pit->second;
+    const ElabScopeEnv* lookup =
+        ResolveScopedConstEnv(id->package_scope, id->scope_chain, env, pkg_envs);
+    if (lookup == nullptr) {
+      return false;
     }
     if (const ConstValue* pv = lookup->FindParam(id->name); pv != nullptr) {
       return std::holds_alternative<UnboundedConst>(*pv);
@@ -1685,12 +1680,12 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
             if (node.name == "KILLED")
               return ConstValue{Logic4::FromI64(32u, 4, true)};
           }
-          const ElabScopeEnv* lookup = &env;
-          if (!node.package_scope.empty()) {
-            const auto pit = pkg_envs.find(node.package_scope);
-            if (pit != pkg_envs.end()) {
-              lookup = &pit->second;
-            }
+          const ElabScopeEnv* lookup =
+              ResolveScopedConstEnv(node.package_scope, node.scope_chain, env, pkg_envs);
+          if (lookup == nullptr) {
+            return std::unexpected(
+                Error::Make(ErrorCode::kElaboration,
+                            sv::Format("unknown constant identifier '{}'", node.name), e.loc));
           }
           for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
             if (!cur->params.empty()) {
@@ -2428,12 +2423,8 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                 return ConstValue{Logic4::FromU64(32, w, true)};
               }
               if (const auto* tid = std::get_if<IdentExpr>(&node.args[0]->node); tid != nullptr) {
-                const ElabScopeEnv* lookup = &env;
-                if (!tid->package_scope.empty()) {
-                  if (const auto pit = pkg_envs.find(tid->package_scope); pit != pkg_envs.end()) {
-                    lookup = &pit->second;
-                  }
-                }
+                const ElabScopeEnv* lookup =
+                    ResolveScopedConstEnv(tid->package_scope, tid->scope_chain, env, pkg_envs);
                 for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
                   const auto* r = cur->RareOrNull();
                   if (r != nullptr) {
@@ -3174,17 +3165,37 @@ Result<ResolvedType> ResolveDataTypeElab(
     }
     case BaseTypeKind::kNamed: {
       const ElabScopeEnv* lookup = &env;
-      if (!dt.package_name.empty()) {
-        if (const auto pit = pkg_envs.find(dt.package_name); pit != pkg_envs.end()) {
-          lookup = &pit->second;
+      if (!dt.package_name.empty() || !dt.scope_segments.empty()) {
+        if (dt.scope_segments.empty()) {
+          lookup = ResolveScopedConstEnv(dt.package_name, std::span<const ScopeSegmentView>{}, env,
+                                         pkg_envs);
+        } else if (dt.package_name.empty() || (dt.scope_segments[0].name == dt.package_name &&
+                                               dt.scope_segments[0].param_args.empty())) {
+          lookup = ResolveScopedConstEnv(
+              "", std::span<const ScopeSegment>(dt.scope_segments.data(), dt.scope_segments.size()),
+              env, pkg_envs);
+        } else {
+          std::vector<ScopeSegmentView> combined;
+          combined.reserve(dt.scope_segments.size() + 1u);
+          combined.push_back(ScopeSegmentView{.name = dt.package_name, .param_args = {}});
+          for (const ScopeSegment& s : dt.scope_segments) {
+            combined.push_back(ScopeSegmentView{
+                .name = s.name,
+                .param_args =
+                    std::span<const ClassParamArg>(s.param_args.data(), s.param_args.size()),
+            });
+          }
+          lookup = ResolveScopedConstEnv("", combined, env, pkg_envs);
         }
       }
-      if (const ResolvedType* tv = lookup->FindTypedef(dt.type_name); tv != nullptr) {
-        rt = *tv;
-      } else {
-        rt.width = 32;
-        rt.four_state = false;
+      if (lookup != nullptr) {
+        if (const ResolvedType* tv = lookup->FindTypedef(dt.type_name); tv != nullptr) {
+          rt = *tv;
+          break;
+        }
       }
+      rt.width = 32;
+      rt.four_state = false;
       break;
     }
   }
@@ -3347,13 +3358,10 @@ std::optional<PackedSliceRef> TryResolvePackedSlice(
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs, bool require_value,
     ElabScopeEnv* mut_env) {
   if (const auto* id = std::get_if<IdentExpr>(&e.node); id != nullptr) {
-    const ElabScopeEnv* lookup = &env;
-    if (!id->package_scope.empty()) {
-      const auto pit = pkg_envs.find(id->package_scope);
-      if (pit == pkg_envs.end()) {
-        return std::nullopt;
-      }
-      lookup = &pit->second;
+    const ElabScopeEnv* lookup =
+        ResolveScopedConstEnv(id->package_scope, id->scope_chain, env, pkg_envs);
+    if (lookup == nullptr) {
+      return std::nullopt;
     }
     const Logic4* lv = nullptr;
     const ResolvedType* ptv = nullptr;
@@ -3743,11 +3751,12 @@ Result<AggregateConstValue> EvalElabAggregateConst(
       [&](const auto& node) -> Result<AggregateConstValue> {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, IdentExpr>) {
-          const ElabScopeEnv* lookup = &env;
-          if (!node.package_scope.empty()) {
-            if (const auto pit = pkg_envs.find(node.package_scope); pit != pkg_envs.end()) {
-              lookup = &pit->second;
-            }
+          const ElabScopeEnv* lookup =
+              ResolveScopedConstEnv(node.package_scope, node.scope_chain, env, pkg_envs);
+          if (lookup == nullptr) {
+            return std::unexpected(
+                Error::Make(ErrorCode::kElaboration,
+                            sv::Format("unknown constant identifier '{}'", node.name), e.loc));
           }
           for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
             const auto* r = cur->RareOrNull();
@@ -4189,6 +4198,115 @@ Result<AggregateConstValue> EvalElabAggregateConst(
       e.node);
 }
 
+const ElabScopeEnv* ResolveScopedConstEnv(
+    std::string_view package_scope, std::span<const ScopeSegmentView> scope_chain,
+    const ElabScopeEnv& env, const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
+  if (package_scope.empty() && scope_chain.empty()) {
+    return &env;
+  }
+
+  ClassConstTable* cct = env.FindClassConstTable();
+
+  auto invoke_lazy_single = [&](std::string_view seg_name) -> const ElabScopeEnv* {
+    if (cct == nullptr || !cct->lazy_resolve) {
+      return nullptr;
+    }
+    if (!scope_chain.empty()) {
+      return cct->lazy_resolve(scope_chain, env);
+    }
+    const ScopeSegmentView single_seg{.name = seg_name, .param_args = {}};
+    return cct->lazy_resolve(std::span<const ScopeSegmentView>(&single_seg, 1u), env);
+  };
+
+  // Case 1: Single unparameterized scope segment (`pkg::X`, `Cls::PARAM`, `alias_t::PARAM`,
+  // `$unit::X`). Keep package (`pkg_envs`) and class (`ClassConstTable`) namespaces isolated:
+  //   1. `$unit` -> root compilation-unit scope.
+  //   2. Direct/local class or typedef alias (or explicit `import pkg::Cls;`) in `env`.
+  //   3. Package in `pkg_envs` (so wildcard imports never silently hijack a package name).
+  //   4. Wildcard-imported class or typedef alias (`import pkg::*;`) in `env`.
+  //   5. Lazy class resolver fallback (unmaterialized or default-parameterized class).
+  const bool is_single_unparam =
+      scope_chain.empty() || (scope_chain.size() == 1u && scope_chain[0].param_args.empty());
+  if (is_single_unparam) {
+    const std::string_view seg_name = !scope_chain.empty() ? scope_chain[0].name : package_scope;
+    if (seg_name.empty()) {
+      return &env;
+    }
+    if (seg_name == "$unit") {
+      const ElabScopeEnv* root = &env;
+      while (root->parent != nullptr) {
+        root = root->parent;
+      }
+      return root;
+    }
+    const ScopedConstAlias* innermost =
+        env.FindScopedConstAlias(seg_name, /*include_wildcard=*/true);
+    if (innermost != nullptr && !innermost->is_wildcard) {
+      if (cct != nullptr) {
+        if (const ElabScopeEnv* hit = cct->Find(innermost->target_key); hit != nullptr) {
+          return hit;
+        }
+        if (const ElabScopeEnv* hit = invoke_lazy_single(seg_name); hit != nullptr) {
+          return hit;
+        }
+      }
+    }
+    if (const auto pit = pkg_envs.find(std::string(seg_name)); pit != pkg_envs.end()) {
+      return &pit->second;
+    }
+    if (innermost != nullptr) {
+      if (cct != nullptr) {
+        if (const ElabScopeEnv* hit = cct->Find(innermost->target_key); hit != nullptr) {
+          return hit;
+        }
+      }
+    }
+    if (const ElabScopeEnv* hit = invoke_lazy_single(seg_name); hit != nullptr) {
+      return hit;
+    }
+    return nullptr;
+  }
+
+  // Case 2: Multi-segment chain (`pkg::Cls::PARAM`, `pkg::alias_t::PARAM`,
+  // `pkg::Cls#(N)::Inner#(M)::PARAM`) or parameterized single segment (`Cls#(N)::PARAM`).
+  if (cct != nullptr) {
+    if (scope_chain.size() == 2u && scope_chain[0].param_args.empty() &&
+        scope_chain[1].param_args.empty() &&
+        env.FindScopedConstAlias(scope_chain[0].name, /*include_wildcard=*/false) == nullptr) {
+      if (const auto pit = pkg_envs.find(std::string(scope_chain[0].name)); pit != pkg_envs.end()) {
+        if (const ScopedConstAlias* alias =
+                pit->second.FindScopedConstAlias(scope_chain[1].name, /*include_wildcard=*/true);
+            alias != nullptr) {
+          if (const ElabScopeEnv* hit = cct->Find(alias->target_key); hit != nullptr) {
+            return hit;
+          }
+        }
+      }
+    }
+    if (cct->lazy_resolve) {
+      return cct->lazy_resolve(scope_chain, env);
+    }
+  }
+  return nullptr;
+}
+
+const ElabScopeEnv* ResolveScopedConstEnv(
+    std::string_view package_scope, std::span<const ScopeSegment> scope_chain,
+    const ElabScopeEnv& env, const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
+  if (scope_chain.empty()) {
+    return ResolveScopedConstEnv(package_scope, std::span<const ScopeSegmentView>{}, env, pkg_envs);
+  }
+  std::vector<ScopeSegmentView> views;
+  views.reserve(scope_chain.size());
+  for (const ScopeSegment& s : scope_chain) {
+    views.push_back(ScopeSegmentView{
+        .name = s.name,
+        .param_args = std::span<const ClassParamArg>(s.param_args.data(), s.param_args.size()),
+    });
+  }
+  return ResolveScopedConstEnv(package_scope, views, env, pkg_envs);
+}
+
 Result<uint32_t> EvalTypeBitWidthElab(
     const DataType& dt, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
@@ -4266,25 +4384,45 @@ Result<uint32_t> EvalTypeBitWidthElab(
     }
     case BaseTypeKind::kNamed: {
       const ElabScopeEnv* lookup = &env;
-      if (!dt.package_name.empty()) {
-        if (const auto pit = pkg_envs.find(dt.package_name); pit != pkg_envs.end()) {
-          lookup = &pit->second;
+      if (!dt.package_name.empty() || !dt.scope_segments.empty()) {
+        if (dt.scope_segments.empty()) {
+          lookup = ResolveScopedConstEnv(dt.package_name, std::span<const ScopeSegmentView>{}, env,
+                                         pkg_envs);
+        } else if (dt.package_name.empty() || (dt.scope_segments[0].name == dt.package_name &&
+                                               dt.scope_segments[0].param_args.empty())) {
+          lookup = ResolveScopedConstEnv(
+              "", std::span<const ScopeSegment>(dt.scope_segments.data(), dt.scope_segments.size()),
+              env, pkg_envs);
+        } else {
+          std::vector<ScopeSegmentView> combined;
+          combined.reserve(dt.scope_segments.size() + 1u);
+          combined.push_back(ScopeSegmentView{.name = dt.package_name, .param_args = {}});
+          for (const ScopeSegment& s : dt.scope_segments) {
+            combined.push_back(ScopeSegmentView{
+                .name = s.name,
+                .param_args =
+                    std::span<const ClassParamArg>(s.param_args.data(), s.param_args.size()),
+            });
+          }
+          lookup = ResolveScopedConstEnv("", combined, env, pkg_envs);
         }
       }
-      if (const ResolvedType* tv = lookup->FindTypedef(dt.type_name); tv != nullptr) {
-        uint64_t total_bits = tv->width;
-        for (const ResolvedUnpackedDim& ud : tv->unpacked_dims) {
-          if ((ud.kind == RangeDim::Kind::kRange || ud.kind == RangeDim::Kind::kSize) &&
-              ud.count > 0u) {
-            if (total_bits <= std::numeric_limits<uint32_t>::max() / ud.count) {
-              total_bits *= ud.count;
+      if (lookup != nullptr) {
+        if (const ResolvedType* tv = lookup->FindTypedef(dt.type_name); tv != nullptr) {
+          uint64_t total_bits = tv->width;
+          for (const ResolvedUnpackedDim& ud : tv->unpacked_dims) {
+            if ((ud.kind == RangeDim::Kind::kRange || ud.kind == RangeDim::Kind::kSize) &&
+                ud.count > 0u) {
+              if (total_bits <= std::numeric_limits<uint32_t>::max() / ud.count) {
+                total_bits *= ud.count;
+              }
             }
           }
+          base_w = static_cast<uint32_t>(total_bits);
+          break;
         }
-        base_w = static_cast<uint32_t>(total_bits);
-      } else {
-        base_w = 32;
       }
+      base_w = 32;
       break;
     }
     default:
@@ -4381,12 +4519,8 @@ ResolvedType InferExprResolvedTypeElab(
             rt.type_name = "std::process::state";
             return rt;
           }
-          const ElabScopeEnv* lookup = &env;
-          if (!node.package_scope.empty()) {
-            if (const auto pit = pkg_envs.find(node.package_scope); pit != pkg_envs.end()) {
-              lookup = &pit->second;
-            }
-          }
+          const ElabScopeEnv* lookup =
+              ResolveScopedConstEnv(node.package_scope, node.scope_chain, env, pkg_envs);
           for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
             const auto* r = cur->RareOrNull();
             if (r != nullptr) {
@@ -4619,12 +4753,8 @@ InferredExprTypeElab InferExprTypeWithUnpackedElab(
     return rt;
   };
   if (const auto* id = std::get_if<IdentExpr>(&expr.node); id != nullptr) {
-    const ElabScopeEnv* lookup = &env;
-    if (!id->package_scope.empty()) {
-      if (const auto pit = pkg_envs.find(id->package_scope); pit != pkg_envs.end()) {
-        lookup = &pit->second;
-      }
-    }
+    const ElabScopeEnv* lookup =
+        ResolveScopedConstEnv(id->package_scope, id->scope_chain, env, pkg_envs);
     for (const ElabScopeEnv* cur = lookup; cur != nullptr; cur = cur->parent) {
       const auto* r = cur->RareOrNull();
       if (r != nullptr) {
@@ -4757,6 +4887,48 @@ InferredExprTypeElab InferExprTypeWithUnpackedElab(
             return InferredExprTypeElab{.type = FieldToResolvedType(sf),
                                         .unpacked_dims = sf.unpacked_dims};
           }
+        }
+      }
+    }
+    if (const ResolveHierTypeFn* hier_fn = env.FindResolveHierType();
+        hier_fn != nullptr && *hier_fn) {
+      auto format_hier_path = [&](const Expr& node, auto& self) -> std::optional<std::string> {
+        if (const auto* id = std::get_if<IdentExpr>(&node.node); id != nullptr) {
+          if (!id->package_scope.empty() || !id->scope_chain.empty()) {
+            return std::nullopt;
+          }
+          return id->name;
+        }
+        if (const auto* m = std::get_if<MemberExpr>(&node.node);
+            m != nullptr && m->base != nullptr) {
+          auto base_s = self(*m->base, self);
+          if (!base_s.has_value()) {
+            return std::nullopt;
+          }
+          *base_s += '.';
+          *base_s += m->member;
+          return base_s;
+        }
+        if (const auto* ix = std::get_if<IndexExpr>(&node.node);
+            ix != nullptr && ix->base != nullptr && ix->index != nullptr) {
+          auto base_s = self(*ix->base, self);
+          if (!base_s.has_value()) {
+            return std::nullopt;
+          }
+          auto idx_v = EvalElabConstI64(*ix->index, env, pkg_envs);
+          if (!idx_v.has_value()) {
+            return std::nullopt;
+          }
+          *base_s += '[';
+          *base_s += std::to_string(*idx_v);
+          *base_s += ']';
+          return base_s;
+        }
+        return std::nullopt;
+      };
+      if (auto hpath = format_hier_path(expr, format_hier_path); hpath.has_value()) {
+        if (auto resolved = (*hier_fn)(*hpath); resolved.has_value()) {
+          return std::move(*resolved);
         }
       }
     }

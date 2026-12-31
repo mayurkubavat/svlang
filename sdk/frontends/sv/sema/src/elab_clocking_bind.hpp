@@ -27,16 +27,24 @@ struct ResolvedArrayIndices {
   std::vector<int32_t> indices;
 };
 
+/// Evaluated parameter overrides shared between `ModuleInstDecl` and `ActiveBind` (`bind`).
+struct BoundParamOverrides {
+  std::unordered_map<std::string, ConstValue> overrides;
+  std::unordered_map<std::string, std::vector<ConstValue>> array_overrides;
+  std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>> aggregate_overrides;
+  std::unordered_map<std::string, ResolvedType> type_overrides;
+};
+
+/// Callback invoked by `ApplyBindDirectives` to evaluate parameter overrides via the shared
+/// `BindParamOverrides` implementation (preserving array, aggregate, and type overrides).
+using BindParamOverridesFn = std::function<Result<BoundParamOverrides>(
+    const ModuleDecl& child_mod, const ModuleInstDecl& inst_node, const ElabScopeEnv& env,
+    bool is_bind)>;
+
 /// Callback invoked by `ApplyBindDirectives` to elaborate each bound module instance.
 using ElaborateBoundModuleFn = std::function<Result<ElaboratedInstance>(
     const ModuleDecl& mod, std::string inst_name, std::string full_path,
-    const std::unordered_map<std::string, ConstValue>& overrides,
-    const std::unordered_map<std::string, ResolvedType>* type_overrides,
-    const ModuleInstDecl* inst_ast, uint32_t depth)>;
-
-/// Callback invoked by `ApplyBindDirectives` to resolve `type` parameter overrides on `bind`.
-using ResolveBoundTypeFn =
-    std::function<Result<ResolvedType>(const DataType& dt, const ElabScopeEnv& env)>;
+    const BoundParamOverrides& param_overrides, const ModuleInstDecl* inst_ast, uint32_t depth)>;
 
 /// Strips any `#(...)` parameter specialization suffix from a canonical virtual interface type.
 [[nodiscard]] std::string StripInterfaceParamSuffix(std::string_view type_name);
@@ -58,7 +66,7 @@ using ResolveBoundTypeFn =
 [[nodiscard]] Status ApplyBindDirectives(
     ElaboratedDesign& design, const std::unordered_map<std::string, const ModuleDecl*>& modules,
     const ElabScopeEnv& unit_scope, const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
-    const ElaborateBoundModuleFn& elab_fn, const ResolveBoundTypeFn& resolve_type_fn);
+    const ElaborateBoundModuleFn& elab_fn, const BindParamOverridesFn& bind_params_fn);
 
 /// Validates `.modport` references on elaborated ports/variables and `default clocking` refs.
 [[nodiscard]] Status ValidateModportAndClockingRefs(

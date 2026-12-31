@@ -543,7 +543,7 @@ class SpecDiscoverer {
   ElabScopeEnv MakeFullEvalEnv(const SubstEnv& senv) const {
     ElabScopeEnv env;
     env.parent = &unit_scope_;
-    auto merge_scope = [&](const ElabScopeEnv* scope) {
+    auto merge_scope = [&](const ElabScopeEnv* scope, bool as_wildcard_alias) {
       if (scope == nullptr) {
         return;
       }
@@ -569,12 +569,32 @@ class SpecDiscoverer {
         for (const auto& [k, v] : sr->functions) {
           env.Functions().insert_or_assign(k, v);
         }
+        for (const auto& [k, v] : sr->scoped_const_aliases) {
+          auto& dst = env.ScopedConstAliases();
+          if (as_wildcard_alias) {
+            const auto existing = dst.find(k);
+            if (existing == dst.end() || existing->second.is_wildcard) {
+              dst.insert_or_assign(k, ScopedConstAlias{v.target_key, /*is_wildcard=*/true});
+            }
+          } else {
+            dst.insert_or_assign(k, v);
+          }
+        }
       }
     };
     for (const ElabScopeEnv* imp : senv.imported_pkgs) {
-      merge_scope(imp);
+      merge_scope(imp, /*as_wildcard_alias=*/true);
     }
-    merge_scope(active_pkg_env_);
+    for (const auto& [sym, pname] : senv.explicit_imported_sym_pkgs) {
+      if (const auto pit = pkg_envs_.find(pname); pit != pkg_envs_.end()) {
+        if (const ScopedConstAlias* alias = pit->second.FindScopedConstAlias(sym);
+            alias != nullptr) {
+          env.ScopedConstAliases().insert_or_assign(
+              sym, ScopedConstAlias{alias->target_key, /*is_wildcard=*/false});
+        }
+      }
+    }
+    merge_scope(active_pkg_env_, /*as_wildcard_alias=*/false);
     for (const auto& [k, v] : senv.val_params) {
       env.params.insert_or_assign(k, v);
     }

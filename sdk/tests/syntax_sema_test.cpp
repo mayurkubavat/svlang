@@ -4236,6 +4236,344 @@ endmodule
   }
 }
 
+void TestUnterminatedMacroStringDiagnostic() {
+  // 1. Standalone/top-level unterminated `` `" `` reaching EOF.
+  {
+    const std::string src = "module m;\n  localparam string s = `\"unterminated\n";
+    sv::syntax::SourceManager sm;
+    const uint32_t fid = sm.AddBuffer("unterm_standalone.sv", src);
+    sv::syntax::Preprocessor pp(sm);
+    auto out = pp.PreprocessFiles({fid});
+    EXPECT_TRUE(!out.has_value());
+    if (!out.has_value()) {
+      EXPECT_TRUE(out.error().code == sv::ErrorCode::kCompile);
+      EXPECT_TRUE(out.error().message.find("unterminated macro string") != std::string::npos);
+      EXPECT_TRUE(out.error().loc.line == 2u);
+      EXPECT_TRUE(out.error().loc.column == 25u);
+    }
+
+    sv::syntax::SourceManager dsm;
+    sv::DiagnosticBag diags;
+    const uint32_t dfid = dsm.AddBuffer("unterm_standalone_diag.sv", src);
+    sv::syntax::PreprocessOptions opts;
+    opts.diagnostics = &diags;
+    sv::syntax::Preprocessor dpp(dsm, opts);
+    (void)dpp.PreprocessFiles({dfid});
+    EXPECT_TRUE(diags.HasErrors());
+    EXPECT_TRUE(diags.ErrorCount() == 1u);
+    if (!diags.Diagnostics().empty()) {
+      const auto& d = diags.Diagnostics().front();
+      EXPECT_TRUE(d.code == sv::DiagnosticCode::kPpDirectiveSyntax);
+      EXPECT_TRUE(d.message.find("unterminated macro string") != std::string::npos);
+      EXPECT_TRUE(d.span.line == 2u);
+      EXPECT_TRUE(d.span.column == 25u);
+    }
+  }
+
+  // 2. Unterminated `` `" `` inside a macro call argument list reaching EOF.
+  {
+    const std::string src =
+        "`define STR(x) `\"x`\"\n"
+        "localparam string s = `STR(`\"unterminated);\n";
+    sv::syntax::SourceManager sm;
+    const uint32_t fid = sm.AddBuffer("unterm_arg.sv", src);
+    sv::syntax::Preprocessor pp(sm);
+    auto out = pp.PreprocessFiles({fid});
+    EXPECT_TRUE(!out.has_value());
+    if (!out.has_value()) {
+      EXPECT_TRUE(out.error().code == sv::ErrorCode::kCompile);
+      EXPECT_TRUE(out.error().message.find("unterminated macro string") != std::string::npos);
+      EXPECT_TRUE(out.error().loc.line == 2u);
+      EXPECT_TRUE(out.error().loc.column == 28u);
+    }
+
+    sv::syntax::SourceManager dsm;
+    sv::DiagnosticBag diags;
+    const uint32_t dfid = dsm.AddBuffer("unterm_arg_diag.sv", src);
+    sv::syntax::PreprocessOptions opts;
+    opts.diagnostics = &diags;
+    sv::syntax::Preprocessor dpp(dsm, opts);
+    (void)dpp.PreprocessFiles({dfid});
+    EXPECT_TRUE(diags.HasErrors());
+    EXPECT_TRUE(diags.ErrorCount() == 1u);
+    if (!diags.Diagnostics().empty()) {
+      const auto& d = diags.Diagnostics().front();
+      EXPECT_TRUE(d.code == sv::DiagnosticCode::kPpDirectiveSyntax);
+      EXPECT_TRUE(d.message.find("unterminated macro string") != std::string::npos);
+      EXPECT_TRUE(d.span.line == 2u);
+      EXPECT_TRUE(d.span.column == 28u);
+    }
+  }
+
+  // 3. Unterminated `` `" `` ending with escaped `` `\`" `` at EOF.
+  {
+    const std::string src =
+        "`define STR(x) `\"x`\"\n"
+        "localparam string s = `STR(`\"still_open`\\`\"\n";
+    sv::syntax::SourceManager sm;
+    const uint32_t fid = sm.AddBuffer("unterm_esc.sv", src);
+    sv::syntax::Preprocessor pp(sm);
+    auto out = pp.PreprocessFiles({fid});
+    EXPECT_TRUE(!out.has_value());
+    if (!out.has_value()) {
+      EXPECT_TRUE(out.error().code == sv::ErrorCode::kCompile);
+      EXPECT_TRUE(out.error().message.find("unterminated macro string") != std::string::npos);
+      EXPECT_TRUE(out.error().loc.line == 2u);
+      EXPECT_TRUE(out.error().loc.column == 28u);
+    }
+  }
+
+  // 4. Valid `` `" ... `" `` in macro call args with escapes and embedded `"""..."""`.
+  {
+    const std::string src = R"sv(
+`define STR(x) `"x`"
+module m_ok_mstr;
+  localparam string S0 = `STR(`"a`\`"b`");
+  localparam string S1 = `STR(`"a`\"b`");
+  localparam string S2 = `STR(`"a``b`");
+  localparam string S3 = `STR(`""""a `" b"""`");
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    const uint32_t fid = sm.AddBuffer("valid_mstr_args.sv", src);
+    sv::syntax::PreprocessOptions opts;
+    opts.diagnostics = &diags;
+    sv::syntax::Preprocessor pp(sm, opts);
+    auto out = pp.PreprocessFiles({fid});
+    EXPECT_TRUE(out.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (out.has_value()) {
+      std::vector<std::string> strs;
+      for (const sv::syntax::Token& tok : out->tokens) {
+        if (tok.Is(sv::syntax::TokenKind::kStringLiteral)) {
+          strs.push_back(tok.text);
+        }
+      }
+      EXPECT_TRUE(strs.size() == 4u);
+      auto cu = sv::syntax::ParseTokens(*out, {}, &sm, &diags);
+      EXPECT_TRUE(cu.has_value());
+      EXPECT_TRUE(!diags.HasErrors());
+    }
+  }
+}
+
+void TestForeachParamClassCallsAndPostfixSlices() {
+  const std::string src = R"sv(
+package pkg;
+  class Cls #(int N = 4);
+    static int arr [0:3][0:3];
+  endclass
+endpackage
+
+class Cls #(int W = 4);
+  static function int get_arr();
+    return 0;
+  endfunction
+endclass
+
+module m_fe_calls_slices;
+  initial begin
+    foreach (Cls#(4)::get_arr()[i]) begin
+    end
+    foreach (pkg::Cls#(8)::arr[i, j]) begin
+    end
+    foreach (obj.get_2d(1)[0][j]) begin
+    end
+    foreach (a[i].b[j].c[k]) begin
+    end
+    foreach (get_mat()[row][col]) begin
+    end
+    foreach (obj.get_arr(x)[3:0][, j]) begin
+    end
+    foreach (obj.get_arr(x)[base +: 4][m]) begin
+    end
+  end
+endmodule
+)sv";
+
+  sv::syntax::SourceManager sm;
+  sv::DiagnosticBag diags;
+  auto unit = sv::syntax::ParseSourceString(sm, "foreach_calls_slices.sv", src, {}, {}, &diags);
+  EXPECT_TRUE(unit.has_value());
+  EXPECT_TRUE(!diags.HasErrors());
+  if (!unit.has_value() || unit->modules.empty()) {
+    return;
+  }
+
+  const sv::syntax::ProcessDecl* init_proc = nullptr;
+  for (const auto& item : unit->modules[0].items) {
+    if (const auto* pd = std::get_if<sv::syntax::ProcessDecl>(&item.node); pd != nullptr) {
+      init_proc = pd;
+    }
+  }
+  EXPECT_TRUE(init_proc != nullptr && init_proc->body != nullptr);
+  if (init_proc == nullptr || init_proc->body == nullptr) {
+    return;
+  }
+  const auto* blk = std::get_if<sv::syntax::BlockStmt>(&init_proc->body->node);
+  EXPECT_TRUE(blk != nullptr && blk->stmts.size() == 7u);
+  if (blk == nullptr || blk->stmts.size() != 7u) {
+    return;
+  }
+
+  // 1. `foreach (Cls#(4)::get_arr()[i])`
+  if (const auto* fe = std::get_if<sv::syntax::ForeachStmt>(&blk->stmts[0]->node);
+      fe != nullptr && fe->array_expr != nullptr) {
+    EXPECT_TRUE(fe->loop_vars == std::vector<std::string>{"i"});
+    const auto* call = std::get_if<sv::syntax::CallExpr>(&fe->array_expr->node);
+    EXPECT_TRUE(call != nullptr && call->args.empty() && call->callee != nullptr);
+    if (call != nullptr && call->callee != nullptr) {
+      const auto* id = std::get_if<sv::syntax::IdentExpr>(&call->callee->node);
+      EXPECT_TRUE(id != nullptr);
+      if (id != nullptr) {
+        EXPECT_TRUE(id->name == "get_arr");
+        EXPECT_TRUE(id->package_scope.empty());
+        EXPECT_TRUE(id->scope_chain.size() == 1u);
+        if (id->scope_chain.size() == 1u) {
+          EXPECT_TRUE(id->scope_chain[0].name == "Cls");
+          EXPECT_TRUE(id->scope_chain[0].param_args.size() == 1u);
+        }
+      }
+    }
+  } else {
+    EXPECT_TRUE(false);
+  }
+
+  // 2. `foreach (pkg::Cls#(8)::arr[i, j])`
+  if (const auto* fe = std::get_if<sv::syntax::ForeachStmt>(&blk->stmts[1]->node);
+      fe != nullptr && fe->array_expr != nullptr) {
+    EXPECT_TRUE((fe->loop_vars == std::vector<std::string>{"i", "j"}));
+    const auto* id = std::get_if<sv::syntax::IdentExpr>(&fe->array_expr->node);
+    EXPECT_TRUE(id != nullptr);
+    if (id != nullptr) {
+      EXPECT_TRUE(id->name == "arr");
+      EXPECT_TRUE(id->package_scope.empty());
+      EXPECT_TRUE(id->scope_chain.size() == 2u);
+      if (id->scope_chain.size() == 2u) {
+        EXPECT_TRUE(id->scope_chain[0].name == "pkg");
+        EXPECT_TRUE(id->scope_chain[0].param_args.empty());
+        EXPECT_TRUE(id->scope_chain[1].name == "Cls");
+        EXPECT_TRUE(id->scope_chain[1].param_args.size() == 1u);
+      }
+    }
+  } else {
+    EXPECT_TRUE(false);
+  }
+
+  // 3. `foreach (obj.get_2d(1)[0][j])`
+  if (const auto* fe = std::get_if<sv::syntax::ForeachStmt>(&blk->stmts[2]->node);
+      fe != nullptr && fe->array_expr != nullptr) {
+    EXPECT_TRUE(fe->loop_vars == std::vector<std::string>{"j"});
+    const auto* idx = std::get_if<sv::syntax::IndexExpr>(&fe->array_expr->node);
+    EXPECT_TRUE(idx != nullptr && idx->base != nullptr && idx->index != nullptr);
+    if (idx != nullptr && idx->base != nullptr && idx->index != nullptr) {
+      const auto* idx_lit = std::get_if<sv::syntax::IntLiteralExpr>(&idx->index->node);
+      EXPECT_TRUE(idx_lit != nullptr && idx_lit->raw == "0");
+      const auto* call = std::get_if<sv::syntax::CallExpr>(&idx->base->node);
+      EXPECT_TRUE(call != nullptr && call->args.size() == 1u && call->callee != nullptr);
+      if (call != nullptr && call->callee != nullptr && call->args.size() == 1u) {
+        const auto* arg_lit = std::get_if<sv::syntax::IntLiteralExpr>(&call->args[0]->node);
+        EXPECT_TRUE(arg_lit != nullptr && arg_lit->raw == "1");
+        const auto* mem = std::get_if<sv::syntax::MemberExpr>(&call->callee->node);
+        EXPECT_TRUE(mem != nullptr && mem->member == "get_2d" && mem->base != nullptr);
+        if (mem != nullptr && mem->base != nullptr) {
+          const auto* base_id = std::get_if<sv::syntax::IdentExpr>(&mem->base->node);
+          EXPECT_TRUE(base_id != nullptr && base_id->name == "obj");
+        }
+      }
+    }
+  } else {
+    EXPECT_TRUE(false);
+  }
+
+  // 4. `foreach (a[i].b[j].c[k])`
+  if (const auto* fe = std::get_if<sv::syntax::ForeachStmt>(&blk->stmts[3]->node);
+      fe != nullptr && fe->array_expr != nullptr) {
+    EXPECT_TRUE(fe->loop_vars == std::vector<std::string>{"k"});
+    const auto* mem_c = std::get_if<sv::syntax::MemberExpr>(&fe->array_expr->node);
+    EXPECT_TRUE(mem_c != nullptr && mem_c->member == "c" && mem_c->base != nullptr);
+    if (mem_c != nullptr && mem_c->base != nullptr) {
+      const auto* idx_j = std::get_if<sv::syntax::IndexExpr>(&mem_c->base->node);
+      EXPECT_TRUE(idx_j != nullptr && idx_j->base != nullptr && idx_j->index != nullptr);
+      if (idx_j != nullptr && idx_j->base != nullptr && idx_j->index != nullptr) {
+        const auto* id_j = std::get_if<sv::syntax::IdentExpr>(&idx_j->index->node);
+        EXPECT_TRUE(id_j != nullptr && id_j->name == "j");
+        const auto* mem_b = std::get_if<sv::syntax::MemberExpr>(&idx_j->base->node);
+        EXPECT_TRUE(mem_b != nullptr && mem_b->member == "b" && mem_b->base != nullptr);
+        if (mem_b != nullptr && mem_b->base != nullptr) {
+          const auto* idx_i = std::get_if<sv::syntax::IndexExpr>(&mem_b->base->node);
+          EXPECT_TRUE(idx_i != nullptr && idx_i->base != nullptr && idx_i->index != nullptr);
+          if (idx_i != nullptr && idx_i->base != nullptr && idx_i->index != nullptr) {
+            const auto* id_i = std::get_if<sv::syntax::IdentExpr>(&idx_i->index->node);
+            const auto* id_a = std::get_if<sv::syntax::IdentExpr>(&idx_i->base->node);
+            EXPECT_TRUE(id_i != nullptr && id_i->name == "i");
+            EXPECT_TRUE(id_a != nullptr && id_a->name == "a");
+          }
+        }
+      }
+    }
+  } else {
+    EXPECT_TRUE(false);
+  }
+
+  // 5. `foreach (get_mat()[row][col])`
+  if (const auto* fe = std::get_if<sv::syntax::ForeachStmt>(&blk->stmts[4]->node);
+      fe != nullptr && fe->array_expr != nullptr) {
+    EXPECT_TRUE(fe->loop_vars == std::vector<std::string>{"col"});
+    const auto* idx = std::get_if<sv::syntax::IndexExpr>(&fe->array_expr->node);
+    EXPECT_TRUE(idx != nullptr && idx->base != nullptr && idx->index != nullptr);
+    if (idx != nullptr && idx->base != nullptr && idx->index != nullptr) {
+      const auto* id_row = std::get_if<sv::syntax::IdentExpr>(&idx->index->node);
+      EXPECT_TRUE(id_row != nullptr && id_row->name == "row");
+      const auto* call = std::get_if<sv::syntax::CallExpr>(&idx->base->node);
+      EXPECT_TRUE(call != nullptr && call->args.empty() && call->callee != nullptr);
+      if (call != nullptr && call->callee != nullptr) {
+        const auto* id_fn = std::get_if<sv::syntax::IdentExpr>(&call->callee->node);
+        EXPECT_TRUE(id_fn != nullptr && id_fn->name == "get_mat");
+      }
+    }
+  } else {
+    EXPECT_TRUE(false);
+  }
+
+  // 6. `foreach (obj.get_arr(x)[3:0][, j])`
+  if (const auto* fe = std::get_if<sv::syntax::ForeachStmt>(&blk->stmts[5]->node);
+      fe != nullptr && fe->array_expr != nullptr) {
+    EXPECT_TRUE((fe->loop_vars == std::vector<std::string>{"", "j"}));
+    const auto* sl = std::get_if<sv::syntax::SliceExpr>(&fe->array_expr->node);
+    EXPECT_TRUE(sl != nullptr && sl->kind == sv::syntax::SliceKind::kConstRange &&
+                sl->base != nullptr && sl->lhs != nullptr && sl->rhs != nullptr);
+    if (sl != nullptr && sl->base != nullptr && sl->lhs != nullptr && sl->rhs != nullptr) {
+      const auto* lhs_lit = std::get_if<sv::syntax::IntLiteralExpr>(&sl->lhs->node);
+      const auto* rhs_lit = std::get_if<sv::syntax::IntLiteralExpr>(&sl->rhs->node);
+      EXPECT_TRUE(lhs_lit != nullptr && lhs_lit->raw == "3");
+      EXPECT_TRUE(rhs_lit != nullptr && rhs_lit->raw == "0");
+      EXPECT_TRUE(std::holds_alternative<sv::syntax::CallExpr>(sl->base->node));
+    }
+  } else {
+    EXPECT_TRUE(false);
+  }
+
+  // 7. `foreach (obj.get_arr(x)[base +: 4][m])`
+  if (const auto* fe = std::get_if<sv::syntax::ForeachStmt>(&blk->stmts[6]->node);
+      fe != nullptr && fe->array_expr != nullptr) {
+    EXPECT_TRUE(fe->loop_vars == std::vector<std::string>{"m"});
+    const auto* sl = std::get_if<sv::syntax::SliceExpr>(&fe->array_expr->node);
+    EXPECT_TRUE(sl != nullptr && sl->kind == sv::syntax::SliceKind::kIndexedPlus &&
+                sl->base != nullptr && sl->lhs != nullptr && sl->rhs != nullptr);
+    if (sl != nullptr && sl->base != nullptr && sl->lhs != nullptr && sl->rhs != nullptr) {
+      const auto* lhs_id = std::get_if<sv::syntax::IdentExpr>(&sl->lhs->node);
+      const auto* rhs_lit = std::get_if<sv::syntax::IntLiteralExpr>(&sl->rhs->node);
+      EXPECT_TRUE(lhs_id != nullptr && lhs_id->name == "base");
+      EXPECT_TRUE(rhs_lit != nullptr && rhs_lit->raw == "4");
+      EXPECT_TRUE(std::holds_alternative<sv::syntax::CallExpr>(sl->base->node));
+    }
+  } else {
+    EXPECT_TRUE(false);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4277,6 +4615,8 @@ int main() {
   TestUnqualifiedForwardTypedef();
   TestChainedScopeQualifiersInForeach();
   TestMacroStringificationWithTokenPasting();
+  TestUnterminatedMacroStringDiagnostic();
+  TestForeachParamClassCallsAndPostfixSlices();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

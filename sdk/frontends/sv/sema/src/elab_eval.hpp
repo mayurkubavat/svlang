@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -50,6 +51,54 @@ struct ConstEvalBudget {
   uint32_t max_steps = 1048576;
 };
 
+/// Infers the elaborated `ResolvedType` and unpacked dimensions of an expression for `type(expr)`,
+/// `$typename`, and `$bits` (§6.23, §20.6.2).
+struct InferredExprTypeElab {
+  ResolvedType type;
+  std::vector<ResolvedUnpackedDim> unpacked_dims;
+};
+
+/// Alias entry mapping a local class name, imported class name, or `typedef` alias to its
+/// canonical key in `ClassConstTable` without polluting `pkg_envs_`.
+struct ScopedConstAlias {
+  std::string target_key;
+  bool is_wildcard = false;
+};
+
+struct ElabScopeEnv;
+
+/// Non-owning view over a `ScopeSegment` (avoids copying move-only `ClassParamArg` AST nodes).
+struct ScopeSegmentView {
+  std::string_view name;
+  std::span<const ClassParamArg> param_args;
+};
+
+/// Dedicated lookup table mapping canonical class and specialized-class keys (e.g. `"pkg::Cls"`,
+/// `"$unit::Cls"`, `"pkg::Cls#(8)"`, `"pkg::Outer#(8)::Inner#(4)"`) to their resolved compile-time
+/// constants (`params`, `local_params`, `enums`, `typedefs`, `array_params`, `aggregate_params`).
+/// Kept strictly separate from `pkg_envs_` so package and class namespaces never collide.
+struct ClassConstTable {
+  using LazyResolveFn = std::function<const ElabScopeEnv*(
+      std::span<const ScopeSegmentView> scope_chain, const ElabScopeEnv& eval_env)>;
+
+  std::unordered_map<std::string, std::shared_ptr<const ElabScopeEnv>> entries;
+  LazyResolveFn lazy_resolve;
+
+  [[nodiscard]] const ElabScopeEnv* Find(std::string_view key) const noexcept {
+    const auto it = entries.find(std::string(key));
+    return (it != entries.end()) ? it->second.get() : nullptr;
+  }
+
+  const ElabScopeEnv* Insert(std::string key, std::shared_ptr<const ElabScopeEnv> env) {
+    auto [it, _] = entries.insert_or_assign(std::move(key), std::move(env));
+    return it->second.get();
+  }
+};
+
+/// Cycle-checked lazy resolver for hierarchical signal/port types (e.g. `$bits(top.sub.sig)`).
+using ResolveHierTypeFn =
+    std::function<std::optional<InferredExprTypeElab>(std::string_view hier_path)>;
+
 struct ElabScopeEnv {
   /// Lazily allocated cold symbol maps so lightweight child scopes (generate branches/loops,
   /// canonical-body cache hits, constant function frames) stay compact and avoid constructing
@@ -71,6 +120,7 @@ struct ElabScopeEnv {
     ScopeMap<const SubprogramDecl*> functions;
     std::vector<std::string> imported_pkgs;
     ScopeMap<std::string> imported_sym_pkgs;
+    ScopeMap<ScopedConstAlias> scoped_const_aliases;
   };
 
   /// Optional immutable enclosing scope (e.g. `$unit` or outer module/generate scope)
@@ -90,6 +140,14 @@ struct ElabScopeEnv {
   /// `parent`).
   ConstEvalBudget* const_eval_budget = nullptr;
 
+  /// Optional shared table of resolved class/specialized-class constant scopes (non-owning,
+  /// inherited via `parent`). Strictly separate from `pkg_envs_`.
+  ClassConstTable* class_const_table = nullptr;
+
+  /// Optional cycle-checked lazy hierarchical type resolver for `$bits(hier.path)` /
+  /// `type(hier.path)` (non-owning, inherited via `parent`).
+  const ResolveHierTypeFn* resolve_hier_type = nullptr;
+
   std::unordered_map<std::string, ConstValue> params;
 
   ElabScopeEnv() = default;
@@ -100,6 +158,8 @@ struct ElabScopeEnv {
         max_const_func_steps(other.max_const_func_steps),
         max_const_func_depth(other.max_const_func_depth),
         const_eval_budget(other.const_eval_budget),
+        class_const_table(other.class_const_table),
+        resolve_hier_type(other.resolve_hier_type),
         params(other.params),
         rare_(other.rare_ ? std::make_unique<RareMaps>(*other.rare_) : nullptr) {}
   ElabScopeEnv& operator=(const ElabScopeEnv& other) {
@@ -109,6 +169,8 @@ struct ElabScopeEnv {
       max_const_func_steps = other.max_const_func_steps;
       max_const_func_depth = other.max_const_func_depth;
       const_eval_budget = other.const_eval_budget;
+      class_const_table = other.class_const_table;
+      resolve_hier_type = other.resolve_hier_type;
       params = other.params;
       rare_ = other.rare_ ? std::make_unique<RareMaps>(*other.rare_) : nullptr;
     }
@@ -145,6 +207,41 @@ struct ElabScopeEnv {
   [[nodiscard]] ScopeMap<const SubprogramDecl*>& Functions() { return Rare().functions; }
   [[nodiscard]] std::vector<std::string>& ImportedPkgs() { return Rare().imported_pkgs; }
   [[nodiscard]] ScopeMap<std::string>& ImportedSymPkgs() { return Rare().imported_sym_pkgs; }
+  [[nodiscard]] ScopeMap<ScopedConstAlias>& ScopedConstAliases() {
+    return Rare().scoped_const_aliases;
+  }
+
+  [[nodiscard]] ClassConstTable* FindClassConstTable() const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (cur->class_const_table != nullptr) {
+        return cur->class_const_table;
+      }
+    }
+    return nullptr;
+  }
+
+  [[nodiscard]] const ResolveHierTypeFn* FindResolveHierType() const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (cur->resolve_hier_type != nullptr) {
+        return cur->resolve_hier_type;
+      }
+    }
+    return nullptr;
+  }
+
+  [[nodiscard]] const ScopedConstAlias* FindScopedConstAlias(
+      std::string_view name, bool include_wildcard = true) const noexcept {
+    for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
+      if (cur->rare_ == nullptr || cur->rare_->scoped_const_aliases.empty()) {
+        continue;
+      }
+      if (const auto it = cur->rare_->scoped_const_aliases.find(name);
+          it != cur->rare_->scoped_const_aliases.end()) {
+        return (include_wildcard || !it->second.is_wildcard) ? &it->second : nullptr;
+      }
+    }
+    return nullptr;
+  }
 
   [[nodiscard]] std::optional<Timescale> FindTimescale() const noexcept {
     for (const ElabScopeEnv* cur = this; cur != nullptr; cur = cur->parent) {
@@ -442,16 +539,23 @@ struct PackedSliceRef {
     const DataType& dt, const std::function<Result<ResolvedType>(const DataType&)>& resolve_field,
     const std::function<Result<int64_t>(const Expr&)>& eval_i64 = {});
 
+/// Resolves the scope environment for a qualified `IdentExpr` or `DataType` (`pkg::X`,
+/// `Cls::PARAM`, `alias_t::PARAM`, `Cls#(N)::PARAM`, `pkg::Cls#(N)::Inner#(M)::PARAM`) while
+/// keeping package (`pkg_envs`) and class (`ClassConstTable`) namespaces strictly isolated.
+/// Returns `&env` when unqualified, or `nullptr` if explicitly qualified but unresolved.
+[[nodiscard]] const ElabScopeEnv* ResolveScopedConstEnv(
+    std::string_view package_scope, std::span<const ScopeSegmentView> scope_chain,
+    const ElabScopeEnv& env, const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
+
+/// Convenience overload accepting a `std::span<const ScopeSegment>` directly from AST nodes.
+[[nodiscard]] const ElabScopeEnv* ResolveScopedConstEnv(
+    std::string_view package_scope, std::span<const ScopeSegment> scope_chain,
+    const ElabScopeEnv& env, const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
+
 /// Computes compile-time bit width for `$bits(type)` constant expressions (§20.6.2).
 [[nodiscard]] Result<uint32_t> EvalTypeBitWidthElab(
     const DataType& dt, const ElabScopeEnv& env,
     const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs);
-
-/// Infers the elaborated `ResolvedType` of an expression for `type(expr)` and `$typename` (§6.23).
-struct InferredExprTypeElab {
-  ResolvedType type;
-  std::vector<ResolvedUnpackedDim> unpacked_dims;
-};
 
 [[nodiscard]] InferredExprTypeElab InferExprTypeWithUnpackedElab(
     const Expr& expr, const ElabScopeEnv& env,
