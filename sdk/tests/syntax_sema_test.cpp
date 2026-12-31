@@ -4777,6 +4777,193 @@ endmodule
   }
 }
 
+void TestDelayLiteralPostfixGuard() {
+  // 1. Numeric/time delay literals must NOT consume following `[`, `.`, `(`, or `'` as postfix
+  //    operators (IEEE 1800-2023 §9.4.1), while identifier/scoped/member/parenthesized/`1step`
+  //    delays continue to parse identically.
+  {
+    const std::string src = R"sv(
+package pkg_dly;
+  localparam int DELAY = 4;
+endpackage
+
+module m_delay_guard;
+  wire #5 [7:0] w_int;
+  wire #1.5 [3:0] w_real;
+  wire #10ns [1:0] w_time;
+  wire y0, y1, a_in, b_in;
+  and #5 (y0, a_in, b_in);
+  and #10ns (y1, a_in, b_in);
+
+  typedef struct packed { int dly; } cfg_t;
+  cfg_t cfg;
+  localparam int DELAY = 3;
+  int a[2];
+  int dst, b, step;
+
+  initial begin
+    #5;
+    #1.5;
+    #10ns;
+    #1step;
+    #1 step = 1;
+    dst = #5 (b + 1);
+    dst = #1.5 (b + 2);
+    dst = #10ns (b + 3);
+    dst = #5 '0;
+    #DELAY;
+    #pkg_dly::DELAY;
+    #cfg.dly;
+    #(a[0]);
+    #(1:2:3);
+  end
+endmodule
+)sv";
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto unit = sv::syntax::ParseSourceString(sm, "delay_literal_guard.sv", src, {}, {}, &diags);
+    EXPECT_TRUE(unit.has_value());
+    EXPECT_TRUE(!diags.HasErrors());
+    if (unit.has_value()) {
+      const sv::syntax::BlockStmt* blk = nullptr;
+      for (const sv::syntax::ModuleDecl& mod : unit->modules) {
+        for (const sv::syntax::ModuleItem& item : mod.items) {
+          if (const auto* proc = std::get_if<sv::syntax::ProcessDecl>(&item.node);
+              proc != nullptr && proc->body != nullptr) {
+            blk = std::get_if<sv::syntax::BlockStmt>(&proc->body->node);
+          }
+        }
+      }
+      EXPECT_TRUE(blk != nullptr);
+      if (blk != nullptr) {
+        EXPECT_TRUE(blk->stmts.size() == 14u);
+        if (blk->stmts.size() == 14u) {
+          // [0] #5;
+          const auto* d0 = std::get_if<sv::syntax::DelayStmt>(&blk->stmts[0]->node);
+          EXPECT_TRUE(d0 != nullptr && d0->delay != nullptr);
+          if (d0 != nullptr && d0->delay != nullptr) {
+            const auto* lit = std::get_if<sv::syntax::IntLiteralExpr>(&d0->delay->node);
+            EXPECT_TRUE(lit != nullptr && lit->raw == "5");
+          }
+          // [1] #1.5;
+          const auto* d1 = std::get_if<sv::syntax::DelayStmt>(&blk->stmts[1]->node);
+          EXPECT_TRUE(d1 != nullptr && d1->delay != nullptr);
+          if (d1 != nullptr && d1->delay != nullptr) {
+            const auto* lit = std::get_if<sv::syntax::RealLiteralExpr>(&d1->delay->node);
+            EXPECT_TRUE(lit != nullptr && lit->value == 1.5);
+          }
+          // [2] #10ns;
+          const auto* d2 = std::get_if<sv::syntax::DelayStmt>(&blk->stmts[2]->node);
+          EXPECT_TRUE(d2 != nullptr && d2->delay != nullptr);
+          if (d2 != nullptr && d2->delay != nullptr) {
+            const auto* lit = std::get_if<sv::syntax::TimeLiteralExpr>(&d2->delay->node);
+            EXPECT_TRUE(lit != nullptr && lit->raw == "10ns");
+          }
+          // [3] #1step;
+          const auto* d3 = std::get_if<sv::syntax::DelayStmt>(&blk->stmts[3]->node);
+          EXPECT_TRUE(d3 != nullptr && d3->delay != nullptr);
+          if (d3 != nullptr && d3->delay != nullptr) {
+            const auto* lit = std::get_if<sv::syntax::TimeLiteralExpr>(&d3->delay->node);
+            EXPECT_TRUE(lit != nullptr && lit->raw == "1step");
+          }
+          // [4] #1 step = 1; (space before `step` must NOT merge into `1step`)
+          const auto* d4 = std::get_if<sv::syntax::DelayStmt>(&blk->stmts[4]->node);
+          EXPECT_TRUE(d4 != nullptr && d4->delay != nullptr && d4->body != nullptr);
+          if (d4 != nullptr && d4->delay != nullptr && d4->body != nullptr) {
+            const auto* lit = std::get_if<sv::syntax::IntLiteralExpr>(&d4->delay->node);
+            EXPECT_TRUE(lit != nullptr && lit->raw == "1");
+            EXPECT_TRUE(std::holds_alternative<sv::syntax::AssignStmt>(d4->body->node));
+          }
+          // [5] dst = #5 (b + 1);
+          const auto* a5 = std::get_if<sv::syntax::AssignStmt>(&blk->stmts[5]->node);
+          EXPECT_TRUE(a5 != nullptr && a5->intra_delay != nullptr && a5->rhs != nullptr);
+          if (a5 != nullptr && a5->intra_delay != nullptr && a5->rhs != nullptr) {
+            const auto* lit = std::get_if<sv::syntax::IntLiteralExpr>(&a5->intra_delay->node);
+            EXPECT_TRUE(lit != nullptr && lit->raw == "5");
+            EXPECT_TRUE(std::holds_alternative<sv::syntax::BinaryExpr>(a5->rhs->node));
+          }
+          // [6] dst = #1.5 (b + 2);
+          const auto* a6 = std::get_if<sv::syntax::AssignStmt>(&blk->stmts[6]->node);
+          EXPECT_TRUE(a6 != nullptr && a6->intra_delay != nullptr && a6->rhs != nullptr);
+          if (a6 != nullptr && a6->intra_delay != nullptr && a6->rhs != nullptr) {
+            const auto* lit = std::get_if<sv::syntax::RealLiteralExpr>(&a6->intra_delay->node);
+            EXPECT_TRUE(lit != nullptr && lit->value == 1.5);
+            EXPECT_TRUE(std::holds_alternative<sv::syntax::BinaryExpr>(a6->rhs->node));
+          }
+          // [7] dst = #10ns (b + 3);
+          const auto* a7 = std::get_if<sv::syntax::AssignStmt>(&blk->stmts[7]->node);
+          EXPECT_TRUE(a7 != nullptr && a7->intra_delay != nullptr && a7->rhs != nullptr);
+          if (a7 != nullptr && a7->intra_delay != nullptr && a7->rhs != nullptr) {
+            const auto* lit = std::get_if<sv::syntax::TimeLiteralExpr>(&a7->intra_delay->node);
+            EXPECT_TRUE(lit != nullptr && lit->raw == "10ns");
+            EXPECT_TRUE(std::holds_alternative<sv::syntax::BinaryExpr>(a7->rhs->node));
+          }
+          // [8] dst = #5 '0;
+          const auto* a8 = std::get_if<sv::syntax::AssignStmt>(&blk->stmts[8]->node);
+          EXPECT_TRUE(a8 != nullptr && a8->intra_delay != nullptr && a8->rhs != nullptr);
+          if (a8 != nullptr && a8->intra_delay != nullptr && a8->rhs != nullptr) {
+            const auto* dlit = std::get_if<sv::syntax::IntLiteralExpr>(&a8->intra_delay->node);
+            const auto* rlit = std::get_if<sv::syntax::IntLiteralExpr>(&a8->rhs->node);
+            EXPECT_TRUE(dlit != nullptr && dlit->raw == "5");
+            EXPECT_TRUE(rlit != nullptr && rlit->raw == "'0");
+          }
+          // [9] #DELAY;
+          const auto* d9 = std::get_if<sv::syntax::DelayStmt>(&blk->stmts[9]->node);
+          EXPECT_TRUE(d9 != nullptr && d9->delay != nullptr);
+          if (d9 != nullptr && d9->delay != nullptr) {
+            const auto* id = std::get_if<sv::syntax::IdentExpr>(&d9->delay->node);
+            EXPECT_TRUE(id != nullptr && id->name == "DELAY");
+          }
+          // [10] #pkg_dly::DELAY;
+          const auto* d10 = std::get_if<sv::syntax::DelayStmt>(&blk->stmts[10]->node);
+          EXPECT_TRUE(d10 != nullptr && d10->delay != nullptr);
+          if (d10 != nullptr && d10->delay != nullptr) {
+            const auto* id = std::get_if<sv::syntax::IdentExpr>(&d10->delay->node);
+            EXPECT_TRUE(id != nullptr && id->package_scope == "pkg_dly" && id->name == "DELAY");
+          }
+          // [11] #cfg.dly;
+          const auto* d11 = std::get_if<sv::syntax::DelayStmt>(&blk->stmts[11]->node);
+          EXPECT_TRUE(d11 != nullptr && d11->delay != nullptr);
+          if (d11 != nullptr && d11->delay != nullptr) {
+            const auto* mem = std::get_if<sv::syntax::MemberExpr>(&d11->delay->node);
+            EXPECT_TRUE(mem != nullptr && mem->member == "dly");
+          }
+          // [12] #(a[0]);
+          const auto* d12 = std::get_if<sv::syntax::DelayStmt>(&blk->stmts[12]->node);
+          EXPECT_TRUE(d12 != nullptr && d12->delay != nullptr);
+          if (d12 != nullptr && d12->delay != nullptr) {
+            EXPECT_TRUE(std::holds_alternative<sv::syntax::IndexExpr>(d12->delay->node));
+          }
+          // [13] #(1:2:3);
+          const auto* d13 = std::get_if<sv::syntax::DelayStmt>(&blk->stmts[13]->node);
+          EXPECT_TRUE(d13 != nullptr && d13->delay != nullptr);
+          if (d13 != nullptr && d13->delay != nullptr) {
+            const auto* lit = std::get_if<sv::syntax::IntLiteralExpr>(&d13->delay->node);
+            EXPECT_TRUE(lit != nullptr && lit->raw == "2");
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Malformed postfix `[` / `.` after numeric or time delay literals must NOT be silently
+  //    consumed as index/member selects on the delay literal.
+  auto expect_parse_error = [](std::string_view src) {
+    sv::syntax::SourceManager sm;
+    sv::DiagnosticBag diags;
+    auto unit =
+        sv::syntax::ParseSourceString(sm, "delay_postfix_err.sv", std::string(src), {}, {}, &diags);
+    EXPECT_TRUE(!unit.has_value() || diags.HasErrors());
+  };
+
+  expect_parse_error("module m; initial begin #1.5 [0]; end endmodule\n");
+  expect_parse_error("module m; initial begin #10ns .field; end endmodule\n");
+  expect_parse_error("module m; initial begin #5 [0]; end endmodule\n");
+  expect_parse_error("module m; int a; initial begin a = #1.5 [0]; end endmodule\n");
+  expect_parse_error("module m; int a; initial begin a = #10ns .field; end endmodule\n");
+  expect_parse_error("module m; event ev; initial begin ->> #5 [0] ev; end endmodule\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4821,6 +5008,7 @@ int main() {
   TestUnterminatedMacroStringDiagnostic();
   TestStandaloneMacroStringificationOutsideMacro();
   TestForeachParamClassCallsAndPostfixSlices();
+  TestDelayLiteralPostfixGuard();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_syntax_sema_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

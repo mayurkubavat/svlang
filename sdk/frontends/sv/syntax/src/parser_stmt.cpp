@@ -848,6 +848,26 @@ Result<ExprPtr> Parser::ParseDelayExpr() {
     SV_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     return first;
   }
+  // IEEE 1800-2023 §9.4.1 (`delay_value ::= unsigned_number | real_number | ps_identifier |
+  // time_literal | 1step`): numeric and time delay literals must NOT go through
+  // `ParsePrimaryAndPostfix()`, otherwise a following `[`, `.`, `(`, `'`, or `++` (e.g.,
+  // `wire #5 [7:0] w;`, `and #10ns (y, a, b);`, `a = #1.5 (b);`, or malformed `#1.5 [0]` /
+  // `#10ns .field`) would be consumed as a postfix operator on the literal.
+  const SpanAnchor start = MarkSpan();
+  const Token& t = Peek();
+  if (t.Is(TokenKind::kIntLiteral)) {
+    std::string raw = Advance().text;
+    return MakeExpr(IntLiteralExpr{.raw = std::move(raw)}, start);
+  }
+  if (t.Is(TokenKind::kRealLiteral)) {
+    const std::string text = Advance().text;
+    const double v = std::strtod(text.c_str(), nullptr);
+    return MakeExpr(RealLiteralExpr{.value = v}, start);
+  }
+  if (t.Is(TokenKind::kTimeLiteral)) {
+    std::string raw = Advance().text;
+    return MakeExpr(TimeLiteralExpr{.raw = std::move(raw)}, start);
+  }
   return ParsePrimaryAndPostfix();
 }
 
