@@ -4,6 +4,14 @@ What changed in each release of the svlang crates (`svlang`, `sv-*`,
 `svlang-model`, `svlang-lint`, `svlang-lsp`, `svlang-cli`), `pysvlang`, and the
 `svlang.svlang` VS Code / Open VSX extension. They share one version number.
 
+## 0.11.0 (2026-12-30)
+
+- **Parameterized class visibility, `scope_segments` & preprocessor parity (`sv-semantic`, `sv-preprocessor`, `sdk/`)** — Enforced IEEE 1800-2023 §8.18 specialization-aware `local`/`protected` member visibility (zero false positives on unmodified UVM 1800.2-2020), preserved per-segment parameterized class-scope arguments on `DataType::scope_segments`, fixed module-before-package indexing order, and hardened §22.5.1 macro token-pasting (` `` `) and stringification (`` `" ... `" ``) parity across Rust and C++ with cumulative step/byte/expansion-count DoS budgets and UTF-8 boundary safety.
+- **Expression, select, DPI-C & diagnostic waivability (`sv-ir`, `sv-expr`, `sv-netlist`, `svlang-cli`, `sdk/`)** — Preserved declared packed parameter range bounds (`module`, `package`, `$unit`, `let`), enforced IEEE 1800-2023 §11.5.1 signed vs. unsigned constant selects, fixed partial-OOB indexed part-selects and shift context sizing, added explicit DPI-C import unsupported diagnostics in RTL/formal lowering, fixed `svlang check --json --dialect`, and added 3-layer diagnostic waivability (`W3023`, TOML waivers, inline pragmas) plus SVA Table 16-1 precedence and const-func budgets in the C++23 SDK.
+- **Formal netlist & Btor2 upgrades (`sv-netlist`, `sv-btor2`)** — Added bit-budgeted memory blasting and named exclusions, stride-`S` multi-clock compression and `FreeAsync` CDC clock mode, transparent same-step async reset, exhaustive 2-state `case`/`casez` dead-default pruning, `$past()` reset-cycle propagation, tri-state `IsUnknownMode::SvaTwoStateKnown`, and stateful SVA local counters / multiclock `s_eventually` NFA lowering.
+- **VS Code / Open VSX extension (`svlang.svlang`)** — Rewrote Marketplace listing around technical use cases, LSP and 478-rule domain matrices, `0.11.0` release highlights, and configuration reference (removing legacy screenshots).
+- **Packages** — The Rust crates, CLI, Python distributions (`pysvlang`, `svlang-lint`, `svlang-sdk`), C++23 SDK, and VS Code / Open VSX extension share version `0.11.0`.
+
 ## 0.10.5 (2026-12-21)
 
 - **IEEE 1735 & preprocessor security hardening (`sv-preprocessor`, `sv-netlist`, `svlang-cli`)** — Closed nested `` `pragma protect `` decryption loops, propagated protected-region tags through `MacroPaste` and `MacroQuote` using disjoint `token_spans` and cross-file persistent rights registries, redacted locked IP in `sv_netlist::lower_trees` and `svlang preprocess`, rejected pragma injection characters in `encrypt_protect_envelope`, added raw-line boundary scanning for `ProtectEncoding::Raw`, and enforced cumulative `max_expanded_tokens` budgets across `expand_inner`, `substitute`, `object_text`, `MacroQuote`, and `MacroPaste`.

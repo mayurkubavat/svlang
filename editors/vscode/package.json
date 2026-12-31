@@ -1,8 +1,8 @@
 {
   "name": "svlang",
   "displayName": "svlang — SystemVerilog & UVM",
-  "description": "Trace RTL drivers and loads, find UVM configuration mismatches and lint SystemVerilog assertions. Includes a language server and linter.",
-  "version": "0.10.5",
+  "description": "Pure-Rust IEEE 1800-2023 SystemVerilog, UVM, SVA, SystemRDL, IP-XACT, SDC & UPF language server and 478-rule static linter with bundled native binaries.",
+  "version": "0.11.0",
   "publisher": "svlang",
   "license": "Apache-2.0",
   "engines": {

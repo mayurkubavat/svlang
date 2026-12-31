@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.0 (2026-12-30)
+
+- Bundles `svlang 0.11.0` with specialization-aware parameterized class `local`/`protected` visibility (IEEE 1800-2023 §8.18), per-segment `DataType::scope_segments`, hardened §22.5.1 macro token-pasting and stringification parity with DoS budgets, packed parameter bounds and §11.5.1 signed/unsigned constant selects, exhaustive 2-state `case`/`casez` dead-default pruning, transparent async reset, bit-budgeted memory blasting, stride-`S` clock compression / `FreeAsync` CDC lowering, explicit DPI-C formal diagnostics, and 3-layer diagnostic waivability.
+- Replaced the Marketplace / Open VSX extension README with a concise technical specification covering engineering use cases, LSP and 478-rule domain capability matrices, `0.11.0` release highlights, and configuration reference (removed legacy basic screenshots).
+
 ## 0.10.5 (2026-12-21)
 
 - Bundles `svlang 0.10.5` with hardened IEEE 1735 zero-leak preprocessing and diagnostics, cumulative macro expansion DoS budgets, exact IEEE 1800-2023 §12.5.1 4-state `casez`/`casex` and §7.6/§23.3.3.6 mixed-direction unpacked array netlist lowering, and `svmeta/v1` ID-space/taint fixes.

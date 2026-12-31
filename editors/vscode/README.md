@@ -1,88 +1,127 @@
 # svlang — SystemVerilog & UVM
 
-Trace a signal to its driver, jump into a child module and catch an unintended latch before simulation. Svlang bundles a language server and linter for VS Code, Cursor and other compatible editors.
+[![Visual Studio Marketplace Version](https://img.shields.io/visual-studio-marketplace/v/svlang.svlang?style=flat-square&label=VS%20Code%20Marketplace)](https://marketplace.visualstudio.com/items?itemName=svlang.svlang)
+[![Open VSX Version](https://img.shields.io/open-vsx/v/svlang/svlang?style=flat-square&label=Open%20VSX)](https://open-vsx.org/extension/svlang/svlang)
+[![Release](https://img.shields.io/github/actions/workflow/status/mayurkubavat/svlang/release.yml?style=flat-square&label=Release)](https://github.com/mayurkubavat/svlang/actions/workflows/release.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](https://github.com/mayurkubavat/svlang/blob/main/LICENSE)
 
-**Compiler checks start automatically. Static lint runs on request by default.** You can try both without a simulator, project configuration or baseline.
+Pure-Rust **IEEE 1800-2023 SystemVerilog**, **UVM 1.2 / 1800.2-2020**, **SVA**, **SystemRDL 2.0**, **IEEE 1685 IP-XACT**, **SDC 2.1**, and **IEEE 1801 UPF/CPF** language server and 478-rule static linter for VS Code, Cursor, and Open VSX editors.
 
-Install `svlang.svlang` from [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=svlang.svlang) or [Open VSX](https://open-vsx.org/extension/svlang/svlang). For a [downloaded package](https://github.com/mayurkubavat/svlang/releases/tag/v0.10.4), choose **Extensions: Install from VSIX...** and select the file for your platform.
+The extension bundles a native `svlang` binary per platform. No external simulator, `ctags`, Python runtime, or license server is required.
 
-## Find and fix a latch
+---
 
-Open an empty folder and save this as `select_byte.sv`. The output should be zero when `sel` is low.
+## Architecture and Default Behavior
 
-```systemverilog
-module select_byte (
-  input  logic       sel,
-  input  logic [7:0] data_i,
-  output logic [7:0] data_o
-);
-  always_comb begin
-    if (sel) begin
-      data_o = data_i;
-    end
-  end
-endmodule
+- **Compiler-backed intelligence, not regex:** Every navigation query, semantic token, `` `ifdef `` dim range, and diagnostic comes from the pure-Rust IEEE 1800-2005..2023 preprocessor, parser, elaborator, and semantic model (`svlang lsp`).
+- **Noise-free defaults:** Live syntax/semantic diagnostics (`CMP-ERR-001`), semantic highlighting, code browsing, hierarchy views, and signal tracing activate immediately when you open a SystemVerilog or hardware collateral file. Static lint rules (`svlang.lint.trigger`) default to `"off"` (on-demand via Command Palette or Lint Triage) so large legacy repos stay quiet until you opt into `onSave`, `onType`, or a baseline.
+- **Editor and CI parity:** Repository `.svlang/project.json`, `.svlang/waivers.json`, and `.svlang/baseline.json` files drive both the IDE extension and the `svlang` CLI in CI (`svlang.lint.configPreference: "filesystemFirst"`).
+
+---
+
+## Engineering Use Cases
+
+### 1. RTL Design and Synthesis Sign-Off
+- **Driver and load tracing:** Right-click any net, variable, or port and run **svlang: Trace Signal Drivers & Loads** to inspect all writers and readers across module boundaries in **Explorer → Signal Trace**.
+- **Latch and X-optimism checks:** Catch inferred latches (`RTL-SYN-005`), 4-state-to-2-state RTL assignments (`RTL-DAT-007`), non-constant `casez`/`casex` items (`RTL-DAT-008`), 2-state RTL module ports (`RTL-DAT-009`), and combinational loop / multi-driver errors before synthesis or simulation.
+- **Lazy RTL hierarchy:** Browse large SoC hierarchies in **Explorer → RTL Hierarchy** without freezing the editor host; nodes expand one level at a time and scope to the active target.
+
+### 2. UVM Verification and Multi-Testbench Repositories
+- **UVM-aware navigation:** Press **F12** on `uvm_config_db#(T)::get` / `set` keys, `type_id::create` calls (jumping to `new()`), `run_test("...")` strings, `uvm_hdl_*("...")` paths, and `class A extends B` hierarchies across `$UVM_HOME/src` and included `.svh` package headers.
+- **Configuration and TLM lint (`UVM-*`, 139 rules):** Flag `uvm_config_db` type mismatches (`UVM-CFG-001`), unconnected TLM ports (`UVM-TLM-001`), objection leaks, and IEEE 1800.2 migration deprecations (`uvm-1800.2` preset).
+- **Isolated targets (`rtl`, `dv:<tb>`, `fpv`):** Keep multiple testbenches and `tb_top` definitions isolated inside one repository via `.svlang/project.json` and **svlang: Switch Active Target**.
+
+### 3. Formal Verification and SVA Readiness
+- **Pre-FPV rule pack (`formal-ready` preset):** Run `SVA-FPV-001..005` and 21 `SVA-*` checks to spot over-constrained assumptions, unclocked properties, reset hazards, and vacuity pitfalls before launching a formal engine.
+- **`bind` and XMR navigation:** Click `Bound: <checker> (<inst>)` CodeLens pills and jump across `bind` target signals, `$root`, `clocking`, `modport`, and `generate` blocks.
+
+### 4. SoC Collaterals and Register Maps (7 Languages)
+- **Inline SVG register bit-field diagrams:** Hover over registers in `.rdl`, IP-XACT `.xml`, or linked `uvm_reg` classes to inspect color-coded `[msb:lsb]` bit-field strips directly in the hover popup.
+- **Cross-domain jumps:** Use **F12** across **SystemRDL 2.0 / IP-XACT ↔ UVM RAL** and **SDC 2.1 / UPF / CPF → RTL**, with live `RDL-*`, `IPX-*`, `SDC-*`, and `UPF-*` checks plus SDC MHz clock-period hovers.
+
+### 5. Preprocessor Debugging, Team Baselines, and MCP Integration
+- **Full macro expansion:** Run **svlang: Expand Preprocessor Macro** on any macro call (including UVM field/component macros) to inspect the exact expanded SystemVerilog in a read-only `svlang-macro:` side editor, with live `` `ifdef `` inactive-region dimming driven by `svlang.compile.defines`.
+- **Legacy baselining and waivers:** Record existing findings in `.svlang/baseline.json` so only new regressions surface, or apply line/file waivers to `.svlang/waivers.json` from `Cmd+.` / `Ctrl+.` Quick Fixes.
+- **AI-agent MCP setup:** Run **svlang: Copy MCP Server Config (svlang-cpp mcp)** to copy a ready-to-paste MCP server block for deterministic design-graph queries.
+
+---
+
+## Capability Matrix
+
+### Language Server (`svlang lsp`)
+
+| Capability | Status | Details |
+| :--- | :---: | :--- |
+| **Go to Definition / Declaration / Type Definition** | ✅ | Modules, classes, typedefs, `.port(sig)`, `#(.P(v))`, `bind`, XMR, `uvm_config_db`, `type_id::create`, RDL/IP-XACT/SDC/UPF |
+| **References, Call Hierarchy & Type Hierarchy** | ✅ | Workspace-wide references, UVM/SV class inheritance (`extends`/`implements`), subroutine call trees |
+| **Semantic Highlighting & Inactive `` `ifdef `` Dimming** | ✅ | Compiler-backed semantic tokens; live dimming synced with `svlang.compile.defines` and `.f` filelists |
+| **CodeLens & Document Links** | ✅ | `N instances`, `M subclasses`, `Included in package ...`, `Bound: <checker>`, clickable `` `include `` & `.f` paths |
+| **Hover & Inline SVG Register Diagrams** | ✅ | Resolved types, packed widths, parameter values, SDC MHz periods, WaveDrom-style SVG register bit-fields |
+| **Explorer Views (5)** | ✅ | `Project & Compile Order`, `RTL Hierarchy`, `UVM Hierarchy`, `Signal Trace`, `Lint Triage` |
+| **Code Actions & Quick Fixes** | ✅ | `Explain <RULE>`, auto-fixes (`source.fixAll.svlang`), `.svlang/waivers.json` line/file waivers, Workspace/User rule ignore |
+| **Languages Supported (7)** | ✅ | SystemVerilog (`.sv`, `.svh`, `.svi`, `.svp`), Verilog (`.v`, `.vh`, `.vlib`), Filelists (`.f`, `.F`, `.vc`), SystemRDL (`.rdl`), IP-XACT (`.ipxact`, `*ipxact*.xml`), SDC (`.sdc`), UPF/CPF (`.upf`, `.cpf`) |
+
+### Static Rule Domains (478 Rules, `DOM-GRP-NNN`)
+
+| Prefix | Count | Scope | Representative Presets |
+| :--- | :---: | :--- | :--- |
+| `CMP-*` | 2 | Live IEEE 1800-2023 syntax and semantic compiler errors | Always active (`svlang.diagnostics.syntaxAndSemantics`) |
+| `RTL-*` | 20 | Synthesis, latches, FSMs, X-optimism (`RTL-DAT-007..009`), resets | `default`, `soundness` |
+| `SVL-*` | 296 | SystemVerilog language correctness, OOP, constraints, performance, security, style | `default`, `soundness`, `performance`, `security`, `style`, `all` |
+| `SVA-*` | 21 | Concurrent/immediate assertions, clocking, formal-readiness (`SVA-FPV-001..005`) | `default`, `formal-ready` |
+| `UVM-*` | 139 | `uvm_config_db`, TLM connectivity, phases, objections, RAL, 1800.2 migration | `default`, `methodology`, `uvm-1800.2` |
+
+---
+
+## What's New in 0.11.0
+
+- **Parameterized class specialization & `scope_segments`:** Enforces IEEE 1800-2023 §8.18 specialization-aware `local`/`protected` visibility (verified zero false positives on unmodified UVM 1800.2-2020) and preserves per-segment parameterized class-scope arguments across elaboration and type resolution.
+- **Preprocessor & macro stringification hardening:** Full IEEE 1800-2023 §22.5.1 token-paste (` `` `) and macro-stringification (`` `" ... `" ``) parity across nested function-like macros, embedded triple-quoted strings, multi-byte UTF-8 boundaries, and cumulative step/byte/expansion-count DoS budgets.
+- **IEEE 1800-2023 expression, select & DPI-C precision:** Preserves declared packed parameter range bounds (`module`, `package`, `$unit`, `let`), enforces §11.5.1 signed vs. unsigned constant select indices, fixes partial-OOB indexed part-selects and shift context widths, and emits explicit DPI-C unsupported diagnostics in RTL/formal lowering while keeping `svlang check` clean.
+- **Formal netlist & Btor2 upgrades (`sv-netlist`, `sv-btor2`):** Adds exhaustive 2-state `case`/`casez` dead-default pruning, transparent same-step async reset, bit-budgeted memory blasting with exclusions, stride-`S` multi-clock compression, `FreeAsync` CDC clock lowering, tri-state `IsUnknownMode::SvaTwoStateKnown`, `$past()` reset-cycle propagation, and stateful SVA local counters / multiclock `s_eventually`.
+- **Diagnostic waivability & CLI JSON parity:** Adds 3-layer diagnostic waivability (`kStrictIeeeWarning` / `W3023`, TOML waivers, inline pragmas) in the C++23 SDK and fixes `svlang check --json --dialect`.
+
+See [CHANGELOG.md](https://github.com/mayurkubavat/svlang/blob/main/editors/vscode/CHANGELOG.md) for the full release history.
+
+---
+
+## Quick Start and Configuration
+
+1. Install **`svlang.svlang`** from [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=svlang.svlang) or [Open VSX](https://open-vsx.org/extension/svlang/svlang).
+2. Open a SystemVerilog workspace. Compiler checks, navigation, and hierarchy views activate automatically.
+3. For filelist-based repos, run **svlang: Select Active .f Filelist** or **svlang: Switch Active Target**.
+4. To run static lint on demand, use **svlang: Lint Current File / Open Files Now** or **svlang: Lint Entire Project (Populate Lint Triage)**.
+
+Example `.vscode/settings.json`:
+
+```json
+{
+  "svlang.lint.trigger": "onSave",
+  "svlang.preset": "default",
+  "svlang.compile.filelists": ["sim/top.f"],
+  "svlang.compile.defines": ["SYNTHESIS", "WIDTH=64"],
+  "svlang.lint.ignore": ["SVL-NAM-*", "UVM-NAM-*"]
+}
 ```
 
-1. Open the Command Palette with **Cmd+Shift+P** on macOS or **Ctrl+Shift+P** on Windows or Linux. Run **svlang: Lint Current File / Open Files Now**.
-2. In **View → Problems**, select **RTL-SYN-005**. Line 8 assigns `data_o` only when `sel` is high, so it can retain its previous value. To read the rule explanation, run **svlang: Explain Lint Rule** and enter `RTL-SYN-005`.
-3. Insert `data_o = '0;` immediately after `always_comb begin`, before the `if`. Save and rerun **svlang: Lint Current File / Open Files Now**. The warning should disappear.
+| Setting | Default | Purpose |
+| :--- | :--- | :--- |
+| `svlang.lint.trigger` | `"off"` | Automatic static lint cadence: `"off"`, `"onSave"`, or `"onType"` (250 ms debounce). |
+| `svlang.diagnostics.syntaxAndSemantics` | `true` | Live IEEE 1800-2023 compiler errors even when automatic static lint is `"off"`. |
+| `svlang.preset` | `""` | Active rule pack (`default`, `soundness`, `methodology`, `formal-ready`, `uvm-1800.2`, `all`, etc.). |
+| `svlang.target` | `""` | Active `.svlang/project.json` target (`rtl`, `dv:<tb>`, `fpv`). |
+| `svlang.compile.filelists` | `[]` | Fallback `.f` command files when no `.svlang/project.json` exists. |
+| `svlang.compile.defines` | `[]` | Preprocessor defines synced with live analysis and `` `ifdef `` dimming. |
+| `svlang.navigation.libraryPaths` | `[]` | Additional VIP / UVM source trees indexed for navigation (`$UVM_HOME/src` is indexed automatically). |
+| `svlang.serverPath` | `"svlang"` | Override the bundled platform binary with a custom `svlang` executable. |
 
-![The editor highlights the incomplete assignment to data_o on line 8 and explains the inferred latch.](https://raw.githubusercontent.com/mayurkubavat/svlang/v0.10.4/editors/vscode/images/latch-diagnostic.jpg)
+---
 
-## Follow a signal across two files
+## Platforms, Manual VSIX Install, and Troubleshooting
 
-Copy [examples/try-svlang](https://github.com/mayurkubavat/svlang/tree/v0.10.4/examples/try-svlang) outside any existing project and open the copy as a folder. This keeps parent lint settings out of the example. Its `files.f` lists both RTL files. The child module still has the bug.
+- **Editor requirement:** VS Code `1.82` or newer (and compatible Open VSX editors).
+- **Bundled native targets:** `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`.
+- **Offline / air-gapped install:** Download `svlang-<target>.vsix` from [GitHub Releases](https://github.com/mayurkubavat/svlang/releases) and run **Extensions: Install from VSIX...**.
+- **Diagnostics and logs:** Run **svlang: Show Language Server Output** or set `"svlang.trace.server": "messages"` when filing an issue.
 
-1. In `files.f`, put the cursor on `rtl/top.sv` and press **F12** or choose **Go to Definition**.
-2. In `top.sv`, right-click `selected` on line 14 and choose **svlang: Trace Signal Drivers & Loads**. In **Explorer → Signal Trace**, the output connection on line 11 drives `selected`. The assignment to `result` on line 14 reads it. Select either entry to jump there.
-3. Press **F12** on `select_byte` at line 8 to open the child module. Run **svlang: Lint Entire Project (Populate Lint Triage)**. Expand **Explorer → Lint Triage → RTL → RTL-SYN-005** and select the finding.
-4. Apply the same fix, save and select **Rerun** in Lint Triage. Expect two files checked and no warnings.
-
-![Signal Trace shows one driver, one load and one declaration of selected alongside top.sv.](https://raw.githubusercontent.com/mayurkubavat/svlang/v0.10.4/editors/vscode/images/signal-trace.jpg)
-
-## Choose what to check
-
-| Goal | Command or action | Results |
-| --- | --- | --- |
-| Catch compiler errors | Open a source file | Problems |
-| Lint open files once | **svlang: Lint Current File / Open Files Now** | Problems |
-| Check the project or active target | **svlang: Lint Entire Project (Populate Lint Triage)** | Explorer → Lint Triage |
-| Lint on save | **svlang: Set Lint Trigger (On Type / On Save / Off)** → **On Save** | Problems |
-
-**Lint Triage shows the last project run.** Save your edits and select **Rerun** to refresh it. An empty Problems panel alone doesn't tell you whether the project has been checked.
-
-## Try a UVM or formal check
-
-For each example, open a separate empty folder. Save the linked files there, then run **svlang: Quick Linter Setup (Choose Ruleset & Baseline Legacy Warnings)**. Choose the preset below and **Run In-Memory Audit Only**. Look in **Explorer → Lint Triage**. This one-time check leaves project files and settings unchanged.
-
-### UVM · Find a configuration type mismatch
-
-Save [the example](https://raw.githubusercontent.com/mayurkubavat/svlang/v0.10.4/testdata/rules/uvm/UVM-CFG-001/bad.sv) as `retry.sv` alongside [uvm_mock.svh](https://raw.githubusercontent.com/mayurkubavat/svlang/v0.10.4/testdata/common/uvm_mock.svh). The mock supplies the declarations for this exercise.
-
-1. Choose **UVM Methodology**. Open `UVM-CFG-001` on line 19. The testbench writes `retry_limit` as an `int` and reads it as a `string`.
-2. Press **F12** on `"retry_limit"` in the `get` call. Follow the match to the `set` on line 17.
-3. Change `string mode_str;` to `int mode_str;` and use `uvm_config_db#(int)::get`. Save and select **Rerun**. The mismatch should disappear.
-
-### Formal · Check what the assumptions exclude
-
-Save [the counter](https://raw.githubusercontent.com/mayurkubavat/svlang/v0.10.4/testdata/rules/sva/SVA-FPV-001/bad.sv) as `counter.sv`. Choose **Formal-Ready**. Expect two `SVA-FPV-001` warnings on lines 14 and 15. The assumptions rule out an output value and part of the counter’s state space. Replace the file contents with [the input-constrained example](https://raw.githubusercontent.com/mayurkubavat/svlang/v0.10.4/testdata/rules/sva/SVA-FPV-001/good.sv), save and rerun. Both warnings should clear. This lint check does not prove the assertions.
-
-## Open an existing design
-
-| Starting point | First step |
-| --- | --- |
-| Simulator filelist | Run **svlang: Select Active .f Filelist**. Check **Explorer → Project & Compile Order** for missing files and include paths. |
-| Separate RTL and testbenches | Run **svlang: Switch Active Target (RTL / Testbench / FPV)**. Pick the testbench for UVM checks. RTL-only targets skip UVM rules. |
-| UVM package and headers | Include the library sources and include directories in your build inputs. Check `UVM_HOME` for library navigation. Run **svlang: Expand Preprocessor Macro** on an invocation. |
-| Team project | Share targets in `.svlang/project.json`. Try a preset once before saving settings or recording a baseline. |
-
-The [editor guide](https://github.com/mayurkubavat/svlang/blob/main/docs/guide/vscode.md) covers simulator command import, target configuration, waivers and navigation between RTL, SystemRDL, IP-XACT, SDC and UPF/CPF.
-
-## Platforms and support
-
-VS Code 1.82 or newer. Native packages are available for macOS (Apple Silicon and Intel), Linux (x64 and ARM64) and Windows (x64).
-
-[Report an issue](https://github.com/mayurkubavat/svlang/issues) with your editor and extension versions, operating system, active target and a minimal example. Remove proprietary source and paths before sharing.
-
-[Rule catalog](https://github.com/mayurkubavat/svlang/blob/main/docs/rules/README.md) · [Lint guide](https://github.com/mayurkubavat/svlang/blob/main/docs/guide/svlang-lint.md) · [Source](https://github.com/mayurkubavat/svlang) · Apache-2.0
+[Editor Guide](https://github.com/mayurkubavat/svlang/blob/main/docs/guide/vscode.md) · [Rule Catalog (478 Rules)](https://github.com/mayurkubavat/svlang/blob/main/docs/rules/README.md) · [Lint Guide](https://github.com/mayurkubavat/svlang/blob/main/docs/guide/svlang-lint.md) · [GitHub](https://github.com/mayurkubavat/svlang) · [Issues](https://github.com/mayurkubavat/svlang/issues) · Apache-2.0
