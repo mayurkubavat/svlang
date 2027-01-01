@@ -15,12 +15,14 @@
 #pragma once
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace sv {
@@ -148,33 +150,147 @@ enum class EdgeKind : uint8_t {
 class Logic4 {
  public:
   static constexpr size_t kInlineWords = 4u;  ///< 128 bits inline with zero heap allocation.
+  static constexpr uint32_t kInlineBits =
+      static_cast<uint32_t>(kInlineWords * 32u);  ///< Inline bit capacity (`128`).
 
   Logic4() noexcept = default;
-  /// Constructs a `Logic4` instance.
-  explicit Logic4(uint32_t width, bool is_signed = false);
-  /// Default constructor for `Logic4`.
+  /// Constructs a zero-initialized `Logic4` instance of `width` bits.
+  explicit Logic4(uint32_t width, bool is_signed = false)
+      : width_(width == 0u ? 1u : width),
+        word_count_(static_cast<uint32_t>(WordCount(width_))),
+        signed_(is_signed) {
+    if (word_count_ > kInlineWords) [[unlikely]] {
+      AllocZeroHeap();
+    }
+  }
+  /// Default copy constructor for `Logic4`.
   Logic4(const Logic4& other) = default;
-  /// Overloaded `=` operator.
+  /// Default copy assignment operator.
   Logic4& operator=(const Logic4& other) = default;
-  /// Constructs a `Logic4` instance.
-  Logic4(Logic4&& other) noexcept;
-  /// Overloaded `=` operator.
-  Logic4& operator=(Logic4&& other) noexcept;
+  /// Move-constructs a `Logic4` instance, leaving `other` as 1-bit unsigned zero.
+  Logic4(Logic4&& other) noexcept
+      : width_(other.width_),
+        word_count_(other.word_count_),
+        signed_(other.signed_),
+        inline_val_(other.inline_val_),
+        inline_xz_(other.inline_xz_) {
+    if (word_count_ > kInlineWords) [[unlikely]] {
+      heap_words_.swap(other.heap_words_);
+    }
+    other.width_ = 1u;
+    other.word_count_ = 1u;
+    other.signed_ = false;
+    other.inline_val_[0] = 0u;
+    other.inline_xz_[0] = 0u;
+  }
+  /// Move-assigns a `Logic4` instance, leaving `other` as 1-bit unsigned zero.
+  Logic4& operator=(Logic4&& other) noexcept {
+    if (this == &other) [[unlikely]] {
+      return *this;
+    }
+    const uint32_t wc = other.word_count_;
+    width_ = other.width_;
+    word_count_ = wc;
+    signed_ = other.signed_;
+    if (wc <= kInlineWords) [[likely]] {
+      inline_val_ = other.inline_val_;
+      inline_xz_ = other.inline_xz_;
+      if (!heap_words_.empty()) [[unlikely]] {
+        heap_words_.clear();
+      }
+    } else [[unlikely]] {
+      heap_words_ = std::exchange(other.heap_words_, {});
+    }
+    other.width_ = 1u;
+    other.word_count_ = 1u;
+    other.signed_ = false;
+    other.inline_val_[0] = 0u;
+    other.inline_xz_[0] = 0u;
+    return *this;
+  }
   ~Logic4() = default;
 
-  /// Zero.
-  [[nodiscard]] static Logic4 Zero(uint32_t width, bool is_signed = false);
+  /// Constructs an all-zero `Logic4` vector of `width` bits.
+  [[nodiscard]] static Logic4 Zero(uint32_t width, bool is_signed = false) {
+    return Logic4(width, is_signed);
+  }
   /// All x.
   [[nodiscard]] static Logic4 AllX(uint32_t width, bool is_signed = false);
   /// All z.
   [[nodiscard]] static Logic4 AllZ(uint32_t width, bool is_signed = false);
-  /// From u64.
-  [[nodiscard]] static Logic4 FromU64(uint32_t width, uint64_t value, bool is_signed = false);
+  /// Constructs a known 4-state vector from an unsigned 64-bit integer.
+  [[nodiscard]] static Logic4 FromU64(uint32_t width, uint64_t value, bool is_signed = false) {
+    const uint32_t w = width == 0u ? 1u : width;
+    if (w <= kInlineBits) [[likely]] {
+      Logic4 out;
+      out.width_ = w;
+      out.word_count_ = static_cast<uint32_t>(WordCount(w));
+      out.signed_ = is_signed;
+      out.inline_val_[0] = static_cast<uint32_t>(value);
+      if (w <= 32u) {
+        out.inline_val_[0] &= TopWordMask(w);
+      } else {
+        out.inline_val_[1] = static_cast<uint32_t>(value >> 32u);
+        if (w < 64u) {
+          out.inline_val_[1] &= TopWordMask(w);
+        }
+      }
+      return out;
+    }
+    return FromU64Heap(w, value, is_signed);
+  }
   /// From i64.
   [[nodiscard]] static Logic4 FromI64(uint32_t width, int64_t value, bool is_signed = true);
-  /// From word pair.
-  [[nodiscard]] static Logic4 FromWordPair(uint32_t width, bool is_signed, uint32_t val_word,
-                                           uint32_t xz_word) noexcept;
+  /// Constructs a `<= 32`-bit 4-state vector from a single 32-bit value/xz word pair.
+  template <std::same_as<bool> SignedT>
+  [[nodiscard]] static Logic4 FromWordPair(uint32_t width, SignedT is_signed, uint32_t val_word,
+                                           uint32_t xz_word) noexcept {
+    Logic4 out;
+    const uint32_t w = width == 0u ? 1u : (width > 32u ? 32u : width);
+    const uint32_t mask = TopWordMask(w);
+    out.width_ = w;
+    out.word_count_ = 1u;
+    out.signed_ = is_signed;
+    out.inline_val_[0] = val_word & mask;
+    out.inline_xz_[0] = xz_word & mask;
+    return out;
+  }
+  /// Constructs a 4-state vector from 64-bit value and X/Z planes (zero-extended if `width > 64`).
+  [[nodiscard]] static Logic4 FromWordPair64(uint32_t width, uint64_t val, uint64_t xz,
+                                             bool is_signed = false) {
+    const uint32_t w = width == 0u ? 1u : width;
+    if (w <= kInlineBits) [[likely]] {
+      Logic4 out;
+      out.width_ = w;
+      out.word_count_ = static_cast<uint32_t>(WordCount(w));
+      out.signed_ = is_signed;
+      out.inline_val_[0] = static_cast<uint32_t>(val);
+      out.inline_xz_[0] = static_cast<uint32_t>(xz);
+      if (w <= 32u) {
+        const uint32_t mask = TopWordMask(w);
+        out.inline_val_[0] &= mask;
+        out.inline_xz_[0] &= mask;
+      } else {
+        out.inline_val_[1] = static_cast<uint32_t>(val >> 32u);
+        out.inline_xz_[1] = static_cast<uint32_t>(xz >> 32u);
+        if (w < 64u) {
+          const uint32_t mask = TopWordMask(w);
+          out.inline_val_[1] &= mask;
+          out.inline_xz_[1] &= mask;
+        }
+      }
+      return out;
+    }
+    return FromWordPairHeap(w, val, xz, is_signed);
+  }
+  /// Constructs a 4-state vector from 64-bit value and X/Z planes (zero-extended if `width > 64`).
+  template <typename ValT, typename XzT, std::same_as<bool> SignedT = bool>
+    requires(std::integral<ValT> && !std::same_as<ValT, bool> && std::integral<XzT> &&
+             !std::same_as<XzT, bool>)
+  [[nodiscard]] static Logic4 FromWordPair(uint32_t width, ValT val, XzT xz,
+                                           SignedT is_signed = false) {
+    return FromWordPair64(width, static_cast<uint64_t>(val), static_cast<uint64_t>(xz), is_signed);
+  }
   /// From planes span.
   [[nodiscard]] static Logic4 FromPlanesSpan(uint32_t width, bool is_signed,
                                              std::span<const uint32_t> val_words,
@@ -191,6 +307,16 @@ class Logic4 {
   [[nodiscard]] uint32_t Width() const noexcept { return width_; }
   /// Returns `true` when is signed.
   [[nodiscard]] bool IsSigned() const noexcept { return signed_; }
+  /// Returns `true` when stored inline (`<= 128` bits, no heap allocation).
+  [[nodiscard]] bool IsInline() const noexcept { return heap_words_.empty(); }
+  /// Returns word `index` of the value plane (or `0` if out of range).
+  [[nodiscard]] uint32_t ValWord(uint32_t index) const noexcept {
+    return index < word_count_ ? ValData()[index] : 0u;
+  }
+  /// Returns word `index` of the X/Z plane (or `0` if out of range).
+  [[nodiscard]] uint32_t XzWord(uint32_t index) const noexcept {
+    return index < word_count_ ? XzData()[index] : 0u;
+  }
   /// Val words.
   [[nodiscard]] std::span<const uint32_t> ValWords() const noexcept {
     return {ValData(), word_count_};
@@ -206,7 +332,22 @@ class Logic4 {
   void SetBit(uint32_t index, Bit4 bit) noexcept;
 
   /// True when every bit is known (`0` or `1`, i.e. all `xz_words == 0`).
-  [[nodiscard]] bool IsKnown() const noexcept;
+  [[nodiscard]] bool IsKnown() const noexcept {
+    if (word_count_ == 1u) [[likely]] {
+      return inline_xz_[0] == 0u;
+    }
+    if (word_count_ <= kInlineWords) [[likely]] {
+      uint32_t acc = inline_xz_[0] | inline_xz_[1];
+      if (word_count_ > 2u) {
+        acc |= inline_xz_[2];
+        if (word_count_ > 3u) {
+          acc |= inline_xz_[3];
+        }
+      }
+      return acc == 0u;
+    }
+    return IsKnownHeap();
+  }
   /// True when any bit is `X` (`(~val & xz) != 0`).
   [[nodiscard]] bool HasX() const noexcept;
   /// True when any bit is `Z` (`(val & xz) != 0`).
@@ -219,14 +360,73 @@ class Logic4 {
   /// (sign-extended if `IsSigned()`, zero-extended otherwise, matching `Width()`).
   [[nodiscard]] bool MatchesKnownBits(int64_t val) const noexcept;
 
-  /// Returns `u64` value if fully known and `width <= 64`, otherwise `std::nullopt`.
-  [[nodiscard]] std::optional<uint64_t> ToU64() const noexcept;
+  /// Returns `u64` value if fully known and all bits `>= 64` are `0`, otherwise `std::nullopt`.
+  [[nodiscard]] std::optional<uint64_t> ToU64() const noexcept {
+    if (word_count_ == 1u) [[likely]] {
+      if (inline_xz_[0] != 0u) {
+        return std::nullopt;
+      }
+      return static_cast<uint64_t>(inline_val_[0]);
+    }
+    if (word_count_ <= kInlineWords) [[likely]] {
+      uint32_t xz_acc = inline_xz_[0] | inline_xz_[1];
+      uint32_t hi_val = 0u;
+      if (word_count_ > 2u) {
+        xz_acc |= inline_xz_[2];
+        hi_val |= inline_val_[2];
+        if (word_count_ > 3u) {
+          xz_acc |= inline_xz_[3];
+          hi_val |= inline_val_[3];
+        }
+      }
+      if ((xz_acc | hi_val) != 0u) {
+        return std::nullopt;
+      }
+      return static_cast<uint64_t>(inline_val_[0]) | (static_cast<uint64_t>(inline_val_[1]) << 32u);
+    }
+    return ToU64Heap();
+  }
   /// IEEE 1800-2023 §6.11 2-state coercion (`X`/`Z` -> `0`).
   [[nodiscard]] Logic4 ToTwoState() const;
   /// Resizes to `new_width` bits (sign-extending if both source and target are signed).
   [[nodiscard]] Logic4 Resize(uint32_t new_width, bool target_signed) const;
+  /// Resizes for IEEE 1800-2023 assignment: extends/truncates using source signedness,
+  /// then sets `target_signed` in a single pass.
+  [[nodiscard]] Logic4 ResizeForAssign(uint32_t target_width, bool target_signed) const& {
+    const uint32_t w = target_width == 0u ? 1u : target_width;
+    if (w == width_) [[likely]] {
+      Logic4 out(*this);
+      out.signed_ = target_signed;
+      return out;
+    }
+    return ResizeForAssignSlow(w, target_signed);
+  }
+  /// Rvalue overload of `ResizeForAssign`: avoids copying when `target_width == Width()`.
+  [[nodiscard]] Logic4 ResizeForAssign(uint32_t target_width, bool target_signed) && {
+    const uint32_t w = target_width == 0u ? 1u : target_width;
+    if (w == width_) [[likely]] {
+      signed_ = target_signed;
+      return std::move(*this);
+    }
+    return ResizeForAssignSlow(w, target_signed);
+  }
   /// IEEE 1800-2023 truthiness: true iff any bit is a known `1`.
-  [[nodiscard]] bool IsTrue() const noexcept;
+  [[nodiscard]] bool IsTrue() const noexcept {
+    if (word_count_ == 1u) [[likely]] {
+      return (inline_val_[0] & ~inline_xz_[0]) != 0u;
+    }
+    if (word_count_ <= kInlineWords) [[likely]] {
+      uint32_t acc = (inline_val_[0] & ~inline_xz_[0]) | (inline_val_[1] & ~inline_xz_[1]);
+      if (word_count_ > 2u) {
+        acc |= (inline_val_[2] & ~inline_xz_[2]);
+        if (word_count_ > 3u) {
+          acc |= (inline_val_[3] & ~inline_xz_[3]);
+        }
+      }
+      return acc != 0u;
+    }
+    return IsTrueHeap();
+  }
 
   // IEEE 1800-2023 §11 bitwise & arithmetic operators.
   /// Bit not.
@@ -273,6 +473,14 @@ class Logic4 {
   bool operator==(const Logic4& rhs) const noexcept;
 
  private:
+  void AllocZeroHeap();
+  [[nodiscard]] static Logic4 FromU64Heap(uint32_t width, uint64_t value, bool is_signed);
+  [[nodiscard]] static Logic4 FromWordPairHeap(uint32_t width, uint64_t val, uint64_t xz,
+                                               bool is_signed);
+  [[nodiscard]] bool IsKnownHeap() const noexcept;
+  [[nodiscard]] bool IsTrueHeap() const noexcept;
+  [[nodiscard]] std::optional<uint64_t> ToU64Heap() const noexcept;
+  [[nodiscard]] Logic4 ResizeForAssignSlow(uint32_t w, bool target_signed) const;
   void MaskTop() noexcept;
   [[nodiscard]] const uint32_t* ValData() const noexcept {
     return heap_words_.empty() ? inline_val_.data() : heap_words_.data();

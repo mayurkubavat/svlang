@@ -16,47 +16,8 @@
 
 namespace sv {
 
-Logic4::Logic4(uint32_t width, bool is_signed)
-    : width_(width == 0 ? 1u : width),
-      word_count_(static_cast<uint32_t>(WordCount(width_))),
-      signed_(is_signed) {
-  if (word_count_ > kInlineWords) {
-    heap_words_.assign(static_cast<size_t>(word_count_) * 2u, 0u);
-  }
-}
-
-Logic4::Logic4(Logic4&& other) noexcept
-    : width_(other.width_),
-      word_count_(other.word_count_),
-      signed_(other.signed_),
-      inline_val_(other.inline_val_),
-      inline_xz_(other.inline_xz_),
-      heap_words_(std::move(other.heap_words_)) {
-  other.width_ = 1u;
-  other.word_count_ = 1u;
-  other.signed_ = false;
-  other.inline_val_.fill(0u);
-  other.inline_xz_.fill(0u);
-  other.heap_words_.clear();
-}
-
-Logic4& Logic4::operator=(Logic4&& other) noexcept {
-  if (this == &other) {
-    return *this;
-  }
-  width_ = other.width_;
-  word_count_ = other.word_count_;
-  signed_ = other.signed_;
-  inline_val_ = other.inline_val_;
-  inline_xz_ = other.inline_xz_;
-  heap_words_ = std::move(other.heap_words_);
-  other.width_ = 1u;
-  other.word_count_ = 1u;
-  other.signed_ = false;
-  other.inline_val_.fill(0u);
-  other.inline_xz_.fill(0u);
-  other.heap_words_.clear();
-  return *this;
+void Logic4::AllocZeroHeap() {
+  heap_words_.assign(static_cast<size_t>(word_count_) * 2u, 0u);
 }
 
 void Logic4::MaskTop() noexcept {
@@ -65,10 +26,6 @@ void Logic4::MaskTop() noexcept {
     ValDataMut()[word_count_ - 1u] &= mask;
     XzDataMut()[word_count_ - 1u] &= mask;
   }
-}
-
-Logic4 Logic4::Zero(uint32_t width, bool is_signed) {
-  return Logic4(width, is_signed);
 }
 
 Logic4 Logic4::AllX(uint32_t width, bool is_signed) {
@@ -89,14 +46,22 @@ Logic4 Logic4::AllZ(uint32_t width, bool is_signed) {
   return out;
 }
 
-Logic4 Logic4::FromU64(uint32_t width, uint64_t value, bool is_signed) {
+Logic4 Logic4::FromU64Heap(uint32_t width, uint64_t value, bool is_signed) {
   Logic4 out(width, is_signed);
   uint32_t* val = out.ValDataMut();
   val[0] = static_cast<uint32_t>(value & 0xFFFF'FFFFu);
-  if (out.word_count_ > 1u) {
-    val[1] = static_cast<uint32_t>(value >> 32u);
-  }
-  out.MaskTop();
+  val[1] = static_cast<uint32_t>(value >> 32u);
+  return out;
+}
+
+Logic4 Logic4::FromWordPairHeap(uint32_t width, uint64_t val, uint64_t xz, bool is_signed) {
+  Logic4 out(width, is_signed);
+  uint32_t* dst_v = out.ValDataMut();
+  uint32_t* dst_x = out.XzDataMut();
+  dst_v[0] = static_cast<uint32_t>(val & 0xFFFF'FFFFu);
+  dst_v[1] = static_cast<uint32_t>(val >> 32u);
+  dst_x[0] = static_cast<uint32_t>(xz & 0xFFFF'FFFFu);
+  dst_x[1] = static_cast<uint32_t>(xz >> 32u);
   return out;
 }
 
@@ -113,19 +78,6 @@ Logic4 Logic4::FromI64(uint32_t width, int64_t value, bool is_signed) {
     val[1] = static_cast<uint32_t>(bits >> 32u);
   }
   out.MaskTop();
-  return out;
-}
-
-Logic4 Logic4::FromWordPair(uint32_t width, bool is_signed, uint32_t val_word,
-                            uint32_t xz_word) noexcept {
-  Logic4 out;
-  const uint32_t w = width == 0 ? 1u : (width > 32u ? 32u : width);
-  const uint32_t mask = TopWordMask(w);
-  out.width_ = w;
-  out.word_count_ = 1u;
-  out.signed_ = is_signed;
-  out.inline_val_[0] = val_word & mask;
-  out.inline_xz_[0] = xz_word & mask;
   return out;
 }
 
@@ -188,7 +140,7 @@ void Logic4::SetBit(uint32_t index, Bit4 bit) noexcept {
   }
 }
 
-bool Logic4::IsKnown() const noexcept {
+bool Logic4::IsKnownHeap() const noexcept {
   const uint32_t* xz = XzData();
   for (uint32_t i = 0; i < word_count_; ++i) {
     if (xz[i] != 0u) {
@@ -251,21 +203,20 @@ bool Logic4::MatchesKnownBits(int64_t val) const noexcept {
   return true;
 }
 
-std::optional<uint64_t> Logic4::ToU64() const noexcept {
-  if (!IsKnown()) {
-    return std::nullopt;
-  }
+std::optional<uint64_t> Logic4::ToU64Heap() const noexcept {
   const uint32_t* val = ValData();
+  const uint32_t* xz = XzData();
+  for (uint32_t i = 0u; i < word_count_; ++i) {
+    if (xz[i] != 0u) {
+      return std::nullopt;
+    }
+  }
   for (uint32_t i = 2u; i < word_count_; ++i) {
     if (val[i] != 0u) {
       return std::nullopt;
     }
   }
-  uint64_t result = val[0];
-  if (word_count_ > 1u) {
-    result |= (static_cast<uint64_t>(val[1]) << 32u);
-  }
-  return result;
+  return static_cast<uint64_t>(val[0]) | (static_cast<uint64_t>(val[1]) << 32u);
 }
 
 Logic4 Logic4::ToTwoState() const {
@@ -316,7 +267,39 @@ Logic4 Logic4::Resize(uint32_t new_width, bool target_signed) const {
   return out;
 }
 
-bool Logic4::IsTrue() const noexcept {
+Logic4 Logic4::ResizeForAssignSlow(uint32_t w, bool target_signed) const {
+  Logic4 out(w, target_signed);
+  const uint32_t copy_wc = std::min(word_count_, out.word_count_);
+  const uint32_t* src_v = ValData();
+  const uint32_t* src_x = XzData();
+  uint32_t* dst_v = out.ValDataMut();
+  uint32_t* dst_x = out.XzDataMut();
+  std::memcpy(dst_v, src_v, static_cast<size_t>(copy_wc) * sizeof(uint32_t));
+  std::memcpy(dst_x, src_x, static_cast<size_t>(copy_wc) * sizeof(uint32_t));
+
+  if (w > width_ && signed_) {
+    const Bit4 msb = Bit(width_ - 1u);
+    if (msb != Bit4::kZero) {
+      const uint32_t fill_v = (msb == Bit4::kOne || msb == Bit4::kZ) ? 0xFFFF'FFFFu : 0u;
+      const uint32_t fill_x = (msb == Bit4::kX || msb == Bit4::kZ) ? 0xFFFF'FFFFu : 0u;
+      const uint32_t rem = width_ % 32u;
+      if (rem != 0u) {
+        const uint32_t hi_mask = ~((1u << rem) - 1u);
+        const uint32_t top_idx = word_count_ - 1u;
+        dst_v[top_idx] |= (fill_v & hi_mask);
+        dst_x[top_idx] |= (fill_x & hi_mask);
+      }
+      for (uint32_t i = word_count_; i < out.word_count_; ++i) {
+        dst_v[i] = fill_v;
+        dst_x[i] = fill_x;
+      }
+    }
+  }
+  out.MaskTop();
+  return out;
+}
+
+bool Logic4::IsTrueHeap() const noexcept {
   const uint32_t* val = ValData();
   const uint32_t* xz = XzData();
   for (uint32_t i = 0; i < word_count_; ++i) {

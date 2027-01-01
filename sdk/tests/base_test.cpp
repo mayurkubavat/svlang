@@ -8,6 +8,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "sv/base/arena.hpp"
@@ -836,6 +837,348 @@ void TestScopedDiagPragma() {
   EXPECT_TRUE(narrowed == 42u);
 }
 
+void TestLogic4MoveSemantics() {
+  // Helper to perform self-move without triggering -Wself-move.
+  auto self_move = [](sv::Logic4& v) {
+    sv::Logic4* alias = &v;
+    v = std::move(*alias);
+  };
+
+  auto check_moved_from = [](const sv::Logic4& m) {
+    EXPECT_TRUE(m.IsInline());
+    EXPECT_TRUE(m.Width() == 1u);
+    EXPECT_TRUE(!m.IsSigned());
+    EXPECT_TRUE(m.ValWords().size() == 1u);
+    EXPECT_TRUE(m.XzWords().size() == 1u);
+    EXPECT_TRUE(m.ValWord(0u) == 0u);
+    EXPECT_TRUE(m.XzWord(0u) == 0u);
+    EXPECT_TRUE(m.ValWord(1u) == 0u);
+    EXPECT_TRUE(m.XzWord(1u) == 0u);
+    EXPECT_TRUE(m.IsKnown());
+    EXPECT_TRUE(!m.IsTrue());
+    EXPECT_TRUE(m.ToU64() == 0u);
+    EXPECT_TRUE(m == sv::Logic4::Zero(1u));
+  };
+
+  // Move construct across inline (1b, 32b, 64b, 128b) and heap (129b, 256b, 512b) widths.
+  const std::array<uint32_t, 7> widths = {1u, 32u, 64u, 128u, 129u, 256u, 512u};
+  for (uint32_t w : widths) {
+    sv::Logic4 src =
+        sv::Logic4::FromWordPair(w, 0xDEAD'BEEF'CAFE'BABEULL, 0x00FF'0000'0000'00A5ULL, true);
+    if (w > 64u) {
+      src.SetBit(w - 1u, sv::Bit4::kOne);
+      src.SetBit(65u, sv::Bit4::kZ);
+    }
+    const sv::Logic4 expected = src;
+    const uint32_t* orig_ptr = src.ValWords().data();
+    const bool expect_inline = (w <= sv::Logic4::kInlineBits);
+    EXPECT_TRUE(src.IsInline() == expect_inline);
+
+    sv::Logic4 dst(std::move(src));
+    EXPECT_TRUE(dst == expected);
+    EXPECT_TRUE(dst.IsSigned() == expected.IsSigned());
+    EXPECT_TRUE(dst.IsInline() == expect_inline);
+    if (!expect_inline) {
+      EXPECT_TRUE(dst.ValWords().data() == orig_ptr);
+    }
+    check_moved_from(src);  // NOLINT(bugprone-use-after-move)
+
+    // Copying and resizing a moved-from object must never leak stale upper inline words.
+    const sv::Logic4 copy_of_moved = src;  // NOLINT(bugprone-use-after-move)
+    check_moved_from(copy_of_moved);
+    EXPECT_TRUE(src.Resize(128u, false) == sv::Logic4::Zero(128u));
+    EXPECT_TRUE(src.ResizeForAssign(128u, true) == sv::Logic4::Zero(128u, true));
+
+    // Reusing a moved-from object via move-assign (both inline and heap).
+    src = sv::Logic4::FromU64(64u, 0x1122'3344'5566'7788ULL, false);
+    EXPECT_TRUE(src.IsInline() && src.Width() == 64u && src.ToU64() == 0x1122'3344'5566'7788ULL);
+    src = sv::Logic4::FromU64(256u, 0x99AA'BBCC'DDEE'FF00ULL, true);
+    EXPECT_TRUE(!src.IsInline() && src.Width() == 256u && src.IsSigned() &&
+                src.ToU64() == 0x99AA'BBCC'DDEE'FF00ULL);
+  }
+
+  // Move assignment: inline -> inline, inline -> heap, heap -> inline, heap -> heap.
+  {
+    sv::Logic4 a = sv::Logic4::FromU64(32u, 0x1234'5678u, true);
+    sv::Logic4 b =
+        sv::Logic4::FromWordPair(128u, 0xAAAA'BBBB'CCCC'DDDDULL, 0x0000'0000'0000'000FULL, false);
+    b.SetBit(127u, sv::Bit4::kZ);
+    const sv::Logic4 b_copy = b;
+    a = std::move(b);
+    EXPECT_TRUE(a == b_copy && a.IsInline() && !a.IsSigned());
+    check_moved_from(b);  // NOLINT(bugprone-use-after-move)
+
+    // Inline target <- Heap source.
+    sv::Logic4 heap_src = sv::Logic4::AllX(256u, true);
+    heap_src.SetBit(200u, sv::Bit4::kOne);
+    const sv::Logic4 heap_copy = heap_src;
+    const uint32_t* heap_ptr = heap_src.ValWords().data();
+    a = std::move(heap_src);
+    EXPECT_TRUE(a == heap_copy && !a.IsInline() && a.IsSigned());
+    EXPECT_TRUE(a.ValWords().data() == heap_ptr);
+    check_moved_from(heap_src);  // NOLINT(bugprone-use-after-move)
+
+    // Heap target <- Inline source (must clear heap storage and become inline).
+    sv::Logic4 inl_src = sv::Logic4::FromU64(64u, 0x0123'4567'89AB'CDEFULL, false);
+    a = std::move(inl_src);
+    EXPECT_TRUE(a.IsInline() && a.Width() == 64u && !a.IsSigned());
+    EXPECT_TRUE(a.ToU64() == 0x0123'4567'89AB'CDEFULL);
+    check_moved_from(inl_src);  // NOLINT(bugprone-use-after-move)
+    // Copying a heap-demoted-to-inline Logic4 stays inline.
+    const sv::Logic4 a_dup = a;
+    EXPECT_TRUE(a_dup.IsInline() && a_dup == a);
+
+    // Heap target <- Heap source.
+    sv::Logic4 h1 = sv::Logic4::FromU64(256u, 0x1111u, false);
+    sv::Logic4 h2 = sv::Logic4::FromU64(512u, 0x2222u, true);
+    h2.SetBit(511u, sv::Bit4::kZ);
+    const sv::Logic4 h2_copy = h2;
+    const uint32_t* h2_ptr = h2.ValWords().data();
+    h1 = std::move(h2);
+    EXPECT_TRUE(h1 == h2_copy && !h1.IsInline() && h1.Width() == 512u && h1.IsSigned());
+    EXPECT_TRUE(h1.ValWords().data() == h2_ptr);
+    check_moved_from(h2);  // NOLINT(bugprone-use-after-move)
+  }
+
+  // Self-move assignment on both inline and heap objects must be a no-op.
+  {
+    sv::Logic4 inl =
+        sv::Logic4::FromWordPair(64u, 0xFACE'B00C'1234'5678ULL, 0x0000'0000'F0F0'0F0FULL, true);
+    const sv::Logic4 inl_expected = inl;
+    self_move(inl);
+    EXPECT_TRUE(inl == inl_expected && inl.IsSigned() && inl.IsInline());
+
+    sv::Logic4 heap = sv::Logic4::FromU64(256u, 0x9876'5432'10FE'DCBAULL, true);
+    heap.SetBit(255u, sv::Bit4::kX);
+    const sv::Logic4 heap_expected = heap;
+    const uint32_t* heap_ptr = heap.ValWords().data();
+    self_move(heap);
+    EXPECT_TRUE(heap == heap_expected && heap.IsSigned() && !heap.IsInline());
+    EXPECT_TRUE(heap.ValWords().data() == heap_ptr);
+  }
+}
+
+void TestLogic4InlineFactoriesAndQueries() {
+  // Zero across 0 (normalized to 1), inline, and heap widths.
+  const std::array<uint32_t, 8> widths = {0u, 1u, 32u, 64u, 65u, 128u, 129u, 256u};
+  for (uint32_t raw_w : widths) {
+    const uint32_t eff_w = raw_w == 0u ? 1u : raw_w;
+    const sv::Logic4 z = sv::Logic4::Zero(raw_w, true);
+    EXPECT_TRUE(z.Width() == eff_w && z.IsSigned());
+    EXPECT_TRUE(z.IsInline() == (eff_w <= sv::Logic4::kInlineBits));
+    EXPECT_TRUE(z.IsKnown() && !z.IsTrue());
+    EXPECT_TRUE(z.ToU64() == 0u);
+  }
+
+  // FromU64 across 1b, 32b, 64b, 65b, 128b, 129b, 256b.
+  {
+    const uint64_t pat = 0xFEDC'BA98'7654'3211ULL;
+    const sv::Logic4 u0 = sv::Logic4::FromU64(0u, pat, false);
+    EXPECT_TRUE(u0.Width() == 1u && u0.ToU64() == 1u && u0.IsKnown() && u0.IsTrue());
+
+    const sv::Logic4 u1 = sv::Logic4::FromU64(1u, pat, false);
+    EXPECT_TRUE(u1.Width() == 1u && u1.ToU64() == 1u);
+
+    const sv::Logic4 u7 = sv::Logic4::FromU64(7u, pat, true);
+    EXPECT_TRUE(u7.Width() == 7u && u7.IsSigned() && u7.ToU64() == (pat & 0x7Fu));
+
+    const sv::Logic4 u32 = sv::Logic4::FromU64(32u, pat, false);
+    EXPECT_TRUE(u32.Width() == 32u && u32.ToU64() == 0x7654'3211ULL);
+
+    const sv::Logic4 u33 = sv::Logic4::FromU64(33u, pat, false);
+    EXPECT_TRUE(u33.Width() == 33u && u33.ToU64() == (pat & ((1ULL << 33u) - 1u)));
+
+    const sv::Logic4 u64 = sv::Logic4::FromU64(64u, pat, true);
+    EXPECT_TRUE(u64.Width() == 64u && u64.IsSigned() && u64.ToU64() == pat && u64.IsInline());
+
+    for (uint32_t w : std::array<uint32_t, 4>{65u, 128u, 129u, 256u}) {
+      sv::Logic4 uw = sv::Logic4::FromU64(w, pat, false);
+      EXPECT_TRUE(uw.Width() == w && uw.IsInline() == (w <= 128u));
+      EXPECT_TRUE(uw.IsKnown() && uw.IsTrue() && uw.ToU64() == pat);
+      // Setting bit 64 makes ToU64 return nullopt while IsKnown/IsTrue stay true.
+      uw.SetBit(64u, sv::Bit4::kOne);
+      EXPECT_TRUE(uw.IsKnown() && uw.IsTrue() && !uw.ToU64().has_value());
+      // Setting top bit to Z makes IsKnown false and ToU64 nullopt.
+      uw.SetBit(w - 1u, sv::Bit4::kZ);
+      EXPECT_TRUE(!uw.IsKnown() && uw.IsTrue() && !uw.ToU64().has_value());
+    }
+  }
+
+  // FromWordPair: existing 32-bit `(width, is_signed, val32, xz32)` and 64-bit `(width, val64,
+  // xz64, is_signed)`.
+  {
+    const sv::Logic4 wp32 = sv::Logic4::FromWordPair(8u, false, 0xF0u, 0x0Fu);
+    EXPECT_TRUE(wp32.Width() == 8u && !wp32.IsSigned() && wp32.IsInline());
+    EXPECT_TRUE(wp32.ValWord(0u) == 0xF0u && wp32.XzWord(0u) == 0x0Fu);
+    EXPECT_TRUE(!wp32.IsKnown() && wp32.IsTrue() && !wp32.ToU64().has_value());
+
+    const sv::Logic4 wp32_clamp = sv::Logic4::FromWordPair(40u, true, 0xFFFF'FFFFu, 0u);
+    EXPECT_TRUE(wp32_clamp.Width() == 32u && wp32_clamp.IsSigned() &&
+                wp32_clamp.ToU64() == 0xFFFF'FFFFu);
+
+    // 3-arg and 4-arg 64-bit FromWordPair across all widths including 1b, 32b, 64b, 65b, 128b,
+    // 129b, 256b.
+    const uint64_t v64 = 0xAAAA'5555'0000'FFFFULL;
+    const uint64_t x64 = 0x0000'FFFF'FFFF'0000ULL;
+    const sv::Logic4 wp1 = sv::Logic4::FromWordPair(1u, v64, x64);
+    EXPECT_TRUE(wp1.Width() == 1u && !wp1.IsSigned() && wp1.Bit(0u) == sv::Bit4::kOne);
+    EXPECT_TRUE(wp1.IsKnown() && wp1.IsTrue() && wp1.ToU64() == 1u);
+
+    const sv::Logic4 wp1_z = sv::Logic4::FromWordPair(1u, 1u, 1u, true);
+    EXPECT_TRUE(wp1_z.Width() == 1u && wp1_z.IsSigned() && wp1_z.Bit(0u) == sv::Bit4::kZ);
+    EXPECT_TRUE(!wp1_z.IsKnown() && !wp1_z.IsTrue() && !wp1_z.ToU64().has_value());
+
+    const sv::Logic4 wp32_64 = sv::Logic4::FromWordPair(32u, v64, x64, false);
+    EXPECT_TRUE(wp32_64.Width() == 32u && wp32_64.ValWord(0u) == 0x0000'FFFFu &&
+                wp32_64.XzWord(0u) == 0xFFFF'0000u);
+    EXPECT_TRUE(!wp32_64.IsKnown() && wp32_64.IsTrue());
+
+    const sv::Logic4 wp64 = sv::Logic4::FromWordPair(64u, v64, x64, true);
+    EXPECT_TRUE(wp64.Width() == 64u && wp64.IsSigned() && wp64.IsInline());
+    EXPECT_TRUE(wp64.ValWord(0u) == 0x0000'FFFFu && wp64.ValWord(1u) == 0xAAAA'5555u);
+    EXPECT_TRUE(wp64.XzWord(0u) == 0xFFFF'0000u && wp64.XzWord(1u) == 0x0000'FFFFu);
+    EXPECT_TRUE(wp64.Bit(0u) == sv::Bit4::kOne);
+    EXPECT_TRUE(wp64.Bit(16u) == sv::Bit4::kX);
+    EXPECT_TRUE(wp64.Bit(32u) == sv::Bit4::kZ);
+    EXPECT_TRUE(wp64.Bit(63u) == sv::Bit4::kOne);
+
+    const sv::Logic4 wp63 = sv::Logic4::FromWordPair(63u, ~uint64_t{0}, ~uint64_t{0}, false);
+    EXPECT_TRUE(wp63.ValWord(1u) == 0x7FFF'FFFFu && wp63.XzWord(1u) == 0x7FFF'FFFFu);
+    EXPECT_TRUE(!wp63.IsTrue());
+
+    for (uint32_t w : std::array<uint32_t, 4>{65u, 128u, 129u, 256u}) {
+      const sv::Logic4 wpw = sv::Logic4::FromWordPair(w, v64, x64, true);
+      EXPECT_TRUE(wpw.Width() == w && wpw.IsSigned() && wpw.IsInline() == (w <= 128u));
+      EXPECT_TRUE(wpw.ValWord(0u) == 0x0000'FFFFu && wpw.ValWord(1u) == 0xAAAA'5555u);
+      EXPECT_TRUE(wpw.XzWord(0u) == 0xFFFF'0000u && wpw.XzWord(1u) == 0x0000'FFFFu);
+      EXPECT_TRUE(wpw.ValWord(2u) == 0u && wpw.XzWord(2u) == 0u);
+      EXPECT_TRUE(!wpw.IsKnown() && wpw.IsTrue() && !wpw.ToU64().has_value());
+    }
+  }
+
+  // IsKnown / IsTrue / ToU64 with single non-zero / unknown bits placed in every word slot (0..7).
+  for (uint32_t w : std::array<uint32_t, 7>{1u, 32u, 64u, 65u, 128u, 129u, 256u}) {
+    for (uint32_t bit_pos : std::array<uint32_t, 6>{0u, 31u, 32u, 64u, 96u, w - 1u}) {
+      if (bit_pos >= w) {
+        continue;
+      }
+      sv::Logic4 v_one = sv::Logic4::Zero(w, false);
+      v_one.SetBit(bit_pos, sv::Bit4::kOne);
+      EXPECT_TRUE(v_one.IsKnown());
+      EXPECT_TRUE(v_one.IsTrue());
+      if (bit_pos < 64u) {
+        EXPECT_TRUE(v_one.ToU64() == (uint64_t{1} << bit_pos));
+      } else {
+        EXPECT_TRUE(!v_one.ToU64().has_value());
+      }
+
+      sv::Logic4 v_x = sv::Logic4::Zero(w, false);
+      v_x.SetBit(bit_pos, sv::Bit4::kX);
+      EXPECT_TRUE(!v_x.IsKnown());
+      EXPECT_TRUE(!v_x.IsTrue());
+      EXPECT_TRUE(!v_x.ToU64().has_value());
+
+      sv::Logic4 v_z = sv::Logic4::Zero(w, false);
+      v_z.SetBit(bit_pos, sv::Bit4::kZ);
+      EXPECT_TRUE(!v_z.IsKnown());
+      EXPECT_TRUE(!v_z.IsTrue());
+      EXPECT_TRUE(!v_z.ToU64().has_value());
+    }
+  }
+}
+
+void TestLogic4ResizeForAssign() {
+  // Verify exact bit & signedness identity between single-pass ResizeForAssign (both lvalue and
+  // rvalue) and two-pass v.Resize(w, v.IsSigned()).Resize(w, target_signed) across all boundaries.
+  const std::array<uint32_t, 9> src_widths = {1u, 4u, 8u, 32u, 33u, 64u, 65u, 128u, 160u};
+  const std::array<uint32_t, 10> dst_widths = {0u, 1u, 4u, 8u, 32u, 33u, 64u, 65u, 128u, 160u};
+  const std::array<sv::Bit4, 4> msb_states = {sv::Bit4::kZero, sv::Bit4::kOne, sv::Bit4::kX,
+                                              sv::Bit4::kZ};
+
+  for (uint32_t sw : src_widths) {
+    for (bool src_signed : {false, true}) {
+      for (sv::Bit4 msb : msb_states) {
+        sv::Logic4 src = sv::Logic4::FromU64(sw, 0xA5A5'5A5A'1234'5678ULL, src_signed);
+        if (sw > 64u) {
+          src.SetBit(64u, sv::Bit4::kOne);
+          if (sw > 128u) {
+            src.SetBit(130u, sv::Bit4::kX);
+          }
+        }
+        src.SetBit(sw - 1u, msb);
+
+        for (uint32_t dw : dst_widths) {
+          for (bool dst_signed : {false, true}) {
+            const sv::Logic4 ref = src.Resize(dw, src.IsSigned()).Resize(dw, dst_signed);
+            const sv::Logic4 lv_res = src.ResizeForAssign(dw, dst_signed);
+            sv::Logic4 rv_input = src;
+            const sv::Logic4 rv_res = std::move(rv_input).ResizeForAssign(dw, dst_signed);
+
+            EXPECT_TRUE(lv_res == ref);
+            EXPECT_TRUE(lv_res.Width() == ref.Width());
+            EXPECT_TRUE(lv_res.IsSigned() == ref.IsSigned());
+            EXPECT_TRUE(rv_res == ref);
+            EXPECT_TRUE(rv_res.Width() == ref.Width());
+            EXPECT_TRUE(rv_res.IsSigned() == ref.IsSigned());
+          }
+        }
+      }
+    }
+  }
+
+  // Explicitly verify IEEE 1800-2023 signed->unsigned widening differs from Resize():
+  // 4'sb1010 (-6) assigned to 8-bit unsigned must sign-extend to 8'b1111_1010 (0xFA),
+  // whereas Resize(8, false) zero-extends to 8'b0000_1010 (0x0A).
+  {
+    const auto s4 = sv::Logic4::ParseSvLiteral("4'sb1010");
+    EXPECT_TRUE(s4.has_value());
+    if (s4.has_value()) {
+      const sv::Logic4 rfa = s4->ResizeForAssign(8u, false);
+      EXPECT_TRUE(rfa.Width() == 8u && !rfa.IsSigned() && rfa.ToU64() == 0xFAu);
+      const sv::Logic4 rsz = s4->Resize(8u, false);
+      EXPECT_TRUE(rsz.Width() == 8u && !rsz.IsSigned() && rsz.ToU64() == 0x0Au);
+    }
+
+    // Signed X/Z MSB sign-extends X/Z even when target is unsigned.
+    sv::Logic4 sx = sv::Logic4::FromU64(4u, 0b0101u, true);
+    sx.SetBit(3u, sv::Bit4::kX);
+    const sv::Logic4 sx_u8 = sx.ResizeForAssign(8u, false);
+    EXPECT_TRUE(sx_u8.Width() == 8u && !sx_u8.IsSigned());
+    for (uint32_t i = 3u; i < 8u; ++i) {
+      EXPECT_TRUE(sx_u8.Bit(i) == sv::Bit4::kX);
+    }
+
+    sv::Logic4 sz = sv::Logic4::FromU64(4u, 0b0101u, true);
+    sz.SetBit(3u, sv::Bit4::kZ);
+    const sv::Logic4 sz_u8 = sz.ResizeForAssign(8u, false);
+    EXPECT_TRUE(sz_u8.Width() == 8u && !sz_u8.IsSigned());
+    for (uint32_t i = 3u; i < 8u; ++i) {
+      EXPECT_TRUE(sz_u8.Bit(i) == sv::Bit4::kZ);
+    }
+
+    // Unsigned MSB=1/X/Z zero-extends even when target is signed.
+    sv::Logic4 uz = sv::Logic4::FromU64(4u, 0b1101u, false);
+    uz.SetBit(3u, sv::Bit4::kZ);
+    const sv::Logic4 uz_s8 = uz.ResizeForAssign(8u, true);
+    EXPECT_TRUE(uz_s8.Width() == 8u && uz_s8.IsSigned());
+    EXPECT_TRUE(uz_s8.Bit(3u) == sv::Bit4::kZ);
+    for (uint32_t i = 4u; i < 8u; ++i) {
+      EXPECT_TRUE(uz_s8.Bit(i) == sv::Bit4::kZero);
+    }
+  }
+
+  // Rvalue same-width signedness flip on a heap-backed Logic4 reuses its buffer without copying.
+  {
+    sv::Logic4 wide = sv::Logic4::FromU64(256u, 0xCAFE'BABE'DEAD'BEEFULL, false);
+    wide.SetBit(255u, sv::Bit4::kOne);
+    const uint32_t* orig_ptr = wide.ValWords().data();
+    sv::Logic4 flipped = std::move(wide).ResizeForAssign(256u, true);
+    EXPECT_TRUE(flipped.Width() == 256u && flipped.IsSigned() && !flipped.IsInline());
+    EXPECT_TRUE(flipped.ValWords().data() == orig_ptr);
+    EXPECT_TRUE(flipped.Bit(255u) == sv::Bit4::kOne);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -847,6 +1190,9 @@ int main() {
   TestLogic4();
   TestLogic4MixedSignBitwiseExtension();
   TestLogic4XPropAndEdgePrimitives();
+  TestLogic4MoveSemantics();
+  TestLogic4InlineFactoriesAndQueries();
+  TestLogic4ResizeForAssign();
   TestWorkPoolInlineSingleThread();
   TestWorkPoolMultiThreadOrdering();
   TestWorkPoolCancellationUnwind();
