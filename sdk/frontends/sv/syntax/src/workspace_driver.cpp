@@ -54,537 +54,19 @@ namespace {
   return sv::query::HashCombine(seed, sv::Fnv1a64(s));
 }
 
-[[nodiscard]] uint64_t HashExprSignature(uint64_t seed, const Expr* expr) noexcept;
-[[nodiscard]] uint64_t HashDataTypeSignature(uint64_t seed, const DataType& dt) noexcept;
-
-[[nodiscard]] uint64_t HashRangeDimSignature(uint64_t seed, const RangeDim& d) noexcept {
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(d.kind));
-  seed = HashExprSignature(seed, d.msb.get());
-  seed = HashExprSignature(seed, d.lsb.get());
-  seed = HashCombineStr(seed, d.assoc_key_type);
-  return seed;
-}
-
-[[nodiscard]] uint64_t HashClassParamArgsSignature(
-    uint64_t seed, const std::vector<ClassParamArg>& args) noexcept {
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(args.size()));
-  for (const ClassParamArg& arg : args) {
-    seed = HashCombineStr(seed, arg.param_name);
-    seed = sv::query::HashCombine(seed, arg.is_type ? 1ULL : 0ULL);
-    if (arg.type_val != nullptr) {
-      seed = HashDataTypeSignature(seed, *arg.type_val);
-    }
-    seed = HashExprSignature(seed, arg.expr_val.get());
-  }
-  return seed;
-}
-
-[[nodiscard]] uint64_t HashScopeChainSignature(uint64_t seed,
-                                               const std::vector<ScopeSegment>& chain) noexcept {
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(chain.size()));
-  for (const ScopeSegment& seg : chain) {
-    seed = HashCombineStr(seed, seg.name);
-    seed = HashClassParamArgsSignature(seed, seg.param_args);
-  }
-  return seed;
-}
-
-[[nodiscard]] uint64_t HashExprSignature(uint64_t seed, const Expr* expr) noexcept {
-  if (expr == nullptr) {
-    return sv::query::HashCombine(seed, 0ULL);
-  }
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(expr->node.index()) + 1ULL);
-  std::visit(
-      [&](const auto& node) {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, IntLiteralExpr> || std::is_same_v<T, TimeLiteralExpr>) {
-          seed = HashCombineStr(seed, node.raw);
-        } else if constexpr (std::is_same_v<T, RealLiteralExpr>) {
-          uint64_t bits = 0;
-          std::memcpy(&bits, &node.value, sizeof(bits));
-          seed = sv::query::HashCombine(seed, bits);
-        } else if constexpr (std::is_same_v<T, StringLiteralExpr>) {
-          seed = HashCombineStr(seed, node.value);
-        } else if constexpr (std::is_same_v<T, IdentExpr>) {
-          seed = HashCombineStr(seed, node.package_scope);
-          seed = HashScopeChainSignature(seed, node.scope_chain);
-          seed = HashCombineStr(seed, node.name);
-        } else if constexpr (std::is_same_v<T, MemberExpr>) {
-          seed = HashExprSignature(seed, node.base.get());
-          seed = HashCombineStr(seed, node.member);
-        } else if constexpr (std::is_same_v<T, IndexExpr>) {
-          seed = HashExprSignature(seed, node.base.get());
-          seed = HashExprSignature(seed, node.index.get());
-        } else if constexpr (std::is_same_v<T, SliceExpr>) {
-          seed = sv::query::HashCombine(seed, static_cast<uint64_t>(node.kind));
-          seed = HashExprSignature(seed, node.base.get());
-          seed = HashExprSignature(seed, node.lhs.get());
-          seed = HashExprSignature(seed, node.rhs.get());
-        } else if constexpr (std::is_same_v<T, ConcatExpr>) {
-          seed = sv::query::HashCombine(seed, static_cast<uint64_t>(node.elements.size()));
-          for (const ExprPtr& el : node.elements) {
-            seed = HashExprSignature(seed, el.get());
-          }
-        } else if constexpr (std::is_same_v<T, ReplicateExpr>) {
-          seed = HashExprSignature(seed, node.count.get());
-          for (const ExprPtr& el : node.elements) {
-            seed = HashExprSignature(seed, el.get());
-          }
-        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
-          seed = sv::query::HashCombine(seed, static_cast<uint64_t>(node.op));
-          seed = HashExprSignature(seed, node.operand.get());
-        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
-          seed = sv::query::HashCombine(seed, static_cast<uint64_t>(node.op));
-          seed = HashExprSignature(seed, node.lhs.get());
-          seed = HashExprSignature(seed, node.rhs.get());
-        } else if constexpr (std::is_same_v<T, TernaryExpr>) {
-          seed = HashExprSignature(seed, node.cond.get());
-          seed = HashExprSignature(seed, node.then_expr.get());
-          seed = HashExprSignature(seed, node.else_expr.get());
-        } else if constexpr (std::is_same_v<T, CallExpr>) {
-          seed = HashExprSignature(seed, node.callee.get());
-          for (const ExprPtr& arg : node.args) {
-            seed = HashExprSignature(seed, arg.get());
-          }
-        } else if constexpr (std::is_same_v<T, CastExpr>) {
-          seed = HashCombineStr(seed, node.target_type);
-          seed = HashCombineStr(seed, node.package_scope);
-          if (node.target_data_type != nullptr) {
-            seed = HashDataTypeSignature(seed, *node.target_data_type);
-          }
-          seed = HashExprSignature(seed, node.width_expr.get());
-          seed = HashExprSignature(seed, node.operand.get());
-        } else if constexpr (std::is_same_v<T, TypeArgExpr>) {
-          if (node.type != nullptr) {
-            seed = HashDataTypeSignature(seed, *node.type);
-          }
-        } else if constexpr (std::is_same_v<T, TypeOpExpr>) {
-          if (node.data_type != nullptr) {
-            seed = HashDataTypeSignature(seed, *node.data_type);
-          }
-          seed = HashExprSignature(seed, node.expr.get());
-        }
-      },
-      expr->node);
-  return seed;
-}
-
-[[nodiscard]] uint64_t HashDataTypeSignature(uint64_t seed, const DataType& dt) noexcept {
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(dt.kind));
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(dt.net_kind));
-  const uint64_t flags = (dt.is_packed ? 1ULL : 0ULL) | (dt.is_signed ? 2ULL : 0ULL) |
-                         (dt.explicit_unsigned ? 4ULL : 0ULL) | (dt.is_shortreal ? 8ULL : 0ULL) |
-                         (dt.is_type_op ? 16ULL : 0ULL);
-  seed = sv::query::HashCombine(seed, flags);
-  seed = HashCombineStr(seed, dt.package_name);
-  seed = HashScopeChainSignature(seed, dt.scope_segments);
-  seed = HashCombineStr(seed, dt.type_name);
-  seed = HashCombineStr(seed, dt.modport_name);
-  seed = HashClassParamArgsSignature(seed, dt.class_param_args);
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(dt.packed_dims.size()));
-  for (const RangeDim& d : dt.packed_dims) {
-    seed = HashRangeDimSignature(seed, d);
-  }
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(dt.struct_fields.size()));
-  for (const StructFieldDecl& f : dt.struct_fields) {
-    seed = HashCombineStr(seed, f.name);
-    if (f.type != nullptr) {
-      seed = HashDataTypeSignature(seed, *f.type);
-    }
-    for (const RangeDim& ud : f.unpacked_dims) {
-      seed = HashRangeDimSignature(seed, ud);
-    }
-  }
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(dt.enum_members.size()));
-  for (const EnumMemberDecl& em : dt.enum_members) {
-    seed = HashCombineStr(seed, em.name);
-    seed = HashExprSignature(seed, em.value.get());
-  }
-  if (dt.enum_base != nullptr) {
-    seed = HashDataTypeSignature(seed, *dt.enum_base);
-  }
-  if (dt.type_op_expr != nullptr) {
-    seed = HashExprSignature(seed, dt.type_op_expr.get());
-  }
-  return seed;
-}
-
-[[nodiscard]] uint64_t HashParamSignature(uint64_t seed, const ParamDecl& p) noexcept {
-  seed = sv::query::HashCombine(seed, p.is_localparam ? 1ULL : 0ULL);
-  seed = sv::query::HashCombine(seed, p.is_type_param ? 2ULL : 0ULL);
-  seed = HashDataTypeSignature(seed, p.type);
-  seed = HashCombineStr(seed, p.name);
-  for (const RangeDim& ud : p.unpacked_dims) {
-    seed = HashRangeDimSignature(seed, ud);
-  }
-  seed = HashExprSignature(seed, p.default_value.get());
-  return seed;
-}
-
-[[nodiscard]] uint64_t HashSubprogramSignature(uint64_t seed, const SubprogramDecl& sub) noexcept {
-  const uint64_t flags = (sub.is_task ? 1ULL : 0ULL) | (sub.is_automatic ? 2ULL : 0ULL) |
-                         (sub.is_virtual ? 4ULL : 0ULL) | (sub.is_static ? 8ULL : 0ULL) |
-                         (sub.is_extern ? 16ULL : 0ULL) | (sub.is_pure ? 32ULL : 0ULL) |
-                         (sub.is_local ? 64ULL : 0ULL) | (sub.is_protected ? 128ULL : 0ULL);
-  seed = sv::query::HashCombine(seed, flags);
-  seed = HashDataTypeSignature(seed, sub.return_type);
-  seed = HashCombineStr(seed, sub.name);
-  seed = sv::query::HashCombine(seed, static_cast<uint64_t>(sub.args.size()));
-  for (const SubprogramArg& arg : sub.args) {
-    seed = sv::query::HashCombine(seed, static_cast<uint64_t>(arg.dir));
-    seed = sv::query::HashCombine(seed, arg.is_const ? 1ULL : 0ULL);
-    seed = HashDataTypeSignature(seed, arg.type);
-    seed = HashCombineStr(seed, arg.name);
-    for (const RangeDim& ud : arg.unpacked_dims) {
-      seed = HashRangeDimSignature(seed, ud);
-    }
-    seed = HashExprSignature(seed, arg.default_value.get());
-  }
-  return seed;
-}
-
-[[nodiscard]] uint64_t HashClassInterface(uint64_t seed, const ClassDecl& cls) noexcept {
-  seed = HashCombineStr(seed, cls.name);
-  seed = HashCombineStr(seed, cls.base_name);
-  seed = HashClassParamArgsSignature(seed, cls.base_param_args);
-  seed = sv::query::HashCombine(
-      seed, (cls.is_virtual ? 1ULL : 0ULL) | (cls.is_interface_class ? 2ULL : 0ULL));
-  for (const ParamDecl& p : cls.params) {
-    seed = HashParamSignature(seed, p);
-  }
-  for (const ParamDecl& lp : cls.local_params) {
-    seed = HashParamSignature(seed, lp);
-  }
-  for (const TypedefDecl& td : cls.typedefs) {
-    seed = HashCombineStr(seed, td.name);
-    seed = HashDataTypeSignature(seed, td.type);
-  }
-  for (const VarDecl& f : cls.fields) {
-    seed = HashCombineStr(seed, f.name);
-    seed = HashDataTypeSignature(seed, f.type);
-    for (const RangeDim& ud : f.unpacked_dims) {
-      seed = HashRangeDimSignature(seed, ud);
-    }
-  }
-  for (const SubprogramDecl& m : cls.methods) {
-    seed = HashSubprogramSignature(seed, m);
-  }
-  for (const ClassDecl& nested : cls.nested_classes) {
-    seed = HashClassInterface(seed, nested);
-  }
-  return seed;
-}
-
-[[nodiscard]] uint64_t HashInterfaceItem(uint64_t seed, const ModuleItem& mi,
-                                         bool include_vars) noexcept {
-  return std::visit(
-      [&](const auto& node) -> uint64_t {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ParamDecl>) {
-          return HashParamSignature(sv::query::HashCombine(seed, 1ULL), node);
-        } else if constexpr (std::is_same_v<T, TypedefDecl>) {
-          uint64_t s = sv::query::HashCombine(seed, 2ULL);
-          s = HashCombineStr(s, node.name);
-          s = HashDataTypeSignature(s, node.type);
-          s = sv::query::HashCombine(s, node.is_nettype ? 1ULL : 0ULL);
-          s = HashCombineStr(s, node.nettype_resolve_pkg);
-          s = HashCombineStr(s, node.nettype_resolve_fn);
-          for (const RangeDim& ud : node.unpacked_dims) {
-            s = HashRangeDimSignature(s, ud);
-          }
-          return s;
-        } else if constexpr (std::is_same_v<T, ImportDecl>) {
-          uint64_t s = sv::query::HashCombine(seed, 3ULL);
-          s = HashCombineStr(s, node.package_name);
-          return HashCombineStr(s, node.symbol_name);
-        } else if constexpr (std::is_same_v<T, SubprogramDecl>) {
-          return HashSubprogramSignature(sv::query::HashCombine(seed, 4ULL), node);
-        } else if constexpr (std::is_same_v<T, ClassDecl>) {
-          return HashClassInterface(sv::query::HashCombine(seed, 5ULL), node);
-        } else if constexpr (std::is_same_v<T, DpiImportDecl>) {
-          uint64_t s = sv::query::HashCombine(seed, 6ULL);
-          s = HashCombineStr(s, node.c_name);
-          s = HashCombineStr(s, node.sv_name);
-          s = HashDataTypeSignature(s, node.return_type);
-          for (const SubprogramArg& arg : node.args) {
-            s = HashCombineStr(s, arg.name);
-            s = HashDataTypeSignature(s, arg.type);
-          }
-          return s;
-        } else if constexpr (std::is_same_v<T, VarDecl>) {
-          if (!include_vars) {
-            return seed;
-          }
-          uint64_t s = sv::query::HashCombine(seed, 7ULL);
-          s = HashCombineStr(s, node.name);
-          s = HashDataTypeSignature(s, node.type);
-          for (const RangeDim& ud : node.unpacked_dims) {
-            s = HashRangeDimSignature(s, ud);
-          }
-          return s;
-        } else if constexpr (std::is_same_v<T, ModportDecl>) {
-          uint64_t s = sv::query::HashCombine(seed, 8ULL);
-          s = HashCombineStr(s, node.name);
-          for (const ModportPort& mp : node.ports) {
-            s = sv::query::HashCombine(s, static_cast<uint64_t>(mp.dir));
-            s = HashCombineStr(s, mp.name);
-          }
-          return s;
-        } else {
-          return seed;
-        }
-      },
-      mi.node);
-}
-
-[[nodiscard]] uint64_t ComputeInterfaceHash(const CompilationUnit& cu, bool had_errors) noexcept {
-  uint64_t h = 14695981039346656037ULL;
-  h = sv::query::HashCombine(h, had_errors ? 1ULL : 0ULL);
-
-  for (const PackageDecl& pkg : cu.packages) {
-    h = HashCombineStr(h, pkg.name);
-    h = sv::query::HashCombine(h, static_cast<uint64_t>(pkg.items.size()));
-    for (const ModuleItem& item : pkg.items) {
-      h = HashInterfaceItem(h, item, /*include_vars=*/true);
-    }
-  }
-
-  for (const ModuleDecl& mod : cu.modules) {
-    h = HashCombineStr(h, mod.name);
-    const uint64_t flags = (mod.is_interface ? 1ULL : 0ULL) | (mod.is_program ? 2ULL : 0ULL) |
-                           (mod.is_checker ? 4ULL : 0ULL) | (mod.is_nested ? 8ULL : 0ULL);
-    h = sv::query::HashCombine(h, flags);
-    for (const ParamDecl& p : mod.params) {
-      h = HashParamSignature(h, p);
-    }
-    for (const PortDecl& port : mod.ports) {
-      h = sv::query::HashCombine(h, static_cast<uint64_t>(port.dir));
-      h = HashDataTypeSignature(h, port.type);
-      h = HashCombineStr(h, port.name);
-      for (const RangeDim& ud : port.unpacked_dims) {
-        h = HashRangeDimSignature(h, ud);
-      }
-    }
-    for (const ModuleItem& item : mod.items) {
-      if (std::holds_alternative<ModportDecl>(item.node) ||
-          std::holds_alternative<ParamDecl>(item.node)) {
-        h = HashInterfaceItem(h, item, /*include_vars=*/false);
-      }
-    }
-  }
-
-  for (const ModuleItem& item : cu.unit_items) {
-    h = HashInterfaceItem(h, item, /*include_vars=*/true);
-  }
-  return h;
-}
-
-void AddUniqueName(std::vector<std::string>& out, std::unordered_set<std::string>& seen,
-                   std::string_view name) {
-  if (!name.empty() && seen.emplace(name).second) {
-    out.emplace_back(name);
-  }
-}
-
-void CollectDataTypePkgRefs(const DataType& dt, std::vector<std::string>& imported_pkgs,
-                            std::unordered_set<std::string>& seen);
-
-void CollectExprPkgRefs(const Expr* expr, std::vector<std::string>& imported_pkgs,
-                        std::unordered_set<std::string>& seen) {
-  if (expr == nullptr) {
-    return;
-  }
-  auto collect_scope_chain = [&](const std::vector<ScopeSegment>& chain) {
-    if (!chain.empty() && chain.front().param_args.empty()) {
-      AddUniqueName(imported_pkgs, seen, chain.front().name);
-    }
-    for (const ScopeSegment& seg : chain) {
-      for (const ClassParamArg& arg : seg.param_args) {
-        if (arg.type_val != nullptr) {
-          CollectDataTypePkgRefs(*arg.type_val, imported_pkgs, seen);
-        }
-        CollectExprPkgRefs(arg.expr_val.get(), imported_pkgs, seen);
-      }
-    }
-  };
-  std::visit(
-      [&](const auto& node) {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, IdentExpr>) {
-          AddUniqueName(imported_pkgs, seen, node.package_scope);
-          collect_scope_chain(node.scope_chain);
-        } else if constexpr (std::is_same_v<T, MemberExpr>) {
-          CollectExprPkgRefs(node.base.get(), imported_pkgs, seen);
-        } else if constexpr (std::is_same_v<T, IndexExpr>) {
-          CollectExprPkgRefs(node.base.get(), imported_pkgs, seen);
-          CollectExprPkgRefs(node.index.get(), imported_pkgs, seen);
-        } else if constexpr (std::is_same_v<T, SliceExpr>) {
-          CollectExprPkgRefs(node.base.get(), imported_pkgs, seen);
-          CollectExprPkgRefs(node.lhs.get(), imported_pkgs, seen);
-          CollectExprPkgRefs(node.rhs.get(), imported_pkgs, seen);
-        } else if constexpr (std::is_same_v<T, ConcatExpr>) {
-          for (const ExprPtr& el : node.elements) {
-            CollectExprPkgRefs(el.get(), imported_pkgs, seen);
-          }
-        } else if constexpr (std::is_same_v<T, ReplicateExpr>) {
-          CollectExprPkgRefs(node.count.get(), imported_pkgs, seen);
-          for (const ExprPtr& el : node.elements) {
-            CollectExprPkgRefs(el.get(), imported_pkgs, seen);
-          }
-        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
-          CollectExprPkgRefs(node.operand.get(), imported_pkgs, seen);
-        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
-          CollectExprPkgRefs(node.lhs.get(), imported_pkgs, seen);
-          CollectExprPkgRefs(node.rhs.get(), imported_pkgs, seen);
-        } else if constexpr (std::is_same_v<T, TernaryExpr>) {
-          CollectExprPkgRefs(node.cond.get(), imported_pkgs, seen);
-          CollectExprPkgRefs(node.then_expr.get(), imported_pkgs, seen);
-          CollectExprPkgRefs(node.else_expr.get(), imported_pkgs, seen);
-        } else if constexpr (std::is_same_v<T, CallExpr>) {
-          CollectExprPkgRefs(node.callee.get(), imported_pkgs, seen);
-          for (const ExprPtr& a : node.args) {
-            CollectExprPkgRefs(a.get(), imported_pkgs, seen);
-          }
-        } else if constexpr (std::is_same_v<T, CastExpr>) {
-          AddUniqueName(imported_pkgs, seen, node.package_scope);
-          collect_scope_chain(node.scope_chain);
-          if (node.target_data_type != nullptr) {
-            CollectDataTypePkgRefs(*node.target_data_type, imported_pkgs, seen);
-          }
-          CollectExprPkgRefs(node.width_expr.get(), imported_pkgs, seen);
-          CollectExprPkgRefs(node.operand.get(), imported_pkgs, seen);
-        } else if constexpr (std::is_same_v<T, AssignPatternExpr>) {
-          AddUniqueName(imported_pkgs, seen, node.package_scope);
-          collect_scope_chain(node.scope_chain);
-          if (node.target_data_type != nullptr) {
-            CollectDataTypePkgRefs(*node.target_data_type, imported_pkgs, seen);
-          }
-          CollectExprPkgRefs(node.size_expr.get(), imported_pkgs, seen);
-          for (const PatternItem& it : node.items) {
-            CollectExprPkgRefs(it.key_expr.get(), imported_pkgs, seen);
-            CollectExprPkgRefs(it.value.get(), imported_pkgs, seen);
-          }
-        } else if constexpr (std::is_same_v<T, TypeArgExpr>) {
-          if (node.type != nullptr) {
-            CollectDataTypePkgRefs(*node.type, imported_pkgs, seen);
-          }
-        } else if constexpr (std::is_same_v<T, TypeOpExpr>) {
-          if (node.data_type != nullptr) {
-            CollectDataTypePkgRefs(*node.data_type, imported_pkgs, seen);
-          }
-          CollectExprPkgRefs(node.expr.get(), imported_pkgs, seen);
-        }
-      },
-      expr->node);
-}
-
-void CollectDataTypePkgRefs(const DataType& dt, std::vector<std::string>& imported_pkgs,
-                            std::unordered_set<std::string>& seen) {
-  AddUniqueName(imported_pkgs, seen, dt.package_name);
-  for (const ScopeSegment& seg : dt.scope_segments) {
-    for (const ClassParamArg& arg : seg.param_args) {
-      if (arg.type_val != nullptr) {
-        CollectDataTypePkgRefs(*arg.type_val, imported_pkgs, seen);
-      }
-      CollectExprPkgRefs(arg.expr_val.get(), imported_pkgs, seen);
-    }
-  }
-  for (const ClassParamArg& arg : dt.class_param_args) {
-    if (arg.type_val != nullptr) {
-      CollectDataTypePkgRefs(*arg.type_val, imported_pkgs, seen);
-    }
-    CollectExprPkgRefs(arg.expr_val.get(), imported_pkgs, seen);
-  }
-  for (const StructFieldDecl& f : dt.struct_fields) {
-    if (f.type != nullptr) {
-      CollectDataTypePkgRefs(*f.type, imported_pkgs, seen);
-    }
-  }
-  if (dt.enum_base != nullptr) {
-    CollectDataTypePkgRefs(*dt.enum_base, imported_pkgs, seen);
-  }
-}
-
-void CollectItemPkgRefs(const ModuleItem& mi, std::vector<std::string>& imported_pkgs,
-                        std::unordered_set<std::string>& seen) {
-  std::visit(
-      [&](const auto& node) {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ImportDecl>) {
-          AddUniqueName(imported_pkgs, seen, node.package_name);
-        } else if constexpr (std::is_same_v<T, ParamDecl>) {
-          CollectDataTypePkgRefs(node.type, imported_pkgs, seen);
-        } else if constexpr (std::is_same_v<T, VarDecl>) {
-          CollectDataTypePkgRefs(node.type, imported_pkgs, seen);
-        } else if constexpr (std::is_same_v<T, TypedefDecl>) {
-          CollectDataTypePkgRefs(node.type, imported_pkgs, seen);
-        } else if constexpr (std::is_same_v<T, SubprogramDecl>) {
-          CollectDataTypePkgRefs(node.return_type, imported_pkgs, seen);
-          for (const SubprogramArg& arg : node.args) {
-            CollectDataTypePkgRefs(arg.type, imported_pkgs, seen);
-          }
-        } else if constexpr (std::is_same_v<T, ClassDecl>) {
-          for (const ImportDecl& imp : node.imports) {
-            AddUniqueName(imported_pkgs, seen, imp.package_name);
-          }
-          for (const TypedefDecl& td : node.typedefs) {
-            CollectDataTypePkgRefs(td.type, imported_pkgs, seen);
-          }
-          for (const VarDecl& f : node.fields) {
-            CollectDataTypePkgRefs(f.type, imported_pkgs, seen);
-          }
-          for (const SubprogramDecl& m : node.methods) {
-            CollectDataTypePkgRefs(m.return_type, imported_pkgs, seen);
-            for (const SubprogramArg& arg : m.args) {
-              CollectDataTypePkgRefs(arg.type, imported_pkgs, seen);
-            }
-          }
-        } else if constexpr (std::is_same_v<T, GenerateIfDecl>) {
-          for (const ModuleItem& sub : node.then_items) {
-            CollectItemPkgRefs(sub, imported_pkgs, seen);
-          }
-          for (const ModuleItem& sub : node.else_items) {
-            CollectItemPkgRefs(sub, imported_pkgs, seen);
-          }
-        } else if constexpr (std::is_same_v<T, GenerateForDecl>) {
-          for (const ModuleItem& sub : node.body_items) {
-            CollectItemPkgRefs(sub, imported_pkgs, seen);
-          }
-        }
-      },
-      mi.node);
-}
-
 [[nodiscard]] sv::query::UnitDepSummary BuildDepSummary(const ParsedUnitArtifact& art) {
   sv::query::UnitDepSummary summary;
   summary.path = art.path;
   summary.included_files = art.included_files;
   summary.interface_hash = art.interface_hash;
-
-  std::unordered_set<std::string> seen_pkgs;
-  std::unordered_set<std::string> seen_imports;
-  std::unordered_set<std::string> seen_units;
-
-  for (const ModuleItem& item : art.unit.unit_items) {
-    CollectItemPkgRefs(item, summary.imported_packages, seen_imports);
-  }
-  for (const PackageDecl& pkg : art.unit.packages) {
-    AddUniqueName(summary.defined_packages, seen_pkgs, pkg.name);
-    AddUniqueName(summary.defined_units, seen_units, pkg.name);
-    for (const ModuleItem& item : pkg.items) {
-      CollectItemPkgRefs(item, summary.imported_packages, seen_imports);
-    }
-  }
-  for (const ModuleDecl& mod : art.unit.modules) {
-    AddUniqueName(summary.defined_units, seen_units, mod.name);
-    for (const PortDecl& port : mod.ports) {
-      CollectDataTypePkgRefs(port.type, summary.imported_packages, seen_imports);
-    }
-    for (const ParamDecl& p : mod.params) {
-      CollectDataTypePkgRefs(p.type, summary.imported_packages, seen_imports);
-    }
-    for (const ModuleItem& item : mod.items) {
-      CollectItemPkgRefs(item, summary.imported_packages, seen_imports);
+  if (art.interface_summary != nullptr) {
+    summary.defined_packages = art.interface_summary->defined_packages;
+    summary.imported_packages = art.interface_summary->imported_packages;
+    summary.defined_units = art.interface_summary->defined_units;
+    for (const std::string& pkg : art.interface_summary->defined_packages) {
+      if (std::ranges::find(summary.defined_units, pkg) == summary.defined_units.end()) {
+        summary.defined_units.push_back(pkg);
+      }
     }
   }
   return summary;
@@ -756,7 +238,11 @@ struct ImmutableParseContext {
       art.included_files.push_back(std::move(inc_norm));
     }
   }
-  art.interface_hash = ComputeInterfaceHash(art.unit, art.had_errors);
+  auto summary = std::make_shared<ReducedInterfaceSummary>(
+      ExtractReducedInterfaceSummary(art.unit, art.included_files, art.had_errors));
+  art.interface_hash_128 = summary->interface_hash;
+  art.interface_hash = art.interface_hash_128.lo;
+  art.interface_summary = std::move(summary);
   return art;
 }
 
@@ -1301,7 +787,7 @@ std::string StripLibMapComments(std::string_view src) {
       }
     } else if (prev_delim && i + 1 < src.size() && src[i] == '/' && src[i + 1] == '*') {
       i += 2;
-      while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) {
+      while (i + 1 < src.size() && (src[i] != '*' || src[i + 1] != '/')) {
         ++i;
       }
       if (i + 1 < src.size()) {
@@ -1456,7 +942,7 @@ std::vector<std::string> ExpandLibSpecFiles(std::string_view spec) {
       }
     }
   }
-  std::sort(out.begin(), out.end());
+  std::ranges::sort(out);
   return out;
 }
 
@@ -1801,7 +1287,7 @@ Result<CompilationUnit> LoadCompilationUnitFromFilelist(const sv::query::Filelis
       if (missing.empty()) {
         break;
       }
-      std::sort(missing.begin(), missing.end());
+      std::ranges::sort(missing);
       bool added_any = false;
 
       // 3a. Search `-v` library files first.
@@ -1821,7 +1307,7 @@ Result<CompilationUnit> LoadCompilationUnitFromFilelist(const sv::query::Filelis
         }
         bool defines_missing = false;
         for (const ModuleDecl& m : cached_cu->modules) {
-          if (std::find(missing.begin(), missing.end(), m.name) != missing.end()) {
+          if (std::ranges::find(missing, m.name) != missing.end()) {
             defines_missing = true;
             break;
           }

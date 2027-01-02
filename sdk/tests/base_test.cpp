@@ -3,11 +3,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -18,10 +21,16 @@
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/epoch_arena.hpp"
 #include "sv/base/error.hpp"
+#include "sv/base/hash.hpp"
 #include "sv/base/ids.hpp"
 #include "sv/base/logic4.hpp"
+#include "sv/base/mmap.hpp"
 #include "sv/base/side_table.hpp"
 #include "sv/base/work_pool.hpp"
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace {
 
@@ -1179,6 +1188,204 @@ void TestLogic4ResizeForAssign() {
   }
 }
 
+void TestBlake3AndHashTypes() {
+  auto make_seq = [](size_t len) {
+    std::vector<uint8_t> out(len);
+    for (size_t i = 0; i < len; ++i) {
+      out[i] = static_cast<uint8_t>(i % 251u);
+    }
+    return out;
+  };
+
+  // Official BLAKE3 test vectors (standard hash mode).
+  EXPECT_TRUE(sv::Blake3Hasher::Hash256(std::string_view{""}).ToHex() ==
+              "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+  EXPECT_TRUE(sv::Blake3Hasher::Hash256(std::string_view{"abc"}).ToHex() ==
+              "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
+  EXPECT_TRUE(sv::Blake3Hasher::Hash256(make_seq(1024u)).ToHex() ==
+              "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7");
+  EXPECT_TRUE(sv::Blake3Hasher::Hash256(make_seq(1025u)).ToHex() ==
+              "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444");
+  EXPECT_TRUE(sv::Blake3Hasher::Hash256(make_seq(2048u)).ToHex() ==
+              "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a");
+  EXPECT_TRUE(sv::Blake3Hasher::Hash256(make_seq(2049u)).ToHex() ==
+              "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030");
+  EXPECT_TRUE(sv::Blake3Hasher::Hash256(make_seq(8192u)).ToHex() ==
+              "aae792484c8efe4f19e2ca7d371d8c467ffb10748d8a5a1ae579948f718a2a63");
+  EXPECT_TRUE(sv::Blake3Hasher::Hash256(make_seq(16384u)).ToHex() ==
+              "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4");
+
+  // Official BLAKE3 derive_key test vectors (`WithDomain`).
+  constexpr std::string_view kTestCtx = "BLAKE3 2019-12-27 16:29:52 test vectors context";
+  {
+    sv::Blake3Hasher dh = sv::Blake3Hasher::WithDomain(kTestCtx);
+    EXPECT_TRUE(dh.Finalize256().ToHex() ==
+                "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d");
+  }
+  {
+    sv::Blake3Hasher dh = sv::Blake3Hasher::WithDomain(kTestCtx);
+    dh.Update(make_seq(2049u));
+    EXPECT_TRUE(dh.Finalize256().ToHex() ==
+                "2ea477c5515cc3dd606512ee72bb3e0e758cfae7232826f35fb98ca1bcbdf273");
+  }
+  {
+    sv::Blake3Hasher dh = sv::Blake3Hasher::WithDomain(kTestCtx);
+    dh.Update(make_seq(8192u));
+    EXPECT_TRUE(dh.Finalize256().ToHex() ==
+                "ad01d7ae4ad059b0d33baa3c01319dcf8088094d0359e5fd45d6aeaa8b2d0c3d");
+  }
+
+  // Streaming chunked updates match one-shot Hash256 identically across odd boundaries.
+  const std::vector<uint8_t> big = make_seq(16384u);
+  const sv::Digest256 expected_big = sv::Blake3Hasher::Hash256(big);
+  for (const size_t step : {size_t{1u}, size_t{7u}, size_t{63u}, size_t{64u}, size_t{65u},
+                            size_t{1023u}, size_t{1024u}, size_t{1025u}}) {
+    sv::Blake3Hasher stream;
+    for (size_t off = 0; off < big.size(); off += step) {
+      const size_t len = std::min(step, big.size() - off);
+      stream.Update(std::span<const uint8_t>(big.data() + off, len));
+    }
+    EXPECT_TRUE(stream.Finalize256() == expected_big);
+    EXPECT_TRUE(stream.Finalize128() == expected_big.Truncate128());
+  }
+
+  // StableHash128 / Digest256 hex round-trip, IsZero, ordering, and std::hash.
+  const sv::StableHash128 zero128{};
+  const sv::Digest256 zero256{};
+  EXPECT_TRUE(zero128.IsZero());
+  EXPECT_TRUE(zero256.IsZero());
+  EXPECT_TRUE(!expected_big.IsZero());
+  EXPECT_TRUE(!expected_big.Truncate128().IsZero());
+  EXPECT_TRUE(expected_big.Truncate128().ToHex() == expected_big.ToHex().substr(0u, 32u));
+
+  const auto rt256 = sv::Digest256::FromHex(expected_big.ToHex());
+  EXPECT_TRUE(rt256.has_value() && *rt256 == expected_big);
+  const auto rt128 = sv::StableHash128::FromHex(expected_big.Truncate128().ToHex());
+  EXPECT_TRUE(rt128.has_value() && *rt128 == expected_big.Truncate128());
+  EXPECT_TRUE(!sv::Digest256::FromHex("deadbeef").has_value());
+  EXPECT_TRUE(!sv::StableHash128::FromHex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").has_value());
+
+  // Uppercase FromHex round-trip for both Digest256 and StableHash128.
+  std::string upper256 = expected_big.ToHex();
+  for (char& ch : upper256) {
+    if (ch >= 'a' && ch <= 'f') {
+      ch = static_cast<char>(ch - 'a' + 'A');
+    }
+  }
+  const auto rt256_upper = sv::Digest256::FromHex(upper256);
+  EXPECT_TRUE(rt256_upper.has_value() && *rt256_upper == expected_big);
+  const auto rt128_upper = sv::StableHash128::FromHex(std::string_view(upper256).substr(0u, 32u));
+  EXPECT_TRUE(rt128_upper.has_value() && *rt128_upper == expected_big.Truncate128());
+
+  // Double-Finalize stability and Update-after-Finalize continuation.
+  {
+    sv::Blake3Hasher inc;
+    inc.Update(std::string_view{"ab"});
+    const sv::Digest256 ab_1 = inc.Finalize256();
+    const sv::Digest256 ab_2 = inc.Finalize256();
+    EXPECT_TRUE(ab_1 == ab_2);
+    EXPECT_TRUE(ab_1 == sv::Blake3Hasher::Hash256(std::string_view{"ab"}));
+    inc.Update(std::string_view{"c"});
+    EXPECT_TRUE(inc.Finalize256() == sv::Blake3Hasher::Hash256(std::string_view{"abc"}));
+  }
+
+  // UpdateLengthPrefixed prevents boundary ambiguity ("ab"+"c" != "a"+"bc").
+  {
+    sv::Blake3Hasher h1;
+    h1.UpdateLengthPrefixed("ab");
+    h1.UpdateLengthPrefixed("c");
+    sv::Blake3Hasher h2;
+    h2.UpdateLengthPrefixed("a");
+    h2.UpdateLengthPrefixed("bc");
+    EXPECT_TRUE(h1.Finalize256() != h2.Finalize256());
+  }
+
+  std::unordered_set<sv::StableHash128> hset;
+  hset.insert(sv::Blake3Hasher::Hash128("alpha"));
+  hset.insert(sv::Blake3Hasher::Hash128("beta"));
+  EXPECT_TRUE(hset.size() == 2u);
+  EXPECT_TRUE(hset.contains(sv::Blake3Hasher::Hash128("alpha")));
+}
+
+void TestMappedFile() {
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "svlang_base_mmap_test";
+  std::error_code ec;
+  std::filesystem::create_directories(tmp_dir, ec);
+
+  // 1. Normal non-empty file + 16-byte alignment + move semantics.
+  const std::filesystem::path data_path = tmp_dir / "payload.bin";
+  const std::string payload = "svlang memory-mapped payload 0123456789abcdef";
+  {
+    std::ofstream ofs(data_path, std::ios::binary | std::ios::trunc);
+    ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+  }
+  {
+    auto mf_res = sv::MappedFile::Open(data_path);
+    EXPECT_TRUE(mf_res.has_value());
+    if (mf_res.has_value()) {
+      EXPECT_TRUE(mf_res->IsOpen());
+      EXPECT_TRUE(!mf_res->Empty());
+      EXPECT_TRUE(mf_res->Size() == payload.size());
+      EXPECT_TRUE((reinterpret_cast<uintptr_t>(mf_res->Data().data()) % 16u) == 0u);
+      const std::string_view view(reinterpret_cast<const char*>(mf_res->Data().data()),
+                                  mf_res->Size());
+      EXPECT_TRUE(view == payload);
+
+      // Move construction & move assignment.
+      sv::MappedFile moved(std::move(*mf_res));
+      EXPECT_TRUE(!mf_res->IsOpen() && mf_res->Empty());
+      EXPECT_TRUE(moved.IsOpen() && moved.Size() == payload.size());
+      sv::MappedFile moved_assign;
+      moved_assign = std::move(moved);
+      EXPECT_TRUE(!moved.IsOpen());
+      EXPECT_TRUE(moved_assign.IsOpen() && moved_assign.Size() == payload.size());
+
+      // Self-move assignment must preserve the active mapping cleanly.
+      sv::MappedFile* self_ptr = &moved_assign;
+      *self_ptr = std::move(moved_assign);
+      EXPECT_TRUE(moved_assign.IsOpen() && moved_assign.Size() == payload.size());
+      const std::string_view self_view(reinterpret_cast<const char*>(moved_assign.Data().data()),
+                                       moved_assign.Size());
+      EXPECT_TRUE(self_view == payload);
+    }
+  }
+
+  // 2. Empty 0-byte file opens cleanly without EINVAL.
+  const std::filesystem::path empty_path = tmp_dir / "empty.bin";
+  {
+    std::ofstream ofs(empty_path, std::ios::binary | std::ios::trunc);
+  }
+  {
+    auto empty_res = sv::MappedFile::Open(empty_path);
+    EXPECT_TRUE(empty_res.has_value());
+    if (empty_res.has_value()) {
+      EXPECT_TRUE(empty_res->IsOpen());
+      EXPECT_TRUE(empty_res->Empty());
+      EXPECT_TRUE(empty_res->Size() == 0u);
+      EXPECT_TRUE(empty_res->Data().empty());
+    }
+  }
+
+  // 3. Missing file, directory, and POSIX FIFO return kIo immediately without blocking.
+  const auto missing_res = sv::MappedFile::Open(tmp_dir / "does_not_exist.bin");
+  EXPECT_TRUE(!missing_res.has_value() && missing_res.error().code == sv::ErrorCode::kIo);
+  const auto dir_res = sv::MappedFile::Open(tmp_dir);
+  EXPECT_TRUE(!dir_res.has_value() && dir_res.error().code == sv::ErrorCode::kIo);
+
+#ifndef _WIN32
+  const std::filesystem::path fifo_path = tmp_dir / "nonblocking_test.fifo";
+  std::filesystem::remove(fifo_path, ec);
+  if (::mkfifo(fifo_path.c_str(), 0600) == 0) {
+    const auto fifo_res = sv::MappedFile::Open(fifo_path);
+    EXPECT_TRUE(!fifo_res.has_value() && fifo_res.error().code == sv::ErrorCode::kIo);
+    std::filesystem::remove(fifo_path, ec);
+  }
+#endif
+
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1199,6 +1406,8 @@ int main() {
   TestWorkPoolFirstErrorDeterminism();
   TestWorkPoolReentrantDeadlockFreedom();
   TestScopedDiagPragma();
+  TestBlake3AndHashTypes();
+  TestMappedFile();
   if (g_failures != 0) {
     std::fprintf(stderr, "sv_base_test: %d failure(s)\n", g_failures);
     return EXIT_FAILURE;

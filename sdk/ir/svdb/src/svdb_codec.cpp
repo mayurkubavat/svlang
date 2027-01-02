@@ -1,5 +1,6 @@
 /// @file
-/// @brief Binary `.svdb` v2 container encoder, decoder, validator, and header inspector.
+/// @brief Binary `.svdb` v3 container encoder, v2/v3 decoder, validator, header inspector,
+///        and zero-copy `MappedSvdbView`.
 
 #include <algorithm>
 #include <array>
@@ -23,8 +24,10 @@
 #include <vector>
 
 #include "sv/base/format.hpp"
+#include "sv/base/hash.hpp"
 #include "sv/base/json.hpp"
 #include "sv/base/logic4.hpp"
+#include "sv/base/mmap.hpp"
 #include "sv/db/svdb.hpp"
 #include "sv/spine/canonical_path.hpp"
 #include "sv/spine/overlay.hpp"
@@ -35,8 +38,9 @@ namespace sv::db {
 namespace {
 
 using detail::Fnv1a64Hasher;
-constexpr uint32_t kMaxSectionCount = 8u;
+constexpr uint32_t kMaxSectionCount = 16u;
 constexpr uint32_t kMaxJsonDepth = 32u;
+constexpr std::string_view kSvdbV3ContentDomain = "sv.svdb.v3.content";
 
 [[nodiscard]] uint64_t Fnv1a64(std::span<const uint8_t> data) noexcept {
   Fnv1a64Hasher hasher;
@@ -44,11 +48,19 @@ constexpr uint32_t kMaxJsonDepth = 32u;
   return hasher.Finish();
 }
 
-[[nodiscard]] uint64_t ComputeHeaderChecksum(std::span<const uint8_t> header_bytes) noexcept {
+[[nodiscard]] uint64_t ComputeHeaderChecksum(std::span<const uint8_t> header_bytes,
+                                             uint32_t header_flags) noexcept {
+  constexpr std::array<uint8_t, 8> kZeros{};
+  if ((header_flags & kSvdbFlagBlake3) != 0u) {
+    Blake3Hasher hasher;
+    hasher.Update(header_bytes.subspan(0u, 48u));
+    hasher.Update(kZeros);
+    hasher.Update(header_bytes.subspan(56u, 8u));
+    return hasher.Finalize128().lo;
+  }
   Fnv1a64Hasher hasher;
   // Hash all 64 header bytes with the 8-byte header_checksum slot [48..56) zeroed.
   hasher.Update(header_bytes.subspan(0u, 48u));
-  constexpr std::array<uint8_t, 8> kZeros{};
   hasher.Update(kZeros);
   hasher.Update(header_bytes.subspan(56u, 8u));
   return hasher.Finish();
@@ -139,7 +151,17 @@ class Writer {
     }
   }
 
-  void Align8() {
+  Status ByteVec(std::span<const uint8_t> data) {
+    if (data.size() > std::numeric_limits<uint32_t>::max()) {
+      return std::unexpected(Error::Make(ErrorCode::kResourceLimit,
+                                         ".svdb byte blob exceeds 32-bit length encoding limit"));
+    }
+    U32(static_cast<uint32_t>(data.size()));
+    Bytes(data);
+    return OkStatus();
+  }
+
+  void Align() {
     const size_t rem = buf_.size() % kSvdbAlignment;
     if (rem != 0u) {
       buf_.insert(buf_.end(), kSvdbAlignment - rem, 0u);
@@ -283,6 +305,17 @@ class Reader {
     return Logic4::FromPlanes(width, is_signed, std::move(val_words), std::move(xz_words));
   }
 
+  [[nodiscard]] Result<std::vector<uint8_t>> ByteVec() {
+    SV_ASSIGN_OR_RETURN(const uint32_t n, U32());
+    if (static_cast<size_t>(n) > Remaining()) {
+      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated .svdb stream (bytes)"));
+    }
+    std::vector<uint8_t> out(data_.begin() + static_cast<ptrdiff_t>(pos_),
+                             data_.begin() + static_cast<ptrdiff_t>(pos_ + n));
+    pos_ += n;
+    return out;
+  }
+
   [[nodiscard]] Status ExpectEof(std::string_view section_name) const {
     if (Remaining() != 0u) {
       return std::unexpected(Error::Make(
@@ -316,6 +349,10 @@ class Reader {
       return SectionKind::kSidecars;
     case 8u:
       return SectionKind::kLogicalLibraries;
+    case 9u:
+      return SectionKind::kPreprocessedUnit;
+    case 10u:
+      return SectionKind::kInterfaceSummary;
     default:
       return std::unexpected(
           Error::Make(ErrorCode::kIo, sv::Format("invalid .svdb section kind ({})", raw)));
@@ -712,7 +749,7 @@ struct MetadataPayload {
 struct ParsedContainer {
   uint32_t format_version = 0;
   uint32_t flags = 0;
-  uint64_t content_digest = 0;
+  StableHash128 content_digest{};
   uint64_t total_bytes = 0;
   uint64_t section_table_offset = 0;
   std::vector<ParsedSectionEntry> sections;
@@ -1246,6 +1283,8 @@ struct ParsedContainer {
     SV_RETURN_IF_ERROR(w.StrVec(u.imported_packages));
     SV_RETURN_IF_ERROR(w.StrVec(u.instantiated_cells));
     SV_RETURN_IF_ERROR(w.Str(u.source_snapshot));
+    w.U64(u.interface_hash_128.hi);
+    SV_RETURN_IF_ERROR(w.ByteVec(u.cached_preprocessed_unit));
   }
   if (cat.dependencies.size() > std::numeric_limits<uint32_t>::max()) {
     return std::unexpected(
@@ -1267,16 +1306,17 @@ struct ParsedContainer {
 // Container Validation & Section Decoders
 // =============================================================================
 
-[[nodiscard]] Result<ParsedContainer> ParseAndValidateContainer(std::span<const uint8_t> bytes) {
+[[nodiscard]] Result<ParsedContainer> ParseAndValidateContainer(std::span<const uint8_t> bytes,
+                                                                bool verify_all_sections = true) {
   if (bytes.size() < kSvdbHeaderBytes) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, "invalid .svdb buffer: shorter than 64-byte header"));
   }
 
-  for (size_t i = 0; i < kSvdbMagic.size(); ++i) {
-    if (bytes[i] != kSvdbMagic[i]) {
-      return std::unexpected(Error::Make(ErrorCode::kIo, "invalid .svdb v2 magic header"));
-    }
+  const bool is_v3_magic = std::equal(kSvdbMagic.begin(), kSvdbMagic.end(), bytes.begin());
+  const bool is_v2_magic = std::equal(kSvdbMagicV2.begin(), kSvdbMagicV2.end(), bytes.begin());
+  if (!is_v3_magic && !is_v2_magic) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "invalid .svdb magic header"));
   }
 
   Reader hdr(bytes.subspan(kSvdbMagic.size(), kSvdbHeaderBytes - kSvdbMagic.size()));
@@ -1284,21 +1324,34 @@ struct ParsedContainer {
   SV_ASSIGN_OR_RETURN(const uint32_t flags, hdr.U32());
   SV_ASSIGN_OR_RETURN(const uint32_t section_count, hdr.U32());
   SV_ASSIGN_OR_RETURN(const uint32_t reserved, hdr.U32());
-  SV_ASSIGN_OR_RETURN(const uint64_t content_digest, hdr.U64());
+  SV_ASSIGN_OR_RETURN(const uint64_t content_digest_lo, hdr.U64());
   SV_ASSIGN_OR_RETURN(const uint64_t total_bytes, hdr.U64());
   SV_ASSIGN_OR_RETURN(const uint64_t section_table_offset, hdr.U64());
   SV_ASSIGN_OR_RETURN(const uint64_t header_checksum, hdr.U64());
-  SV_ASSIGN_OR_RETURN(const uint64_t header_padding, hdr.U64());
+  SV_ASSIGN_OR_RETURN(const uint64_t header_tail, hdr.U64());
 
-  if (format_version != kSvdbFormatVersion) {
+  const uint32_t expected_version = is_v3_magic ? kSvdbFormatVersion : kSvdbFormatVersionV2;
+  if (format_version != expected_version) {
     return std::unexpected(Error::Make(
         ErrorCode::kIo, sv::Format("unsupported .svdb format version {}", format_version)));
   }
-  if (flags != 0u || reserved != 0u || header_padding != 0u) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, "invalid .svdb header: non-zero flags, reserved, or padding"));
+
+  const size_t required_align = is_v3_magic ? kSvdbAlignment : kSvdbAlignmentV2;
+  if (is_v2_magic) {
+    if (flags != 0u || reserved != 0u || header_tail != 0u) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "invalid .svdb v2 header: non-zero flags, reserved, or pad"));
+    }
+  } else {
+    if ((flags & ~kSvdbFlagBlake3) != 0u || reserved != 0u ||
+        ((flags & kSvdbFlagBlake3) == 0u && header_tail != 0u)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "invalid .svdb v3 header: unsupported flags or reserved"));
+    }
   }
-  const uint64_t computed_hdr_csum = ComputeHeaderChecksum(bytes.subspan(0u, kSvdbHeaderBytes));
+
+  const uint64_t computed_hdr_csum =
+      ComputeHeaderChecksum(bytes.subspan(0u, kSvdbHeaderBytes), flags);
   if (computed_hdr_csum != header_checksum) {
     return std::unexpected(Error::Make(
         ErrorCode::kIo, sv::Format(".svdb header checksum mismatch (expected {}, got {})",
@@ -1313,7 +1366,7 @@ struct ParsedContainer {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, sv::Format("invalid .svdb section_count ({})", section_count)));
   }
-  if (section_table_offset < kSvdbHeaderBytes || (section_table_offset % kSvdbAlignment) != 0u ||
+  if (section_table_offset < kSvdbHeaderBytes || (section_table_offset % required_align) != 0u ||
       section_table_offset > total_bytes) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "invalid .svdb section_table_offset"));
   }
@@ -1327,7 +1380,10 @@ struct ParsedContainer {
   ParsedContainer container;
   container.format_version = format_version;
   container.flags = flags;
-  container.content_digest = content_digest;
+  container.content_digest = StableHash128{
+      .lo = content_digest_lo,
+      .hi = ((flags & kSvdbFlagBlake3) != 0u) ? header_tail : 0u,
+  };
   container.total_bytes = total_bytes;
   container.section_table_offset = section_table_offset;
   container.sections.reserve(section_count);
@@ -1353,10 +1409,10 @@ struct ParsedContainer {
     if (sec_flags != 0u) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "invalid .svdb section flags"));
     }
-    if ((offset % kSvdbAlignment) != 0u) {
+    if ((offset % required_align) != 0u) {
       return std::unexpected(Error::Make(
-          ErrorCode::kIo, sv::Format(".svdb section '{}' offset {} is not 8-byte aligned",
-                                     SectionKindName(kind), offset)));
+          ErrorCode::kIo, sv::Format(".svdb section '{}' offset {} is not {}-byte aligned",
+                                     SectionKindName(kind), offset, required_align)));
     }
     if (offset < table_end || offset > total_bytes || byte_length > total_bytes - offset) {
       return std::unexpected(
@@ -1364,14 +1420,16 @@ struct ParsedContainer {
                       sv::Format(".svdb section '{}' bounds out of range", SectionKindName(kind))));
     }
 
-    const std::span<const uint8_t> sec_bytes =
-        bytes.subspan(static_cast<size_t>(offset), static_cast<size_t>(byte_length));
-    const uint64_t actual_csum = Fnv1a64(sec_bytes);
-    if (actual_csum != checksum) {
-      return std::unexpected(Error::Make(
-          ErrorCode::kIo,
-          sv::Format(".svdb section '{}' checksum mismatch (expected {}, got {})",
-                     SectionKindName(kind), FormatHex64(actual_csum), FormatHex64(checksum))));
+    if (verify_all_sections) {
+      const std::span<const uint8_t> sec_bytes =
+          bytes.subspan(static_cast<size_t>(offset), static_cast<size_t>(byte_length));
+      const uint64_t actual_csum = detail::ComputeSectionChecksum(sec_bytes, flags);
+      if (actual_csum != checksum) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kIo,
+            sv::Format(".svdb section '{}' checksum mismatch (expected {}, got {})",
+                       SectionKindName(kind), FormatHex64(actual_csum), FormatHex64(checksum))));
+      }
     }
 
     container.sections.push_back(ParsedSectionEntry{
@@ -1401,29 +1459,48 @@ struct ParsedContainer {
     }
   }
 
-  // Recompute canonical CAS content_digest across sections in SectionKind order.
-  std::vector<const ParsedSectionEntry*> canonical_order;
-  canonical_order.reserve(container.sections.size());
-  for (const ParsedSectionEntry& entry : container.sections) {
-    canonical_order.push_back(&entry);
-  }
-  std::ranges::sort(canonical_order, [](const ParsedSectionEntry* a, const ParsedSectionEntry* b) {
-    return static_cast<uint32_t>(a->kind) < static_cast<uint32_t>(b->kind);
-  });
+  if (verify_all_sections) {
+    // Recompute canonical CAS content_digest across sections in SectionKind order.
+    std::vector<const ParsedSectionEntry*> canonical_order;
+    canonical_order.reserve(container.sections.size());
+    for (const ParsedSectionEntry& entry : container.sections) {
+      canonical_order.push_back(&entry);
+    }
+    std::ranges::sort(canonical_order,
+                      [](const ParsedSectionEntry* a, const ParsedSectionEntry* b) {
+                        return static_cast<uint32_t>(a->kind) < static_cast<uint32_t>(b->kind);
+                      });
 
-  Fnv1a64Hasher cas_hasher;
-  for (const ParsedSectionEntry* entry : canonical_order) {
-    cas_hasher.UpdateU32(static_cast<uint32_t>(entry->kind));
-    cas_hasher.UpdateU64(entry->byte_length);
-    cas_hasher.Update(
-        bytes.subspan(static_cast<size_t>(entry->offset), static_cast<size_t>(entry->byte_length)));
-  }
-  const uint64_t actual_digest = cas_hasher.Finish();
-  if (actual_digest != container.content_digest) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo,
-                    sv::Format(".svdb content_digest mismatch (expected {}, got {})",
-                               FormatHex64(actual_digest), FormatHex64(container.content_digest))));
+    if ((flags & kSvdbFlagBlake3) != 0u) {
+      Blake3Hasher cas_hasher = Blake3Hasher::WithDomain(kSvdbV3ContentDomain);
+      for (const ParsedSectionEntry* entry : canonical_order) {
+        cas_hasher.UpdateU32(static_cast<uint32_t>(entry->kind));
+        cas_hasher.UpdateU64(entry->byte_length);
+        cas_hasher.Update(bytes.subspan(static_cast<size_t>(entry->offset),
+                                        static_cast<size_t>(entry->byte_length)));
+      }
+      const StableHash128 actual_digest = cas_hasher.Finalize128();
+      if (actual_digest != container.content_digest) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kIo, sv::Format(".svdb content_digest mismatch (expected {}, got {})",
+                                       actual_digest.ToHex(), container.content_digest.ToHex())));
+      }
+    } else {
+      Fnv1a64Hasher cas_hasher;
+      for (const ParsedSectionEntry* entry : canonical_order) {
+        cas_hasher.UpdateU32(static_cast<uint32_t>(entry->kind));
+        cas_hasher.UpdateU64(entry->byte_length);
+        cas_hasher.Update(bytes.subspan(static_cast<size_t>(entry->offset),
+                                        static_cast<size_t>(entry->byte_length)));
+      }
+      const uint64_t actual_digest = cas_hasher.Finish();
+      if (actual_digest != container.content_digest.lo) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kIo,
+            sv::Format(".svdb content_digest mismatch (expected {}, got {})",
+                       FormatHex64(actual_digest), FormatHex64(container.content_digest.lo))));
+      }
+    }
   }
 
   return container;
@@ -1931,7 +2008,7 @@ struct ParsedContainer {
 }
 
 [[nodiscard]] Result<LogicalLibraryCatalog> DecodeLogicalLibraries(
-    std::span<const uint8_t> sec_bytes) {
+    std::span<const uint8_t> sec_bytes, uint32_t format_version) {
   Reader r(sec_bytes);
   LogicalLibraryCatalog cat;
   SV_ASSIGN_OR_RETURN(cat.search_order, r.StrVec());
@@ -1954,6 +2031,11 @@ struct ParsedContainer {
     SV_ASSIGN_OR_RETURN(u.imported_packages, r.StrVec());
     SV_ASSIGN_OR_RETURN(u.instantiated_cells, r.StrVec());
     SV_ASSIGN_OR_RETURN(u.source_snapshot, r.Str());
+    u.interface_hash_128 = StableHash128{.lo = u.interface_hash, .hi = 0u};
+    if (format_version >= kSvdbFormatVersion) {
+      SV_ASSIGN_OR_RETURN(u.interface_hash_128.hi, r.U64());
+      SV_ASSIGN_OR_RETURN(u.cached_preprocessed_unit, r.ByteVec());
+    }
     cat.units.push_back(std::move(u));
   }
   SV_ASSIGN_OR_RETURN(const uint32_t ndeps, r.U32());
@@ -1974,9 +2056,107 @@ struct ParsedContainer {
   return cat;
 }
 
+[[nodiscard]] Result<std::vector<uint8_t>> AssembleV3Container(
+    const std::vector<SectionPayload>& sections) {
+  // Compute deterministic 128-bit BLAKE3 CAS content_digest in canonical SectionKind order.
+  std::vector<const SectionPayload*> canonical;
+  canonical.reserve(sections.size());
+  for (const SectionPayload& sec : sections) {
+    canonical.push_back(&sec);
+  }
+  std::ranges::sort(canonical, [](const SectionPayload* a, const SectionPayload* b) {
+    return static_cast<uint32_t>(a->kind) < static_cast<uint32_t>(b->kind);
+  });
+
+  Blake3Hasher cas_hasher = Blake3Hasher::WithDomain(kSvdbV3ContentDomain);
+  for (const SectionPayload* sec : canonical) {
+    cas_hasher.UpdateU32(static_cast<uint32_t>(sec->kind));
+    cas_hasher.UpdateU64(static_cast<uint64_t>(sec->bytes.size()));
+    cas_hasher.Update(sec->bytes);
+  }
+  const StableHash128 content_digest = cas_hasher.Finalize128();
+
+  // Compute 16-byte aligned layout: [64B header][N*32B directory][16B-aligned sections...].
+  const uint64_t section_table_offset = kSvdbHeaderBytes;
+  const uint64_t section_table_bytes =
+      static_cast<uint64_t>(sections.size()) * static_cast<uint64_t>(kSvdbSectionEntryBytes);
+  uint64_t cur_offset = section_table_offset + section_table_bytes;
+
+  std::vector<ParsedSectionEntry> directory;
+  directory.reserve(sections.size());
+  for (const SectionPayload& sec : sections) {
+    if ((cur_offset % kSvdbAlignment) != 0u) {
+      cur_offset += kSvdbAlignment - (cur_offset % kSvdbAlignment);
+    }
+    directory.push_back(ParsedSectionEntry{
+        .kind = sec.kind,
+        .flags = 0u,
+        .offset = cur_offset,
+        .byte_length = static_cast<uint64_t>(sec.bytes.size()),
+        .checksum = detail::ComputeSectionChecksum(sec.bytes, kSvdbFlagBlake3),
+    });
+    cur_offset += static_cast<uint64_t>(sec.bytes.size());
+  }
+  if ((cur_offset % kSvdbAlignment) != 0u) {
+    cur_offset += kSvdbAlignment - (cur_offset % kSvdbAlignment);
+  }
+  const uint64_t total_bytes = cur_offset;
+
+  // Build 64-byte header first to compute header_checksum.
+  Writer hdr;
+  hdr.Reserve(kSvdbHeaderBytes);
+  hdr.Bytes(kSvdbMagic);
+  hdr.U32(kSvdbFormatVersion);
+  hdr.U32(kSvdbFlagBlake3);
+  hdr.U32(static_cast<uint32_t>(sections.size()));
+  hdr.U32(0u);  // reserved
+  hdr.U64(content_digest.lo);
+  hdr.U64(total_bytes);
+  hdr.U64(section_table_offset);
+  hdr.U64(0u);  // header_checksum placeholder
+  hdr.U64(content_digest.hi);
+  const uint64_t header_checksum = ComputeHeaderChecksum(hdr.Data(), kSvdbFlagBlake3);
+
+  Writer out;
+  out.Reserve(static_cast<size_t>(total_bytes));
+  out.Bytes(kSvdbMagic);
+  out.U32(kSvdbFormatVersion);
+  out.U32(kSvdbFlagBlake3);
+  out.U32(static_cast<uint32_t>(sections.size()));
+  out.U32(0u);
+  out.U64(content_digest.lo);
+  out.U64(total_bytes);
+  out.U64(section_table_offset);
+  out.U64(header_checksum);
+  out.U64(content_digest.hi);
+
+  for (const ParsedSectionEntry& entry : directory) {
+    out.U32(static_cast<uint32_t>(entry.kind));
+    out.U32(entry.flags);
+    out.U64(entry.offset);
+    out.U64(entry.byte_length);
+    out.U64(entry.checksum);
+  }
+
+  for (const SectionPayload& section : sections) {
+    out.Align();
+    out.Bytes(section.bytes);
+  }
+  out.Align();
+
+  return std::move(out.Data());
+}
+
 }  // namespace
 
 namespace detail {
+
+uint64_t ComputeSectionChecksum(std::span<const uint8_t> data, uint32_t header_flags) noexcept {
+  if ((header_flags & kSvdbFlagBlake3) != 0u) {
+    return Blake3Hasher::Hash128(data).lo;
+  }
+  return Fnv1a64(data);
+}
 
 [[nodiscard]] Result<std::vector<uint8_t>> ReadFileBytes(const std::filesystem::path& path) {
   std::ifstream ifs(path, std::ios::binary | std::ios::ate);
@@ -2060,85 +2240,40 @@ Result<std::vector<uint8_t>> SerializeSvdb(const SvdbSnapshot& snapshot) {
     sections.push_back(
         SectionPayload{.kind = SectionKind::kLogicalLibraries, .bytes = std::move(lib_bytes)});
   }
-
-  // Compute deterministic CAS content_digest over all sections in canonical SectionKind order.
-  Fnv1a64Hasher cas_hasher;
-  for (const SectionPayload& sec : sections) {
-    cas_hasher.UpdateU32(static_cast<uint32_t>(sec.kind));
-    cas_hasher.UpdateU64(static_cast<uint64_t>(sec.bytes.size()));
-    cas_hasher.Update(sec.bytes);
-  }
-  const uint64_t content_digest = cas_hasher.Finish();
-
-  // Compute 8-byte aligned layout: [64B header][N*32B directory][aligned sections...].
-  const uint64_t section_table_offset = kSvdbHeaderBytes;
-  const uint64_t section_table_bytes =
-      static_cast<uint64_t>(sections.size()) * static_cast<uint64_t>(kSvdbSectionEntryBytes);
-  uint64_t cur_offset = section_table_offset + section_table_bytes;
-
-  std::vector<ParsedSectionEntry> directory;
-  directory.reserve(sections.size());
-  for (const SectionPayload& sec : sections) {
-    if ((cur_offset % kSvdbAlignment) != 0u) {
-      cur_offset += kSvdbAlignment - (cur_offset % kSvdbAlignment);
-    }
-    directory.push_back(ParsedSectionEntry{
-        .kind = sec.kind,
-        .flags = 0u,
-        .offset = cur_offset,
-        .byte_length = static_cast<uint64_t>(sec.bytes.size()),
-        .checksum = Fnv1a64(sec.bytes),
-    });
-    cur_offset += static_cast<uint64_t>(sec.bytes.size());
-  }
-  if ((cur_offset % kSvdbAlignment) != 0u) {
-    cur_offset += kSvdbAlignment - (cur_offset % kSvdbAlignment);
-  }
-  const uint64_t total_bytes = cur_offset;
-
-  // Build 64-byte header first to compute header_checksum.
-  Writer hdr;
-  hdr.Reserve(kSvdbHeaderBytes);
-  hdr.Bytes(kSvdbMagic);
-  hdr.U32(kSvdbFormatVersion);
-  hdr.U32(0u);  // flags
-  hdr.U32(static_cast<uint32_t>(sections.size()));
-  hdr.U32(0u);  // reserved
-  hdr.U64(content_digest);
-  hdr.U64(total_bytes);
-  hdr.U64(section_table_offset);
-  hdr.U64(0u);  // header_checksum placeholder
-  hdr.U64(0u);  // 8-byte zero padding to complete 64-byte aligned header
-  const uint64_t header_checksum = ComputeHeaderChecksum(hdr.Data());
-
-  Writer out;
-  out.Reserve(static_cast<size_t>(total_bytes));
-  out.Bytes(kSvdbMagic);
-  out.U32(kSvdbFormatVersion);
-  out.U32(0u);
-  out.U32(static_cast<uint32_t>(sections.size()));
-  out.U32(0u);
-  out.U64(content_digest);
-  out.U64(total_bytes);
-  out.U64(section_table_offset);
-  out.U64(header_checksum);
-  out.U64(0u);
-
-  for (const ParsedSectionEntry& entry : directory) {
-    out.U32(static_cast<uint32_t>(entry.kind));
-    out.U32(entry.flags);
-    out.U64(entry.offset);
-    out.U64(entry.byte_length);
-    out.U64(entry.checksum);
+  if (snapshot.interface_summary.has_value()) {
+    SV_ASSIGN_OR_RETURN(std::vector<uint8_t> bmi_bytes,
+                        detail::EncodeInterfaceSummarySection(*snapshot.interface_summary));
+    sections.push_back(
+        SectionPayload{.kind = SectionKind::kInterfaceSummary, .bytes = std::move(bmi_bytes)});
   }
 
-  for (const SectionPayload& section : sections) {
-    out.Align8();
-    out.Bytes(section.bytes);
-  }
-  out.Align8();
+  return AssembleV3Container(sections);
+}
 
-  return std::move(out.Data());
+Result<std::vector<uint8_t>> SerializePreprocessedUnitSvdb(
+    const syntax::PreprocessOutput& pp, const syntax::SourceManager& sm,
+    const syntax::ReducedInterfaceSummary& bmi, std::span<const Diagnostic> diagnostics,
+    uint64_t source_tree_hash, std::string_view producer) {
+  Writer meta;
+  SV_RETURN_IF_ERROR(meta.Str(producer));
+  meta.U64(source_tree_hash);
+  meta.U64(0u);  // entity_count
+  meta.U64(0u);  // sidecar_count
+  meta.U64(0u);  // trace_count
+
+  SV_ASSIGN_OR_RETURN(std::vector<uint8_t> pp_bytes,
+                      detail::EncodePreprocessedUnitSection(pp, sm, diagnostics));
+  SV_ASSIGN_OR_RETURN(std::vector<uint8_t> bmi_bytes, detail::EncodeInterfaceSummarySection(bmi));
+
+  std::vector<SectionPayload> sections;
+  sections.reserve(3u);
+  sections.push_back(
+      SectionPayload{.kind = SectionKind::kMetadata, .bytes = std::move(meta.Data())});
+  sections.push_back(
+      SectionPayload{.kind = SectionKind::kPreprocessedUnit, .bytes = std::move(pp_bytes)});
+  sections.push_back(
+      SectionPayload{.kind = SectionKind::kInterfaceSummary, .bytes = std::move(bmi_bytes)});
+  return AssembleV3Container(sections);
 }
 
 Result<SvdbHeaderSummary> InspectSvdb(std::span<const uint8_t> bytes) {
@@ -2153,7 +2288,8 @@ Result<SvdbHeaderSummary> InspectSvdb(std::span<const uint8_t> bytes) {
 
   SvdbHeaderSummary summary;
   summary.format_version = container.format_version;
-  summary.content_digest = container.content_digest;
+  summary.content_digest = container.content_digest.lo;
+  summary.content_digest_128 = container.content_digest;
   summary.total_bytes = container.total_bytes;
   summary.source_tree_hash = meta.source_tree_hash;
   summary.producer = std::move(meta.producer);
@@ -2228,8 +2364,17 @@ Result<SvdbSnapshot> DeserializeSvdb(std::span<const uint8_t> bytes) {
     SV_ASSIGN_OR_RETURN(
         LogicalLibraryCatalog cat,
         DecodeLogicalLibraries(bytes.subspan(static_cast<size_t>(ll_entry->offset),
-                                             static_cast<size_t>(ll_entry->byte_length))));
+                                             static_cast<size_t>(ll_entry->byte_length)),
+                               container.format_version));
     snap.logical_libraries = std::move(cat);
+  }
+  if (const ParsedSectionEntry* bmi_entry = container.Find(SectionKind::kInterfaceSummary);
+      bmi_entry != nullptr) {
+    SV_ASSIGN_OR_RETURN(
+        syntax::ReducedInterfaceSummary bmi,
+        detail::DecodeInterfaceSummarySection(bytes.subspan(
+            static_cast<size_t>(bmi_entry->offset), static_cast<size_t>(bmi_entry->byte_length))));
+    snap.interface_summary = std::move(bmi);
   }
 
   // Cross-check metadata summary counts against decoded sections.
@@ -2241,6 +2386,96 @@ Result<SvdbSnapshot> DeserializeSvdb(std::span<const uint8_t> bytes) {
   }
 
   return snap;
+}
+
+Result<MappedSvdbView> MappedSvdbView::Open(const std::filesystem::path& path) {
+  return OpenImpl(path, /*verify_all_sections=*/true);
+}
+
+Result<MappedSvdbView> MappedSvdbView::OpenHeaderOnly(const std::filesystem::path& path) {
+  return OpenImpl(path, /*verify_all_sections=*/false);
+}
+
+Result<MappedSvdbView> MappedSvdbView::OpenImpl(const std::filesystem::path& path,
+                                                bool verify_all_sections) {
+  SV_ASSIGN_OR_RETURN(MappedFile mf, MappedFile::Open(path));
+  SV_ASSIGN_OR_RETURN(ParsedContainer parsed,
+                      ParseAndValidateContainer(mf.Data(), verify_all_sections));
+
+  MappedSvdbView view;
+  view.file_ = std::move(mf);
+  view.header_ = SvdbContainerHeader{
+      .format_version = parsed.format_version,
+      .flags = parsed.flags,
+      .section_count = static_cast<uint32_t>(parsed.sections.size()),
+      .content_digest = parsed.content_digest,
+      .total_bytes = parsed.total_bytes,
+      .section_table_offset = parsed.section_table_offset,
+  };
+  view.sections_.reserve(parsed.sections.size());
+  for (const ParsedSectionEntry& entry : parsed.sections) {
+    view.sections_.push_back(SectionDesc{
+        .kind = entry.kind,
+        .flags = entry.flags,
+        .offset = entry.offset,
+        .byte_length = entry.byte_length,
+        .checksum = entry.checksum,
+    });
+  }
+  view.all_sections_verified_ = verify_all_sections;
+  return view;
+}
+
+const MappedSvdbView::SectionDesc* MappedSvdbView::FindSection(SectionKind kind) const noexcept {
+  for (const SectionDesc& sec : sections_) {
+    if (sec.kind == kind) {
+      return &sec;
+    }
+  }
+  return nullptr;
+}
+
+std::optional<std::span<const uint8_t>> MappedSvdbView::GetSectionSpan(
+    SectionKind kind) const noexcept {
+  const SectionDesc* sec = FindSection(kind);
+  if (sec == nullptr) {
+    return std::nullopt;
+  }
+  return file_.Data().subspan(static_cast<size_t>(sec->offset),
+                              static_cast<size_t>(sec->byte_length));
+}
+
+Result<SvdbHeaderSummary> MappedSvdbView::InspectSummary() const {
+  const SectionDesc* meta_sec = FindSection(SectionKind::kMetadata);
+  if (meta_sec == nullptr) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, ".svdb missing metadata section"));
+  }
+  const std::span<const uint8_t> meta_bytes = file_.Data().subspan(
+      static_cast<size_t>(meta_sec->offset), static_cast<size_t>(meta_sec->byte_length));
+  if (!all_sections_verified_) {
+    const uint64_t actual = detail::ComputeSectionChecksum(meta_bytes, header_.flags);
+    if (actual != meta_sec->checksum) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, ".svdb metadata section checksum mismatch"));
+    }
+  }
+  SV_ASSIGN_OR_RETURN(MetadataPayload meta, DecodeMetadata(meta_bytes));
+
+  SvdbHeaderSummary summary;
+  summary.format_version = header_.format_version;
+  summary.content_digest = header_.content_digest.lo;
+  summary.content_digest_128 = header_.content_digest;
+  summary.total_bytes = header_.total_bytes;
+  summary.source_tree_hash = meta.source_tree_hash;
+  summary.producer = std::move(meta.producer);
+  summary.sections.reserve(sections_.size());
+  for (const SectionDesc& sec : sections_) {
+    summary.sections.emplace_back(SectionKindName(sec.kind));
+  }
+  summary.entity_count = static_cast<size_t>(meta.entity_count);
+  summary.sidecar_count = static_cast<size_t>(meta.sidecar_count);
+  summary.trace_count = static_cast<size_t>(meta.trace_count);
+  return summary;
 }
 
 Status SaveSvdbFile(const SvdbSnapshot& snapshot, const std::filesystem::path& path) {

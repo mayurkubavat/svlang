@@ -4,21 +4,23 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
-#include <map>
-#include <queue>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "sv/base/format.hpp"
+#include "sv/base/hash.hpp"
 #include "sv/db/svdb.hpp"
 #include "sv/sema/elab.hpp"
+#include "sv/syntax/interface_summary.hpp"
 #include "sv/syntax/parser.hpp"
 #include "sv/syntax/preprocessor.hpp"
 #include "sv/syntax/source.hpp"
@@ -26,90 +28,20 @@
 
 namespace sv::db {
 
-using detail::Fnv1a64Hasher;
 using detail::ReadFileBytes;
 
 namespace {
 
-void CollectImportsAndInstsFromItems(const std::vector<syntax::ModuleItem>& items,
-                                     std::set<std::string>& imported_pkgs,
-                                     std::set<std::string>& inst_cells) {
-  for (const syntax::ModuleItem& item : items) {
-    if (const auto* imp = std::get_if<syntax::ImportDecl>(&item.node); imp != nullptr) {
-      if (!imp->package_name.empty() && imp->package_name != "std" &&
-          imp->package_name != "$unit") {
-        imported_pkgs.insert(imp->package_name);
-      }
-    } else if (const auto* inst = std::get_if<syntax::ModuleInstDecl>(&item.node);
-               inst != nullptr) {
-      if (!inst->module_type.empty()) {
-        inst_cells.insert(inst->module_type);
-      }
-    } else if (const auto* bd = std::get_if<syntax::BindDecl>(&item.node); bd != nullptr) {
-      if (!bd->inst.module_type.empty()) {
-        inst_cells.insert(bd->inst.module_type);
-      }
-    } else if (const auto* gif = std::get_if<syntax::GenerateIfDecl>(&item.node); gif != nullptr) {
-      CollectImportsAndInstsFromItems(gif->then_items, imported_pkgs, inst_cells);
-      CollectImportsAndInstsFromItems(gif->else_items, imported_pkgs, inst_cells);
-    } else if (const auto* gfor = std::get_if<syntax::GenerateForDecl>(&item.node);
-               gfor != nullptr) {
-      CollectImportsAndInstsFromItems(gfor->body_items, imported_pkgs, inst_cells);
-    } else if (const auto* cls = std::get_if<syntax::ClassDecl>(&item.node); cls != nullptr) {
-      for (const syntax::ImportDecl& cimp : cls->imports) {
-        if (!cimp.package_name.empty() && cimp.package_name != "std" &&
-            cimp.package_name != "$unit") {
-          imported_pkgs.insert(cimp.package_name);
-        }
-      }
-    }
-  }
-}
-
 [[nodiscard]] uint64_t ComputeUnitContentHash(std::string_view library, std::string_view source,
-                                              const std::vector<std::string>& defines) {
-  Fnv1a64Hasher h;
-  h.Update(
-      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(library.data()), library.size()));
-  h.UpdateByte(0xffu);
-  h.Update(
-      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(source.data()), source.size()));
-  h.UpdateByte(0xffu);
+                                              const std::vector<std::string>& defines) noexcept {
+  Blake3Hasher h = Blake3Hasher::WithDomain("sv.db.catalog.unit_content.v1");
+  h.UpdateLengthPrefixed(library);
+  h.UpdateLengthPrefixed(source);
+  h.UpdateU64(static_cast<uint64_t>(defines.size()));
   for (const std::string& d : defines) {
-    h.Update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(d.data()), d.size()));
-    h.UpdateByte(0xfeu);
+    h.UpdateLengthPrefixed(d);
   }
-  return h.Finish();
-}
-
-[[nodiscard]] uint64_t ComputeUnitInterfaceHash(const AnalyzedLibraryUnit& u) {
-  Fnv1a64Hasher h;
-  auto mix_str = [&](std::string_view s) {
-    h.UpdateU32(static_cast<uint32_t>(s.size()));
-    h.Update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size()));
-  };
-  mix_str(u.library);
-  for (const std::string& p : u.defined_packages) {
-    mix_str("P:");
-    mix_str(p);
-  }
-  for (const std::string& m : u.defined_modules) {
-    mix_str("M:");
-    mix_str(m);
-  }
-  for (const std::string& c : u.defined_configs) {
-    mix_str("C:");
-    mix_str(c);
-  }
-  for (const std::string& p : u.imported_packages) {
-    mix_str("I:");
-    mix_str(p);
-  }
-  for (const std::string& c : u.instantiated_cells) {
-    mix_str("U:");
-    mix_str(c);
-  }
-  return h.Finish();
+  return h.Finalize128().lo;
 }
 
 }  // namespace
@@ -120,9 +52,15 @@ Result<AnalyzedLibraryUnit> AnalyzeLibraryUnit(std::string_view library, std::st
                                                syntax::FeatureFlags features,
                                                DiagnosticBag* diags) {
   syntax::SourceManager sm;
+  const uint32_t root_fid = sm.AddBuffer(std::string(path), std::string(source));
+  syntax::PreprocessOptions opts = pp_opts;
+  if (diags != nullptr && opts.diagnostics == nullptr) {
+    opts.diagnostics = diags;
+  }
+  syntax::Preprocessor pp(sm, std::move(opts));
+  SV_ASSIGN_OR_RETURN(syntax::PreprocessOutput pp_out, pp.PreprocessFiles({root_fid}));
   SV_ASSIGN_OR_RETURN(syntax::CompilationUnit cu,
-                      syntax::ParseSourceString(sm, std::string(path), std::string(source), pp_opts,
-                                                features, diags));
+                      syntax::ParseTokens(pp_out, features, &sm, diags));
 
   AnalyzedLibraryUnit rec;
   rec.library = library.empty() ? "work" : std::string(library);
@@ -131,7 +69,16 @@ Result<AnalyzedLibraryUnit> AnalyzeLibraryUnit(std::string_view library, std::st
 
   rec.defines.reserve(pp_opts.initial_defines.size());
   for (const auto& [k, v] : pp_opts.initial_defines) {
-    rec.defines.push_back(v.empty() ? k : (k + "=" + v));
+    if (v.empty()) {
+      rec.defines.push_back(k);
+    } else {
+      std::string def;
+      def.reserve(k.size() + 1u + v.size());
+      def.append(k);
+      def.push_back('=');
+      def.append(v);
+      rec.defines.push_back(std::move(def));
+    }
   }
   std::ranges::sort(rec.defines);
   rec.content_hash = ComputeUnitContentHash(rec.library, source, rec.defines);
@@ -140,37 +87,34 @@ Result<AnalyzedLibraryUnit> AnalyzeLibraryUnit(std::string_view library, std::st
     rec.included_files.push_back(sm.Files()[i].path);
   }
   std::ranges::sort(rec.included_files);
-  rec.included_files.erase(std::unique(rec.included_files.begin(), rec.included_files.end()),
-                           rec.included_files.end());
+  const auto inc_dup = std::ranges::unique(rec.included_files);
+  rec.included_files.erase(inc_dup.begin(), inc_dup.end());
 
-  std::set<std::string> def_pkgs;
+  const syntax::ReducedInterfaceSummary bmi = syntax::ExtractReducedInterfaceSummary(
+      cu, rec.included_files, diags != nullptr && diags->HasErrors());
+
   std::set<std::string> def_mods;
   std::set<std::string> def_cfgs;
-  std::set<std::string> imp_pkgs;
-  std::set<std::string> inst_cells;
-
-  CollectImportsAndInstsFromItems(cu.unit_items, imp_pkgs, inst_cells);
-  for (const syntax::PackageDecl& pkg : cu.packages) {
-    def_pkgs.insert(pkg.name);
-    CollectImportsAndInstsFromItems(pkg.items, imp_pkgs, inst_cells);
-  }
   for (const syntax::ModuleDecl& mod : cu.modules) {
     def_mods.insert(mod.name);
     if (mod.is_cell) {
       rec.is_cell = true;
     }
-    CollectImportsAndInstsFromItems(mod.items, imp_pkgs, inst_cells);
   }
   for (const syntax::ConfigDecl& cfg : cu.configs) {
     def_cfgs.insert(cfg.name);
   }
 
-  rec.defined_packages.assign(def_pkgs.begin(), def_pkgs.end());
+  rec.defined_packages = bmi.defined_packages;
   rec.defined_modules.assign(def_mods.begin(), def_mods.end());
   rec.defined_configs.assign(def_cfgs.begin(), def_cfgs.end());
-  rec.imported_packages.assign(imp_pkgs.begin(), imp_pkgs.end());
-  rec.instantiated_cells.assign(inst_cells.begin(), inst_cells.end());
-  rec.interface_hash = ComputeUnitInterfaceHash(rec);
+  rec.imported_packages = bmi.imported_packages;
+  rec.instantiated_cells = bmi.referenced_units;
+  rec.interface_hash_128 = bmi.interface_hash;
+  rec.interface_hash = bmi.interface_hash.lo;
+
+  SV_ASSIGN_OR_RETURN(rec.cached_preprocessed_unit,
+                      detail::EncodePreprocessedUnitSection(pp_out, sm));
   return rec;
 }
 
@@ -264,11 +208,11 @@ void BuildLibraryDependencyGraph(LogicalLibraryCatalog& catalog) {
   std::ranges::sort(edges, [&](const LibraryDependencyEdge& a, const LibraryDependencyEdge& b) {
     return edge_key(a) < edge_key(b);
   });
-  edges.erase(std::unique(edges.begin(), edges.end(),
-                          [&](const LibraryDependencyEdge& a, const LibraryDependencyEdge& b) {
-                            return edge_key(a) == edge_key(b);
-                          }),
-              edges.end());
+  const auto edge_dup = std::ranges::unique(
+      edges, [&](const LibraryDependencyEdge& a, const LibraryDependencyEdge& b) {
+        return edge_key(a) == edge_key(b);
+      });
+  edges.erase(edge_dup.begin(), edge_dup.end());
   catalog.dependencies = std::move(edges);
 }
 
@@ -299,7 +243,7 @@ std::vector<std::pair<std::string, std::string>> ComputeInvalidatedLibraryUnits(
       }
     }
   }
-  return std::vector<std::pair<std::string, std::string>>(visited.begin(), visited.end());
+  return {visited.begin(), visited.end()};
 }
 
 Result<syntax::CompilationUnit> AssembleCompilationUnitFromCatalog(
@@ -379,29 +323,37 @@ Result<syntax::CompilationUnit> AssembleCompilationUnitFromCatalog(
     }
   }
 
-  // Parse each analyzed unit (from persisted source_snapshot or on-disk file) and merge.
+  // Hydrate each analyzed unit directly from cached binary tokens when present,
+  // falling back to preprocessing/lexing source_snapshot or on-disk file otherwise.
   std::vector<syntax::CompilationUnit> parsed(n);
   for (size_t i = 0; i < n; ++i) {
     const AnalyzedLibraryUnit& u = catalog.units[i];
-    std::string src_text = u.source_snapshot;
-    if (src_text.empty() && std::filesystem::is_regular_file(u.path)) {
-      SV_ASSIGN_OR_RETURN(const std::vector<uint8_t> bytes, ReadFileBytes(u.path));
-      src_text.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    }
-    syntax::PreprocessOptions pp_opts;
-    for (const std::string& d : u.defines) {
-      const size_t eq = d.find('=');
-      if (eq == std::string::npos) {
-        pp_opts.initial_defines.emplace(d, "");
-      } else {
-        pp_opts.initial_defines.emplace(d.substr(0, eq), d.substr(eq + 1u));
+    if (!u.cached_preprocessed_unit.empty()) {
+      SV_ASSIGN_OR_RETURN(
+          syntax::PreprocessOutput pp_out,
+          detail::DecodePreprocessedUnitSection(u.cached_preprocessed_unit, sources));
+      SV_ASSIGN_OR_RETURN(parsed[i], syntax::ParseTokens(pp_out, features, &sources, diags));
+    } else {
+      std::string src_text = u.source_snapshot;
+      if (src_text.empty() && std::filesystem::is_regular_file(u.path)) {
+        SV_ASSIGN_OR_RETURN(const std::vector<uint8_t> bytes, ReadFileBytes(u.path));
+        src_text.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
       }
+      syntax::PreprocessOptions pp_opts;
+      for (const std::string& d : u.defines) {
+        const size_t eq = d.find('=');
+        if (eq == std::string::npos) {
+          pp_opts.initial_defines.emplace(d, "");
+        } else {
+          pp_opts.initial_defines.emplace(d.substr(0, eq), d.substr(eq + 1u));
+        }
+      }
+      for (const std::string& inc : u.include_dirs) {
+        sources.AddIncludeDir(inc);
+      }
+      SV_ASSIGN_OR_RETURN(parsed[i], syntax::ParseSourceString(sources, u.path, std::move(src_text),
+                                                               pp_opts, features, diags));
     }
-    for (const std::string& inc : u.include_dirs) {
-      sources.AddIncludeDir(inc);
-    }
-    SV_ASSIGN_OR_RETURN(parsed[i], syntax::ParseSourceString(sources, u.path, std::move(src_text),
-                                                             pp_opts, features, diags));
     for (syntax::ModuleDecl& m : parsed[i].modules) {
       m.library_name = u.library;
     }

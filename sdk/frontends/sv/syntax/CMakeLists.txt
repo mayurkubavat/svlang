@@ -20,6 +20,7 @@ add_library(
   src/parser_clauses.cpp
   src/parser_span.cpp
   src/rewriter.cpp
+  src/interface_summary.cpp
   src/workspace_driver.cpp)
 
 add_library(sv::syntax ALIAS sv_syntax)
@@ -32,6 +33,7 @@ target_sources(
          FILES
            include/sv/syntax/ast.hpp
            include/sv/syntax/edition.hpp
+           include/sv/syntax/interface_summary.hpp
            include/sv/syntax/lexer.hpp
            include/sv/syntax/parser.hpp
            include/sv/syntax/preprocessor.hpp

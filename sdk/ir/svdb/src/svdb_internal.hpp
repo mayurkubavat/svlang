@@ -1,5 +1,5 @@
 /// @file
-/// @brief Internal shared FNV-1a hasher and file reader for `sv::db` translation units.
+/// @brief Internal shared hashing, file I/O, and unit section codecs for `sv::db`.
 
 #pragma once
 
@@ -9,7 +9,12 @@
 #include <span>
 #include <vector>
 
+#include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
+#include "sv/db/svdb.hpp"
+#include "sv/syntax/interface_summary.hpp"
+#include "sv/syntax/preprocessor.hpp"
+#include "sv/syntax/source.hpp"
 
 namespace sv::db::detail {
 
@@ -53,5 +58,22 @@ class Fnv1a64Hasher {
 };
 
 [[nodiscard]] Result<std::vector<uint8_t>> ReadFileBytes(const std::filesystem::path& path);
+
+[[nodiscard]] uint64_t ComputeSectionChecksum(std::span<const uint8_t> data,
+                                              uint32_t header_flags) noexcept;
+
+[[nodiscard]] Result<std::vector<uint8_t>> EncodePreprocessedUnitSection(
+    const syntax::PreprocessOutput& pp, const syntax::SourceManager& sm,
+    std::span<const Diagnostic> diagnostics = {});
+
+[[nodiscard]] Result<syntax::PreprocessOutput> DecodePreprocessedUnitSection(
+    std::span<const uint8_t> sec_bytes, syntax::SourceManager& sm,
+    std::vector<Diagnostic>* out_diagnostics = nullptr);
+
+[[nodiscard]] Result<std::vector<uint8_t>> EncodeInterfaceSummarySection(
+    const syntax::ReducedInterfaceSummary& bmi);
+
+[[nodiscard]] Result<syntax::ReducedInterfaceSummary> DecodeInterfaceSummarySection(
+    std::span<const uint8_t> sec_bytes);
 
 }  // namespace sv::db::detail

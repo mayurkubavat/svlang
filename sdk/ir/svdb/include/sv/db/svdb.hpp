@@ -1,18 +1,19 @@
 /// @file
-/// @brief `.svdb` v2 Immutable Content-Addressed Binary Container
-///
+/// @brief `.svdb` v3 Immutable Content-Addressed Binary Container & `MappedSvdbView`.
 ///
 /// Zero-dependency C++23 (`-fno-exceptions -fno-rtti`) canonical binary database
-/// container for `svlang-sdk` snapshots:
-///   1. Fixed 64-byte aligned header (`kSvdbMagic`, `kSvdbFormatVersion == 2u`,
-///      64-bit FNV-1a CAS `content_digest`, `header_checksum`).
-///   2. 8-byte aligned Section Directory covering:
-///      `kMetadata`, `kDesignGraph`, `kOverlays`, `kRtlNetlist`,
-///      `kPowerIntent`, `kCausalTrace`, and `kSidecars`.
+/// container for `svlang-sdk` snapshots and cached compilation units:
+///   1. Fixed 64-byte aligned header (`kSvdbMagic`, `kSvdbFormatVersion == 3u`,
+///      128-bit BLAKE3 CAS `content_digest`, `header_checksum`) with 100%
+///      backward read compatibility for `.svdb` v2 containers.
+///   2. 16-byte aligned (`mmap`-ready) Section Directory covering:
+///      `kMetadata`, `kDesignGraph`, `kOverlays`, `kRtlNetlist`, `kPowerIntent`,
+///      `kCausalTrace`, `kSidecars`, `kLogicalLibraries`, `kPreprocessedUnit`,
+///      and `kInterfaceSummary`.
 ///   3. Strict bounds, alignment, overlap, enum-range, and checksum verification
 ///      so truncated or corrupted buffers always return a clean `sv::Error`.
-///   4. Fast `InspectSvdb` summary inspection without decoding full netlists,
-///      design graphs, overlays, or causal traces.
+///   4. Zero-copy `MappedSvdbView` backed by `sv::MappedFile` enabling O(1)
+///      `ReadInterfaceSummary()` without paging or decoding token streams.
 
 #pragma once
 
@@ -28,22 +29,34 @@
 
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
+#include "sv/base/hash.hpp"
 #include "sv/base/ids.hpp"
+#include "sv/base/mmap.hpp"
 #include "sv/ir_power/upf.hpp"
 #include "sv/ir_rtl/netlist.hpp"
 #include "sv/sema/elab.hpp"
 #include "sv/spine/design_graph.hpp"
+#include "sv/syntax/interface_summary.hpp"
 #include "sv/syntax/parser.hpp"
 #include "sv/syntax/preprocessor.hpp"
 #include "sv/syntax/source.hpp"
 
 namespace sv::db {
 
-/// 8-byte magic header identifying `.svdb` v2 containers.
-inline constexpr std::array<uint8_t, 8> kSvdbMagic = {'S', 'V', 'D', 'B', 0, 0, 2, 0};
+/// 8-byte magic header identifying legacy `.svdb` v2 containers (read-compatible).
+inline constexpr std::array<uint8_t, 8> kSvdbMagicV2 = {'S', 'V', 'D', 'B', 0, 0, 2, 0};
+
+/// 8-byte magic header identifying `.svdb` v3 containers.
+inline constexpr std::array<uint8_t, 8> kSvdbMagic = {'S', 'V', 'D', 'B', 0, 0, 3, 0};
+
+/// Legacy `.svdb` v2 binary container format version (supported for reads).
+inline constexpr uint32_t kSvdbFormatVersionV2 = 2u;
 
 /// Current `.svdb` binary container format version.
-inline constexpr uint32_t kSvdbFormatVersion = 2u;
+inline constexpr uint32_t kSvdbFormatVersion = 3u;
+
+/// Header flag indicating 128-bit BLAKE3 content digest and BLAKE3 section checksums.
+inline constexpr uint32_t kSvdbFlagBlake3 = 1u;
 
 /// Fixed 64-byte aligned file header size in bytes.
 inline constexpr size_t kSvdbHeaderBytes = 64u;
@@ -51,10 +64,13 @@ inline constexpr size_t kSvdbHeaderBytes = 64u;
 /// Fixed 32-byte section directory entry size in bytes.
 inline constexpr size_t kSvdbSectionEntryBytes = 32u;
 
-/// Required byte alignment for the section table and every section payload.
-inline constexpr size_t kSvdbAlignment = 8u;
+/// Required byte alignment for `.svdb` v2 section tables and payloads.
+inline constexpr size_t kSvdbAlignmentV2 = 8u;
 
-/// Section discriminator in the `.svdb` v2 Section Directory (stored as 32-bit LE on disk).
+/// Required byte alignment for `.svdb` v3 section tables and `mmap`-ready section payloads.
+inline constexpr size_t kSvdbAlignment = 16u;
+
+/// Section discriminator in the `.svdb` Section Directory (stored as 32-bit LE on disk).
 enum class SectionKind : uint8_t {
   kMetadata = 1,
   kDesignGraph = 2,
@@ -64,6 +80,8 @@ enum class SectionKind : uint8_t {
   kCausalTrace = 6,
   kSidecars = 7,
   kLogicalLibraries = 8,
+  kPreprocessedUnit = 9,
+  kInterfaceSummary = 10,
 };
 
 /// Returns the canonical lowercase string name for a `SectionKind`.
@@ -85,6 +103,10 @@ enum class SectionKind : uint8_t {
       return "sidecars";
     case SectionKind::kLogicalLibraries:
       return "logical_libraries";
+    case SectionKind::kPreprocessedUnit:
+      return "preprocessed_unit";
+    case SectionKind::kInterfaceSummary:
+      return "interface_summary";
   }
   return "unknown";
 }
@@ -104,8 +126,10 @@ struct AnalyzedLibraryUnit {
   std::string path;
   /// Content hash.
   uint64_t content_hash = 0;
-  /// Interface hash.
+  /// Low 64 bits of the span-stripped 128-bit reduced interface hash.
   uint64_t interface_hash = 0;
+  /// Full 128-bit BLAKE3 span-stripped reduced interface hash.
+  StableHash128 interface_hash_128{};
   /// Flag indicating whether is cell.
   bool is_cell = false;
   /// Include dirs.
@@ -126,6 +150,8 @@ struct AnalyzedLibraryUnit {
   std::vector<std::string> instantiated_cells;
   /// Source snapshot.
   std::string source_snapshot;
+  /// Optional binary `kPreprocessedUnit` payload for direct token hydration without re-lexing.
+  std::vector<uint8_t> cached_preprocessed_unit;
 };
 
 /// Directed dependency edge between analyzed logical-library compilation units.
@@ -188,7 +214,7 @@ struct CausalTrace {
   std::vector<CausalEvent> events;
 };
 
-/// Complete canonical multi-domain snapshot persisted in a `.svdb` v2 container.
+/// Complete canonical multi-domain snapshot persisted in a `.svdb` container.
 struct SvdbSnapshot {
   /// Binary container format version.
   uint32_t format_version = kSvdbFormatVersion;
@@ -206,14 +232,34 @@ struct SvdbSnapshot {
   std::vector<SidecarLink> sidecars;
   /// Logical libraries.
   std::optional<LogicalLibraryCatalog> logical_libraries;
+  /// Optional span-stripped reduced interface summary (`.svbmi`).
+  std::optional<syntax::ReducedInterfaceSummary> interface_summary;
+};
+
+/// Parsed fixed 64-byte `.svdb` container header.
+struct SvdbContainerHeader {
+  /// Container format version (`2u` or `3u`).
+  uint32_t format_version = 0;
+  /// Header flags (`kSvdbFlagBlake3` for v3 BLAKE3 containers).
+  uint32_t flags = 0;
+  /// Number of sections in the section directory.
+  uint32_t section_count = 0;
+  /// 128-bit content integrity digest (`hi == 0` for legacy v2 containers).
+  StableHash128 content_digest{};
+  /// Total container byte length.
+  uint64_t total_bytes = 0;
+  /// Byte offset of the section directory.
+  uint64_t section_table_offset = 0;
 };
 
 /// Lightweight O(sections) container inspection summary without full IR decoding.
 struct SvdbHeaderSummary {
   /// Binary container format version.
   uint32_t format_version = 0;
-  /// 64-bit content integrity digest.
+  /// Low 64 bits of content integrity digest.
   uint64_t content_digest = 0;
+  /// Full 128-bit content integrity digest (`hi == 0` for v2).
+  StableHash128 content_digest_128{};
   /// Total size in bytes.
   uint64_t total_bytes = 0;
   /// Content-addressed hash of the input source tree.
@@ -230,22 +276,90 @@ struct SvdbHeaderSummary {
   size_t trace_count = 0;
 };
 
-/// Serializes `snapshot` into an alignment-friendly, checksummed `.svdb` v2 byte buffer.
+/// Zero-copy read-only `mmap` view over a `.svdb` v2 or v3 container file.
+class MappedSvdbView {
+ public:
+  MappedSvdbView() noexcept = default;
+  MappedSvdbView(const MappedSvdbView&) = delete;
+  MappedSvdbView& operator=(const MappedSvdbView&) = delete;
+  /// Move constructor.
+  MappedSvdbView(MappedSvdbView&&) noexcept = default;
+  /// Move assignment operator.
+  MappedSvdbView& operator=(MappedSvdbView&&) noexcept = default;
+  /// Destructor.
+  ~MappedSvdbView() noexcept = default;
+
+  /// Memory-maps and fully validates a `.svdb` v2/v3 file (header, directory, all section
+  /// checksums, and container content digest).
+  [[nodiscard]] static Result<MappedSvdbView> Open(const std::filesystem::path& path);
+
+  /// Memory-maps and validates only the 64-byte header and section directory bounds/alignment
+  /// without scanning unrelated section payloads (ideal for O(1) `ReadInterfaceSummary()`).
+  [[nodiscard]] static Result<MappedSvdbView> OpenHeaderOnly(const std::filesystem::path& path);
+
+  /// Returns the parsed container header.
+  [[nodiscard]] const SvdbContainerHeader& Header() const noexcept { return header_; }
+
+  /// Returns a zero-copy byte span over the entire mapped container.
+  [[nodiscard]] std::span<const uint8_t> Bytes() const noexcept { return file_.Data(); }
+
+  /// Inspects container metadata summary without decoding full IR sections.
+  [[nodiscard]] Result<SvdbHeaderSummary> InspectSummary() const;
+
+  /// Returns a zero-copy byte span for section `kind`, or `std::nullopt` if absent.
+  [[nodiscard]] std::optional<std::span<const uint8_t>> GetSectionSpan(
+      SectionKind kind) const noexcept;
+
+  /// Verifies and decodes the `kInterfaceSummary` section (`.svbmi`).
+  [[nodiscard]] Result<syntax::ReducedInterfaceSummary> ReadInterfaceSummary() const;
+
+  /// Verifies and decodes the `kPreprocessedUnit` section into `PreprocessOutput`, remapping
+  /// local file IDs into `sm` and optionally populating `out_diagnostics`.
+  [[nodiscard]] Result<syntax::PreprocessOutput> ReadPreprocessedUnit(
+      syntax::SourceManager& sm, std::vector<Diagnostic>* out_diagnostics = nullptr) const;
+
+ private:
+  struct SectionDesc {
+    SectionKind kind = SectionKind::kMetadata;
+    uint32_t flags = 0;
+    uint64_t offset = 0;
+    uint64_t byte_length = 0;
+    uint64_t checksum = 0;
+  };
+
+  [[nodiscard]] static Result<MappedSvdbView> OpenImpl(const std::filesystem::path& path,
+                                                       bool verify_all_sections);
+  [[nodiscard]] const SectionDesc* FindSection(SectionKind kind) const noexcept;
+
+  MappedFile file_;
+  SvdbContainerHeader header_{};
+  std::vector<SectionDesc> sections_;
+  bool all_sections_verified_ = false;
+};
+
+/// Serializes `snapshot` into an alignment-friendly, checksummed `.svdb` v3 byte buffer.
 [[nodiscard]] Result<std::vector<uint8_t>> SerializeSvdb(const SvdbSnapshot& snapshot);
 
-/// Validates and deserializes a `.svdb` v2 byte buffer back into an `SvdbSnapshot`.
+/// Serializes a preprocessed compilation unit (`kPreprocessedUnit`) and its span-stripped
+/// interface summary (`kInterfaceSummary`) into a 16-byte aligned `.svdb` v3 container.
+[[nodiscard]] Result<std::vector<uint8_t>> SerializePreprocessedUnitSvdb(
+    const syntax::PreprocessOutput& pp, const syntax::SourceManager& sm,
+    const syntax::ReducedInterfaceSummary& bmi, std::span<const Diagnostic> diagnostics = {},
+    uint64_t source_tree_hash = 0, std::string_view producer = "svlang-sdk 0.8.0");
+
+/// Validates and deserializes a `.svdb` v2 or v3 byte buffer back into an `SvdbSnapshot`.
 [[nodiscard]] Result<SvdbSnapshot> DeserializeSvdb(std::span<const uint8_t> bytes);
 
 /// Validates header, section table, checksums, and metadata without decoding full IR sections.
 [[nodiscard]] Result<SvdbHeaderSummary> InspectSvdb(std::span<const uint8_t> bytes);
 
-/// Writes a `.svdb` v2 snapshot to `path`.
+/// Writes a `.svdb` v3 snapshot to `path`.
 [[nodiscard]] Status SaveSvdbFile(const SvdbSnapshot& snapshot, const std::filesystem::path& path);
 
-/// Loads and validates a `.svdb` v2 snapshot from `path`.
+/// Loads and validates a `.svdb` v2 or v3 snapshot from `path`.
 [[nodiscard]] Result<SvdbSnapshot> LoadSvdbFile(const std::filesystem::path& path);
 
-/// Inspects a `.svdb` v2 file from `path` without decoding full IR sections.
+/// Inspects a `.svdb` v2 or v3 file from `path` without decoding full IR sections.
 [[nodiscard]] Result<SvdbHeaderSummary> InspectSvdbFile(const std::filesystem::path& path);
 
 /// Formats `summary` as deterministic RFC 8259 JSON.
@@ -275,6 +389,9 @@ void BuildLibraryDependencyGraph(LogicalLibraryCatalog& catalog);
 
 /// Reassembles a merged multi-library `CompilationUnit` (in package-topological order, preserving
 /// per-module `library_name` and `is_cell`) from a loaded `.svdb` `LogicalLibraryCatalog`.
+///
+/// Units carrying a cached `kPreprocessedUnit` payload hydrate directly from binary tokens
+/// without re-preprocessing or re-lexing.
 [[nodiscard]] Result<syntax::CompilationUnit> AssembleCompilationUnitFromCatalog(
     const LogicalLibraryCatalog& catalog, syntax::SourceManager& sources,
     std::span<const std::string> library_order = {}, syntax::FeatureFlags features = {},

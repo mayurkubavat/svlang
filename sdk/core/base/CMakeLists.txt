@@ -5,8 +5,10 @@ add_library(
   src/diagnostic.cpp
   src/diagnostic_render.cpp
   src/error.cpp
+  src/hash.cpp
   src/json.cpp
   src/logic4.cpp
+  src/mmap.cpp
   src/valsem_oracle.cpp
   src/vfs.cpp
   src/waiver.cpp
@@ -28,9 +30,11 @@ target_sources(
            include/sv/base/epoch_arena.hpp
            include/sv/base/error.hpp
            include/sv/base/format.hpp
+           include/sv/base/hash.hpp
            include/sv/base/ids.hpp
            include/sv/base/json.hpp
            include/sv/base/logic4.hpp
+           include/sv/base/mmap.hpp
            include/sv/base/range_span.hpp
            include/sv/base/side_table.hpp
            include/sv/base/valsem_oracle.hpp

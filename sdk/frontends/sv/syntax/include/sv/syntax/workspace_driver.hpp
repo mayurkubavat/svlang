@@ -23,11 +23,13 @@
 #include "sv/base/cancel.hpp"
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
+#include "sv/base/hash.hpp"
 #include "sv/base/vfs.hpp"
 #include "sv/query/filelist.hpp"
 #include "sv/query/host.hpp"
 #include "sv/query/workspace.hpp"
 #include "sv/syntax/ast.hpp"
+#include "sv/syntax/interface_summary.hpp"
 #include "sv/syntax/parser.hpp"
 #include "sv/syntax/preprocessor.hpp"
 
@@ -60,8 +62,13 @@ struct ParsedUnitArtifact {
   std::vector<MacroRef> macro_refs;
   /// Inactive ranges.
   std::vector<InactiveRange> inactive_ranges;
-  /// Interface hash.
+  /// Low 64 bits of the span-stripped 128-bit reduced interface hash.
   uint64_t interface_hash = 0;
+  /// Full 128-bit BLAKE3 span-stripped reduced interface hash.
+  StableHash128 interface_hash_128{};
+  /// Unified span-stripped reduced interface summary (`.svbmi`), heap-allocated to keep
+  /// `ParsedUnitArtifact` compact on worker-thread stacks.
+  std::shared_ptr<const ReducedInterfaceSummary> interface_summary;
 };
 
 /// Incremental SystemVerilog workspace driver managing filelist ingestion,
