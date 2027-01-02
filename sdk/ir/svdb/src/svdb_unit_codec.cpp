@@ -35,7 +35,8 @@ namespace sv::db {
 namespace {
 
 constexpr uint32_t kPreprocessedBlobVersion = 1u;
-constexpr uint32_t kInterfaceSummaryBlobVersion = 1u;
+constexpr uint32_t kInterfaceSummaryBlobVersionV1 = 1u;
+constexpr uint32_t kInterfaceSummaryBlobVersion = 2u;
 constexpr size_t kPreprocessedHeaderBytes = 32u;
 
 constexpr uint16_t kTokFlagAtLineStart = 1u << 0u;
@@ -972,6 +973,24 @@ Result<std::vector<uint8_t>> EncodeInterfaceSummarySection(
   SV_RETURN_IF_ERROR(w.StrVec(bmi.referenced_units));
   SV_RETURN_IF_ERROR(w.StrVec(bmi.included_files));
   w.Bool(bmi.had_errors);
+
+  SV_RETURN_IF_ERROR(CheckU32Count(bmi.module_interface_hashes.size(), "module_interface_hashes"));
+  w.U32(static_cast<uint32_t>(bmi.module_interface_hashes.size()));
+  for (const auto& [name, hash] : bmi.module_interface_hashes) {
+    SV_RETURN_IF_ERROR(w.Str(name));
+    w.U64(hash.lo);
+    w.U64(hash.hi);
+  }
+
+  SV_RETURN_IF_ERROR(
+      CheckU32Count(bmi.package_interface_hashes.size(), "package_interface_hashes"));
+  w.U32(static_cast<uint32_t>(bmi.package_interface_hashes.size()));
+  for (const auto& [name, hash] : bmi.package_interface_hashes) {
+    SV_RETURN_IF_ERROR(w.Str(name));
+    w.U64(hash.lo);
+    w.U64(hash.hi);
+  }
+
   return std::move(w.Data());
 }
 
@@ -979,7 +998,7 @@ Result<syntax::ReducedInterfaceSummary> DecodeInterfaceSummarySection(
     std::span<const uint8_t> sec_bytes) {
   UnitReader r(sec_bytes);
   SV_ASSIGN_OR_RETURN(const uint32_t version, r.U32());
-  if (version != kInterfaceSummaryBlobVersion) {
+  if (version != kInterfaceSummaryBlobVersionV1 && version != kInterfaceSummaryBlobVersion) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo,
                     sv::Format("unsupported .svdb interface_summary blob version {}", version)));
@@ -993,6 +1012,53 @@ Result<syntax::ReducedInterfaceSummary> DecodeInterfaceSummarySection(
   SV_ASSIGN_OR_RETURN(bmi.referenced_units, r.StrVec());
   SV_ASSIGN_OR_RETURN(bmi.included_files, r.StrVec());
   SV_ASSIGN_OR_RETURN(bmi.had_errors, r.Bool());
+
+  if (version >= kInterfaceSummaryBlobVersion) {
+    SV_ASSIGN_OR_RETURN(const uint32_t nmods, r.U32());
+    SV_RETURN_IF_ERROR(r.CheckCount(nmods, 20u, "module_interface_hashes"));
+    bmi.module_interface_hashes.reserve(nmods);
+    std::unordered_set<std::string> seen_mods;
+    seen_mods.reserve(nmods);
+    for (uint32_t i = 0; i < nmods; ++i) {
+      SV_ASSIGN_OR_RETURN(std::string name, r.Str());
+      if (name.empty()) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "empty module key in .svdb interface_summary section"));
+      }
+      if (!seen_mods.insert(name).second) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kIo,
+            sv::Format("duplicate module key '{}' in .svdb interface_summary section", name)));
+      }
+      StableHash128 h{};
+      SV_ASSIGN_OR_RETURN(h.lo, r.U64());
+      SV_ASSIGN_OR_RETURN(h.hi, r.U64());
+      bmi.module_interface_hashes.emplace_back(std::move(name), h);
+    }
+
+    SV_ASSIGN_OR_RETURN(const uint32_t npkgs, r.U32());
+    SV_RETURN_IF_ERROR(r.CheckCount(npkgs, 20u, "package_interface_hashes"));
+    bmi.package_interface_hashes.reserve(npkgs);
+    std::unordered_set<std::string> seen_pkgs;
+    seen_pkgs.reserve(npkgs);
+    for (uint32_t i = 0; i < npkgs; ++i) {
+      SV_ASSIGN_OR_RETURN(std::string name, r.Str());
+      if (name.empty()) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "empty package key in .svdb interface_summary section"));
+      }
+      if (!seen_pkgs.insert(name).second) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kIo,
+            sv::Format("duplicate package key '{}' in .svdb interface_summary section", name)));
+      }
+      StableHash128 h{};
+      SV_ASSIGN_OR_RETURN(h.lo, r.U64());
+      SV_ASSIGN_OR_RETURN(h.hi, r.U64());
+      bmi.package_interface_hashes.emplace_back(std::move(name), h);
+    }
+  }
+
   SV_RETURN_IF_ERROR(r.ExpectEof("interface_summary"));
   return bmi;
 }

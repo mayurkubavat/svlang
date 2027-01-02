@@ -16,6 +16,7 @@
 #include "elab_clocking_bind.hpp"
 #include "sv/base/format.hpp"
 #include "sv/base/range_span.hpp"
+#include "sv/sema/type_guid.hpp"
 
 namespace sv::sema {
 
@@ -160,8 +161,15 @@ std::string FormatClassSpecMangledName(std::string_view base_name,
       mangled += "." + a.param_name + "=";
     }
     if (a.is_type) {
+      const bool is_anon_nominal = a.type_val.type_name.empty() && !a.type_val.type_guid.IsZero() &&
+                                   (a.type_val.kind == BaseTypeKind::kEnum ||
+                                    a.type_val.kind == BaseTypeKind::kStructPacked ||
+                                    a.type_val.kind == BaseTypeKind::kUnionPacked ||
+                                    a.type_val.kind == BaseTypeKind::kUnionTagged);
+      const std::string tlabel =
+          is_anon_nominal ? a.type_val.type_guid.ToHex() : a.type_val.type_name;
       mangled += sv::Format("T{}_{}_{}_{}", static_cast<int>(a.type_val.kind), a.type_val.width,
-                            a.type_val.is_signed ? "s" : "u", a.type_val.type_name);
+                            a.type_val.is_signed ? "s" : "u", tlabel);
     } else if (a.is_string) {
       mangled += sv::Format("S\"{}\"", a.string_val);
     } else if (a.is_aggregate && a.aggregate_val != nullptr) {
@@ -2007,11 +2015,13 @@ class SpecDiscoverer {
 
     const std::string mangled = FormatClassSpecMangledName(base_name, resolved_args);
     if (!specs_.contains(mangled)) {
-      specs_.emplace(mangled, ClassSpecialization{
-                                  .mangled_name = mangled,
-                                  .base_class_name = base_name,
-                                  .args = std::move(resolved_args),
-                              });
+      ClassSpecialization spec{
+          .mangled_name = mangled,
+          .base_class_name = base_name,
+          .args = std::move(resolved_args),
+      };
+      spec.class_guid = ComputeClassGUID(spec);
+      specs_.emplace(mangled, std::move(spec));
       Enqueue(mangled);
     }
     return mangled;

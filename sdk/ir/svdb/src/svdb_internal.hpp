@@ -7,16 +7,23 @@
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
 #include "sv/db/svdb.hpp"
+#include "sv/sema/sema_partition.hpp"
 #include "sv/syntax/interface_summary.hpp"
 #include "sv/syntax/preprocessor.hpp"
 #include "sv/syntax/source.hpp"
 
 namespace sv::db::detail {
+
+struct SectionPayload {
+  SectionKind kind = SectionKind::kMetadata;
+  std::vector<uint8_t> bytes;
+};
 
 inline constexpr uint64_t kFnvOffsetBasis = 0xcbf29ce484222325ULL;
 inline constexpr uint64_t kFnvPrime = 0x100000001b3ULL;
@@ -59,6 +66,16 @@ class Fnv1a64Hasher {
 
 [[nodiscard]] Result<std::vector<uint8_t>> ReadFileBytes(const std::filesystem::path& path);
 
+[[nodiscard]] Status AtomicWriteFile(const std::filesystem::path& dest_path,
+                                     std::span<const uint8_t> bytes,
+                                     bool treat_valid_race_as_hit = true);
+
+[[nodiscard]] Result<std::vector<uint8_t>> AssembleV3Container(
+    const std::vector<SectionPayload>& sections);
+
+[[nodiscard]] Result<std::vector<uint8_t>> ExtractValidatedSectionPayload(
+    std::span<const uint8_t> bytes, SectionKind kind);
+
 [[nodiscard]] uint64_t ComputeSectionChecksum(std::span<const uint8_t> data,
                                               uint32_t header_flags) noexcept;
 
@@ -74,6 +91,12 @@ class Fnv1a64Hasher {
     const syntax::ReducedInterfaceSummary& bmi);
 
 [[nodiscard]] Result<syntax::ReducedInterfaceSummary> DecodeInterfaceSummarySection(
+    std::span<const uint8_t> sec_bytes);
+
+[[nodiscard]] Result<std::vector<uint8_t>> EncodeSemaPartitionSection(
+    const sema::PersistedSemaPartition& partition);
+
+[[nodiscard]] Result<sema::PersistedSemaPartition> DecodeSemaPartitionSection(
     std::span<const uint8_t> sec_bytes);
 
 }  // namespace sv::db::detail

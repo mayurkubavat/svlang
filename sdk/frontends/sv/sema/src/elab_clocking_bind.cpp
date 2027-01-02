@@ -18,6 +18,7 @@
 
 #include "sv/base/format.hpp"
 #include "sv/base/range_span.hpp"
+#include "sv/sema/type_guid.hpp"
 
 namespace sv::sema::detail {
 
@@ -82,6 +83,9 @@ void CollectInstanceBinds(const ElaboratedInstance& inst, std::vector<PendingBin
     }
   } else {
     for (const BindDecl* bd : inst.Binds()) {
+      if (bd == nullptr) {
+        continue;
+      }
       out.push_back(PendingBind{.enclosing_path = inst.full_path,
                                 .gen_prefix = {},
                                 .resolved_target = bd->target_scope,
@@ -543,9 +547,11 @@ class VifSpecScanner {
 
     const std::string mangled = FormatClassSpecMangledName(base_cls, resolved);
     if (!specs_.contains(mangled)) {
-      specs_.emplace(mangled, ClassSpecialization{.mangled_name = mangled,
-                                                  .base_class_name = std::string(base_cls),
-                                                  .args = std::move(resolved)});
+      ClassSpecialization spec{.mangled_name = mangled,
+                               .base_class_name = std::string(base_cls),
+                               .args = std::move(resolved)};
+      spec.class_guid = ComputeClassGUID(spec);
+      specs_.emplace(mangled, std::move(spec));
     }
   }
 
@@ -913,6 +919,9 @@ Status ApplyBindDirectives(ElaboratedDesign& design,
 
   BindChildIndexCache child_index_cache;
   for (const PendingBind& pb : all_binds) {
+    if (pb.decl == nullptr) {
+      continue;
+    }
     const BindDecl& bd = *pb.decl;
     const auto mit = modules.find(bd.inst.module_type);
     if (mit == modules.end()) {

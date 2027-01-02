@@ -3,6 +3,8 @@ add_library(
   src/elab.cpp
   src/elab_body_cache.cpp
   src/elab_partition_cache.cpp
+  src/sema_partition.cpp
+  src/type_guid.cpp
   src/elab_const_value.cpp
   src/elab_eval.cpp
   src/elab_eval_ops.cpp
@@ -33,6 +35,8 @@ target_sources(
          FILES
            include/sv/sema/elab.hpp
            include/sv/sema/elab_const_value.hpp
+           include/sv/sema/sema_partition.hpp
+           include/sv/sema/type_guid.hpp
            include/sv/sema/sdf_annotator.hpp
            include/sv/sema/type_format.hpp
            include/sv/sema/design_index.hpp

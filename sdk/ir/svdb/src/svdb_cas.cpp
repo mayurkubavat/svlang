@@ -21,6 +21,7 @@
 #include "sv/base/hash.hpp"
 #include "sv/db/svdb.hpp"
 #include "sv/db/unit_cas.hpp"
+#include "svdb_internal.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -79,6 +80,61 @@ constexpr std::string_view kUnitCasKeyDomain = "sv.cas.unit.v1";
 std::atomic<uint64_t> g_tmp_counter{0u};
 
 }  // namespace
+
+namespace detail {
+
+Status AtomicWriteFile(const std::filesystem::path& dest_path, std::span<const uint8_t> bytes,
+                       bool treat_valid_race_as_hit) {
+  std::error_code ec;
+  std::filesystem::create_directories(dest_path.parent_path(), ec);
+  if (ec) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, sv::Format("failed to create CAS directory '{}': {}",
+                                               dest_path.parent_path().string(), ec.message())));
+  }
+
+  const uint64_t seq = g_tmp_counter.fetch_add(1u, std::memory_order_relaxed);
+  const uint64_t nonce = SplitMix64(ProcessEntropySeed() ^ seq);
+  const std::filesystem::path tmp_path =
+      dest_path.parent_path() / sv::Format("{}.tmp.{}.{}.{}", dest_path.filename().string(),
+                                           CurrentProcessId(), FormatHex64(nonce), seq);
+
+  {
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kIo, sv::Format("failed to open CAS temp file '{}'", tmp_path.string())));
+    }
+    if (!bytes.empty()) {
+      ofs.write(reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+    }
+    ofs.flush();
+    ofs.close();
+    if (!ofs.good()) {
+      std::error_code rm_ec;
+      std::filesystem::remove(tmp_path, rm_ec);
+      return std::unexpected(Error::Make(
+          ErrorCode::kIo, sv::Format("I/O error writing CAS temp file '{}'", tmp_path.string())));
+    }
+  }
+
+  std::filesystem::rename(tmp_path, dest_path, ec);
+  if (ec) {
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_path, rm_ec);
+    if (treat_valid_race_as_hit && MappedSvdbView::Open(dest_path).has_value()) {
+      return OkStatus();
+    }
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo,
+        sv::Format("failed to publish CAS entry '{}': {}", dest_path.string(), ec.message())));
+  }
+
+  return OkStatus();
+}
+
+}  // namespace detail
 
 Digest256 ComputeUnitCasKey(const UnitCasKeyInput& in) {
   Blake3Hasher h = Blake3Hasher::WithDomain(kUnitCasKeyDomain);
@@ -147,9 +203,9 @@ Status UnitCasStore::Put(const Digest256& key, const syntax::PreprocessOutput& p
                          const syntax::SourceManager& sm,
                          const syntax::ReducedInterfaceSummary& bmi,
                          std::span<const Diagnostic> diagnostics) const {
-  const std::filesystem::path final_path = EntryPath(key);
+  const std::filesystem::path dest_path = EntryPath(key);
   // Short-circuit only if an existing entry is fully valid; corrupt entries are healed below.
-  if (Contains(key) && MappedSvdbView::Open(final_path).has_value()) {
+  if (Contains(key) && MappedSvdbView::Open(dest_path).has_value()) {
     return OkStatus();
   }
 
@@ -157,54 +213,7 @@ Status UnitCasStore::Put(const Digest256& key, const syntax::PreprocessOutput& p
       const std::vector<uint8_t> bytes,
       SerializePreprocessedUnitSvdb(pp, sm, bmi, diagnostics, key.Truncate128().lo));
 
-  std::error_code ec;
-  std::filesystem::create_directories(final_path.parent_path(), ec);
-  if (ec) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, sv::Format("failed to create CAS directory '{}': {}",
-                                               final_path.parent_path().string(), ec.message())));
-  }
-
-  const uint64_t seq = g_tmp_counter.fetch_add(1u, std::memory_order_relaxed);
-  const uint64_t nonce = SplitMix64(ProcessEntropySeed() ^ seq);
-  const std::filesystem::path tmp_path =
-      final_path.parent_path() / sv::Format("{}.tmp.{}.{}.{}", final_path.filename().string(),
-                                            CurrentProcessId(), FormatHex64(nonce), seq);
-
-  {
-    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-      return std::unexpected(Error::Make(
-          ErrorCode::kIo, sv::Format("failed to open CAS temp file '{}'", tmp_path.string())));
-    }
-    if (!bytes.empty()) {
-      ofs.write(reinterpret_cast<const char*>(bytes.data()),
-                static_cast<std::streamsize>(bytes.size()));
-    }
-    ofs.flush();
-    ofs.close();
-    if (!ofs.good()) {
-      std::error_code rm_ec;
-      std::filesystem::remove(tmp_path, rm_ec);
-      return std::unexpected(Error::Make(
-          ErrorCode::kIo, sv::Format("I/O error writing CAS temp file '{}'", tmp_path.string())));
-    }
-  }
-
-  std::filesystem::rename(tmp_path, final_path, ec);
-  if (ec) {
-    std::error_code rm_ec;
-    std::filesystem::remove(tmp_path, rm_ec);
-    // Treat concurrent immutable CAS publish race as benign hit when target is valid.
-    if (MappedSvdbView::Open(final_path).has_value()) {
-      return OkStatus();
-    }
-    return std::unexpected(Error::Make(
-        ErrorCode::kIo,
-        sv::Format("failed to publish CAS entry '{}': {}", final_path.string(), ec.message())));
-  }
-
-  return OkStatus();
+  return detail::AtomicWriteFile(dest_path, bytes, /*treat_valid_race_as_hit=*/true);
 }
 
 Result<std::optional<MappedSvdbView>> UnitCasStore::GetMapped(const Digest256& key) const {

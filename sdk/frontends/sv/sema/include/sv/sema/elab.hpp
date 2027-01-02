@@ -36,6 +36,7 @@
 
 #include "sv/base/diagnostic.hpp"
 #include "sv/base/error.hpp"
+#include "sv/base/hash.hpp"
 #include "sv/base/logic4.hpp"
 #include "sv/sema/elab_const_value.hpp"
 #include "sv/syntax/ast.hpp"
@@ -174,6 +175,8 @@ struct ResolvedType {
   /// Resolved unpacked dimensions attached to a `typedef` of an unpacked array
   /// (e.g., `typedef logic [7:0] mem_t [0:3];`).
   std::vector<ResolvedUnpackedDim> unpacked_dims;
+  /// Canonical 128-bit BLAKE3 type identity GUID (IEEE 1800-2023 §6.22.1).
+  StableHash128 type_guid{};
 };
 
 /// Lexical scope bindings captured for items elaborated inside a `generate` block
@@ -225,6 +228,8 @@ struct ClassSpecialization {
   std::string base_class_name;
   /// Argument list.
   std::vector<ClassSpecArg> args;
+  /// Canonical 128-bit BLAKE3 class specialization GUID.
+  StableHash128 class_guid{};
 };
 
 /// Concrete variable or net declared inside an elaborated scope.
@@ -615,6 +620,8 @@ class InstanceBodyCache {
 };
 
 struct ElaboratedInstance;
+struct PersistedSemaPartition;
+class ISemaPartitionStore;
 
 /// Cached elaborated sub-hierarchy partition entry with structural dependency fingerprint
 /// and optional AST lifetime owner so unchanged RTL sub-hierarchies can be reused soundly
@@ -626,26 +633,55 @@ struct CachedPartitionEntry {
   std::string module_name;
   /// Library name.
   std::string library_name = "work";
-  /// Partition fingerprint.
+  /// Partition fingerprint (low 64 bits of subtree digest for legacy callers).
   uint64_t partition_fingerprint = 0;
+  /// Content-addressed 256-bit BLAKE3 body-level partition key (stable across child body edits).
+  Digest256 partition_key{};
+  /// 128-bit BLAKE3 digest of this module's own AST and compilation-unit scope.
+  StableHash128 own_body_hash{};
+  /// 128-bit BLAKE3 digest of resolved parameter/type/array/aggregate overrides and timescale.
+  StableHash128 param_env_hash{};
+  /// 128-bit BLAKE3 digest of `.svbmi` interface hashes for reachable child modules and packages.
+  StableHash128 dep_interface_hash{};
+  /// 128-bit BLAKE3 digest covering this module and all descendant module bodies.
+  StableHash128 subtree_hash{};
+  /// True when elaborating this body consulted hierarchical type/signal lookup (`$bits(u.x)`).
+  bool used_hier_lookup = false;
+  /// True when this body contains `defparam` overrides.
+  bool has_defparams = false;
+  /// Cached canonical module body for `.svbmi` body-level early-cutoff reuse.
+  std::shared_ptr<const CanonicalInstanceBody> canonical_body;
   /// Subtree.
   std::shared_ptr<const ElaboratedInstance> subtree;
+  /// Optional AST-pointer-free persisted snapshot for cross-process serialization and rebinding.
+  std::shared_ptr<const PersistedSemaPartition> persisted;
   /// Ast owner.
   std::shared_ptr<const void> ast_owner;
   /// Generation.
   uint64_t generation = 0;
 };
 
-/// Persistent cross-run partitioned incremental elaboration cache.
+/// Persistent cross-run two-level partitioned incremental elaboration cache.
 ///
-/// Caches elaborated sub-hierarchies (e.g., unchanged RTL sub-trees across testbench edits)
-/// keyed by `full_path` and validated by a deep structural dependency fingerprint covering
-/// module/descendant ASTs, referenced packages, parameter/type overrides, `defparam`s,
-/// connected interface boundaries, and `bind`/`config` rules.
+/// Supports two levels of reuse backed by an optional out-of-crate `ISemaPartitionStore`:
+///   1. Full subtree reuse when `subtree_hash` matches (O(1) subtree reuse).
+///   2. Body-level `.svbmi` early-cutoff reuse when `partition_key` matches and the body
+///      did not depend on child internals, skipping `ElaborateCanonicalBody` and recursing
+///      only into changed children.
 class PartitionedElabCache {
  public:
+  /// Attaches an optional persistent backing store (non-owning).
+  void SetBackingStore(ISemaPartitionStore* store) noexcept { backing_store_ = store; }
+
+  /// Returns the currently attached backing store, or `nullptr` if memory-only.
+  [[nodiscard]] ISemaPartitionStore* BackingStore() const noexcept { return backing_store_; }
+
   /// Pure read-only lookup for an entry at `full_path`.
   [[nodiscard]] const CachedPartitionEntry* Find(std::string_view full_path) const noexcept;
+
+  /// Pure read-only lookup for an entry by its 256-bit `partition_key`.
+  [[nodiscard]] const CachedPartitionEntry* FindByKey(
+      const Digest256& partition_key) const noexcept;
 
   /// Looks up a partition matching `(full_path, module_name, library_name, fingerprint)` and
   /// updates `Hits()` / `Misses()` / `Invalidations()` telemetry.
@@ -653,7 +689,8 @@ class PartitionedElabCache {
       std::string_view full_path, std::string_view module_name, std::string_view library_name,
       uint64_t fingerprint, const ModuleDecl* current_decl, bool& out_was_invalidation) noexcept;
 
-  /// Inserts or replaces the cached elaborated sub-hierarchy for `entry.full_path`.
+  /// Inserts or replaces the cached elaborated sub-hierarchy for `entry.full_path` (and indexes
+  /// by `entry.partition_key` when non-zero).
   void Store(CachedPartitionEntry entry);
 
   /// Explicitly invalidates `full_path` and any cached descendants under `full_path.*`.
@@ -662,10 +699,34 @@ class PartitionedElabCache {
   /// Clears all cached partitions and resets telemetry counters.
   void Clear() noexcept;
 
+  /// Returns all entries indexed by `full_path`.
+  [[nodiscard]] const std::unordered_map<std::string, CachedPartitionEntry>& Entries()
+      const noexcept {
+    return entries_;
+  }
+
+  /// Records a full subtree cache hit.
+  void RecordSubtreeHit() noexcept { ++hits_; }
+  /// Records a body-level `.svbmi` early-cutoff cache hit.
+  void RecordBodyHit() noexcept { ++body_hits_; }
+  /// Records a backing-store disk hydration hit.
+  void RecordDiskHit() noexcept { ++disk_hits_; }
+  /// Records a partition cache miss (and optional invalidation).
+  void RecordMiss(bool was_invalidation) noexcept {
+    ++misses_;
+    if (was_invalidation) {
+      ++invalidations_;
+    }
+  }
+
   /// Size.
   [[nodiscard]] size_t Size() const noexcept { return entries_.size(); }
-  /// Hits.
+  /// Full subtree cache hits.
   [[nodiscard]] size_t Hits() const noexcept { return hits_; }
+  /// Body-level `.svbmi` early-cutoff cache hits.
+  [[nodiscard]] size_t BodyHits() const noexcept { return body_hits_; }
+  /// Disk backing-store hydration hits.
+  [[nodiscard]] size_t DiskHits() const noexcept { return disk_hits_; }
   /// Misses.
   [[nodiscard]] size_t Misses() const noexcept { return misses_; }
   /// Invalidations.
@@ -673,13 +734,19 @@ class PartitionedElabCache {
   /// Reset stats.
   void ResetStats() noexcept {
     hits_ = 0;
+    body_hits_ = 0;
+    disk_hits_ = 0;
     misses_ = 0;
     invalidations_ = 0;
   }
 
  private:
+  ISemaPartitionStore* backing_store_ = nullptr;
   std::unordered_map<std::string, CachedPartitionEntry> entries_;
+  std::unordered_map<Digest256, std::string> key_to_path_;
   size_t hits_ = 0;
+  size_t body_hits_ = 0;
+  size_t disk_hits_ = 0;
   size_t misses_ = 0;
   size_t invalidations_ = 0;
   uint64_t next_generation_ = 1;
@@ -992,7 +1059,15 @@ struct ElaborateOptions {
   const SourceManager* sources = nullptr;  ///< Optional source table for span/macro enrichment.
   DiagnosticBag* diagnostics = nullptr;    ///< Optional multi-diagnostic collector.
   PartitionedElabCache* partition_cache =
-      nullptr;                            ///< Optional persistent cross-run sub-hierarchy cache.
+      nullptr;  ///< Optional persistent cross-run sub-hierarchy cache.
+  ISemaPartitionStore* backing_store =
+      nullptr;  ///< Optional persistent disk/CAS backing store for semantic partitions.
+  bool thin_elab =
+      false;  ///< Skip AST pointer rebinding on cached partitions and allow external `.svbmi` deps.
+  /// Optional map of external module/interface `.svbmi` hashes (`module_name -> StableHash128`).
+  const std::unordered_map<std::string, StableHash128>* external_module_bmi_hashes = nullptr;
+  /// Optional map of external package `.svbmi` hashes (`package_name -> StableHash128`).
+  const std::unordered_map<std::string, StableHash128>* external_package_bmi_hashes = nullptr;
   std::shared_ptr<const void> ast_owner;  ///< Optional lifetime pin for `unit` AST when caching.
 };
 
@@ -1052,6 +1127,10 @@ struct ElaboratedDesign {
 
   /// Partitioned incremental elaboration cache telemetry & retained AST lifetime handles.
   size_t partition_cache_hits = 0;
+  /// Body-level `.svbmi` early-cutoff partition cache hits.
+  size_t partition_body_hits = 0;
+  /// Persistent backing-store disk hydration hits.
+  size_t partition_disk_hits = 0;
   /// Partition cache misses.
   size_t partition_cache_misses = 0;
   /// Partition cache invalidations.

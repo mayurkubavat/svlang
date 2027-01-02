@@ -35,6 +35,7 @@
 #include "sv/ir_power/upf.hpp"
 #include "sv/ir_rtl/netlist.hpp"
 #include "sv/sema/elab.hpp"
+#include "sv/sema/sema_partition.hpp"
 #include "sv/spine/design_graph.hpp"
 #include "sv/syntax/interface_summary.hpp"
 #include "sv/syntax/parser.hpp"
@@ -82,6 +83,8 @@ enum class SectionKind : uint8_t {
   kLogicalLibraries = 8,
   kPreprocessedUnit = 9,
   kInterfaceSummary = 10,
+  /// Persisted elaborated semantic partition (`PersistedSemaPartition`).
+  kSemaPartition = 11,
 };
 
 /// Returns the canonical lowercase string name for a `SectionKind`.
@@ -107,6 +110,8 @@ enum class SectionKind : uint8_t {
       return "preprocessed_unit";
     case SectionKind::kInterfaceSummary:
       return "interface_summary";
+    case SectionKind::kSemaPartition:
+      return "sema_partition";
   }
   return "unknown";
 }
@@ -317,6 +322,9 @@ class MappedSvdbView {
   /// local file IDs into `sm` and optionally populating `out_diagnostics`.
   [[nodiscard]] Result<syntax::PreprocessOutput> ReadPreprocessedUnit(
       syntax::SourceManager& sm, std::vector<Diagnostic>* out_diagnostics = nullptr) const;
+
+  /// Verifies and decodes the `kSemaPartition` section into a `PersistedSemaPartition`.
+  [[nodiscard]] Result<sema::PersistedSemaPartition> ReadSemaPartition() const;
 
  private:
   struct SectionDesc {

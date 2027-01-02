@@ -203,6 +203,9 @@ void HashResolvedType(uint64_t& seed, const ResolvedType& rt) noexcept {
 }
 
 [[nodiscard]] bool ResolvedTypeKeyEqual(const ResolvedType& a, const ResolvedType& b) noexcept {
+  if (!a.type_guid.IsZero() && !b.type_guid.IsZero() && a.type_guid != b.type_guid) {
+    return false;
+  }
   if (a.kind != b.kind || a.net_kind != b.net_kind || a.drive_strength != b.drive_strength ||
       a.charge_strength != b.charge_strength || a.width != b.width || a.msb != b.msb ||
       a.lsb != b.lsb || a.is_signed != b.is_signed || a.is_packed != b.is_packed ||

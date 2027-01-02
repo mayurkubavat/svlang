@@ -21,6 +21,7 @@
 
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "sv/base/hash.hpp"
@@ -42,12 +43,26 @@ struct ReducedInterfaceSummary {
   std::vector<std::string> referenced_units;
   /// Sorted, deduplicated canonical included file paths.
   std::vector<std::string> included_files;
+  /// Sorted `(module_name, interface_hash)` pairs for each design unit defined in this unit.
+  std::vector<std::pair<std::string, StableHash128>> module_interface_hashes;
+  /// Sorted `(package_name, interface_hash)` pairs for each package defined in this unit.
+  std::vector<std::pair<std::string, StableHash128>> package_interface_hashes;
   /// Whether preprocessing or parsing encountered errors.
   bool had_errors = false;
 
   /// Equality comparison operator.
   bool operator==(const ReducedInterfaceSummary&) const noexcept = default;
 };
+
+/// Computes the span-stripped 128-bit BLAKE3 `.svbmi` interface hash for a single module,
+/// interface, program, checker, or UDP declaration (including `defparam`/`bind` and
+/// interface `generate` surface declarations while excluding internal RTL bodies).
+[[nodiscard]] StableHash128 ComputeModuleInterfaceHash(const ModuleDecl& mod) noexcept;
+
+/// Computes the span-stripped 128-bit BLAKE3 `.svbmi` interface hash for a single package
+/// declaration (including non-task constant-callable function bodies while excluding `task`
+/// and class method bodies for semantic early cutoff).
+[[nodiscard]] StableHash128 ComputePackageInterfaceHash(const PackageDecl& pkg) noexcept;
 
 /// Extracts the canonical span-stripped `ReducedInterfaceSummary` from `unit`.
 [[nodiscard]] ReducedInterfaceSummary ExtractReducedInterfaceSummary(

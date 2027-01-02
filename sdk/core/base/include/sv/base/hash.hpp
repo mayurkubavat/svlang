@@ -158,8 +158,10 @@ class Blake3Hasher {
 
 namespace std {
 
+/// Standard hash specialization for `sv::StableHash128`.
 template <>
 struct hash<sv::StableHash128> {
+  /// Returns a 64-bit hash combining both halves of `h`.
   [[nodiscard]] size_t operator()(const sv::StableHash128& h) const noexcept {
     // Mix both 64-bit halves cleanly for hash containers.
     const uint64_t mixed = h.lo ^ (h.hi * 0x9e3779b97f4a7c15ULL);
@@ -167,8 +169,10 @@ struct hash<sv::StableHash128> {
   }
 };
 
+/// Standard hash specialization for `sv::Digest256`.
 template <>
 struct hash<sv::Digest256> {
+  /// Returns a 64-bit hash derived from `d`.
   [[nodiscard]] size_t operator()(const sv::Digest256& d) const noexcept {
     return hash<sv::StableHash128>{}(d.Truncate128());
   }

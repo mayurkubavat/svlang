@@ -21,6 +21,11 @@
 #include <variant>
 #include <vector>
 
+#include "sv/base/hash.hpp"
+#include "sv/sema/sema_partition.hpp"
+#include "sv/sema/type_guid.hpp"
+#include "sv/syntax/interface_summary.hpp"
+
 namespace sv::sema {
 
 namespace {
@@ -953,6 +958,18 @@ const CachedPartitionEntry* PartitionedElabCache::Find(std::string_view full_pat
   return &it->second;
 }
 
+const CachedPartitionEntry* PartitionedElabCache::FindByKey(
+    const Digest256& partition_key) const noexcept {
+  if (partition_key.IsZero()) {
+    return nullptr;
+  }
+  const auto kit = key_to_path_.find(partition_key);
+  if (kit == key_to_path_.end()) {
+    return nullptr;
+  }
+  return Find(kit->second);
+}
+
 const CachedPartitionEntry* PartitionedElabCache::Lookup(
     std::string_view full_path, std::string_view module_name, std::string_view library_name,
     uint64_t fingerprint, const ModuleDecl* current_decl, bool& out_was_invalidation) noexcept {
@@ -966,7 +983,8 @@ const CachedPartitionEntry* PartitionedElabCache::Lookup(
   const bool meta_match = (entry.module_name == module_name && entry.library_name == library_name &&
                            entry.partition_fingerprint == fingerprint);
   const bool ptr_safe = (entry.subtree != nullptr) &&
-                        (entry.ast_owner != nullptr || entry.subtree->decl == current_decl);
+                        ((entry.subtree->decl != nullptr && entry.ast_owner != nullptr) ||
+                         (current_decl != nullptr && entry.subtree->decl == current_decl));
   if (meta_match && ptr_safe) {
     ++hits_;
     return &entry;
@@ -979,8 +997,16 @@ const CachedPartitionEntry* PartitionedElabCache::Lookup(
 
 void PartitionedElabCache::Store(CachedPartitionEntry entry) {
   entry.generation = next_generation_++;
-  std::string key = entry.full_path;
-  entries_.insert_or_assign(std::move(key), std::move(entry));
+  std::string path_key = entry.full_path;
+  if (const auto existing = entries_.find(path_key);
+      existing != entries_.end() && !existing->second.partition_key.IsZero()) {
+    key_to_path_.erase(existing->second.partition_key);
+  }
+  const Digest256 pkey = entry.partition_key;
+  entries_.insert_or_assign(path_key, std::move(entry));
+  if (!pkey.IsZero()) {
+    key_to_path_.insert_or_assign(pkey, std::move(path_key));
+  }
 }
 
 size_t PartitionedElabCache::InvalidateSubtree(std::string_view full_path) {
@@ -988,6 +1014,9 @@ size_t PartitionedElabCache::InvalidateSubtree(std::string_view full_path) {
   size_t removed = 0u;
   for (auto it = entries_.begin(); it != entries_.end();) {
     if (it->first == full_path || it->first.starts_with(prefix)) {
+      if (!it->second.partition_key.IsZero()) {
+        key_to_path_.erase(it->second.partition_key);
+      }
       it = entries_.erase(it);
       ++removed;
     } else {
@@ -1000,7 +1029,10 @@ size_t PartitionedElabCache::InvalidateSubtree(std::string_view full_path) {
 
 void PartitionedElabCache::Clear() noexcept {
   entries_.clear();
+  key_to_path_.clear();
   hits_ = 0;
+  body_hits_ = 0;
+  disk_hits_ = 0;
   misses_ = 0;
   invalidations_ = 0;
 }
@@ -1094,15 +1126,49 @@ uint64_t ComputeInterfaceBoundaryHash(
   return seed;
 }
 
-uint64_t ComputePartitionFingerprint(const PartitionFingerprintContext& ctx) {
-  uint64_t seed = kHashBasis;
-  MixU64(seed, 0x50A71710ULL);
-  MixStr(seed, ctx.full_path);
-  MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(ctx.unit.timescale.unit_exp)));
-  MixU64(seed, static_cast<uint64_t>(static_cast<uint32_t>(ctx.unit.timescale.precision_exp)));
-  MixU64(seed, ctx.boundary_interface_hash);
+PartitionDigests ComputePartitionDigests(const PartitionFingerprintContext& ctx) {
+  constexpr std::string_view kOwnBodyDomain = "sv.sema.own_body.v1";
+  constexpr std::string_view kParamEnvDomain = "sv.sema.param_env.v1";
+  constexpr std::string_view kDepIfaceDomain = "sv.sema.dep_interface.v1";
+  constexpr std::string_view kPartitionKeyDomain = "sv.sema.partition_key.v1";
+  constexpr std::string_view kSubtreeDomain = "sv.sema.subtree.v1";
 
-  // 1. Hash the root module AST and transitively all referenced child modules/interfaces.
+  auto hash_logic4_b3 = [](Blake3Hasher& h, const Logic4& lv) noexcept {
+    h.UpdateU32(lv.Width());
+    h.UpdateU8(lv.IsSigned() ? 1u : 0u);
+    const auto vw = lv.ValWords();
+    const auto xw = lv.XzWords();
+    h.UpdateU64(static_cast<uint64_t>(vw.size()));
+    for (const uint32_t w : vw) {
+      h.UpdateU32(w);
+    }
+    h.UpdateU64(static_cast<uint64_t>(xw.size()));
+    for (const uint32_t w : xw) {
+      h.UpdateU32(w);
+    }
+  };
+
+  auto hash_const_b3 = [&](Blake3Hasher& h, const ConstValue& cv) noexcept {
+    h.UpdateU8(static_cast<uint8_t>(cv.index()));
+    std::visit(
+        [&]<typename T>(const T& val) {
+          if constexpr (std::is_same_v<T, Logic4>) {
+            hash_logic4_b3(h, val);
+          } else if constexpr (std::is_same_v<T, std::string>) {
+            h.UpdateLengthPrefixed(val);
+          } else if constexpr (std::is_same_v<T, double>) {
+            h.UpdateU64(std::bit_cast<uint64_t>(val));
+          } else {
+            h.UpdateU32(0x554e4244u);
+          }
+        },
+        cv);
+  };
+
+  PartitionDigests out;
+
+  // 1. Hash the root module's OWN AST (`own_body_hash`) and discover directly referenced
+  //    child modules and packages without hashing child bodies into `own_body_hash`.
   std::unordered_set<std::string> referenced_modules;
   std::unordered_set<std::string> referenced_packages;
   std::unordered_set<const ModuleDecl*> visited_mods;
@@ -1112,13 +1178,183 @@ uint64_t ComputePartitionFingerprint(const PartitionFingerprintContext& ctx) {
   root_hasher.referenced_packages = &referenced_packages;
   root_hasher.HashModuleDecl(ctx.mod);
   visited_mods.insert(&ctx.mod);
-  MixU64(seed, root_hasher.seed);
+
+  // Also hash `$unit` declarations and this module's `-sfcu` isolated `$unit` into
+  // `own_body_hash` (excluding unrelated bind directives).
+  AstHasher unit_hasher;
+  unit_hasher.referenced_packages = &referenced_packages;
+  for (const ModuleItem& item : ctx.unit.unit_items) {
+    if (const auto* bd = std::get_if<BindDecl>(&item.node); bd != nullptr) {
+      const bool targets_root =
+          (bd->target_scope == ctx.mod.name || bd->target_scope == ctx.full_path ||
+           bd->target_scope.starts_with(std::string(ctx.full_path) + ".") ||
+           referenced_modules.contains(bd->target_scope));
+      if (!targets_root) {
+        continue;
+      }
+    }
+    unit_hasher.HashModuleItem(item);
+  }
+  if (ctx.mod.compilation_unit_id != 0u &&
+      ctx.mod.compilation_unit_id <= ctx.unit.isolated_unit_items.size()) {
+    MixU64(unit_hasher.seed, ctx.mod.compilation_unit_id);
+    for (const ModuleItem& item : ctx.unit.isolated_unit_items[ctx.mod.compilation_unit_id - 1u]) {
+      unit_hasher.HashModuleItem(item);
+    }
+  }
+
+  {
+    Blake3Hasher h_own = Blake3Hasher::WithDomain(kOwnBodyDomain);
+    h_own.UpdateU64(root_hasher.seed);
+    h_own.UpdateU64(unit_hasher.seed);
+    if (ctx.active_config != nullptr) {
+      h_own.UpdateU8(1u);
+      h_own.UpdateLengthPrefixed(ctx.active_config->name);
+      h_own.UpdateU64(static_cast<uint64_t>(ctx.active_config->design_cells.size()));
+      for (const auto& [dlib, dcell] : ctx.active_config->design_cells) {
+        h_own.UpdateLengthPrefixed(dlib);
+        h_own.UpdateLengthPrefixed(dcell);
+      }
+      h_own.UpdateU64(static_cast<uint64_t>(ctx.active_config->rules.size()));
+      for (const ConfigRuleDecl& r : ctx.active_config->rules) {
+        h_own.UpdateU8(static_cast<uint8_t>(r.kind));
+        h_own.UpdateLengthPrefixed(r.target);
+        h_own.UpdateLengthPrefixed(r.use_lib);
+        h_own.UpdateLengthPrefixed(r.use_cell);
+        h_own.UpdateU64(static_cast<uint64_t>(r.liblist.size()));
+        for (const std::string& l : r.liblist) {
+          h_own.UpdateLengthPrefixed(l);
+        }
+      }
+    } else {
+      h_own.UpdateU8(0u);
+    }
+    out.own_body_hash = h_own.Finalize128();
+  }
+
+  // 2. Hash `param_env_hash`: timescale, interface boundary, resolved parameter/type/array/
+  //    aggregate overrides, exact-target `defparam`s for `full_path`, and `liblist_stack`.
+  {
+    Blake3Hasher h_env = Blake3Hasher::WithDomain(kParamEnvDomain);
+    h_env.UpdateU32(static_cast<uint32_t>(ctx.unit.timescale.unit_exp));
+    h_env.UpdateU32(static_cast<uint32_t>(ctx.unit.timescale.precision_exp));
+    h_env.UpdateU64(ctx.boundary_interface_hash);
+
+    std::vector<std::pair<std::string, ConstValue>> sorted_ov(ctx.overrides.begin(),
+                                                              ctx.overrides.end());
+    std::ranges::sort(sorted_ov, [](const auto& a, const auto& b) { return a.first < b.first; });
+    h_env.UpdateU64(static_cast<uint64_t>(sorted_ov.size()));
+    for (const auto& [k, v] : sorted_ov) {
+      h_env.UpdateLengthPrefixed(k);
+      hash_const_b3(h_env, v);
+    }
+
+    if (ctx.type_overrides != nullptr && !ctx.type_overrides->empty()) {
+      std::vector<std::pair<std::string, const ResolvedType*>> sorted_tv;
+      sorted_tv.reserve(ctx.type_overrides->size());
+      for (const auto& [k, rt] : *ctx.type_overrides) {
+        sorted_tv.emplace_back(k, &rt);
+      }
+      std::ranges::sort(sorted_tv, [](const auto& a, const auto& b) { return a.first < b.first; });
+      h_env.UpdateU64(static_cast<uint64_t>(sorted_tv.size()));
+      for (const auto& [k, rt] : sorted_tv) {
+        h_env.UpdateLengthPrefixed(k);
+        const TypeGUID tg = !rt->type_guid.IsZero() ? rt->type_guid : ComputeTypeGUID(*rt);
+        h_env.UpdateU64(tg.lo);
+        h_env.UpdateU64(tg.hi);
+        h_env.UpdateU8(static_cast<uint8_t>(rt->net_kind));
+        h_env.UpdateU8(static_cast<uint8_t>(rt->drive_strength.strength0));
+        h_env.UpdateU8(static_cast<uint8_t>(rt->drive_strength.strength1));
+        h_env.UpdateU8(static_cast<uint8_t>(rt->charge_strength));
+      }
+    } else {
+      h_env.UpdateU64(0u);
+    }
+
+    if (ctx.array_overrides != nullptr && !ctx.array_overrides->empty()) {
+      std::vector<std::pair<std::string, const std::vector<ConstValue>*>> sorted_av;
+      sorted_av.reserve(ctx.array_overrides->size());
+      for (const auto& [k, elems] : *ctx.array_overrides) {
+        sorted_av.emplace_back(k, &elems);
+      }
+      std::ranges::sort(sorted_av, [](const auto& a, const auto& b) { return a.first < b.first; });
+      h_env.UpdateU64(static_cast<uint64_t>(sorted_av.size()));
+      for (const auto& [k, elems] : sorted_av) {
+        h_env.UpdateLengthPrefixed(k);
+        h_env.UpdateU64(static_cast<uint64_t>(elems->size()));
+        for (const ConstValue& e : *elems) {
+          hash_const_b3(h_env, e);
+        }
+      }
+    } else {
+      h_env.UpdateU64(0u);
+    }
+
+    if (ctx.aggregate_overrides != nullptr && !ctx.aggregate_overrides->empty()) {
+      std::vector<std::pair<std::string, StableHash128>> sorted_agg;
+      sorted_agg.reserve(ctx.aggregate_overrides->size());
+      for (const auto& [k, agg] : *ctx.aggregate_overrides) {
+        sorted_agg.emplace_back(
+            k, agg != nullptr ? ComputeAggregateConstHash128(*agg) : StableHash128{});
+      }
+      std::ranges::sort(sorted_agg, [](const auto& a, const auto& b) { return a.first < b.first; });
+      h_env.UpdateU64(static_cast<uint64_t>(sorted_agg.size()));
+      for (const auto& [k, h128] : sorted_agg) {
+        h_env.UpdateLengthPrefixed(k);
+        h_env.UpdateU64(h128.lo);
+        h_env.UpdateU64(h128.hi);
+      }
+    } else {
+      h_env.UpdateU64(0u);
+    }
+
+    if (const auto dpit = ctx.defparams_by_inst.find(std::string(ctx.full_path));
+        dpit != ctx.defparams_by_inst.end() && !dpit->second.empty()) {
+      std::vector<std::pair<std::string, ConstValue>> sorted_kv(dpit->second.begin(),
+                                                                dpit->second.end());
+      std::ranges::sort(sorted_kv, [](const auto& a, const auto& b) { return a.first < b.first; });
+      h_env.UpdateU64(static_cast<uint64_t>(sorted_kv.size()));
+      for (const auto& [k, v] : sorted_kv) {
+        h_env.UpdateLengthPrefixed(k);
+        hash_const_b3(h_env, v);
+      }
+    } else {
+      h_env.UpdateU64(0u);
+    }
+
+    h_env.UpdateU64(static_cast<uint64_t>(ctx.liblist_stack.size()));
+    for (const std::vector<std::string>& ll : ctx.liblist_stack) {
+      h_env.UpdateU64(static_cast<uint64_t>(ll.size()));
+      for (const std::string& lib : ll) {
+        h_env.UpdateLengthPrefixed(lib);
+      }
+    }
+    out.param_env_hash = h_env.Finalize128();
+  }
+
+  // 3. Walk reachable descendant modules/interfaces to collect:
+  //    - Per-module `.svbmi` interface hashes (for `dep_interface_hash` — NEVER bodies!)
+  //    - Full descendant body hashes (for `subtree_hash` ONLY!)
+  //    - Transitively referenced packages (for `dep_interface_hash` via `.svbmi`!)
+  std::vector<std::pair<std::string, StableHash128>> mod_bmi_entries;
+  std::vector<std::pair<std::string, uint64_t>> descendant_body_hashes;
+  std::vector<uint32_t> visited_iso_cu_ids;
+  if (ctx.mod.compilation_unit_id != 0u &&
+      ctx.mod.compilation_unit_id <= ctx.unit.isolated_unit_items.size()) {
+    visited_iso_cu_ids.push_back(ctx.mod.compilation_unit_id);
+  }
 
   std::vector<std::string> mod_queue(referenced_modules.begin(), referenced_modules.end());
   std::ranges::sort(mod_queue);
+  std::unordered_set<std::string> processed_mod_names;
+  processed_mod_names.insert(ctx.mod.name);
+
   for (size_t qi = 0; qi < mod_queue.size(); ++qi) {
     const std::string mname = mod_queue[qi];
-    // Hash all library variants of this module name so multi-library edits invalidate soundly.
+    if (!processed_mod_names.insert(mname).second) {
+      continue;
+    }
+
     std::vector<const ModuleDecl*> cands;
     if (const auto it = ctx.modules.find(mname); it != ctx.modules.end() && it->second != nullptr) {
       cands.push_back(it->second);
@@ -1137,16 +1373,66 @@ uint64_t ComputePartitionFingerprint(const PartitionFingerprintContext& ctx) {
       }
       return a->name < b->name;
     });
+
+    if (cands.empty()) {
+      // Module AST is absent from the current CompilationUnit (e.g. Thin-Elab mode).
+      // Look up its `.svbmi` interface hash in `external_module_bmi_hashes` if supplied.
+      if (ctx.external_module_bmi_hashes != nullptr) {
+        if (const auto eit = ctx.external_module_bmi_hashes->find(mname);
+            eit != ctx.external_module_bmi_hashes->end()) {
+          out.has_external_children = true;
+          mod_bmi_entries.emplace_back(mname, eit->second);
+          continue;
+        }
+      }
+      mod_bmi_entries.emplace_back(mname, StableHash128{});
+      continue;
+    }
+
+    out.has_local_children = true;
+
+    // Record the `.svbmi` interface hash (preferring external override if present so Thin-Elab
+    // and full elaboration agree bit-for-bit on single-library units).
+    if (cands.size() == 1u) {
+      StableHash128 mhash{};
+      if (ctx.external_module_bmi_hashes != nullptr) {
+        if (const auto eit = ctx.external_module_bmi_hashes->find(mname);
+            eit != ctx.external_module_bmi_hashes->end()) {
+          mhash = eit->second;
+        } else {
+          mhash = syntax::ComputeModuleInterfaceHash(*cands[0]);
+        }
+      } else {
+        mhash = syntax::ComputeModuleInterfaceHash(*cands[0]);
+      }
+      mod_bmi_entries.emplace_back(mname, mhash);
+    } else {
+      Blake3Hasher mh_multi = Blake3Hasher::WithDomain("sv.sema.multi_lib_bmi.v1");
+      for (const ModuleDecl* mptr : cands) {
+        const StableHash128 single = syntax::ComputeModuleInterfaceHash(*mptr);
+        mh_multi.UpdateLengthPrefixed(mptr->library_name);
+        mh_multi.UpdateU64(single.lo);
+        mh_multi.UpdateU64(single.hi);
+      }
+      mod_bmi_entries.emplace_back(mname, mh_multi.Finalize128());
+    }
+
     for (const ModuleDecl* mptr : cands) {
       if (!visited_mods.insert(mptr).second) {
         continue;
+      }
+      if (mptr->compilation_unit_id != 0u &&
+          mptr->compilation_unit_id <= ctx.unit.isolated_unit_items.size()) {
+        visited_iso_cu_ids.push_back(mptr->compilation_unit_id);
       }
       std::unordered_set<std::string> new_mods;
       AstHasher mh;
       mh.referenced_modules = &new_mods;
       mh.referenced_packages = &referenced_packages;
       mh.HashModuleDecl(*mptr);
-      MixU64(seed, mh.seed);
+      descendant_body_hashes.emplace_back(
+          mptr->library_name.empty() ? mptr->name : (mptr->library_name + "." + mptr->name),
+          mh.seed);
       std::vector<std::string> sorted_new(new_mods.begin(), new_mods.end());
       std::ranges::sort(sorted_new);
       for (const std::string& nm : sorted_new) {
@@ -1157,46 +1443,9 @@ uint64_t ComputePartitionFingerprint(const PartitionFingerprintContext& ctx) {
     }
   }
 
-  // 2. Hash `$unit` scope declarations (excluding unrelated bind directives that do not target
-  //    this sub-hierarchy) and collect any packages imported into `$unit`.
-  {
-    AstHasher uh;
-    uh.referenced_packages = &referenced_packages;
-    for (const ModuleItem& item : ctx.unit.unit_items) {
-      if (const auto* bd = std::get_if<BindDecl>(&item.node); bd != nullptr) {
-        const bool targets_subtree =
-            (bd->target_scope == ctx.mod.name || bd->target_scope == ctx.full_path ||
-             bd->target_scope.starts_with(std::string(ctx.full_path) + ".") ||
-             referenced_modules.contains(bd->target_scope));
-        if (!targets_subtree) {
-          continue;
-        }
-      }
-      uh.HashModuleItem(item);
-    }
-    // Also hash any `-sfcu` isolated `$unit` scopes belonging to modules in this sub-hierarchy.
-    if (!ctx.unit.isolated_unit_items.empty()) {
-      std::vector<uint32_t> iso_cu_ids;
-      for (const ModuleDecl* mptr : visited_mods) {
-        if (mptr != nullptr && mptr->compilation_unit_id != 0u &&
-            mptr->compilation_unit_id <= ctx.unit.isolated_unit_items.size()) {
-          iso_cu_ids.push_back(mptr->compilation_unit_id);
-        }
-      }
-      std::ranges::sort(iso_cu_ids);
-      iso_cu_ids.erase(std::unique(iso_cu_ids.begin(), iso_cu_ids.end()), iso_cu_ids.end());
-      for (const uint32_t cid : iso_cu_ids) {
-        MixU64(uh.seed, cid);
-        for (const ModuleItem& item : ctx.unit.isolated_unit_items[cid - 1u]) {
-          uh.HashModuleItem(item);
-        }
-      }
-    }
-    MixU64(seed, uh.seed);
-  }
-
-  // 3. Transitively hash only packages referenced by this sub-hierarchy (or `$unit`).
-  //    Editing an unrelated testbench-only package will NOT invalidate the RTL partition!
+  // 4. Transitively collect `.svbmi` package interface hashes for all referenced packages.
+  std::vector<std::pair<std::string, StableHash128>> pkg_bmi_entries;
+  std::vector<std::pair<std::string, uint64_t>> pkg_full_hashes;
   {
     std::unordered_set<std::string> visited_pkgs;
     std::vector<std::string> pkg_queue(referenced_packages.begin(), referenced_packages.end());
@@ -1208,13 +1457,34 @@ uint64_t ComputePartitionFingerprint(const PartitionFingerprintContext& ctx) {
       }
       const auto pit = ctx.packages.find(pname);
       if (pit == ctx.packages.end() || pit->second == nullptr) {
+        if (ctx.external_package_bmi_hashes != nullptr) {
+          if (const auto eit = ctx.external_package_bmi_hashes->find(pname);
+              eit != ctx.external_package_bmi_hashes->end()) {
+            pkg_bmi_entries.emplace_back(pname, eit->second);
+            continue;
+          }
+        }
         continue;
       }
+
+      StableHash128 phash{};
+      if (ctx.external_package_bmi_hashes != nullptr) {
+        if (const auto eit = ctx.external_package_bmi_hashes->find(pname);
+            eit != ctx.external_package_bmi_hashes->end()) {
+          phash = eit->second;
+        } else {
+          phash = syntax::ComputePackageInterfaceHash(*pit->second);
+        }
+      } else {
+        phash = syntax::ComputePackageInterfaceHash(*pit->second);
+      }
+      pkg_bmi_entries.emplace_back(pname, phash);
+
       std::unordered_set<std::string> more_pkgs;
       AstHasher ph;
       ph.referenced_packages = &more_pkgs;
       ph.HashPackageDecl(*pit->second);
-      MixU64(seed, ph.seed);
+      pkg_full_hashes.emplace_back(pname, ph.seed);
       std::vector<std::string> sorted_more(more_pkgs.begin(), more_pkgs.end());
       std::ranges::sort(sorted_more);
       for (const std::string& mp : sorted_more) {
@@ -1225,103 +1495,129 @@ uint64_t ComputePartitionFingerprint(const PartitionFingerprintContext& ctx) {
     }
   }
 
-  // 4. Hash resolved parameter / type / array / aggregate overrides for this instance.
+  std::ranges::sort(mod_bmi_entries,
+                    [](const auto& a, const auto& b) { return a.first < b.first; });
+  std::ranges::sort(pkg_bmi_entries,
+                    [](const auto& a, const auto& b) { return a.first < b.first; });
+
   {
-    std::vector<std::pair<std::string, ConstValue>> sorted_ov(ctx.overrides.begin(),
-                                                              ctx.overrides.end());
-    std::ranges::sort(sorted_ov, [](const auto& a, const auto& b) { return a.first < b.first; });
-    MixU64(seed, sorted_ov.size());
-    for (const auto& [k, v] : sorted_ov) {
-      MixStr(seed, k);
-      MixConstValue(seed, v);
+    Blake3Hasher h_dep = Blake3Hasher::WithDomain(kDepIfaceDomain);
+    h_dep.UpdateU64(static_cast<uint64_t>(mod_bmi_entries.size()));
+    for (const auto& [mname, mhash] : mod_bmi_entries) {
+      h_dep.UpdateU8(1u);
+      h_dep.UpdateLengthPrefixed(mname);
+      h_dep.UpdateU64(mhash.lo);
+      h_dep.UpdateU64(mhash.hi);
     }
-  }
-  if (ctx.type_overrides != nullptr && !ctx.type_overrides->empty()) {
-    std::vector<std::pair<std::string, ResolvedType>> sorted_tv(ctx.type_overrides->begin(),
-                                                                ctx.type_overrides->end());
-    std::ranges::sort(sorted_tv, [](const auto& a, const auto& b) { return a.first < b.first; });
-    MixU64(seed, sorted_tv.size());
-    for (const auto& [k, rt] : sorted_tv) {
-      MixStr(seed, k);
-      MixResolvedType(seed, rt);
+    h_dep.UpdateU64(static_cast<uint64_t>(pkg_bmi_entries.size()));
+    for (const auto& [pname, phash] : pkg_bmi_entries) {
+      h_dep.UpdateU8(2u);
+      h_dep.UpdateLengthPrefixed(pname);
+      h_dep.UpdateU64(phash.lo);
+      h_dep.UpdateU64(phash.hi);
     }
-  }
-  if (ctx.array_overrides != nullptr && !ctx.array_overrides->empty()) {
-    std::vector<std::pair<std::string, std::vector<ConstValue>>> sorted_av(
-        ctx.array_overrides->begin(), ctx.array_overrides->end());
-    std::ranges::sort(sorted_av, [](const auto& a, const auto& b) { return a.first < b.first; });
-    MixU64(seed, sorted_av.size());
-    for (const auto& [k, elems] : sorted_av) {
-      MixStr(seed, k);
-      MixU64(seed, elems.size());
-      for (const ConstValue& e : elems) {
-        MixConstValue(seed, e);
-      }
-    }
-  }
-  if (ctx.aggregate_overrides != nullptr && !ctx.aggregate_overrides->empty()) {
-    std::vector<std::pair<std::string, uint64_t>> sorted_agg;
-    sorted_agg.reserve(ctx.aggregate_overrides->size());
-    for (const auto& [k, agg] : *ctx.aggregate_overrides) {
-      sorted_agg.emplace_back(k, agg != nullptr ? agg->Hash() : 0ULL);
-    }
-    std::ranges::sort(sorted_agg, [](const auto& a, const auto& b) { return a.first < b.first; });
-    MixU64(seed, sorted_agg.size());
-    for (const auto& [k, h] : sorted_agg) {
-      MixStr(seed, k);
-      MixU64(seed, h);
-    }
+    out.dep_interface_hash = h_dep.Finalize128();
   }
 
-  // 5. Hash any `defparam` targeting `full_path` or any descendant under `full_path.*`.
+  // 5. Compute 256-bit body-level `partition_key` (independent of descendant RTL bodies!).
   {
+    const std::string_view mod_lib = ctx.mod.library_name.empty()
+                                         ? std::string_view("work")
+                                         : std::string_view(ctx.mod.library_name);
+    Blake3Hasher h_key = Blake3Hasher::WithDomain(kPartitionKeyDomain);
+    h_key.UpdateLengthPrefixed(ctx.mod.name);
+    h_key.UpdateLengthPrefixed(mod_lib);
+    h_key.UpdateLengthPrefixed(ctx.full_path);
+    h_key.UpdateU64(out.own_body_hash.lo);
+    h_key.UpdateU64(out.own_body_hash.hi);
+    h_key.UpdateU64(out.param_env_hash.lo);
+    h_key.UpdateU64(out.param_env_hash.hi);
+    h_key.UpdateU64(out.dep_interface_hash.lo);
+    h_key.UpdateU64(out.dep_interface_hash.hi);
+    h_key.UpdateLengthPrefixed(kDefaultSemaPartitionAbiTag);
+    out.partition_key = h_key.Finalize256();
+  }
+
+  // 6. Compute 128-bit `subtree_hash` combining `partition_key` with full descendant module bodies,
+  //    descendant `-sfcu` isolated `$unit` scopes, full package hashes, and descendant `defparam`s.
+  {
+    Blake3Hasher h_sub = Blake3Hasher::WithDomain(kSubtreeDomain);
+    h_sub.Update(out.partition_key.bytes);
+
+    std::ranges::sort(descendant_body_hashes,
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+    h_sub.UpdateU64(static_cast<uint64_t>(descendant_body_hashes.size()));
+    for (const auto& [mkey, mseed] : descendant_body_hashes) {
+      h_sub.UpdateLengthPrefixed(mkey);
+      h_sub.UpdateU64(mseed);
+    }
+
+    if (!visited_iso_cu_ids.empty()) {
+      std::ranges::sort(visited_iso_cu_ids);
+      const auto uniq = std::ranges::unique(visited_iso_cu_ids);
+      visited_iso_cu_ids.erase(uniq.begin(), uniq.end());
+      AstHasher ih;
+      for (const uint32_t cid : visited_iso_cu_ids) {
+        MixU64(ih.seed, cid);
+        for (const ModuleItem& item : ctx.unit.isolated_unit_items[cid - 1u]) {
+          ih.HashModuleItem(item);
+        }
+      }
+      h_sub.UpdateU64(ih.seed);
+    }
+
+    // Include any `$unit` bind directives targeting descendant modules.
+    {
+      AstHasher bh;
+      for (const ModuleItem& item : ctx.unit.unit_items) {
+        if (const auto* bd = std::get_if<BindDecl>(&item.node); bd != nullptr) {
+          const bool targets_desc =
+              (bd->target_scope.starts_with(std::string(ctx.full_path) + ".") ||
+               referenced_modules.contains(bd->target_scope));
+          if (targets_desc) {
+            bh.HashModuleItem(item);
+          }
+        }
+      }
+      h_sub.UpdateU64(bh.seed);
+    }
+
+    std::ranges::sort(pkg_full_hashes,
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+    h_sub.UpdateU64(static_cast<uint64_t>(pkg_full_hashes.size()));
+    for (const auto& [pname, pseed] : pkg_full_hashes) {
+      h_sub.UpdateLengthPrefixed(pname);
+      h_sub.UpdateU64(pseed);
+    }
+
     const std::string prefix = std::string(ctx.full_path) + ".";
     std::vector<std::string> matching_dp_paths;
     for (const auto& [target_inst, _] : ctx.defparams_by_inst) {
-      if (target_inst == ctx.full_path || target_inst.starts_with(prefix)) {
+      if (target_inst.starts_with(prefix)) {
         matching_dp_paths.push_back(target_inst);
       }
     }
     std::ranges::sort(matching_dp_paths);
-    MixU64(seed, matching_dp_paths.size());
+    h_sub.UpdateU64(static_cast<uint64_t>(matching_dp_paths.size()));
     for (const std::string& dp_path : matching_dp_paths) {
-      MixStr(seed, dp_path);
+      h_sub.UpdateLengthPrefixed(dp_path);
       const auto& kv_map = ctx.defparams_by_inst.at(dp_path);
       std::vector<std::pair<std::string, ConstValue>> sorted_kv(kv_map.begin(), kv_map.end());
       std::ranges::sort(sorted_kv, [](const auto& a, const auto& b) { return a.first < b.first; });
       for (const auto& [k, v] : sorted_kv) {
-        MixStr(seed, k);
-        MixConstValue(seed, v);
+        h_sub.UpdateLengthPrefixed(k);
+        hash_const_b3(h_sub, v);
       }
     }
+
+    out.subtree_hash = h_sub.Finalize128();
   }
 
-  // 6. Hash active `liblist` stack and active Clause 33 `config` (if any).
-  MixU64(seed, ctx.liblist_stack.size());
-  for (const std::vector<std::string>& ll : ctx.liblist_stack) {
-    MixU64(seed, ll.size());
-    for (const std::string& lib : ll) {
-      MixStr(seed, lib);
-    }
-  }
-  if (ctx.active_config != nullptr) {
-    MixStr(seed, ctx.active_config->name);
-    for (const auto& [dlib, dcell] : ctx.active_config->design_cells) {
-      MixStr(seed, dlib);
-      MixStr(seed, dcell);
-    }
-    for (const ConfigRuleDecl& r : ctx.active_config->rules) {
-      MixU64(seed, static_cast<uint64_t>(r.kind));
-      MixStr(seed, r.target);
-      MixStr(seed, r.use_lib);
-      MixStr(seed, r.use_cell);
-      for (const std::string& l : r.liblist) {
-        MixStr(seed, l);
-      }
-    }
-  }
+  return out;
+}
 
-  return seed;
+uint64_t ComputePartitionFingerprint(const PartitionFingerprintContext& ctx) {
+  return ComputePartitionDigests(ctx).subtree_hash.lo;
 }
 
 }  // namespace detail

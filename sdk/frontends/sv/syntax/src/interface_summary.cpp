@@ -7,11 +7,13 @@
 #include <bit>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -23,6 +25,8 @@ namespace sv::syntax {
 namespace {
 
 constexpr std::string_view kInterfaceSummaryDomain = "sv.syntax.interface_summary.v1";
+constexpr std::string_view kModuleInterfaceDomain = "sv.syntax.module_interface.v1";
+constexpr std::string_view kPackageInterfaceDomain = "sv.syntax.package_interface.v1";
 
 [[nodiscard]] std::string CanonicalizeIncludedPath(std::string_view raw) {
   if (raw.empty()) {
@@ -375,7 +379,182 @@ void HashSubprogramArgSignature(Blake3Hasher& h, const SubprogramArg& arg) noexc
   HashExprSignature(h, arg.default_value.get());
 }
 
-void HashSubprogramSignature(Blake3Hasher& h, const SubprogramDecl& sub) noexcept {
+void HashSubprogramSignature(Blake3Hasher& h, const SubprogramDecl& sub,
+                             bool include_func_bodies = false) noexcept;
+void HashStmtSignature(Blake3Hasher& h, const Stmt* stmt) noexcept;
+
+void HashStmtSignature(Blake3Hasher& h, const Stmt* stmt) noexcept {
+  if (stmt == nullptr) {
+    h.UpdateU8(0u);
+    return;
+  }
+  h.UpdateU8(static_cast<uint8_t>(stmt->node.index() + 1u));
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, EmptyStmt> || std::is_same_v<T, BreakStmt> ||
+                      std::is_same_v<T, ContinueStmt>) {
+          // Discriminator tag already hashed above.
+        } else if constexpr (std::is_same_v<T, DisableStmt>) {
+          HashStr(h, node.target_block);
+        } else if constexpr (std::is_same_v<T, BlockStmt>) {
+          HashStr(h, node.label);
+          h.UpdateU64(static_cast<uint64_t>(node.local_imports.size()));
+          for (const ImportDecl& imp : node.local_imports) {
+            HashStr(h, imp.package_name);
+            HashStr(h, imp.symbol_name);
+          }
+          h.UpdateU64(static_cast<uint64_t>(node.local_typedefs.size()));
+          for (const auto& td : node.local_typedefs) {
+            HashBool(h, td != nullptr);
+            if (td != nullptr) {
+              HashTypedefSignature(h, *td);
+            }
+          }
+          h.UpdateU64(static_cast<uint64_t>(node.local_vars.size()));
+          for (const VarDecl& lv : node.local_vars) {
+            HashVarSignature(h, lv);
+          }
+          h.UpdateU64(static_cast<uint64_t>(node.stmts.size()));
+          for (const StmtPtr& s : node.stmts) {
+            HashStmtSignature(h, s.get());
+          }
+        } else if constexpr (std::is_same_v<T, ForkStmt>) {
+          HashStr(h, node.label);
+          h.UpdateU8(static_cast<uint8_t>(node.join_kind));
+          h.UpdateU64(static_cast<uint64_t>(node.local_imports.size()));
+          for (const ImportDecl& imp : node.local_imports) {
+            HashStr(h, imp.package_name);
+            HashStr(h, imp.symbol_name);
+          }
+          h.UpdateU64(static_cast<uint64_t>(node.locals.size()));
+          for (const VarDecl& lv : node.locals) {
+            HashVarSignature(h, lv);
+          }
+          h.UpdateU64(static_cast<uint64_t>(node.branches.size()));
+          for (const StmtPtr& b : node.branches) {
+            HashStmtSignature(h, b.get());
+          }
+        } else if constexpr (std::is_same_v<T, AssignStmt>) {
+          h.UpdateU8(static_cast<uint8_t>(node.kind));
+          HashBool(h, node.compound_op.has_value());
+          if (node.compound_op.has_value()) {
+            h.UpdateU8(static_cast<uint8_t>(*node.compound_op));
+          }
+          HashExprSignature(h, node.lhs.get());
+          HashExprSignature(h, node.rhs.get());
+          HashExprSignature(h, node.intra_delay.get());
+          HashExprSignature(h, node.intra_cycle_delay.get());
+          HashBool(h, node.intra_ev.has_value());
+          if (node.intra_ev.has_value()) {
+            HashEventControlSignature(h, *node.intra_ev);
+          }
+        } else if constexpr (std::is_same_v<T, ForceReleaseStmt>) {
+          h.UpdateU8(static_cast<uint8_t>(node.kind));
+          HashExprSignature(h, node.lhs.get());
+          HashExprSignature(h, node.rhs.get());
+        } else if constexpr (std::is_same_v<T, ExprStmt>) {
+          HashExprSignature(h, node.expr.get());
+        } else if constexpr (std::is_same_v<T, IfStmt>) {
+          h.UpdateU8(static_cast<uint8_t>(node.qualifier));
+          HashExprSignature(h, node.cond.get());
+          HashStmtSignature(h, node.then_branch.get());
+          HashStmtSignature(h, node.else_branch.get());
+        } else if constexpr (std::is_same_v<T, CaseStmt>) {
+          h.UpdateU8(static_cast<uint8_t>(node.kind));
+          h.UpdateU8(static_cast<uint8_t>(node.qualifier));
+          HashExprSignature(h, node.selector.get());
+          h.UpdateU64(static_cast<uint64_t>(node.items.size()));
+          for (const CaseItem& ci : node.items) {
+            HashBool(h, ci.is_default);
+            h.UpdateU64(static_cast<uint64_t>(ci.patterns.size()));
+            for (const ExprPtr& pat : ci.patterns) {
+              HashExprSignature(h, pat.get());
+            }
+            HashStmtSignature(h, ci.body.get());
+          }
+        } else if constexpr (std::is_same_v<T, ForStmt>) {
+          h.UpdateU64(static_cast<uint64_t>(node.init_vars.size()));
+          for (const VarDecl& iv : node.init_vars) {
+            HashVarSignature(h, iv);
+          }
+          h.UpdateU64(static_cast<uint64_t>(node.init_stmts.size()));
+          for (const StmtPtr& s : node.init_stmts) {
+            HashStmtSignature(h, s.get());
+          }
+          HashExprSignature(h, node.cond.get());
+          h.UpdateU64(static_cast<uint64_t>(node.step_stmts.size()));
+          for (const StmtPtr& s : node.step_stmts) {
+            HashStmtSignature(h, s.get());
+          }
+          HashStmtSignature(h, node.body.get());
+        } else if constexpr (std::is_same_v<T, ForeachStmt>) {
+          HashExprSignature(h, node.array_expr.get());
+          h.UpdateU64(static_cast<uint64_t>(node.loop_vars.size()));
+          for (const std::string& lv : node.loop_vars) {
+            HashStr(h, lv);
+          }
+          HashStmtSignature(h, node.body.get());
+        } else if constexpr (std::is_same_v<T, WhileStmt>) {
+          HashBool(h, node.is_do_while);
+          HashExprSignature(h, node.cond.get());
+          HashStmtSignature(h, node.body.get());
+        } else if constexpr (std::is_same_v<T, RepeatStmt>) {
+          HashExprSignature(h, node.count.get());
+          HashStmtSignature(h, node.body.get());
+        } else if constexpr (std::is_same_v<T, ForeverStmt>) {
+          HashStmtSignature(h, node.body.get());
+        } else if constexpr (std::is_same_v<T, DelayStmt>) {
+          HashExprSignature(h, node.delay.get());
+          HashStmtSignature(h, node.body.get());
+        } else if constexpr (std::is_same_v<T, EventCtrlStmt>) {
+          HashEventControlSignature(h, node.control);
+          HashStmtSignature(h, node.body.get());
+        } else if constexpr (std::is_same_v<T, WaitStmt>) {
+          HashBool(h, node.is_wait_fork);
+          HashExprSignature(h, node.cond.get());
+          HashStmtSignature(h, node.body.get());
+        } else if constexpr (std::is_same_v<T, WaitOrderStmt>) {
+          h.UpdateU64(static_cast<uint64_t>(node.events.size()));
+          for (const ExprPtr& ev : node.events) {
+            HashExprSignature(h, ev.get());
+          }
+          HashStmtSignature(h, node.pass_stmt.get());
+          HashStmtSignature(h, node.fail_stmt.get());
+        } else if constexpr (std::is_same_v<T, TriggerStmt>) {
+          HashBool(h, node.non_blocking);
+          HashExprSignature(h, node.delay.get());
+          HashExprSignature(h, node.event_expr.get());
+        } else if constexpr (std::is_same_v<T, CycleDelayStmt>) {
+          HashExprSignature(h, node.cycles.get());
+          HashStmtSignature(h, node.body.get());
+        } else if constexpr (std::is_same_v<T, ReturnStmt>) {
+          HashExprSignature(h, node.value.get());
+        } else if constexpr (std::is_same_v<T, ImmediateAssertStmt>) {
+          h.UpdateU8(static_cast<uint8_t>(node.kind));
+          h.UpdateU8(static_cast<uint8_t>(node.defer_kind));
+          HashStr(h, node.label);
+          HashExprSignature(h, node.cond.get());
+          HashStmtSignature(h, node.pass_stmt.get());
+          HashStmtSignature(h, node.fail_stmt.get());
+        } else if constexpr (std::is_same_v<T, ExpectStmt>) {
+          HashStmtSignature(h, node.pass_stmt.get());
+          HashStmtSignature(h, node.fail_stmt.get());
+        } else if constexpr (std::is_same_v<T, CheckerInstStmt>) {
+          HashStr(h, node.checker_name);
+          HashStr(h, node.inst_name);
+          h.UpdateU64(static_cast<uint64_t>(node.port_conns.size()));
+          for (const auto& [pname, pexpr] : node.port_conns) {
+            HashStr(h, pname);
+            HashExprSignature(h, pexpr.get());
+          }
+        }
+      },
+      stmt->node);
+}
+
+void HashSubprogramSignature(Blake3Hasher& h, const SubprogramDecl& sub,
+                             bool include_func_bodies) noexcept {
   const uint32_t flags = (sub.is_task ? 1u : 0u) | (sub.is_automatic ? 2u : 0u) |
                          (sub.has_explicit_static_lifetime ? 4u : 0u) | (sub.is_virtual ? 8u : 0u) |
                          (sub.is_static ? 16u : 0u) | (sub.is_extern ? 32u : 0u) |
@@ -391,8 +570,9 @@ void HashSubprogramSignature(Blake3Hasher& h, const SubprogramDecl& sub) noexcep
     HashSubprogramArgSignature(h, arg);
   }
   // IEEE 1800-2023 §11.12 `let` declarations expand inline at call sites, so their RHS
-  // expression is part of the public interface surface; normal function/task/method bodies
-  // remain excluded to preserve early cutoff.
+  // expression is part of the public interface surface. For semantic package `.svbmi` hashes
+  // (`include_func_bodies == true`), non-task constant-callable package functions also hash
+  // their local declarations and bodies while tasks and class methods remain excluded.
   if (sub.is_let) {
     h.UpdateU64(static_cast<uint64_t>(sub.body.size()));
     for (const StmtPtr& stmt : sub.body) {
@@ -404,6 +584,24 @@ void HashSubprogramSignature(Blake3Hasher& h, const SubprogramDecl& sub) noexcep
         }
       }
       h.UpdateU8(0u);
+    }
+  } else if (include_func_bodies && !sub.is_task) {
+    h.UpdateU64(static_cast<uint64_t>(sub.local_imports.size()));
+    for (const ImportDecl& imp : sub.local_imports) {
+      HashStr(h, imp.package_name);
+      HashStr(h, imp.symbol_name);
+    }
+    h.UpdateU64(static_cast<uint64_t>(sub.local_typedefs.size()));
+    for (const TypedefDecl& td : sub.local_typedefs) {
+      HashTypedefSignature(h, td);
+    }
+    h.UpdateU64(static_cast<uint64_t>(sub.local_vars.size()));
+    for (const VarDecl& lv : sub.local_vars) {
+      HashVarSignature(h, lv);
+    }
+    h.UpdateU64(static_cast<uint64_t>(sub.body.size()));
+    for (const StmtPtr& stmt : sub.body) {
+      HashStmtSignature(h, stmt.get());
     }
   }
 }
@@ -565,7 +763,46 @@ void HashClockingSignature(Blake3Hasher& h, const ClockingDecl& cb) noexcept {
   }
 }
 
-void HashSurfaceItem(Blake3Hasher& h, const ModuleItem& mi, bool include_vars) noexcept {
+void HashDefparamSignature(Blake3Hasher& h, const DefparamDecl& dp) noexcept {
+  h.UpdateU64(static_cast<uint64_t>(dp.overrides.size()));
+  for (const DefparamOverride& ov : dp.overrides) {
+    HashStr(h, ov.target_path);
+    HashExprSignature(h, ov.value.get());
+  }
+}
+
+void HashBindSignature(Blake3Hasher& h, const BindDecl& bd) noexcept {
+  HashStr(h, bd.target_scope);
+  h.UpdateU64(static_cast<uint64_t>(bd.target_instances.size()));
+  for (const std::string& ti : bd.target_instances) {
+    HashStr(h, ti);
+  }
+  HashStr(h, bd.inst.module_type);
+  HashStr(h, bd.inst.inst_name);
+  HashBool(h, bd.inst.array_range.has_value());
+  if (bd.inst.array_range.has_value()) {
+    HashRangeDimSignature(h, *bd.inst.array_range);
+  }
+  h.UpdateU64(static_cast<uint64_t>(bd.inst.param_overrides.size()));
+  for (const NamedConn& po : bd.inst.param_overrides) {
+    HashStr(h, po.port_name);
+    HashBool(h, po.is_wildcard);
+    HashBool(h, po.is_unconnected);
+    HashExprSignature(h, po.expr.get());
+  }
+  h.UpdateU64(static_cast<uint64_t>(bd.inst.port_conns.size()));
+  for (const NamedConn& pc : bd.inst.port_conns) {
+    HashStr(h, pc.port_name);
+    HashBool(h, pc.is_wildcard);
+    HashBool(h, pc.is_unconnected);
+    HashExprSignature(h, pc.expr.get());
+  }
+}
+
+[[nodiscard]] bool IsModuleSurfaceItem(const ModuleItem& item, bool is_interface) noexcept;
+
+void HashSurfaceItem(Blake3Hasher& h, const ModuleItem& mi, bool include_vars,
+                     bool include_func_bodies = false) noexcept {
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
@@ -585,7 +822,7 @@ void HashSurfaceItem(Blake3Hasher& h, const ModuleItem& mi, bool include_vars) n
           HashStr(h, node.symbol_name);
         } else if constexpr (std::is_same_v<T, SubprogramDecl>) {
           h.UpdateU8(5u);
-          HashSubprogramSignature(h, node);
+          HashSubprogramSignature(h, node, include_func_bodies);
         } else if constexpr (std::is_same_v<T, ClassDecl>) {
           h.UpdateU8(6u);
           HashClassHeader(h, node);
@@ -613,6 +850,63 @@ void HashSurfaceItem(Blake3Hasher& h, const ModuleItem& mi, bool include_vars) n
         } else if constexpr (std::is_same_v<T, ConstraintDecl>) {
           h.UpdateU8(13u);
           HashConstraintHeader(h, node);
+        } else if constexpr (std::is_same_v<T, DefparamDecl>) {
+          h.UpdateU8(14u);
+          HashDefparamSignature(h, node);
+        } else if constexpr (std::is_same_v<T, BindDecl>) {
+          h.UpdateU8(15u);
+          HashBindSignature(h, node);
+        } else if constexpr (std::is_same_v<T, GenerateIfDecl>) {
+          h.UpdateU8(16u);
+          HashExprSignature(h, node.cond.get());
+          HashStr(h, node.then_label);
+          HashStr(h, node.else_label);
+          uint64_t then_count = 0u;
+          for (const ModuleItem& sub : node.then_items) {
+            if (IsModuleSurfaceItem(sub, include_vars)) {
+              ++then_count;
+            }
+          }
+          h.UpdateU64(then_count);
+          for (const ModuleItem& sub : node.then_items) {
+            if (IsModuleSurfaceItem(sub, include_vars)) {
+              HashSurfaceItem(h, sub, include_vars, include_func_bodies);
+            }
+          }
+          uint64_t else_count = 0u;
+          for (const ModuleItem& sub : node.else_items) {
+            if (IsModuleSurfaceItem(sub, include_vars)) {
+              ++else_count;
+            }
+          }
+          h.UpdateU64(else_count);
+          for (const ModuleItem& sub : node.else_items) {
+            if (IsModuleSurfaceItem(sub, include_vars)) {
+              HashSurfaceItem(h, sub, include_vars, include_func_bodies);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, GenerateForDecl>) {
+          h.UpdateU8(17u);
+          HashStr(h, node.var_name);
+          HashStr(h, node.block_label);
+          HashExprSignature(h, node.init_expr.get());
+          HashExprSignature(h, node.cond_expr.get());
+          HashExprSignature(h, node.step_expr.get());
+          uint64_t body_count = 0u;
+          for (const ModuleItem& sub : node.body_items) {
+            if (IsModuleSurfaceItem(sub, include_vars)) {
+              ++body_count;
+            }
+          }
+          h.UpdateU64(body_count);
+          for (const ModuleItem& sub : node.body_items) {
+            if (IsModuleSurfaceItem(sub, include_vars)) {
+              HashSurfaceItem(h, sub, include_vars, include_func_bodies);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, NonAnsiPortRef>) {
+          h.UpdateU8(18u);
+          h.UpdateU64(static_cast<uint64_t>(node.port_index));
         }
       },
       mi.node);
@@ -1053,6 +1347,26 @@ void CollectItemRefs(const ModuleItem& mi, std::set<std::string>& imported_pkgs,
       mi.node);
 }
 
+[[nodiscard]] bool ContainsNonLocalSurfaceItems(std::span<const ModuleItem> items) noexcept {
+  for (const ModuleItem& sub : items) {
+    if (std::holds_alternative<DefparamDecl>(sub.node) ||
+        std::holds_alternative<BindDecl>(sub.node)) {
+      return true;
+    }
+    if (const auto* gi = std::get_if<GenerateIfDecl>(&sub.node); gi != nullptr) {
+      if (ContainsNonLocalSurfaceItems(gi->then_items) ||
+          ContainsNonLocalSurfaceItems(gi->else_items)) {
+        return true;
+      }
+    } else if (const auto* gf = std::get_if<GenerateForDecl>(&sub.node); gf != nullptr) {
+      if (ContainsNonLocalSurfaceItems(gf->body_items)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 [[nodiscard]] bool IsModuleSurfaceItem(const ModuleItem& item, bool is_interface) noexcept {
   if (std::holds_alternative<ImportDecl>(item.node) ||
       std::holds_alternative<ModportDecl>(item.node) ||
@@ -1060,11 +1374,22 @@ void CollectItemRefs(const ModuleItem& mi, std::set<std::string>& imported_pkgs,
       std::holds_alternative<ParamDecl>(item.node) ||
       std::holds_alternative<TypedefDecl>(item.node) ||
       std::holds_alternative<SvaNamedDecl>(item.node) ||
-      std::holds_alternative<ConstraintDecl>(item.node)) {
+      std::holds_alternative<ConstraintDecl>(item.node) ||
+      std::holds_alternative<DefparamDecl>(item.node) ||
+      std::holds_alternative<BindDecl>(item.node) ||
+      std::holds_alternative<NonAnsiPortRef>(item.node)) {
     return true;
   }
-  if (const auto* sub = std::get_if<SubprogramDecl>(&item.node); sub != nullptr && sub->is_let) {
+  if (const auto* sub = std::get_if<SubprogramDecl>(&item.node);
+      sub != nullptr && (sub->is_let || !sub->is_task)) {
     return true;
+  }
+  if (const auto* gi = std::get_if<GenerateIfDecl>(&item.node); gi != nullptr) {
+    return is_interface || ContainsNonLocalSurfaceItems(gi->then_items) ||
+           ContainsNonLocalSurfaceItems(gi->else_items);
+  }
+  if (const auto* gf = std::get_if<GenerateForDecl>(&item.node); gf != nullptr) {
+    return is_interface || ContainsNonLocalSurfaceItems(gf->body_items);
   }
   if (is_interface) {
     return std::holds_alternative<VarDecl>(item.node) ||
@@ -1076,7 +1401,72 @@ void CollectItemRefs(const ModuleItem& mi, std::set<std::string>& imported_pkgs,
   return false;
 }
 
+void HashModuleDeclSurface(Blake3Hasher& h, const ModuleDecl& mod) noexcept {
+  HashStr(h, mod.name);
+  HashStr(h, mod.library_name);
+  const uint32_t mod_flags =
+      (mod.is_interface ? 1u : 0u) | (mod.is_program ? 2u : 0u) | (mod.is_checker ? 4u : 0u) |
+      (mod.is_primitive ? 8u : 0u) | (mod.is_nested ? 16u : 0u) | (mod.is_automatic ? 32u : 0u) |
+      (mod.is_extern ? 64u : 0u) | (mod.is_cell ? 128u : 0u) |
+      (mod.has_param_port_list ? 256u : 0u) | (mod.has_non_ansi_ports ? 512u : 0u);
+  h.UpdateU32(mod_flags);
+  HashBool(h, mod.timescale.has_value());
+  if (mod.timescale.has_value()) {
+    HashI32(h, mod.timescale->unit_exp);
+    HashI32(h, mod.timescale->precision_exp);
+  }
+
+  h.UpdateU64(static_cast<uint64_t>(mod.params.size()));
+  for (const ParamDecl& p : mod.params) {
+    HashParamSignature(h, p);
+  }
+
+  h.UpdateU64(static_cast<uint64_t>(mod.ports.size()));
+  for (const PortDecl& port : mod.ports) {
+    h.UpdateU8(static_cast<uint8_t>(port.dir));
+    HashBool(h, port.has_explicit_dir);
+    HashBool(h, port.is_untyped);
+    HashDataTypeSignature(h, port.type);
+    HashStr(h, port.name);
+    h.UpdateU64(static_cast<uint64_t>(port.unpacked_dims.size()));
+    for (const RangeDim& ud : port.unpacked_dims) {
+      HashRangeDimSignature(h, ud);
+    }
+    HashExprSignature(h, port.default_value.get());
+  }
+
+  uint64_t exported_count = 0;
+  for (const ModuleItem& item : mod.items) {
+    if (IsModuleSurfaceItem(item, mod.is_interface)) {
+      ++exported_count;
+    }
+  }
+  h.UpdateU64(exported_count);
+  for (const ModuleItem& item : mod.items) {
+    if (IsModuleSurfaceItem(item, mod.is_interface)) {
+      HashSurfaceItem(h, item, /*include_vars=*/mod.is_interface, /*include_func_bodies=*/true);
+    }
+  }
+}
+
 }  // namespace
+
+StableHash128 ComputeModuleInterfaceHash(const ModuleDecl& mod) noexcept {
+  Blake3Hasher h = Blake3Hasher::WithDomain(kModuleInterfaceDomain);
+  HashModuleDeclSurface(h, mod);
+  return h.Finalize128();
+}
+
+StableHash128 ComputePackageInterfaceHash(const PackageDecl& pkg) noexcept {
+  Blake3Hasher h = Blake3Hasher::WithDomain(kPackageInterfaceDomain);
+  HashBool(h, pkg.is_automatic);
+  HashStr(h, pkg.name);
+  h.UpdateU64(static_cast<uint64_t>(pkg.items.size()));
+  for (const ModuleItem& item : pkg.items) {
+    HashSurfaceItem(h, item, /*include_vars=*/true, /*include_func_bodies=*/true);
+  }
+  return h.Finalize128();
+}
 
 ReducedInterfaceSummary ExtractReducedInterfaceSummary(const CompilationUnit& unit,
                                                        std::span<const std::string> included_files,
@@ -1101,18 +1491,21 @@ ReducedInterfaceSummary ExtractReducedInterfaceSummary(const CompilationUnit& un
   std::set<std::string> imp_pkgs;
   std::set<std::string> def_units;
   std::set<std::string> ref_units;
+  std::map<std::string, StableHash128> pkg_iface_hashes;
+  std::map<std::string, StableHash128> mod_iface_hashes;
 
   // Packages.
   h.UpdateU64(static_cast<uint64_t>(unit.packages.size()));
   for (const PackageDecl& pkg : unit.packages) {
     if (!pkg.name.empty()) {
       def_pkgs.insert(pkg.name);
+      pkg_iface_hashes.insert_or_assign(pkg.name, ComputePackageInterfaceHash(pkg));
     }
     HashBool(h, pkg.is_automatic);
     HashStr(h, pkg.name);
     h.UpdateU64(static_cast<uint64_t>(pkg.items.size()));
     for (const ModuleItem& item : pkg.items) {
-      HashSurfaceItem(h, item, /*include_vars=*/true);
+      HashSurfaceItem(h, item, /*include_vars=*/true, /*include_func_bodies=*/false);
       CollectItemRefs(item, imp_pkgs, ref_units);
     }
   }
@@ -1122,61 +1515,21 @@ ReducedInterfaceSummary ExtractReducedInterfaceSummary(const CompilationUnit& un
   for (const ModuleDecl& mod : unit.modules) {
     if (!mod.name.empty()) {
       def_units.insert(mod.name);
+      mod_iface_hashes.insert_or_assign(mod.name, ComputeModuleInterfaceHash(mod));
     }
-    HashStr(h, mod.name);
-    HashStr(h, mod.library_name);
-    const uint32_t mod_flags = (mod.is_interface ? 1u : 0u) | (mod.is_program ? 2u : 0u) |
-                               (mod.is_checker ? 4u : 0u) | (mod.is_primitive ? 8u : 0u) |
-                               (mod.is_nested ? 16u : 0u) | (mod.is_automatic ? 32u : 0u) |
-                               (mod.is_extern ? 64u : 0u) | (mod.is_cell ? 128u : 0u) |
-                               (mod.has_param_port_list ? 256u : 0u);
-    h.UpdateU32(mod_flags);
-    HashBool(h, mod.timescale.has_value());
-    if (mod.timescale.has_value()) {
-      HashI32(h, mod.timescale->unit_exp);
-      HashI32(h, mod.timescale->precision_exp);
-    }
-
-    h.UpdateU64(static_cast<uint64_t>(mod.params.size()));
+    HashModuleDeclSurface(h, mod);
     for (const ParamDecl& p : mod.params) {
-      HashParamSignature(h, p);
       CollectDataTypePkgRefs(p.type, imp_pkgs);
       CollectRangeDimsPkgRefs(p.unpacked_dims, imp_pkgs);
       CollectExprPkgRefs(p.default_value.get(), imp_pkgs);
     }
-
-    h.UpdateU64(static_cast<uint64_t>(mod.ports.size()));
     for (const PortDecl& port : mod.ports) {
-      h.UpdateU8(static_cast<uint8_t>(port.dir));
-      HashBool(h, port.has_explicit_dir);
-      HashBool(h, port.is_untyped);
-      HashDataTypeSignature(h, port.type);
-      HashStr(h, port.name);
-      h.UpdateU64(static_cast<uint64_t>(port.unpacked_dims.size()));
-      for (const RangeDim& ud : port.unpacked_dims) {
-        HashRangeDimSignature(h, ud);
-      }
-      HashExprSignature(h, port.default_value.get());
       CollectDataTypePkgRefs(port.type, imp_pkgs);
       CollectRangeDimsPkgRefs(port.unpacked_dims, imp_pkgs);
       CollectExprPkgRefs(port.default_value.get(), imp_pkgs);
     }
-
-    // Hash exported surface declarations inside module/interface body while excluding
-    // internal procedural logic and (for non-interfaces) internal module variables so
-    // internal RTL edits trigger early cutoff.
-    uint64_t exported_count = 0;
     for (const ModuleItem& item : mod.items) {
       CollectItemRefs(item, imp_pkgs, ref_units);
-      if (IsModuleSurfaceItem(item, mod.is_interface)) {
-        ++exported_count;
-      }
-    }
-    h.UpdateU64(exported_count);
-    for (const ModuleItem& item : mod.items) {
-      if (IsModuleSurfaceItem(item, mod.is_interface)) {
-        HashSurfaceItem(h, item, /*include_vars=*/mod.is_interface);
-      }
     }
   }
 
@@ -1227,6 +1580,14 @@ ReducedInterfaceSummary ExtractReducedInterfaceSummary(const CompilationUnit& un
   summary.imported_packages.assign(imp_pkgs.begin(), imp_pkgs.end());
   summary.defined_units.assign(def_units.begin(), def_units.end());
   summary.referenced_units.assign(ref_units.begin(), ref_units.end());
+  summary.module_interface_hashes.reserve(mod_iface_hashes.size());
+  for (auto& [mname, mhash] : mod_iface_hashes) {
+    summary.module_interface_hashes.emplace_back(mname, mhash);
+  }
+  summary.package_interface_hashes.reserve(pkg_iface_hashes.size());
+  for (auto& [pname, phash] : pkg_iface_hashes) {
+    summary.package_interface_hashes.emplace_back(pname, phash);
+  }
   summary.had_errors = had_errors;
 
   std::set<std::string> canonical_includes;

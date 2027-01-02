@@ -353,6 +353,8 @@ class Reader {
       return SectionKind::kPreprocessedUnit;
     case 10u:
       return SectionKind::kInterfaceSummary;
+    case 11u:
+      return SectionKind::kSemaPartition;
     default:
       return std::unexpected(
           Error::Make(ErrorCode::kIo, sv::Format("invalid .svdb section kind ({})", raw)));
@@ -725,10 +727,7 @@ class OverlayJsonKeyScanner {
   size_t pos_ = 0;
 };
 
-struct SectionPayload {
-  SectionKind kind = SectionKind::kMetadata;
-  std::vector<uint8_t> bytes;
-};
+using detail::SectionPayload;
 
 struct ParsedSectionEntry {
   SectionKind kind = SectionKind::kMetadata;
@@ -2056,7 +2055,7 @@ struct ParsedContainer {
   return cat;
 }
 
-[[nodiscard]] Result<std::vector<uint8_t>> AssembleV3Container(
+[[nodiscard]] Result<std::vector<uint8_t>> AssembleV3ContainerImpl(
     const std::vector<SectionPayload>& sections) {
   // Compute deterministic 128-bit BLAKE3 CAS content_digest in canonical SectionKind order.
   std::vector<const SectionPayload*> canonical;
@@ -2150,6 +2149,23 @@ struct ParsedContainer {
 }  // namespace
 
 namespace detail {
+
+Result<std::vector<uint8_t>> AssembleV3Container(const std::vector<SectionPayload>& sections) {
+  return AssembleV3ContainerImpl(sections);
+}
+
+Result<std::vector<uint8_t>> ExtractValidatedSectionPayload(std::span<const uint8_t> bytes,
+                                                            SectionKind kind) {
+  SV_ASSIGN_OR_RETURN(const ParsedContainer container, ParseAndValidateContainer(bytes));
+  const ParsedSectionEntry* entry = container.Find(kind);
+  if (entry == nullptr) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo, sv::Format(".svdb container has no {} section", SectionKindName(kind))));
+  }
+  const std::span<const uint8_t> sec =
+      bytes.subspan(static_cast<size_t>(entry->offset), static_cast<size_t>(entry->byte_length));
+  return std::vector<uint8_t>(sec.begin(), sec.end());
+}
 
 uint64_t ComputeSectionChecksum(std::span<const uint8_t> data, uint32_t header_flags) noexcept {
   if ((header_flags & kSvdbFlagBlake3) != 0u) {

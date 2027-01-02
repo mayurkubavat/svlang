@@ -24,6 +24,8 @@
 #include "sv/base/format.hpp"
 #include "sv/base/range_span.hpp"
 #include "sv/sema/design_index.hpp"
+#include "sv/sema/sema_partition.hpp"
+#include "sv/sema/type_guid.hpp"
 
 namespace sv::sema {
 
@@ -35,6 +37,55 @@ namespace {
 using ScopeEnv = detail::ElabScopeEnv;
 
 constexpr uint32_t kMaxNestedClassDepth = 32u;
+
+[[nodiscard]] bool SubtreeHasActiveBinds(const ElaboratedInstance& inst) noexcept {
+  if (!inst.ActiveBinds().empty()) {
+    return true;
+  }
+  for (const ElaboratedInstance& ch : inst.children) {
+    if (SubtreeHasActiveBinds(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool SubtreeHasNullDecl(const ElaboratedInstance& inst) noexcept {
+  if (inst.decl == nullptr || inst.canonical_body == nullptr ||
+      inst.canonical_body->decl == nullptr) {
+    return true;
+  }
+  for (const ElaboratedInstance& ch : inst.children) {
+    if (SubtreeHasNullDecl(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void AssignInlineNominalTypeGuid(const DataType& dt, ResolvedType& rt,
+                                 std::string_view canonical_scope) noexcept {
+  if (dt.kind == BaseTypeKind::kEnum || dt.kind == BaseTypeKind::kStructPacked ||
+      dt.kind == BaseTypeKind::kUnionPacked || dt.kind == BaseTypeKind::kUnionTagged) {
+    rt.type_guid = ComputeTypeGUID(rt, canonical_scope);
+  } else if (rt.type_guid.IsZero()) {
+    rt.type_guid = ComputeTypeGUID(rt, canonical_scope);
+  }
+}
+
+void PopulateClassSpecializationGuids(
+    std::unordered_map<std::string, ClassSpecialization>& specs) noexcept {
+  for (auto& [_, spec] : specs) {
+    for (ClassSpecArg& arg : spec.args) {
+      if (arg.is_type && arg.type_val.type_guid.IsZero()) {
+        arg.type_val.type_guid = ComputeTypeGUID(arg.type_val);
+      }
+    }
+    if (spec.class_guid.IsZero()) {
+      spec.class_guid = ComputeClassGUID(spec);
+    }
+  }
+}
 
 [[nodiscard]] std::optional<int64_t> RoundDoubleToI64Elab(double d) noexcept {
   if (!std::isfinite(d)) {
@@ -263,6 +314,7 @@ class Elaborator {
               design.unit_enums.insert_or_assign(ename, eval);
             }
           }
+          AssignTypedefTypeGuid(*td, *rt, "$unit::" + td->name);
           MaybeRecordScopedConstAliasForTypedef(td->name, td->type, *rt, unit_scope_, unit_scope_);
           unit_scope_.Typedefs().insert_or_assign(td->name, std::move(*rt));
         }
@@ -341,6 +393,7 @@ class Elaborator {
                 iso_env.Enums().insert_or_assign(ename, eval);
               }
             }
+            AssignTypedefTypeGuid(*td, *rt, sv::Format("$unit_{}::{}", iso_idx + 1u, td->name));
             MaybeRecordScopedConstAliasForTypedef(td->name, td->type, *rt, iso_env, iso_env);
             iso_env.Typedefs().insert_or_assign(td->name, std::move(*rt));
           }
@@ -453,6 +506,7 @@ class Elaborator {
       if (opts_.allow_no_modules && explicit_tops.empty()) {
         detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, pkg_internal_envs_, unit_scope_,
                                                 isolated_unit_scopes_, class_specializations_);
+        PopulateClassSpecializationGuids(class_specializations_);
         design.class_specializations = std::move(class_specializations_);
         ExportPackageSymbolsToDesign(design);
         if (opts_.diagnostics != nullptr && opts_.diagnostics->ErrorCount() > errs_before) {
@@ -760,11 +814,14 @@ class Elaborator {
                                                class_specializations_);
     detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, pkg_internal_envs_, unit_scope_,
                                             isolated_unit_scopes_, class_specializations_);
+    PopulateClassSpecializationGuids(class_specializations_);
     design.class_specializations = std::move(class_specializations_);
     ExportPackageSymbolsToDesign(design);
     design.canonical_body_hits = body_cache_.Hits();
     design.canonical_body_misses = body_cache_.Misses();
     design.partition_cache_hits = partition_hits_;
+    design.partition_body_hits = partition_body_hits_;
+    design.partition_disk_hits = partition_disk_hits_;
     design.partition_cache_misses = partition_misses_;
     design.partition_cache_invalidations = partition_invalidations_;
     design.retained_ast_owners = std::move(retained_ast_owners_);
@@ -922,6 +979,7 @@ class Elaborator {
             export_env.Enums().insert_or_assign(ename, eval);
           }
         }
+        AssignTypedefTypeGuid(*td, rt, pkg.name + "::" + td->name);
         MaybeRecordScopedConstAliasForTypedef(td->name, td->type, rt, internal_env, internal_env,
                                               &export_env);
         internal_env.Typedefs().insert_or_assign(td->name, rt);
@@ -942,7 +1000,9 @@ class Elaborator {
           if (!rt->unpacked_dims.empty()) {
             udims.insert(udims.end(), rt->unpacked_dims.begin(), rt->unpacked_dims.end());
             rt->unpacked_dims.clear();
+            RestoreStrippedUnpackedElemGuid(*rt);
           }
+          AssignInlineNominalTypeGuid(vd->type, *rt, pkg.name + "::" + vd->name);
           internal_env.VarTypes().insert_or_assign(vd->name, *rt);
           export_env.VarTypes().insert_or_assign(vd->name, std::move(*rt));
           if (!udims.empty()) {
@@ -1169,6 +1229,87 @@ class Elaborator {
     return out;
   }
 
+  [[nodiscard]] const ModuleDecl* LookupLiveChildModule(
+      std::string_view module_name, std::string_view library_name) const noexcept {
+    if (!library_name.empty()) {
+      std::string lib_key;
+      lib_key.reserve(library_name.size() + 1u + module_name.size());
+      lib_key.append(library_name);
+      lib_key.push_back('\0');
+      lib_key.append(module_name);
+      if (const auto lit = modules_by_lib_.find(lib_key);
+          lit != modules_by_lib_.end() && lit->second != nullptr) {
+        return lit->second;
+      }
+    }
+    if (const auto mit = modules_.find(std::string(module_name));
+        mit != modules_.end() && mit->second != nullptr) {
+      return mit->second;
+    }
+    return nullptr;
+  }
+
+  [[nodiscard]] std::shared_ptr<const CanonicalInstanceBody> TryRebindMemoryBodyHit(
+      const CachedPartitionEntry& mem_entry, const ModuleDecl& mod) const {
+    if (mem_entry.canonical_body != nullptr && mem_entry.canonical_body->decl == &mod) {
+      const auto& specs = mem_entry.canonical_body->child_specs;
+      bool all_child_mods_live = true;
+      for (size_t i = 0; i < specs.size(); ++i) {
+        const CanonicalChildSpec& spec = specs[i];
+        if (spec.inst_ast == nullptr || spec.child_mod == nullptr) {
+          all_child_mods_live = false;
+          break;
+        }
+        const ModuleDecl* live_mod = nullptr;
+        if (mem_entry.persisted != nullptr && !mem_entry.persisted->body_ordinals.empty() &&
+            i < mem_entry.persisted->body_ordinals[0].child_module_names.size() &&
+            i < mem_entry.persisted->body_ordinals[0].child_library_names.size()) {
+          live_mod =
+              LookupLiveChildModule(mem_entry.persisted->body_ordinals[0].child_module_names[i],
+                                    mem_entry.persisted->body_ordinals[0].child_library_names[i]);
+        } else {
+          live_mod = LookupLiveChildModule(spec.inst_ast->module_type, {});
+        }
+        if (live_mod != spec.child_mod) {
+          all_child_mods_live = false;
+          break;
+        }
+      }
+      if (all_child_mods_live) {
+        return mem_entry.canonical_body;
+      }
+    }
+
+    if (mem_entry.persisted != nullptr && !mem_entry.persisted->bodies.empty() &&
+        !mem_entry.persisted->body_ordinals.empty()) {
+      auto mat_res =
+          MaterializePersistedSemaPartition(*mem_entry.persisted, nullptr, opts_.sources);
+      if (mat_res.has_value() && !mat_res->bodies.empty() &&
+          RebindPartitionAstPointers(*mat_res->bodies[0], mod,
+                                     mem_entry.persisted->body_ordinals[0], &modules_,
+                                     &modules_by_lib_)) {
+        return mat_res->bodies[0];
+      }
+      return nullptr;
+    }
+
+    if (mem_entry.canonical_body != nullptr && mem_entry.canonical_body->decl == &mod) {
+      auto cloned = std::make_shared<CanonicalInstanceBody>(*mem_entry.canonical_body);
+      for (CanonicalChildSpec& spec : cloned->child_specs) {
+        if (spec.inst_ast == nullptr) {
+          return nullptr;
+        }
+        const ModuleDecl* live_mod = LookupLiveChildModule(spec.inst_ast->module_type, {});
+        if (live_mod == nullptr) {
+          return nullptr;
+        }
+        spec.child_mod = live_mod;
+      }
+      return cloned;
+    }
+    return nullptr;
+  }
+
   Result<ElaboratedInstance> ElaborateModule(
       const ModuleDecl& mod, std::string inst_name, std::string full_path,
       const std::unordered_map<std::string, ConstValue>& overrides, const ModuleInstDecl* inst_ast,
@@ -1177,7 +1318,8 @@ class Elaborator {
       const std::unordered_map<std::string, ResolvedType>* type_overrides = nullptr,
       const std::unordered_map<std::string, std::shared_ptr<const AggregateConstValue>>*
           aggregate_overrides = nullptr,
-      uint64_t boundary_interface_hash = 0, bool* out_subtree_had_diags = nullptr) {
+      uint64_t boundary_interface_hash = 0, bool* out_subtree_had_diags = nullptr,
+      bool* out_subtree_has_defparams = nullptr) {
     if (depth > opts_.max_hierarchy_depth) {
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration,
@@ -1187,9 +1329,18 @@ class Elaborator {
     }
 
     const std::string mod_lib = mod.library_name.empty() ? "work" : mod.library_name;
+    ISemaPartitionStore* active_store =
+        (opts_.backing_store != nullptr)
+            ? opts_.backing_store
+            : ((opts_.partition_cache != nullptr) ? opts_.partition_cache->BackingStore()
+                                                  : nullptr);
     const bool use_partition_cache =
-        (opts_.partition_cache != nullptr && active_config_ == nullptr);
-    uint64_t partition_fp = 0ULL;
+        ((opts_.partition_cache != nullptr || active_store != nullptr) &&
+         active_config_ == nullptr);
+    detail::PartitionDigests digests{};
+    std::shared_ptr<const CanonicalInstanceBody> reused_body;
+    bool body_used_hier_lookup = false;
+
     if (use_partition_cache) {
       const detail::PartitionFingerprintContext fp_ctx{
           .unit = unit_,
@@ -1206,67 +1357,211 @@ class Elaborator {
           .array_overrides = array_overrides,
           .aggregate_overrides = aggregate_overrides,
           .boundary_interface_hash = boundary_interface_hash,
+          .external_module_bmi_hashes = opts_.external_module_bmi_hashes,
+          .external_package_bmi_hashes = opts_.external_package_bmi_hashes,
       };
-      partition_fp = detail::ComputePartitionFingerprint(fp_ctx);
-      bool was_invalidation = false;
-      if (const CachedPartitionEntry* cached = opts_.partition_cache->Lookup(
-              full_path, mod.name, mod_lib, partition_fp, &mod, was_invalidation);
-          cached != nullptr) {
-        ++partition_hits_;
-        if (cached->ast_owner != nullptr &&
-            retained_ast_owner_ptrs_.insert(cached->ast_owner.get()).second) {
-          retained_ast_owners_.push_back(cached->ast_owner);
+      digests = detail::ComputePartitionDigests(fp_ctx);
+
+      const CachedPartitionEntry* mem_entry = nullptr;
+      if (opts_.partition_cache != nullptr) {
+        mem_entry = opts_.partition_cache->Find(full_path);
+        if (mem_entry == nullptr) {
+          mem_entry = opts_.partition_cache->FindByKey(digests.partition_key);
         }
-        ElaboratedInstance reused = *cached->subtree;
-        reused.inst_name = std::move(inst_name);
-        reused.full_path = std::move(full_path);
-        reused.inst_ast = inst_ast;
-        reused.port_bindings.clear();
-        return reused;
       }
-      ++partition_misses_;
-      if (was_invalidation) {
-        ++partition_invalidations_;
+
+      const bool allow_thin_subtree_bypass =
+          opts_.thin_elab && digests.has_external_children && !digests.has_local_children;
+
+      // Level 1 & Level 2 lookup in memory cache.
+      if (mem_entry != nullptr && mem_entry->full_path == full_path &&
+          mem_entry->module_name == mod.name && mem_entry->library_name == mod_lib) {
+        const bool subtree_match =
+            (mem_entry->subtree != nullptr) && !mem_entry->has_defparams &&
+            (mem_entry->subtree_hash == digests.subtree_hash ||
+             (allow_thin_subtree_bypass && mem_entry->partition_key == digests.partition_key));
+        if (subtree_match) {
+          if ((mem_entry->subtree->decl != nullptr && mem_entry->ast_owner != nullptr) ||
+              mem_entry->subtree->decl == &mod) {
+            ++partition_hits_;
+            opts_.partition_cache->RecordSubtreeHit();
+            if (mem_entry->ast_owner != nullptr &&
+                retained_ast_owner_ptrs_.insert(mem_entry->ast_owner.get()).second) {
+              retained_ast_owners_.push_back(mem_entry->ast_owner);
+            }
+            ElaboratedInstance reused = *mem_entry->subtree;
+            reused.inst_name = std::move(inst_name);
+            reused.full_path = std::move(full_path);
+            reused.inst_ast = inst_ast;
+            reused.port_bindings.clear();
+            return reused;
+          }
+          if (mem_entry->persisted != nullptr) {
+            auto mat_res =
+                MaterializePersistedSemaPartition(*mem_entry->persisted, nullptr, opts_.sources);
+            if (mat_res.has_value() && mat_res->root_instance.has_value() &&
+                ((opts_.thin_elab && !SubtreeHasActiveBinds(*mat_res->root_instance)) ||
+                 RebindSubtreeAstPointers(*mat_res, *mem_entry->persisted, mod, inst_ast, modules_,
+                                          modules_by_lib_))) {
+              ++partition_hits_;
+              opts_.partition_cache->RecordSubtreeHit();
+              ElaboratedInstance reused = std::move(*mat_res->root_instance);
+              reused.inst_name = std::move(inst_name);
+              reused.full_path = std::move(full_path);
+              reused.inst_ast = inst_ast;
+              reused.port_bindings.clear();
+              return reused;
+            }
+          } else if (opts_.thin_elab && mem_entry->subtree->decl == nullptr &&
+                     !SubtreeHasActiveBinds(*mem_entry->subtree)) {
+            ++partition_hits_;
+            opts_.partition_cache->RecordSubtreeHit();
+            ElaboratedInstance reused = *mem_entry->subtree;
+            reused.inst_name = std::move(inst_name);
+            reused.full_path = std::move(full_path);
+            reused.inst_ast = inst_ast;
+            reused.port_bindings.clear();
+            return reused;
+          }
+        } else if (mem_entry->partition_key == digests.partition_key &&
+                   !mem_entry->used_hier_lookup && !mem_entry->has_defparams) {
+          if (auto rebound = TryRebindMemoryBodyHit(*mem_entry, mod); rebound != nullptr) {
+            reused_body = std::move(rebound);
+            ++partition_body_hits_;
+            opts_.partition_cache->RecordBodyHit();
+          }
+        }
+      }
+
+      // Level 1 & Level 2 lookup in persistent backing store (`ISemaPartitionStore`) on memory
+      // miss.
+      if (reused_body == nullptr && active_store != nullptr) {
+        if (std::optional<PersistedSemaPartition> loaded =
+                active_store->Load(digests.partition_key);
+            loaded.has_value() && loaded->version == kSemaPartitionFormatVersion &&
+            loaded->compiler_abi_tag == kDefaultSemaPartitionAbiTag &&
+            (loaded->flags & kSemaPartitionFlagThinElab) == 0u && loaded->module_name == mod.name &&
+            loaded->library_name == mod_lib && loaded->full_path == full_path &&
+            loaded->partition_key == digests.partition_key) {
+          const bool disk_subtree_ok =
+              ((loaded->flags & kSemaPartitionFlagHasSubtree) != 0u &&
+               (loaded->flags & kSemaPartitionFlagHasDefparams) == 0u &&
+               !loaded->instance_nodes.empty()) &&
+              (loaded->subtree_hash == digests.subtree_hash || allow_thin_subtree_bypass);
+          if (disk_subtree_ok) {
+            auto mat_res = MaterializePersistedSemaPartition(*loaded, nullptr, opts_.sources);
+            const bool can_skip_rebind = mat_res.has_value() &&
+                                         mat_res->root_instance.has_value() && opts_.thin_elab &&
+                                         !SubtreeHasActiveBinds(*mat_res->root_instance);
+            const bool ast_rebound = mat_res.has_value() && mat_res->root_instance.has_value() &&
+                                     !can_skip_rebind &&
+                                     RebindSubtreeAstPointers(*mat_res, *loaded, mod, inst_ast,
+                                                              modules_, modules_by_lib_);
+            if (can_skip_rebind || ast_rebound) {
+              ++partition_hits_;
+              ++partition_disk_hits_;
+              ElaboratedInstance reused = std::move(*mat_res->root_instance);
+              reused.inst_name = std::move(inst_name);
+              reused.full_path = std::move(full_path);
+              reused.inst_ast = inst_ast;
+              reused.port_bindings.clear();
+              if (opts_.partition_cache != nullptr) {
+                opts_.partition_cache->RecordSubtreeHit();
+                opts_.partition_cache->RecordDiskHit();
+                ElaboratedInstance snap = reused;
+                snap.inst_ast = nullptr;
+                snap.port_bindings.clear();
+                opts_.partition_cache->Store(CachedPartitionEntry{
+                    .full_path = reused.full_path,
+                    .module_name = reused.module_name,
+                    .library_name = mod_lib,
+                    .partition_fingerprint = loaded->subtree_hash.lo,
+                    .partition_key = digests.partition_key,
+                    .own_body_hash = digests.own_body_hash,
+                    .param_env_hash = digests.param_env_hash,
+                    .dep_interface_hash = digests.dep_interface_hash,
+                    .subtree_hash = loaded->subtree_hash,
+                    .used_hier_lookup = (loaded->flags & kSemaPartitionFlagUsedHierLookup) != 0u,
+                    .has_defparams = (loaded->flags & kSemaPartitionFlagHasDefparams) != 0u,
+                    .canonical_body = !mat_res->bodies.empty() ? mat_res->bodies[0] : nullptr,
+                    .subtree = std::make_shared<const ElaboratedInstance>(std::move(snap)),
+                    .persisted = std::make_shared<const PersistedSemaPartition>(std::move(*loaded)),
+                    .ast_owner = ast_rebound ? opts_.ast_owner : std::shared_ptr<const void>{},
+                });
+              }
+              return reused;
+            }
+          } else if ((loaded->flags & kSemaPartitionFlagUsedHierLookup) == 0u &&
+                     (loaded->flags & kSemaPartitionFlagHasDefparams) == 0u &&
+                     !loaded->bodies.empty() && !loaded->body_ordinals.empty()) {
+            auto mat_res = MaterializePersistedSemaPartition(*loaded, nullptr, opts_.sources);
+            if (mat_res.has_value() && !mat_res->bodies.empty() &&
+                RebindPartitionAstPointers(*mat_res->bodies[0], mod, loaded->body_ordinals[0],
+                                           &modules_, &modules_by_lib_)) {
+              reused_body = mat_res->bodies[0];
+              ++partition_body_hits_;
+              ++partition_disk_hits_;
+              if (opts_.partition_cache != nullptr) {
+                opts_.partition_cache->RecordBodyHit();
+                opts_.partition_cache->RecordDiskHit();
+              }
+            }
+          }
+        }
+      }
+
+      if (reused_body == nullptr) {
+        const bool was_invalidation = (mem_entry != nullptr);
+        ++partition_misses_;
+        if (was_invalidation) {
+          ++partition_invalidations_;
+        }
+        if (opts_.partition_cache != nullptr) {
+          opts_.partition_cache->RecordMiss(was_invalidation);
+        }
       }
     }
 
     const size_t elab_diags_before =
         (opts_.diagnostics != nullptr) ? opts_.diagnostics->Diagnostics().size() : 0u;
-    BodyCacheKey cache_key = BodyCacheKey::Make(&mod, unit_.timescale, overrides, type_overrides,
-                                                array_overrides, aggregate_overrides);
-    std::shared_ptr<const CanonicalInstanceBody> body = body_cache_.Lookup(cache_key);
+    std::shared_ptr<const CanonicalInstanceBody> body = std::move(reused_body);
     if (body == nullptr) {
-      const size_t body_diags_before =
-          (opts_.diagnostics != nullptr) ? opts_.diagnostics->Diagnostics().size() : 0u;
-      const size_t errs_before =
-          (opts_.diagnostics != nullptr) ? opts_.diagnostics->ErrorCount() : 0u;
-      bool body_used_hier_lookup = false;
-      const bool inserted_visit = hier_visiting_insts_.insert(full_path).second;
-      struct InstVisitGuard {
-        std::unordered_set<std::string>& set;
-        std::string key;
-        bool active;
-        ~InstVisitGuard() {
-          if (active) {
-            set.erase(key);
+      BodyCacheKey cache_key = BodyCacheKey::Make(&mod, unit_.timescale, overrides, type_overrides,
+                                                  array_overrides, aggregate_overrides);
+      body = body_cache_.Lookup(cache_key);
+      if (body == nullptr) {
+        const size_t body_diags_before =
+            (opts_.diagnostics != nullptr) ? opts_.diagnostics->Diagnostics().size() : 0u;
+        const size_t errs_before =
+            (opts_.diagnostics != nullptr) ? opts_.diagnostics->ErrorCount() : 0u;
+        const bool inserted_visit = hier_visiting_insts_.insert(full_path).second;
+        struct InstVisitGuard {
+          std::unordered_set<std::string>& set;
+          std::string key;
+          bool active;
+          ~InstVisitGuard() {
+            if (active) {
+              set.erase(key);
+            }
           }
+        } visit_guard{.set = hier_visiting_insts_, .key = full_path, .active = inserted_visit};
+        SV_ASSIGN_OR_RETURN(
+            CanonicalInstanceBody elaborated_body,
+            ElaborateCanonicalBody(mod, full_path, overrides, array_overrides, type_overrides,
+                                   aggregate_overrides, &body_used_hier_lookup));
+        body = std::make_shared<const CanonicalInstanceBody>(std::move(elaborated_body));
+        if (opts_.diagnostics != nullptr &&
+            opts_.diagnostics->Diagnostics().size() != body_diags_before) {
+          bodies_with_diags_.insert(body.get());
         }
-      } visit_guard{hier_visiting_insts_, full_path, inserted_visit};
-      SV_ASSIGN_OR_RETURN(
-          CanonicalInstanceBody elaborated_body,
-          ElaborateCanonicalBody(mod, full_path, overrides, array_overrides, type_overrides,
-                                 aggregate_overrides, &body_used_hier_lookup));
-      body = std::make_shared<const CanonicalInstanceBody>(std::move(elaborated_body));
-      if (opts_.diagnostics != nullptr &&
-          opts_.diagnostics->Diagnostics().size() != body_diags_before) {
-        bodies_with_diags_.insert(body.get());
-      }
-      if (!body_used_hier_lookup &&
-          (opts_.diagnostics == nullptr || opts_.diagnostics->ErrorCount() == errs_before)) {
-        body_cache_.Insert(std::move(cache_key), body);
+        if (!body_used_hier_lookup &&
+            (opts_.diagnostics == nullptr || opts_.diagnostics->ErrorCount() == errs_before)) {
+          body_cache_.Insert(std::move(cache_key), body);
+        }
       }
     }
     bool subtree_had_diags = bodies_with_diags_.contains(body.get());
+    bool subtree_has_defparams = !body->defparams.empty();
 
     ElaboratedInstance out = detail::MaterializeInstanceFromBody(body, std::move(inst_name),
                                                                  std::move(full_path), inst_ast);
@@ -1294,7 +1589,7 @@ class Elaborator {
       const std::string orig_mod_name =
           (spec.inst_ast != nullptr && !spec.inst_ast->module_type.empty())
               ? spec.inst_ast->module_type
-              : spec.child_mod->name;
+              : (spec.child_mod != nullptr ? spec.child_mod->name : std::string{});
       std::optional<std::vector<std::string>> child_liblist;
       auto eff_mod_res =
           ResolveConfigChildModule(cpath, orig_mod_name, spec.child_mod, &child_liblist);
@@ -1328,12 +1623,16 @@ class Elaborator {
                                                      out.Ports(), out.Signals())
               : 0ULL;
       bool child_had_diags = false;
-      auto child =
-          ElaborateModule(*effective_child_mod, spec.inst_name, cpath, *child_ov_ptr, spec.inst_ast,
-                          depth + 1, &spec.array_overrides, &spec.type_overrides,
-                          &spec.aggregate_overrides, child_boundary_hash, &child_had_diags);
+      bool child_has_defparams = false;
+      auto child = ElaborateModule(*effective_child_mod, spec.inst_name, cpath, *child_ov_ptr,
+                                   spec.inst_ast, depth + 1, &spec.array_overrides,
+                                   &spec.type_overrides, &spec.aggregate_overrides,
+                                   child_boundary_hash, &child_had_diags, &child_has_defparams);
       if (child_had_diags) {
         subtree_had_diags = true;
+      }
+      if (child_has_defparams) {
+        subtree_has_defparams = true;
       }
       if (child_liblist.has_value()) {
         liblist_stack_.pop_back();
@@ -1365,18 +1664,49 @@ class Elaborator {
     if (out_subtree_had_diags != nullptr) {
       *out_subtree_had_diags = subtree_had_diags;
     }
-    if (use_partition_cache && body->defparams.empty() && !subtree_had_diags) {
+    if (out_subtree_has_defparams != nullptr) {
+      *out_subtree_has_defparams = subtree_has_defparams;
+    }
+    if (use_partition_cache && body->defparams.empty() && !subtree_has_defparams &&
+        !subtree_had_diags) {
       ElaboratedInstance snapshot = out;
       snapshot.inst_ast = nullptr;
       snapshot.port_bindings.clear();
-      opts_.partition_cache->Store(CachedPartitionEntry{
-          .full_path = out.full_path,
-          .module_name = out.module_name,
-          .library_name = mod_lib,
-          .partition_fingerprint = partition_fp,
-          .subtree = std::make_shared<const ElaboratedInstance>(std::move(snapshot)),
-          .ast_owner = opts_.ast_owner,
-      });
+      std::shared_ptr<const PersistedSemaPartition> persisted;
+      if (!opts_.thin_elab) {
+        if (auto persisted_res = ExtractPersistedSemaPartition(
+                *body, &snapshot, digests.partition_key, digests.own_body_hash,
+                digests.param_env_hash, digests.dep_interface_hash, digests.subtree_hash,
+                out.full_path, body_used_hier_lookup, /*thin_elab=*/false, opts_.sources);
+            persisted_res.has_value()) {
+          persisted = std::make_shared<const PersistedSemaPartition>(std::move(*persisted_res));
+          if (active_store != nullptr) {
+            if (const Status store_st = active_store->Store(digests.partition_key, *persisted);
+                !store_st.has_value()) {
+              // Best-effort CAS persistence: I/O failures must not abort elaboration.
+            }
+          }
+        }
+      }
+      if (opts_.partition_cache != nullptr && !SubtreeHasNullDecl(out)) {
+        opts_.partition_cache->Store(CachedPartitionEntry{
+            .full_path = out.full_path,
+            .module_name = out.module_name,
+            .library_name = mod_lib,
+            .partition_fingerprint = digests.subtree_hash.lo,
+            .partition_key = digests.partition_key,
+            .own_body_hash = digests.own_body_hash,
+            .param_env_hash = digests.param_env_hash,
+            .dep_interface_hash = digests.dep_interface_hash,
+            .subtree_hash = digests.subtree_hash,
+            .used_hier_lookup = body_used_hier_lookup,
+            .has_defparams = subtree_has_defparams,
+            .canonical_body = body,
+            .subtree = std::make_shared<const ElaboratedInstance>(std::move(snapshot)),
+            .persisted = std::move(persisted),
+            .ast_owner = opts_.ast_owner,
+        });
+      }
     }
     return out;
   }
@@ -1565,6 +1895,7 @@ class Elaborator {
       if (!rt->unpacked_dims.empty()) {
         udims.insert(udims.end(), rt->unpacked_dims.begin(), rt->unpacked_dims.end());
         rt->unpacked_dims.clear();
+        RestoreStrippedUnpackedElemGuid(*rt);
       }
       PortDir pdir = port.dir;
       // IEEE 1800-2023 §23.2.2.3: `interface_port_header` does NOT inherit sticky port direction
@@ -1587,6 +1918,7 @@ class Elaborator {
       } else if (auto* r = env.MutableRareOrNull(); r != nullptr && !r->var_unpacked_dims.empty()) {
         r->var_unpacked_dims.erase(port.name);
       }
+      AssignInlineNominalTypeGuid(port.type, *rt, mod.name + "::" + port.name);
       resolved_ports[pidx] = ElaboratedSignal{
           .name = port.name,
           .port_dir = pdir,
@@ -1623,6 +1955,7 @@ class Elaborator {
                   env.Enums().insert_or_assign(ename, eval);
                 }
               }
+              AssignTypedefTypeGuid(*td, *rt, mod.name + "::" + td->name);
               MaybeRecordScopedConstAliasForTypedef(td->name, td->type, *rt, env, env);
               env.Typedefs().insert_or_assign(td->name, std::move(*rt));
               prebound_items.insert(&item);
@@ -2061,6 +2394,10 @@ class Elaborator {
               if (node.type.kind == BaseTypeKind::kEnum) {
                 bind_inline_enums(rt, inline_enums);
               }
+              const std::string td_scope =
+                  gen_prefix.empty() ? (out.module_name + "::" + node.name)
+                                     : (out.module_name + "." + gen_prefix + "::" + node.name);
+              AssignTypedefTypeGuid(node, rt, td_scope);
               MaybeRecordScopedConstAliasForTypedef(node.name, node.type, rt, env, env);
               env.Typedefs().insert_or_assign(node.name, std::move(rt));
               return OkStatus();
@@ -2075,9 +2412,11 @@ class Elaborator {
               if (!rt.unpacked_dims.empty()) {
                 udims.insert(udims.end(), rt.unpacked_dims.begin(), rt.unpacked_dims.end());
                 rt.unpacked_dims.clear();
+                RestoreStrippedUnpackedElemGuid(rt);
               }
               const std::string sname =
                   gen_prefix.empty() ? node.name : (gen_prefix + "." + node.name);
+              AssignInlineNominalTypeGuid(node.type, rt, out.module_name + "::" + sname);
               env.VarTypes().insert_or_assign(node.name, rt);
               if (!udims.empty()) {
                 env.VarUnpackedDims().insert_or_assign(node.name, udims);
@@ -3215,6 +3554,7 @@ class Elaborator {
     if (all_resolved) {
       out_mangled = FormatClassSpecMangledName(base_key, spec.args);
       spec.mangled_name = out_mangled;
+      spec.class_guid = ComputeClassGUID(spec);
       class_specializations_.emplace(out_mangled, std::move(spec));
       return true;
     }
@@ -3504,10 +3844,14 @@ class Elaborator {
           out_rt.drive_strength = dt.drive_strength;
           out_rt.charge_strength = dt.charge_strength;
         }
+        const bool prev_signed = out_rt.is_signed;
         if (dt.is_signed) {
           out_rt.is_signed = true;
         } else if (dt.explicit_unsigned) {
           out_rt.is_signed = false;
+        }
+        if (out_rt.is_signed != prev_signed || out_rt.type_guid.IsZero()) {
+          out_rt.type_guid = ComputeTypeGUID(out_rt);
         }
         return true;
       }
@@ -3521,9 +3865,18 @@ class Elaborator {
     if (dt.is_type_op && dt.type_op_expr != nullptr) {
       detail::InferredExprTypeElab inferred =
           detail::InferExprTypeWithUnpackedElab(*dt.type_op_expr, env, pkg_envs_);
+      const bool had_unpacked = !inferred.unpacked_dims.empty();
+      const TypeGUID elem_guid = inferred.type.type_guid;
       inferred.type.unpacked_dims = std::move(inferred.unpacked_dims);
       if (dt.net_kind != NetKind::kNone) {
         inferred.type.net_kind = dt.net_kind;
+      }
+      if (had_unpacked) {
+        inferred.type.type_guid =
+            DeriveUnpackedArrayTypeGUID(inferred.type, elem_guid, inferred.type.unpacked_dims);
+        RecordUnpackedElemGuid(inferred.type.type_guid, elem_guid);
+      } else if (inferred.type.type_guid.IsZero()) {
+        inferred.type.type_guid = ComputeTypeGUID(inferred.type);
       }
       return inferred.type;
     }
@@ -3723,7 +4076,10 @@ class Elaborator {
             if (dot == std::string::npos) {
               rt = *vt;
               if (vud != nullptr && !vud->empty()) {
+                const TypeGUID elem_guid = rt.type_guid;
                 rt.unpacked_dims = *vud;
+                rt.type_guid = DeriveUnpackedArrayTypeGUID(rt, elem_guid, rt.unpacked_dims);
+                RecordUnpackedElemGuid(rt.type_guid, elem_guid);
               }
               rt.net_kind = dt.net_kind;
               rt.drive_strength = dt.drive_strength;
@@ -3852,6 +4208,7 @@ class Elaborator {
               }
               const std::string mangled = FormatClassSpecMangledName(dt.type_name, spec.args);
               spec.mangled_name = mangled;
+              spec.class_guid = ComputeClassGUID(spec);
               rt.type_name = mangled;
               class_specializations_.emplace(mangled, std::move(spec));
             }
@@ -3863,6 +4220,8 @@ class Elaborator {
 
     // Apply packed dimensions (`logic [7:0]`, `logic [3:0][7:0]`, `data_t [N-1:0]`, ...).
     if (!dt.packed_dims.empty()) {
+      const TypeGUID base_type_guid = rt.type_guid;
+      const bool base_was_nominal = !base_type_guid.IsZero() && IsNominalType(rt);
       const uint32_t base_w =
           (dt.kind == BaseTypeKind::kLogic || dt.kind == BaseTypeKind::kBit) ? 1u : rt.width;
       uint32_t packed_mult = base_w;
@@ -3926,8 +4285,15 @@ class Elaborator {
         rt.kind = rt.four_state ? BaseTypeKind::kLogic : BaseTypeKind::kBit;
         rt.enum_members.clear();
       }
+      rt.type_guid = DerivePackedArrayTypeGUID(
+          rt, base_type_guid,
+          std::span<const std::pair<int32_t, int32_t>>(rt.packed_dims.data(), added_dims),
+          base_was_nominal);
     }
 
+    if (rt.type_guid.IsZero()) {
+      rt.type_guid = ComputeTypeGUID(rt);
+    }
     return rt;
   }
 
@@ -4017,14 +4383,66 @@ class Elaborator {
         s.node);
   }
 
+  void RecordUnpackedElemGuid(const TypeGUID& array_guid, const TypeGUID& base_guid) noexcept {
+    if (array_guid.IsZero() || base_guid.IsZero() || array_guid == base_guid) {
+      return;
+    }
+    TypeGUID root_elem_guid = base_guid;
+    if (const auto it = unpacked_array_elem_guid_.find(base_guid);
+        it != unpacked_array_elem_guid_.end()) {
+      root_elem_guid = it->second;
+    }
+    unpacked_array_elem_guid_.emplace(array_guid, root_elem_guid);
+  }
+
+  void RestoreStrippedUnpackedElemGuid(ResolvedType& rt) const noexcept {
+    if (const auto it = unpacked_array_elem_guid_.find(rt.type_guid);
+        it != unpacked_array_elem_guid_.end()) {
+      rt.type_guid = it->second;
+    } else {
+      rt.type_guid = ComputeTypeGUID(rt);
+    }
+  }
+
+  void AssignTypedefTypeGuid(const TypedefDecl& td, ResolvedType& rt,
+                             std::string_view canonical_scope) {
+    const bool introduces_nominal = td.is_nettype || td.type.kind == BaseTypeKind::kEnum ||
+                                    td.type.kind == BaseTypeKind::kStructPacked ||
+                                    td.type.kind == BaseTypeKind::kUnionPacked ||
+                                    td.type.kind == BaseTypeKind::kUnionTagged;
+    if (introduces_nominal) {
+      if (!rt.unpacked_dims.empty()) {
+        ResolvedType elem = rt;
+        elem.unpacked_dims.clear();
+        const TypeGUID elem_guid = ComputeTypeGUID(elem, canonical_scope);
+        rt.type_guid = DeriveUnpackedArrayTypeGUID(rt, elem_guid, rt.unpacked_dims);
+        RecordUnpackedElemGuid(rt.type_guid, elem_guid);
+      } else {
+        rt.type_guid = ComputeTypeGUID(rt, canonical_scope);
+      }
+    } else if (rt.type_guid.IsZero()) {
+      rt.type_guid = ComputeTypeGUID(rt, canonical_scope);
+    }
+  }
+
   Status ResolveTypedefUnpackedDims(const TypedefDecl& td, const ScopeEnv& env, ResolvedType& rt) {
     if (td.unpacked_dims.empty()) {
       return OkStatus();
     }
+    const TypeGUID prev_guid = rt.type_guid;
     std::vector<ResolvedUnpackedDim> td_udims;
     SV_RETURN_IF_ERROR(ResolveUnpackedDims(td.unpacked_dims, env, td_udims));
-    td_udims.insert(td_udims.end(), rt.unpacked_dims.begin(), rt.unpacked_dims.end());
-    rt.unpacked_dims = std::move(td_udims);
+    std::vector<ResolvedUnpackedDim> merged = td_udims;
+    merged.insert(merged.end(), rt.unpacked_dims.begin(), rt.unpacked_dims.end());
+    rt.unpacked_dims = std::move(merged);
+    const bool introduces_nominal = td.is_nettype || td.type.kind == BaseTypeKind::kEnum ||
+                                    td.type.kind == BaseTypeKind::kStructPacked ||
+                                    td.type.kind == BaseTypeKind::kUnionPacked ||
+                                    td.type.kind == BaseTypeKind::kUnionTagged;
+    if (!introduces_nominal) {
+      rt.type_guid = DeriveUnpackedArrayTypeGUID(rt, prev_guid, td_udims);
+      RecordUnpackedElemGuid(rt.type_guid, prev_guid);
+    }
     return OkStatus();
   }
 
@@ -7012,11 +7430,14 @@ class Elaborator {
   InstanceBodyCache body_cache_;
   std::unordered_set<const CanonicalInstanceBody*> bodies_with_diags_;
   size_t partition_hits_ = 0;
+  size_t partition_body_hits_ = 0;
+  size_t partition_disk_hits_ = 0;
   size_t partition_misses_ = 0;
   size_t partition_invalidations_ = 0;
   std::vector<std::shared_ptr<const void>> retained_ast_owners_;
   std::unordered_set<const void*> retained_ast_owner_ptrs_;
   mutable std::unordered_map<std::string, ClassSpecialization> class_specializations_;
+  mutable std::unordered_map<TypeGUID, TypeGUID> unpacked_array_elem_guid_;
 };
 
 size_t CountInstances(const ElaboratedInstance& inst) noexcept {
